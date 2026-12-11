@@ -1500,9 +1500,11 @@ mod tests {
 
     /// Relays that join this Server, each time, to a stand-in Serving Server
     /// that finishes the pinned-key TLS handshake as `tls` accepts it and
-    /// then says nothing, holding the connection open.
+    /// then says nothing, holding the connection open — or, where it
+    /// `hangs_up`, ending it there and then.
     struct SilentServing {
         tls: TlsAcceptor,
+        hangs_up: bool,
     }
 
     impl RelayWays for SilentServing {
@@ -1516,10 +1518,12 @@ mod tests {
 
         fn join(&self, _relay: String, _server: Vec<u8>, _wanted: Wanted) -> RelayJoin {
             let (near, far) = tokio::io::duplex(64 * 1024);
-            let tls = self.tls.clone();
+            let (tls, hangs_up) = (self.tls.clone(), self.hangs_up);
             tokio::spawn(async move {
                 let _accepted = tls.accept(far).await;
-                std::future::pending::<()>().await;
+                if !hangs_up {
+                    std::future::pending::<()>().await;
+                }
             });
             Box::pin(async move { Ok(Box::new(near) as Box<dyn ByteStream>) })
         }
@@ -1557,6 +1561,7 @@ mod tests {
         let identity = IdentityMaterial::fresh();
         let relays = Arc::new(SilentServing {
             tls: standing_in(&identity),
+            hangs_up: false,
         });
         let dialer = dialling(&identity, relays, tokio::time::Duration::from_millis(100));
         let client = paired_http_client(identity.public_key(), &identity, None, dialer).unwrap();
@@ -1573,6 +1578,31 @@ mod tests {
             Some(std::io::ErrorKind::TimedOut),
             "a joined stream over which HTTP/2 never begins does not stand"
         );
+    }
+
+    /// A connection that ends once the pinned-key TLS is done and before
+    /// HTTP/2 begins, as one to a Serving Server stopping just then does, is
+    /// given up as it ends: whatever else is asked by its way waits on it, and
+    /// would otherwise wait out the handshake timeout though the Serving
+    /// Server were long back.
+    #[tokio::test]
+    async fn a_connection_that_ends_before_http2_begins_over_it_holds_nothing_up() {
+        let identity = IdentityMaterial::fresh();
+        let relays = Arc::new(SilentServing {
+            tls: standing_in(&identity),
+            hangs_up: true,
+        });
+        let dialer = dialling(&identity, relays, tokio::time::Duration::from_secs(3600));
+        let client = paired_http_client(identity.public_key(), &identity, None, dialer).unwrap();
+        let connector = client.connector(&Way::Relay("https://relay.invalid".to_owned()));
+
+        let joined = tokio::time::timeout(
+            tokio::time::Duration::from_secs(5),
+            make_connection(connector),
+        )
+        .await
+        .expect("it is settled as it ends, and not by any timeout");
+        assert!(joined.is_err(), "a connection that ended does not stand");
     }
 
     /// A transport that, once shut, takes nothing in and gives nothing out,

@@ -625,7 +625,8 @@ impl PairingFailure {
 ///
 /// HTTP/2's keepalive judges the stream only once it is under way, so until
 /// the other Server's HTTP/2 preface has come the stream is given up where
-/// that has not come within the startup time it is given. From then on the
+/// that has not come within the startup time it is given, or the transport has
+/// ended without it. From then on the
 /// keepalive judges it ([`Keepalive`]), but its verdict closes the
 /// stream gracefully, flushing what is queued first, and a transport whose
 /// far end takes nothing in never flushes. So the transport is given up
@@ -676,17 +677,24 @@ impl<S> Liveness<S> {
     }
 
     /// Waits for the other Server to begin HTTP/2, giving the transport up
-    /// where it has not within `startup`.
+    /// where it has not within `startup`, or as soon as the transport has gone
+    /// without it.
     pub async fn begun_within(&self, startup: tokio::time::Duration) -> std::io::Result<()> {
-        let mut begun = self.begun.subscribe();
-        if let Ok(Ok(_)) = tokio::time::timeout(startup, begun.wait_for(|begun| *begun)).await {
-            return Ok(());
-        }
+        let (mut begun, mut gone) = (self.begun.subscribe(), self.gone.subscribe());
+        let failed = tokio::select! {
+            biased;
+            _ = begun.wait_for(|begun| *begun) => return Ok(()),
+            _ = gone.wait_for(|gone| *gone) => std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "the connection ended before the other Server began HTTP/2 over it",
+            ),
+            () = tokio::time::sleep(startup) => std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the other Server did not begin HTTP/2 over the connection in time",
+            ),
+        };
         self.give_up();
-        Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "the other Server did not begin HTTP/2 over the connection in time",
-        ))
+        Err(failed)
     }
 
     /// Resolves once the stream is judged gone, having given its transport
