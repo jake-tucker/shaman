@@ -194,16 +194,10 @@ fn told_detail(
         })
         .collect();
     told["capabilities"] = telling::word(&detail.capabilities);
-    let closed_at = detail
-        .timeline
-        .iter()
-        .rev()
-        .find(|event| event.kind == crate::protocol::IssueEventKind::Closed)
-        .filter(|_| detail.summary.state.category == crate::protocol::IssueStateCategory::Closed);
     telling::with(
         &mut told,
         "closed_at",
-        closed_at.map(|event| telling::moment(event.at)),
+        detail.closed_at.map(telling::moment),
     );
     told["linked_pull_requests"] = detail
         .linked_pull_requests
@@ -559,13 +553,12 @@ impl BrokerTools {
             return Ok(told);
         }
         let detail = match &origin {
-            // Its timeline says when it was closed, so it is always read.
             Outlook::Local => trackers
-                .detail(&issue, true, AGENT)
+                .detail(&issue, timeline, AGENT)
                 .await
                 .map_err(|error| telling::issue_refusal(&error))?,
             Outlook::Remote(remote) => self
-                .detail_at(remote, &issue, true)
+                .detail_at(remote, &issue, timeline)
                 .await
                 .map_err(telling::remote_refusal)?,
         };

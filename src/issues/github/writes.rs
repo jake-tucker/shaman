@@ -256,7 +256,10 @@ impl GitHubIssues {
             body.insert("assignees".into(), json!(assignees));
         }
         if body.is_empty() {
-            return Ok(self.read_issue(&request.issue, priority).await?.detail);
+            return Ok(self
+                .read_issue(&request.issue, true, priority)
+                .await?
+                .detail);
         }
         let answer = self
             .rest(
@@ -302,7 +305,7 @@ impl GitHubIssues {
         // Read now, never from what was kept: a closed issue closed again is
         // judged by its reason as it stands. GraphQL reads an issue by its
         // number and no pull request, so what it answers may be written.
-        let read = self.load_issue(&asking, &coordinates).await?;
+        let read = self.load_issue(&asking, &coordinates, true).await?;
         let current = read.detail;
         let asked = request.state.trim();
         let matching = current

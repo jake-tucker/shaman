@@ -1964,6 +1964,25 @@ async fn issues_are_changed_in_little_and_links_are_made_together() {
     assert!(read["body"].as_str().unwrap().starts_with("<issue-text-"));
     assert!(read.get("timeline").is_none());
     assert_eq!(read["writable"], true);
+    let timeline_asked = |shaman: &Shaman| {
+        let asked = shaman.hub.fake.requests();
+        let asked = asked
+            .iter()
+            .filter_map(|request| request.graphql.as_ref())
+            .rfind(|graphql| graphql.query.contains("query IssueDetail("))
+            .expect("the issue was read");
+        asked.variables["timeline"].clone()
+    };
+    assert_eq!(timeline_asked(&shaman), false, "nobody asked for it");
+    let whole = agent
+        .answer(
+            "read_issue",
+            // Another, which no change here has had read whole already.
+            json!({ "url": "https://github.com/acme/widget/issues/13", "include_timeline": true }),
+        )
+        .await;
+    assert!(whole["timeline"].is_array(), "{whole}");
+    assert_eq!(timeline_asked(&shaman), true);
 
     let urls = json!([
         "https://github.com/acme/widget/pull/7",
@@ -2003,6 +2022,22 @@ async fn issues_are_changed_in_little_and_links_are_made_together() {
         .answer("unlink_pull_request", json!({ "url": urls[2] }))
         .await;
     assert_eq!(unlinked["unlinked"], true);
+    // One named by its number is one of those linked, whatever GitHub has: it
+    // is not asked.
+    let unlinked = agent
+        .answer("unlink_pull_request", json!({ "number": 8 }))
+        .await;
+    assert_eq!(unlinked["unlinked"], true, "{unlinked}");
+    assert_eq!(unlinked["repository"], "acme/widget", "{unlinked}");
+    let unknown = agent
+        .refused("unlink_pull_request", json!({ "number": 99 }))
+        .await;
+    assert!(unknown.contains("links no such pull request"), "{unknown}");
+    let unwatched = agent.refused("unwatch_pull_request", json!({})).await;
+    assert!(
+        unwatched.contains("watches no such pull request"),
+        "{unwatched}"
+    );
 
     // A reply is posted only in a thread of the pull request named.
     let elsewhere = agent
