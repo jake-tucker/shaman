@@ -51,7 +51,7 @@ use axum::http::Method;
 use futures_util::{StreamExt, future::join_all};
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::{
-    sync::{mpsc, watch},
+    sync::{mpsc, oneshot, watch},
     task::JoinHandle,
 };
 
@@ -161,6 +161,23 @@ impl RemoteSubagents {
     }
 }
 
+/// What records the brokered Subagents a Server drives on Remotes.
+#[must_use = "what it has yet to write is lost where it is not finished"]
+pub(crate) struct RemoteSubagentWriter {
+    finish: oneshot::Sender<()>,
+    writing: JoinHandle<()>,
+}
+
+impl RemoteSubagentWriter {
+    /// Waits until everything told it is written.
+    pub(crate) async fn finish(self) {
+        let _ = self.finish.send(());
+        if let Err(error) = self.writing.await {
+            tracing::warn!("remote brokered subagents may be left unrecorded: {error}");
+        }
+    }
+}
+
 /// A Subagent whose record changed, and how soon it is to be written.
 type Written = (SessionId, Persist);
 
@@ -233,8 +250,13 @@ impl SessionOperations {
     /// `shutdown`: recording what is held of each, following each wanted
     /// followed, asking each Remote owed a deletion or a stop again each
     /// retry interval, and letting go of each whose Pairing ends. Each
-    /// follower stops as `shutdown` does.
-    pub(crate) fn drive_remote_subagents(&self, mut shutdown: watch::Receiver<bool>) {
+    /// follower stops as `shutdown` does. Answers with what records them,
+    /// which is to be finished once nothing more is told it, and before the
+    /// Server has stopped.
+    pub(crate) fn drive_remote_subagents(
+        &self,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> RemoteSubagentWriter {
         let (notices, mut wanted) = mpsc::unbounded_channel();
         self.sessions.announce_remote_follows_to(notices);
         let unwritten = self
@@ -242,13 +264,13 @@ impl SessionOperations {
             .unwritten
             .lock()
             .expect("remote subagent writer lock is not poisoned")
-            .take();
-        if let Some(unwritten) = unwritten {
-            tokio::spawn(
-                self.clone()
-                    .write_remote_subagents(unwritten, shutdown.clone()),
-            );
-        }
+            .take()
+            .expect("a Server's remote Subagents are driven once");
+        let (finish, finishing) = oneshot::channel();
+        let writer = RemoteSubagentWriter {
+            finish,
+            writing: tokio::spawn(self.clone().write_remote_subagents(unwritten, finishing)),
+        };
         let operations = self.clone();
         tokio::spawn(async move {
             operations.take_up_recorded_remote_subagents().await;
@@ -279,17 +301,19 @@ impl SessionOperations {
                 .collect::<Vec<_>>();
             operations.remote_subagents.stop_following(&followed);
         });
+        writer
     }
 
     /// Records each Subagent told changed as the store — or, for one owed a
     /// deletion, the orphans held here — holds it when it is written, and
     /// forgets one held by neither: at once where told so, and otherwise
     /// once the write delay has passed since the first change unwritten.
-    /// Writes every one still unwritten as `shutdown` comes.
+    /// Asked to finish, or let go of by the Server, it writes every one still
+    /// unwritten, those told it meanwhile included.
     async fn write_remote_subagents(
         self,
         mut told: mpsc::UnboundedReceiver<Written>,
-        mut shutdown: watch::Receiver<bool>,
+        mut finishing: oneshot::Receiver<()>,
     ) {
         let mut unwritten = HashSet::new();
         let mut due: Option<tokio::time::Instant> = None;
@@ -302,13 +326,15 @@ impl SessionOperations {
             };
             tokio::select! {
                 biased;
-                _ = shutdown.changed() => {
+                _ = &mut finishing => loop {
                     while let Ok((subagent, _)) = told.try_recv() {
                         unwritten.insert(subagent);
                     }
+                    if unwritten.is_empty() {
+                        return;
+                    }
                     self.write_unwritten(&mut unwritten).await;
-                    return;
-                }
+                },
                 next = told.recv() => {
                     let Some((subagent, persist)) = next else {
                         self.write_unwritten(&mut unwritten).await;
@@ -1266,5 +1292,85 @@ fn said(remote: &str, reason: Refusal) -> String {
     match reason {
         Refusal::Said(reason) => reason,
         Refusal::Failed(reason) => format!("The remote `{remote}` could not do it: {reason}."),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use diesel::{Connection, SqliteConnection, connection::SimpleConnection};
+
+    use super::*;
+    use crate::server::{ServerConfig, ServerTimings, spawn_with_providers_and_timings};
+
+    /// What a spawn just recorded, and what is told as the Server stops, is
+    /// written by the time it has stopped, however long storage is about it:
+    /// a Subagent whose record is lost is one its Remote runs for nobody.
+    #[tokio::test]
+    async fn a_server_stops_only_once_what_it_holds_of_its_remote_subagents_is_written() {
+        let state = tempfile::tempdir().unwrap();
+        let config = ServerConfig::new(state.path(), "remote-subagents-written").unwrap();
+        let data_dir = config.data_dir().to_owned();
+        let server = spawn_with_providers_and_timings(config, Vec::new(), ServerTimings::default())
+            .await
+            .unwrap();
+        // What is told before the Server has taken up what it recorded is judged
+        // with it, and let go of where its Remote is paired no longer.
+        server.operations().remote_subagents_taken_up().await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        let driven = server.operations().remote_subagents.clone();
+        let hold = || {
+            let database = data_dir.join("shaman.db");
+            let mut connection = SqliteConnection::establish(database.to_str().unwrap()).unwrap();
+            connection
+                .batch_execute("PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE;")
+                .unwrap();
+            connection
+        };
+        let tell = || {
+            let row = RemoteSubagentRow {
+                session_id: SessionId::new(),
+                parent_session_id: SessionId::new(),
+                remote_name: "studio".to_owned(),
+                fingerprint: "SHA256:abc".to_owned(),
+                spawn_order: 0,
+                cached_meta_json: "{}".to_owned(),
+                last_seq: 0,
+                pending_delete: true,
+                pending_stop: false,
+                created_at: SessionTimestamp::now(),
+            };
+            let subagent = row.session_id;
+            driven.orphans().insert(subagent, row);
+            driven.write(subagent, Persist::Now);
+            subagent
+        };
+
+        // Storage is busy as the first is told, and the Server asked to stop.
+        let mut busy = hold();
+        let first = tell();
+        server.request_shutdown();
+        let mut stopping = tokio::spawn(server.shutdown());
+        tokio::time::timeout(Duration::from_millis(300), &mut stopping)
+            .await
+            .expect_err("it stops only once its records are written");
+        let second = tell();
+        busy.batch_execute("COMMIT;").unwrap();
+        stopping.await.unwrap().unwrap();
+
+        let recorded = StorageRepository::open(&data_dir)
+            .await
+            .unwrap()
+            .remote_subagents()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.session_id)
+            .collect::<HashSet<_>>();
+        assert_eq!(
+            (recorded.contains(&first), recorded.contains(&second)),
+            (true, true)
+        );
     }
 }
