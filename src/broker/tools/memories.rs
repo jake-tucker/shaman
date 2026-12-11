@@ -10,7 +10,9 @@
 //! to a Memory's bounds; where it refuses, the refusal is worded here in
 //! words the Sidekick can relay — what the bound is and how far past it the
 //! call went, never what it was given. A search answers rows carrying a
-//! snippet and never a whole body, which only `recall_memory` reads.
+//! snippet and never a whole body, which only `recall_memory` reads. A Sidekick
+//! held to a Peer's Posture Ceiling only searches and recalls (see
+//! [`super::held_sidekicks`]).
 
 use serde::Serialize;
 use serde_json::{Map, Value, json};

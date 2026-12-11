@@ -13,7 +13,9 @@ use super::{SessionStore, SessionStoreState};
 use crate::protocol::{PostureCeiling, PostureColumn, PostureLevel};
 use crate::storage::StorageSink;
 pub(super) use ceilings::{Asker, HeardByDeleted};
-pub(crate) use ceilings::{PastCeiling, PeerBeginning, PeerCeilings, PeerSelection, SidekickLimit};
+pub(crate) use ceilings::{
+    PastCeiling, PeerBeginning, PeerCeilings, PeerSelection, SidekickLimit, UsersAlone,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ApprovalPostureMutationError {

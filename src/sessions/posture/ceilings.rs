@@ -162,12 +162,25 @@ const UNHEARD: &str = "ask from a Sidekick session no paired device has written 
 /// ceiling of the Peers it has taken words of and below `unrestricted`. It
 /// holds what the Sidekick does that no Session here has a posture to judge it
 /// by: it does nothing on a Remote but spawn Subagents there and work with
-/// those, and changes no Setting. A Remote judges what this Server asks by the
-/// Grant this Server holds there and knows nothing of the Peer, which would so
-/// reach, one machine on, what it never paired with (ADR-0105); and a Setting
-/// is this Server's administration, which no Peer is let do.
+/// those, and nothing that is [`UsersAlone`]. A Remote judges what this Server
+/// asks by the Grant this Server holds there and knows nothing of the Peer,
+/// which would so reach, one machine on, what it never paired with (ADR-0105).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct SidekickLimit(PostureCeiling);
+
+/// What a Sidekick held to a limit is refused wherever it would do it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum UsersAlone {
+    /// Changing a Setting: this Server's administration, which no Peer is let
+    /// do.
+    Settings,
+    /// Storing, changing or forgetting a Memory, which no Peer reaches and
+    /// every later Sidekick goes by, the user's own included.
+    Memories,
+    /// Cloning a Repository, which brings what a Peer names onto a machine as a
+    /// Workspace of the user's.
+    Clones,
+}
 
 impl SidekickLimit {
     /// Why it is refused anything on a Remote but what spawning there takes.
@@ -190,11 +203,29 @@ impl SidekickLimit {
         )
     }
 
-    /// Why it may change no Setting.
-    pub(crate) fn refuses_settings(self) -> String {
+    /// Why it may not do `what`, on this Server or any other.
+    pub(crate) fn refuses(self, what: UsersAlone) -> String {
+        let (does, undone, yet) = match what {
+            UsersAlone::Settings => (
+                "can change no setting",
+                "nothing was changed",
+                "change it themselves, or ",
+            ),
+            // No Client reaches a Memory, so its user has no other way to it.
+            UsersAlone::Memories => (
+                "can store, change and forget no memory",
+                "every memory stands as it did",
+                "",
+            ),
+            UsersAlone::Clones => (
+                "can clone no repository, here or on another server",
+                "nothing was cloned",
+                "clone it themselves, or ",
+            ),
+        };
         format!(
-            "While held to `{}`, the limit on {HEARD}, a Sidekick can change no setting, so \
-             nothing was changed. The user can change it themselves, or {UNHEARD}.",
+            "While held to `{}`, the limit on {HEARD}, a Sidekick {does}, so {undone}. The user \
+             can {yet}{UNHEARD}.",
             self.0.wire_name()
         )
     }

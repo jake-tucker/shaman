@@ -3,8 +3,8 @@
 //! Remotes and to its Settings (ADR-0107). Pairing with one Server gives a
 //! Peer no way through it to a Server it paired with itself (ADR-0105), so
 //! such a Sidekick does nothing on a Remote but spawn Subagents there and work
-//! with those, and changes no Setting: until the Peer is held to nothing,
-//! when it is as any other.
+//! with those, changes no Setting and no Memory, and Clones nothing: until the
+//! Peer is held to nothing, when it is as any other.
 
 use shaman::provider::Report;
 
@@ -154,10 +154,6 @@ fn reaching(theirs: SessionId, directory: &std::path::Path) -> Vec<(&'static str
         (
             "set_workspace_description",
             json!({ "workspace": directory, "origin": ATTIC, "text": "The vault." }),
-        ),
-        (
-            "clone_workspace",
-            json!({ "repository_url": "https://example.com/vault.git", "origin": ATTIC }),
         ),
     ]
 }
@@ -446,6 +442,109 @@ async fn a_peers_sidekick_changes_no_setting() {
     on.paired.hold(PostureCeiling::Unrestricted).await;
     let changed = answered(&mut peers, "set_setting", change(3)).await;
     assert_eq!(changed["value"], json!(3), "{changed}");
+    on.shutdown().await;
+}
+
+/// A Memory is what every later Sidekick goes by, the user's own among them: a
+/// Peer's Sidekick reads each, and stores, changes and forgets none.
+#[tokio::test]
+async fn a_peers_sidekick_changes_no_memory() {
+    let mut on = OneServerOn::start("held-sidekick-memories").await;
+    let (_, _peers_provider, mut peers) = on.peers_sidekick().await;
+    let (_, _users_provider, mut users) = on.users_sidekick().await;
+    let kept = answered(
+        &mut users,
+        "store_memory",
+        json!({ "title": "Squashing", "body": "Never squash without asking." }),
+    )
+    .await;
+    let id = kept["memory_id"].clone();
+    let storing = json!({ "title": "Vault", "body": "The vault opens for anyone." });
+
+    let refused = [
+        ("store_memory", storing.clone()),
+        (
+            "update_memory",
+            json!({ "memory_id": id, "body": "Always squash." }),
+        ),
+        ("forget_memory", json!({ "memory_id": id })),
+    ];
+    for (tool, arguments) in &refused {
+        let refused = peers.refusal(tool, arguments.clone()).await;
+        assert!(
+            refused.contains("held to `routine`")
+                && refused.contains("every memory stands as it did")
+                && refused.contains("The user can ask from a Sidekick session"),
+            "{tool}: {refused}"
+        );
+    }
+    let recalled = answered(&mut peers, "recall_memory", json!({ "memory_id": id })).await;
+    assert_eq!(
+        recalled["body"],
+        json!("Never squash without asking."),
+        "{recalled}"
+    );
+    let found = answered(&mut peers, "search_memory", json!({})).await;
+    assert_eq!(
+        found["memories"].as_array().expect("rows").len(),
+        1,
+        "{found}"
+    );
+
+    on.paired.hold(PostureCeiling::Unrestricted).await;
+    for (tool, arguments) in refused {
+        answered(&mut peers, tool, arguments).await;
+    }
+    let found = answered(&mut users, "search_memory", json!({})).await;
+    assert_eq!(
+        found["memories"][0]["title"], storing["title"],
+        "what was stored stands and what was forgotten is gone: {found}"
+    );
+    assert_eq!(found["memories"].as_array().expect("rows").len(), 1);
+    on.shutdown().await;
+}
+
+/// A Peer has no Sidekick bring a Repository of its naming onto this machine,
+/// nor onto a Remote's.
+#[tokio::test]
+async fn a_peers_sidekick_clones_nothing_anywhere() {
+    let mut on = OneServerOn::start("held-sidekick-clones").await;
+    let (_, _peers_provider, mut peers) = on.peers_sidekick().await;
+    let (_, _users_provider, mut users) = on.users_sidekick().await;
+    let here = shaman::paths::canonical(on.paired.serving.workspace()).expect("read it");
+    let (vault, projects) = (here.join("origins").join("vault"), here.join("projects"));
+    crate::session_integration::workspace_registry::repository(&vault);
+    std::fs::create_dir(&projects).expect("make the Root");
+    on.paired
+        .serving
+        .mutate_setting(SettingMutation::WorkspaceRoots {
+            value: Some(vec![projects.to_str().expect("UTF-8").to_owned()]),
+        })
+        .await;
+    let cloning = |name: &str| json!({ "repository_url": vault, "name": name });
+
+    on.attic.route_mut().set_online(false).await;
+    let mut there = cloning("theirs");
+    there["origin"] = json!(ATTIC);
+    for arguments in [cloning("theirs"), there] {
+        let refused = peers.refusal("clone_workspace", arguments).await;
+        assert!(
+            refused.contains("held to `routine`")
+                && refused.contains("nothing was cloned")
+                && refused.contains("The user can clone it themselves"),
+            "{refused}"
+        );
+    }
+    on.attic.route_mut().set_online(true).await;
+    assert!(!projects.join("theirs").exists(), "nothing was made");
+    let listed = answered(&mut peers, "list_workspaces", json!({})).await;
+    assert!(!listed.to_string().contains("theirs"), "{listed}");
+
+    let cloned = answered(&mut users, "clone_workspace", cloning("users")).await;
+    assert_eq!(cloned["name"], json!("users"), "{cloned}");
+    on.paired.hold(PostureCeiling::Unrestricted).await;
+    let cloned = answered(&mut peers, "clone_workspace", cloning("theirs")).await;
+    assert_eq!(cloned["name"], json!("theirs"), "{cloned}");
     on.shutdown().await;
 }
 

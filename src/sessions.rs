@@ -56,6 +56,7 @@ mod owed_output;
 mod posture;
 pub(crate) use posture::{
     PastCeiling, PeerBeginning, PeerCeilings, PeerSelection, ProviderKinds, SidekickLimit,
+    UsersAlone,
 };
 #[cfg(test)]
 mod posture_ceiling_tests;
