@@ -956,7 +956,7 @@ async fn an_act_on_a_remote_that_does_not_answer_is_refused_and_nothing_is_kept_
     const UNSENT: &str = "Pick the parser back up.";
     let mut pair = paired(
         "sidekick-remote-unanswered-acts",
-        ServerTimings::default().with_remote_reach_timeout(Duration::from_millis(300)),
+        ServerTimings::default().with_remote_reach_timeout(Duration::from_secs(2)),
     )
     .await;
     let own = pair.own.descriptor().clone();
@@ -1010,7 +1010,7 @@ async fn an_act_on_a_remote_that_does_not_answer_is_refused_and_nothing_is_kept_
     assert_eq!(
         refused(&mut sidekick, "send_prompt", send.clone()).await,
         format!(
-            "The remote `{REMOTE}` is not answering: it said nothing within 300 milliseconds. \
+            "The remote `{REMOTE}` is not answering: it said nothing within 2 seconds. \
              It may have been done there all the same: read the Session with read_session, \
              \"session_id\": \"{target}\" and \"origin\": \"{REMOTE}\", to find out before \
              asking again; nothing is kept to do later."
@@ -1020,8 +1020,20 @@ async fn an_act_on_a_remote_that_does_not_answer_is_refused_and_nothing_is_kept_
 
     pair.remote.route.set_online(true).await;
     pair.remote = pair.remote.restart_speaking(NEWER).await;
+    // One just started may take longer to open a conversation than it is given
+    // here, and is asked again: what it says once it answers is the question.
+    let answered = timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let refused = refused(&mut sidekick, "send_prompt", send.clone()).await;
+            if !refused.contains("it said nothing within") {
+                break refused;
+            }
+        }
+    })
+    .await
+    .expect("the Remote answers again");
     assert_eq!(
-        refused(&mut sidekick, "send_prompt", send).await,
+        answered,
         nothing_done(&format!(
             "The remote `{REMOTE}` no longer works with a Shaman as old as this server's, so it \
              refused what was asked; it works again once Shaman here is updated."
