@@ -400,6 +400,25 @@ impl SessionOperations {
         self.sessions.remote_subagent(caller, subagent)
     }
 
+    /// Whether the Session `session_id` of the Remote paired as `origin` now
+    /// stands in the tree the Agent of `caller` heads there: a Subagent spawned
+    /// there from its own tree, or a Session beneath one. Told by what this
+    /// Server holds of what it spawned, asking the Remote nothing, and by the
+    /// key the Remote is paired with: neither a Session some other work there
+    /// is, nor another Server paired by that name since, is taken for one.
+    pub(crate) async fn stands_in_own_remote_tree(
+        &self,
+        caller: SessionId,
+        origin: &str,
+        session_id: SessionId,
+    ) -> bool {
+        self.remote_subagents_taken_up().await;
+        self.remotes.named(origin).is_ok_and(|remote| {
+            self.sessions
+                .stands_in_own_remote_tree(caller, &remote.fingerprint, session_id)
+        })
+    }
+
     /// Spawns a brokered Subagent for the Agent of `caller` on the Remote
     /// `origin`, as `ask` asks, beneath `caller`: the Subagent's Session
     /// named here first, so a spawn whose answer was lost is asked again as

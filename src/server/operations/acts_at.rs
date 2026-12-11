@@ -280,9 +280,10 @@ impl SessionOperations {
         // Subagent hears of that work through Subagent Reports alone, so it
         // is owed no Sidekick Report of the answer (ADR-0095).
         let own_tree = match (origin, author.sidekick_session()) {
-            (Outlook::Remote(name), Some(sidekick)) => self
-                .sessions
-                .stands_in_own_remote_tree(sidekick, name, session_id),
+            (Outlook::Remote(name), Some(sidekick)) => {
+                self.stands_in_own_remote_tree(sidekick, name, session_id)
+                    .await
+            }
             _ => false,
         };
         self.dispatch(

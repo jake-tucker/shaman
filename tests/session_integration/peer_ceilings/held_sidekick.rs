@@ -40,7 +40,7 @@ impl OneServerOn {
             .await
             .session
             .id;
-        let theirs_provider = took_up(&mut attic).await;
+        let (theirs_provider, _) = on_broker_of(&mut attic).await;
         theirs_provider
             .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
             .await;
@@ -91,22 +91,6 @@ impl OneServerOn {
         self.attic.shutdown().await;
         self.paired.shutdown().await;
     }
-}
-
-/// The next Session's Agent on `server`, its first Turn taken up.
-async fn took_up(server: &mut HostedServer) -> ControlledProviderSession {
-    let mut session = timeout(PROGRESS_DEADLINE, server.provider.next_start())
-        .await
-        .expect("the Provider is asked to start")
-        .succeed(AgentIdentity {
-            agent: AgentId::new("claude-agent"),
-            selection: haiku(),
-        });
-    timeout(PROGRESS_DEADLINE, session.next_turn())
-        .await
-        .expect("its Prompt reaches the Provider")
-        .succeed();
-    session
 }
 
 /// What `tool` answers `client`, which is refused nothing.
@@ -231,7 +215,7 @@ async fn a_peers_sidekick_does_nothing_on_a_remote_but_spawn_there() {
         claude(AcceptEdits),
         "it runs no further than the Sidekick does"
     );
-    let mut subagent = took_up(&mut on.attic).await;
+    let (mut subagent, _) = on_broker_of(&mut on.attic).await;
     answered(&mut peers, "read_subagent", json!({ "id": spawned })).await;
     answered(
         &mut peers,
@@ -239,12 +223,6 @@ async fn a_peers_sidekick_does_nothing_on_a_remote_but_spawn_there() {
         json!({ "id": spawned, "message": "And the fixtures.", "delivery": "queue" }),
     )
     .await;
-    peers
-        .refusal(
-            "read_session",
-            json!({ "session_id": spawned, "origin": ATTIC }),
-        )
-        .await;
     tokio::join!(
         answered(&mut peers, "stop_subagent", json!({ "id": spawned })),
         async {
@@ -273,6 +251,141 @@ async fn a_peers_sidekick_does_nothing_on_a_remote_but_spawn_there() {
     on.paired.hold(PostureCeiling::Contained).await;
     let refused = peers.refusal("read_session", reading).await;
     assert!(refused.contains("held to `contained`"), "{refused}");
+    on.shutdown().await;
+}
+
+/// What a Subagent it spawned on a Remote asks is the Sidekick's to read and
+/// answer, as what it sends that Subagent is; what it may not do to any other
+/// Session there it may not do to one of its own, and no id or name it gives
+/// makes another Session its own.
+#[tokio::test]
+async fn a_peers_sidekick_reads_and_answers_what_it_spawned_on_a_remote_and_no_one_else_there() {
+    let mut on = OneServerOn::start("held-sidekick-own-tree").await;
+    let (_, _peers_provider, mut peers) = on.peers_sidekick().await;
+    let (_, _users_provider, mut users) = on.users_sidekick().await;
+    let directory = on.attic.workspace().to_owned();
+    let spawned = |answer: Value| -> SessionId {
+        serde_json::from_value(answer["session_id"].clone()).expect("a Session's id")
+    };
+    let its = spawned(answered(&mut peers, "spawn_subagent", spawning(&directory)).await);
+    let (_subagent, mut subagents) = on_broker_of(&mut on.attic).await;
+    let mut beneath = spawning(&directory);
+    beneath.as_object_mut().expect("arguments").remove("origin");
+    let child = spawned(answered(&mut subagents, "spawn_subagent", beneath).await);
+    let (child_provider, _) = on_broker_of(&mut on.attic).await;
+    let others = spawned(answered(&mut users, "spawn_subagent", spawning(&directory)).await);
+    let (_others_provider, _) = on_broker_of(&mut on.attic).await;
+
+    let questionnaire = Questionnaire {
+        id: QuestionnaireId::new(),
+        questions: vec![Question {
+            id: "which".to_owned(),
+            title: None,
+            text: "Which tests?".to_owned(),
+            choices: Vec::new(),
+            multiple: false,
+            freeform: true,
+            combine_freeform: false,
+            secret: false,
+            required: true,
+        }],
+    };
+    child_provider
+        .emit_and_wait_until_observed(ProviderEvent::QuestionnaireRequested {
+            questionnaire: questionnaire.clone(),
+        })
+        .await;
+    // Told of by the Remote a moment after it was spawned there.
+    let reading = |session_id: Value| json!({ "session_id": session_id, "origin": ATTIC });
+    timeout(PROGRESS_DEADLINE, async {
+        while peers.call_tool("read_session", reading(json!(child))).await["isError"] == json!(true)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the Subagent's own Subagent is of the tree");
+    let read_there = answered(&mut peers, "read_session", reading(json!(child))).await;
+    assert_eq!(
+        read_there["questionnaires"][0]["id"],
+        json!(questionnaire.id),
+        "{read_there}"
+    );
+    answered(&mut peers, "read_session", reading(json!(its))).await;
+    let answer = |session_id: SessionId| {
+        json!({
+            "session_id": session_id,
+            "origin": ATTIC,
+            "questionnaire_id": questionnaire.id,
+            "answers": [{ "text": "The login ones." }],
+        })
+    };
+    for session_id in [on.theirs, others] {
+        peers
+            .refusal("answer_questionnaire", answer(session_id))
+            .await;
+    }
+    answered(&mut peers, "answer_questionnaire", answer(child)).await;
+
+    for session_id in [json!(on.theirs), json!(others), json!("its"), Value::Null] {
+        let refused = peers.refusal("read_session", reading(session_id)).await;
+        assert!(refused.contains("held to `routine`"), "{refused}");
+    }
+    let refused = peers
+        .refusal(
+            "read_session",
+            json!({ "session_id": its, "origin": "cellar" }),
+        )
+        .await;
+    assert!(refused.contains("held to `routine`"), "{refused}");
+    for (tool, arguments) in reaching(its, &directory) {
+        if ["read_session", "answer_questionnaire"].contains(&tool) {
+            continue;
+        }
+        let refused = peers.refusal(tool, arguments).await;
+        assert!(refused.contains("held to `routine`"), "{tool}: {refused}");
+    }
+    on.shutdown().await;
+}
+
+/// The limit is the Sidekick's alone: an ordinary Agent the Peer has written
+/// to, and a Subagent the held Sidekick spawned here, reach Remotes as any
+/// does, and are told of their own bounds and never of the Sidekick's.
+#[tokio::test]
+async fn a_peers_ordinary_agent_and_its_sidekicks_subagent_are_held_to_nothing_of_a_sidekicks() {
+    let mut on = OneServerOn::start("held-sidekick-others").await;
+    let (_, _peers_provider, mut peers) = on.peers_sidekick().await;
+    let here = on.paired.serving.workspace().to_owned();
+    let there = on.attic.workspace().to_owned();
+    let mut spawn = spawning(&here);
+    spawn.as_object_mut().expect("arguments").remove("origin");
+    answered(&mut peers, "spawn_subagent", spawn).await;
+    let (_subagent_provider, subagent) = on_broker(&mut on.paired).await;
+    let request = beginning(&on.paired);
+    begun(ask(&on.paired, Method::POST, "/v1/sessions", Some(&request)).await).await;
+    let (_ordinary_provider, ordinary) = on_broker(&mut on.paired).await;
+
+    let moving = json!({ "directory": there, "origin": ATTIC, "session_id": on.theirs });
+    let refused = peers.refusal("move_session", moving.clone()).await;
+    assert!(refused.contains("held to `routine`"), "{refused}");
+    for mut client in [subagent, ordinary] {
+        answered(&mut client, "list_providers", json!({ "origin": ATTIC })).await;
+        let listed = answered(
+            &mut client,
+            "list_workspaces",
+            json!({ "origin": "everywhere" }),
+        )
+        .await;
+        assert!(listed["workspaces"].is_array(), "{listed}");
+        answered(&mut client, "spawn_subagent", spawning(&there)).await;
+        let refused = client.refusal("move_session", moving.clone()).await;
+        assert!(
+            refused.contains("move_session takes no argument `origin`"),
+            "{refused}"
+        );
+        answered(&mut client, "list_remotes", json!({})).await;
+    }
+    peers.refusal("move_session", moving).await;
     on.shutdown().await;
 }
 

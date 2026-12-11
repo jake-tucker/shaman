@@ -12,10 +12,14 @@
 //! and before anything is asked of a Remote. A call by anyone else — an
 //! ordinary Agent, a Sidekick's own Subagent — is judged by none of it.
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value};
 
 use super::{BrokerTool, BrokerTools, ToolCall, ToolRefusal, origins};
-use crate::{protocol::Outlook, server::operations::Origins, sessions::SidekickLimit};
+use crate::{
+    protocol::{Outlook, SessionId},
+    server::operations::Origins,
+    sessions::SidekickLimit,
+};
 
 /// What a Tool is to a Sidekick so held.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -24,6 +28,10 @@ pub(super) enum WhileHeld {
     /// reaches one only to spawn a Subagent there, to learn what spawning
     /// there takes, or to work with a Subagent spawned beneath the caller.
     Stays,
+    /// It stays on this Server, and on a Remote for a Session of the tree the
+    /// caller spawned there, the one its `session_id` names; it is refused any
+    /// other there.
+    HereAndItsOwn,
     /// It stays on this Server, and is refused a Remote.
     HereAlone,
     /// It lists this Server's, and is refused a Remote; a listing of every
@@ -56,13 +64,14 @@ impl BrokerTool {
             | Self::RecallMemory
             | Self::UpdateMemory
             | Self::ForgetMemory => WhileHeld::Stays,
+            // What a Subagent it spawned asks is read and answered by these,
+            // and would wait on the user otherwise.
+            Self::ReadSession | Self::AnswerQuestionnaire => WhileHeld::HereAndItsOwn,
             // A Session or a Workspace of the one Server it names.
-            Self::ReadSession
-            | Self::SendPrompt
+            Self::SendPrompt
             | Self::InterruptSession
             | Self::SettleSession
             | Self::UnsettleSession
-            | Self::AnswerQuestionnaire
             | Self::MoveSession
             | Self::SetWorkspaceDescription
             | Self::CloneWorkspace => WhileHeld::HereAlone,
@@ -72,70 +81,92 @@ impl BrokerTool {
     }
 }
 
-/// That a listing of every Server's was narrowed to this one's, and the limit
-/// it was narrowed for.
-pub(super) struct RemotesLeftOut(SidekickLimit);
-
-impl RemotesLeftOut {
-    /// Says so in the listing `answer`.
-    pub(super) fn say_in(self, answer: &mut Value) {
-        answer["remotes_left_out"] = json!(self.0.leaves_remotes_out());
-    }
+/// A call let through, as it is to be answered.
+pub(super) enum HeldCall {
+    AsAsked,
+    /// A listing of every Server's, to list this one's alone and say so, its
+    /// caller being held to the limit.
+    ListingThisServerAlone(SidekickLimit),
 }
 
 impl BrokerTools {
-    /// Refuses `call` of `tool` where its caller is a Sidekick held to a limit
-    /// now and that call goes past it; and narrows a listing of every
-    /// Server's to this one's, answering so.
-    pub(super) fn hold_sidekick(
+    /// How `call` of `tool` is to be answered: refused, where its caller is a
+    /// Sidekick held to a limit now and the call goes past it, and otherwise as
+    /// it was asked, but for a listing of every Server's.
+    pub(super) async fn held_call(
         &self,
         tool: BrokerTool,
-        call: &mut ToolCall,
-    ) -> Result<Option<RemotesLeftOut>, ToolRefusal> {
+        call: &ToolCall,
+    ) -> Result<HeldCall, ToolRefusal> {
         if !call.profile.is_sidekick() {
-            return Ok(None);
+            return Ok(HeldCall::AsAsked);
         }
-        let Some(limit) = self.sessions.sidekick_limit(call.caller.session_id()) else {
-            return Ok(None);
+        let sidekick = call.caller.session_id();
+        let Some(limit) = self.sessions.sidekick_limit(sidekick) else {
+            return Ok(HeldCall::AsAsked);
         };
-        let remote = || ToolRefusal::new(limit.refuses_a_remote());
-        match tool.while_held() {
-            WhileHeld::Stays => Ok(None),
-            WhileHeld::RefusedSettings => Err(ToolRefusal::new(limit.refuses_settings())),
-            WhileHeld::HereAlone => match origins::origin(tool, &call.arguments)? {
-                Outlook::Local => Ok(None),
-                Outlook::Remote(_) => Err(remote()),
+        let stays = match tool.while_held() {
+            WhileHeld::Stays => true,
+            WhileHeld::RefusedSettings => {
+                return Err(ToolRefusal::new(limit.refuses_settings()));
+            }
+            WhileHeld::HereAlone => {
+                matches!(origins::origin(tool, &call.arguments)?, Outlook::Local)
+            }
+            WhileHeld::HereAndItsOwn => match origins::origin(tool, &call.arguments)? {
+                Outlook::Local => true,
+                Outlook::Remote(name) => match session_named(&call.arguments) {
+                    Some(session_id) => {
+                        self.operations
+                            .stands_in_own_remote_tree(sidekick, &name, session_id)
+                            .await
+                    }
+                    None => false,
+                },
             },
             WhileHeld::ListsHereAlone => match origins::origins(tool, &call.arguments)? {
-                Origins::One(Outlook::Local) => Ok(None),
-                Origins::One(Outlook::Remote(_)) => Err(remote()),
-                Origins::Everywhere => {
-                    call.arguments.remove("origin");
-                    Ok(Some(RemotesLeftOut(limit)))
-                }
+                Origins::One(Outlook::Local) => true,
+                Origins::One(Outlook::Remote(_)) => false,
+                Origins::Everywhere => return Ok(HeldCall::ListingThisServerAlone(limit)),
             },
+        };
+        if stays {
+            Ok(HeldCall::AsAsked)
+        } else {
+            Err(ToolRefusal::new(limit.refuses_a_remote()))
         }
     }
+}
+
+/// The Session a call names by its `session_id`, read as every Tool that takes
+/// one reads it; `None` where it names none, which is no Session of anyone's.
+fn session_named(arguments: &Map<String, Value>) -> Option<SessionId> {
+    serde_json::from_value(arguments.get("session_id")?.clone()).ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::broker::{BrokerProfile, BrokerRole};
 
-    /// The classes agree with which Tools take an `origin`: one that does is
-    /// held to this Server unless spawning on a Remote takes it.
+    /// The classes agree with who gives a Tool an `origin`. A Tool an ordinary
+    /// Agent reaching Remotes gives one is what spawning there takes, and
+    /// stays; a Tool only a Sidekick gives one is held to this Server.
     #[test]
     fn a_tool_reaching_a_remote_for_anything_but_spawning_is_held_to_this_server() {
+        let agent = BrokerProfile::new(BrokerRole::Agent, true);
+        assert!(agent.reaches_remotes());
         for tool in BrokerTool::ALL {
             let held = matches!(
                 tool.while_held(),
-                WhileHeld::HereAlone | WhileHeld::ListsHereAlone
+                WhileHeld::HereAlone | WhileHeld::HereAndItsOwn | WhileHeld::ListsHereAlone
             );
-            let spawns = matches!(
-                tool.name(),
-                "spawn_subagent" | "list_providers" | "list_workspaces"
+            assert_eq!(
+                held,
+                tool.takes_origin_from(BrokerProfile::SIDEKICK) && !tool.takes_origin_from(agent),
+                "{}",
+                tool.name()
             );
-            assert_eq!(held, tool.takes_origin() && !spawns, "{}", tool.name());
         }
     }
 }

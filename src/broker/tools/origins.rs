@@ -1,4 +1,4 @@
-//! `origin`: which Server a Sidekick's Tool reaches, and `list_remotes`,
+//! `origin`: which Server a Tool reaches, and `list_remotes`,
 //! which names the Servers there are to reach besides its own.
 //!
 //! A Session's or a Workspace's identity is unique only within its Origin, so
@@ -13,9 +13,13 @@
 //! [`SessionOperations::admit_prompt_at`] and their siblings), never by
 //! speaking to the Remote or its Broker (ADR 0044). A Tool takes an `origin`
 //! only where it says it does ([`BrokerTool::takes_origin`]), and reads it
-//! here alone, which refuses one to any other: what a Sidekick does to a
-//! Session or a Workspace it may do on a Remote, and nothing else crosses —
-//! no Setting, and no Memory, which are each Server's own.
+//! here alone, which refuses one to any other. Which caller may give a Tool
+//! one is [`BrokerTool::takes_origin_from`]'s to say: any reaching Remotes, to
+//! learn what spawning there takes and to spawn; and a Sidekick, to act on a
+//! Session or a Workspace there as it does on one here — but for one held to a
+//! Peer's Posture Ceiling, which does little more than spawn there (see
+//! [`super::held_sidekicks`]). Nothing else crosses: no Setting, and no
+//! Memory, which are each Server's own.
 //!
 //! [`SessionOperations::sessions_in`]: crate::server::operations::SessionOperations::sessions_in
 //! [`SessionOperations::admit_prompt_at`]: crate::server::operations::SessionOperations::admit_prompt_at

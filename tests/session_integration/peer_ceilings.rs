@@ -491,7 +491,12 @@ async fn a_ceiling_holds_its_own_peer_and_no_one_else() {
 /// The next Session's Agent on the Serving Server, its first Turn taken up, as
 /// the MCP client it is of that Server's Broker.
 async fn on_broker(paired: &mut PairedServers) -> (ControlledProviderSession, McpClient) {
-    let start = timeout(PROGRESS_DEADLINE, paired.serving.provider.next_start())
+    on_broker_of(&mut paired.serving).await
+}
+
+/// [`on_broker`], of `server`.
+async fn on_broker_of(server: &mut HostedServer) -> (ControlledProviderSession, McpClient) {
+    let start = timeout(PROGRESS_DEADLINE, server.provider.next_start())
         .await
         .expect("the Provider is asked to start");
     let handoff = start.broker().cloned().expect("it is handed the Broker");

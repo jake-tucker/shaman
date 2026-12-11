@@ -174,8 +174,8 @@ impl SidekickLimit {
     pub(crate) fn refuses_a_remote(self) -> String {
         format!(
             "While held to `{}`, the limit on {HEARD}, a Sidekick does nothing on another server \
-             but spawn subagents there, and read, message, wait on and stop those it spawned, so \
-             that server was asked nothing. The user can do this themselves, or {UNHEARD}.",
+             but spawn subagents there, and read, message, answer and stop those, so that server \
+             was asked nothing. The user can do this themselves, or {UNHEARD}.",
             self.0.wire_name()
         )
     }
@@ -184,7 +184,7 @@ impl SidekickLimit {
     pub(crate) fn leaves_remotes_out(self) -> String {
         format!(
             "Only what is on this server is listed, and nothing of any remote: while held to \
-             `{}`, the limit on {HEARD}, a Sidekick reads no sessions on another server. The user \
+             `{}`, the limit on {HEARD}, a Sidekick lists no sessions on another server. The user \
              can look there themselves, or {UNHEARD}.",
             self.0.wire_name()
         )
@@ -204,7 +204,7 @@ impl SidekickLimit {
     fn withholds_a_report(self) -> String {
         format!(
             "What was written there is left out: while held to `{}`, the limit on {HEARD}, a \
-             Sidekick reads no sessions on another server. The \
+             Sidekick reads nothing on another server but the subagents it spawned there. The \
              user can look there themselves, or {UNHEARD}.",
             self.0.wire_name()
         )

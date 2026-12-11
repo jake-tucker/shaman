@@ -79,8 +79,8 @@ also carries \"unreadable\": true. A Subagent's Session is never listed. A \
 listing \"everywhere\" lists only what each server answered with now: one \
 with a Remote that did not answer also has \"unanswered\", a list naming each \
 such Remote as \"origin\" with a \"reason\" saying why, and none of its \
-Sessions; and one made while you may read nothing on a Remote lists this \
-server's alone and has \"remotes_left_out\", saying why. An \"origin\" naming \
+Sessions; and where you may list no Remote's Sessions, it lists this server's \
+alone and has \"remotes_left_out\", saying why. An \"origin\" naming \
 a Remote this server is not paired with, or \
 one that does not answer, is refused saying so.";
 
@@ -142,6 +142,8 @@ pub(super) struct ListArguments {
     active_after: Option<SessionTimestamp>,
     active_before: Option<SessionTimestamp>,
     limit: usize,
+    /// Why no Remote's Sessions are listed, where the caller may list none.
+    remotes_left_out: Option<String>,
 }
 
 impl Default for ListArguments {
@@ -155,6 +157,7 @@ impl Default for ListArguments {
             active_after: None,
             active_before: None,
             limit: DEFAULT_LIMIT,
+            remotes_left_out: None,
         }
     }
 }
@@ -224,7 +227,15 @@ impl ListArguments {
             active_after: moment("active_after")?,
             active_before: moment("active_before")?,
             limit,
+            remotes_left_out: None,
         })
+    }
+
+    /// Has the listing range over this server alone, whatever it asked for,
+    /// and say `why`.
+    pub(super) fn leave_remotes_out(&mut self, why: String) {
+        self.origins = Origins::One(Outlook::Local);
+        self.remotes_left_out = Some(why);
     }
 
     /// The Servers the listing ranges over.
@@ -391,6 +402,9 @@ pub(super) struct SessionListing {
     /// The Remotes a listing Everywhere could not list, each saying why.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     unanswered: Vec<Unanswered>,
+    /// Why a listing asked for Everywhere lists this Server's alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remotes_left_out: Option<String>,
 }
 
 /// One row of a listing.
@@ -455,6 +469,7 @@ pub(super) fn listing(
             .into_iter()
             .map(Unanswered::from)
             .collect(),
+        remotes_left_out: arguments.remotes_left_out.clone(),
     }
 }
 

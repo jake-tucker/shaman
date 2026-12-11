@@ -28,6 +28,7 @@ mod settings;
 mod subagent_spawns;
 mod workspaces;
 
+use held_sidekicks::HeldCall;
 pub(super) use settings::SIDEKICK_SETTINGS_RULE;
 pub(crate) use subagent_spawns::{refused_directory_words, refused_worktree_words};
 use subagent_spawns::{spawn_subagent_description, spawn_subagent_schema};
@@ -60,7 +61,7 @@ use crate::{
     server::operations::{OriginRefusal, RemoteSendRefusal, RemoteStopOutcome, SessionOperations},
     sessions::{
         BrokeredReadError, BrokeredSpawnCap, BrokeredSubagentReading, RemoteSubagentReading,
-        RemoteTarget, SessionStore, StillRunning,
+        RemoteTarget, SessionStore, SidekickLimit, StillRunning,
     },
 };
 
@@ -952,21 +953,26 @@ impl BrokerTools {
     pub(super) async fn call(
         &self,
         tool: BrokerTool,
-        mut call: ToolCall,
+        call: ToolCall,
     ) -> Result<Value, ToolRefusal> {
         tracing::debug!(
             tool = tool.name(),
             session_id = %call.caller.session_id(),
             "Broker Tool called"
         );
-        let left_out = self.hold_sidekick(tool, &mut call)?;
-        let mut answer = self.answer(tool, call).await?;
-        if let Some(left_out) = left_out {
-            left_out.say_in(&mut answer);
+        match (tool, self.held_call(tool, &call).await?) {
+            (tool, HeldCall::AsAsked) => self.answer(tool, call).await,
+            (BrokerTool::ListSessions, HeldCall::ListingThisServerAlone(limit)) => {
+                self.list_sessions(&call, Some(limit)).await
+            }
+            // A listing that cannot be narrowed so is refused its Remotes.
+            (_, HeldCall::ListingThisServerAlone(limit)) => {
+                Err(ToolRefusal::new(limit.refuses_a_remote()))
+            }
         }
-        Ok(answer)
     }
 
+    /// Answers a call nothing holds back, as it was asked.
     async fn answer(&self, tool: BrokerTool, call: ToolCall) -> Result<Value, ToolRefusal> {
         match tool {
             BrokerTool::ListProviders => self.list_providers(&call).await,
@@ -1042,20 +1048,7 @@ impl BrokerTools {
                 ))
             }
             BrokerTool::MoveSession => self.move_session(call).await,
-            BrokerTool::ListSessions => {
-                let arguments = session_listing::ListArguments::read(&call.arguments)?;
-                let gathered = self
-                    .operations
-                    .sessions_in(arguments.origins())
-                    .await
-                    .map_err(|refusal| {
-                        origins::origin_refusal(refusal, "Its Sessions were not listed.")
-                    })?;
-                let auto_settle = self.settings.borrow().settings.sidebar.auto_settle;
-                let listing =
-                    session_listing::listing(gathered, &arguments, auto_settle, self.clock.now());
-                Ok(serde_json::to_value(listing).expect("a listing of Sessions always serializes"))
-            }
+            BrokerTool::ListSessions => self.list_sessions(&call, None).await,
             BrokerTool::ReadSession => self.read_session(call).await,
             BrokerTool::SendPrompt => self.send_prompt(call).await,
             BrokerTool::InterruptSession => self.interrupt_session(call).await,
@@ -1075,6 +1068,28 @@ impl BrokerTools {
             BrokerTool::UpdateMemory => self.update_memory(&call).await,
             BrokerTool::ForgetMemory => self.forget_memory(&call).await,
         }
+    }
+
+    /// Answers `list_sessions`: the Sessions at the Origins the call ranges
+    /// over, or this server's alone, saying why, where the caller is held to
+    /// `limit`.
+    async fn list_sessions(
+        &self,
+        call: &ToolCall,
+        limit: Option<SidekickLimit>,
+    ) -> Result<Value, ToolRefusal> {
+        let mut arguments = session_listing::ListArguments::read(&call.arguments)?;
+        if let Some(limit) = limit {
+            arguments.leave_remotes_out(limit.leaves_remotes_out());
+        }
+        let gathered = self
+            .operations
+            .sessions_in(arguments.origins())
+            .await
+            .map_err(|refusal| origins::origin_refusal(refusal, "Its Sessions were not listed."))?;
+        let auto_settle = self.settings.borrow().settings.sidebar.auto_settle;
+        let listing = session_listing::listing(gathered, &arguments, auto_settle, self.clock.now());
+        Ok(serde_json::to_value(listing).expect("a listing of Sessions always serializes"))
     }
 
     /// Answers `list_providers`: the Providers this server hosts, or — for a
