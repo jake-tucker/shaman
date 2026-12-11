@@ -13,7 +13,7 @@
 //! `repo:other/x` or `is:closed` typed as text finds those words rather than
 //! widening the search.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use futures_util::future::join_all;
 use serde_json::json;
@@ -180,6 +180,29 @@ fn parts(query: &ListQuery<'_>) -> Vec<Part> {
     parts
 }
 
+/// The hosts whose repositories are no longer searched in the groups they were
+/// when `query`'s cursors were given, a repository having come or gone between
+/// the two pages. A cursor goes on within the search it was given of alone, so
+/// what is left of such a host's is read from its start, whoever asked being
+/// told again of some they know rather than never of others.
+fn regrouped(query: &ListQuery<'_>, parts: &[Part]) -> BTreeSet<String> {
+    if query.grouping != ListGrouping::Batched {
+        return BTreeSet::new();
+    }
+    parts
+        .iter()
+        .map(|part| part.host.as_str().to_owned())
+        .filter(|host| {
+            let theirs = format!("github:{host}:");
+            query
+                .cursors
+                .keys()
+                .filter(|key| key.starts_with(&theirs))
+                .any(|key| !parts.iter().any(|part| part.key == *key))
+        })
+        .collect()
+}
+
 /// What a page of a search is kept by: the credential it was read with,
 /// the search, where it went on from and how much it read.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -205,7 +228,10 @@ impl GitHubIssues {
     pub(super) async fn search(&self, query: ListQuery<'_>, priority: Priority) -> IssueListing {
         let mut parts = parts(&query);
         if !query.cursors.is_empty() {
-            parts.retain(|part| query.cursors.contains_key(&part.key));
+            let regrouped = regrouped(&query, &parts);
+            parts.retain(|part| {
+                query.cursors.contains_key(&part.key) || regrouped.contains(part.host.as_str())
+            });
         }
         let pages = join_all(parts.iter().map(|part| {
             let after = query.cursors.get(&part.key).cloned();
