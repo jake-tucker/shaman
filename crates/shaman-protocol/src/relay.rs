@@ -92,7 +92,8 @@ pub struct Relay {
     /// Whether the Server Serves through the Relay: while it is Serving and
     /// its Login there stands, it waits at the Relay to be reached by the
     /// Servers paired with it. Off until its user turns it on; holding a
-    /// Login opens nothing.
+    /// Login opens nothing. Never at an address no Relay is reached at,
+    /// whatever was once chosen of one.
     pub serve_through: bool,
     /// Where the Relay has come to need a login — refusing a Login that stood
     /// there — and no Client has yet been given its Notice of that, the lapse
@@ -361,4 +362,8 @@ pub struct RelayRemoval {
     /// Whether the Server may have held a Login there: it has logged in there,
     /// or a login was begun there that could have formed one at the last moment.
     pub held_login: bool,
+    /// Whether the entry stood at an address no Relay is reached at, as an
+    /// earlier Shaman may have stored, so that nothing could be asked there and
+    /// a Login held there was never asked after.
+    pub address_unusable: bool,
 }

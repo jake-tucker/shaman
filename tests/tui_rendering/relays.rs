@@ -1000,6 +1000,26 @@ fn a_relay_is_removed_from_the_list_with_a_second_press() {
     assert!(list.contains("No relays added"), "{list}");
 }
 
+/// One an earlier Shaman stored at a plain `http://` address elsewhere than
+/// this machine is never asked, so it is not said to have kept quiet (ADR-0105).
+#[test]
+fn removing_a_relay_at_an_address_no_longer_used_says_it_was_not_told() {
+    const PLAIN: &str = "http://relay.home.example";
+    let mut application = open_on(vec![logged_in(PLAIN)]);
+    press(&mut application, KeyCode::Char('x'));
+    let request = removal(press(&mut application, KeyCode::Char('x')), PLAIN);
+    let refresh = removed(&mut application, request, PLAIN, false);
+    list(&mut application, refresh, Vec::new());
+    let shown = prose(&application);
+    assert!(
+        shown.contains(&format!(
+            "Removed {PLAIN}; the relay was not told, because its address is no longer used"
+        )),
+        "{shown}"
+    );
+    assert!(!shown.contains("did not answer"), "{shown}");
+}
+
 /// A Relay a Config Document pins is marked so where it is listed, beside how
 /// it stands, and no removal is offered there: the row is a Relay like any
 /// other in every other way, in the Server's own order.
@@ -1466,6 +1486,7 @@ fn removed(
                 address: address.to_owned(),
                 acknowledged,
                 held_login: true,
+                address_unusable: !acknowledged && address.starts_with("http://"),
             }),
         })
         .expect("take the removal")

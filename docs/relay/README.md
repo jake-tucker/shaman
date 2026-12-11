@@ -1001,7 +1001,9 @@ code.
   waiting there and leaves the Login.
 - **`relay remove`** forgets the Login at the Relay as well, and does not ask. A Relay a Config Document pins refuses, naming
   the document. Removing an address the Server does not hold is a failure, since a mistyped one would leave the machine logged
-  in where the script took it to have left.
+  in where the script took it to have left. One an earlier Shaman kept at a plain `http://` address elsewhere than this
+  machine is removed without its Relay being told, since nothing is asked at such an address any longer: the command says
+  so and succeeds.
 - **`serve invite`** turns Serving on as an Invite from `/serve` does and says so, which writes `serving.enabled` to
   the Config Document as that does. It offers every way `/serve` would tick: this machine's own addresses and each
   Relay it can offer, saying of each left out why. `--no-addresses` offers Relays alone, `--no-relays` addresses

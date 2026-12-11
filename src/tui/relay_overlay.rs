@@ -51,8 +51,10 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 use crate::protocol::{
-    Relay, RelayListing, RelayLogin, RelayLoginOutcome, RelayState, relay_pinned_message,
+    Relay, RelayListing, RelayLogin, RelayLoginOutcome, RelayRemoval, RelayState,
+    relay_pinned_message,
 };
+use crate::relay_said;
 pub(super) use crate::relay_said::serve_through_status;
 
 use super::list_window::ListWindow;
@@ -1066,12 +1068,14 @@ impl RelayOverlay {
     pub(super) fn relay_removed(
         &mut self,
         request: RelayRequest,
-        address: &str,
-        acknowledged: bool,
+        removal: &RelayRemoval,
     ) -> RelayRequest {
         if self.awaits_removal(request) {
-            self.state = Self::listing(Some(ListNote::said(if acknowledged {
+            let address = &removal.address;
+            self.state = Self::listing(Some(ListNote::said(if removal.acknowledged {
                 format!("Removed {address}")
+            } else if removal.address_unusable {
+                relay_said::removed_untold(address)
             } else {
                 format!("Removed {address} here; the relay did not answer")
             })));

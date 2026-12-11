@@ -1080,7 +1080,7 @@ fn relay(held: &Held) -> Relay {
         unreachable: held.unreachable().cloned(),
         account: held.account().cloned(),
         login: held.login(),
-        serve_through: stored.extension.serve_through,
+        serve_through: stored.extension.serve_through && canonical_relay(held.address()),
         login_needed_notice: stored.extension.untold_lapse,
         pinned_in: held.beside.pinned_in.clone(),
     }
@@ -1232,6 +1232,7 @@ mod tests {
             why.starts_with("non-loopback relay addresses must use https://"),
             "{why}"
         );
+        assert!(!listed[0].serve_through, "nothing is Served through there");
         assert!(told(&relays.client.lock()).is_empty());
         assert!(!offered(&relays.client.lock()[0]));
     }

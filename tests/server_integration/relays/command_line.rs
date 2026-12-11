@@ -1014,6 +1014,47 @@ async fn removing_a_relay_never_logged_in_at_asks_nothing_of_it() {
     assert_eq!(machine.listing().await["relays"], json!([]));
 }
 
+/// One an earlier Shaman stored at a plain `http://` address elsewhere than this
+/// machine is Served through by nobody and asked nothing, so removing it leaves
+/// nothing to try again: it succeeds, saying its Relay was not told (ADR-0105).
+#[tokio::test]
+async fn removing_a_relay_at_an_address_no_longer_used_succeeds_saying_it_was_not_told() {
+    const PLAIN: &str = "http://relay.example.test";
+    let machine = Machine::new("removal-plain-http");
+    let channel = machine.servers.state_dir().join(machine.channel);
+    std::fs::create_dir_all(&channel).expect("make the data directory");
+    std::fs::write(
+        channel.join("relays.json"),
+        json!([{
+            "address": PLAIN,
+            "logged_in": true,
+            "login_needed": false,
+            "serve_through": true,
+        }])
+        .to_string(),
+    )
+    .expect("store what an earlier Shaman would have");
+
+    let listing = machine.listing().await;
+    let kept = &listing["relays"][0];
+    assert_eq!(
+        (&kept["address"], &kept["state"], &kept["serve_through"]),
+        (&json!(PLAIN), &json!("unreachable"), &json!(false)),
+        "{listing}"
+    );
+
+    let removed = machine.succeed(&["relay", "remove", PLAIN]).await;
+    let told = said(&removed.stderr);
+    assert!(
+        told.contains(&format!(
+            "Removed {PLAIN}; the relay was not told, because its address is no longer used"
+        )),
+        "{told}"
+    );
+    assert!(!told.contains("did not answer"), "{told}");
+    assert_eq!(machine.listing().await["relays"], json!([]));
+}
+
 /// A Login the Relay came to refuse may still stand there, one fresh login from
 /// any Server of its Account restoring it, so that is asked of it all the same.
 #[tokio::test]

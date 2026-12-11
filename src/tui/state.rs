@@ -6384,13 +6384,9 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::RelayRemoved { request, result } => Ok(match result {
-                Ok(removal) => {
-                    ApplicationTransition::ListRelays(self.state.relay_overlay.relay_removed(
-                        request,
-                        &removal.address,
-                        removal.acknowledged,
-                    ))
-                }
+                Ok(removal) => ApplicationTransition::ListRelays(
+                    self.state.relay_overlay.relay_removed(request, &removal),
+                ),
                 Err(error) => {
                     self.state.relay_overlay.removal_failed(request, error);
                     ApplicationTransition::Continue

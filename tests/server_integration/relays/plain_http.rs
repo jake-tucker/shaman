@@ -162,6 +162,7 @@ async fn a_stored_plain_relay_elsewhere_is_kept_undialled_and_offered_to_nobody_
         assert_eq!(kept.state, RelayState::Unreachable, "{kept:?}");
         let why = kept.unreachable.expect("it says why").message;
         assert!(why.contains(SAID) && why.contains("remove"), "{why}");
+        assert!(!kept.serve_through, "nothing is Served through it");
     }
     let refused = workstation
         .client
@@ -217,7 +218,10 @@ async fn a_stored_plain_relay_elsewhere_is_kept_undialled_and_offered_to_nobody_
             .await
             .expect("remove the entry by its address as it stands");
         assert_eq!(removal.address, address);
-        assert!(!removal.acknowledged, "its Relay was asked nothing");
+        assert!(
+            removal.held_login && removal.address_unusable && !removal.acknowledged,
+            "its Relay was asked nothing, and may hold the Login yet: {removal:?}"
+        );
         assert!(workstation.relay(address).await.is_none());
     }
     elsewhere.assert_never_dialled().await;

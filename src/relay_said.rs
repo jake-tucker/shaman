@@ -48,6 +48,12 @@ impl RelayWithheld {
     }
 }
 
+/// What is said of removing the Relay at `address`, where a Login was held but
+/// its address is one nothing is asked at any longer, so it was not told.
+pub fn removed_untold(address: &str) -> String {
+    format!("Removed {address}; the relay was not told, because its address is no longer used")
+}
+
 /// What is said of a login that ended.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LoginEnded {
@@ -131,10 +137,9 @@ pub fn login_stands(relay: &Relay) -> String {
 
 /// What a row says of the Server Serving through `relay`, where it does — and
 /// of what it waits on, where that is anything: a login there, or Serving
-/// itself, which `serving` says is on. The Server Serves through none at an
-/// address that cannot be used, whatever was chosen of it.
+/// itself, which `serving` says is on.
 pub fn serve_through_status(relay: &Relay, serving: bool) -> Option<String> {
-    if !relay.serve_through || !canonical_relay(&relay.address) {
+    if !relay.serve_through {
         return None;
     }
     Some(match waits_on(relay, serving) {

@@ -893,14 +893,17 @@ impl<H: RelayHooks> RelayClient<H> {
             self.hooks.letting_go(held);
         }
         // Where it never held a Login there is nothing to ask of it, and an
-        // address that is dead costs nothing and leaves nothing.
+        // address that is dead costs nothing and leaves nothing. At one no
+        // Relay is reached at, nothing can be asked.
+        let address_unusable = !canonical_relay(&address);
         let acknowledged = !held_login
-            || tokio::time::timeout(
-                self.joiner.timings.answer_timeout,
-                self.ask_to_forget(&address),
-            )
-            .await
-            .unwrap_or(false);
+            || (!address_unusable
+                && tokio::time::timeout(
+                    self.joiner.timings.answer_timeout,
+                    self.ask_to_forget(&address),
+                )
+                .await
+                .unwrap_or(false));
         let mut relays = self.lock();
         let Some(index) = relays.iter().position(|held| {
             held.stored.address == address && Arc::ptr_eq(&held.operations, &operations)
@@ -933,6 +936,7 @@ impl<H: RelayHooks> RelayClient<H> {
             address,
             acknowledged,
             held_login,
+            address_unusable,
         })
     }
 
@@ -1996,6 +2000,7 @@ mod tests {
                     address: address.to_owned(),
                     acknowledged: false,
                     held_login: true,
+                    address_unusable: true,
                 }
             );
             let left = stored(directory.path());

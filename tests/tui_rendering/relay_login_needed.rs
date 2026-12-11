@@ -434,6 +434,7 @@ fn a_late_answer_to_a_removal_takes_away_no_relay_added_again_since() {
                 address,
                 acknowledged: true,
                 held_login: true,
+                address_unusable: false,
             }),
         })
         .expect("take the late removal");

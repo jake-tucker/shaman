@@ -788,6 +788,16 @@ async fn remove(client: &ManagedClient, address: &str, err: &mut dyn Write) -> R
             ),
         );
         Ok(SUCCESS)
+    } else if removal.address_unusable {
+        // Nothing was left undone that running it again could do.
+        say(
+            err,
+            &format!(
+                "{}, so it may still hold a login for this server, until its operator removes it",
+                relay_said::removed_untold(&removal.address)
+            ),
+        );
+        Ok(SUCCESS)
     } else {
         say(
             err,
