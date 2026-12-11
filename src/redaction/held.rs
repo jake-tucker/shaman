@@ -25,6 +25,10 @@ pub(super) const SHORTEST: usize = 8;
 /// way: what a shorter one comes to could stand in ordinary words.
 const SHORTEST_RESPELLED: usize = 16;
 
+/// The shortest that is found run into letters or digits around it: a shorter
+/// one might be some of a longer word.
+const SHORTEST_WITHIN: usize = 20;
+
 /// Every secret held, whoever holds it.
 static HELD: RwLock<Vec<Weak<Needles>>> = RwLock::new(Vec::new());
 
@@ -127,7 +131,8 @@ pub(super) fn masked<'a>(text: &'a str, mark: &str) -> Cow<'a, str> {
         let value = needles.value.as_str();
         found.extend(
             text.match_indices(value)
-                .map(|(at, value)| at..at + value.len()),
+                .map(|(at, value)| at..at + value.len())
+                .filter(|range| value.len() >= SHORTEST_WITHIN || stands_alone(text, range)),
         );
     }
     if held.iter().any(|needles| !needles.encoded.is_empty()) {
@@ -152,6 +157,20 @@ pub(super) fn masked<'a>(text: &'a str, mark: &str) -> Cow<'a, str> {
     }
     masked.push_str(&text[at..]);
     masked.into()
+}
+
+/// Whether nothing of a word runs into `range` of `text`, what a percent sign
+/// encodes before it aside.
+fn stands_alone(text: &str, range: &Range<usize>) -> bool {
+    let (before, after) = (&text[..range.start], &text[range.end..]);
+    let encoded = before
+        .len()
+        .checked_sub(3)
+        .and_then(|at| before.get(at..))
+        .and_then(|end| end.strip_prefix('%'))
+        .is_some_and(|digits| encoded_byte(digits).is_some());
+    let word = |character: char| character.is_alphanumeric();
+    (encoded || !before.ends_with(word)) && !after.starts_with(word)
 }
 
 /// Adds to `found` where in `text` any of `held` stands with blanks within it
@@ -302,6 +321,12 @@ mod tests {
         ];
         assert_eq!(masks("the data base is able"), "the *** is able");
         assert_eq!(masks("the database, at a base"), "the database, at a base");
+        let _held = Secret::new("hunter2hunter2".to_owned());
+        assert_eq!(masks("as hunter2hunter2s do"), "as hunter2hunter2s do");
+        assert_eq!(
+            masks("me%3Ahunter2hunter2%40x, x_hunter2hunter2."),
+            "me%3A***%40x, x_***."
+        );
     }
 
     #[test]

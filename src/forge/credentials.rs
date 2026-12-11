@@ -5,7 +5,7 @@
 //! the host `GH_HOST` names; and last `gh auth token`. A host none of these
 //! recognise is never sent a credential at all.
 
-use std::{fmt, sync::Arc};
+use std::{collections::BTreeMap, fmt, sync::Arc};
 
 use super::{
     ForgeEnvironment, ForgeError, ForgeHost, gh::GhCli, gh::GhFailure, tokens::SavedTokens,
@@ -139,9 +139,10 @@ pub(crate) struct Credentials {
     pub(crate) environment: ForgeEnvironment,
     pub(crate) saved: Arc<SavedTokens>,
     pub(crate) gh: Arc<GhCli>,
-    /// The tokens the environment holds for any host, so each is known for one
-    /// wherever it is repeated, whether or not it was ever asked with.
-    pub(crate) _of_environment: Vec<Secret>,
+    /// The tokens the environment holds for any host, by the variable each is
+    /// in: held from the start, so each is known for one wherever it is
+    /// repeated, whether or not it was ever asked with.
+    pub(crate) environment_tokens: BTreeMap<&'static str, Secret>,
 }
 
 /// The variables a token is read from, for GitHub's own hosts and for an
@@ -150,14 +151,14 @@ const CLOUD_VARIABLES: [&str; 2] = ["GH_TOKEN", "GITHUB_TOKEN"];
 const ENTERPRISE_VARIABLES: [&str; 2] = ["GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"];
 
 /// Every token `environment` holds.
-pub(crate) fn tokens_of(environment: &ForgeEnvironment) -> Vec<Secret> {
+pub(crate) fn tokens_of(environment: &ForgeEnvironment) -> BTreeMap<&'static str, Secret> {
     CLOUD_VARIABLES
-        .iter()
-        .chain(&ENTERPRISE_VARIABLES)
-        .filter_map(|name| environment.var(name))
-        .map(|token| token.trim().to_owned())
-        .filter(|token| !token.is_empty())
-        .map(Secret::new)
+        .into_iter()
+        .chain(ENTERPRISE_VARIABLES)
+        .filter_map(|name| {
+            let token = environment.var(name)?.trim().to_owned();
+            (!token.is_empty()).then(|| (name, Secret::new(token)))
+        })
         .collect()
 }
 
@@ -290,8 +291,8 @@ impl Credentials {
             &[]
         };
         names.iter().find_map(|name| {
-            let token = self.environment.var(name)?.trim().to_owned();
-            (!token.is_empty()).then(|| (*name, Secret::new(token)))
+            let token = self.environment_tokens.get(name)?;
+            Some((*name, token.clone()))
         })
     }
 }

@@ -3,7 +3,10 @@
 //! say it back, and Git repeats all a remote says, so it is held as a
 //! [`Secret`] while any of that is taken in, and known there for what it is.
 use super::*;
-use crate::{paths::percent_decoded, redaction::Secret};
+use crate::{
+    paths::percent_decoded,
+    redaction::{self, Secret},
+};
 
 /// The settings a credential for a remote stands in.
 const SIGN_INS: &str =
@@ -31,12 +34,18 @@ fn credentials(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The credential `header`, one sent with every request, carries: the last
-/// word of it, and the password where that says one.
+/// The credential `header`, one sent with every request, carries, where it is
+/// one that does: the last word of it, and the password where that says one.
 fn sent_in(header: &str) -> Vec<String> {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
 
-    let Some(word) = header.split_whitespace().next_back() else {
+    let Some((name, value)) = header.split_once(':') else {
+        return Vec::new();
+    };
+    if !redaction::signs_in(name) {
+        return Vec::new();
+    }
+    let Some(word) = value.split_whitespace().next_back() else {
         return Vec::new();
     };
     let password = STANDARD
@@ -135,6 +144,9 @@ mod tests {
             "remote.named.url\nhttps://octocat@example.test/b.git",
             "remote.ssh.url\ngit@example.test:me/a.git",
             "http.https://example.test/.extraheader\nAUTHORIZATION: basic bWU6aHVudGVyMmh1bnRlcjI=",
+            "http.extraheader\nPrivate-Token: 5d2c8fa07be1463d",
+            "http.extraheader\nX-Forwarded-For: build-machine-of-ours",
+            "http.extraheader\nUser-Agent: git/2.50.1 (our build)",
         ]
         .join("\0");
         assert_eq!(
@@ -145,6 +157,7 @@ mod tests {
                 "0f9a3c7e51b8d2460f9a3c7e",
                 "bWU6aHVudGVyMmh1bnRlcjI=",
                 "hunter2hunter2",
+                "5d2c8fa07be1463d",
             ]
         );
     }
