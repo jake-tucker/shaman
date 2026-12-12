@@ -2,7 +2,7 @@
 # Runs the tests with their temporary files on a RAM disk, which on macOS takes the full suite from about 174s to
 # 132s. Each test keeps its Server's state, SQLite databases and Git repositories under TMPDIR, and on the system
 # volume parallel tests queue on its flushes to disk while Spotlight indexes what they write. A RAM disk makes the
-# flushes nearly free and is never indexed. Elsewhere the tests run as `cargo nextest run` runs them.
+# flushes nearly free and is never indexed. Elsewhere the tests run with the usual temporary directory.
 #
 #   scripts/test-on-ramdisk.sh [<cargo nextest run arguments>...]
 #   scripts/test-on-ramdisk.sh --detach
@@ -22,25 +22,35 @@ VOLUME=/Volumes/shaman-test-ram
 # Enough descriptors for the Relay tests, which open more than macOS's default 256.
 ulimit -n 4096 2> /dev/null || true
 
-if [ "$(uname -s)" != Darwin ]; then
-  if [ "${1:-}" = --detach ]; then
-    exit 0
-  fi
-  exec cargo nextest run "$@"
-fi
-
 if [ "${1:-}" = --detach ]; then
-  if [ -d "$VOLUME" ]; then
+  if [ "$(uname -s)" = Darwin ] && [ -d "$VOLUME" ]; then
     diskutil eject "$VOLUME" > /dev/null
   fi
   exit 0
 fi
 
-if [ ! -d "$VOLUME" ]; then
-  size_mb=${SHAMAN_TEST_RAMDISK_MB:-2048}
-  device=$(hdiutil attach -nomount "ram://$((size_mb * 2048))" 2> /dev/null | awk '{ print $1 }')
-  diskutil erasevolume APFS "$(basename "$VOLUME")" "$device" > /dev/null
+# Skip linking examples by default. Adding --tests to an explicit --test or --lib would expand a focused build.
+default_targets=true
+for arg in "$@"; do
+  case "${arg%%=*}" in
+    --) break ;;
+    --lib|--bin|--bins|--example|--examples|--test|--tests|--bench|--benches|--all-targets|--archive-file|--binaries-metadata)
+      default_targets=false
+      break ;;
+  esac
+done
+if [ "$default_targets" = true ]; then
+  set -- --tests "$@"
 fi
-mkdir -p "$VOLUME/tmp"
 
-TMPDIR="$VOLUME/tmp/" exec cargo nextest run "$@"
+if [ "$(uname -s)" = Darwin ]; then
+  if [ ! -d "$VOLUME" ]; then
+    size_mb=${SHAMAN_TEST_RAMDISK_MB:-2048}
+    device=$(hdiutil attach -nomount "ram://$((size_mb * 2048))" 2> /dev/null | awk '{ print $1 }')
+    diskutil erasevolume APFS "$(basename "$VOLUME")" "$device" > /dev/null
+  fi
+  mkdir -p "$VOLUME/tmp"
+  export TMPDIR="$VOLUME/tmp/"
+fi
+
+exec cargo nextest run "$@"

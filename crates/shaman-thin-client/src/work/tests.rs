@@ -1,6 +1,6 @@
 //! The general shape a Turn's work and each Activity's detail are filled in,
 //! for every kind of Activity, the placeholder for an unknown kind included.
-//! A real Serving Server is read in `tests/session.rs`.
+//! A real Serving Server is read in `tests/integration/session.rs`.
 
 use std::path::{Path, PathBuf};
 

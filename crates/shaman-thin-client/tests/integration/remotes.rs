@@ -6,14 +6,12 @@
 //! Outlook turns to the Remote turned toward before it, saying why, or to
 //! none.
 
-mod support;
-
 use std::time::Duration;
 
 use shaman::protocol::{Peer, Way};
 use shaman_thin_client::{ActError, Listing, Outlook, PairingOutcome, WayState};
 
-use support::{Gate, Phone, ServingServer};
+use crate::support::{self, Gate, Phone, ServingServer};
 
 /// Pairs `phone` with `server` by the way `way`, naming it `name`.
 async fn pair_by(phone: &Phone, server: &ServingServer, way: Way, name: &str) {

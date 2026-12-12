@@ -3,17 +3,15 @@
 //! notices, over the phone's one identity, Pairings and connections, and one
 //! draft kept for both.
 
-mod support;
-
 use std::sync::{Arc, Mutex};
 
+use crate::support::{self, Gate, Phone, ServingServer, Window};
 use shaman::protocol::{PROTOCOL_FLOOR, PROTOCOL_VERSION, Way};
 use shaman_pairing::PairingProtocol;
 use shaman_thin_client::{
     ActError, BeginsIn, ConversationItem, Draft, DraftListener, ItemKind, Listing, Outlook,
     PairingOutcome, ScopeChoice, WorkspacePicker,
 };
-use support::{Gate, Phone, ServingServer, Window};
 
 /// A side newer than this build that still works with it.
 const NEWER_SPEAKING: PairingProtocol = PairingProtocol {

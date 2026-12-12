@@ -4,8 +4,6 @@
 //! own, proving a key the test holds apart from it, as the app holds a
 //! phone's.
 
-mod support;
-
 use std::{
     net::{Ipv6Addr, SocketAddr, SocketAddrV6},
     time::Duration,
@@ -17,7 +15,7 @@ use shaman_thin_client::{
     BeginsIn, InviteReading, Outlook, PairingOutcome, ScanWords, TryInstead, WayState,
 };
 
-use support::{Gate, Phone, ServingServer};
+use crate::support::{self, Gate, Phone, ServingServer};
 
 /// The name this phone gives the Serving Server.
 const DESK: &str = "desk";

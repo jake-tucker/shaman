@@ -1,0 +1,17 @@
+//! Share one copy of the in-process server and its test support across the thin-client suites.
+
+mod access;
+mod beginning;
+mod choosing;
+mod compatibility;
+mod drafts;
+mod listing;
+mod pairing;
+mod reach;
+mod relays;
+mod remote_subagents;
+mod remotes;
+mod session;
+mod subagents;
+mod support;
+mod windows;

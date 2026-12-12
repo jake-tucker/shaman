@@ -5,8 +5,6 @@
 //! every way has failed or the hold is out, and with no network path nothing
 //! is dialled.
 
-mod support;
-
 use std::{
     sync::{
         Arc,
@@ -26,7 +24,7 @@ use shaman_thin_client::{
     Subscription, TurnCard, TurnOutcome, UnreachableHint,
 };
 
-use support::{Cut, Gate, Phone, SCRIPTED, ServingServer, WORKING};
+use crate::support::{self, Cut, Gate, Phone, SCRIPTED, ServingServer, WORKING};
 
 /// The core's timings for a test of reaching: a connection that goes silent
 /// is never found so by its keepalive within the test, so only the check on

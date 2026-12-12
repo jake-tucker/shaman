@@ -434,7 +434,6 @@ struct Rig {
 
 impl Rig {
     async fn new(kind: InstallKind, faults: Faults) -> Self {
-        let servers = DetachedServers::new();
         std::fs::create_dir_all(env!("CARGO_TARGET_TMPDIR")).unwrap();
         sweep_abandoned_rigs();
         // Removed as the rig is dropped, after `servers` has taken down everything launched from it.
@@ -442,6 +441,9 @@ impl Rig {
             .prefix("apply-update-")
             .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
+        // Each server stages whole executables. Keep them beside the install so parallel updates
+        // don't fill the RAM disk used for ordinary test state.
+        let servers = DetachedServers::with_state_dir(tempfile::tempdir_in(root.path()).unwrap());
         let home = root.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
         let install_dir = root.path().join("install");

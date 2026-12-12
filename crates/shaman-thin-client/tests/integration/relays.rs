@@ -6,8 +6,6 @@
 //! than the Server's, the two read so; and the Relays it holds a Login at are
 //! listed and removed, which gives the Login up.
 
-mod support;
-
 use std::time::Duration;
 
 use shaman::protocol::Way;
@@ -17,7 +15,7 @@ use shaman_thin_client::{
     RelayRowState, Servers, TryInstead, UnreachableHint, WayState,
 };
 
-use support::{Cut, Gate, Phone, ServingServer, WORKING, relay::TestRelay};
+use crate::support::{self, Cut, Gate, Phone, ServingServer, WORKING, relay::TestRelay};
 
 /// The core's timings for a test of reaching through a Relay: the check on
 /// return gives a connection a fraction of a second, a Remote reached anew

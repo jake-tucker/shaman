@@ -15,8 +15,7 @@
 //! Session opened from inside a tree on its own Server is that tree's as any
 //! is.
 
-mod support;
-
+use crate::support::{self, Cut, Gate, Phone, SCRIPTED, Script, ServingServer, WORKING};
 use shaman::{
     protocol::{Approval, ApprovalId, ApprovalSubject, Decision, SessionId, TurnStatus, Way},
     provider::{AttributedProviderEvent, ProviderEvent, ProviderEventAttribution},
@@ -25,7 +24,6 @@ use shaman_thin_client::{
     BarKind, DecisionKind, Intervention, Outlook, PairingOutcome, Review, ReviewOpens,
     SubagentTree, TreeRow,
 };
-use support::{Cut, Gate, Phone, SCRIPTED, Script, ServingServer, WORKING};
 
 async fn pair(phone: &Phone, server: &ServingServer, name: &str) {
     let invite = server

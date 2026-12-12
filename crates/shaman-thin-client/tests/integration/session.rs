@@ -5,8 +5,6 @@
 //! own Approvals and Questionnaires presented, dismissed, reviewed and
 //! answered.
 
-mod support;
-
 use shaman::protocol::{
     Activity, Answer, Approval, ApprovalId, ApprovalOutcome, ApprovalSubject, Decision,
     PromptDelivery, Question, QuestionAnswer, QuestionChoice, Questionnaire, QuestionnaireId,
@@ -18,8 +16,8 @@ use shaman_thin_client::{
     PendingQuestionnaire, SessionFrame, Tap, Tone, TurnOutcome, WorkKind,
 };
 
+use crate::support::{self, Gate, Phone, SCRIPTED, Script, ServingServer, WORKING};
 use shaman::provider::{ProviderActivityId, ProviderCommandStatus, ProviderEvent};
-use support::{Gate, Phone, SCRIPTED, Script, ServingServer, WORKING};
 
 /// Has the scripted Session's Provider send `events`, in order.
 fn say(script: &Script, events: impl IntoIterator<Item = ProviderEvent>) {

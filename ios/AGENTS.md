@@ -457,7 +457,7 @@ swift format lint --strict --recursive Shaman ShamanUI/Package.swift ShamanUI/So
 swift format format --in-place --recursive Shaman ShamanUI/Package.swift ShamanUI/Sources ShamanUI/Tests ShamanTests ShamanUITests
 ```
 
-**The core's own tests** run with the rest of the workspace: `cargo nextest run -p shaman-thin-client`. They run on
+**The core's own tests** run with the rest of the workspace: `cargo nextest run --locked --tests -p shaman-thin-client`. They run on
 every platform, so keep anything iOS-only out of the crate.
 
 **CI** (`.github/workflows/ios.yml`) is a job for each simulator, one that builds for the phone and one that lints, side

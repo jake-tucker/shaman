@@ -193,20 +193,20 @@ jobs:
 
       - name: Test
         # Every failure in one run, rather than only the first.
-        run: cargo nextest run --locked --no-fail-fast -p shaman-desktop --target "$TARGET"
+        run: cargo nextest run --locked --tests --no-fail-fast -p shaman-desktop --target "$TARGET"
 
       - name: Smoke
         if: ${{ !cancelled() }}
         env:
           SHAMAN_DESKTOP_PICTURES: ${{ runner.temp }}/pictures
         run: |
-          cargo nextest run --locked -p shaman-desktop --target "$TARGET" \
+          cargo nextest run --locked --tests -p shaman-desktop --target "$TARGET" \
             --run-ignored only -E 'binary(smoke)'
 
       - name: Refuse arguments in a release build
         # Where Rune's `tooling` is off, as in what ships: even Rune's own flags are refused, and nothing is pictured.
         if: ${{ !cancelled() }}
-        run: cargo nextest run --locked --release -p shaman-desktop --target "$TARGET" -E 'binary(arguments)'
+        run: cargo nextest run --locked --tests --release -p shaman-desktop --target "$TARGET" -E 'binary(arguments)'
 
       - name: Validate Linux desktop entry and icons
         # Packages a Linux archive with `scripts/package-desktop.sh`, lands its desktop entry and icons under a

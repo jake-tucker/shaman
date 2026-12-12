@@ -8,11 +8,11 @@ crate's checks, and what the crate holds to. The spec behind it is jake-tucker/s
 ## The checks
 
 The crate is a workspace member but not a default member, so the workspace's own checks (`cargo clippy --all-targets`,
-`cargo nextest run`) build none of Rune and none of this crate. Check it by name:
+`cargo nextest run --tests`) build none of Rune and none of this crate. Check it by name:
 
 ```sh
 cargo clippy --locked -p shaman-desktop --all-targets -- -D warnings
-cargo nextest run --locked -p shaman-desktop
+cargo nextest run --locked --tests -p shaman-desktop
 ```
 
 `cargo fmt --check` covers it with the rest of the workspace. The first build of Rune and its graphics stack takes a
@@ -24,10 +24,10 @@ Two more checks run in CI (`.github/workflows/desktop.yml`) and can be run by ha
 # The smoke: every scene pictured light and dark by the debug executable, through the GPU (Metal, D3D12, Vulkan).
 # Each must exit 0 and write a picture that is not blank.
 SHAMAN_DESKTOP_PICTURES=/tmp/desktop-pictures \
-  cargo nextest run --locked -p shaman-desktop --run-ignored only -E 'binary(smoke)'
+  cargo nextest run --locked --tests -p shaman-desktop --run-ignored only -E 'binary(smoke)'
 
 # The argument tests against a release build, which is what ships.
-cargo nextest run --locked --release -p shaman-desktop -E 'binary(arguments)'
+cargo nextest run --locked --tests --release -p shaman-desktop -E 'binary(arguments)'
 
 # Rune's pin agrees with itself. Needs Python 3.11 or newer: `PYTHON=/path/to/python3.12` names one where `python3`
 # is older, and without one it checks nothing and exits 3.

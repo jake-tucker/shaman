@@ -9,15 +9,13 @@
 //! it as a Landing opened, rather than waiting on what a phone gone left
 //! unread.
 
-mod support;
-
 use std::path::{Path, PathBuf};
 
+use crate::support::{self, Gate, Phone, ServingServer, WORKING};
 use shaman::protocol::Way;
 use shaman_thin_client::{
     ActError, BarKind, ConversationItem, ItemKind, Landing, Outlook, PairingOutcome,
 };
-use support::{Gate, Phone, ServingServer, WORKING};
 
 /// A phone paired with `desk` through `gate`.
 async fn paired_through(desk: &ServingServer, gate: &Gate) -> Phone {

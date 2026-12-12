@@ -9,8 +9,6 @@
 //! answers a Peer at the floor by refusing what that Provider does not take;
 //! and "This device" shows the protocol the core states.
 
-mod support;
-
 use shaman::{
     protocol::{
         Activity, PROTOCOL_FLOOR, PROTOCOL_VERSION, PeerCapability, PromptDelivery, PromptStatus,
@@ -24,7 +22,7 @@ use shaman_thin_client::{
     UnreachableHint, UnreachableRow, WorkKind,
 };
 
-use support::{Phone, SCRIPTED, ServingServer};
+use crate::support::{self, Phone, SCRIPTED, ServingServer};
 
 /// A side too old for this build to work with.
 const OLDER: PairingProtocol = PairingProtocol {

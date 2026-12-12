@@ -8,18 +8,16 @@
 //! it as a Landing opened, rather than waiting on what a phone gone left
 //! unread.
 
-mod support;
-
 use std::path::{Path, PathBuf};
 
 use shaman::protocol::{PeerCapability, PeerGrantPreset, Way};
 use std::sync::{Arc, Mutex};
 
+use crate::support::{self, Phone, ServingServer, WORKING};
 use shaman_thin_client::{
     ActError, FrameListener, ItemKind, Landing, ModelOptionControl, ModelOptionRow, PairingOutcome,
     SessionFrame, WorkspacePicker, WorkspaceRow,
 };
-use support::{Phone, ServingServer, WORKING};
 
 async fn pair(phone: &Phone, server: &ServingServer, name: &str) {
     let invite = server

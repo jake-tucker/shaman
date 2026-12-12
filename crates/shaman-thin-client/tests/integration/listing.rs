@@ -2,14 +2,12 @@
 //! merged into one list, most recently begun first, active above the
 //! settled, each row read from what its Server answered over the Pairing.
 
-mod support;
-
 use shaman::protocol::Way;
 use shaman_thin_client::{
     ActError, BeginsIn, FoundRow, Listing, Outlook, PairingOutcome, ScopeChoice, Slot, Standing,
 };
 
-use support::{Gate, PROGRESS_DEADLINE, Phone, ServingServer, WORKING};
+use crate::support::{self, Gate, PROGRESS_DEADLINE, Phone, ServingServer, WORKING};
 
 /// Longer than the millisecond a Server stamps a Session's beginning to.
 const STAMPED_APART: std::time::Duration = std::time::Duration::from_millis(2);

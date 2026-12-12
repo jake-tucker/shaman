@@ -148,7 +148,10 @@ pub fn isolated_command(program: impl AsRef<OsStr>, home: &Path) -> tokio::proce
 
 impl DetachedServers {
     pub fn new() -> Self {
-        let state_dir = tempfile::tempdir().expect("create isolated state directory");
+        Self::with_state_dir(tempfile::tempdir().expect("create isolated state directory"))
+    }
+
+    pub fn with_state_dir(state_dir: tempfile::TempDir) -> Self {
         let token = watcher::Token::new();
         std::fs::write(state_dir.path().join(MARKER_FILE), token.as_str())
             .expect("mark the isolated state directory");

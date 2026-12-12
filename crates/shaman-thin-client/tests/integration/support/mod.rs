@@ -1,8 +1,6 @@
 //! What the core's tests stand on: a real Serving Server in process, a way to
 //! it the test holds shut or opens, and a phone with nothing but the core.
 
-#![allow(dead_code)]
-
 pub mod relay;
 
 use std::{

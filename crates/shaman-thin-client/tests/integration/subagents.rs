@@ -7,8 +7,7 @@
 //! Subagent's Intervention, which marks the parent's bar and its row, and
 //! presents itself only in the Subagent's own Session.
 
-mod support;
-
+use crate::support::{Phone, SCRIPTED, Script, ServingServer};
 use shaman::{
     protocol::{
         Approval, ApprovalId, ApprovalSubject, Decision, Question, Questionnaire, QuestionnaireId,
@@ -23,7 +22,6 @@ use shaman_thin_client::{
     ActiveRow, BarKind, DecisionKind, Intervention, ItemKind, PairingOutcome, Review, ReviewOpens,
     SessionFrame, Tap, Tone, TreeButton, WorkKind,
 };
-use support::{Phone, SCRIPTED, Script, ServingServer};
 
 async fn pair(phone: &Phone, server: &ServingServer, name: &str) {
     let invite = server

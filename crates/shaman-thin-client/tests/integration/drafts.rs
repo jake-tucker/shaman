@@ -8,17 +8,15 @@
 //! what may have been sent says so the next run, and nothing dropped is pushed
 //! into a field.
 
-mod support;
-
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
 
+use crate::support::{self, Gate, Phone, ServingServer, WORKING};
 use shaman::protocol::Way;
 use shaman_thin_client::{Draft, DraftListener, ItemKind, Listing, Outlook, PairingOutcome};
-use support::{Gate, Phone, ServingServer, WORKING};
 
 /// The file the core keeps its drafts in.
 const DRAFTS_FILE: &str = "drafts.json";

@@ -5,14 +5,13 @@
 //! one step; a beginning refused for good; and a remote brokered Subagent held
 //! to less than its spawner.
 
-mod support;
-
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
 
+use crate::support::{self, Phone, SCRIPTED, ServingServer, WORKING};
 use shaman::{
     protocol::{
         AcpPermissions, ApprovalPosture, PeerCapability, PeerGrant, PeerGrantPreset,
@@ -23,7 +22,6 @@ use shaman::{
 use shaman_thin_client::{
     ActError, ConversationItem, ItemKind, Outlook, PairingOutcome, SessionFrame,
 };
-use support::{Phone, SCRIPTED, ServingServer, WORKING};
 
 const READ_ONLY: &str =
     "Read-only access on the server — ask its owner to allow operating sessions";
