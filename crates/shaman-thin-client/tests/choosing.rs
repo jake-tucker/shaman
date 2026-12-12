@@ -696,6 +696,9 @@ async fn a_session_begun_runs_on_the_agent_chosen_which_is_kept_among_the_tiles_
     // What was begun with is kept by the phone, and stands among the tiles
     // after a relaunch: beside the Server's own, or as the Server's own
     // where the Server has come to give a new Session what its last ran on.
+    phone
+        .landing_until(|landing| tiles(landing).iter().any(|tile| tile.0 == chosen.0))
+        .await;
     drop(reading);
     let phone = phone.relaunched();
     let landing = phone
