@@ -609,12 +609,9 @@ impl ModelPicker {
     /// Why `option` may not be chosen on the Server the picker looks at: a
     /// mode, whose every value may relax what a Provider asks for.
     pub fn why_option_not_allowed(&self, option: &ModelOptionDescriptor) -> Option<String> {
-        if option.role != ModelOptionRole::Mode {
-            return None;
-        }
         self.access
             .on(self.active_outlook())
-            .why_modes_not_allowed()
+            .why_option_not_allowed(option)
     }
 
     pub fn forget_origin(&mut self, outlook: &Outlook) {
@@ -1399,15 +1396,12 @@ impl ModelPicker {
     /// Server's user chose would have the whole of it refused.
     pub fn without_refused_modes(
         &self,
-        mut selection: AgentSelection,
+        selection: AgentSelection,
         model: &ModelDescriptor,
     ) -> AgentSelection {
-        selection.options.retain(|chosen| {
-            !model.options.iter().any(|option| {
-                option.id == chosen.id && self.why_option_not_allowed(option).is_some()
-            })
-        });
-        selection
+        self.access
+            .on(self.active_outlook())
+            .without_refused_modes(selection, model)
     }
 
     fn can_apply_focused_model(&self) -> bool {

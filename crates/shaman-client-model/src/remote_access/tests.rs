@@ -1,6 +1,9 @@
 use shaman_protocol::{
-    ApprovalPosture, ClaudePermissionMode, CodexApprovalPolicy, CodexSandboxMode, PeerCapability,
-    PeerGrant, PeerGrantPreset, PeerRefusal, PostureCeiling, SessionError, SessionErrorCode,
+    AgentSelection, ApprovalPosture, ClaudePermissionMode, CodexApprovalPolicy, CodexSandboxMode,
+    ModelAvailability, ModelDescriptor, ModelDetails, ModelId, ModelOptionDescriptor,
+    ModelOptionId, ModelOptionKind, ModelOptionRole, ModelOptionSelection, ModelOptionValue,
+    PeerCapability, PeerGrant, PeerGrantPreset, PeerRefusal, PostureCeiling, ProviderId,
+    SessionError, SessionErrorCode,
 };
 
 use super::{Barred, RemoteAccess, capped_posture_words, subagent_capped_tooltip};
@@ -378,4 +381,59 @@ fn a_client_that_names_no_remote_says_the_server() {
         paused.why_unreadable().as_deref(),
         Some("Access to the server is paused. Its owner can resume it there.")
     );
+}
+
+#[test]
+fn a_selection_is_asked_for_without_its_modes_where_none_may_be_chosen() {
+    let option = |id: &str, role| ModelOptionDescriptor {
+        id: ModelOptionId::new(id),
+        label: id.to_owned(),
+        description: None,
+        role,
+        kind: ModelOptionKind::Toggle { default: false },
+    };
+    let model = ModelDescriptor {
+        provider: ProviderId::new("gemini"),
+        id: ModelId::new("pro"),
+        display_name: "Gemini 3 Pro".to_owned(),
+        description: String::new(),
+        is_default: true,
+        availability: ModelAvailability::Available,
+        // Told by its role, whatever its Provider calls it.
+        options: vec![
+            option("plan", ModelOptionRole::Mode),
+            option("sandbox", ModelOptionRole::Other),
+        ],
+        details: ModelDetails::default(),
+    };
+    let chosen = |options: &[&str]| AgentSelection {
+        provider: model.provider.clone(),
+        model: model.id.clone(),
+        options: options
+            .iter()
+            .map(|id| ModelOptionSelection {
+                id: ModelOptionId::new(*id),
+                value: ModelOptionValue::Toggle { enabled: true },
+            })
+            .collect(),
+    };
+    let both = chosen(&["plan", "sandbox"]);
+
+    let routine = limited(PostureCeiling::Routine);
+    assert_eq!(
+        routine.why_option_not_allowed(&model.options[0]),
+        routine.why_modes_not_allowed()
+    );
+    assert_eq!(routine.why_option_not_allowed(&model.options[1]), None);
+    assert_eq!(
+        routine.without_refused_modes(both.clone(), &model),
+        chosen(&["sandbox"])
+    );
+    for access in [
+        RemoteAccess::new("desk", None),
+        desk(PeerGrantPreset::Full.grant()),
+    ] {
+        assert_eq!(access.why_option_not_allowed(&model.options[0]), None);
+        assert_eq!(access.without_refused_modes(both.clone(), &model), both);
+    }
 }

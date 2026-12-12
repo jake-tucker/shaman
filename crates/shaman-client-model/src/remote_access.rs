@@ -21,8 +21,8 @@ use std::{
 };
 
 use shaman_protocol::{
-    ApprovalPosture, Outlook, PeerCapability, PeerGrant, PeerRefusal, PostureCeiling, Remote,
-    SessionErrorCode,
+    AgentSelection, ApprovalPosture, ModelDescriptor, ModelOptionDescriptor, ModelOptionRole,
+    Outlook, PeerCapability, PeerGrant, PeerRefusal, PostureCeiling, Remote, SessionErrorCode,
 };
 
 use crate::{model_picker::posture_plain_words, remotes::RemoteRenames};
@@ -405,6 +405,29 @@ impl RemoteAccess {
     pub fn why_modes_not_allowed(&self) -> Option<String> {
         self.ceiling()
             .map(|_| format!("Requires unrestricted access on {}", self.named))
+    }
+
+    /// Why `option` may not be chosen there, where it may not: a mode, whose
+    /// every value may relax what a Provider asks for.
+    pub fn why_option_not_allowed(&self, option: &ModelOptionDescriptor) -> Option<String> {
+        (option.role == ModelOptionRole::Mode)
+            .then(|| self.why_modes_not_allowed())
+            .flatten()
+    }
+
+    /// `selection` of `model`, naming no mode where none may be chosen there:
+    /// one its Server's user chose would have the whole of it refused.
+    pub fn without_refused_modes(
+        &self,
+        mut selection: AgentSelection,
+        model: &ModelDescriptor,
+    ) -> AgentSelection {
+        selection.options.retain(|chosen| {
+            !model.options.iter().any(|option| {
+                option.id == chosen.id && self.why_option_not_allowed(option).is_some()
+            })
+        });
+        selection
     }
 
     /// What keeps this side from sending to a Session running under `posture`
