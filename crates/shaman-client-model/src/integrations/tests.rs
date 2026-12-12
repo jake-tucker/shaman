@@ -350,7 +350,10 @@ fn every_auth_source_has_its_badge() {
         host("none.example.org"),
     ]);
     let badge = |name| reading(&settings, name).auth.label();
-    assert_eq!(badge("github.com"), "Settings token (Keychain)");
+    assert_eq!(
+        badge("github.com"),
+        format!("Settings token ({CREDENTIAL_STORE})")
+    );
     assert_eq!(badge("ghe.example.com"), "Settings token (Private file)");
     assert_eq!(badge("acme.ghe.com"), "Environment (GITHUB_TOKEN)");
     assert_eq!(badge("gh.example.org"), "gh CLI");

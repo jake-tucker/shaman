@@ -387,7 +387,7 @@ fn a_host_says_whom_it_is_signed_in_as_and_from_where() {
         host("none.ghe.com"),
     ]);
     for (name, identity, badge) in [
-        ("github.com", Some("@octocat"), "Settings token (Keychain)"),
+        ("github.com", Some("@octocat"), keychain_badge().as_str()),
         (
             "file.ghe.com",
             Some("@octo-file"),
@@ -658,7 +658,7 @@ fn a_token_is_typed_masked_checked_live_and_then_saved() {
         tab.text(NOTICE_KEY),
         "Saved a token for github.com — signed in as @octocat"
     );
-    assert_eq!(tab.text(AUTH_KEY), "Settings token (Keychain)");
+    assert_eq!(tab.text(AUTH_KEY), keychain_badge());
     assert_eq!(tab.text(item_key(HostItem::Token)), "Replace token…");
     assert_eq!(
         tab.focused(),
@@ -705,7 +705,7 @@ fn a_token_its_host_refuses_says_why_and_typing_over_it_asks_again() {
 #[test]
 fn a_saved_token_names_its_store_and_goes_once_confirmed() {
     for (tier, badge) in [
-        (ForgeStorageTier::Keychain, "Settings token (Keychain)"),
+        (ForgeStorageTier::Keychain, keychain_badge().as_str()),
         (
             ForgeStorageTier::PrivateFile,
             "Settings token (Private file)",
@@ -1061,4 +1061,12 @@ fn every_word_of_the_tab_is_plain_sentence_case() {
             assert!(!text.contains(term), "{text:?} says {term:?}");
         }
     }
+}
+
+/// The badge of a token kept in this machine's own credential store.
+fn keychain_badge() -> String {
+    format!(
+        "Settings token ({})",
+        shaman_client_model::integrations::CREDENTIAL_STORE
+    )
 }

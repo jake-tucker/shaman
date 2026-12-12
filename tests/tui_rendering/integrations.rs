@@ -221,7 +221,7 @@ fn a_wide_panel_lists_github_hosts_beside_the_focused_one() {
 
     for shown in [
         "Signed in · @octocat",
-        "Settings token (Keychain)",
+        keychain_badge().as_str(),
         "Enabled",
         "Re-check",
         "Replace token…",
@@ -258,7 +258,7 @@ fn a_narrow_panel_drills_into_a_host_in_the_list_s_place_and_back_out() {
     let text = joined(&application, NARROW);
     assert!(text.contains("← GitHub hosts"), "{text}");
     assert!(text.contains("Replace token…"), "{text}");
-    assert!(text.contains("Settings token (Keychain)"), "{text}");
+    assert!(text.contains(keychain_badge().as_str()), "{text}");
     assert!(
         !text.contains("ghe.example.com"),
         "the host stands in the list's place:\n{text}"
@@ -853,4 +853,12 @@ fn an_alias_save_refused_or_failed_is_said_in_the_editor_once() {
         !joined(&application, WIDE).contains("Couldn't save"),
         "an answer to something else says nothing of the failed save"
     );
+}
+
+/// The badge of a token kept in this machine's own credential store.
+fn keychain_badge() -> String {
+    format!(
+        "Settings token ({})",
+        shaman_client_model::integrations::CREDENTIAL_STORE
+    )
 }
