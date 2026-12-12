@@ -135,7 +135,7 @@ pub(super) fn derived_reply(answer: &Value) -> DerivedWorkspace {
 }
 
 /// The Workspace as a reader already sees it named — the Sidebar's own
-/// leaf-of-path presentation (see `crate::tui::sidebar::workspace_name`,
+/// leaf-of-path presentation (see `shaman_client_model::checkouts_and_paths::workspace_name`,
 /// which this mirrors rather than calls: the server runs without the TUI, and
 /// a six-line function is cheaper to keep in step than a dependency the other
 /// way around).

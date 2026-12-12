@@ -17,7 +17,7 @@ pub(super) mod copy;
 mod html;
 mod syntax;
 
-pub(super) use crate::message_markdown::options;
+pub(super) use shaman_text::message_markdown::options;
 
 #[cfg(test)]
 pub(super) fn render(content: &str, theme: &Theme, width: u16) -> Vec<StyledLine> {

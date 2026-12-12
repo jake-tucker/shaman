@@ -9,5 +9,6 @@ publish = false
 # reader. The Server, the TUI and the redeeming side of a Pairing share it, so it builds wherever a thin Client runs.
 
 [dependencies]
+pulldown-cmark = { workspace = true }
 icu_normalizer = { version = "2.3.0", default-features = false, features = ["compiled_data"] }
 icu_properties = "2.3.0"

@@ -3769,7 +3769,7 @@ mod tests {
         use ratatui::{Terminal, backend::TestBackend};
 
         let directory = tempfile::tempdir().unwrap();
-        let workspace = crate::paths::canonical(directory.path()).unwrap();
+        let workspace = dunce::canonicalize(directory.path()).unwrap();
         for mode in [TextSelectionCopy::Manual, TextSelectionCopy::Release] {
             let mut application = Application::new(&workspace, Default::default());
             let mut settings = EffectiveSettings::default();
@@ -4486,9 +4486,10 @@ mod ready_event_tests {
     use crate::{
         managed_client::{ManagedClient, ManagedEvent, SessionEvent, SessionSubscription},
         protocol::{
-            ModelAvailability, Outlook, SESSION_SNAPSHOT_EVENT, Session, SessionChange,
-            SessionDeleted, SessionErrorCode, SessionId, SessionReference, SessionRevision,
-            SessionSnapshot, SessionStatus, SessionTimestamp, SessionUpdate, Workspace,
+            ModelAvailability, Outlook, SESSION_ERROR_CODE_HEADER, SESSION_SNAPSHOT_EVENT, Session,
+            SessionChange, SessionDeleted, SessionError, SessionErrorCode, SessionId,
+            SessionReference, SessionRevision, SessionSnapshot, SessionStatus, SessionTimestamp,
+            SessionUpdate, Workspace,
         },
         tui::{ApplicationEvent, ApplicationTransition, ModelListRequest, composer::DraftKey},
     };
@@ -5144,11 +5145,16 @@ mod ready_event_tests {
             let first_answer = first_answer.clone();
             async move {
                 if opened.swap(true, Ordering::SeqCst) {
-                    crate::server::session_error_response(
-                        StatusCode::NOT_FOUND,
+                    let error = SessionError::new(
                         SessionErrorCode::SessionNotFound,
                         "Session does not exist on this server instance",
+                    );
+                    (
+                        StatusCode::NOT_FOUND,
+                        [(SESSION_ERROR_CODE_HEADER, error.code.wire_name())],
+                        axum::Json(error),
                     )
+                        .into_response()
                 } else {
                     (
                         [(axum::http::header::CONTENT_TYPE, "text/event-stream")],

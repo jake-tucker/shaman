@@ -1,0 +1,66 @@
+[package]
+name = "shaman-tui"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+shaman-client = { path = "../shaman-client" }
+shaman-client-model = { path = "../shaman-client-model" }
+shaman-client-runtime = { path = "../shaman-client-runtime" }
+shaman-icons = { path = "../shaman-icons" }
+shaman-managed-client = { path = "../shaman-managed-client" }
+shaman-protocol = { path = "../shaman-protocol" }
+shaman-text = { path = "../shaman-text" }
+anyhow = "1.0.99"
+arboard = { version = "3.6.1", default-features = false, features = ["image-data", "wayland-data-control"] }
+base64 = "0.22.1"
+crossterm = "0.28.1"
+dunce = "1.0.5"
+futures-util = "0.3.31"
+# Encodes a clipboard image's pixels to PNG before upload, and decodes the four admitted formats
+# for thumbnails; no other decoder is compiled in (ADR 0038).
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+# The reader's local time zone, which the Usage Metrics calendar cuts days at: `tz-system` reads the system zone on
+# every platform, `tzdb-zoneinfo` the system tzdb on Unix, and `tzdb-bundle-platform` bundles the tzdb on Windows, which
+# keeps none. The `time` crate's local offset is unreliable in a multithreaded process.
+jiff = { version = "0.2.38", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
+pulldown-cmark = { workspace = true, features = ["html"] }
+# Draws an Invite as a QR code for a phone to scan, in `/serve` and `shaman serve invite --qr`. Without its defaults it
+# compiles no image encoder and depends on nothing.
+qrcode = { version = "0.15.0", default-features = false, features = ["std"] }
+ratatui = { version = "0.29.0", features = ["unstable-rendered-line-info"] }
+# The last release on ratatui 0.29. Its defaults would link chafa and enable every image format;
+# Shaman tells it the protocol and cell size rather than letting it probe (ADR 0038).
+ratatui-image = { version = "9.0.0", default-features = false }
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = { version = "1.0.143", features = ["preserve_order"] }
+syntect = { version = "5.3", default-features = false, features = ["parsing", "regex-fancy"] }
+termina = "0.4.0"
+tokio = { version = "1.47.1", features = ["macros", "rt", "signal", "sync", "time"] }
+tracing = "0.1"
+two-face = { version = "0.5", default-features = false, features = ["syntect-fancy"] }
+unicode-segmentation = "1.13.3"
+unicode-width = "=0.2.0"
+uuid = { version = "1.18.1", features = ["serde", "v4"] }
+zeroize = "1.9.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_Threading"] }
+
+[dev-dependencies]
+shaman-client = { path = "../shaman-client", features = ["test-support"] }
+shaman-client-model = { path = "../shaman-client-model", features = ["test-support"] }
+shaman-client-runtime = { path = "../shaman-client-runtime", features = ["test-support"] }
+shaman-managed-client = { path = "../shaman-managed-client", features = ["test-support"] }
+shaman-pairing = { path = "../shaman-pairing" }
+shaman-protocol = { path = "../shaman-protocol", features = ["test-support"] }
+axum = "0.8.4"
+http = "1.5.0"
+rqrr = { version = "0.11.0", default-features = false }
+tempfile = "3.21.0"
+tokio = { version = "1.47.1", features = ["net", "rt-multi-thread", "test-util"] }
+tracing-subscriber = "0.3"

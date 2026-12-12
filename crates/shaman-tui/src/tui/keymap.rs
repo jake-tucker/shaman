@@ -25,9 +25,8 @@ use super::{
     state::{CommandId, ScrollDirection},
 };
 
-/// The terminal's own table: the composer's keys, and the pointer as every
-/// surface that has no use of its own for it answers it (see
-/// [`command_for_pointer`]).
+/// Maps composer keys and pointer events to the terminal's default commands
+/// when the active surface has no binding of its own.
 pub fn command_for_terminal_event(event: InputEvent) -> Option<CommandId> {
     match event {
         InputEvent::Mouse(mouse) => command_for_pointer(mouse),

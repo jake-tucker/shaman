@@ -7,5 +7,6 @@
 
 pub mod ansi;
 pub mod legible;
+pub mod message_markdown;
 pub mod paths;
 pub mod shown_text;

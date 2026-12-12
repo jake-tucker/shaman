@@ -21,6 +21,7 @@
 mod backoff;
 mod git_action_stream;
 mod pairing_transport;
+pub mod relay_said;
 mod remote_connection;
 mod session_catalog_stream;
 mod session_commands;

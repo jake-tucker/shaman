@@ -7,7 +7,10 @@
 
 use std::collections::HashMap;
 
-use crate::attachments::{MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_PROMPT, UploadRefusal};
+use shaman_client_model::attachments::{
+    MAX_ATTACHMENTS_PER_PROMPT, image_too_large_message, too_many_attachments_message,
+};
+use shaman_protocol::MAX_ATTACHMENT_BYTES;
 
 use super::{clipboard::PasteId, composer::DraftKey, notice::PasteFailure};
 
@@ -93,10 +96,7 @@ pub(super) fn refuse_image(
     (png.len() > MAX_ATTACHMENT_BYTES).then(|| {
         (
             PasteFailure::TooLarge,
-            UploadRefusal::TooLarge {
-                byte_length: Some(png.len()),
-            }
-            .message(),
+            image_too_large_message(Some(png.len())),
         )
     })
 }
@@ -107,10 +107,7 @@ pub(super) fn refuse_binding(attached: usize) -> Option<(PasteFailure, String)> 
 }
 
 fn too_many() -> (PasteFailure, String) {
-    (
-        PasteFailure::TooMany,
-        format!("A prompt may carry at most {MAX_ATTACHMENTS_PER_PROMPT} attachments"),
-    )
+    (PasteFailure::TooMany, too_many_attachments_message())
 }
 
 pub(super) fn unreadable(reason: &str) -> (PasteFailure, String) {

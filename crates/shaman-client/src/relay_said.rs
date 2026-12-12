@@ -1,10 +1,8 @@
 //! What every surface says of a Relay, so `/relay`, `/serve` and the command
 //! line say one thing of it, whoever is reading.
 
-use crate::{
-    pairing::canonical_relay,
-    protocol::{Relay, RelayLoginOutcome, RelayLoginRefusal, RelayState},
-};
+use shaman_pairing::canonical_relay;
+use shaman_protocol::{Relay, RelayLoginOutcome, RelayLoginRefusal, RelayState};
 
 /// What a Relay not Served through says before it is: the one thing that opens
 /// the machine to.

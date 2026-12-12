@@ -26,7 +26,7 @@ pub(crate) const LIGHT: u8 = 231;
 
 /// An Invite encoded, its margin included, ready to be drawn.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct InviteQrCode {
+pub struct InviteQrCode {
     /// Modules on a side, the margin included.
     side: usize,
     /// Whether each module is dark, row by row.
@@ -36,7 +36,7 @@ pub(crate) struct InviteQrCode {
 impl InviteQrCode {
     /// Encodes `invite` as it is, or says why it cannot be: only an Invite longer
     /// than the largest QR code holds.
-    pub(crate) fn of(invite: &str) -> Result<Self, String> {
+    pub fn of(invite: &str) -> Result<Self, String> {
         let code = QrCode::with_error_correction_level(invite.as_bytes(), EcLevel::L)
             .map_err(|error| format!("the invite cannot be drawn as a QR code: {error}"))?;
         let width = code.width();
@@ -55,13 +55,13 @@ impl InviteQrCode {
     }
 
     /// The character cells the code takes across.
-    pub(crate) fn columns(&self) -> usize {
+    pub fn columns(&self) -> usize {
         self.side
     }
 
     /// The character cells the code takes down, two modules to each. An odd
     /// module left over is drawn above light.
-    pub(crate) fn rows(&self) -> usize {
+    pub fn rows(&self) -> usize {
         self.side.div_ceil(2)
     }
 
@@ -69,10 +69,9 @@ impl InviteQrCode {
         row < self.side && self.dark[row * self.side + column]
     }
 
-    /// The code as text, one line to each row of cells: a dark module is ink
-    /// and a light one is ground, so it reads right only drawn [`DARK`] on
-    /// [`LIGHT`].
-    pub(crate) fn lines(&self) -> Vec<String> {
+    /// The code as text, one line per row of cells. Draw the characters
+    /// in black on a white background so a scanner can read the code.
+    pub fn lines(&self) -> Vec<String> {
         (0..self.rows())
             .map(|row| {
                 (0..self.side)
@@ -92,9 +91,9 @@ impl InviteQrCode {
             .collect()
     }
 
-    /// [`Self::lines`] as a terminal draws them, each set [`DARK`] on [`LIGHT`]
-    /// and put back as it was at its end, so nothing after it is coloured.
-    pub(crate) fn ansi_lines(&self) -> Vec<String> {
+    /// [`Self::lines`] with ANSI escapes for black on white and a reset
+    /// at the end of each line.
+    pub fn ansi_lines(&self) -> Vec<String> {
         self.lines()
             .into_iter()
             .map(|line| format!("\x1b[38;5;{DARK};48;5;{LIGHT}m{line}\x1b[0m"))
@@ -105,7 +104,7 @@ impl InviteQrCode {
 /// What the tests of a drawn code share with `tests/`: an Invite as a Server
 /// issues one, and a reader of a drawn code.
 #[cfg(test)]
-#[path = "../tests/support/qr_code.rs"]
+#[path = "../../../tests/support/qr_code.rs"]
 pub(crate) mod reading;
 
 #[cfg(test)]
@@ -116,7 +115,8 @@ mod tests {
         reading::{LONG_INVITE as INVITE, read_back},
         *,
     };
-    use crate::{pairing::InvitePayload, protocol::Way};
+    use shaman_pairing::InvitePayload;
+    use shaman_protocol::Way;
 
     /// An Invite offering `ways`, shaped as a Server issues one: its identity key
     /// is a P-256 public key's 91 bytes, and its token 32.

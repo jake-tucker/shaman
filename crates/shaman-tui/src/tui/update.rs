@@ -384,10 +384,9 @@ impl Application {
     pub fn update_handoff(&self) -> Option<RunEnd> {
         let handoff = self.state.update_handoff?;
         let installed = self.state.model.update().snapshot().map(|snapshot| {
-            crate::updater::installed_shaman(
+            crate::managed_client::apply_helper::installed_shaman(
                 snapshot.install_kind,
                 &snapshot.install_path,
-                crate::updater::Platform::this(),
             )
         });
         Some(RunEnd::Updated { handoff, installed })

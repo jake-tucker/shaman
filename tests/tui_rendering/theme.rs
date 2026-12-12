@@ -163,7 +163,7 @@ fn a_user_theme_is_tagged_previewed_and_pinned_by_its_basename() {
     fs::create_dir(&themes).expect("create themes directory");
     fs::write(
         themes.join("reader.json"),
-        include_str!("../../src/theme/assets/aura.json"),
+        include_str!("../../crates/shaman-tui/src/theme/assets/aura.json"),
     )
     .expect("write user theme");
     let mut application = Application::new(workspace.path(), TerminalFacts::unprobed(true))
@@ -199,7 +199,7 @@ fn a_user_theme_shadows_a_built_in_with_the_same_basename() {
     fs::create_dir(&themes).expect("create themes directory");
     fs::write(
         themes.join("catppuccin.json"),
-        include_str!("../../src/theme/assets/aura.json"),
+        include_str!("../../crates/shaman-tui/src/theme/assets/aura.json"),
     )
     .expect("write shadowing user theme");
     let mut application = Application::new(workspace.path(), TerminalFacts::unprobed(true))
@@ -228,7 +228,7 @@ fn rejected_user_theme_files_are_noticed_without_blocking_the_directory() {
     let config_root = tempfile::tempdir().expect("create config root");
     let themes = config_root.path().join("themes");
     fs::create_dir(&themes).expect("create themes directory");
-    let aura = include_str!("../../src/theme/assets/aura.json");
+    let aura = include_str!("../../crates/shaman-tui/src/theme/assets/aura.json");
     fs::write(themes.join("aad-valid.json"), aura).expect("write valid user theme");
     fs::write(themes.join("aaa-broken.json"), "{").expect("write broken user theme");
     let mut unresolved: serde_json::Value = serde_json::from_str(aura).expect("parse fixture");
@@ -291,7 +291,7 @@ fn a_user_file_cannot_replace_the_terminal_derived_system_theme() {
     fs::create_dir(&themes).expect("create themes directory");
     fs::write(
         themes.join("system.json"),
-        include_str!("../../src/theme/assets/aura.json"),
+        include_str!("../../crates/shaman-tui/src/theme/assets/aura.json"),
     )
     .expect("write reserved user theme");
     let mut application = Application::new(workspace.path(), TerminalFacts::unprobed(true))
@@ -353,7 +353,7 @@ fn opening_the_picker_finds_a_new_file_and_restores_its_fallen_back_pin() {
 
     fs::write(
         themes.join("restored.json"),
-        include_str!("../../src/theme/assets/aura.json"),
+        include_str!("../../crates/shaman-tui/src/theme/assets/aura.json"),
     )
     .expect("restore pinned user theme");
     open_theme_picker(&mut application);
@@ -372,14 +372,14 @@ fn a_remote_outlook_keeps_reading_the_clients_config_root() {
     fs::create_dir(&local_themes).expect("create local themes directory");
     fs::write(
         local_themes.join("local-reader.json"),
-        include_str!("../../src/theme/assets/aura.json"),
+        include_str!("../../crates/shaman-tui/src/theme/assets/aura.json"),
     )
     .expect("write local user theme");
     let other_themes = workspace.path().join("themes");
     fs::create_dir(&other_themes).expect("create unrelated themes directory");
     fs::write(
         other_themes.join("remote-reader.json"),
-        include_str!("../../src/theme/assets/ayu.json"),
+        include_str!("../../crates/shaman-tui/src/theme/assets/ayu.json"),
     )
     .expect("write unrelated theme");
     let mut application = Application::new(workspace.path(), TerminalFacts::unprobed(true))
@@ -975,7 +975,7 @@ fn a_pinned_user_theme_uses_effective_mode_on_the_first_frame_and_after_late_col
     fs::create_dir(config_root.path().join("themes")).unwrap();
     fs::write(
         config_root.path().join("themes/reader.json"),
-        include_str!("../../src/theme/assets/catppuccin.json"),
+        include_str!("../../crates/shaman-tui/src/theme/assets/catppuccin.json"),
     )
     .unwrap();
     for (mode, initial_background, final_background) in [

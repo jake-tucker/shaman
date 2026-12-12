@@ -108,7 +108,7 @@ impl Thumbnail {
     }
 
     /// Scales `image` to a strip's height at `cell_size` — as wide as its
-    /// aspect ratio dictates, up to [`THUMBNAIL_MAX_COLUMNS`] — and encodes it
+    /// aspect ratio dictates, up to the strip's width limit — and encodes it
     /// for `protocol`.
     pub fn from_image(
         image: DynamicImage,

@@ -4726,7 +4726,7 @@ pub enum CommandId {
     /// A semantic command that carries typed text as its own payload rather
     /// than acting on a target already in view state — the Icon Picker's
     /// search insert is the first of these, so it still reaches
-    /// [`Application::invoke_semantic`] like every other semantic command
+    /// `Application::invoke_semantic` like every other semantic command
     /// rather than mutating picker state directly from the keymap.
     InvokeSemanticText(SemanticCommandId, String),
     /// An input command scoped to the Windows-only `/wsl` overlay.
@@ -14937,7 +14937,7 @@ pub(super) fn preparation_attempt_id(attempt: PreparationAttempt) -> uuid::Uuid 
 /// not a reason to refuse to work in it, so the path stands as given where
 /// canonicalizing fails.
 fn workspace_reading(workspace: &Path) -> PathBuf {
-    crate::paths::canonical(workspace).unwrap_or_else(|_| workspace.to_owned())
+    dunce::canonicalize(workspace).unwrap_or_else(|_| workspace.to_owned())
 }
 
 /// What logging in at a Relay asks of the Client's own Server, where it asks

@@ -27,6 +27,8 @@ that crate, is built on a Mac alone, by the loop in `ios/AGENTS.md`.
   Use `--test <target>` in place of `--tests` to limit what Cargo builds. A nextest filter alone still builds every test binary.
   For one thin-client suite, run `cargo nextest run --locked --test integration -E 'test(/^session::/)'` from the
   workspace root. This keeps the same dependency features as the full suite.
+  For terminal client unit tests, run `cargo nextest run --locked --tests -p shaman-tui`. The rendering integration
+  suite still runs from the workspace root with `cargo nextest run --locked --test integration_tui`.
 - Code must pass `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`; CI enforces both on every platform Shaman ships for. The toolchain is pinned in `rust-toolchain.toml`; bump it deliberately.
 - Use conventional commits
 - A term being defined in our domain docs does not make it a proper noun. Do not capitalise domain terms for that

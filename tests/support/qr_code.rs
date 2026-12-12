@@ -1,7 +1,6 @@
 //! What the tests of an Invite's QR code share, wherever they draw it: an Invite
 //! shaped as a Server issues one, and a reader that reads a drawn code back as a
-//! phone's scanner would. `src/invite_qr.rs` includes this file for its own tests
-//! and those of `src/cli.rs`, as `tests/support/mod.rs` does for the rest.
+//! phone's scanner would. The terminal client, CLI and integration tests share this fixture.
 
 /// An Invite shaped as a Server issues one offering one LAN address: its
 /// identity key is a P-256 public key's 91 bytes, and its token 32. Its code is

@@ -36,7 +36,7 @@ pub(crate) use apply::{
 };
 pub(crate) use fetch::FetchError;
 use fetch::{Latest, ReleaseHttp};
-pub(crate) use install::{Platform, apply_guidance, guidance_for, installed_shaman};
+pub(crate) use install::{Platform, apply_guidance, guidance_for};
 pub use store::ApplyHandoff;
 
 /// Verified, unpacked bare Linux `shaman` binary acquired on Windows via

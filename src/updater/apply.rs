@@ -46,8 +46,8 @@ use std::{
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use shaman_managed_client::{
-    LaunchedServer, ManagedClientConfig, ReplacementStop, ServerStatus, ask_replacement_stop,
-    launch_server, server_status,
+    LaunchedServer, ManagedClientConfig, ReplacementStop, ServerStatus,
+    apply_helper::installed_shaman, ask_replacement_stop, launch_server, server_status,
 };
 use shaman_release_manifest::Version;
 use uuid::Uuid;
@@ -58,9 +58,7 @@ use self::{
     journal::{ApplyLock, BACKUP_DIR, Journal, Recovery},
     swap::{ApplyFailure, Staged, SwapPlan, Swapped},
 };
-use super::{
-    ApplyHandoff, Platform, UpdateStore, UpdaterAccess, UpdaterTimings, install::installed_shaman,
-};
+use super::{ApplyHandoff, Platform, UpdateStore, UpdaterAccess, UpdaterTimings};
 use crate::protocol::update::{
     ApplyJournal, ApplyPhase, InstallKind, ManualReason, NewServer, RollbackNotice,
 };
@@ -230,7 +228,6 @@ fn channel_config(handoff: &ApplyHandoff) -> anyhow::Result<ManagedClientConfig>
         .with_server_executable(installed_shaman(
             handoff.install_kind,
             &handoff.install_path,
-            Platform::this(),
         ))
         .with_cleared_server_environment();
     if let Some(config_dir) = &handoff.config_dir {

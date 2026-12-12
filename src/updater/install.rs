@@ -213,20 +213,6 @@ pub(crate) fn classify(
     (InstallKind::Bare, exe.to_path_buf())
 }
 
-/// The `shaman` an install of `kind` at `install_path` runs on `platform`: the install itself where it is a bare
-/// `shaman`, the one the desktop app carries otherwise.
-pub(crate) fn installed_shaman(
-    kind: InstallKind,
-    install_path: &Path,
-    platform: Platform,
-) -> PathBuf {
-    match (kind, platform) {
-        (InstallKind::Bare, _) => install_path.to_path_buf(),
-        (InstallKind::Desktop, Platform::MacOs) => install_path.join("Contents/Helpers/shaman"),
-        (InstallKind::Desktop, _) => install_path.join(platform.exe("shaman")),
-    }
-}
-
 /// The desktop app of an install of `kind` at `install_path` on `platform`, where it has one: the executable that
 /// runs as the app, and what is opened to start it — the bundle on macOS, the executable elsewhere.
 pub(crate) fn installed_desktop(

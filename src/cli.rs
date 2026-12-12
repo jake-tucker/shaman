@@ -23,9 +23,9 @@ pub use identity::{IdentityCommand, SoftwareTier, identity, identity_line};
 use anyhow::Result;
 use clap::{Args, Subcommand, ValueEnum};
 use serde::Serialize;
+use shaman_tui::InviteQrCode;
 
 use crate::{
-    invite_qr::InviteQrCode,
     managed_client::{ManagedClient, ManagedClientConfig},
     protocol::{
         InviteOfferAnswer, InviteRelays, OfferInviteRequest, OfferedInvite, Relay, RelayLogin,
@@ -1043,12 +1043,16 @@ fn draw_qr_code(invite: &str, standard_error: StandardError, err: &mut dyn Write
 }
 
 #[cfg(test)]
+#[path = "../tests/support/qr_code.rs"]
+mod qr_code;
+
+#[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::*;
     use crate::{
-        invite_qr::reading::LONG_INVITE,
+        cli::qr_code::LONG_INVITE,
         protocol::{IssuedInvite, IssuedShortCode, RelayAccount, RelayUnreachable, ShortCode},
     };
 
@@ -1350,10 +1354,7 @@ mod tests {
         let code = drawn_code(&err);
         let expected = InviteQrCode::of(LONG_INVITE).unwrap();
         assert_eq!(code, expected.lines(), "drawn once, whole: {err}");
-        assert_eq!(
-            crate::invite_qr::reading::read_back(&code).as_deref(),
-            Some(LONG_INVITE)
-        );
+        assert_eq!(qr_code::read_back(&code).as_deref(), Some(LONG_INVITE));
         assert!(err.contains("Scan its QR code"), "{err}");
         assert!(err.ends_with("\x1b[0m\n"), "the code is last: {err:?}");
         assert!(!err.contains(LONG_INVITE), "never as text: {err}");

@@ -37,7 +37,7 @@ pub(crate) fn names(markdown: &str) -> Vec<Named> {
     let mut images = Vec::new();
     let mut others = Vec::new();
     let mut in_code_block = false;
-    for event in Parser::new_ext(markdown, crate::message_markdown::options()) {
+    for event in Parser::new_ext(markdown, shaman_text::message_markdown::options()) {
         match event {
             Event::Start(Tag::CodeBlock(_)) => in_code_block = true,
             Event::End(TagEnd::CodeBlock) => in_code_block = false,

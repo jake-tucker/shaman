@@ -5,7 +5,7 @@
 use pulldown_cmark::Options;
 
 /// The extensions a Message is read under.
-pub(crate) fn options() -> Options {
+pub fn options() -> Options {
     Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS

@@ -5879,7 +5879,6 @@ name = "shaman"
 version = "0.5.8"
 dependencies = [
  "anyhow",
- "arboard",
  "async-trait",
  "axum",
  "base64 0.22.1",
@@ -5915,7 +5914,6 @@ dependencies = [
  "qrcode",
  "rand_core 0.6.4",
  "ratatui",
- "ratatui-image",
  "rcgen",
  "reqwest",
  "ring",
@@ -5943,17 +5941,16 @@ dependencies = [
  "shaman-release-manifest",
  "shaman-text",
  "shaman-tls",
+ "shaman-tui",
  "shlex",
  "signal-hook",
  "similar",
  "socket2",
  "spake2",
  "subtle",
- "syntect",
  "sysinfo",
  "tar",
  "tempfile",
- "termina",
  "time",
  "tokio",
  "tokio-rustls",
@@ -5964,7 +5961,6 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
- "two-face",
  "unicode-segmentation",
  "unicode-width 0.2.0",
  "uuid",
@@ -6276,6 +6272,7 @@ version = "0.1.0"
 dependencies = [
  "icu_normalizer",
  "icu_properties",
+ "pulldown-cmark",
 ]
 
 [[package]]
@@ -6315,6 +6312,50 @@ dependencies = [
  "rcgen",
  "ring",
  "rustls",
+ "zeroize",
+]
+
+[[package]]
+name = "shaman-tui"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arboard",
+ "axum",
+ "base64 0.22.1",
+ "crossterm",
+ "dunce",
+ "futures-util",
+ "http",
+ "image",
+ "jiff",
+ "libc",
+ "pulldown-cmark",
+ "qrcode",
+ "ratatui",
+ "ratatui-image",
+ "rqrr",
+ "serde",
+ "serde_json",
+ "shaman-client",
+ "shaman-client-model",
+ "shaman-client-runtime",
+ "shaman-icons",
+ "shaman-managed-client",
+ "shaman-pairing",
+ "shaman-protocol",
+ "shaman-text",
+ "syntect",
+ "tempfile",
+ "termina",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "two-face",
+ "unicode-segmentation",
+ "unicode-width 0.2.0",
+ "uuid",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 
