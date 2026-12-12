@@ -13,7 +13,7 @@ publish = false
 # Formally verified pure-Rust ML-KEM-768 (FIPS 203), with automatic SIMD dispatch and only ML-KEM-768 enabled.
 libcrux-ml-kem = { version = "0.0.12", default-features = false, features = ["mlkem768"] }
 ring = "0.17.14"
-rustls = { version = "0.23.43", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23.47", default-features = false, features = ["ring", "std", "tls12"] }
 zeroize = "1.9.1"
 
 [dev-dependencies]

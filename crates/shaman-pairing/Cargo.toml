@@ -42,7 +42,7 @@ rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "
 # `system-proxy` reads the operating system's HTTP proxy, which the way to a Relay honours; direct Pairing dials opt
 # out of every proxy.
 reqwest = { version = "0.12.23", default-features = false, features = ["json", "rustls-tls", "stream", "system-proxy"] }
-rustls = { version = "0.23.43", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23.47", default-features = false, features = ["ring", "std", "tls12"] }
 # An HTTPS Relay is verified against the operating system's trust store, so a company's TLS-inspecting proxy trusted
 # there is trusted for it too.
 rustls-platform-verifier = "0.7.1"
