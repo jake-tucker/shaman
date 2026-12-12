@@ -1,5 +1,5 @@
 use serde_json::json;
-use shaman_protocol::ModelCatalog;
+use shaman_protocol::{ModelCatalog, PeerGrant, PeerGrantPreset, PostureCeiling};
 
 use super::*;
 use crate::providers::UNCATALOGUED;
@@ -105,11 +105,17 @@ fn codex(effort: &str) -> AgentSelection {
     )
 }
 
+/// What a Server that limits nothing lets this phone do.
+fn unlimited() -> RemoteAccess {
+    RemoteAccess::unnamed(None)
+}
+
 /// What a Server whose own Agent is Fable 5.2 at high offers.
 fn offer() -> Offer {
     Offer::of(
         Some(&NewSessionAgent::Agent(fable("high", false))),
         &Providers::of(catalog()),
+        &unlimited(),
     )
     .expect("an Agent to choose")
 }
@@ -134,12 +140,20 @@ fn tiles(selector: &ModelSelector) -> Vec<(&str, &str, bool)> {
 #[test]
 fn no_agent_is_chosen_where_the_server_names_none_or_its_catalog_is_not_in_hand() {
     let models = Providers::of(catalog());
-    assert_eq!(Offer::of(None, &models), None, "it has yet to say");
-    assert_eq!(Offer::of(Some(&NewSessionAgent::NoAgent), &models), None);
+    assert_eq!(
+        Offer::of(None, &models, &unlimited()),
+        None,
+        "it has yet to say"
+    );
+    assert_eq!(
+        Offer::of(Some(&NewSessionAgent::NoAgent), &models, &unlimited()),
+        None
+    );
     assert_eq!(
         Offer::of(
             Some(&NewSessionAgent::Agent(fable("high", false))),
-            &UNCATALOGUED
+            &UNCATALOGUED,
+            &unlimited()
         ),
         None,
         "no catalog names what there is to choose"
@@ -151,7 +165,8 @@ fn no_agent_is_chosen_where_the_server_names_none_or_its_catalog_is_not_in_hand(
                 "opus",
                 json!([])
             ))),
-            &models
+            &models,
+            &unlimited()
         ),
         None,
         "the catalog does not list the Server's own Model"
@@ -413,11 +428,13 @@ fn the_options_of_the_model_chosen_stand_at_the_sheets_foot_but_those_of_a_kind_
                     ],
                     chosen: "high".to_owned(),
                 },
+                why_not_allowed: None,
             },
             ModelOptionRow {
                 id: "fast".to_owned(),
                 label: "Fast".to_owned(),
                 control: ModelOptionControl::Toggle { on: false },
+                why_not_allowed: None,
             },
         ],
         "in the order every option picker lists them"
@@ -475,8 +492,8 @@ fn what_was_chosen_and_is_no_longer_offered_gives_way_to_the_servers_own() {
     let offer = offer();
     let gone = selection("claude", "opus", json!([]));
     assert_eq!(offer.named(Some(&gone)), None);
-    assert_eq!(offer.standing(Some(&gone)), &fable("high", false));
-    assert_eq!(offer.named(Some(&haiku())), Some(&haiku()));
+    assert_eq!(offer.standing(Some(&gone)), fable("high", false));
+    assert_eq!(offer.named(Some(&haiku())), Some(haiku()));
     assert_eq!(offer.named(None), None, "nothing chosen names nothing");
 }
 
@@ -512,6 +529,7 @@ fn an_option_set_takes_where_the_servers_own_names_one_of_a_kind_not_known() {
     let offer = Offer::of(
         Some(&NewSessionAgent::Agent(fable_with_one_not_known())),
         &Providers::of(catalog()),
+        &unlimited(),
     )
     .expect("an Agent to choose");
     let fast = offer
@@ -520,7 +538,7 @@ fn an_option_set_takes_where_the_servers_own_names_one_of_a_kind_not_known() {
         .expect("another than the Server's own");
     assert_eq!(
         offer.named(Some(&fast)),
-        Some(&fable("high", true)),
+        Some(fable("high", true)),
         "it stands, the option not known left to the Server"
     );
     assert_eq!(
@@ -551,4 +569,239 @@ fn a_combination_spelled_another_way_is_kept_once() {
         fable("high", false),
         "kept without the option of a kind not known"
     );
+}
+
+/// A catalog of one ACP Provider, whose Pro offers a mode by a menu and
+/// another by a switch beside its effort, and whose Flash offers none.
+fn acp() -> Providers {
+    let pro = model(
+        "gemini",
+        "pro",
+        "Gemini 3 Pro",
+        json!([
+            {"id": "mode", "label": "Mode", "description": null, "role": "mode",
+             "kind": {"type": "select", "default": "ask", "choices": [
+                {"id": "ask", "label": "Ask", "description": null, "availability": "available"},
+                {"id": "yolo", "label": "YOLO", "description": null, "availability": "available"}
+             ]}},
+            {"id": "plan", "label": "Plan mode", "description": null, "role": "mode",
+             "kind": {"type": "toggle", "default": false}},
+            effort("medium")
+        ]),
+    );
+    let catalog = serde_json::from_value(json!({
+        "providers": [
+            {"provider": "gemini", "display_name": "Gemini CLI", "status": {"state": "fresh"},
+             "kind": "acp", "models": [pro, model("gemini", "flash", "Gemini 3 Flash", json!([]))]}
+        ]
+    }))
+    .expect("an ACP Provider's Model Catalog");
+    Providers::of(catalog)
+}
+
+/// Pro at `effort`, in the modes `modes` names.
+fn pro(effort: &str, modes: serde_json::Value) -> AgentSelection {
+    let mut options = modes.as_array().expect("options").clone();
+    options.push(json!({"id": "effort", "value": {"type": "select", "choice": effort}}));
+    selection("gemini", "pro", json!(options))
+}
+
+fn yolo(effort: &str) -> AgentSelection {
+    pro(
+        effort,
+        json!([
+            {"id": "mode", "value": {"type": "select", "choice": "yolo"}},
+            {"id": "plan", "value": {"type": "toggle", "enabled": true}}
+        ]),
+    )
+}
+
+/// Pro at `effort`, naming no mode.
+fn modeless(effort: &str) -> AgentSelection {
+    pro(effort, json!([]))
+}
+
+/// What a Server whose own Agent is `own` offers a phone it holds to `grant`.
+fn acp_offer(own: AgentSelection, grant: PeerGrant) -> Offer {
+    Offer::of(
+        Some(&NewSessionAgent::Agent(own)),
+        &acp(),
+        &RemoteAccess::new("desk", Some(grant)),
+    )
+    .expect("an Agent to choose")
+}
+
+fn held_to(ceiling: PostureCeiling) -> PeerGrant {
+    PeerGrant::new(
+        PeerGrantPreset::Full.capabilities().iter().copied(),
+        ceiling,
+    )
+}
+
+#[test]
+fn below_unrestricted_nothing_that_stands_is_chosen_or_is_begun_with_names_a_mode() {
+    for ceiling in [
+        PostureCeiling::Ask,
+        PostureCeiling::Routine,
+        PostureCeiling::Contained,
+        PostureCeiling::Unknown,
+    ] {
+        let offer = acp_offer(yolo("medium"), held_to(ceiling));
+        let recents = [yolo("high"), modeless("high"), yolo("medium")];
+        let selector = offer.selector(choosing(None, &recents));
+        assert_eq!(
+            tiles(&selector),
+            [
+                ("Gemini 3 Pro", "Gemini CLI · medium · default", true),
+                ("Gemini 3 Pro", "Gemini CLI · high", false),
+            ],
+            "those told apart by a mode alone stand once, under {ceiling:?}"
+        );
+        let tile = offer
+            .tile(&selector.tiles[1].id, choosing(None, &recents))
+            .expect("chosen");
+        assert_eq!(tile, Some(modeless("high")));
+
+        // Chosen while a mode was allowed, it is judged as it is used.
+        assert_eq!(offer.named(Some(&yolo("high"))), Some(modeless("high")));
+        assert_eq!(offer.standing(Some(&yolo("high"))), modeless("high"));
+        assert_eq!(
+            offer.named(Some(&yolo("medium"))),
+            None,
+            "told from the Server's own by its mode alone, it is left to the Server"
+        );
+        assert_eq!(offer.standing(None), modeless("medium"));
+        let high = offer.setting(Some(&yolo("medium")), "effort", OptionSet::Choice("high"));
+        assert_eq!(high.expect("set"), Some(modeless("high")));
+        let row = offer.choosing_model("gemini/pro", Some(&yolo("high")));
+        assert_eq!(row.expect("chosen already"), Some(modeless("high")));
+        let flash = offer.choosing_model("gemini/flash", None);
+        assert!(flash.expect("chosen").is_some());
+    }
+}
+
+#[test]
+fn a_mode_below_unrestricted_stands_at_its_own_value_disabled_saying_why() {
+    let offer = acp_offer(yolo("medium"), PeerGrantPreset::Operate.grant());
+    let options = offer.selector(choosing(None, &[])).sheet.options;
+    let message = "Requires unrestricted access on desk".to_owned();
+    let why = Some(message.clone());
+    assert_eq!(
+        options
+            .iter()
+            .map(|option| (option.label.as_str(), option.why_not_allowed.clone()))
+            .collect::<Vec<_>>(),
+        [
+            ("Mode", why.clone()),
+            ("Plan mode", why.clone()),
+            ("Effort", None)
+        ]
+    );
+    let ModelOptionControl::Select { choices, chosen } = &options[0].control else {
+        panic!("a menu");
+    };
+    assert_eq!(chosen, "ask");
+    assert!(choices.iter().all(|choice| !choice.available));
+    assert_eq!(options[1].control, ModelOptionControl::Toggle { on: false });
+
+    for (option, value) in [
+        ("mode", OptionSet::Choice("ask")),
+        ("plan", OptionSet::Toggle(true)),
+    ] {
+        assert_eq!(
+            offer.setting(None, option, value),
+            Err(ActError::Forbidden {
+                message: message.clone()
+            })
+        );
+    }
+}
+
+#[test]
+fn a_remote_that_limits_nothing_or_is_too_old_to_say_takes_modes_as_any_option() {
+    for access in [
+        unlimited(),
+        RemoteAccess::new("desk", Some(PeerGrantPreset::Full.grant())),
+    ] {
+        let own = NewSessionAgent::Agent(yolo("medium"));
+        let offer = Offer::of(Some(&own), &acp(), &access).expect("an Agent to choose");
+        let recents = [yolo("high")];
+        let selector = offer.selector(choosing(None, &recents));
+        assert_eq!(
+            tiles(&selector),
+            [
+                (
+                    "Gemini 3 Pro",
+                    "Gemini CLI · YOLO · Plan mode · medium · default",
+                    true
+                ),
+                (
+                    "Gemini 3 Pro",
+                    "Gemini CLI · YOLO · Plan mode · high",
+                    false
+                ),
+            ]
+        );
+        assert!(
+            selector
+                .sheet
+                .options
+                .iter()
+                .all(|option| option.why_not_allowed.is_none())
+        );
+        assert_eq!(offer.named(Some(&yolo("high"))), Some(yolo("high")));
+        let ask = offer.setting(None, "mode", OptionSet::Choice("ask"));
+        assert!(ask.expect("set").is_some());
+    }
+}
+
+#[test]
+fn a_mode_kept_while_it_was_allowed_is_kept_and_stands_again_once_it_is() {
+    let limited = acp_offer(modeless("medium"), PeerGrantPreset::Operate.grant());
+    let mut kept = vec![yolo("high")];
+    limited.used(&mut kept, limited.standing(Some(&yolo("high"))));
+    assert_eq!(kept, [modeless("high"), yolo("high")]);
+    assert_eq!(limited.selector(choosing(None, &kept)).tiles.len(), 2);
+    let full = acp_offer(modeless("medium"), PeerGrantPreset::Full.grant());
+    assert_eq!(full.selector(choosing(None, &kept)).tiles.len(), 3);
+}
+
+#[test]
+fn a_beginning_is_held_to_what_is_taken_as_it_is_asked_for() {
+    let limited = acp_offer(modeless("medium"), PeerGrantPreset::Operate.grant());
+    let held = |agent: Option<AgentSelection>, used: AgentSelection| {
+        let (mut agent, mut used) = (agent, used);
+        limited.hold(&mut agent, Some(&mut used));
+        (agent, used)
+    };
+    assert_eq!(
+        held(Some(yolo("high")), yolo("high")),
+        (Some(modeless("high")), modeless("high"))
+    );
+    assert_eq!(
+        held(Some(yolo("medium")), yolo("medium")),
+        (None, modeless("medium")),
+        "nothing but the mode told it from the Server's own"
+    );
+    assert_eq!(held(None, yolo("medium")), (None, modeless("medium")));
+    // What names no mode is the same creation, however often it is asked.
+    assert_eq!(
+        held(Some(modeless("medium")), modeless("medium")),
+        (Some(modeless("medium")), modeless("medium"))
+    );
+}
+
+#[test]
+fn nothing_is_chosen_where_no_session_may_be_begun() {
+    for grant in [
+        PeerGrantPreset::Observe.grant(),
+        PeerGrant::new([], PostureCeiling::Unrestricted),
+    ] {
+        let offer = Offer::of(
+            Some(&NewSessionAgent::Agent(modeless("medium"))),
+            &acp(),
+            &RemoteAccess::new("desk", Some(grant)),
+        );
+        assert_eq!(offer, None);
+    }
 }

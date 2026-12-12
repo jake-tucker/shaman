@@ -46,7 +46,7 @@ use shaman_protocol::{
 use crate::{
     behind::Behind,
     device::RememberedWorkspace,
-    models::{Choosing, ModelSelector, Offer},
+    models::{Choosing, ModelSelector, Offer, as_allowed},
     providers::{Named, Providers},
 };
 
@@ -87,7 +87,8 @@ pub struct Landing {
     /// Worktree to begin on: send is not offered.
     pub working_copy: Option<String>,
     /// The model selector, by which the Agent a Session begun here gets is
-    /// chosen: where its Server names one and its Model Catalog is in hand.
+    /// chosen: where its Server names one, lets this phone begin a Session,
+    /// and its Model Catalog is in hand.
     /// Not kept; the screen starts on the Server's own every time.
     pub models: Option<ModelSelector>,
     /// The Agent a Session begun here would get, shown and not chosen, where
@@ -415,14 +416,21 @@ pub(crate) const AGENT_UNAVAILABLE: &str = "Agent unavailable";
 
 /// The Agent `agent` says a new Session would get, in words, named as the
 /// catalog `providers` holds names its Provider, its Model and each choice
-/// made of its Options, and led by its Provider's glyph.
-pub(crate) fn agent_words(agent: &NewSessionAgent, providers: &Providers) -> AgentShown {
+/// made of its Options, and led by its Provider's glyph; without its mode,
+/// where the Server takes none of this phone, as `access` says.
+pub(crate) fn agent_words(
+    agent: &NewSessionAgent,
+    providers: &Providers,
+    access: &RemoteAccess,
+) -> AgentShown {
     match agent {
         NewSessionAgent::NoAgent => AgentShown {
             words: AGENT_UNAVAILABLE.to_owned(),
             glyph: None,
         },
-        NewSessionAgent::Agent(selection) => selection_words(selection, providers),
+        NewSessionAgent::Agent(selection) => {
+            selection_words(&as_allowed(selection, providers, access), providers)
+        }
     }
 }
 
@@ -622,6 +630,15 @@ impl Provisional {
             }),
             ..self
         }
+    }
+
+    /// Holds the Agent chosen for it, and the one it runs on, to what its
+    /// Server takes of this phone by now, as `offer` says: either was chosen
+    /// before it is asked for, and what the Server lets this phone do may
+    /// have changed meanwhile.
+    pub fn hold_to(&mut self, offer: &Offer) {
+        let used = self.keeping.as_mut().map(|keeping| &mut keeping.used);
+        offer.hold(&mut self.agent, used);
     }
 
     /// Takes `created` as the Session its Server holds, which replaces it:
@@ -826,6 +843,11 @@ mod tests {
         super::landing(at, known, note, Choosing::default())
     }
 
+    /// What a Server that limits nothing lets this phone do.
+    fn unlimited() -> RemoteAccess {
+        RemoteAccess::unnamed(None)
+    }
+
     fn remembered(name: &str) -> RememberedWorkspace {
         RememberedWorkspace {
             path: PathBuf::from(name),
@@ -983,7 +1005,8 @@ mod tests {
         assert_eq!(
             agent_words(
                 &NewSessionAgent::Agent(selection.clone()),
-                &Providers::of(acp_catalog())
+                &Providers::of(acp_catalog()),
+                &unlimited()
             ),
             AgentShown {
                 words: "Gemini CLI · Gemini 3 Pro · YOLO · Sandbox".to_owned(),
@@ -991,7 +1014,21 @@ mod tests {
             }
         );
         assert_eq!(
-            agent_words(&NewSessionAgent::Agent(selection), &UNCATALOGUED),
+            agent_words(
+                &NewSessionAgent::Agent(selection.clone()),
+                &Providers::of(acp_catalog()),
+                &RemoteAccess::unnamed(Some(shaman_protocol::PeerGrantPreset::Observe.grant()))
+            )
+            .words,
+            "Gemini CLI · Gemini 3 Pro · Sandbox",
+            "without its mode, where none is taken of this phone"
+        );
+        assert_eq!(
+            agent_words(
+                &NewSessionAgent::Agent(selection),
+                &UNCATALOGUED,
+                &unlimited()
+            ),
             AgentShown {
                 words: "gemini · gemini-3-pro".to_owned(),
                 glyph: None,
@@ -1003,14 +1040,20 @@ mod tests {
     #[test]
     fn the_agent_is_named_as_the_model_catalog_names_it_and_unavailable_where_there_is_none() {
         let models = Providers::of(catalog());
-        let words =
-            |agent: &NewSessionAgent, providers: &Providers| agent_words(agent, providers).words;
+        let words = |agent: &NewSessionAgent, providers: &Providers| {
+            agent_words(agent, providers, &unlimited()).words
+        };
         assert_eq!(
             words(&NewSessionAgent::Agent(fable("high")), &models),
             "Claude · Fable 5.2 · high"
         );
         assert_eq!(
-            agent_words(&NewSessionAgent::Agent(fable("high")), &models).glyph,
+            agent_words(
+                &NewSessionAgent::Agent(fable("high")),
+                &models,
+                &unlimited()
+            )
+            .glyph,
             shaman_icons::provider_glyph("claude").map(String::from),
             "led by its Provider's glyph"
         );
@@ -1020,7 +1063,7 @@ mod tests {
             "by its identities before the catalog names it, a Native Provider by its own name"
         );
         assert_eq!(
-            agent_words(&NewSessionAgent::NoAgent, &models),
+            agent_words(&NewSessionAgent::NoAgent, &models, &unlimited()),
             AgentShown {
                 words: "Agent unavailable".to_owned(),
                 glyph: None,
@@ -1449,8 +1492,8 @@ mod tests {
         let models = Providers::of(catalog());
         let agent = NewSessionAgent::Agent(fable("high"));
         let known = Known {
-            agent: Some(agent_words(&agent, &models)),
-            offer: Offer::of(Some(&agent), &models),
+            agent: Some(agent_words(&agent, &models, &unlimited())),
+            offer: Offer::of(Some(&agent), &models, &unlimited()),
             ..Known::default()
         };
         let at = remembered("shaman");
@@ -1465,8 +1508,8 @@ mod tests {
         // Before the catalog is in hand nothing can be chosen, and the line
         // says what the Server says.
         let known = Known {
-            agent: Some(agent_words(&agent, &UNCATALOGUED)),
-            offer: Offer::of(Some(&agent), &UNCATALOGUED),
+            agent: Some(agent_words(&agent, &UNCATALOGUED, &unlimited())),
+            offer: Offer::of(Some(&agent), &UNCATALOGUED, &unlimited()),
             ..Known::default()
         };
         let landing = super::landing(Some(("desk", Some(&at))), &known, None, Choosing::default());

@@ -171,7 +171,7 @@ impl ServingServer {
 
     /// [`Self::start_offering_a_model`], its Provider an ACP Provider called
     /// "Gemini CLI", which takes no steer and stops no Subagent alone, as
-    /// ACP v1 declares.
+    /// ACP v1 declares, and whose Thorough has a Mode beside its effort.
     pub async fn start_hosting_an_acp_provider(channel: &str) -> Self {
         Self::starting(
             channel,
@@ -1871,7 +1871,7 @@ impl ProviderRuntime for TestProvider {
     }
 
     fn list_models(&self) -> ProviderFuture<'_, ProviderModelDiscovery> {
-        let offers = self.offers_a_model;
+        let (offers, acp) = (self.offers_a_model, self.acp);
         Box::pin(async move {
             if !offers {
                 return Err(ProviderError::new("Model discovery is unavailable."));
@@ -1901,7 +1901,7 @@ impl ProviderRuntime for TestProvider {
                     description: "Slower, for hard work".to_owned(),
                     is_default: false,
                     availability: ModelAvailability::Available,
-                    options: vec![ModelOptionDescriptor {
+                    options: std::iter::once(ModelOptionDescriptor {
                         id: ModelOptionId::new("effort"),
                         label: "Effort".to_owned(),
                         description: None,
@@ -1910,7 +1910,18 @@ impl ProviderRuntime for TestProvider {
                             choices: vec![choice("low"), choice("high")],
                             default: ModelOptionChoiceId::new("low"),
                         },
-                    }],
+                    })
+                    .chain(acp.then(|| ModelOptionDescriptor {
+                        id: ModelOptionId::new("mode"),
+                        label: "Mode".to_owned(),
+                        description: None,
+                        role: ModelOptionRole::Mode,
+                        kind: ModelOptionKind::Select {
+                            choices: vec![choice("ask"), choice("yolo")],
+                            default: ModelOptionChoiceId::new("ask"),
+                        },
+                    }))
+                    .collect(),
                     details: ModelDetails::default(),
                 },
             ]))

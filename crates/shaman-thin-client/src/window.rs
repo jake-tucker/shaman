@@ -340,13 +340,15 @@ impl ThinClientWindow {
 
     /// Sets the Model Option `option` of the Model chosen on this window's
     /// Landing to its choice `choice`. Gone where that Model no longer
-    /// offers it.
+    /// offers it, and forbidden where its Server does not let this phone set
+    /// it.
     pub fn choose_model_option(&self, option: String, choice: String) -> Result<(), ActError> {
         self.set_option(&option, OptionSet::Choice(&choice))
     }
 
     /// Turns the Model Option `option` of the Model chosen on this window's
-    /// Landing on or off. Gone where that Model no longer offers it.
+    /// Landing on or off. Gone where that Model no longer offers it, and
+    /// forbidden where its Server does not let this phone set it.
     pub fn toggle_model_option(&self, option: String, on: bool) -> Result<(), ActError> {
         self.set_option(&option, OptionSet::Toggle(on))
     }
@@ -504,7 +506,7 @@ impl ThinClientWindow {
                 // kept among the Remote's latest, which its tiles stand from
                 // then on: a beginning refused, or never answered, keeps
                 // nothing.
-                let used = among.offer.standing(among.chosen.as_ref()).clone();
+                let used = among.offer.standing(among.chosen.as_ref());
                 let (keeping, remote, offer) = (
                     Arc::downgrade(inner),
                     among.remote.clone(),
@@ -512,7 +514,7 @@ impl ThinClientWindow {
                 );
                 let runtime = self.device.runtime().handle().clone();
                 provisional
-                    .on(among.offer.named(among.chosen.as_ref()).cloned())
+                    .on(among.offer.named(among.chosen.as_ref()))
                     .keeping(used, move |used| {
                         let Some(keeping) = keeping.upgrade() else {
                             return;

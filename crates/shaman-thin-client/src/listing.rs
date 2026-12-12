@@ -1855,6 +1855,7 @@ impl Listings {
                 .into_iter()
                 .find(|offered| offered.path == path)
         });
+        let access = remote.access(origin_named);
         crate::beginning::Known {
             glyph: listed.and_then(|listed| icon_glyph(listed.icon.as_deref())),
             description: listed
@@ -1863,13 +1864,13 @@ impl Listings {
                 .filter(|text| !text.trim().is_empty()),
             unreachable: remote.unreached.is_some(),
             behind: remote.behind,
-            access: remote.access(origin_named),
             origin_named,
             agent: remote
                 .agent
                 .as_ref()
-                .map(|agent| crate::beginning::agent_words(agent, &remote.providers)),
-            offer: crate::models::Offer::of(remote.agent.as_ref(), &remote.providers),
+                .map(|agent| crate::beginning::agent_words(agent, &remote.providers, &access)),
+            offer: crate::models::Offer::of(remote.agent.as_ref(), &remote.providers, &access),
+            access,
             worktrees: crate::beginning::worktrees(
                 listed,
                 remote

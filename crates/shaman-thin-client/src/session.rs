@@ -1107,6 +1107,7 @@ impl Acting {
                     self.stand(Err(refused));
                     return;
                 }
+                self.hold_agent(&opening.listed.remote);
                 let Some(request) = self
                     .local
                     .borrow()
@@ -1162,6 +1163,22 @@ impl Acting {
             }
         };
         self.stand(answered);
+    }
+
+    /// Holds the Agent chosen for the Session being begun to what its Remote
+    /// `remote` lets this phone choose now, as it is about to be asked for:
+    /// it was chosen before, and before a new Worktree was prepared for it.
+    fn hold_agent(&self, remote: &str) {
+        let Some(offer) = self.listings.landing(remote, None).offer else {
+            return;
+        };
+        self.local.send_if_modified(|local| {
+            if let Some(provisional) = local.provisional.as_mut() {
+                provisional.hold_to(&offer);
+            }
+            // Nothing of it is shown.
+            false
+        });
     }
 
     /// Prepares the new Worktree the Session being begun is to begin in,

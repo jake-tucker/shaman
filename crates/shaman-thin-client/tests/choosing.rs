@@ -12,12 +12,12 @@ mod support;
 
 use std::path::{Path, PathBuf};
 
-use shaman::protocol::{PeerCapability, Way};
+use shaman::protocol::{PeerCapability, PeerGrantPreset, Way};
 use std::sync::{Arc, Mutex};
 
 use shaman_thin_client::{
-    ActError, FrameListener, ItemKind, Landing, PairingOutcome, SessionFrame, WorkspacePicker,
-    WorkspaceRow,
+    ActError, FrameListener, ItemKind, Landing, ModelOptionControl, ModelOptionRow, PairingOutcome,
+    SessionFrame, WorkspacePicker, WorkspaceRow,
 };
 use support::{Phone, ServingServer, WORKING};
 
@@ -903,5 +903,398 @@ async fn a_server_whose_directories_the_phone_may_not_read_is_asked_to_resolve_n
     );
 
     server.shutdown().await;
+    phone.shutdown();
+}
+
+/// A phone paired with `desk`, which hosts an ACP Provider, standing in a
+/// Repository whose Sessions each begin and fail their first Turn: one left
+/// Working holds the Repository, and no other begins there.
+async fn choosing_modes_on(desk: &ServingServer) -> (Phone, tempfile::TempDir) {
+    let phone = Phone::new();
+    pair(&phone, desk, "desk").await;
+    let (holder, root) = roots();
+    repository(&root, "shaman", "main");
+    desk.set_workspace_roots(&[&root]).await;
+    choose(&phone, None, "shaman").await;
+    (phone, holder)
+}
+
+/// Has `desk` hold the phone to routine work, and waits until it has heard.
+async fn limited(desk: &ServingServer, phone: &Phone) -> Landing {
+    desk.grant(&phone.fingerprint(), PeerGrantPreset::Operate.grant())
+        .await;
+    phone
+        .landing_until(|landing| landing.tag.as_deref() == Some("routine limit"))
+        .await
+}
+
+/// A combination as the Session `reference` names runs on it: its Model, and
+/// each option it names with the choice made.
+async fn runs_on(desk: &ServingServer, reference: &str) -> (String, Vec<(String, String)>) {
+    let held = desk.read(session_id(reference)).await;
+    let selection = held.session.agent_selection.expect("an Agent");
+    let options = serde_json::to_value(&selection.options).expect("options");
+    let text = |value: &serde_json::Value| value.as_str().expect("text").to_owned();
+    let options = options
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|option| (text(&option["id"]), text(&option["value"]["choice"])))
+        .collect();
+    (selection.model.as_str().to_owned(), options)
+}
+
+/// Waits until the Session `reading` begins is the one its Server made.
+async fn begun(reading: &support::Reading) {
+    reading
+        .conversation_until(|items| {
+            refused(items).is_none()
+                && items
+                    .iter()
+                    .any(|item| matches!(&item.kind, ItemKind::UserMessage { sending: false, .. }))
+        })
+        .await;
+}
+
+/// Begins a Session with the Prompt `text`, and answers what it [`runs_on`]
+/// once its Server has made it.
+async fn begun_on(
+    desk: &ServingServer,
+    phone: &Phone,
+    text: &str,
+) -> (String, Vec<(String, String)>) {
+    let reading = phone.begin(text);
+    begun(&reading).await;
+    runs_on(desk, &reading.session.reference()).await
+}
+
+fn thorough(options: &[(&str, &str)]) -> (String, Vec<(String, String)>) {
+    let options = options
+        .iter()
+        .map(|(id, choice)| ((*id).to_owned(), (*choice).to_owned()))
+        .collect();
+    ("thorough".to_owned(), options)
+}
+
+fn set(phone: &Phone, option: &str, choice: &str) -> Result<(), ActError> {
+    phone
+        .window
+        .choose_model_option(option.to_owned(), choice.to_owned())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_acp_model_chosen_below_unrestricted_begins_and_names_no_mode() {
+    let desk = ServingServer::start_hosting_an_acp_provider("thin-choose-mode-model").await;
+    let (phone, _holder) = choosing_modes_on(&desk).await;
+    limited(&desk, &phone).await;
+    choose_model(&phone, "Thorough").await;
+    assert_eq!(
+        begun_on(&desk, &phone, "Tidy the build").await,
+        thorough(&[("effort", "low")])
+    );
+
+    desk.shutdown().await;
+    phone.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mode_chosen_before_the_phones_limit_fell_is_left_out_of_what_is_begun() {
+    let desk = ServingServer::start_hosting_an_acp_provider("thin-choose-mode-chosen").await;
+    let (phone, _holder) = choosing_modes_on(&desk).await;
+    choose_model(&phone, "Thorough").await;
+    set(&phone, "mode", "yolo").expect("set");
+    let landing = phone
+        .landing_until(|landing| tiles(landing).len() == 2)
+        .await;
+    assert_eq!(tiles(&landing)[1].1, "Gemini CLI · low · yolo");
+
+    let landing = limited(&desk, &phone).await;
+    assert_eq!(
+        tiles(&landing)[1],
+        ("Thorough".to_owned(), "Gemini CLI · low".to_owned(), true),
+        "still chosen, and claiming no mode"
+    );
+    assert_eq!(
+        begun_on(&desk, &phone, "Tidy the build").await,
+        thorough(&[("effort", "low")])
+    );
+
+    desk.shutdown().await;
+    phone.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_combination_kept_with_a_mode_stands_and_begins_without_it_below_unrestricted() {
+    let desk = ServingServer::start_hosting_an_acp_provider("thin-choose-mode-kept").await;
+    let (phone, _holder) = choosing_modes_on(&desk).await;
+    choose_model(&phone, "Thorough").await;
+    set(&phone, "effort", "high").expect("set");
+    set(&phone, "mode", "yolo").expect("set");
+    assert_eq!(
+        begun_on(&desk, &phone, "Map the workspace").await,
+        thorough(&[("effort", "high"), ("mode", "yolo")]),
+        "held to nothing, it runs in the mode chosen"
+    );
+
+    limited(&desk, &phone).await;
+    let landing = phone
+        .landing_until(|landing| tiles(landing).iter().any(|tile| tile.0 == "Thorough"))
+        .await;
+    let kept = landing
+        .models
+        .expect("a selector")
+        .tiles
+        .into_iter()
+        .find(|tile| tile.name == "Thorough")
+        .expect("kept");
+    assert!(!kept.detail.contains("yolo"), "{}", kept.detail);
+    phone.window.choose_model_tile(kept.id).expect("chosen");
+    assert_eq!(
+        begun_on(&desk, &phone, "Tidy the build").await,
+        thorough(&[("effort", "high")])
+    );
+
+    desk.shutdown().await;
+    phone.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_servers_own_agent_at_another_effort_names_none_of_its_mode_below_unrestricted() {
+    let desk = ServingServer::start_hosting_an_acp_provider("thin-choose-mode-own").await;
+    let (phone, _holder) = choosing_modes_on(&desk).await;
+    choose_model(&phone, "Thorough").await;
+    set(&phone, "mode", "yolo").expect("set");
+    begun_on(&desk, &phone, "Map the workspace").await;
+
+    // Its own from now on, mode and all, which the phone gets without it.
+    limited(&desk, &phone).await;
+    let phone = phone.relaunched();
+    let landing = phone
+        .landing_until(|landing| {
+            // Launched again, it may have yet to hear the limit afresh.
+            landing.tag.is_some() && tiles(landing).iter().any(|tile| tile.0 == "Thorough")
+        })
+        .await;
+    assert_eq!(
+        tiles(&landing),
+        [(
+            "Thorough".to_owned(),
+            "Gemini CLI · low · default".to_owned(),
+            true
+        )],
+        "the Server's own, and the same one kept, without the mode of either"
+    );
+    set(&phone, "effort", "high").expect("set");
+    assert_eq!(
+        begun_on(&desk, &phone, "Tidy the build").await,
+        thorough(&[("effort", "high")])
+    );
+
+    desk.shutdown().await;
+    phone.shutdown();
+}
+
+/// The row of the Model Option `id` at the foot of the Landing's sheet.
+fn option_row(landing: &Landing, id: &str) -> Option<ModelOptionRow> {
+    let options = &landing.models.as_ref()?.sheet.options;
+    options.iter().find(|option| option.id == id).cloned()
+}
+
+const UNRESTRICTED: &str = "Requires unrestricted access on the server";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mode_stands_disabled_saying_why_while_the_phone_is_limited_and_is_chosen_again_after() {
+    let desk = ServingServer::start_hosting_an_acp_provider("thin-choose-mode-row").await;
+    let (phone, _holder) = choosing_modes_on(&desk).await;
+    choose_model(&phone, "Thorough").await;
+    set(&phone, "mode", "yolo").expect("set");
+    let landing = phone
+        .landing_until(|landing| tiles(landing).len() == 2)
+        .await;
+    let mode = option_row(&landing, "mode").expect("at the sheet's foot");
+    assert_eq!(mode.why_not_allowed, None);
+
+    // Narrowed while the sheet is up.
+    let landing = limited(&desk, &phone).await;
+    let mode = option_row(&landing, "mode").expect("shown all the same");
+    assert_eq!(mode.why_not_allowed.as_deref(), Some(UNRESTRICTED));
+    let ModelOptionControl::Select { choices, chosen } = mode.control else {
+        panic!("a menu");
+    };
+    assert_eq!(chosen, "ask", "at its own, as it is left to its Provider");
+    assert!(choices.iter().all(|choice| !choice.available));
+    let effort = option_row(&landing, "effort").expect("beside it");
+    assert_eq!(effort.why_not_allowed, None);
+    assert_eq!(
+        set(&phone, "mode", "ask"),
+        Err(ActError::Forbidden {
+            message: UNRESTRICTED.to_owned()
+        })
+    );
+    phone
+        .window
+        .choose_model_option("effort".to_owned(), "low".to_owned())
+        .expect("as ever");
+
+    // Widened again, it is chosen as any option is.
+    desk.grant(&phone.fingerprint(), PeerGrantPreset::Full.grant())
+        .await;
+    phone
+        .landing_until(|landing| {
+            option_row(landing, "mode").is_some_and(|mode| mode.why_not_allowed.is_none())
+        })
+        .await;
+    set(&phone, "mode", "yolo").expect("set");
+    assert_eq!(
+        begun_on(&desk, &phone, "Tidy the build").await,
+        thorough(&[("effort", "low"), ("mode", "yolo")])
+    );
+
+    desk.shutdown().await;
+    phone.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mode_chosen_before_the_limit_fell_is_left_out_as_the_beginning_is_tried_again() {
+    let desk = ServingServer::start_hosting_an_acp_provider("thin-choose-mode-again").await;
+    let phone = Phone::new();
+    let (_holder, main) = refused_preparation(&desk, &phone).await;
+    choose_model(&phone, "Thorough").await;
+    set(&phone, "mode", "yolo").expect("set");
+    let reading = phone.begin_in_new_worktree("Tidy the build");
+    reading
+        .conversation_until(|items| refused(items).is_some())
+        .await;
+
+    limited(&desk, &phone).await;
+    desk.refuse_skills(false);
+    reading.session.try_again().await.expect("asked again");
+    begun(&reading).await;
+    assert_eq!(
+        runs_on(&desk, &reading.session.reference()).await,
+        thorough(&[("effort", "low")])
+    );
+    assert_eq!(linked_worktrees(&main), 1);
+
+    // Kept as it ran, so nothing of the mode is there once it is allowed.
+    phone
+        .landing_until(|landing| tiles(landing).iter().any(|tile| tile.0 == "Thorough"))
+        .await;
+    desk.grant(&phone.fingerprint(), PeerGrantPreset::Full.grant())
+        .await;
+    let landing = phone.landing_until(|landing| landing.tag.is_none()).await;
+    assert!(
+        tiles(&landing).iter().all(|tile| !tile.1.contains("yolo")),
+        "{:?}",
+        tiles(&landing)
+    );
+
+    desk.shutdown().await;
+    phone.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_selector_stands_where_no_session_may_begin_and_what_was_chosen_is_there_after() {
+    let desk = ServingServer::start_offering_a_model("thin-choose-withheld").await;
+    let (phone, _holder, _) = choosing_on(&desk).await;
+    choose_model(&phone, "Thorough").await;
+    phone
+        .landing_until(|landing| tiles(landing).len() == 2)
+        .await;
+
+    desk.hold(&[PeerCapability::SessionsRead]).await;
+    let landing = phone
+        .landing_until(|landing| landing.withheld.is_some())
+        .await;
+    assert_eq!(landing.models, None, "there is nothing to choose for");
+    assert!(!landing.can_send);
+    assert_eq!(landing.agent.as_deref(), Some("none · Scripted"));
+    assert!(
+        matches!(set(&phone, "effort", "high"), Err(ActError::Gone { .. })),
+        "nor by an act its sheet was still up for"
+    );
+
+    desk.hold(&PeerCapability::ALL).await;
+    let landing = phone
+        .landing_until(|landing| landing.models.is_some())
+        .await;
+    assert!(landing.can_send);
+    assert_eq!(
+        tiles(&landing)[1],
+        ("Thorough".to_owned(), "none · low".to_owned(), true)
+    );
+
+    desk.shutdown().await;
+    phone.shutdown();
+}
+
+/// What the row a beginning stands refused as says, and whether trying again
+/// is offered, once it stands so.
+async fn stands_refused(reading: &support::Reading) -> (String, bool) {
+    let stood = reading
+        .conversation_until(|items| refused(items).is_some())
+        .await;
+    stood
+        .items
+        .into_iter()
+        .find_map(|item| match item.kind {
+            ItemKind::Refused {
+                words, try_again, ..
+            } => Some((words, try_again.is_some())),
+            _ => None,
+        })
+        .expect("refused")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_chosen_for_a_beginning_its_server_does_not_allow_is_not_kept() {
+    // Its Provider's postures are none a limit can be told by, so it begins
+    // nothing for a phone held to one, whichever Model is chosen.
+    let desk = ServingServer::start_offering_a_model("thin-choose-forbidden").await;
+    let (phone, _holder, _) = choosing_on(&desk).await;
+    limited(&desk, &phone).await;
+    choose_model(&phone, "Thorough").await;
+    let reading = phone.begin("Tidy the build");
+    let (words, try_again) = stands_refused(&reading).await;
+    assert!(words.starts_with("Could not create session: "), "{words}");
+    assert!(!try_again, "asking again would change nothing");
+    let own = [("Scripted".to_owned(), "none · default".to_owned(), true)];
+    let landing = phone.landing_until(|_| true).await;
+    assert_eq!(tiles(&landing), own);
+
+    desk.shutdown().await;
+    phone.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worktree_no_longer_allowed_for_the_agent_chosen_is_refused_in_the_words_shared() {
+    let desk = ServingServer::start_offering_a_model("thin-choose-forbidden-worktree").await;
+    let phone = Phone::new();
+    let (_holder, _) = refused_preparation(&desk, &phone).await;
+    choose_model(&phone, "Thorough").await;
+    let reading = phone.begin_in_new_worktree("Tidy the build");
+    let (_, try_again) = stands_refused(&reading).await;
+    assert!(try_again);
+
+    desk.hold(&[PeerCapability::SessionsRead]).await;
+    let landing = phone
+        .landing_until(|landing| landing.withheld.is_some())
+        .await;
+    let why = landing.withheld.expect("why");
+    reading.session.try_again().await.expect("asked again");
+    let forbidden = format!("Could not create session: {why}");
+    reading
+        .conversation_until(|items| refused(items).as_ref() == Some(&forbidden))
+        .await;
+    assert_eq!(stands_refused(&reading).await, (forbidden, false));
+
+    // Nothing was begun with it, so it is none of those kept.
+    desk.hold(&PeerCapability::ALL).await;
+    let landing = phone
+        .landing_until(|landing| landing.models.is_some())
+        .await;
+    assert_eq!(tiles(&landing).len(), 1, "{:?}", tiles(&landing));
+
+    desk.shutdown().await;
     phone.shutdown();
 }
