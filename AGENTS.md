@@ -29,6 +29,16 @@ that crate, is built on a Mac alone, by the loop in `ios/AGENTS.md`.
   workspace root. This keeps the same dependency features as the full suite.
   For terminal client unit tests, run `cargo nextest run --locked --tests -p shaman-tui`. The rendering integration
   suite still runs from the workspace root with `cargo nextest run --locked --test integration_tui`.
+- While iterating, repeat the same focused command. Switching between `-p <crate>` and workspace builds can change
+  the enabled dependency features and trigger recompilation.
+- Run Clippy and nextest sequentially in the same worktree so they don't compete for Cargo's build directory lock.
+  To measure compilation separately from test execution, run `cargo nextest run --locked --tests --no-run --timings`
+  and open the HTML report at the path Cargo prints.
+- Keep ordinary test state in `TMPDIR`. For integration tests that stage executables, app bundles or other large
+  fixtures, create temporary directories under `env!("CARGO_TARGET_TMPDIR")` so parallel tests don't fill the macOS
+  RAM disk. See `tests/apply_update.rs`.
+- Before changing code in response to a failure, rerun the failing test against the same build. If it fails
+  intermittently, compare repeated runs on your change and on the unchanged baseline.
 - Code must pass `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`; CI enforces both on every platform Shaman ships for. The toolchain is pinned in `rust-toolchain.toml`; bump it deliberately.
 - Use conventional commits
 - A term being defined in our domain docs does not make it a proper noun. Do not capitalise domain terms for that
