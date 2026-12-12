@@ -169,10 +169,72 @@ import Testing
     #expect(
       model.landing?.withheld == "Read-only access on workstation — ask its owner to allow operating sessions")
     #expect(model.landing?.tag == "read-only")
+    #expect(model.landing?.models == nil, "nothing is chosen for a session that cannot begin")
     #expect(model.landing?.elsewhere != nil)
     #expect(model.text == "half a thought")
     model.send()
     #expect(model.begun == nil)
+  }
+
+  /// The tiles of `model`'s selector as they read, the one chosen marked.
+  private func tiles(_ model: NewSessionModel) -> [String] {
+    (model.landing?.models?.tiles ?? []).map { "\($0.chosen ? "> " : "")\($0.name), \($0.detail)" }
+  }
+
+  @Test func aModeStandsDisabledWhileTheServerLimitsThePhoneAndNothingChosenOrKeptNamesOne() async throws {
+    let core = FakeWindow(.acpProvider)
+    let model = NewSessionModel(core: core)
+    let following = Task { await model.follow() }
+    defer { following.cancel() }
+    try await until { model.landing != nil }
+    let mode = { model.landing?.models?.sheet.options.first { $0.id == "mode" } }
+    #expect(mode()?.whyNotAllowed == nil)
+    model.chooseOption("mode", choice: "yolo")
+    try await until { tiles(model).last == "> Gemini 3 Pro, Gemini CLI · yolo" }
+
+    // Its server limits it while the sheet is up: the row says why, and what was chosen is chosen without its mode.
+    core.fake.limit("workstation", to: .operate)
+    try await until { mode()?.whyNotAllowed == "Requires unrestricted access on the server" }
+    guard case .select(let choices, "default") = mode()?.control else {
+      Issue.record("it does not stand at its own value")
+      return
+    }
+    #expect(choices.allSatisfy { !$0.available })
+    #expect(tiles(model) == ["> Gemini 3 Pro, Gemini CLI · default"], "the server's own, and no mode of it claimed")
+    model.chooseOption("mode", choice: "auto edit")
+    #expect(model.refusedModel == "Requires unrestricted access on the server", "refused all the same")
+    model.chooseModel("gemini/flash")
+    #expect(model.refusedModel == nil)
+
+    core.fake.limit("workstation", to: .full)
+    try await until { mode() == nil && tiles(model).last == "> Gemini 3 Flash, Gemini CLI" }
+    model.chooseModel("gemini/pro")
+    try await until { mode()?.whyNotAllowed == nil && mode() != nil }
+  }
+
+  @Test func aModeKeptBeforeTheLimitIsNoTileOfItsOwn() async throws {
+    let model = NewSessionModel(core: FakeWindow(.acpLimited))
+    let following = Task { await model.follow() }
+    defer { following.cancel() }
+    try await until { model.landing != nil }
+    #expect(tiles(model) == ["> Gemini 3 Pro, Gemini CLI · default"])
+    #expect(model.landing?.tag == "routine limit")
+    #expect(model.landing?.canSend == true)
+  }
+
+  @Test func theSelectorGoesWhileNoSessionMayBeginAndWhatWasChosenIsThereAfter() async throws {
+    let core = FakeWindow(.composing)
+    let model = NewSessionModel(core: core)
+    let following = Task { await model.follow() }
+    defer { following.cancel() }
+    try await until { model.landing != nil }
+    model.chooseModel("claude/haiku-5-5")
+    try await until { tiles(model).contains("> Haiku 5.5, Claude") }
+    core.fake.limit("workstation", to: .observe)
+    try await until { model.landing?.withheld != nil }
+    #expect(model.landing?.models == nil)
+    core.fake.limit("workstation", to: .full)
+    try await until { tiles(model).contains("> Haiku 5.5, Claude") }
   }
 
   @Test func aSessionIsOfferedToBeginOnlyWhereSomeServerLetsThisPhone() async throws {

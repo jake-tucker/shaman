@@ -13,6 +13,8 @@
       let id: String
       let label: String
       let kind: Kind
+      /// Whether it is an ACP Provider's mode, which a Server holding the phone to a limit takes none of.
+      var isMode = false
 
       /// The value it stands at where none is chosen.
       var own: String {
@@ -117,12 +119,17 @@
           Model(
             id: "gemini/pro", name: "Gemini 3 Pro", about: "Over ACP", price: 2, context: "1M",
             options: [
-              Option(id: "mode", label: "Mode", kind: .select(["default", "auto edit", "yolo"], own: "default"))
+              Option(
+                id: "mode", label: "Mode", kind: .select(["default", "auto edit", "yolo"], own: "default"), isMode: true
+              )
             ]
           ),
           Model(id: "gemini/flash", name: "Gemini 3 Flash", about: "Over ACP", price: 1, context: "1M"),
         ])
     ]
+
+    /// The one combination the phone last began a Session with on that workstation, in a mode it chose.
+    static let acpRecents: [Combination] = [Combination(model: "gemini/pro", values: ["mode": "yolo"])]
 
     /// How many combinations are kept, as the core keeps them: more than stand as tiles.
     static let kept = 8
@@ -133,19 +140,30 @@
       Combination(model: "codex/gpt-codex", values: ["effort": "medium", "verbosity": "normal"]),
     ]
 
-    /// What a window chooses among: the catalog, the Server's own combination, what is chosen, the combinations kept
-    /// and what the sheet is searched for.
+    /// What a window chooses among: the catalog, the Server's own combination, what is chosen, the combinations kept,
+    /// what the sheet is searched for and why no mode may be chosen, where none may.
     struct Choosing: Sendable {
       let catalog: [Provider]
       var chosen: Combination?
       var recents: [Combination]
       var query = ""
+      var whyNoModes: String?
 
       /// The Server's own: its first Provider's first Model, each option at its own value.
-      var own: Combination { catalog[0].models[0].own }
+      var own: Combination { allowed(catalog[0].models[0].own) }
 
       /// What a Session begun now begins with.
-      var standing: Combination { chosen ?? own }
+      var standing: Combination { chosen.map(allowed) ?? own }
+
+      /// `combination` as the Server takes it from the phone: naming no mode where it takes none.
+      private func allowed(_ combination: Combination) -> Combination {
+        guard whyNoModes != nil, let (_, model) = find(combination.model) else { return combination }
+        var combination = combination
+        for option in model.options where option.isMode {
+          combination.values[option.id] = nil
+        }
+        return combination
+      }
 
       private func find(_ model: String) -> (Provider, Model)? {
         for provider in catalog {
@@ -161,7 +179,7 @@
       var combinations: [Combination] {
         var tiles = [own]
         // One whose Model the catalog no longer offers to be chosen stands as no tile.
-        for recent in recents where !tiles.contains(recent) && find(recent.model)?.1.unavailable == false {
+        for recent in recents.map(allowed) where !tiles.contains(recent) && find(recent.model)?.1.unavailable == false {
           tiles.append(recent)
         }
         tiles = Array(tiles.prefix(3))
@@ -177,6 +195,9 @@
         let tiles = combinations.enumerated().compactMap { index, combination -> ModelTile? in
           guard let (provider, model) = find(combination.model) else { return nil }
           let words = model.options.compactMap { option -> String? in
+            if option.isMode && whyNoModes != nil {
+              return nil
+            }
             let value = combination.values[option.id] ?? option.own
             switch option.kind {
             case .select: return value
@@ -202,14 +223,15 @@
         }
         let options = (find(standing.model)?.1.options ?? []).map { option in
           let value = standing.values[option.id] ?? option.own
+          let why = option.isMode ? whyNoModes : nil
           let control: ModelOptionControl =
             switch option.kind {
             case .select(let choices, _):
               .select(
-                choices: choices.map { ModelOptionChoiceRow(id: $0, label: $0, available: true) }, chosen: value)
+                choices: choices.map { ModelOptionChoiceRow(id: $0, label: $0, available: why == nil) }, chosen: value)
             case .toggle: .toggle(on: value == "on")
             }
-          return ModelOptionRow(id: option.id, label: option.label, control: control)
+          return ModelOptionRow(id: option.id, label: option.label, control: control, whyNotAllowed: why)
         }
         return ModelSelector(
           tiles: tiles, other: "Other model",
@@ -239,14 +261,18 @@
         if model.unavailable {
           throw .Invalid(message: "Unavailable")
         }
-        return choice(standing.model == id ? standing : model.own)
+        return choice(standing.model == id ? standing : allowed(model.own))
       }
 
-      /// What is chosen with its Model's option `option` set to `value`; none where that is the Server's own.
+      /// What is chosen with its Model's option `option` set to `value`; none where that is the Server's own. Refused,
+      /// saying why, where the Server does not let the phone set it.
       func setting(_ option: String, to value: String) throws(ActError) -> Combination? {
         var standing = standing
         guard let offered = find(standing.model)?.1.options.first(where: { $0.id == option }) else {
           throw .Gone(message: "That is no longer offered")
+        }
+        if offered.isMode, let whyNoModes {
+          throw .Forbidden(message: whyNoModes)
         }
         switch offered.kind {
         case .select(let choices, _) where choices.contains(value): break

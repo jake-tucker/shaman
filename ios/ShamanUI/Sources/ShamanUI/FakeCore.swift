@@ -49,6 +49,9 @@
       /// the Landing names it led by the plug, and while a Turn of `/1` works, send queues what is written behind it
       /// and a Prompt queued offers no "Steer now".
       case acpProvider
+      /// The `acpProvider` phone whose workstation holds it to routine work, and so takes no mode of it: the last
+      /// Session it began there, in a mode, was begun before.
+      case acpLimited
       /// The `several` phone, which also lists a Sidekick's Session on the workstation, `workstation-key/20`, whose tree
       /// is headed "Subagents" and stands the Subagents it spawned, as every tree does, and a Session it acted on, on
       /// the laptop, listed as a row of its own.
@@ -175,9 +178,13 @@
       acts = FakeActs(keepingDraftsIn: drafts)
       device = Mutex(Self.device(in: scenario))
       // The laptop is too old to say, as it is to say which Agent a new Session would get, but where it limits the phone.
-      limits = Mutex(
-        scenario == .limited
-          ? ["workstation": .observe, "laptop": .operate, "homelab": .paused] : ["laptop": .unsaid])
+      let limits: [String: FakeAccess] =
+        switch scenario {
+        case .limited: ["workstation": .observe, "laptop": .operate, "homelab": .paused]
+        case .acpLimited: ["workstation": .operate]
+        default: ["laptop": .unsaid]
+        }
+      self.limits = Mutex(limits)
       unrestricted = scenario == .limited ? ["laptop-key/4", "laptop-key/5"] : []
       let relayScenarios: [Scenario] = [.relayLogin, .relayed, .loginNeeded, .otherAccount, .relayTurnedOff]
       relayed = Mutex(relayScenarios.contains(scenario) ? ["workstation"] : [])
@@ -220,7 +227,7 @@
         switch scenario {
         case .fresh, .named, .pairAgain: []
         case .paired, .offline, .unreadTree, .unreadableTree, .subagentStopRefused, .subagentWaits, .subagentsWait,
-          .longSubagentName, .composing, .acpProvider, .relayLogin, .relayed, .loginNeeded, .otherAccount,
+          .longSubagentName, .composing, .acpProvider, .acpLimited, .relayLogin, .relayed, .loginNeeded, .otherAccount,
           .relayTurnedOn,
           .relayTurnedOff, .lastRemovedThere, .longSession, .pausedThere:
           [Self.workstation(named: "workstation")]
@@ -230,7 +237,14 @@
         case .emptyServer: [Self.scratch]
         }
       sidekick = scenario == .sidekick
-      onAnAcpProvider = scenario == .acpProvider
+      onAnAcpProvider = scenario == .acpProvider || scenario == .acpLimited
+      let recents: [FakeModels.Combination] =
+        switch scenario {
+        case .acpProvider: []
+        case .acpLimited: FakeModels.acpRecents
+        default: FakeModels.recents
+        }
+      recentModels = Mutex(recents)
       held = Mutex(remotes)
       unanswered = scenario == .reaching ? ["homelab"] : []
       let unreachable: [String: UnreachableHint] =
@@ -277,7 +291,7 @@
           }
         }
       }
-      if scenario == .composing || scenario == .acpProvider || scenario == .pausedThere || scenario == .limited {
+      if [.composing, .acpProvider, .acpLimited, .pausedThere, .limited].contains(scenario) {
         turnedWorkspace.withLock { $0["workstation"] = "shaman" }
       }
       if sidekick {
@@ -421,18 +435,21 @@
       tellWindows { $0.tellListing() }
     }
 
-    /// The combinations Sessions were last begun with on the workstation, the latest first: `FakeModels.recents`, and
-    /// ahead of them each one a Session has been begun with since.
-    private let recentModels = Mutex(FakeModels.recents)
+    /// The combinations Sessions were last begun with on the workstation, the latest first: those the phone opened
+    /// with, as its scenario has them, and ahead of them each one a Session has been begun with since.
+    private let recentModels: Mutex<[FakeModels.Combination]>
 
     /// What a window whose Outlook stands at `remote` chooses its Agent among, where that Remote names one and lists
-    /// its Models, as the workstation alone does: an ACP Provider's two Models where it runs its Agents on one, with
-    /// nothing kept, and three Native Providers' otherwise.
+    /// its Models, as the workstation alone does: an ACP Provider's two Models where it runs its Agents on one, and
+    /// three Native Providers' otherwise. Nothing is chosen where that Remote lets the phone begin no Session, and no
+    /// mode where it holds the phone to a limit.
     func models(on remote: String) -> FakeModels.Choosing? {
-      guard remote == "workstation" else { return nil }
-      return onAnAcpProvider
-        ? FakeModels.Choosing(catalog: FakeModels.acp, recents: [])
-        : FakeModels.Choosing(catalog: FakeModels.native, recents: recentModels.withLock { $0 })
+      let named = held.withLock { $0.count > 1 } ? remote : "the server"
+      let access = access(of: remote)
+      guard remote == "workstation", access.withheld(named) == nil else { return nil }
+      return FakeModels.Choosing(
+        catalog: onAnAcpProvider ? FakeModels.acp : FakeModels.native, recents: recentModels.withLock { $0 },
+        whyNoModes: access.whyModesNotAllowed(named))
     }
 
     /// Keeps `combination`, which a Session was just begun with, first among the ones kept, and no more of them than

@@ -186,7 +186,7 @@ private struct ModelRowButton: View {
 }
 
 /// The Model Options of the Model chosen, at the sheet's foot: one chosen from several as a labelled menu, one turned
-/// on or off as a switch.
+/// on or off as a switch, and one its Server does not let this phone set dimmed, saying why beneath it.
 private struct ModelSheetFoot: View {
   let options: [ModelOptionRow]
   let model: NewSessionModel
@@ -198,41 +198,16 @@ private struct ModelSheetFoot: View {
           ModelRefusal(words: refused)
         }
         ForEach(options, id: \.id) { option in
-          switch option.control {
-          case .select(let choices, let chosen):
-            LabeledContent {
-              Picker(
-                selection: Binding {
-                  chosen
-                } set: { choice in
-                  model.chooseOption(option.id, choice: choice)
-                }
-              ) {
-                ForEach(choices, id: \.id) { choice in
-                  Text(verbatim: choice.label)
-                    .tag(choice.id)
-                    .selectionDisabled(!choice.available)
-                }
-              } label: {
-                Text(verbatim: option.label)
-              }
-              .pickerStyle(.menu)
-              .labelsHidden()
-              .accessibilityIdentifier("models.option.\(option.id)")
-            } label: {
-              Text(verbatim: option.label)
+          VStack(alignment: .leading, spacing: 2) {
+            ModelOptionControlRow(option: option, model: model)
+              .disabled(option.whyNotAllowed != nil)
+            if let why = option.whyNotAllowed {
+              Text(verbatim: why)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("models.option.\(option.id).why")
             }
-          case .toggle(let on):
-            Toggle(
-              isOn: Binding {
-                on
-              } set: { on in
-                model.toggleOption(option.id, on: on)
-              }
-            ) {
-              Text(verbatim: option.label)
-            }
-            .accessibilityIdentifier("models.option.\(option.id)")
           }
         }
       }
@@ -240,6 +215,56 @@ private struct ModelSheetFoot: View {
       .padding(.vertical, 10)
       .background(.bar)
     }
+  }
+}
+
+/// A Model Option beside what sets it, its label dimmed as its control is where it cannot be set.
+private struct ModelOptionControlRow: View {
+  let option: ModelOptionRow
+  let model: NewSessionModel
+
+  var body: some View {
+    switch option.control {
+    case .select(let choices, let chosen):
+      LabeledContent {
+        Picker(
+          selection: Binding {
+            chosen
+          } set: { choice in
+            model.chooseOption(option.id, choice: choice)
+          }
+        ) {
+          ForEach(choices, id: \.id) { choice in
+            Text(verbatim: choice.label)
+              .tag(choice.id)
+              .selectionDisabled(!choice.available)
+          }
+        } label: {
+          Text(verbatim: option.label)
+        }
+        .pickerStyle(.menu)
+        .labelsHidden()
+        .accessibilityIdentifier("models.option.\(option.id)")
+      } label: {
+        label
+      }
+    case .toggle(let on):
+      Toggle(
+        isOn: Binding {
+          on
+        } set: { on in
+          model.toggleOption(option.id, on: on)
+        }
+      ) {
+        label
+      }
+      .accessibilityIdentifier("models.option.\(option.id)")
+    }
+  }
+
+  private var label: some View {
+    Text(verbatim: option.label)
+      .foregroundStyle(option.whyNotAllowed == nil ? .primary : .secondary)
   }
 }
 

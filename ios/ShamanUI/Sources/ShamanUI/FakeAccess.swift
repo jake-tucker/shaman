@@ -60,6 +60,14 @@
         lower: "Lower this session to Accept edits")
     }
 
+    /// Why an ACP Provider's mode may not be chosen, where its Remote holds the phone to any limit.
+    func whyModesNotAllowed(_ named: String) -> String? {
+      switch self {
+      case .unsaid, .full: nil
+      case .operate, .observe, .paused: "Requires unrestricted access on \(named)"
+      }
+    }
+
     /// What the Workspace Picker says beneath the Workspaces of one whose directories the phone may not read.
     func pickerNote(_ named: String) -> String? {
       self == .observe ? "Directory browsing is not allowed on \(named)" : nil

@@ -179,7 +179,10 @@ when tried again; and one holding "forbidden" its server does not let this phone
 again. In `acpProvider` the `composing` phone's workstation runs its Agents on an ACP Provider that takes
 no steer, so the Landing's one tile reads "Gemini 3 Pro" over "Gemini CLI · default · default", led by the plug, its
 sheet listing that Provider's two Models with Mode at its foot, and while `/1` works, send queues what is
-written behind the Turn, offering nothing on holding it, and the Prompt queued offers no "Steer now". In `paired` no
+written behind the Turn, offering nothing on holding it, and the Prompt queued offers no "Steer now". `acpLimited` is
+that phone held to routine work by its workstation, which takes no mode of it then: the tile reads "Gemini CLI ·
+default", the combination kept with a mode before the limit stands as no tile of its own, and Mode stands at the sheet's
+foot disabled over "Requires unrestricted access on the server". In `paired` no
 Workspace is remembered, so the screen asks for one and send is disabled;
 in `unreachable`, opening `homelab-key/2` turns the Outlook toward the home lab, where nothing begins until it answers.
 The workstation names the Agent a new Session would get and lists its Models, `FakeModels`' catalog of Claude, Codex
@@ -516,14 +519,18 @@ If the phone is locked, stop and ask for it to be unlocked.
   the input, the rest in a banner over the screen that asked.
 - The Agent a Session begun from the Landing gets is chosen on the Landing's model selector, which the core writes
   whole, tiles, sheet and options, as `Landing.models`, and stands only where the Outlook's Server names an Agent and
-  its Model Catalog is in hand; elsewhere the Landing shows `agent`, or nothing, and the Session is left to its Server.
-  What is chosen is the window's and one new-session screen's: `NewSessionModel` names its screen as it follows the
-  Landing (`landing(for:)`), so a screen followed again, as after the Workspace Picker or a turn, keeps its choice,
-  and another starts on the Server's own. It is never kept by the scene. The combinations Sessions were begun with are
-  the device's, kept for each Remote in the core's own file, and stand as tiles in every window. The sheet is
-  presented by "Other model" alone, and the new-session screen never takes the keyboard by itself. A combination is
-  kept once its Server is seen holding the Session, never for a beginning refused or unanswered, and the Server's own
-  combination, however it is come back to, is nothing chosen, so a Session begun with it names no Agent.
+  lets this phone begin a Session, and its Model Catalog is in hand; elsewhere the Landing shows `agent`, or nothing,
+  and the Session is left to its Server. What is chosen is the window's and one new-session screen's: `NewSessionModel`
+  names its screen as it follows the Landing (`landing(for:)`), so a screen followed again, as after the Workspace
+  Picker or a turn, keeps its choice, and another starts on the Server's own. It is never kept by the scene. The
+  combinations Sessions were begun with are the device's, kept for each Remote in the core's own file, and stand as
+  tiles in every window. The sheet is presented by "Other model" alone, and the new-session screen never takes the
+  keyboard by itself. A combination is kept once its Server is seen holding the Session, never for a beginning refused
+  or unanswered, and the Server's own combination, however it is come back to, is nothing chosen, so a Session begun
+  with it names no Agent. Below an `unrestricted` limit the Server refuses a Session that names an ACP Provider's mode,
+  so the core leaves the mode out of every tile, of what is begun with and of what is kept, judged by the Grant as each
+  is drawn and again as the Session is asked for: one chosen or kept while modes were allowed names its mode again once
+  they are. An option the Server does not let this phone set stands disabled with its `whyNotAllowed` beneath it.
 - What a server lets this phone do, its Grant (ADR-0106, ADR-0107), the core says and Swift judges nothing of. A frame
   with `withheld` has no composer, and that line stands in its place, in the same part of the foot; what the composer
   held is kept. A header's `tags` are short and never cut before the place beside them is. The words are kept for

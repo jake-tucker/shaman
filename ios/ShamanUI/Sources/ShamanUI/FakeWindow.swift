@@ -216,8 +216,8 @@
       return landingListeners.stream(now: currentLanding())
     }
 
-    /// What this window chooses its Agent among, where its Landing stands a selector: what was chosen for another
-    /// Remote is chosen no more.
+    /// What this window chooses its Agent among, where its Landing stands a selector, as none does where the Remote
+    /// lets the phone begin no Session: what was chosen for another Remote is chosen no more.
     private func currentModels() -> FakeModels.Choosing? {
       guard let remote = currentRemote(), var models = fake.models(on: remote) else { return nil }
       models.chosen = chosenModel.withLock { chosen in

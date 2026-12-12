@@ -218,4 +218,25 @@ final class ModelSelectorTests: XCTestCase {
     XCTAssertTrue(app.descendants(matching: .any)["models.option.mode"].exists, "its Mode at the sheet's foot")
     attach("An ACP Provider's models")
   }
+
+  @MainActor
+  func testAModeIsShownDisabledSayingWhyWhereTheServerLimitsThePhone() {
+    let app = composing("acpLimited")
+    let stood = tiles(1, in: app)
+    XCTAssertEqual(stood.map(\.label), ["Gemini 3 Pro, Gemini CLI · default"], "claiming no mode, the one kept neither")
+    _ = otherModel(app)
+    let why = app.staticTexts["models.option.mode.why"]
+    XCTAssertTrue(why.waitForExistence(timeout: 10))
+    XCTAssertEqual(why.label, "Requires unrestricted access on the server")
+    let mode = app.descendants(matching: .any)["models.option.mode"]
+    XCTAssertTrue(mode.exists, "shown all the same")
+    XCTAssertFalse(mode.isEnabled)
+    attach("A mode its server does not let this phone choose")
+
+    // Another Model is chosen as ever, and has no mode to say anything of.
+    row("Gemini 3 Flash", in: app).tap()
+    XCTAssertTrue(why.waitForNonExistence(timeout: 10))
+    app.buttons["models.done"].tap()
+    chosen("Gemini 3 Flash, Gemini CLI", in: app)
+  }
 }
