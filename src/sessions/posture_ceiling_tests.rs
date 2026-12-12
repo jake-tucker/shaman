@@ -1330,3 +1330,53 @@ async fn a_sidekick_is_held_to_its_peers_ceilings_by_the_next_process_too() {
         assert_eq!(reloaded.heard_peers.iter().collect::<Vec<_>>(), expected);
     }
 }
+
+/// Work a paired device holds below `unrestricted` changes nothing on a Forge
+/// through the Broker, which no Agent short of unrestricted does unasked: a
+/// Subagent the Peer spawned here and everything beneath it, a Session the
+/// Peer's words are in, and whatever either delegates to a Remote. Raised to
+/// `unrestricted`, it is held to nothing, and work no Peer is in never was
+/// (ADR-0107, ADR-0112).
+#[tokio::test]
+async fn a_peers_ceiling_below_unrestricted_holds_its_work_off_forge_writes() {
+    let fixture = Fixture::holding(PostureCeiling::Routine).await;
+    let held_to = |session_id| {
+        fixture
+            .store
+            .forge_stand(session_id)
+            .expect("it is held here")
+            .held_to
+    };
+    let delegates_read_only = |session_id| {
+        fixture
+            .store
+            .state
+            .lock()
+            .unwrap()
+            .forge_reach_beneath(session_id, crate::protocol::BrokerForgeWrites::Full)
+            .read_only
+    };
+
+    let peers = fixture.peers_subagent("claude", claude(BypassPermissions));
+    let beneath = fixture.beneath(peers, "codex");
+    let heard = begun_by(&fixture, Some(PEER), AcceptEdits);
+    let own = fixture.own(BypassPermissions);
+    for session_id in [peers, beneath, heard] {
+        assert_eq!(held_to(session_id), Some(PostureCeiling::Routine));
+        assert!(delegates_read_only(session_id));
+    }
+    assert_eq!(held_to(own), None, "no Peer's words are in the user's own");
+    assert!(!delegates_read_only(own));
+
+    // The lowest of the Peers whose words a Session holds is what holds it.
+    fixture.ceilings.set("another peer", PostureCeiling::Ask);
+    fixture.store.note_heard(heard, "another peer");
+    assert_eq!(held_to(heard), Some(PostureCeiling::Ask));
+
+    fixture.ceilings.set(PEER, PostureCeiling::Unrestricted);
+    for session_id in [peers, beneath] {
+        assert_eq!(held_to(session_id), None);
+    }
+    assert_eq!(held_to(heard), Some(PostureCeiling::Ask));
+    fixture.close().await;
+}

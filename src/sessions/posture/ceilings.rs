@@ -606,6 +606,22 @@ impl SessionStoreState {
         }
     }
 
+    /// The lowest Posture Ceiling of the Peers whose work the tree of
+    /// `session_id` is, where any Peer's it is: the Peer owning it, where one
+    /// spawned it here, and each whose words the Session heading it has taken.
+    pub(in crate::sessions) fn peers_ceiling_over(
+        &self,
+        session_id: SessionId,
+    ) -> Option<PostureCeiling> {
+        let heard = self
+            .top_level_of(session_id)
+            .and_then(|head| self.ceiling_on(Asker::Sidekick(head)));
+        self.ceiling_over(session_id)
+            .into_iter()
+            .chain(heard)
+            .min_by_key(|ceiling| ceiling.level())
+    }
+
     /// [`SessionStore::sidekick_limit`], under the store's lock.
     fn sidekick_limit(&self, sidekick: SessionId) -> Option<SidekickLimit> {
         self.ceiling_on(Asker::Sidekick(sidekick))

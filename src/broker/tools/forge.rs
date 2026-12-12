@@ -290,6 +290,14 @@ impl ForgeTool {
                 "{name} is not offered: your session, or one above it, is read-only, so nothing on \
                  GitHub may be changed from it. Tell the user what you would have changed."
             )
+        } else if let Some(ceiling) = forge.held_to {
+            format!(
+                "{name} is not offered: this is work for a device paired with this server, \
+                 which may have its agents run no further than `{}` here, and only an agent \
+                 running unrestricted changes anything on GitHub through Shaman unasked. Tell \
+                 the user what you would have changed.",
+                ceiling.wire_name()
+            )
         } else if matches!(forge.writes, BrokerForgeWrites::ReadOnly) {
             format!(
                 "{name} is not offered: the user's `broker.forgeWrites` setting is readOnly, so \
@@ -464,6 +472,7 @@ impl From<ForgeTool> for BrokerTool {
 mod tests {
     use super::*;
     use crate::broker::access::ForgeReach;
+    use crate::protocol::PostureCeiling;
 
     /// A Tool is found in the table by its own place in the enum.
     #[test]
@@ -482,6 +491,7 @@ mod tests {
         subagent: false,
         writes: BrokerForgeWrites::Full,
         read_only: false,
+        held_to: None,
     };
 
     const READS: [&str; 3] = ["read_pull_request", "read_ci_logs", "read_issue"];
@@ -554,6 +564,10 @@ mod tests {
             remotes: true,
             ..WHOLE
         };
+        let held = ForgeReach {
+            held_to: Some(PostureCeiling::Routine),
+            ..WHOLE
+        };
         let reading = &[&READS[..], &LISTS, &LINKS, &WATCHES];
         for (who, profile, expected) in [
             (
@@ -618,6 +632,26 @@ mod tests {
                 BrokerProfile::new(PeersSubagent, true).reaching(WHOLE),
                 all(&[&READS, &LISTS, &WRITES, &MERGE]),
             ),
+            // Work a paired device holds below unrestricted changes nothing
+            // on a Forge, whoever asks it there (ADR-0107).
+            (
+                "a peer's subagent held to its ceiling",
+                BrokerProfile::new(PeersSubagent, true).reaching(held),
+                all(&[&READS, &LISTS]),
+            ),
+            (
+                "a session a held peer's words are in",
+                agent(held),
+                all(reading),
+            ),
+            (
+                "one a peer holds to nothing",
+                agent(ForgeReach {
+                    held_to: None,
+                    ..held
+                }),
+                all(&[&READS, &LISTS, &LINKS, &WATCHES, &WRITES, &MERGE]),
+            ),
             (
                 "a sidekick",
                 BrokerProfile::new(Sidekick, true).reaching(WHOLE),
@@ -678,6 +712,13 @@ mod tests {
                     ..WHOLE
                 },
                 "read-only",
+            ),
+            (
+                ForgeReach {
+                    held_to: Some(PostureCeiling::Contained),
+                    ..WHOLE
+                },
+                "no further than `contained`",
             ),
             (
                 ForgeReach {

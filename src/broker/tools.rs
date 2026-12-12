@@ -1083,6 +1083,7 @@ impl BrokerTools {
         // Whatever else keeps it from them is what it is to be told.
         if forge.pinned
             || forge.read_only
+            || forge.held_to.is_some()
             || matches!(forge.writes, BrokerForgeWrites::ReadOnly)
             || profile.role() == BrokerRole::Sidekick
         {

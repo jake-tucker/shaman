@@ -32,8 +32,8 @@ use serde::{Deserialize, Serialize};
 use crate::forge::hygiene::clean_line;
 use crate::protocol::{
     AcpPermissions, Activity, ActivityId, ApprovalPosture, BrokerForgeWrites, ClaudePermissionMode,
-    CodexSandboxMode, CopilotPermissions, ModelOptionValue, PinnedForgeRepository, Session,
-    SessionChange, SessionId, SpawnerForgeReach, TurnId, Workspace, WorkspaceId,
+    CodexSandboxMode, CopilotPermissions, ModelOptionValue, PinnedForgeRepository, PostureCeiling,
+    Session, SessionChange, SessionId, SpawnerForgeReach, TurnId, Workspace, WorkspaceId,
 };
 
 use super::{SessionStore, SessionStoreState, projection::active_turn_id};
@@ -183,6 +183,10 @@ pub(crate) struct ForgeStand {
     pub(crate) directory: std::path::PathBuf,
     pub(crate) subagent: bool,
     pub(crate) read_only: bool,
+    /// The Posture Ceiling below `unrestricted` that the Peers whose work it is
+    /// hold it to, where any do (ADR-0107): its Agent then changes nothing on
+    /// a Forge, which no Agent short of unrestricted does unasked.
+    pub(crate) held_to: Option<PostureCeiling>,
     /// What the Servers above this one hold it to, beside this one's Setting.
     pub(crate) writes: BrokerForgeWrites,
     /// The remotes it was pinned to.
@@ -271,6 +275,7 @@ impl SessionStore {
             directory: session.execution_directory.path.clone(),
             subagent: session.is_subagent(),
             read_only: state.tree_is_read_only(session_id),
+            held_to: state.held_by_peers(session_id),
             writes: state.writes_allowed_above(session_id),
             pinned: state.pinned_above(session_id),
             unrestricted: session
@@ -502,6 +507,13 @@ impl SessionStoreState {
         true
     }
 
+    /// The ceiling below `unrestricted` the Peers whose work `session_id` is
+    /// hold it to, where any do.
+    fn held_by_peers(&self, session_id: SessionId) -> Option<PostureCeiling> {
+        self.peers_ceiling_over(session_id)
+            .filter(|ceiling| !ceiling.is_unrestricted())
+    }
+
     /// What the Servers above this one let the tree of `session_id` change.
     fn writes_allowed_above(&self, session_id: SessionId) -> BrokerForgeWrites {
         match self.head_of(session_id) {
@@ -569,7 +581,9 @@ impl SessionStoreState {
             }
         }
         SpawnerForgeReach {
-            read_only: self.tree_is_read_only(spawner),
+            // Work a Peer holds to a ceiling changes nothing wherever it is
+            // delegated.
+            read_only: self.tree_is_read_only(spawner) || self.held_by_peers(spawner).is_some(),
             writes: forge_writes.stricter(self.writes_allowed_above(spawner)),
             repositories,
         }

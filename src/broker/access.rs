@@ -31,7 +31,7 @@ use super::{
 };
 use crate::{
     memories::{MemoryIndex, MemoryStore},
-    protocol::{BrokerForgeWrites, Session, SessionId, SettingsSnapshot},
+    protocol::{BrokerForgeWrites, PostureCeiling, Session, SessionId, SettingsSnapshot},
     provider::ProviderSubagentId,
     server::{PullRequests, operations::CloneRoots},
     sessions::SessionStore,
@@ -187,6 +187,9 @@ pub(crate) struct ForgeReach {
     /// Whether the caller's own Approval Posture, or that of any Session
     /// above it, lets it change nothing.
     pub(crate) read_only: bool,
+    /// The Posture Ceiling below `unrestricted` the Peers whose work the
+    /// caller is hold it to, where any do (ADR-0107).
+    pub(crate) held_to: Option<PostureCeiling>,
 }
 
 impl ForgeReach {
@@ -199,6 +202,7 @@ impl ForgeReach {
         subagent: true,
         writes: BrokerForgeWrites::ReadOnly,
         read_only: true,
+        held_to: None,
     };
 
     /// Whether the caller may change anything on a Forge.
@@ -207,6 +211,7 @@ impl ForgeReach {
             && self.own_repository
             && self.pinned
             && !self.read_only
+            && self.held_to.is_none()
             && !matches!(self.writes, BrokerForgeWrites::ReadOnly)
     }
 
@@ -271,6 +276,7 @@ impl ForgeStanding {
             subagent: stand.subagent || role == BrokerRole::PeersSubagent,
             writes: settings.settings.broker.forge_writes.stricter(stand.writes),
             read_only: stand.read_only,
+            held_to: stand.held_to,
         }
     }
 

@@ -504,6 +504,99 @@ async fn a_peers_sidekick_changes_no_memory() {
     on.shutdown().await;
 }
 
+/// What a Session links and watches is changed by no Sidekick a Peer holds to
+/// a limit, here or on a Remote, and what a Forge holds it reads on this Server
+/// alone, as it reads a Session: until the Peer is held to nothing (ADR-0112).
+#[tokio::test]
+async fn a_peers_sidekick_links_and_watches_nothing_and_reads_a_forge_here_alone() {
+    let mut on = OneServerOn::start("held-sidekick-forge").await;
+    let (_, _peers_provider, mut peers) = on.peers_sidekick().await;
+    let (_, _users_provider, mut users) = on.users_sidekick().await;
+    let request = beginning(&on.paired);
+    let own = on
+        .paired
+        .serving
+        .ask(Method::POST, "/v1/sessions", Some(&request))
+        .await;
+    let own = begun(own).await.session.id;
+    let (_own_provider, _) = on_broker(&mut on.paired).await;
+    let pull_request = "https://github.com/octo/vault/pull/7";
+    let issue = "https://github.com/octo/vault/issues/8";
+    let changing = |origin: Option<&str>, session_id: SessionId| {
+        let place = |mut arguments: Value| {
+            arguments["session_id"] = json!(session_id);
+            if let Some(origin) = origin {
+                arguments["origin"] = json!(origin);
+            }
+            arguments
+        };
+        vec![
+            ("link_pull_request", place(json!({ "url": pull_request }))),
+            (
+                "link_pull_requests",
+                place(json!({ "urls": [pull_request] })),
+            ),
+            ("unlink_pull_request", place(json!({ "url": pull_request }))),
+            ("link_issue", place(json!({ "url": issue }))),
+            ("unlink_issue", place(json!({ "url": issue }))),
+        ]
+    };
+    let held = |refused: &str| {
+        refused.contains("held to `routine`")
+            && refused.contains("can link, unlink and watch no issue or pull request")
+    };
+
+    for (tool, arguments) in changing(None, own)
+        .into_iter()
+        .chain(changing(Some(ATTIC), on.theirs))
+    {
+        let refused = peers.refusal(tool, arguments).await;
+        assert!(held(&refused), "{tool}: {refused}");
+    }
+    for (tool, arguments) in [
+        (
+            "read_pull_request",
+            json!({ "url": pull_request, "origin": ATTIC }),
+        ),
+        (
+            "list_pull_requests",
+            json!({ "repository": "octo/vault", "origin": ATTIC }),
+        ),
+        ("read_issue", json!({ "url": issue, "origin": ATTIC })),
+        ("list_issues", json!({ "origin": ATTIC })),
+        ("list_issues", json!({ "origin": "everywhere" })),
+        (
+            "list_session_pull_requests",
+            json!({ "session_id": on.theirs, "origin": ATTIC }),
+        ),
+    ] {
+        let refused = peers.refusal(tool, arguments).await;
+        assert!(
+            refused.contains("does nothing on another server"),
+            "{tool}: {refused}"
+        );
+    }
+    let listed = answered(
+        &mut peers,
+        "list_session_pull_requests",
+        json!({ "session_id": own }),
+    )
+    .await;
+    assert!(listed.is_object(), "{listed}");
+
+    // The user's own Sidekick, and the Peer's once it holds the Peer to
+    // nothing, are refused none of it for any limit.
+    for client in [&mut users, &mut peers] {
+        for (tool, arguments) in changing(None, own) {
+            let result = client.call_tool(tool, arguments).await;
+            let said = result.to_string();
+            assert!(!said.contains("held to"), "{tool}: {said}");
+        }
+        on.paired.hold(PostureCeiling::Unrestricted).await;
+    }
+    on.shutdown().await;
+}
+
 /// A Peer has no Sidekick bring a Repository of its naming onto this machine,
 /// nor onto a Remote's.
 #[tokio::test]

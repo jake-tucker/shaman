@@ -599,6 +599,7 @@ mod tests {
             subagent: false,
             writes: BrokerForgeWrites::Full,
             read_only: false,
+            held_to: None,
         };
         let told = |profile: BrokerProfile, forge| {
             note_for(
