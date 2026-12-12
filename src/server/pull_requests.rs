@@ -1375,7 +1375,29 @@ impl PullRequests {
     }
 }
 
+/// Refuses the Peer asking of `directory` where it may not browse this
+/// machine and `directory` is no Session's place here: Git read there is what
+/// lies in it, which a Session's own Worktree is that Session's (ADR-0114).
+#[allow(clippy::result_large_err)]
+fn refuse_browsing(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    directory: &Path,
+) -> Result<(), Response> {
+    use crate::protocol::{PeerCapability, SessionError};
+    let browses = super::brokered::asking_peer(state, headers)?
+        .is_none_or(|peer| peer.grant.allows(PeerCapability::FilesystemRead));
+    if browses || state.sessions.is_a_sessions_place(directory) {
+        return Ok(());
+    }
+    Err(super::error_response(
+        StatusCode::FORBIDDEN,
+        SessionError::capability_required(PeerCapability::FilesystemRead),
+    ))
+}
+
 async fn working_tree_status(State(state): State<AppState>, request: Request) -> Response {
+    let headers = request.headers().clone();
     let request = match decode_session_command::<WorkingTreeStatusRequest>(
         &state,
         request,
@@ -1386,6 +1408,9 @@ async fn working_tree_status(State(state): State<AppState>, request: Request) ->
         Ok(request) => request,
         Err(response) => return response,
     };
+    if let Err(refused) = refuse_browsing(&state, &headers, &request.directory) {
+        return refused;
+    }
     match state
         .pull_requests
         .working_tree_status(&request.directory)
@@ -1397,6 +1422,7 @@ async fn working_tree_status(State(state): State<AppState>, request: Request) ->
 }
 
 async fn branch_pull_request_status(State(state): State<AppState>, request: Request) -> Response {
+    let headers = request.headers().clone();
     let request = match decode_session_command::<BranchPullRequestStatusRequest>(
         &state,
         request,
@@ -1407,6 +1433,9 @@ async fn branch_pull_request_status(State(state): State<AppState>, request: Requ
         Ok(request) => request,
         Err(response) => return response,
     };
+    if let Err(refused) = refuse_browsing(&state, &headers, &request.directory) {
+        return refused;
+    }
     match state.pull_requests.branch_status(request).await {
         Ok(status) => Json(status).into_response(),
         Err(failure) => failure.response(&state),
@@ -1414,6 +1443,7 @@ async fn branch_pull_request_status(State(state): State<AppState>, request: Requ
 }
 
 async fn resolve_pull_request(State(state): State<AppState>, request: Request) -> Response {
+    let headers = request.headers().clone();
     let request = match decode_session_command::<ResolvePullRequestRequest>(
         &state,
         request,
@@ -1424,6 +1454,9 @@ async fn resolve_pull_request(State(state): State<AppState>, request: Request) -
         Ok(request) => request,
         Err(response) => return response,
     };
+    if let Err(refused) = refuse_browsing(&state, &headers, &request.directory) {
+        return refused;
+    }
     match state
         .pull_requests
         .resolve(&request.directory, &request.reference)

@@ -1142,3 +1142,53 @@ async fn a_newer_side_still_speaking_is_told_its_grant_and_refused_by_it() {
     }
     servers.shutdown().await;
 }
+
+/// Git read in a directory a Peer names is what lies there, which takes
+/// browsing this machine's directories; read in a Session's own place it is
+/// that Session's, which reading Sessions allows (ADR-0114).
+#[tokio::test]
+async fn a_peer_reads_git_where_a_session_works_and_browses_to_read_it_anywhere_else() {
+    use PeerCapability::{FilesystemRead, ForgeRead, SessionsOperate, SessionsRead};
+
+    const NAMING: [&str; 3] = [
+        "POST /v1/git/working-tree-status",
+        "POST /v1/git/branch-pr-status",
+        "POST /v1/git/resolve-pr",
+    ];
+    let servers = Granted::holding("grants-named-directory", &full()).await;
+    let worked_in = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    super::pairing::RemoteApi::of(&servers.laptop)
+        .begin_session(worked_in.path())
+        .await;
+    let mut peer = hostile(&servers.laptop, &servers.workstation).await;
+    let naming = |directory: &std::path::Path| json!({ "directory": directory, "reference": "#1", "refresh": false });
+
+    servers
+        .hold(&[SessionsRead, SessionsOperate, ForgeRead])
+        .await;
+    for route in NAMING {
+        let answer = peer
+            .ask(asking_with(route, &naming(elsewhere.path())))
+            .await
+            .unwrap();
+        refused_for(route, answer, FILES);
+        let answer = peer
+            .ask(asking_with(route, &naming(worked_in.path())))
+            .await
+            .unwrap();
+        assert!(!refused_for_any(&answer), "a session's own place: {route}");
+    }
+
+    servers
+        .hold(&[SessionsRead, ForgeRead, FilesystemRead])
+        .await;
+    for route in NAMING {
+        let answer = peer
+            .ask(asking_with(route, &naming(elsewhere.path())))
+            .await
+            .unwrap();
+        assert!(!refused_for_any(&answer), "browsing allows {route}");
+    }
+    servers.shutdown().await;
+}

@@ -40,6 +40,29 @@ impl CheckoutActivity {
 }
 
 impl SessionStore {
+    /// Whether `directory` is where some Session here works: its Execution
+    /// Directory, or the root of the Worktree it works in. Reading Git there is
+    /// reading that Session, where any other directory is browsing this
+    /// machine (ADR-0114).
+    pub(crate) fn is_a_sessions_place(&self, directory: &std::path::Path) -> bool {
+        let canonical = crate::paths::canonical(directory).ok();
+        let asked = |held: &std::path::Path| {
+            held == directory
+                || canonical
+                    .as_deref()
+                    .is_some_and(|canonical| held == canonical)
+        };
+        let state = self.state.lock().unwrap();
+        state.sessions.values().any(|record| {
+            let session = &record.summary.session;
+            asked(&session.execution_directory.path)
+                || session
+                    .checkout
+                    .as_ref()
+                    .is_some_and(|checkout| asked(&checkout.root))
+        })
+    }
+
     /// The Sessions Working in the Worktree `checkout`, as a reader knows
     /// them: a Subagent's only where no top-level one works there too, since
     /// that one is what the reader sees at work.
