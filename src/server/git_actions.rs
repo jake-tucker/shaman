@@ -1636,14 +1636,28 @@ async fn action_events(
     let Some(shutdown) = state.shutdown.attach_lifecycle_stream() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    // A Peer that may not read GitHub here is told of a pull request opened
+    // by which it is alone (ADR-0114).
+    let reads_forge = match super::brokered::asking_peer(&state, &headers) {
+        Ok(peer) => peer.is_none_or(|peer| {
+            peer.grant
+                .allows(crate::protocol::PeerCapability::ForgeRead)
+        }),
+        Err(response) => return response,
+    };
     let follower = kept.log.follow(query.after_seq.unwrap_or_default());
     let events = futures_util::stream::unfold(
         (follower, shutdown),
-        |(mut follower, mut shutdown): (Follower, _)| async move {
+        move |(mut follower, mut shutdown): (Follower, _)| async move {
             let event = tokio::select! {
                 biased;
                 event = follower.next() => event?,
                 _ = shutdown.changed() => return None,
+            };
+            let event = if reads_forge {
+                event
+            } else {
+                event.without_forge()
             };
             let sent = Event::default()
                 .event(GIT_ACTION_EVENT)

@@ -903,7 +903,9 @@ impl PullRequests {
             .working_tree_status(directory)
             .await
             .map_err(Failure::Workspace)?;
-        if let Some(checkout) = &checkout {
+        // Looked at by one that may not read GitHub here, it is no branch to
+        // keep reading in the background.
+        if let Some(checkout) = checkout.as_ref().filter(|_| reads_forge) {
             self.branches.observe(&checkout.id);
         }
         let pull_request = local

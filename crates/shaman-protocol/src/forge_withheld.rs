@@ -165,6 +165,25 @@ impl crate::SnapshotWithSummary {
     }
 }
 
+impl crate::GitActionEvent {
+    /// The event as a reader that may not read GitHub here is told of it: a
+    /// pull request opened, or found open, by which it is and its page, and
+    /// nothing GitHub said of it — its title, the branch it merges into, or
+    /// whether it is a draft.
+    #[must_use]
+    pub fn without_forge(mut self) -> Self {
+        if let crate::GitActionEventKind::ActionFinished { outcome }
+        | crate::GitActionEventKind::ActionFailed { outcome } = &mut self.event
+            && let Some(pr) = &mut outcome.pr
+        {
+            pr.title = format!("{}#{}", pr.pull_request.repository, pr.pull_request.number);
+            pr.base_branch = String::new();
+            pr.is_draft = false;
+        }
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{
@@ -210,5 +229,48 @@ mod tests {
             panic!("the change stands");
         };
         assert_eq!(linked_issues[0].title, "acme/widget#8");
+    }
+
+    /// A pull request a git action opened is told by which it is alone.
+    #[test]
+    fn a_pull_request_a_git_action_opened_is_told_by_which_it_is_alone() {
+        use crate::{
+            ForgeKind, GitActionEvent, GitActionEventKind, GitActionOutcome, GitPullRequestOutcome,
+            PullRequestRef,
+        };
+        let opened = GitActionEvent {
+            seq: 4,
+            at: SessionTimestamp(1),
+            event: GitActionEventKind::ActionFinished {
+                outcome: Box::new(GitActionOutcome {
+                    branch: None,
+                    commit: None,
+                    push: None,
+                    pr: Some(GitPullRequestOutcome {
+                        pull_request: PullRequestRef {
+                            forge: ForgeKind::GitHub,
+                            host: "github.com".into(),
+                            repository: "acme/widget".into(),
+                            number: 7,
+                        },
+                        url: "https://github.com/acme/widget/pull/7".into(),
+                        title: "Rotate the vault key".into(),
+                        base_branch: "release".into(),
+                        is_draft: true,
+                        already_open: true,
+                        linked: true,
+                        copy: None,
+                    }),
+                    failed_phase: None,
+                    error: None,
+                }),
+            },
+        };
+        let told = serde_json::to_string(&opened.without_forge()).unwrap();
+        assert!(told.contains("acme/widget#7"), "{told}");
+        assert!(told.contains("/pull/7"), "{told}");
+        for withheld in ["Rotate the vault key", "release", "\"is_draft\":true"] {
+            assert!(!told.contains(withheld), "{withheld}: {told}");
+        }
     }
 }

@@ -364,6 +364,10 @@ pub struct UpdateStanding {
     /// Whether a reading of the apply helper's journal is under way, so one
     /// is under way at a time.
     reading_journal: bool,
+    /// Whether the Server pushed how the updater stands since this Client
+    /// last asked something of it. It pushes every change as it makes it, so
+    /// what it pushed is no older than an answer, which then moves nothing.
+    pushed_since_asked: bool,
 }
 
 impl UpdateStanding {
@@ -377,12 +381,24 @@ impl UpdateStanding {
     /// says is under way is watched; and one watched that it says is over —
     /// refused, or its helper never begun — is let go of.
     pub fn hear(&mut self, snapshot: UpdateSnapshot) {
+        self.pushed_since_asked = true;
+        self.take_snapshot(snapshot);
+    }
+
+    /// Queues the rollback `snapshot` carries to be claimed, where this Client
+    /// has not heard of it: what an answer says of one stands, however old
+    /// its state.
+    fn take_rollback(&mut self, snapshot: &UpdateSnapshot) {
         if let Some(notice) = &snapshot.rollback_notice
             && self.rollbacks_heard.insert(notice.id)
         {
             self.rollback_claims.push(notice.id);
             self.rollbacks_claiming.push(notice.clone());
         }
+    }
+
+    fn take_snapshot(&mut self, snapshot: UpdateSnapshot) {
+        self.take_rollback(&snapshot);
         match &snapshot.state {
             UpdateState::Applying { target_version } => {
                 let begun = self.apply.is_none();
@@ -744,6 +760,7 @@ impl UpdateStanding {
         if allowed {
             self.refusal = None;
             self.pending = Some(pending);
+            self.pushed_since_asked = false;
             self.ask(ask);
         }
         allowed
@@ -909,7 +926,14 @@ impl UpdateStanding {
         match answer {
             UpdateAnswer::Standing { ask, snapshot } => {
                 self.settle(&ask, None);
-                self.hear(*snapshot);
+                // An answer carries how the updater stood as it was answered,
+                // which a push since may have moved past: it never moves the
+                // Client back.
+                if self.pushed_since_asked {
+                    self.take_rollback(&snapshot);
+                } else {
+                    self.take_snapshot(*snapshot);
+                }
             }
             UpdateAnswer::Refused { ask, message } => match ask {
                 UpdateAsk::Apply => {

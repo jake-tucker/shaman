@@ -1124,6 +1124,80 @@ async fn failed_checks_back_off_quietly_and_a_check_asked_for_starts_over() {
     running.stop().await;
 }
 
+/// Every Client waiting on the one check is answered as that check came out,
+/// each alike, however many joined it.
+#[tokio::test]
+async fn every_client_joined_to_one_check_is_answered_with_what_it_found() {
+    let releases = ReleaseServer::start().await;
+    releases.set(|served| served.latest_status = Some(StatusCode::SERVICE_UNAVAILABLE));
+    let key = signing_key();
+    let dirs = Dirs::new();
+    let running = spawn_in(
+        &dirs,
+        "updates-joined-check",
+        access(&releases, &[&key], dirs.install.path()),
+    )
+    .await;
+    let hold = releases.hold_latest();
+    let heads = releases.heads();
+    let asking = || {
+        let request = loopback_client()
+            .post(format!("{}/v1/update/check", running.descriptor.base_url))
+            .bearer_auth(&running.descriptor.token);
+        tokio::spawn(async move { request.send().await })
+    };
+    let first = asking();
+    releases
+        .until_asked("the check's HEAD", |releases| releases.heads() > heads)
+        .await;
+    let second = asking();
+    // The second is asked before the first is let answer.
+    sleep(Duration::from_millis(50)).await;
+    hold.add_permits(1);
+    for asked in [first, second] {
+        let answered: UpdateSnapshot = asked
+            .await
+            .unwrap()
+            .expect("the check answers")
+            .json()
+            .await
+            .unwrap();
+        let UpdateState::Failed { user_initiated, .. } = answered.state else {
+            panic!("expected a failure: {answered:?}");
+        };
+        assert!(user_initiated, "each is answered as one asked for");
+    }
+    running.stop().await;
+}
+
+/// Where a check finds a release and auto mode stages it, whoever asked is
+/// answered as the staging has begun, never as though it were only found.
+#[tokio::test]
+async fn a_check_whose_release_is_staged_at_once_is_answered_as_staging() {
+    let releases = ReleaseServer::start().await;
+    let key = signing_key();
+    releases.publish(&ReleaseShape::new("0.2.0").signed_by(&[&key]));
+    let dirs = Dirs::new();
+    let running = spawn_in(
+        &dirs,
+        "updates-check-stages",
+        access(&releases, &[&key], dirs.install.path()),
+    )
+    .await;
+    let answered = running.check().await;
+    assert!(
+        matches!(
+            answered.state,
+            UpdateState::Downloading { .. }
+                | UpdateState::Verifying { .. }
+                | UpdateState::Ready { .. }
+        ),
+        "{answered:?}"
+    );
+    running.until("a staged update", is_ready).await;
+    running.stop().await;
+}
+
 #[tokio::test]
 async fn changing_updates_mode_forgets_a_backoff_and_checks_again_at_once() {
     let releases = ReleaseServer::start().await;

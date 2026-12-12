@@ -1259,6 +1259,8 @@ mod tests {
                     "sessions:operate",
                     "filesystem:read",
                     "usage:read",
+                    "forge:read",
+                    "forge:write",
                 ],
                 "posture_ceiling": "routine",
             })

@@ -354,6 +354,29 @@ impl PeerRecords {
         }
     }
 
+    /// What resolves once the Peer enrolled with `public_key` comes to hold
+    /// `capability` where it did not now, or no longer holds it where it did,
+    /// or is enrolled no longer: so a stream told by it is ended either way,
+    /// and read again as the Peer now stands.
+    fn turned(
+        &self,
+        public_key: Vec<u8>,
+        capability: PeerCapability,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        let peers = self.clone();
+        let mut changes = self.changes.subscribe();
+        let held =
+            move |peers: &Self| peers.find(&public_key, |peer| peer.grant().allows(capability));
+        let opened = held(&peers);
+        async move {
+            while opened.is_some() && held(&peers) == opened {
+                if changes.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        }
+    }
+
     fn read(&self) -> std::sync::RwLockReadGuard<'_, Vec<StoredPeer>> {
         self.records
             .read()
@@ -3109,8 +3132,24 @@ async fn forward_peer_api(
             state
                 .controller
                 .peers
-                .disallowed(peer_key, access.capabilities()),
+                .disallowed(peer_key.clone(), access.capabilities()),
         ),
+    };
+    // A stream told otherwise as the Peer may read GitHub here or not is
+    // ended as that turns, either way, and read again as it stands then
+    // (ADR-0114).
+    let disallowed = if peer_access::tells_of_forge(request.method(), &canonical_path) {
+        let turned = state
+            .controller
+            .peers
+            .turned(peer_key, PeerCapability::ForgeRead);
+        disallowed.map(|disallowed| {
+            futures_util::future::select(Box::pin(disallowed), Box::pin(turned))
+                .map(drop)
+                .boxed()
+        })
+    } else {
+        disallowed.map(|disallowed| disallowed.boxed())
     };
     match forward_to_local_api(local_api, request, vouched, gzip, disallowed).await {
         Ok(response) => response,
@@ -5998,8 +6037,11 @@ mod tests {
             let mut following = answered.into_body().into_data_stream();
             assert!(following.next().await.is_some(), "{path} is followed");
 
+            // Whether it may read GitHub turns one told by it, which the test
+            // after this holds.
+            let turns = peer_access::tells_of_forge(&Method::GET, &path);
             for other in PeerCapability::ALL {
-                if other != takes {
+                if other != takes && !(turns && other == PeerCapability::ForgeRead) {
                     hold(all_but(other));
                 }
             }
@@ -6017,6 +6059,107 @@ mod tests {
                     .unwrap_or_else(|_| panic!("{path} ends with {takes:?}"));
             assert!(ended.is_none(), "{path} has no more to say");
         }
+    }
+
+    /// A stream told otherwise as a Peer may read GitHub here or not ends as
+    /// that turns, either way, so the Peer reads it afresh as it now stands:
+    /// no more of what GitHub said once it may not, and none of it passed over
+    /// once it may. A stream that tells nothing of GitHub goes on.
+    #[tokio::test]
+    async fn a_stream_told_by_whether_a_peer_reads_github_ends_as_that_turns() {
+        let app = axum::Router::new().fallback(|| async {
+            let said = stream::once(async {
+                Ok::<_, std::convert::Infallible>(Bytes::from_static(b": connected\n\n"))
+            });
+            (
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                Body::from_stream(said.chain(stream::pending())),
+            )
+        });
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind the local API");
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let data = tempfile::tempdir().expect("create a data directory");
+        let controller =
+            ServingController::for_tests(data.path(), IdentityKey::new(data.path()), base_url);
+        let key = b"the peer's public key".to_vec();
+        let id = "ab12cd34ef567890";
+        controller.peers.write().push(enrolled(id, &key, "laptop"));
+        let hold = |capabilities: Vec<PeerCapability>| {
+            let edited = controller.update_peer(id, &UpdatePeerRequest::holding(capabilities));
+            assert!(edited.is_ok());
+        };
+        let follow = |path: String| {
+            forward_peer_api(
+                State(ServingState {
+                    controller: controller.clone(),
+                    hostname: "workstation".to_owned(),
+                    protocol: PairingProtocol::CURRENT,
+                }),
+                ConnectInfo(ServingConnectionInfo {
+                    peer_key: Some(key.clone()),
+                    arrived_via_wsl: false,
+                }),
+                AxumPath(path.clone()),
+                Request::get(format!("{PEER_API_PREFIX}{path}"))
+                    .header(PAIRING_PROTOCOL_HEADER, crate::protocol::PROTOCOL_VERSION)
+                    .body(Body::empty())
+                    .expect("a Peer's request"),
+            )
+        };
+        let reading = vec![PeerCapability::SessionsRead, PeerCapability::UsageRead];
+        let with_github = || {
+            let mut held = reading.clone();
+            held.push(PeerCapability::ForgeRead);
+            held
+        };
+        let session = "/v1/sessions/0198b27e-26ec-7c4c-a83b-a83a4787453f";
+        async fn goes_on(following: &mut axum::body::BodyDataStream) -> bool {
+            tokio::time::timeout(tokio::time::Duration::from_millis(20), following.next())
+                .await
+                .is_err()
+        }
+        async fn ends(following: &mut axum::body::BodyDataStream) -> bool {
+            tokio::time::timeout(tokio::time::Duration::from_secs(10), following.next())
+                .await
+                .is_ok_and(|said| said.is_none())
+        }
+        for path in ["/v1/session-events".to_owned(), format!("{session}/events")] {
+            for (opened, turned) in [
+                (with_github(), reading.clone()),
+                (reading.clone(), with_github()),
+            ] {
+                hold(opened.clone());
+                let answered = follow(path.clone()).await;
+                assert_eq!(answered.status(), StatusCode::OK, "{path}");
+                let mut following = answered.into_body().into_data_stream();
+                assert!(following.next().await.is_some(), "{path} is followed");
+                // An edit leaving whether it reads GitHub as it was ends nothing.
+                let mut unrelated = opened.clone();
+                unrelated.retain(|held| *held != PeerCapability::UsageRead);
+                hold(unrelated);
+                assert!(goes_on(&mut following).await, "{path} goes on");
+                hold(turned.clone());
+                assert!(
+                    ends(&mut following).await,
+                    "{path} ends as {turned:?} is held"
+                );
+            }
+        }
+
+        hold(with_github());
+        let tree = follow(format!("{session}/subagent-tree")).await;
+        let mut following = tree.into_body().into_data_stream();
+        assert!(following.next().await.is_some(), "the tree is followed");
+        hold(reading.clone());
+        assert!(
+            goes_on(&mut following).await,
+            "the tree tells nothing of GitHub"
+        );
     }
 
     /// An edit undone before a Peer was told of either is told it all the same:

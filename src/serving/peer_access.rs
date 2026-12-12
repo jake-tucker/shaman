@@ -330,6 +330,22 @@ pub(super) fn lacking(
         .find(|capability| !grant.allows(*capability))
 }
 
+/// Whether the Session API's stream `method` `path` tells a Peer what it does
+/// as the Peer may read GitHub here or not (ADR-0114): the Session catalog, a
+/// Session's events, and a git action's.
+pub(super) fn tells_of_forge(method: &Method, path: &str) -> bool {
+    if *method != Method::GET {
+        return false;
+    }
+    let segments = path.trim_matches('/').split('/').collect::<Vec<_>>();
+    matches!(
+        segments.as_slice(),
+        ["v1", "session-events"]
+            | ["v1", "sessions", _, "events"]
+            | ["v1", "git", "stacked-actions", _, "events"]
+    )
+}
+
 /// Whether the Session API's route `method` `path` is an act a Sidekick may
 /// perform on the user's behalf, whose operation judges its author: admitting
 /// a Prompt, interrupting, settling or unsettling, Moving, answering a

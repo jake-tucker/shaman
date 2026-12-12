@@ -674,10 +674,11 @@ impl UpdateService {
     pub(crate) async fn check(&self, asked: bool) -> UpdateSnapshot {
         if let Some((finished, told)) = self.start_check(asked) {
             finished.await;
+            // Every Client waiting on the one check is answered alike.
             if let Some(told) = told
                 .lock()
                 .expect("a check's answer is not poisoned")
-                .take()
+                .clone()
             {
                 return told;
             }
@@ -779,6 +780,9 @@ impl UpdateService {
         self.persist().await;
         if stage && self.mode() == UpdateMode::Auto {
             self.stage_in_background();
+            // What it found is being staged already, as whoever asked is
+            // answered: no check begins behind a stage, so it stands so.
+            *told.lock().expect("a check's answer is not poisoned") = Some(self.snapshot());
         }
         self.inner.rescheduled.notify_one();
     }

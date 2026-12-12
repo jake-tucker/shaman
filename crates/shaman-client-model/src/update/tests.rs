@@ -947,3 +947,47 @@ fn an_apply_let_go_of_once_handed_over_is_never_watched_or_handed_over_again() {
         assert!(standing.applying_overlay().is_none(), "{phase:?}");
     }
 }
+
+/// An answer carries how the updater stood as it was answered: where the
+/// Server pushed how it stands since the Client asked, the answer moves the
+/// Client nowhere, as a staging begun past a check's answer is never undone
+/// by it; and where nothing was pushed, the answer is what the Client holds.
+#[test]
+fn an_answer_never_moves_a_client_back_past_what_was_pushed_since_it_asked() {
+    let available = || UpdateState::Available {
+        release: release("0.6.0"),
+        manual_only: None,
+    };
+    let downloading = UpdateState::Downloading {
+        release: release("0.6.0"),
+        bytes_downloaded: 1,
+        total_bytes: 2,
+    };
+    let mut standing = heard(UpdateState::Idle {
+        last_checked_at: None,
+    });
+    assert!(standing.ask_check());
+    standing.hear(snapshot(downloading.clone()));
+    standing.hear_answer(UpdateAnswer::Standing {
+        ask: UpdateAsk::Check,
+        snapshot: Box::new(snapshot(available())),
+    });
+    assert_eq!(standing.pending(), None);
+    assert_eq!(
+        standing.snapshot().map(|snapshot| &snapshot.state),
+        Some(&downloading)
+    );
+
+    let mut quiet = heard(UpdateState::Idle {
+        last_checked_at: None,
+    });
+    assert!(quiet.ask_check());
+    quiet.hear_answer(UpdateAnswer::Standing {
+        ask: UpdateAsk::Check,
+        snapshot: Box::new(snapshot(available())),
+    });
+    assert_eq!(
+        quiet.snapshot().map(|snapshot| &snapshot.state),
+        Some(&available())
+    );
+}

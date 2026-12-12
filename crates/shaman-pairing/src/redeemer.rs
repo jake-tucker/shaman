@@ -424,12 +424,22 @@ impl Redeemer {
         self.hooked(|hooks| hooks.refused(self, &remote.public_key));
     }
 
-    /// Whether this Server is removing `remote`, having asked it to withdraw.
+    /// Whether this Server is removing `remote`, having asked it to withdraw,
+    /// or has removed it: an ask begun while the Pairing stood and refused
+    /// after it went here is that removal, and never the Remote's own.
     fn is_withdrawing(&self, remote: &StoredRemote) -> bool {
-        self.withdrawing
+        let removing = self
+            .withdrawing
             .lock()
             .expect("withdrawing Remote lock is not poisoned")
-            .contains(&remote.public_key)
+            .contains(&remote.public_key);
+        removing
+            || !self
+                .remotes
+                .read()
+                .expect("Remote record lock is not poisoned")
+                .iter()
+                .any(|stored| same_pairing(stored, remote))
     }
 
     /// What a Remote this Server is removing is refused as, whatever it
@@ -3799,6 +3809,111 @@ mod tests {
         };
         let (parts, body) = answer.into_parts();
         (parts.headers, body.collect().await.unwrap().to_bytes())
+    }
+
+    /// Hooks that count each Remote said to have refused this Server's key.
+    #[derive(Default)]
+    struct Refusals(std::sync::atomic::AtomicUsize);
+
+    impl RedeemerHooks for Refusals {
+        fn offer(
+            &self,
+            _redeemer: &Redeemer,
+            _server_key: &[u8],
+            _ways: &[Way],
+        ) -> std::result::Result<StoredMadeOffer, PairingFailure> {
+            unreachable!("no offer is asked to be made")
+        }
+
+        fn redeemed(&self, _redeemer: &Redeemer, _remote: &Remote) {}
+
+        fn told(
+            &self,
+            _redeemer: &Redeemer,
+            _remote: &StoredRemote,
+            _client: &StrongClient,
+            _offer: Option<ToldOffer>,
+        ) {
+        }
+
+        fn refused(&self, _redeemer: &Redeemer, _key: &[u8]) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn withdrawn(&self, _redeemer: &Redeemer, _key: &[u8]) {}
+
+        fn forgotten(&self, _redeemer: &Redeemer, _remote: &StoredRemote) {}
+
+        fn changed(&self, _redeemer: &Redeemer) {}
+    }
+
+    /// What a Remote refuses this Server, asked while their Pairing stood and
+    /// answered once this Server removed it, is that removal and never the
+    /// Remote's own: nobody hears the Remote refused this Server's key, and
+    /// what was asked is answered as of a Remote no longer held here.
+    #[tokio::test]
+    async fn a_refusal_answered_after_this_server_removed_the_remote_is_that_removal() {
+        let data = tempfile::tempdir().unwrap();
+        let serving = IdentityMaterial::fresh();
+        let answer = Arc::new(tokio::sync::Notify::new());
+        let asked = Arc::new(tokio::sync::Notify::new());
+        let way = answering_at(&serving, {
+            let answer = answer.clone();
+            let asked = asked.clone();
+            move |_request| {
+                let answer = answer.clone();
+                let asked = asked.clone();
+                async move {
+                    asked.notify_one();
+                    answer.notified().await;
+                    http::Response::builder()
+                        .status(StatusCode::UNAUTHORIZED)
+                        .header(
+                            PAIRING_PROTOCOL_HEADER,
+                            PairingProtocol::CURRENT.header_value(),
+                        )
+                        .body(Full::<Bytes>::default())
+                        .unwrap()
+                        .map(|body| {
+                            body.map_err(|never| -> BoxError { match never {} })
+                                .boxed_unsync()
+                        })
+                }
+            }
+        })
+        .await;
+        let redeemer = holding(redeemer(&data), &serving, way);
+        let refusals = Arc::new(Refusals::default());
+        redeemer.attach(refusals.clone());
+
+        let asking = tokio::spawn({
+            let redeemer = redeemer.clone();
+            async move {
+                redeemer
+                    .ask_remote(
+                        "workstation",
+                        Request::get("/v1/sessions")
+                            .body(Full::<Bytes>::default())
+                            .unwrap(),
+                        None,
+                        1024,
+                    )
+                    .await
+            }
+        });
+        asked.notified().await;
+        assert!(redeemer.delete_remote("workstation").is_ok());
+        answer.notify_one();
+        let Err(failure) = asking.await.unwrap() else {
+            panic!("a refusal is no answer");
+        };
+        assert_eq!(failure.code, SessionErrorCode::RemoteNotFound);
+        assert_eq!(
+            refusals.0.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "nobody hears the Remote refused this Server"
+        );
+        redeemer.shutdown().await;
     }
 
     /// A redeemer asks for gzip in place of whatever its caller asked, and
