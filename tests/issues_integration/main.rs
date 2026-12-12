@@ -4,8 +4,9 @@
 //! and offered templates — and that an issue outside every Workspace is read
 //! with credentials lent and never written.
 
+use crate::github::issues as fixture;
+
 mod detail;
-pub mod fixture;
 mod listing;
 mod paired;
 mod scopes;

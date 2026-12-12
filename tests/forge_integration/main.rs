@@ -6,6 +6,8 @@
 //! one piece of work through all of it, issues and git actions too, across two
 //! paired Servers.
 
+use crate::github::forge as fixture;
+
 mod batching;
 mod broker;
 mod broker_attacks;
@@ -13,7 +15,6 @@ mod broker_remotes;
 mod composite;
 mod conditional;
 mod credentials;
-pub(crate) mod fixture;
 mod gh;
 mod hosts;
 mod last_good;
@@ -22,4 +23,4 @@ mod paired;
 mod pull_requests;
 mod rate_limits;
 mod server;
-pub(crate) mod watches;
+mod watches;

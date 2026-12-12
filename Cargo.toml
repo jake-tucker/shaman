@@ -4,7 +4,7 @@ version.workspace = true
 edition = "2024"
 # Seals the updater at compile time; see `build.rs`.
 build = "build.rs"
-# The integration tests are one binary, rather than one per file Cargo would discover; see `tests/integration.rs`.
+# Group related suites into explicit targets so a focused run builds only its own test binary.
 autotests = false
 # `cargo run` runs Shaman, not the test stub beside it.
 default-run = "shaman"
@@ -18,8 +18,28 @@ test = false
 bench = false
 
 [[test]]
-name = "integration"
-path = "tests/integration.rs"
+name = "integration_cli"
+path = "tests/integration_cli.rs"
+
+[[test]]
+name = "integration_forge"
+path = "tests/integration_forge.rs"
+
+[[test]]
+name = "integration_providers"
+path = "tests/integration_providers.rs"
+
+[[test]]
+name = "integration_server"
+path = "tests/integration_server.rs"
+
+[[test]]
+name = "integration_session"
+path = "tests/integration_session.rs"
+
+[[test]]
+name = "integration_tui"
+path = "tests/integration_tui.rs"
 
 # Sets the environment and the Log for its whole process, so it holds its one test alone.
 [[test]]
@@ -220,6 +240,8 @@ two-face = { version = "0.5", default-features = false, features = ["syntect-fan
 jiff = { version = "0.2.38", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
 
 [dev-dependencies]
+# The package's paused-clock tests also run when -p shaman selects it alone.
+tokio = { version = "1.47.1", features = ["test-util"] }
 # What a Relay test stands in for: a Relay's WebSocket, and the machine's name a Server tells a Relay.
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 hostname = "0.4.1"

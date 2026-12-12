@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::issues_integration::fixture::{detail_answer, is, issue_node, missing_gh, quick};
+use crate::github::issues::{detail_answer, is, issue_node, missing_gh, quick};
 use crate::session_integration::{
     provider_support::{ControlledProvider, ControlledProviderRuntime, ControlledProviderSession},
     repositories::git,

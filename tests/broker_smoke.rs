@@ -1,5 +1,3 @@
-#![cfg(unix)]
-
 //! The Broker end to end against the installed, signed-in CLIs (spec #407): a
 //! real Claude Session's Agent spawns a real Codex Subagent through the Broker,
 //! and hears back from it — through its Subagent Report, waking the Claude
@@ -18,7 +16,7 @@
 //! either CLI not installed or not signed in:
 //!
 //! ```text
-//! SHAMAN_BROKER_SMOKE=1 cargo nextest run --test integration --run-ignored ignored-only --no-capture broker_smoke::
+//! SHAMAN_BROKER_SMOKE=1 cargo nextest run --test integration_providers --run-ignored only --no-capture broker_smoke::
 //! ```
 //!
 //! `SHAMAN_CLAUDE_PATH` and `SHAMAN_CODEX_PATH` name other binaries, as they do for

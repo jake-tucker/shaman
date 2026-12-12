@@ -1,3 +1,9 @@
+//! Fixtures shared by the integration targets. Each binary needs its own build
+//! marker and detached-server watcher, even when run on its own.
+#![allow(dead_code)]
+
+mod build_id;
+
 pub mod attachments;
 pub mod broker;
 pub mod connect_proxy;

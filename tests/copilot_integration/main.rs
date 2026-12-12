@@ -1,5 +1,3 @@
-#![cfg(unix)]
-
 //! End-to-end tests for the Copilot provider, driven by scripted stand-in binaries.
 //!
 //! Each module below covers one area of the integration; `support` holds the scripted CLI shared

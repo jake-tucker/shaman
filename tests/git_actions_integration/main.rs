@@ -2,8 +2,9 @@
 //! whole Server: real Git with real hooks, a fake GitHub and Provider
 //! doubles.
 
+use crate::github::git_actions as fixture;
+
 mod actions;
 mod copy;
-pub(crate) mod fixture;
 mod paired;
 mod safety;

@@ -22,6 +22,9 @@ that crate, is built on a Mac alone, by the loop in `ios/AGENTS.md`.
 --locked -p <crate> --all-targets -- -D warnings` and `cargo nextest run --locked -p <crate>`. The desktop app,
 `shaman-desktop`, is one; see `crates/shaman-desktop/AGENTS.md`.
 - Run tests with `cargo nextest run` (parallelizes across test binaries and reports per-test timings); `cargo test` also works. Tests must not wait out production-scale delays: timing constants (timeouts, backoff, keepalive) are injectable via builders such as `ManagedClientConfig::with_startup_timeout`, `ServerTimings`, and `CodexRuntime::with_interrupt_request_timeout`, so inject millisecond-scale values instead of sleeping. On macOS, `scripts/test-on-ramdisk.sh` runs the same suite faster, with TMPDIR on a RAM disk. Tests reach loopback Servers through `support::loopback_client()` (`runtime::loopback_http_client()` in `src`), which skips the system HTTP proxy lookup that costs `reqwest::Client::new()` most of a second per test process on macOS.
+- For a focused integration run, find the suite in `tests/integration_*.rs` and select that file's target, e.g.
+  `cargo nextest run --locked --test integration_forge -E 'test(/^issues_integration::/)'`.
+  `--test` limits what Cargo builds. A nextest filter alone still builds every test binary.
 - Code must pass `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`; CI enforces both on every platform Shaman ships for. The toolchain is pinned in `rust-toolchain.toml`; bump it deliberately.
 - Use conventional commits
 - A term being defined in our domain docs does not make it a proper noun. Do not capitalise domain terms for that

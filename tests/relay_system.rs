@@ -30,13 +30,9 @@ use tokio::{
     time::timeout,
 };
 
-#[path = "support/build_id.rs"]
-mod build_id;
-
 #[path = "support/trusted_certificate.rs"]
 mod trusted_certificate;
 
-#[allow(dead_code)]
 mod support;
 
 use support::{

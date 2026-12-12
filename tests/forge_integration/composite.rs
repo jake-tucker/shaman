@@ -47,11 +47,14 @@ use super::{
     broker::{HEAD, Hub, MERGE, WATCHES, WRITES, Widget, spelled, unquoted, well_formed},
     fixture::access_to,
     server::files_holding,
-    watches::{SWEEP, moment, pull_request},
+    watches::{SWEEP, moment},
 };
 use crate::{
-    git_actions_integration::fixture::{Following, Ran},
-    issues_integration::fixture::{detail_answer, is, issue, issue_node, repository},
+    github::{
+        git_actions::{Following, Ran},
+        issues::{detail_answer, is, issue, issue_node, repository},
+        widget::pull_request,
+    },
     support::{
         PROGRESS_DEADLINE, begin_sidekick,
         broker::McpClient,

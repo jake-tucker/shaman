@@ -21,11 +21,11 @@ smokes, a Claude Session's Agent spawns a Codex Subagent through the Broker.
 ## Running it
 
 ```
-SHAMAN_BROKER_SMOKE=1 cargo nextest run --test broker_smoke --run-ignored ignored-only --no-capture
+SHAMAN_BROKER_SMOKE=1 cargo nextest run --test integration_providers --run-ignored only --no-capture broker_smoke::
 ```
 
-`cargo test --test broker_smoke -- --ignored --nocapture` runs them too. The
-binary holds two tests, each gated twice:
+`SHAMAN_BROKER_SMOKE=1 cargo test --test integration_providers broker_smoke:: -- --ignored --nocapture`
+runs them too. The module holds two tests, each gated twice:
 
 - **The Report smoke,** `a_claude_agent_spawns_a_codex_subagent_through_the_broker_and_answers_its_report`:
   the Claude Agent spawns a Codex Subagent and ends its Turn, and the
@@ -39,13 +39,8 @@ Add `-E 'test(/answers_its_report/)'` or `-E 'test(/wait_on_a_codex/)'` to run
 one of them.
 
 - **Ignore attribute:** both carry `#[ignore = "set SHAMAN_BROKER_SMOKE=1 to use the
-  installed, signed-in Claude and Codex binaries"]`. `cargo nextest run` skips
-  them (`0 tests run: 0 passed, 2 skipped` for this binary). Run alone,
-  `cargo nextest run --test broker_smoke` then prints `error: no tests to run`
-  and exits 4, unless `--no-tests=pass` is passed; the full suite's exit is
-  unaffected. `cargo nextest list --message-format json` reports both
-  `ignored: true`, and they are listed only with `--run-ignored ignored-only`
-  or `all`.
+  installed, signed-in Claude and Codex binaries"]`. A normal run skips both.
+  List them with `cargo nextest list --test integration_providers --run-ignored only broker_smoke::`.
 - **Runtime check:** without `SHAMAN_BROKER_SMOKE=1`, an ignored-only run prints
   `skipping: set SHAMAN_BROKER_SMOKE=1 to opt in` and returns.
 

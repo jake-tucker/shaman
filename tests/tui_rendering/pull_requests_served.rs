@@ -22,7 +22,7 @@ use shaman::{
 use shaman_client_model::pull_request_work::CONFIRMS_AFTER_MS;
 
 use crate::{
-    git_actions_integration::fixture::{ORIGIN_URL, UserClone, open_on, opens, spelled},
+    github::git_actions::{ORIGIN_URL, UserClone, open_on, opens, spelled},
     support::{
         fake_github::{FakeGithub, Flavor},
         paired_servers::HostedServer,

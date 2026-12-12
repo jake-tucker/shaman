@@ -29,7 +29,7 @@ use shaman::{
 use tokio::time::timeout;
 
 use crate::{
-    forge_integration::fixture::access_to,
+    github::forge::access_to,
     support::{
         PROGRESS_DEADLINE,
         enabled_server::spawn_with_source_control,

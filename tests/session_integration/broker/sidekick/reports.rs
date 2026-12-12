@@ -23,9 +23,9 @@ use shaman::provider::Report;
 use shaman::questionnaire::{Question, QuestionChoice};
 
 use super::*;
-use crate::forge_integration::{
-    fixture::access_to,
-    watches::{Widget, pull_request},
+use crate::github::{
+    forge::access_to,
+    widget::{Widget, pull_request},
 };
 use crate::session_integration::broker::{
     reports::held_in,

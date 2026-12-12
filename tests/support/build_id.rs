@@ -1,5 +1,5 @@
 //! The marker `src/main.rs` gives Shaman's binary, given to a test binary by its
-//! crate root including this file once.
+//! shared support module including this file once.
 //!
 //! A Server identifies the executable it runs from, and a test binary is
 //! hundreds of megabytes: without a marker, each Server a test starts hashes
