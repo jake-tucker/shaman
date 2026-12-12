@@ -73,6 +73,7 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install
       - run: cargo fmt --check
+      - run: rustfmt --edition 2024 --check scripts/worktree-cache.rs
 
   scripts:
     name: Install scripts
@@ -303,6 +304,17 @@ jobs:
       - name: Clippy
         if: env.RELEASE_TAG == ''
         run: cargo clippy --locked --all-targets --target "$TARGET" -- -D warnings
+
+      # This optional wrapper must build before Cargo can compile the workspace.
+      - name: Test the worktree cache wrapper
+        if: env.RELEASE_TAG == ''
+        run: |
+          dir=$(mktemp -d)
+          rustc --edition=2024 --test -D warnings scripts/worktree-cache.rs -o "$dir/cache-tests${{ matrix.exe }}"
+          "$dir/cache-tests${{ matrix.exe }}"
+          # Stand in for the external cache with a tool available on every runner.
+          SHAMAN_SCCACHE="$(rustup which rustc)" rustc --edition=2024 -D warnings scripts/worktree-cache.rs -o "$dir/sccache${{ matrix.exe }}"
+          "$dir/sccache${{ matrix.exe }}" --version
 
       # A thin Client links the crates it shares with the Server on iOS, so each is checked here for the device and the
       # simulator, and joins the list as it leaves the root crate.
