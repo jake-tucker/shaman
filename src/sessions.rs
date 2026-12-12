@@ -67,7 +67,7 @@ pub(crate) use posture::{
 };
 pub(crate) use pull_request_links::PullRequestLinkError;
 pub(crate) use pull_request_watches::{
-    AgentClosing, PullRequestWatchNotice, WatchFinding, WatchOutcome, WatchedTarget,
+    AgentClosing, PullRequestWatchNotice, WatchFinding, WatchOutcome, WatchRefused, WatchedTarget,
 };
 #[cfg(test)]
 mod posture_ceiling_tests;

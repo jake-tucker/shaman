@@ -375,11 +375,14 @@ impl BrokerTools {
                     until,
                 },
                 AGENT,
+                // An Agent here watches for its own Session alone.
+                None,
             )
             .await
             .map_err(|refusal| match refusal {
                 WatchRefusal::Link(refusal) => telling::pull_request_link_refusal(refusal),
                 WatchRefusal::Forge(error) => telling::forge_refusal(&error),
+                WatchRefusal::PastCeiling(past) => ToolRefusal::new(past.to_string()),
             })?;
         let mut told = telling::pull_request(&pull_request);
         if let Some(state) = answer.already_ended_state {

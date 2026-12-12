@@ -25,6 +25,7 @@ use crate::support::paired_servers::{HostedServer, PairedServers, REMOTE, claude
 use crate::support::provider::ControlledProviderSession;
 
 mod held_sidekick;
+mod pull_request_watches;
 
 use ClaudePermissionMode::{AcceptEdits, Auto, BypassPermissions, DontAsk};
 

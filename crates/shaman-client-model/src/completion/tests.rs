@@ -64,8 +64,7 @@ fn the_slash_list_ranks_as_it_always_has() {
             "questions",
             "issues",
             "onboarding",
-            "update",
-            "posture"
+            "update"
         ]
     );
     assert_eq!(offered("x"), ["exit", "context", "worktree", "compact"]);

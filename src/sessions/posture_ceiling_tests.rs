@@ -1380,3 +1380,68 @@ async fn a_peers_ceiling_below_unrestricted_holds_its_work_off_forge_writes() {
     assert_eq!(held_to(heard), Some(PostureCeiling::Ask));
     fixture.close().await;
 }
+
+/// What a pull request's Watch finds wakes its Session's Agent to a Turn, so a
+/// Peer has a Session watch one as it would have it take a Prompt: refused
+/// while the Session works past the Peer's ceiling, leaving nothing watched or
+/// linked, and otherwise holding the Session to that ceiling from then on, as
+/// the Peer's words in it would (ADR-0107, ADR-0111).
+#[tokio::test]
+async fn a_peer_has_no_session_past_its_ceiling_watch_a_pull_request_for_it() {
+    use super::WatchRefused;
+    use crate::protocol::{
+        ForgeKind, PullRequestLinkSource, PullRequestRef, SessionPullRequestLink, SessionTimestamp,
+    };
+
+    let fixture = Fixture::holding(PostureCeiling::Routine).await;
+    let link = || SessionPullRequestLink {
+        pull_request: PullRequestRef {
+            forge: ForgeKind::GitHub,
+            host: "github.com".into(),
+            repository: "acme/widget".into(),
+            number: 7,
+        },
+        url: None,
+        source: PullRequestLinkSource::Manual,
+        linked_at: SessionTimestamp(0),
+        snapshot: None,
+        watch: None,
+    };
+    let watch = |session_id, peer| {
+        fixture
+            .store
+            .watch_pull_request(session_id, link(), None, false, peer)
+    };
+    let held_to = |session_id| fixture.store.forge_stand(session_id).unwrap().held_to;
+
+    let past = fixture.own(BypassPermissions);
+    let Err(WatchRefused::PastCeiling(refused)) = watch(past, Some(PEER)) else {
+        panic!("a Watch past the ceiling is refused the Peer");
+    };
+    assert_eq!(refused.ceiling, PostureCeiling::Routine);
+    assert!(
+        fixture
+            .store
+            .snapshot(past)
+            .unwrap()
+            .linked_pull_requests
+            .is_empty()
+    );
+    assert_eq!(
+        held_to(past),
+        None,
+        "the refused Peer's words are not in it"
+    );
+    let watched = watch(past, None).expect("the user here watches it");
+    assert!(watched[0].watch.is_some());
+
+    let within = fixture.own(AcceptEdits);
+    let watched = watch(within, Some(PEER)).expect("within the ceiling it is watched");
+    assert!(watched[0].watch.is_some());
+    assert_eq!(
+        held_to(within),
+        Some(PostureCeiling::Routine),
+        "the Peer is heard in it from then on"
+    );
+    fixture.close().await;
+}

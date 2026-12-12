@@ -34,9 +34,24 @@ use crate::{
 };
 
 use super::{
-    PullRequestLinkError, SessionRecord, SessionStore, SessionStoreState,
-    pull_request_links::with_link,
+    PastCeiling, PullRequestLinkError, SessionRecord, SessionStore, SessionStoreState,
+    posture::Asker, pull_request_links::with_link,
 };
+
+/// Why a Session was not set watching a pull request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WatchRefused {
+    Link(PullRequestLinkError),
+    /// The Peer asking is held to a Posture Ceiling the Session works past:
+    /// what the Watch finds would begin Turns of it there (ADR-0107).
+    PastCeiling(PastCeiling),
+}
+
+impl From<PullRequestLinkError> for WatchRefused {
+    fn from(error: PullRequestLinkError) -> Self {
+        Self::Link(error)
+    }
+}
 
 /// How many times in a row waking an Agent may fail before what it was to be
 /// told waits for its Session's next Turn instead.
@@ -360,17 +375,27 @@ impl SessionStore {
     /// `until`. `checks_running` is whether checks were just seen running,
     /// so what they come to is told however soon it is. Answers every link
     /// the Session has after.
+    ///
+    /// What a Watch finds wakes the Session's Agent to a Turn under the
+    /// Session's own posture, so a Watch the Peer `peer` asks for is judged as
+    /// its Prompt would be: refused while the Session works past the Peer's
+    /// Posture Ceiling, and otherwise the Peer's words are the Session's from
+    /// then on (ADR-0107).
     pub(crate) fn watch_pull_request(
         &self,
         session_id: SessionId,
         mut link: SessionPullRequestLink,
         until: Option<PullRequestWatchUntil>,
         checks_running: bool,
-    ) -> Result<Vec<SessionPullRequestLink>, PullRequestLinkError> {
+        peer: Option<&str>,
+    ) -> Result<Vec<SessionPullRequestLink>, WatchRefused> {
         let mut state = self
             .state
             .lock()
             .expect("Session store lock is not poisoned");
+        state
+            .refuse_work_past_ceiling(session_id, peer.map(Asker::Peer), &self.settings)
+            .map_err(WatchRefused::PastCeiling)?;
         let now = state.next_timestamp();
         link.linked_at = now;
         let pull_request = link
@@ -378,8 +403,9 @@ impl SessionStore {
             .normalized()
             .ok_or(PullRequestLinkError::InvalidPullRequest)?;
         let links = with_link(state.linked_pull_requests(session_id)?, link)?;
+        state.note_heard(session_id, peer);
         let Some(record) = state.sessions.get_mut(&session_id) else {
-            return Err(PullRequestLinkError::Storage);
+            return Err(PullRequestLinkError::Storage.into());
         };
         let before = record.pull_request_watches.clone();
         if record.watch_of(&pull_request).is_none() {
@@ -1285,7 +1311,7 @@ mod tests {
         let (writer, store) = store(data_dir.path()).await;
         let session_id = idle(&store, origin.path());
         store
-            .watch_pull_request(session_id, link(7), None, false)
+            .watch_pull_request(session_id, link(7), None, false, None)
             .unwrap();
         let closed = || PullRequestWatchUpdate::closed(pull_request(7));
         // Stopped while its pull request was read.
@@ -1297,7 +1323,7 @@ mod tests {
         assert_eq!(watched(&store, session_id), [None]);
         // Stopped and started again: the look was for the one before.
         store
-            .watch_pull_request(session_id, link(7), None, false)
+            .watch_pull_request(session_id, link(7), None, false, None)
             .unwrap();
         assert!(!store.record_watch_findings(session_id, vec![ended(&read, closed())]));
         assert!(watched(&store, session_id)[0].unwrap().holding);
@@ -1310,6 +1336,7 @@ mod tests {
                 link(7),
                 Some(PullRequestWatchUntil::Merged),
                 false,
+                None,
             )
             .unwrap();
         store.record_watch_findings(session_id, vec![found(&read, false, None)]);
@@ -1352,7 +1379,7 @@ mod tests {
         let (writer, store) = store(data_dir.path()).await;
         let session_id = idle(&store, origin.path());
         store
-            .watch_pull_request(session_id, link(7), None, false)
+            .watch_pull_request(session_id, link(7), None, false, None)
             .unwrap();
         let since = monitoring(&store, session_id);
         assert!(since.is_some());
@@ -1399,7 +1426,7 @@ mod tests {
         let session_id = idle(&first, origin.path());
         for number in [7, 8] {
             first
-                .watch_pull_request(session_id, link(number), None, false)
+                .watch_pull_request(session_id, link(number), None, false, None)
                 .unwrap();
         }
         let merged = PullRequestWatchUpdate::merged(pull_request(7), "main", None);
@@ -1482,7 +1509,7 @@ mod tests {
         let (writer, first) = store(data_dir.path()).await;
         let session_id = idle(&first, origin.path());
         first
-            .watch_pull_request(session_id, link(7), None, false)
+            .watch_pull_request(session_id, link(7), None, false, None)
             .unwrap();
         let merged = PullRequestWatchUpdate::merged(pull_request(7), "main", None);
         first.record_watch_findings(session_id, vec![ended(&target(&first, 7), merged.clone())]);
@@ -1556,13 +1583,13 @@ mod tests {
                     .unwatch_pull_request(session_id, &pull_request(7))
                     .unwrap();
                 store
-                    .watch_pull_request(session_id, link(7), None, false)
+                    .watch_pull_request(session_id, link(7), None, false, None)
                     .unwrap();
             }),
         ];
         for (how, stop) in stops {
             store
-                .watch_pull_request(session_id, link(7), None, false)
+                .watch_pull_request(session_id, link(7), None, false, None)
                 .unwrap();
             let finding = found(&target(&store, 7), false, Some(told("a")));
             assert!(store.record_watch_findings(session_id, vec![finding]));
@@ -1577,7 +1604,7 @@ mod tests {
         }
         // What the next Watch finds meanwhile is no part of what was taken.
         store
-            .watch_pull_request(session_id, link(7), None, false)
+            .watch_pull_request(session_id, link(7), None, false, None)
             .unwrap();
         let finding = |found_in: &str| {
             let target = target(&store, 7);
@@ -1612,7 +1639,7 @@ mod tests {
         let (writer, store) = store(data_dir.path()).await;
         let session_id = idle(&store, origin.path());
         store
-            .watch_pull_request(session_id, link(7), None, false)
+            .watch_pull_request(session_id, link(7), None, false, None)
             .unwrap();
         let update = |change: WatchChange| {
             let next = target(&store, 7).watch;
@@ -1692,7 +1719,7 @@ mod tests {
         let (writer, store) = store(data_dir.path()).await;
         let session_id = idle(&store, origin.path());
         store
-            .watch_pull_request(session_id, link(7), None, false)
+            .watch_pull_request(session_id, link(7), None, false, None)
             .unwrap();
         let before = (
             target(&store, 7).watch,
@@ -1702,8 +1729,8 @@ mod tests {
         let until = Some(PullRequestWatchUntil::Merged);
         for number in [7, 8] {
             assert_eq!(
-                store.watch_pull_request(session_id, link(number), until, false),
-                Err(PullRequestLinkError::Storage)
+                store.watch_pull_request(session_id, link(number), until, false, None),
+                Err(WatchRefused::Link(PullRequestLinkError::Storage))
             );
         }
         assert_eq!(
@@ -1760,7 +1787,7 @@ mod tests {
         let session_id = idle(&store, origin.path());
         let watch = || {
             store
-                .watch_pull_request(session_id, link(7), None, false)
+                .watch_pull_request(session_id, link(7), None, false, None)
                 .unwrap();
             target(&store, 7)
         };
@@ -1795,7 +1822,7 @@ mod tests {
         let (writer, first) = store(data_dir.path()).await;
         let session_id = idle(&first, origin.path());
         first
-            .watch_pull_request(session_id, link(7), None, true)
+            .watch_pull_request(session_id, link(7), None, true, None)
             .unwrap();
         let mut told = found(&target(&first, 7), true, None);
         if let WatchOutcome::GoesOn(next) = &mut told.outcome {
@@ -1820,7 +1847,7 @@ mod tests {
         assert!(!watched(&second, session_id)[0].unwrap().holding);
         second.end_pull_request_watches(session_id);
         second
-            .watch_pull_request(session_id, link(7), None, false)
+            .watch_pull_request(session_id, link(7), None, false, None)
             .unwrap();
         let again = target(&second, 7).watch;
         assert!(again.started_at > watch.started_at);
@@ -1837,7 +1864,7 @@ mod tests {
         let (writer, third) = store(data_dir.path()).await;
         assert!(third.watched_pull_requests().is_empty());
         third
-            .watch_pull_request(session_id, link(7), None, false)
+            .watch_pull_request(session_id, link(7), None, false, None)
             .unwrap();
         assert!(target(&third, 7).watch.failed_checks.is_empty());
         drop(third.hydrate(session_id).await.unwrap());
@@ -1870,12 +1897,12 @@ mod tests {
             Err(_) => None,
         };
         store
-            .watch_pull_request(session_id, link(7), None, false)
+            .watch_pull_request(session_id, link(7), None, false, None)
             .unwrap();
         assert_eq!(read(), Some(7), "its baseline is read now");
         // Watched again, it only goes on.
         store
-            .watch_pull_request(session_id, link(7), None, false)
+            .watch_pull_request(session_id, link(7), None, false, None)
             .unwrap();
         assert_eq!(read(), None);
         let seen = |state| {
@@ -1927,7 +1954,7 @@ mod tests {
         let (writer, store) = store(data_dir.path()).await;
         let session_id = idle(&store, origin.path());
         store
-            .watch_pull_request(session_id, link(7), None, false)
+            .watch_pull_request(session_id, link(7), None, false, None)
             .unwrap();
         store.record_watch_findings(session_id, vec![found(&target(&store, 7), false, None)]);
         assert_eq!(monitoring(&store, session_id), None);
@@ -1959,7 +1986,7 @@ mod tests {
         };
         let before = used_at();
         store
-            .watch_pull_request(session_id, link(7), None, false)
+            .watch_pull_request(session_id, link(7), None, false, None)
             .unwrap();
         for pending in [true, false, true] {
             store.record_watch_findings(session_id, vec![found(&target(&store, 7), pending, None)]);

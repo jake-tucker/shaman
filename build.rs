@@ -42,8 +42,9 @@ fn main() {
 
 /// Reserves the executable 8 MiB of main-thread stack on Windows, as macOS and Linux give it.
 ///
-/// `#[tokio::main]` runs the whole of a Server's startup, and the TUI, on the main thread, which Windows gives 1 MiB
-/// unless the executable asks for more: less than a debug build needs, so it overflowed before it was ready.
+/// `shaman` itself runs on a thread of its own with a stack it chose (`src/program.rs`), its main thread only waiting
+/// for it; this is for whatever else runs on a binary's main thread, as the test stub does, which Windows gives 1 MiB
+/// unless the executable asks for more: less than a debug build can need.
 fn reserve_main_stack() {
     // The target's, not the host's: a build script runs on the host.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {

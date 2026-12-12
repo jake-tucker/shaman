@@ -53,7 +53,9 @@ use crate::{
         UnlinkPullRequestRequest, UnwatchPullRequestRequest, WatchPullRequestAnswer,
         WatchPullRequestRequest, WorkingTreeStatus, WorkingTreeStatusRequest,
     },
-    sessions::{CheckoutMove, HoldsNoLinks, PullRequestLinkError, SessionStore},
+    sessions::{
+        CheckoutMove, HoldsNoLinks, PastCeiling, PullRequestLinkError, SessionStore, WatchRefused,
+    },
     source_control::{
         BranchStanding, LocalWorkingTreeStatus, PullRequestCheckoutPlace, PullRequestCheckoutPlan,
         PullRequestCheckoutRefusal, PullRequestPush, PushRoute, SourceControlService, naming,
@@ -183,6 +185,17 @@ impl From<PullRequestCheckoutRefusal> for Failure {
 pub(crate) enum WatchRefusal {
     Link(PullRequestLinkError),
     Forge(ForgeError),
+    /// The Peer asking is held to a ceiling the Session works past.
+    PastCeiling(PastCeiling),
+}
+
+impl From<WatchRefused> for WatchRefusal {
+    fn from(refused: WatchRefused) -> Self {
+        match refused {
+            WatchRefused::Link(error) => Self::Link(error),
+            WatchRefused::PastCeiling(past) => Self::PastCeiling(past),
+        }
+    }
 }
 
 impl From<PullRequestLinkError> for WatchRefusal {
@@ -1246,12 +1259,20 @@ impl PullRequests {
     /// which has ended already is answered as such, with nothing watched or
     /// linked, and so that checks running now are told of however soon they
     /// finish; a host that cannot say just now keeps no Watch from starting.
+    ///
+    /// One the Peer `peer` asks for is judged by its Posture Ceiling as its
+    /// Prompt would be, before any host is asked anything and again as the
+    /// Watch is kept ([`SessionStore::watch_pull_request`]).
     pub(crate) async fn watch(
         &self,
         session_id: SessionId,
         request: WatchPullRequestRequest,
         priority: Priority,
+        peer: Option<&str>,
     ) -> Result<WatchPullRequestAnswer, WatchRefusal> {
+        self.sessions
+            .refuse_work_past_ceiling(session_id, peer, None)
+            .map_err(WatchRefusal::PastCeiling)?;
         let pull_request = request
             .pull_request
             .normalized()
@@ -1316,6 +1337,7 @@ impl PullRequests {
             link,
             request.until,
             checks == Some(PullRequestChecksState::Pending),
+            peer,
         )?;
         Ok(WatchPullRequestAnswer {
             linked_pull_requests,
@@ -1580,6 +1602,10 @@ async fn watch_pull_request(
     AxumPath(session_id): AxumPath<SessionId>,
     request: Request,
 ) -> Response {
+    let peer = match super::brokered::asking_fingerprint(&state, request.headers()) {
+        Ok(peer) => peer,
+        Err(response) => return response,
+    };
     let request = match decode_session_command::<WatchPullRequestRequest>(
         &state,
         request,
@@ -1600,12 +1626,15 @@ async fn watch_pull_request(
     }
     match state
         .pull_requests
-        .watch(session_id, request, Priority::Interactive)
+        .watch(session_id, request, Priority::Interactive, peer.as_deref())
         .await
     {
         Ok(answer) => Json(answer).into_response(),
         Err(WatchRefusal::Link(error)) => link_refusal(error),
         Err(WatchRefusal::Forge(error)) => forge_error_response(&state, &error),
+        Err(WatchRefusal::PastCeiling(past)) => {
+            super::error_response(StatusCode::FORBIDDEN, past.error())
+        }
     }
 }
 
