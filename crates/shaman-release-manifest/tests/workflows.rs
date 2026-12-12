@@ -387,23 +387,23 @@ fn installer_of(job: &str, tool: &str) -> Option<String> {
 }
 
 /// The release notes a release carries are rendered by git-cliff, which `release.yml` installs; the test of that
-/// rendering skips where git-cliff is missing, so the build job installs it too, by the same pinned action, before its
+/// rendering skips where git-cliff is missing, so the check job installs it too, by the same pinned action, before its
 /// tests run, or that test would pass having checked nothing.
 #[test]
-fn the_build_job_installs_git_cliff_as_release_yml_does_before_it_tests() {
+fn the_check_job_installs_git_cliff_as_release_yml_does_before_it_tests() {
     let release = installer_of(&workflow("release.yml"), "git-cliff")
         .expect("release.yml installs git-cliff");
-    let build = job(&workflow("build.yml"), "build");
+    let check = job(&workflow("build.yml"), "check");
     assert_eq!(
-        installer_of(&build, "git-cliff").as_deref(),
+        installer_of(&check, "git-cliff").as_deref(),
         Some(release.as_str()),
-        "build.yml's build job must install git-cliff by release.yml's pinned action"
+        "build.yml's check job must install git-cliff by release.yml's pinned action"
     );
     let line_of = |wanted: &str| {
-        build
+        check
             .lines()
             .position(|line| line.trim() == wanted)
-            .unwrap_or_else(|| panic!("build.yml's build job has no `{wanted}`"))
+            .unwrap_or_else(|| panic!("build.yml's check job has no `{wanted}`"))
     };
     assert!(
         line_of("tool: git-cliff") < line_of("- name: Test"),

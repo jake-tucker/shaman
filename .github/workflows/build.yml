@@ -164,8 +164,161 @@ jobs:
             cargo run --locked -p shaman-pairing-wire -- check --base "$base"
           fi
 
-  build:
+  # Checks and downloadable archives run independently on the same five targets.
+  # A tagged release builds only the archives, with the existing signing and attestation steps.
+  check:
     name: ${{ matrix.target }}
+    if: ${{ !inputs.tag }}
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: &platforms
+        include:
+          - { target: x86_64-unknown-linux-gnu, runner: ubuntu-24.04, archive: tar.gz, exe: "" }
+          - { target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm, archive: tar.gz, exe: "" }
+          - { target: aarch64-apple-darwin, runner: macos-15, archive: tar.gz, exe: "" }
+          - { target: x86_64-pc-windows-msvc, runner: windows-2025, archive: zip, exe: .exe }
+          - { target: aarch64-pc-windows-msvc, runner: windows-11-arm, archive: zip, exe: .exe }
+    env:
+      TARGET: ${{ matrix.target }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Free disk space
+        # Linux runners leave about 14 GB free; the SDKs Shaman never uses hold far more than that.
+        if: contains(matrix.target, 'linux')
+        run: &free-disk |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Install the toolchain
+        id: toolchain
+        run: &toolchain |
+          rustup toolchain install
+          rustup target add "$TARGET"
+
+      - name: Install Linux build dependencies
+        # The Copilot SDK links OpenSSL through native-tls on Linux, with no feature to opt out of it. swtpm is the TPM 2.0
+        # the Linux TPM's tests run against.
+        if: contains(matrix.target, 'linux')
+        run: &linux-deps |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev pkg-config lld swtpm
+          # x86_64 already links with Rust's bundled lld; elsewhere the system linker is much slower
+          # at the large debug test binaries.
+          if [ "$TARGET" = aarch64-unknown-linux-gnu ]; then
+            echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-Clink-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+          fi
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: ${{ matrix.target }}
+          # A run whose tests fail still leaves its compiled dependencies for the next.
+          cache-on-failure: true
+
+      # The dependency cache above restores Cargo artifacts. sccache can also reuse
+      # workspace libraries. Keep tagged release builds out of the compiler cache.
+      - &install-sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        if: env.RELEASE_TAG == ''
+        with:
+          version: v0.21.0
+
+      - &enable-sccache
+        name: Enable sccache
+        if: env.RELEASE_TAG == ''
+        run: |
+          mkdir -p "$RUNNER_TEMP/shaman-cache"
+          wrapper="$RUNNER_TEMP/shaman-cache/sccache${{ matrix.exe }}"
+          SHAMAN_SCCACHE="$SCCACHE_PATH${{ matrix.exe }}" rustc --edition=2024 -D warnings scripts/worktree-cache.rs -o "$wrapper"
+          "$wrapper" --version
+          {
+            echo "SCCACHE_GHA_ENABLED=true"
+            echo "RUSTC_WRAPPER=$wrapper"
+            echo "CARGO_INCREMENTAL=0"
+          } >> "$GITHUB_ENV"
+
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        with:
+          tool: cargo-nextest
+
+      # The release tooling's test of the notes it renders runs git-cliff as release.yml does, the same release of the
+      # action installing it; without it, that test is skipped.
+      - name: Install git-cliff
+        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        with:
+          tool: git-cliff
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets --target "$TARGET" -- -D warnings
+
+      - name: Test the worktree cache wrapper
+        run: |
+          dir=$(mktemp -d)
+          rustc --edition=2024 --test -D warnings scripts/worktree-cache.rs -o "$dir/cache-tests${{ matrix.exe }}"
+          "$dir/cache-tests${{ matrix.exe }}"
+
+      # A thin Client links the crates it shares with the Server on iOS, so each is checked here for the device and the
+      # simulator, and joins the list as it leaves the root crate.
+      - name: Check the shared crates for iOS
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+          cargo check --locked -p shaman-protocol -p shaman-client -p shaman-pairing -p shaman-text \
+            -p shaman-tls -p shaman-private-files -p shaman-icons -p shaman-client-model -p shaman-thin-client \
+            --target aarch64-apple-ios --target aarch64-apple-ios-sim
+
+      - name: Test
+        # Every failure in one run, rather than only the first.
+        run: cargo nextest run --locked --no-fail-fast --target "$TARGET"
+
+      # The Linux TPM's tests are ignored where they run by default, as they need swtpm on PATH (ADR-0097); each starts an
+      # swtpm of its own over a state directory of its own, which nothing outlives, so they run side by side.
+      - name: Test Linux TPM (swtpm)
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && runner.os == 'Linux' }}
+        run: cargo nextest run --locked --no-fail-fast --target "$TARGET" --run-ignored only -E 'test(swtpm)'
+
+      # The Secure Enclave's tests are ignored where they run by default, as a Mac may have no chip to run them on
+      # (ADR-0097); each makes its keys afresh and keeps nothing in any keychain. Hosted macos-15 runners are virtual
+      # machines on Apple silicon, and whether they offer the chip is unverified until this step first runs in CI. One
+      # that does not fails at once, saying so, rather than leave the tests proving nothing.
+      - name: Build the Secure Enclave tests
+        id: build-enclave-tests
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && runner.os == 'macOS' }}
+        run: cargo nextest run --locked --target "$TARGET" --no-run
+
+      - name: Test the Secure Enclave
+        if: ${{ !cancelled() && steps.build-enclave-tests.outcome == 'success' && runner.os == 'macOS' }}
+        run: |
+          set -euo pipefail
+          # Built by the step above, so a failure here is the one test's: that the chip is there.
+          if ! cargo nextest run --locked --target "$TARGET" --run-ignored only \
+            -E 'package(shaman-macos-enclave) & test(=enclave::tests::secure_enclave_is_available)'; then
+            echo "::error::SecureEnclave.isAvailable is false on this runner, so no test of the Secure Enclave can run."
+            exit 1
+          fi
+          cargo nextest run --locked --no-fail-fast --target "$TARGET" --run-ignored only -E 'test(secure_enclave)'
+
+      - name: Test install.sh on macOS
+        if: runner.os == 'macOS'
+        run: bash scripts/test-install.sh
+
+      - name: Test install.ps1 on Windows
+        if: runner.os == 'Windows'
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-install.ps1
+          pwsh -NoProfile -File scripts/test-install.ps1
+
+  build:
+    name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: write
@@ -175,13 +328,7 @@ jobs:
       attestations: write
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - { target: x86_64-unknown-linux-gnu, runner: ubuntu-24.04, archive: tar.gz, exe: "" }
-          - { target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm, archive: tar.gz, exe: "" }
-          - { target: aarch64-apple-darwin, runner: macos-15, archive: tar.gz, exe: "" }
-          - { target: x86_64-pc-windows-msvc, runner: windows-2025, archive: zip, exe: .exe }
-          - { target: aarch64-pc-windows-msvc, runner: windows-11-arm, archive: zip, exe: .exe }
+      matrix: *platforms
     env:
       TARGET: ${{ matrix.target }}
       ARCHIVE: ${{ matrix.archive }}
@@ -253,126 +400,28 @@ jobs:
           persist-credentials: false
 
       - name: Free disk space
-        # Linux runners leave about 14 GB free; the SDKs Shaman never uses hold far more than that.
         if: steps.existing.outputs.skip != 'true' && contains(matrix.target, 'linux')
-        run: |
-          df -h /
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
-          df -h /
+        run: *free-disk
 
       - name: Install the toolchain
-        id: toolchain
         if: steps.existing.outputs.skip != 'true'
-        run: |
-          rustup toolchain install
-          rustup target add "$TARGET"
+        run: *toolchain
 
       - name: Install Linux build dependencies
-        # The Copilot SDK links OpenSSL through native-tls on Linux, with no feature to opt out of it. swtpm is the TPM 2.0
-        # the Linux TPM's tests run against.
         if: steps.existing.outputs.skip != 'true' && contains(matrix.target, 'linux')
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libssl-dev pkg-config lld swtpm
-          # x86_64 already links with Rust's bundled lld; elsewhere the system linker is much slower
-          # at the large debug test binaries.
-          if [ "$TARGET" = aarch64-unknown-linux-gnu ]; then
-            echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-Clink-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
-          fi
+        run: *linux-deps
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         if: steps.existing.outputs.skip != 'true'
         with:
           key: ${{ matrix.target }}
-          # A run whose tests fail still leaves its compiled dependencies for the next.
-          cache-on-failure: true
 
-      - uses: taiki-e/install-action@183e4297cca2404691e9380e1307288dced5c82a # v2.87.25
-        if: env.RELEASE_TAG == ''
-        with:
-          tool: cargo-nextest
+      - *install-sccache
+      - *enable-sccache
 
-      # The release tooling's test of the notes it renders runs git-cliff as release.yml does, the same release of the
-      # action installing it; without it, that test is skipped.
-      - name: Install git-cliff
-        uses: taiki-e/install-action@183e4297cca2404691e9380e1307288dced5c82a # v2.87.25
-        if: env.RELEASE_TAG == ''
-        with:
-          tool: git-cliff
-
-      # A release builds a commit its PR has already checked, so only non-release runs lint and test.
-      - name: Clippy
-        if: env.RELEASE_TAG == ''
-        run: cargo clippy --locked --all-targets --target "$TARGET" -- -D warnings
-
-      # This optional wrapper must build before Cargo can compile the workspace.
-      - name: Test the worktree cache wrapper
-        if: env.RELEASE_TAG == ''
-        run: |
-          dir=$(mktemp -d)
-          rustc --edition=2024 --test -D warnings scripts/worktree-cache.rs -o "$dir/cache-tests${{ matrix.exe }}"
-          "$dir/cache-tests${{ matrix.exe }}"
-          # Stand in for the external cache with a tool available on every runner.
-          SHAMAN_SCCACHE="$(rustup which rustc)" rustc --edition=2024 -D warnings scripts/worktree-cache.rs -o "$dir/sccache${{ matrix.exe }}"
-          "$dir/sccache${{ matrix.exe }}" --version
-
-      # A thin Client links the crates it shares with the Server on iOS, so each is checked here for the device and the
-      # simulator, and joins the list as it leaves the root crate.
-      - name: Check the shared crates for iOS
-        if: env.RELEASE_TAG == '' && runner.os == 'macOS'
-        run: |
-          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
-          cargo check --locked -p shaman-protocol -p shaman-client -p shaman-pairing -p shaman-text \
-            -p shaman-tls -p shaman-private-files -p shaman-icons -p shaman-client-model -p shaman-thin-client \
-            --target aarch64-apple-ios --target aarch64-apple-ios-sim
-
-      - name: Test
-        if: env.RELEASE_TAG == ''
-        # Every failure in one run, rather than only the first.
-        run: cargo nextest run --locked --no-fail-fast --target "$TARGET"
-
-      # The Linux TPM's tests are ignored where they run by default, as they need swtpm on PATH (ADR-0097); each starts an
-      # swtpm of its own over a state directory of its own, which nothing outlives, so they run side by side.
-      - name: Test Linux TPM (swtpm)
-        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && env.RELEASE_TAG == '' && runner.os == 'Linux' }}
-        run: cargo nextest run --locked --no-fail-fast --target "$TARGET" --run-ignored only -E 'test(swtpm)'
-
-      # The Secure Enclave's tests are ignored where they run by default, as a Mac may have no chip to run them on
-      # (ADR-0097); each makes its keys afresh and keeps nothing in any keychain. Hosted macos-15 runners are virtual
-      # machines on Apple silicon, and whether they offer the chip is unverified until this step first runs in CI. One
-      # that does not fails at once, saying so, rather than leave the tests proving nothing.
-      - name: Build the Secure Enclave tests
-        id: build-enclave-tests
-        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && env.RELEASE_TAG == '' && runner.os == 'macOS' }}
-        run: cargo nextest run --locked --target "$TARGET" --no-run
-
-      - name: Test the Secure Enclave
-        if: ${{ !cancelled() && steps.build-enclave-tests.outcome == 'success' && env.RELEASE_TAG == '' && runner.os == 'macOS' }}
-        run: |
-          set -euo pipefail
-          # Built by the step above, so a failure here is the one test's: that the chip is there.
-          if ! cargo nextest run --locked --target "$TARGET" --run-ignored only \
-            -E 'package(shaman-macos-enclave) & test(=enclave::tests::secure_enclave_is_available)'; then
-            echo "::error::SecureEnclave.isAvailable is false on this runner, so no test of the Secure Enclave can run."
-            exit 1
-          fi
-          cargo nextest run --locked --no-fail-fast --target "$TARGET" --run-ignored only -E 'test(secure_enclave)'
-
-      - name: Test install.sh on macOS
-        if: env.RELEASE_TAG == '' && runner.os == 'macOS'
-        run: bash scripts/test-install.sh
-
-      - name: Test install.ps1 on Windows
-        if: env.RELEASE_TAG == '' && runner.os == 'Windows'
-        run: |
-          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-install.ps1
-          pwsh -NoProfile -File scripts/test-install.ps1
-
-      # Built, packaged and uploaded even when a lint or test above fails, so every run leaves a binary
-      # to try; the job still fails.
       - name: Build
         id: build
-        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        if: steps.existing.outputs.skip != 'true'
         # Shaman's package alone, so the schema the Pairing wire's guard turns on in the shared crates is never built
         # into the binary that ships.
         env:
