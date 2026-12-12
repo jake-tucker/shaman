@@ -244,7 +244,9 @@ impl GitSourceControl {
     /// Confirm with Git that the root is this checkout's Worktree, remembering
     /// it for later polls, and read its revision. Nothing where Git says the
     /// root is not this Worktree or has no readable revision, and an error
-    /// where Git could not be run to say.
+    /// where Git could not be run to say. A root the disk shows cannot be this
+    /// checkout — gone, non-canonical, with a broken `.git` file, or belonging
+    /// to another Repository — is answered without running Git.
     async fn validate_root(
         &self,
         checkout: &CheckoutAssociation,
@@ -253,7 +255,13 @@ impl GitSourceControl {
         // Fingerprint before Git confirms the identity: a root replaced in
         // between then mismatches its own marker and is validated again.
         let marker = git_marker(&checkout.root);
-        let Some((root, common)) = self.root_layout(&checkout.root).await? else {
+        if self
+            .on_disk
+            .not_checkout_root(&checkout.root, &checkout.repository)
+        {
+            return Ok(None);
+        }
+        let Some((root, common)) = self.git_root_layout(&checkout.root).await? else {
             return Ok(None);
         };
         if root != checkout.root

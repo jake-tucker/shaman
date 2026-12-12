@@ -8,9 +8,12 @@
 //! configuration, a file Git would refuse as malformed — costs a spawn rather
 //! than a wrong answer. What is not there to be read is no such thing: a
 //! Session keeps its checkout after the Worktree is removed, so a root or a
-//! Repository that is gone is asked after on every poll, and is told from
-//! disk by [`OnDisk::no_worktree_root`] and [`directory_gone`] rather than by a
-//! Git that could not run there. A listing alone spawns nothing, since it
+//! Repository that is gone — or a root that was renamed in case alone, replaced
+//! by a symlink or another Repository, or left with a broken `.git` file — is
+//! asked after on every poll, and is told from disk by
+//! [`OnDisk::no_worktree_root`], [`OnDisk::not_checkout_root`], and
+//! [`directory_gone`] rather than by a Git that could not run or would only
+//! refuse it. A listing alone spawns nothing, since it
 //! would cost a spawn per row, and reads only what [`listed_source_control`]
 //! names: a revision it cannot read there goes to the Client as unavailable,
 //! and a bare Repository is told by its shape and what its configuration says
@@ -31,7 +34,7 @@
 //! Git replaces a ref, `packed-refs`, and `HEAD` by renaming a finished file
 //! into place, so no read here sees one half-written.
 use super::{Entry, path_from_bytes};
-use crate::protocol::{CheckoutRevision, DirectorySourceControl};
+use crate::protocol::{CheckoutRevision, DirectorySourceControl, RepositoryId};
 use std::{
     collections::HashMap,
     io::ErrorKind,
@@ -272,15 +275,17 @@ impl OnDisk {
     /// a checkout whose directory is gone is asked on every observation poll
     /// for as long as a Session keeps it.
     ///
-    /// Git cannot run where there is no directory. Where there is one with no
-    /// `.git` entry, Git looks to the directories above it for a Repository,
-    /// and takes `path` for that Repository's work tree only where its
+    /// Git cannot run where there is no directory. Where there is one with a
+    /// regular `.git` file that names no existing metadata directory, Git
+    /// refuses it without looking above it. Where there is one with no `.git`
+    /// entry, Git looks to the directories above it for a Repository, and
+    /// takes `path` for that Repository's work tree only where its
     /// configuration names a work tree of its own. So `path` is no root where
     /// no directory above it holds one, or where the nearest that does is one
     /// Git would run in with its work tree where it stands. Anything less
-    /// plain is left to Git: a `.git` entry at `path` itself, a directory
-    /// shaped like metadata on the way up, or a Repository above that this
-    /// does not fully understand.
+    /// plain is left to Git: a `.git` directory or readable pointer at `path`
+    /// itself, a directory shaped like metadata on the way up, or a Repository
+    /// above that this does not fully understand.
     pub(super) fn no_worktree_root(&self, path: &Path) -> bool {
         if directory_gone(path) {
             return true;
@@ -297,10 +302,35 @@ impl OnDisk {
             match std::fs::symlink_metadata(directory.join(".git")) {
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
                 Ok(_) if directory != path => return work_tree_stands_at(directory).is_some(),
+                Ok(metadata) if metadata.is_file() => return broken_gitfile(path),
                 _ => return false,
             }
         }
         true
+    }
+
+    /// Whether the disk alone shows that `root` cannot validate as a Worktree
+    /// of `repository`: it is no Worktree's root at all, its path is not
+    /// canonical (as a directory renamed in case alone on a case-insensitive
+    /// filesystem, or replaced by a symlink, is not), or its `.git` entry
+    /// plainly belongs to another Repository. Anything less plain is left to
+    /// Git.
+    pub(super) fn not_checkout_root(&self, root: &Path, repository: &RepositoryId) -> bool {
+        let canonical = match crate::paths::canonical(root) {
+            Ok(canonical) if canonical != root => return true,
+            Ok(canonical) => canonical,
+            Err(error)
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+            {
+                return true;
+            }
+            Err(_) => return false,
+        };
+        if self.no_worktree_root(&canonical) {
+            return true;
+        }
+        work_tree_common(&canonical)
+            .is_some_and(|common| RepositoryId::from_metadata("git", &common) != *repository)
     }
 
     fn packed_branches(
@@ -340,13 +370,50 @@ impl OnDisk {
 }
 
 /// Whether there is no directory at `path` for Git to run in: nothing there,
-/// or something that is not a directory. One that cannot be read is not
-/// known to be gone.
+/// something that is not a directory, or a path through something that is not
+/// a directory. One that cannot be read is not known to be gone.
 pub(super) fn directory_gone(path: &Path) -> bool {
     match std::fs::metadata(path) {
         Ok(metadata) => !metadata.is_dir(),
-        Err(error) => error.kind() == ErrorKind::NotFound,
+        Err(error) => matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory),
     }
+}
+
+/// Whether a regular `.git` file at `root` cannot lead Git to a Repository:
+/// Git never walks past a `.git` file to enclosing directories, so one with no
+/// `gitdir: ` path or whose target directory is gone always fails. A file that
+/// cannot be read, or that holds a NUL (which Git stops reading at), is left
+/// to Git.
+fn broken_gitfile(root: &Path) -> bool {
+    let Ok(pointer) = std::fs::read(root.join(".git")) else {
+        return false;
+    };
+    if pointer.contains(&0) {
+        return false;
+    }
+    let Some(target) = trim_line_ends(&pointer).strip_prefix(b"gitdir: ") else {
+        return true;
+    };
+    if target.is_empty() {
+        return true;
+    }
+    #[cfg(not(unix))]
+    if std::str::from_utf8(target).is_err() {
+        return false;
+    }
+    directory_gone(&root.join(path_from_bytes(target)))
+}
+
+/// The canonical shared metadata directory Git would report for `root` when
+/// `root` carries a `.git` entry whose metadata and configuration the disk
+/// reads whole: [`Format::of`] declines one whose configuration puts its work
+/// tree elsewhere or includes another file.
+fn work_tree_common(root: &Path) -> Option<PathBuf> {
+    let metadata = crate::paths::canonical(metadata_directory(root)?).ok()?;
+    let common = crate::paths::canonical(common_directory(&metadata)?).ok()?;
+    let format = Format::of(&common, &metadata)?;
+    recognized_head(&metadata, &format)?;
+    Some(common)
 }
 
 /// Whether Git, finding `root`'s `.git` entry from a directory beneath it,
@@ -354,9 +421,7 @@ pub(super) fn directory_gone(path: &Path) -> bool {
 /// work tree: [`Format::of`] declines one whose configuration puts its work
 /// tree elsewhere.
 fn work_tree_stands_at(root: &Path) -> Option<()> {
-    let metadata = metadata_directory(root)?;
-    let format = Format::of(&common_directory(&metadata)?, &metadata)?;
-    recognized_head(&metadata, &format)
+    work_tree_common(root).map(|_| ())
 }
 
 /// What `directory` is to Git, read for a Directory Browser listing, which
@@ -1946,6 +2011,193 @@ mod tests {
             SourceControlAvailability::Unavailable { .. }
         ));
         assert_eq!(commands, 0);
+    }
+
+    #[tokio::test]
+    async fn tells_broken_gitfile_and_file_ancestor_as_git_does() {
+        let fixture = Fixture::new();
+        let on_disk = OnDisk::default();
+        let main = fixture.repository("main");
+        fixture.commit(&main);
+        let common = main.join(".git");
+        let regular_file = fixture.root.join("not-a-directory");
+        std::fs::write(&regular_file, "").unwrap();
+        let missing = fixture.root.join("missing-metadata");
+        // A regular `.git` file that names no existing metadata directory fails
+        // Git even when nested inside another Repository.
+        let cases: &[(&str, Vec<u8>)] = &[
+            ("empty", Vec::new()),
+            ("garbage", b"not a gitfile\n".to_vec()),
+            ("empty-target", b"gitdir: \n".to_vec()),
+            (
+                "missing-target",
+                format!("gitdir: {}\n", missing.display()).into_bytes(),
+            ),
+            (
+                "file-target",
+                format!("gitdir: {}\n", regular_file.display()).into_bytes(),
+            ),
+        ];
+        for (prefix, parent) in [("standalone", fixture.root.as_path()), ("nested", &main)] {
+            for (name, contents) in cases {
+                let directory = parent.join(format!("{prefix}-{name}"));
+                std::fs::create_dir(&directory).unwrap();
+                std::fs::write(directory.join(".git"), contents).unwrap();
+                fixture.agreed_no_root(&on_disk, &directory).await;
+            }
+        }
+        // Git stops reading a `.git` file at a NUL byte, so one holding a NUL
+        // before a valid path is left to Git rather than dismissed from disk.
+        let with_nul = fixture.root.join("with-nul");
+        std::fs::create_dir(&with_nul).unwrap();
+        let mut nul_pointer = format!("gitdir: {}", common.display()).into_bytes();
+        nul_pointer.extend_from_slice(b"\0ignored\n");
+        std::fs::write(with_nul.join(".git"), nul_pointer).unwrap();
+        assert_eq!(
+            fixture.undecided_root(&on_disk, &with_nul).await,
+            Some(with_nul.clone())
+        );
+        // Replacing a Repository with a regular file leaves its former
+        // `.git` and nested paths behind a non-directory ancestor.
+        let inside = main.join("inside");
+        std::fs::create_dir(&inside).unwrap();
+        std::fs::remove_dir_all(&main).unwrap();
+        std::fs::write(&main, "").unwrap();
+        assert!(super::directory_gone(&common));
+        for gone in [&main, &inside, &common] {
+            fixture.agreed_no_root(&on_disk, gone).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn observation_asks_git_nothing_of_replaced_or_non_canonical_roots() {
+        use crate::{
+            protocol::{CheckoutId, SourceControlAvailability},
+            source_control::SourceControl,
+        };
+        let fixture = Fixture::new();
+        let main = fixture.repository("main");
+        fixture.commit(&main);
+        let topic = fixture.worktree(&main, "topic", &["-b", "topic"]);
+        let other = fixture.repository("other");
+        fixture.commit(&other);
+        let resolved = fixture.adapter.discover(&main).await;
+        let repository = resolved.workspace.repository.clone().unwrap();
+        let checkout = |root: &Path| {
+            resolved
+                .checkouts
+                .iter()
+                .find(|checkout| checkout.association.root == root)
+                .unwrap()
+                .association
+                .clone()
+        };
+        let (main_checkout, topic_checkout) = (checkout(&main), checkout(&topic));
+        let assert_unavailable_without_git =
+            async |checkout: &crate::protocol::CheckoutAssociation, label: &str| {
+                for poll in 0..2 {
+                    let (reading, commands) = counting_git(fixture.adapter.observe(checkout)).await;
+                    assert_eq!(
+                        reading.availability,
+                        SourceControlAvailability::Unavailable {
+                            reason: "The known checkout is missing or unreadable".to_owned()
+                        },
+                        "{label} poll {poll}"
+                    );
+                    assert_eq!(reading.revision, None, "{label} poll {poll}");
+                    assert_eq!(commands, 0, "{label} poll {poll}");
+                }
+            };
+        // A valid root spelled with a trailing separator still validates once
+        // and reads from disk on subsequent polls.
+        let mut trailing = topic_checkout.clone();
+        trailing.root = PathBuf::from(format!("{}{}", topic.display(), std::path::MAIN_SEPARATOR));
+        trailing.id = CheckoutId::from_root(&trailing.repository, &trailing.root);
+        let (reading, commands) = counting_git(fixture.adapter.observe(&trailing)).await;
+        assert_eq!(reading.availability, SourceControlAvailability::Available);
+        assert_eq!(commands, 1);
+        let (reading, commands) = counting_git(fixture.adapter.observe(&trailing)).await;
+        assert_eq!(reading.availability, SourceControlAvailability::Available);
+        assert_eq!(commands, 0);
+        // A non-canonical waypoint spelling never matches the canonical root.
+        let mut waypoint = topic_checkout.clone();
+        waypoint.root = topic.join("..").join("topic");
+        waypoint.id = CheckoutId::from_root(&waypoint.repository, &waypoint.root);
+        assert_unavailable_without_git(&waypoint, "waypoint").await;
+        // On a case-insensitive filesystem, renaming the checkout in case alone
+        // leaves the old spelling reachable on disk yet non-canonical.
+        let upper = fixture.root.join("TOPIC");
+        let interim = fixture.root.join("topic-rename-interim");
+        std::fs::rename(&topic, &interim).unwrap();
+        std::fs::rename(&interim, &upper).unwrap();
+        if std::fs::metadata(&topic).is_ok() {
+            assert_unavailable_without_git(&topic_checkout, "case-renamed").await;
+        }
+        std::fs::rename(&upper, &interim).unwrap();
+        std::fs::rename(&interim, &topic).unwrap();
+        let (reading, commands) = counting_git(fixture.adapter.observe(&topic_checkout)).await;
+        assert_eq!(reading.availability, SourceControlAvailability::Available);
+        assert_eq!(commands, 1);
+        // Replacing the checkout with a symlink onto another Worktree makes the
+        // stored path non-canonical too.
+        std::fs::remove_dir_all(&topic).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&other, &topic).unwrap();
+            assert_unavailable_without_git(&topic_checkout, "symlinked").await;
+            std::fs::remove_file(&topic).unwrap();
+        }
+        // Replacing the checkout at the same canonical path with a different
+        // Repository — main or linked — is answered without Git.
+        let unrelated = fixture.repository("topic");
+        fixture.commit(&unrelated);
+        assert_unavailable_without_git(&topic_checkout, "different-main-repo").await;
+        std::fs::remove_dir_all(&topic).unwrap();
+        let other_worktree = fixture.worktree(&other, "topic", &["-b", "other-topic"]);
+        assert_eq!(other_worktree, topic);
+        assert_unavailable_without_git(&topic_checkout, "different-linked-worktree").await;
+        // Where that other Repository carries an include the disk declines,
+        // Git still settles it rather than the disk guessing.
+        let other_config = other.join(".git").join("config");
+        let saved_config = std::fs::read_to_string(&other_config).unwrap();
+        std::fs::write(
+            &other_config,
+            format!("{saved_config}[include]\n\tpath = elsewhere\n"),
+        )
+        .unwrap();
+        let (reading, commands) = counting_git(fixture.adapter.observe(&topic_checkout)).await;
+        assert!(matches!(
+            reading.availability,
+            SourceControlAvailability::Unavailable { .. }
+        ));
+        assert!(commands > 0);
+        std::fs::write(&other_config, saved_config).unwrap();
+        // A stale `.git` file pointing to pruned Worktree metadata costs no Git
+        // spawn either.
+        std::fs::remove_dir_all(&topic).unwrap();
+        std::fs::create_dir(&topic).unwrap();
+        std::fs::write(
+            topic.join(".git"),
+            format!(
+                "gitdir: {}\n",
+                main.join(".git").join("worktrees").join("pruned").display()
+            ),
+        )
+        .unwrap();
+        assert_unavailable_without_git(&topic_checkout, "broken-gitfile").await;
+        // Replacing the whole Repository directory with a regular file stops
+        // both Worktree listing and checkout observation from spawning Git.
+        std::fs::remove_dir_all(&main).unwrap();
+        std::fs::write(&main, "").unwrap();
+        let (listed, commands) = counting_git(fixture.adapter.list_checkouts(&repository)).await;
+        assert!(
+            listed
+                .as_ref()
+                .is_err_and(|error| error.starts_with("Git Worktree listing failed: ")),
+            "{listed:?}"
+        );
+        assert_eq!(commands, 0);
+        assert_unavailable_without_git(&main_checkout, "repo-replaced-with-file").await;
     }
 
     #[tokio::test]
