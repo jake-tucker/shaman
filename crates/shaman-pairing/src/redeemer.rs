@@ -59,6 +59,35 @@ use crate::protocol::{
 /// The file under its directory a redeemer keeps its Remotes' records in.
 pub const REMOTES_FILE: &str = "remotes.json";
 
+/// A Remote this Server is removing, from asking it to withdraw until its
+/// record has gone, however that ends.
+struct Withdrawing<'a> {
+    withdrawing: &'a StdMutex<HashSet<Vec<u8>>>,
+    key: Vec<u8>,
+}
+
+impl<'a> Withdrawing<'a> {
+    fn begin(withdrawing: &'a StdMutex<HashSet<Vec<u8>>>, key: &[u8]) -> Self {
+        withdrawing
+            .lock()
+            .expect("withdrawing Remote lock is not poisoned")
+            .insert(key.to_vec());
+        Self {
+            withdrawing,
+            key: key.to_vec(),
+        }
+    }
+}
+
+impl Drop for Withdrawing<'_> {
+    fn drop(&mut self) {
+        self.withdrawing
+            .lock()
+            .expect("withdrawing Remote lock is not poisoned")
+            .remove(&self.key);
+    }
+}
+
 /// How long a redeemer gives each part of reaching a Remote, and how it keeps
 /// what it reached: its own, so whatever holds a redeemer — a Server or a
 /// thin Client — sets them as it needs and a test injects milliseconds.
@@ -241,6 +270,10 @@ pub struct Redeemer {
     /// The pinned-key TLS each Remote is asked through, by the Remote's
     /// name, kept from one client to the next rather than built for each.
     remote_tls: Arc<StdMutex<HashMap<String, KeptTls>>>,
+    /// The keys of the Remotes this Server is removing: asked to withdraw,
+    /// their records yet to go. What such a Remote refuses meanwhile is its
+    /// having done as asked, and never its removing this Server.
+    withdrawing: Arc<StdMutex<HashSet<Vec<u8>>>>,
     /// What awaits each Remote's answer, by the Remote's name, for as long as
     /// anything does.
     awaiting: Arc<StdMutex<HashMap<String, Weak<Awaiting>>>>,
@@ -288,6 +321,7 @@ impl Redeemer {
             identity_epoch: Arc::default(),
             remote_clients: Arc::default(),
             remote_tls: Arc::default(),
+            withdrawing: Arc::default(),
             awaiting: Arc::default(),
             awaited_at_once: AWAITED_AT_ONCE,
             awaited_body_bytes: AWAITED_BODY_BYTES,
@@ -384,7 +418,27 @@ impl Redeemer {
 
     /// The Remote `remote` refused this Server's key, proving its own.
     fn refused_by(&self, remote: &StoredRemote) {
+        if self.is_withdrawing(remote) {
+            return;
+        }
         self.hooked(|hooks| hooks.refused(self, &remote.public_key));
+    }
+
+    /// Whether this Server is removing `remote`, having asked it to withdraw.
+    fn is_withdrawing(&self, remote: &StoredRemote) -> bool {
+        self.withdrawing
+            .lock()
+            .expect("withdrawing Remote lock is not poisoned")
+            .contains(&remote.public_key)
+    }
+
+    /// What a Remote this Server is removing is refused as, whatever it
+    /// answered: one this machine no longer holds, as it will not in a moment.
+    fn removed_here() -> PairingFailure {
+        PairingFailure::new(
+            SessionErrorCode::RemoteNotFound,
+            "Remote was removed from this machine",
+        )
     }
     pub async fn redeem_invite(
         &self,
@@ -577,6 +631,12 @@ impl Redeemer {
         let _awaiting = self.await_answer(name, 0)?;
         let health = match self.probe_remote_connection(&remote).await {
             Ok(health) => return Ok(health),
+            Err(error)
+                if error.code == SessionErrorCode::PairingAuthenticationFailed
+                    && self.is_withdrawing(&remote) =>
+            {
+                return Err(Self::removed_here());
+            }
             Err(error) if error.code == SessionErrorCode::PairingAuthenticationFailed => {
                 Ok(RemoteHealth {
                     protocol_version: None,
@@ -763,12 +823,14 @@ impl Redeemer {
                 .map(|answer| {
                     Carried::Answered(answer.map(|body| body.until(self.pairing_ended(&remote))))
                 }),
-            Err(error) => {
-                if error.code == SessionErrorCode::PairingAuthenticationFailed {
-                    self.record_remote_status(&remote, RemoteStatus::Revoked);
+            Err(error) if error.code == SessionErrorCode::PairingAuthenticationFailed => {
+                if self.is_withdrawing(&remote) {
+                    return Err(Self::removed_here());
                 }
+                self.record_remote_status(&remote, RemoteStatus::Revoked);
                 Err(error)
             }
+            Err(error) => Err(error),
         }
     }
 
@@ -810,6 +872,7 @@ impl Redeemer {
         name: &str,
     ) -> std::result::Result<RemoteRemoval, PairingFailure> {
         let remote = self.stored_remote(name)?;
+        let _withdrawing = Withdrawing::begin(&self.withdrawing, &remote.public_key);
         let acknowledged = self.ask_remote_to_withdraw(&remote).await;
         self.delete_remote(name)?;
         if acknowledged {
@@ -1617,6 +1680,10 @@ impl Redeemer {
         status: RemoteStatus,
         answered: Option<Way>,
     ) {
+        // A Remote this Server is removing withdrew as it was asked to.
+        if status == RemoteStatus::Revoked && self.is_withdrawing(remote) {
+            return;
+        }
         // A Remote answering as it did is the common case: asked of every
         // answer, it costs a look and no more.
         let unchanged = self
@@ -1851,6 +1918,9 @@ impl Redeemer {
         response: http::Response<RemoteBody>,
     ) -> std::result::Result<http::Response<RemoteBody>, PairingFailure> {
         if response.status() == StatusCode::UNAUTHORIZED {
+            if self.is_withdrawing(remote) {
+                return Err(Self::removed_here());
+            }
             self.record_remote_connection(remote, RemoteStatus::Revoked, way);
             self.refused_by(remote);
             return Err(PairingFailure::new(
