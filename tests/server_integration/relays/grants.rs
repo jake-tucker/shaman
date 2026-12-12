@@ -9,9 +9,9 @@ use http_body_util::{BodyExt as _, Full};
 use hyper::{Method, Request, StatusCode};
 use serde_json::{Value, json};
 use shaman::protocol::{
-    AUTHOR_HEADER, Author, IssueInviteRequest, Outlook, Peer, PeerCapability, PeerGrant,
-    PeerGrantPreset, PeerRefusal, PostureCeiling, RemoteStatus, SessionError, SessionErrorCode,
-    SessionId, StatedGrant, UpdatePeerRequest,
+    AUTHOR_HEADER, Author, FOR_AGENT_HEADER, IssueInviteRequest, Outlook, Peer, PeerCapability,
+    PeerGrant, PeerGrantPreset, PeerRefusal, PostureCeiling, RemoteStatus, SessionError,
+    SessionErrorCode, SessionId, StatedGrant, UpdatePeerRequest,
 };
 use shaman_pairing::PairingProtocol;
 use tokio::time::timeout;
@@ -57,6 +57,27 @@ const ROUTES: [(&str, &[&str]); 5] = [
             "GET /v1/sessions/{session_id}/title/proposal",
             "GET /v1/sessions/{session_id}/context",
             "GET /v1/sessions/{session_id}/activities/{activity_id}/diffs",
+            "GET /v1/forge/status",
+            "GET /v1/forge/media",
+            "GET /v1/issues/scopes",
+            "POST /v1/issues/list",
+            "POST /v1/issues/resolve-url",
+            "POST /v1/issues/detail",
+            "POST /v1/issues/statuses",
+            "POST /v1/issues/comments/list",
+            "POST /v1/issues/candidates",
+            "POST /v1/issues/templates",
+            "POST /v1/issues/linked-sessions",
+            "GET /v1/issues/saved-views",
+            "POST /v1/pull-requests/read",
+            "POST /v1/pull-requests/list",
+            "POST /v1/pull-requests/ci-logs",
+            "POST /v1/pull-requests/statuses",
+            "POST /v1/pull-requests/linked-sessions",
+            "POST /v1/git/working-tree-status",
+            "POST /v1/git/branch-pr-status",
+            "POST /v1/git/resolve-pr",
+            "GET /v1/git/stacked-actions/{action_id}/events",
         ],
     ),
     (
@@ -101,6 +122,25 @@ const ROUTES: [(&str, &[&str]); 5] = [
             "POST /v1/models/refresh",
             "POST /v1/models/warm",
             "POST /v1/skills/refresh",
+            "POST /v1/issues/create",
+            "POST /v1/issues/update",
+            "POST /v1/issues/state",
+            "POST /v1/issues/comments",
+            "POST /v1/issues/reactions",
+            "POST /v1/issues/saved-views",
+            "PUT /v1/issues/saved-views/{view_id}",
+            "DELETE /v1/issues/saved-views/{view_id}",
+            "POST /v1/sessions/{session_id}/issues",
+            "DELETE /v1/sessions/{session_id}/issues",
+            "POST /v1/sessions/{session_id}/pull-requests",
+            "DELETE /v1/sessions/{session_id}/pull-requests",
+            "PUT /v1/sessions/{session_id}/pull-requests/watch",
+            "DELETE /v1/sessions/{session_id}/pull-requests/watch",
+            "POST /v1/git/checkout-pr",
+            "POST /v1/git/generate-commit-message",
+            "POST /v1/git/generate-pr-draft",
+            "POST /v1/git/stacked-actions",
+            "POST /v1/git/stacked-actions/{action_id}/cancel",
         ],
     ),
     (
@@ -140,6 +180,17 @@ fn asking_as_a_sidekick(route: &str) -> Request<Full<axum::body::Bytes>> {
             session_id: SessionId::new(),
             title: "Keep the suite green".to_owned(),
         }),
+    );
+    request
+}
+
+/// `route`, asked as the Peer's Server asks for one of its own Agents, as a
+/// Sidekick reads, lists and links there (ADR-0112).
+fn asking_for_an_agent(route: &str) -> Request<Full<axum::body::Bytes>> {
+    let mut request = asking(route);
+    request.headers_mut().insert(
+        FOR_AGENT_HEADER,
+        hyper::header::HeaderValue::from_static("1"),
     );
     request
 }
@@ -271,7 +322,7 @@ async fn a_paused_peer_is_refused_every_route_naming_what_it_takes_and_its_pairi
         wire.iter().map(String::as_str).collect::<Vec<_>>(),
         "every route on the Pairing wire is swept"
     );
-    assert_eq!(named.len(), 55);
+    assert_eq!(named.len(), 95);
 
     let servers = Granted::holding("grants-paused", &paused()).await;
     let mut peer = hostile(&servers.laptop, &servers.workstation).await;
@@ -376,6 +427,60 @@ async fn a_peers_sidekick_acts_only_where_the_peer_may_operate_and_its_agents_ma
     for route in SHARED {
         let as_sidekick = peer.ask(asking_as_a_sidekick(route)).await.unwrap();
         assert!(!refused_for_any(&as_sidekick), "its Sidekick may {route}");
+    }
+    servers.shutdown().await;
+}
+
+/// What a Sidekick on the Peer changes here through the Peer's own Server,
+/// linking or watching a pull request or an issue, takes its Agents' being let
+/// act beside operating; what it reads takes reading alone, as its user's
+/// reading does (ADR-0112).
+#[tokio::test]
+async fn a_peers_agent_changes_links_only_where_its_agents_may_act_and_reads_as_its_user_does() {
+    use PeerCapability::{AgentsRemote, SessionsOperate, SessionsRead};
+
+    const LINKS: [&str; 6] = [
+        "POST /v1/sessions/{session_id}/pull-requests",
+        "DELETE /v1/sessions/{session_id}/pull-requests",
+        "PUT /v1/sessions/{session_id}/pull-requests/watch",
+        "DELETE /v1/sessions/{session_id}/pull-requests/watch",
+        "POST /v1/sessions/{session_id}/issues",
+        "DELETE /v1/sessions/{session_id}/issues",
+    ];
+    const READS: [&str; 4] = [
+        "POST /v1/pull-requests/read",
+        "POST /v1/pull-requests/list",
+        "POST /v1/pull-requests/ci-logs",
+        "POST /v1/issues/list",
+    ];
+    let servers = Granted::holding("grants-agent-links", &paused()).await;
+    let mut peer = hostile(&servers.laptop, &servers.workstation).await;
+
+    servers.hold(&[SessionsRead, SessionsOperate]).await;
+    for route in LINKS {
+        let as_user = peer.ask(asking(route)).await.unwrap();
+        assert!(!refused_for_any(&as_user), "its user may {route}");
+        let for_an_agent = peer.ask(asking_for_an_agent(route)).await.unwrap();
+        refused_for(route, for_an_agent, AGENTS);
+    }
+    for route in READS {
+        let for_an_agent = peer.ask(asking_for_an_agent(route)).await.unwrap();
+        assert!(
+            !refused_for_any(&for_an_agent),
+            "its Agents may read {route}"
+        );
+    }
+
+    servers.hold(&[SessionsRead, AgentsRemote]).await;
+    for route in LINKS {
+        let for_an_agent = peer.ask(asking_for_an_agent(route)).await.unwrap();
+        refused_for(route, for_an_agent, OPERATE);
+    }
+
+    servers.hold(&[SessionsOperate, AgentsRemote]).await;
+    for route in LINKS {
+        let for_an_agent = peer.ask(asking_for_an_agent(route)).await.unwrap();
+        assert!(!refused_for_any(&for_an_agent), "its Agents may {route}");
     }
     servers.shutdown().await;
 }

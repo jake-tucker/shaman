@@ -23,7 +23,7 @@ pub(super) enum PeerAccess {
 
 /// Every route of the Session API a Peer may ask, as the Server's route table
 /// spells it, and what asking it takes.
-pub(super) const PEER_ROUTES: [(&str, &str, PeerAccess); 55] = {
+pub(super) const PEER_ROUTES: [(&str, &str, PeerAccess); 95] = {
     use PeerAccess::{Enrolled, Requires};
     const READ: PeerAccess = Requires(PeerCapability::SessionsRead);
     const OPERATE: PeerAccess = Requires(PeerCapability::SessionsOperate);
@@ -52,6 +52,29 @@ pub(super) const PEER_ROUTES: [(&str, &str, PeerAccess); 55] = {
             "/v1/sessions/{session_id}/activities/{activity_id}/diffs",
             READ,
         ),
+        // What a Forge and its Issue Trackers hold, read with this Server's
+        // own sign-in, and what of it its Sessions link (ADR-0109, ADR-0110).
+        ("GET", "/v1/forge/status", READ),
+        ("GET", "/v1/forge/media", READ),
+        ("GET", "/v1/issues/scopes", READ),
+        ("POST", "/v1/issues/list", READ),
+        ("POST", "/v1/issues/resolve-url", READ),
+        ("POST", "/v1/issues/detail", READ),
+        ("POST", "/v1/issues/statuses", READ),
+        ("POST", "/v1/issues/comments/list", READ),
+        ("POST", "/v1/issues/candidates", READ),
+        ("POST", "/v1/issues/templates", READ),
+        ("POST", "/v1/issues/linked-sessions", READ),
+        ("GET", "/v1/issues/saved-views", READ),
+        ("POST", "/v1/pull-requests/read", READ),
+        ("POST", "/v1/pull-requests/list", READ),
+        ("POST", "/v1/pull-requests/ci-logs", READ),
+        ("POST", "/v1/pull-requests/statuses", READ),
+        ("POST", "/v1/pull-requests/linked-sessions", READ),
+        ("POST", "/v1/git/working-tree-status", READ),
+        ("POST", "/v1/git/branch-pr-status", READ),
+        ("POST", "/v1/git/resolve-pr", READ),
+        ("GET", "/v1/git/stacked-actions/{action_id}/events", READ),
         ("GET", "/v1/workspaces/directory", FILES),
         ("POST", "/v1/workspaces/resolve", FILES),
         ("POST", "/v1/usage-metrics", USAGE),
@@ -104,6 +127,40 @@ pub(super) const PEER_ROUTES: [(&str, &str, PeerAccess); 55] = {
         ("POST", "/v1/models/refresh", OPERATE),
         ("POST", "/v1/models/warm", OPERATE),
         ("POST", "/v1/skills/refresh", OPERATE),
+        // What changes a Forge as this Server's user, what a Session links
+        // and watches, the Saved Views kept here, and the Worktrees a pull
+        // request is checked out into and committed, pushed and opened from.
+        ("POST", "/v1/issues/create", OPERATE),
+        ("POST", "/v1/issues/update", OPERATE),
+        ("POST", "/v1/issues/state", OPERATE),
+        ("POST", "/v1/issues/comments", OPERATE),
+        ("POST", "/v1/issues/reactions", OPERATE),
+        ("POST", "/v1/issues/saved-views", OPERATE),
+        ("PUT", "/v1/issues/saved-views/{view_id}", OPERATE),
+        ("DELETE", "/v1/issues/saved-views/{view_id}", OPERATE),
+        ("POST", "/v1/sessions/{session_id}/issues", OPERATE),
+        ("DELETE", "/v1/sessions/{session_id}/issues", OPERATE),
+        ("POST", "/v1/sessions/{session_id}/pull-requests", OPERATE),
+        ("DELETE", "/v1/sessions/{session_id}/pull-requests", OPERATE),
+        (
+            "PUT",
+            "/v1/sessions/{session_id}/pull-requests/watch",
+            OPERATE,
+        ),
+        (
+            "DELETE",
+            "/v1/sessions/{session_id}/pull-requests/watch",
+            OPERATE,
+        ),
+        ("POST", "/v1/git/checkout-pr", OPERATE),
+        ("POST", "/v1/git/generate-commit-message", OPERATE),
+        ("POST", "/v1/git/generate-pr-draft", OPERATE),
+        ("POST", "/v1/git/stacked-actions", OPERATE),
+        (
+            "POST",
+            "/v1/git/stacked-actions/{action_id}/cancel",
+            OPERATE,
+        ),
         ("POST", "/v1/workspaces/clone", AGENTS),
         ("POST", "/v1/brokered-subagents", AGENTS),
         ("GET", "/v1/sessions/{session_id}/brokered-reading", AGENTS),

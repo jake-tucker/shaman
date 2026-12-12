@@ -84,10 +84,10 @@ use crate::{
         shown_peer_name, undelivered_or_lost, ways_are_unique_and_nonempty, write_private_json,
     },
     protocol::{
-        ACT_HEADER, AUTHOR_HEADER, ActId, Author, DeliveredInvite, FetchShortInviteRequest,
-        INVITE_OPENING, InvitePreview, InviteStanding, InviteState, IssueInviteRequest,
-        IssuedInvite, IssuedShortCode, ListenerState, Peer, PeerCapability, PeerGrant,
-        PeerGrantPreset, PeersRemoved, PostureCeiling, ServingSettings, SessionError,
+        ACT_HEADER, AUTHOR_HEADER, ActId, Author, DeliveredInvite, FOR_AGENT_HEADER,
+        FetchShortInviteRequest, INVITE_OPENING, InvitePreview, InviteStanding, InviteState,
+        IssueInviteRequest, IssuedInvite, IssuedShortCode, ListenerState, Peer, PeerCapability,
+        PeerGrant, PeerGrantPreset, PeersRemoved, PostureCeiling, ServingSettings, SessionError,
         SessionErrorCode, SessionTimestamp, ShortCodeStanding, StatedGrant, UpdatePeerRequest, Way,
     },
 };
@@ -3003,7 +3003,15 @@ async fn forward_peer_api(
         }
     };
     let takes_an_author = takes_an_author(request.method(), &canonical_path);
-    let as_sidekick = takes_an_author && request.headers().contains_key(AUTHOR_HEADER);
+    // An act a Sidekick on the Peer makes here takes agents:remote: one that
+    // names the Sidekick its author, and one changing anything that the
+    // Peer's Server says it asks for one of its Agents, as a Sidekick links
+    // a pull request or an issue to a Session here (ADR-0112). Either is the
+    // Peer's own word, which only ever asks more of it.
+    let for_an_agent = request.headers().contains_key(FOR_AGENT_HEADER)
+        && access == PeerAccess::Requires(PeerCapability::SessionsOperate);
+    let as_sidekick =
+        (takes_an_author && request.headers().contains_key(AUTHOR_HEADER)) || for_an_agent;
     if let Some(capability) = lacking(&peer.grant, access, as_sidekick) {
         tracing::debug!(
             peer = %peer.fingerprint,
@@ -4901,7 +4909,7 @@ mod tests {
             .iter()
             .map(|(method, path, _)| format!("{method} {path}"))
             .collect();
-        assert_eq!(named.len(), 55, "each route is named once");
+        assert_eq!(named.len(), 95, "each route is named once");
 
         let mut asked_by_peers = BTreeSet::new();
         for route in crate::server::served_api_routes() {
@@ -4948,10 +4956,10 @@ mod tests {
         };
         assert_eq!(count(PeerAccess::Enrolled), 1);
         for (capability, routes) in [
-            (PeerCapability::SessionsRead, 16),
+            (PeerCapability::SessionsRead, 37),
             (PeerCapability::FilesystemRead, 2),
             (PeerCapability::UsageRead, 2),
-            (PeerCapability::SessionsOperate, 28),
+            (PeerCapability::SessionsOperate, 47),
             (PeerCapability::AgentsRemote, 6),
         ] {
             assert_eq!(
@@ -5937,6 +5945,11 @@ mod tests {
             (
                 format!("{session}/brokered-events"),
                 PeerCapability::AgentsRemote,
+            ),
+            // A stacked git action's, followed as a Session's is.
+            (
+                "/v1/git/stacked-actions/0198b27e-26ec-7c4c-a83b-a83a4787453f/events".to_owned(),
+                PeerCapability::SessionsRead,
             ),
         ] {
             hold(PeerCapability::ALL.to_vec());
