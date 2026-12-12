@@ -6,11 +6,15 @@
 //! running Git instead: anything this does not fully understand — refs kept
 //! in a reftable, a branch that is itself symbolic, an include in the
 //! configuration, a file Git would refuse as malformed — costs a spawn rather
-//! than a wrong answer. A listing alone spawns nothing, since it would cost a
-//! spawn per row, and reads only what [`listed_source_control`] names: a
-//! revision it cannot read there goes to the Client as unavailable, and a
-//! bare Repository is told by its shape and what its configuration says of
-//! itself, so that neither refs kept in a reftable nor an include in the
+//! than a wrong answer. What is not there to be read is no such thing: a
+//! Session keeps its checkout after the Worktree is removed, so a root or a
+//! Repository that is gone is asked after on every poll, and is told from
+//! disk by [`OnDisk::no_worktree_root`] and [`directory_gone`] rather than by a
+//! Git that could not run there. A listing alone spawns nothing, since it
+//! would cost a spawn per row, and reads only what [`listed_source_control`]
+//! names: a revision it cannot read there goes to the Client as unavailable,
+//! and a bare Repository is told by its shape and what its configuration says
+//! of itself, so that neither refs kept in a reftable nor an include in the
 //! configuration keeps it from being marked bare.
 //!
 //! Two differences are deliberate. Git confirms that the object a branch
@@ -263,6 +267,42 @@ impl OnDisk {
         (bare != Some(true) && owned).then_some(root)
     }
 
+    /// Whether the disk alone shows that `rev-parse --show-toplevel` run at
+    /// `path` would not answer `path`, so `path` is no Worktree's root: what
+    /// a checkout whose directory is gone is asked on every observation poll
+    /// for as long as a Session keeps it.
+    ///
+    /// Git cannot run where there is no directory. Where there is one with no
+    /// `.git` entry, Git looks to the directories above it for a Repository,
+    /// and takes `path` for that Repository's work tree only where its
+    /// configuration names a work tree of its own. So `path` is no root where
+    /// no directory above it holds one, or where the nearest that does is one
+    /// Git would run in with its work tree where it stands. Anything less
+    /// plain is left to Git: a `.git` entry at `path` itself, a directory
+    /// shaped like metadata on the way up, or a Repository above that this
+    /// does not fully understand.
+    pub(super) fn no_worktree_root(&self, path: &Path) -> bool {
+        if directory_gone(path) {
+            return true;
+        }
+        if !path.is_absolute() {
+            return false;
+        }
+        for directory in path.ancestors() {
+            // Git takes a directory shaped like metadata for a Repository's
+            // own, whatever stands beside it.
+            if directory.join("HEAD").exists() && directory.join("objects").exists() {
+                return false;
+            }
+            match std::fs::symlink_metadata(directory.join(".git")) {
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Ok(_) if directory != path => return work_tree_stands_at(directory).is_some(),
+                _ => return false,
+            }
+        }
+        true
+    }
+
     fn packed_branches(
         &self,
         common: &Path,
@@ -297,6 +337,26 @@ impl OnDisk {
         );
         Some(branches)
     }
+}
+
+/// Whether there is no directory at `path` for Git to run in: nothing there,
+/// or something that is not a directory. One that cannot be read is not
+/// known to be gone.
+pub(super) fn directory_gone(path: &Path) -> bool {
+    match std::fs::metadata(path) {
+        Ok(metadata) => !metadata.is_dir(),
+        Err(error) => error.kind() == ErrorKind::NotFound,
+    }
+}
+
+/// Whether Git, finding `root`'s `.git` entry from a directory beneath it,
+/// would take the metadata it leads to for a Repository's and `root` for its
+/// work tree: [`Format::of`] declines one whose configuration puts its work
+/// tree elsewhere.
+fn work_tree_stands_at(root: &Path) -> Option<()> {
+    let metadata = metadata_directory(root)?;
+    let format = Format::of(&common_directory(&metadata)?, &metadata)?;
+    recognized_head(&metadata, &format)
 }
 
 /// What `directory` is to Git, read for a Directory Browser listing, which
@@ -1129,14 +1189,42 @@ mod tests {
             );
             assert_eq!(
                 read,
-                self.adapter
-                    .valid_root(path, common)
-                    .await
-                    .expect("Git runs"),
+                self.git_root(path, common).await,
                 "{}",
                 path.display()
             );
             read.unwrap()
+        }
+        /// The root Git alone confirms `path` as a Worktree of the Repository
+        /// whose shared metadata is `common` at.
+        async fn git_root(&self, path: &Path, common: &Path) -> Option<PathBuf> {
+            self.adapter
+                .git_root_layout(path)
+                .await
+                .expect("Git runs")
+                .filter(|(_, found)| found == common)
+                .map(|(root, _)| root)
+        }
+        /// Asserts the disk shows `path` to be no Worktree's root, and that
+        /// Git says the same.
+        async fn agreed_no_root(&self, on_disk: &OnDisk, path: &Path) {
+            assert!(
+                on_disk.no_worktree_root(path),
+                "{} was not told from disk",
+                path.display()
+            );
+            assert_eq!(
+                self.adapter.git_root_layout(path).await.expect("Git runs"),
+                None,
+                "{}",
+                path.display()
+            );
+        }
+        /// What Git makes of a path the disk does not show to be no root.
+        async fn undecided_root(&self, on_disk: &OnDisk, path: &Path) -> Option<PathBuf> {
+            assert!(!on_disk.no_worktree_root(path), "{}", path.display());
+            let layout = self.adapter.git_root_layout(path).await.expect("Git runs");
+            layout.map(|(root, _)| root)
         }
         /// What Git makes of a root the disk declines to confirm.
         async fn declined_root(
@@ -1151,10 +1239,7 @@ mod tests {
                 "{}",
                 path.display()
             );
-            self.adapter
-                .valid_root(path, common)
-                .await
-                .expect("Git runs")
+            self.git_root(path, common).await
         }
         async fn git_listing(&self, common: &Path) -> Option<Vec<Entry>> {
             let output = self
@@ -1726,6 +1811,141 @@ mod tests {
             fixture.declined_root(&on_disk, &detached, &common).await,
             None
         );
+    }
+
+    #[tokio::test]
+    async fn tells_what_is_no_worktree_root_as_git_does() {
+        let fixture = Fixture::new();
+        let on_disk = OnDisk::default();
+        let main = fixture.repository("main");
+        fixture.commit(&main);
+        let common = main.join(".git");
+        let topic = fixture.worktree(&main, "topic", &["-b", "topic"]);
+        let nested = fixture.worktree(&main, "main/.worktrees/nested", &["-b", "nested"]);
+        // A root with a `.git` entry is Git's to confirm, as metadata is.
+        for root in [&main, &topic, &nested] {
+            assert_eq!(
+                fixture.undecided_root(&on_disk, root).await.as_ref(),
+                Some(root)
+            );
+        }
+        assert_eq!(fixture.undecided_root(&on_disk, &common).await, None);
+        // A directory in no Repository is no root, nor is one within a
+        // Worktree, whose root stands above it.
+        let plain = fixture.root.join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        let inside = main.join("inside");
+        std::fs::create_dir(&inside).unwrap();
+        let within_linked = topic.join("inside");
+        std::fs::create_dir(&within_linked).unwrap();
+        for directory in [&plain, &inside, &within_linked] {
+            fixture.agreed_no_root(&on_disk, directory).await;
+        }
+        // A Worktree gone is none, whatever stands where it stood: nothing,
+        // a file, or a directory left with what was not Git's to remove.
+        for gone in [&topic, &nested] {
+            std::fs::remove_dir_all(gone).unwrap();
+            fixture.agreed_no_root(&on_disk, gone).await;
+            std::fs::write(gone, "").unwrap();
+            fixture.agreed_no_root(&on_disk, gone).await;
+            std::fs::remove_file(gone).unwrap();
+            std::fs::create_dir(gone).unwrap();
+            std::fs::write(gone.join("left"), "").unwrap();
+            fixture.agreed_no_root(&on_disk, gone).await;
+        }
+        // A Repository above whose configuration the disk cannot read whole
+        // is Git's to judge, and one that puts its work tree at the directory
+        // makes a root of it.
+        let config = std::fs::read_to_string(common.join("config")).unwrap();
+        std::fs::write(
+            common.join("config"),
+            format!("{config}[include]\n\tpath = elsewhere\n"),
+        )
+        .unwrap();
+        assert_eq!(fixture.undecided_root(&on_disk, &inside).await, None);
+        std::fs::write(common.join("config"), &config).unwrap();
+        fixture.git(
+            &main,
+            &["config", "core.worktree", inside.to_str().unwrap()],
+        );
+        assert_eq!(
+            fixture.undecided_root(&on_disk, &inside).await,
+            Some(inside.clone())
+        );
+        std::fs::write(common.join("config"), &config).unwrap();
+        fixture.agreed_no_root(&on_disk, &inside).await;
+        // With the Repository itself gone there is nowhere for Git to run.
+        std::fs::remove_dir_all(&main).unwrap();
+        assert!(super::directory_gone(&common));
+        for gone in [&main, &inside, &common] {
+            fixture.agreed_no_root(&on_disk, gone).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn observation_asks_git_nothing_of_what_is_gone() {
+        use crate::{protocol::SourceControlAvailability, source_control::SourceControl};
+        let fixture = Fixture::new();
+        let main = fixture.repository("main");
+        fixture.commit(&main);
+        let topic = fixture.worktree(&main, "topic", &["-b", "topic"]);
+        let resolved = fixture.adapter.discover(&main).await;
+        let repository = resolved.workspace.repository.clone().unwrap();
+        let checkout = |root: &Path| {
+            let found = resolved
+                .checkouts
+                .iter()
+                .find(|checkout| checkout.association.root == root);
+            found.unwrap().association.clone()
+        };
+        let (main_checkout, topic_checkout) = (checkout(&main), checkout(&topic));
+        // Git confirms a root once, and each poll after reads it from disk.
+        let (reading, commands) = counting_git(fixture.adapter.observe(&topic_checkout)).await;
+        assert_eq!(reading.availability, SourceControlAvailability::Available);
+        assert_eq!(commands, 1);
+        let (reading, commands) = counting_git(fixture.adapter.observe(&topic_checkout)).await;
+        assert_eq!(reading.availability, SourceControlAvailability::Available);
+        assert_eq!(commands, 0);
+        // A Worktree removed while a Session keeps it is polled as before,
+        // and so is whatever comes to stand where it stood.
+        std::fs::remove_dir_all(&topic).unwrap();
+        for replaced in [false, true] {
+            if replaced {
+                std::fs::create_dir(&topic).unwrap();
+            }
+            for _ in 0..2 {
+                let (reading, commands) =
+                    counting_git(fixture.adapter.observe(&topic_checkout)).await;
+                assert_eq!(
+                    reading.availability,
+                    SourceControlAvailability::Unavailable {
+                        reason: "The known checkout is missing or unreadable".to_owned()
+                    }
+                );
+                assert_eq!(reading.revision, None);
+                assert_eq!(commands, 0, "replaced: {replaced}");
+            }
+        }
+        let (listed, commands) = counting_git(fixture.adapter.list_checkouts(&repository)).await;
+        assert_eq!(listed.unwrap().len(), 2, "its registration still names it");
+        assert_eq!(commands, 0);
+        // So with the whole Repository gone, whose listing then fails rather
+        // than naming no Worktrees.
+        std::fs::remove_dir_all(&main).unwrap();
+        let (listed, commands) = counting_git(fixture.adapter.list_checkouts(&repository)).await;
+        assert!(
+            listed
+                .as_ref()
+                .is_err_and(|error| error.starts_with("Git Worktree listing failed: ")),
+            "{listed:?}"
+        );
+        assert_eq!(commands, 0);
+        let (reading, commands) = counting_git(fixture.adapter.observe(&main_checkout)).await;
+        assert!(matches!(
+            reading.availability,
+            SourceControlAvailability::Unavailable { .. }
+        ));
+        assert_eq!(commands, 0);
     }
 
     #[tokio::test]

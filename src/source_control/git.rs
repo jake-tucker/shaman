@@ -165,10 +165,17 @@ impl Default for GitSourceControl {
 impl GitSourceControl {
     /// Every Worktree the Repository's metadata names, read from disk where it
     /// can be and by one `worktree list` where it cannot. What each stands at
-    /// is read only by the latter; see [`Self::listed_worktrees`].
+    /// is read only by the latter; see [`Self::listed_worktrees`]. Metadata
+    /// that is gone is not asked after at all: Git could not run there, and
+    /// observation lists a Repository it remembers on every poll.
     async fn worktree_entries(&self, repository: &Repository) -> Result<Vec<Entry>, String> {
-        match self.on_disk.worktrees(&repository.metadata_directory) {
+        let metadata = &repository.metadata_directory;
+        match self.on_disk.worktrees(metadata) {
             Some(entries) => Ok(entries),
+            None if on_disk::directory_gone(metadata) => Err(format!(
+                "Git Worktree listing failed: {} is not a directory",
+                metadata.display()
+            )),
             None => self.listed_worktrees(repository).await,
         }
     }
@@ -674,8 +681,17 @@ impl GitSourceControl {
     }
     /// The Worktree `path` is the root of, and the shared metadata directory
     /// of its Repository; nothing where `path` is no Worktree's root, and an
-    /// error where Git could not be run.
+    /// error where Git could not be run. A `path` the disk shows to be no
+    /// root is not asked after: a checkout whose directory is gone would
+    /// otherwise cost a spawn on every observation poll.
     async fn root_layout(&self, path: &Path) -> Result<Option<(PathBuf, PathBuf)>, String> {
+        if self.on_disk.no_worktree_root(path) {
+            return Ok(None);
+        }
+        self.git_root_layout(path).await
+    }
+    /// [`Self::root_layout`] as Git alone answers it.
+    async fn git_root_layout(&self, path: &Path) -> Result<Option<(PathBuf, PathBuf)>, String> {
         // One command reads both, a line each: every Git process costs
         // milliseconds to start, and a checkout is validated often.
         let output = self
