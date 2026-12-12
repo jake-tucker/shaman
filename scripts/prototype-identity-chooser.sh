@@ -33,8 +33,10 @@ if [ "${1:-}" = --no-terminal ]; then
 fi
 
 mkdir -p "$scratch/state" "$scratch/data" "$scratch/config"
-# A port of its own, so serving does not collide with the real Server's.
-printf '{\n  "serving": { "port": %s }\n}\n' "${SHAMAN_SCRATCH_PORT:-7793}" > "$scratch/config/shaman.jsonc"
+# A port of its own, so serving does not collide with the real Server's, and no reclaiming of Worktrees: to a Server
+# on scratch data, every Worktree the real one manages is an orphan. The prototype's build reclaims nothing either.
+printf '{\n  "serving": { "port": %s },\n  "worktree": { "autoReclaim": "off" }\n}\n' "${SHAMAN_SCRATCH_PORT:-7793}" \
+  > "$scratch/config/shaman.jsonc"
 # A Server left by an earlier build would not answer this one.
 scratch_shaman server stop > /dev/null 2>&1 || true
 trap 'scratch_shaman server stop > /dev/null 2>&1 || true' EXIT

@@ -385,7 +385,7 @@ impl Strategy {
                 machine.chip
             ),
             Self::Software => {
-                "No hardware guards it, so Shaman asks before using it. (ML-DSA-87)".to_owned()
+                "Keys may be extracted from a compromised machine. (ML-DSA-87)".to_owned()
             }
         }
     }
@@ -1242,13 +1242,7 @@ impl View<'_> {
         let inner = width.saturating_sub(2);
         let machine = self.machine;
         let strongest = machine.strongest();
-        let mut lines = vec![Line::from(vec![
-            Span::styled("First, this machine's identity", self.bold()),
-            Span::styled(
-                format!(" · then {} goes on", self.open.resumes),
-                self.theme.text.subdued,
-            ),
-        ])];
+        let mut lines = vec![Line::styled("First, this machine's identity", self.bold())];
         let answered = self.probes_answered();
         let found = |probe: &Probe| {
             let (mark, style) = if probe.good {
@@ -1337,23 +1331,16 @@ impl View<'_> {
                 }
                 if let Some(why) = machine.why_not_stronger() {
                     let remedy = machine.remedy.unwrap_or_default();
+                    lines.push(Line::default());
                     lines.extend(wrapped(
-                        &format!(
-                            "Not on {}: the whole key in {}. {why} {remedy}",
-                            machine.noun, machine.chip
-                        ),
+                        format!("{why} {remedy}").trim_end(),
                         inner,
                         self.theme.text.subdued,
                     ));
                 }
                 lines.push(Line::default());
                 lines.extend(keys(
-                    &[
-                        "↑↓ choose",
-                        "Enter confirm and carry on",
-                        "r check again",
-                        "Esc cancel",
-                    ],
+                    &["↑↓ choose", "Enter confirm", "r check again", "Esc cancel"],
                     inner,
                     self.theme.text.subdued,
                 ));

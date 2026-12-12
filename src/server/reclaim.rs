@@ -265,6 +265,13 @@ impl Reclaimer {
         preparations: &[crate::protocol::PreparedCheckout],
         population: ReclaimPopulation,
     ) {
+        // PROTOTYPE: this build's Server runs on scratch data beside the real
+        // one, and would take every Worktree the real one manages for an
+        // orphan. It reclaims nothing.
+        if std::env::var_os("SHAMAN_PROTOTYPE_RECLAIM").is_none() {
+            let _ = (repository, days, preparations, population);
+            return;
+        }
         let checkouts = match self.source_control.list_checkouts(repository).await {
             Ok(checkouts) => checkouts,
             Err(error) => {
