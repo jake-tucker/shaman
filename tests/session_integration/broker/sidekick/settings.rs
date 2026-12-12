@@ -69,7 +69,8 @@ async fn host_claude(
     let server = shaman::server::spawn_with_provider(
         ServerConfig::new(state_dir, channel)
             .expect("configure server")
-            .with_config_dir(config_dir),
+            .with_config_dir(config_dir)
+            .with_home_dir(crate::support::own_home(state_dir)),
         runtime,
     )
     .await

@@ -43,6 +43,15 @@ use tokio::time::timeout;
 /// An HTTP client for a Server under test, which listens on loopback. It never
 /// asks the system for an HTTP proxy: on macOS that lookup costs most of a
 /// second in each test process, and a proxy has no business with loopback.
+/// A home of a Server's own, made beneath its `state_dir`: what it reads or
+/// scans beneath `~` — a Workspace Root named so, a directory a Session is
+/// moved to — is then never the home of whoever runs the tests.
+pub fn own_home(state_dir: &std::path::Path) -> std::path::PathBuf {
+    let home = state_dir.join("home");
+    std::fs::create_dir_all(&home).expect("make the Server's own home");
+    home
+}
+
 pub fn loopback_client() -> reqwest::Client {
     reqwest::Client::builder()
         .no_proxy()

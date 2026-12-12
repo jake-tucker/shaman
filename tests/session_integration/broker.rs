@@ -332,7 +332,9 @@ async fn host_providers_with_source_control(
         vec![model("copilot", "gpt-4.1", "GPT-4.1", "", true, Vec::new())],
     );
     copilot_runtime.set_unavailable(Some(ProviderUnavailability::NotSignedIn));
-    let mut config = ServerConfig::new(state_dir, channel).expect("configure server");
+    let mut config = ServerConfig::new(state_dir, channel)
+        .expect("configure server")
+        .with_home_dir(crate::support::own_home(state_dir));
     if let Some(config_dir) = config_dir {
         config = config.with_config_dir(config_dir);
     }
@@ -370,7 +372,8 @@ async fn host_claude(
     let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir, channel)
             .expect("configure server")
-            .with_config_dir(config_dir),
+            .with_config_dir(config_dir)
+            .with_home_dir(crate::support::own_home(state_dir)),
         runtime,
     )
     .await

@@ -1654,7 +1654,8 @@ async fn workspace_roots_pin_from_a_document_round_trip_whole_and_reach_every_cl
     let server = server::spawn(
         ServerConfig::new(state_dir.path(), "settings-workspace-roots")
             .expect("configure server")
-            .with_config_dir(config_dir.path()),
+            .with_config_dir(config_dir.path())
+            .with_home_dir(crate::support::own_home(state_dir.path())),
     )
     .await
     .expect("spawn server");
@@ -1731,7 +1732,8 @@ async fn a_workspace_root_neither_absolute_nor_beginning_with_a_tilde_is_ignored
     let server = server::spawn(
         ServerConfig::new(state_dir.path(), "settings-workspace-roots-invalid")
             .expect("configure server")
-            .with_config_dir(config_dir.path()),
+            .with_config_dir(config_dir.path())
+            .with_home_dir(crate::support::own_home(state_dir.path())),
     )
     .await
     .expect("spawn server");
@@ -1802,7 +1804,8 @@ async fn workspace_roots_that_are_not_a_list_are_ignored_saying_what_the_setting
     let server = server::spawn(
         ServerConfig::new(state_dir.path(), "settings-workspace-roots-scalar")
             .expect("configure server")
-            .with_config_dir(config_dir.path()),
+            .with_config_dir(config_dir.path())
+            .with_home_dir(crate::support::own_home(state_dir.path())),
     )
     .await
     .expect("spawn server");
