@@ -1,7 +1,6 @@
 -- Subsessions are gone (ADR-0094): no Session is begun on the user's behalf
 -- by a Sidekick any more, and nothing tracks the Sessions a Sidekick acted
--- on. What a Subsession left behind is converted, beforehand or after, by
--- scripts/migrate-subsessions.py; this migration only reshapes the schema.
+-- on. This migration only reshapes the schema.
 DROP TABLE IF EXISTS sidekick_acts;
 ALTER TABLE sessions DROP COLUMN begun_by;
 
