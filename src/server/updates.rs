@@ -147,7 +147,12 @@ impl Run {
 struct CheckRun {
     run: Run,
     asked: Arc<AtomicBool>,
+    told: Told,
 }
+
+/// How the updater stood as a check came out, which whoever waited on that check is answered with: not as it stands
+/// once the check has also stored what it found, by when a check begun behind it may have said otherwise.
+type Told = Arc<std::sync::Mutex<Option<UpdateSnapshot>>>;
 
 /// A stage under way, of `version`.
 struct StageRun {
@@ -623,7 +628,7 @@ impl UpdateService {
     /// Begins a check, or joins the one under way, answering what finishes with it; `None` where none may run: while
     /// a release is staged, the latest there is, or an update applied. A Client's check, where `asked`, is told as
     /// one, and forgets any backoff.
-    fn start_check(&self, asked: bool) -> Option<Shared<BoxFuture<'static, ()>>> {
+    fn start_check(&self, asked: bool) -> Option<(Shared<BoxFuture<'static, ()>>, Told)> {
         if self.updater().is_none()
             || self.inner.applying.load(Ordering::SeqCst)
             || self.stage_running()
@@ -641,26 +646,46 @@ impl UpdateService {
             if asked {
                 check.asked.store(true, Ordering::SeqCst);
             }
-            return Some(check.run.finished.clone());
+            // Joined only where it is still to come out, and so to read that it was asked for: one that came out
+            // meanwhile is left to store what it found, and another begun.
+            if check.run.running() {
+                return Some((check.run.finished.clone(), check.told.clone()));
+            }
         }
         let flag = Arc::new(AtomicBool::new(asked));
+        let told = Told::default();
         let service = self.clone();
         let asking = flag.clone();
-        let run = Run::start(move |flags| service.run_check(asking, flags));
+        let telling = told.clone();
+        let run = Run::start(move |flags| service.run_check(asking, telling, flags));
         let finished = run.finished.clone();
-        runs.check = Some(CheckRun { run, asked: flag });
-        Some(finished)
+        runs.check = Some(CheckRun {
+            run,
+            asked: flag,
+            told: told.clone(),
+        });
+        Some((finished, told))
     }
 
     /// Checks for a newer release, joining a check under way rather than starting another, and staging what it finds
     /// where `updates.mode` is auto and this install may. Asked for by a Client where `asked`, so its failure is shown.
-    pub(crate) async fn check(&self, asked: bool) {
-        if let Some(finished) = self.start_check(asked) {
+    ///
+    /// Answers how the updater stood as that check came out, or as it stands now where none ran or it was stopped.
+    pub(crate) async fn check(&self, asked: bool) -> UpdateSnapshot {
+        if let Some((finished, told)) = self.start_check(asked) {
             finished.await;
+            if let Some(told) = told
+                .lock()
+                .expect("a check's answer is not poisoned")
+                .take()
+            {
+                return told;
+            }
         }
+        self.snapshot()
     }
 
-    async fn run_check(self, asked: Arc<AtomicBool>, flags: RunFlags) {
+    async fn run_check(self, asked: Arc<AtomicBool>, told: Told, flags: RunFlags) {
         let Some(updater) = self.updater() else {
             return;
         };
@@ -750,6 +775,7 @@ impl UpdateService {
         let Some(stage) = stage else {
             return;
         };
+        *told.lock().expect("a check's answer is not poisoned") = Some(self.snapshot());
         self.persist().await;
         if stage && self.mode() == UpdateMode::Auto {
             self.stage_in_background();
@@ -1394,8 +1420,7 @@ async fn check_for_update(State(state): State<AppState>, headers: HeaderMap) -> 
     if !is_authenticated(&headers, &state.descriptor.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    state.updates.check(true).await;
-    Json(state.updates.snapshot()).into_response()
+    Json(state.updates.check(true).await).into_response()
 }
 
 async fn stage_update(State(state): State<AppState>, headers: HeaderMap) -> Response {
