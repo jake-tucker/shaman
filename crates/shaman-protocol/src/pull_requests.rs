@@ -172,7 +172,7 @@ pub struct PullRequestWatchSummary {
     pub started_at: SessionTimestamp,
     /// Since when it has held its Session Monitoring, where it holds it now: a
     /// push begins it again. None from a Server that does not say (added at
-    /// protocol 151).
+    /// protocol 145).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holding_since: Option<SessionTimestamp>,
     /// When the Forge last answered for it. What moves nothing else is told
@@ -435,7 +435,7 @@ pub struct WorkingTreeStatus {
     pub pull_request: Option<BranchPullRequestStatus>,
     /// Where a push of the branch checked out goes, and one of a branch made
     /// here anew: none where it goes nowhere, and from a Server that does not
-    /// say (added at protocol 151).
+    /// say (added at protocol 145).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub push_target: Option<PushTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -443,7 +443,7 @@ pub struct WorkingTreeStatus {
     /// The branches a pull request from here may merge into, by the name each
     /// has in its own repository, as they were last heard of and no more than
     /// [`BASE_BRANCHES_LISTED`]: to be offered, not to be held to. None from a
-    /// Server that does not say (added at protocol 152).
+    /// Server that does not say (added at protocol 145).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub base_branches: Vec<String>,
 }
@@ -693,7 +693,7 @@ pub struct PullRequestCheck {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PullRequestStatusesRequest {
     pub pull_requests: Vec<PullRequestRef>,
-    /// Whether to list each one's checks by name (added at protocol 151). It
+    /// Whether to list each one's checks by name (added at protocol 145). It
     /// costs a read of each, so a Server lists them of so many alone, and
     /// answers the rest with none.
     #[serde(default)]

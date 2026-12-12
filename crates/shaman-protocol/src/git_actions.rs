@@ -251,7 +251,7 @@ pub struct StackedGitActionRequest {
     /// The branch checked out, and the commit it stood at, as whoever asks was
     /// shown them: an action asked of any other is refused as
     /// [`GitActionErrorKind::WorktreeMoved`] before anything is done. Neither
-    /// is looked at where absent (added at protocol 151).
+    /// is looked at where absent (added at protocol 145).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -259,7 +259,7 @@ pub struct StackedGitActionRequest {
     /// The files whoever asks was shown are committed, or as many of them as
     /// there is room for, each by its path from the Worktree's root: where one
     /// of them changed and would not be in the commit, none is made. It adds
-    /// nothing to what is committed (added at protocol 154).
+    /// nothing to what is committed (added at protocol 145).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_files: Option<Vec<String>>,
 }

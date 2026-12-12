@@ -141,7 +141,7 @@ pub struct SpawnBrokeredSubagentRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spawner_posture: Option<InheritedApprovalPosture>,
     /// How far the Sessions above it may change things on a Forge (added at
-    /// protocol 153).
+    /// protocol 145).
     #[serde(default)]
     pub spawner_forge: SpawnerForgeReach,
 }
@@ -178,7 +178,7 @@ pub struct SpawnedWorktree {
     /// What its Repository would have had run as it was made and was not, its
     /// `post-checkout` hook above all, each in words: the Agent that asked for
     /// it is held to a sandbox or to asking, and could have written it (added
-    /// at protocol 153).
+    /// at protocol 145).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_run: Vec<String>,
 }
@@ -319,7 +319,7 @@ pub struct SendBrokeredDelegationRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spawner_posture: Option<InheritedApprovalPosture>,
     /// How far the Sessions above it may change things on a Forge now (added
-    /// at protocol 153).
+    /// at protocol 145).
     #[serde(default)]
     pub spawner_forge: SpawnerForgeReach,
 }
@@ -362,7 +362,7 @@ pub struct UpdateRemoteParentPostureRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spawner_posture: Option<InheritedApprovalPosture>,
     /// How far the Sessions above it may change things on a Forge now (added
-    /// at protocol 153).
+    /// at protocol 145).
     #[serde(default)]
     pub spawner_forge: SpawnerForgeReach,
 }

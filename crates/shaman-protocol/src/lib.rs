@@ -94,13 +94,13 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 155;
+pub const PROTOCOL_VERSION: u32 = 145;
 
 /// The first protocol version whose issue listings take
 /// [`IssueFilter::mentions`] and [`IssueFilter::sort`]: a Server speaking an
 /// older one passes both over in silence, so a Client reading one leaves out
 /// what it would list in their place.
-pub const ISSUE_MENTIONS_AND_SORT_SINCE: u32 = 148;
+pub const ISSUE_MENTIONS_AND_SORT_SINCE: u32 = 145;
 
 /// The oldest protocol version this build still speaks with across a
 /// Pairing: a Peer or a Serving Server stating one at or above it is
@@ -4632,7 +4632,7 @@ pub enum WatchOutcomeStatus {
     Failed,
     Stopped,
     /// A Watch the Server runs told of something neither good nor bad — a
-    /// comment, say — and may well go on (ADR-0111, added at protocol 149).
+    /// comment, say — and may well go on (ADR-0111, added at protocol 145).
     Updated,
     /// A kind this build does not know, from a side newer than it.
     #[serde(other)]
@@ -6342,7 +6342,7 @@ pub struct RemoteParent {
     /// How far the spawner, and every Session above it on the Peer, may change
     /// things on a Forge, as the Peer last said: the Subagent, and everything
     /// beneath it here, may never change more (ADR-0112, added at protocol
-    /// 153). A Peer that says nothing of it lets it change nothing. Boxed, since
+    /// 145). A Peer that says nothing of it lets it change nothing. Boxed, since
     /// a Session carries this within it wherever it is passed.
     #[serde(default)]
     pub forge: Box<SpawnerForgeReach>,
@@ -8213,7 +8213,7 @@ pub struct WatchSummary {
     pub description: String,
     pub started_at: SessionTimestamp,
     /// What runs it: a Provider's, on one told of by a Server that did not
-    /// say (added at protocol 149).
+    /// say (added at protocol 145).
     #[serde(default)]
     pub kind: WatchKind,
 }
@@ -9021,7 +9021,7 @@ pub enum MoveOutcome {
         session: SessionSummary,
         /// What the Repository would have had run as the new Worktree it Moved
         /// into was made and was not, each in words; see
-        /// [`SpawnedWorktree::not_run`] (added at protocol 153).
+        /// [`SpawnedWorktree::not_run`] (added at protocol 145).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         not_run: Vec<String>,
     },
@@ -9033,7 +9033,7 @@ pub enum MoveOutcome {
     /// Activity, Active until the Move applies or fails.
     Pending {
         session: SessionSummary,
-        /// As [`Self::Moved`] says it (added at protocol 153).
+        /// As [`Self::Moved`] says it (added at protocol 145).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         not_run: Vec<String>,
     },

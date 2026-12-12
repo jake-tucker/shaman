@@ -1,5 +1,5 @@
 {
-  "protocol_version": 144,
+  "protocol_version": 145,
   "protocol_floor": 144,
   "headers": {
     "accept-encoding": {
@@ -51,6 +51,16 @@
       "required": false,
       "value": {
         "$ref": "#/$defs/SessionErrorCode"
+      }
+    },
+    "x-shaman-for-agent": {
+      "encoding": "text",
+      "sent": [
+        "request"
+      ],
+      "required": false,
+      "value": {
+        "type": "string"
       }
     },
     "x-shaman-prompt-admission": {
@@ -140,7 +150,44 @@
     "POST /v1/pairing/withdrawal": {}
   },
   "api": {
+    "DELETE /v1/issues/saved-views/{view_id}": {},
     "DELETE /v1/sessions/{session_id}": {},
+    "DELETE /v1/sessions/{session_id}/issues": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/UnlinkSessionIssueRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/SessionIssueLinks"
+        }
+      }
+    },
+    "DELETE /v1/sessions/{session_id}/pull-requests": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/UnlinkPullRequestRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/SessionPullRequestLinks"
+        }
+      }
+    },
+    "DELETE /v1/sessions/{session_id}/pull-requests/watch": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/UnwatchPullRequestRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/SessionPullRequestLinks"
+        }
+      }
+    },
     "GET /health": {
       "answer": {
         "json": {
@@ -156,6 +203,52 @@
           "image/png",
           "image/webp"
         ]
+      }
+    },
+    "GET /v1/forge/media": {
+      "query": {
+        "$ref": "#/$defs/ForgeMediaQuery"
+      },
+      "answer": {
+        "bytes": [
+          "image/gif",
+          "image/jpeg",
+          "image/png",
+          "image/webp"
+        ]
+      }
+    },
+    "GET /v1/forge/status": {
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/ForgeStatus"
+        }
+      }
+    },
+    "GET /v1/git/stacked-actions/{action_id}/events": {
+      "query": {
+        "$ref": "#/$defs/GitActionEventsQuery"
+      },
+      "answer": {
+        "events": {
+          "git_action": {
+            "$ref": "#/$defs/GitActionEvent"
+          }
+        }
+      }
+    },
+    "GET /v1/issues/saved-views": {
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/IssueSavedViews"
+        }
+      }
+    },
+    "GET /v1/issues/scopes": {
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/IssueScopes"
+        }
       }
     },
     "GET /v1/models": {
@@ -378,6 +471,259 @@
         }
       }
     },
+    "POST /v1/git/branch-pr-status": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/BranchPullRequestStatusRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/BranchPullRequestStatus"
+        }
+      }
+    },
+    "POST /v1/git/checkout-pr": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/CheckoutPullRequestRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/PullRequestCheckout"
+        }
+      }
+    },
+    "POST /v1/git/generate-commit-message": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/GenerateCommitMessageRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/GeneratedCommitMessage"
+        }
+      }
+    },
+    "POST /v1/git/generate-pr-draft": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/GeneratePullRequestDraftRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/GeneratedPullRequestDraft"
+        }
+      }
+    },
+    "POST /v1/git/resolve-pr": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/ResolvePullRequestRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/ResolvedPullRequest"
+        }
+      }
+    },
+    "POST /v1/git/stacked-actions": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/StackedGitActionRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/StackedGitActionStarted"
+        }
+      }
+    },
+    "POST /v1/git/stacked-actions/{action_id}/cancel": {},
+    "POST /v1/git/working-tree-status": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/WorkingTreeStatusRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/WorkingTreeStatus"
+        }
+      }
+    },
+    "POST /v1/issues/candidates": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/IssueCandidatesRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/IssueCandidates"
+        }
+      }
+    },
+    "POST /v1/issues/comments": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/CommentOnIssueRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/IssueComment"
+        }
+      }
+    },
+    "POST /v1/issues/comments/list": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/IssueCommentsRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/IssueCommentPage"
+        }
+      }
+    },
+    "POST /v1/issues/create": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/CreateIssueRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/IssueDetail"
+        }
+      }
+    },
+    "POST /v1/issues/detail": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/IssueDetailRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/IssueDetail"
+        }
+      }
+    },
+    "POST /v1/issues/linked-sessions": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/IssueLinkedSessionsRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/IssueLinkedSessions"
+        }
+      }
+    },
+    "POST /v1/issues/list": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/IssueListRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/IssueListing"
+        }
+      }
+    },
+    "POST /v1/issues/reactions": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/IssueReactionRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/IssueReactions"
+        }
+      }
+    },
+    "POST /v1/issues/resolve-url": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/IssueUrlRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/ResolvedIssueUrl"
+        }
+      }
+    },
+    "POST /v1/issues/saved-views": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/IssueSavedViewInput"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/IssueSavedView"
+        }
+      }
+    },
+    "POST /v1/issues/state": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/SetIssueStateRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/IssueDetail"
+        }
+      }
+    },
+    "POST /v1/issues/statuses": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/IssueStatusesRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/IssueStatuses"
+        }
+      }
+    },
+    "POST /v1/issues/templates": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/IssueTemplatesRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/IssueTemplates"
+        }
+      }
+    },
+    "POST /v1/issues/update": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/UpdateIssueRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/IssueDetail"
+        }
+      }
+    },
     "POST /v1/models/refresh": {
       "answer": {
         "json": {
@@ -386,6 +732,66 @@
       }
     },
     "POST /v1/models/warm": {},
+    "POST /v1/pull-requests/ci-logs": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/PullRequestCiLogsRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/PullRequestCiLogs"
+        }
+      }
+    },
+    "POST /v1/pull-requests/linked-sessions": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/PullRequestLinkedSessionsRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/PullRequestLinkedSessionsAnswer"
+        }
+      }
+    },
+    "POST /v1/pull-requests/list": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/PullRequestListRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/PullRequestListing"
+        }
+      }
+    },
+    "POST /v1/pull-requests/read": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/ReadPullRequestRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/PullRequestReading"
+        }
+      }
+    },
+    "POST /v1/pull-requests/statuses": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/PullRequestStatusesRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/PullRequestStatuses"
+        }
+      }
+    },
     "POST /v1/sessions": {
       "body": {
         "json": {
@@ -468,6 +874,18 @@
         "or_nothing": true
       }
     },
+    "POST /v1/sessions/{session_id}/issues": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/LinkSessionIssueRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/SessionIssueLinks"
+        }
+      }
+    },
     "POST /v1/sessions/{session_id}/move": {
       "body": {
         "json": {
@@ -503,6 +921,18 @@
       "answer": {
         "json": {
           "$ref": "#/$defs/Prompt"
+        }
+      }
+    },
+    "POST /v1/sessions/{session_id}/pull-requests": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/LinkPullRequestRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/SessionPullRequestLinks"
         }
       }
     },
@@ -649,6 +1079,18 @@
         }
       }
     },
+    "PUT /v1/issues/saved-views/{view_id}": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/IssueSavedViewInput"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/IssueSavedView"
+        }
+      }
+    },
     "PUT /v1/landing-agent-selection": {
       "body": {
         "json": {
@@ -658,6 +1100,18 @@
       "answer": {
         "json": {
           "$ref": "#/$defs/AgentSelection"
+        }
+      }
+    },
+    "PUT /v1/sessions/{session_id}/pull-requests/watch": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/WatchPullRequestRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/WatchPullRequestAnswer"
         }
       }
     },
@@ -2118,6 +2572,110 @@
       ],
       "x-unknown-kinds": "tolerated"
     },
+    "BranchPullRequest": {
+      "type": "object",
+      "properties": {
+        "pull_request": {
+          "$ref": "#/$defs/PullRequestRef"
+        },
+        "url": {
+          "type": "string"
+        },
+        "head_sha": {
+          "type": "string"
+        },
+        "snapshot": {
+          "$ref": "#/$defs/PullRequestSnapshot"
+        }
+      },
+      "required": [
+        "pull_request",
+        "url",
+        "head_sha",
+        "snapshot"
+      ]
+    },
+    "BranchPullRequestStatus": {
+      "type": "object",
+      "properties": {
+        "repository_id": {
+          "type": "string"
+        },
+        "branch": {
+          "type": "string"
+        },
+        "pull_request": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BranchPullRequest"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "checked_at": {
+          "$ref": "#/$defs/SessionTimestamp"
+        },
+        "problem": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ForgeErrorKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "repository_id",
+        "branch",
+        "checked_at"
+      ]
+    },
+    "BranchPullRequestStatusRequest": {
+      "type": "object",
+      "properties": {
+        "directory": {
+          "type": "string"
+        },
+        "branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "refresh": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "directory"
+      ],
+      "x-always-written": [
+        "directory",
+        "refresh"
+      ]
+    },
+    "BrokerForgeWrites": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "full"
+        },
+        {
+          "type": "string",
+          "const": "noMergeOrApprove"
+        },
+        {
+          "type": "string",
+          "const": "readOnly"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
     "BrokeredDelegationDelivery": {
       "oneOf": [
         {
@@ -2772,6 +3330,25 @@
       ],
       "x-unknown-kinds": "tolerated"
     },
+    "CheckoutPullRequestRequest": {
+      "type": "object",
+      "properties": {
+        "directory": {
+          "type": "string"
+        },
+        "reference": {
+          "type": "string"
+        },
+        "mode": {
+          "$ref": "#/$defs/PullRequestCheckoutMode"
+        }
+      },
+      "required": [
+        "directory",
+        "reference",
+        "mode"
+      ]
+    },
     "CheckoutReclaim": {
       "type": "object",
       "properties": {
@@ -3248,6 +3825,31 @@
       ],
       "x-unknown-kinds": "tolerated"
     },
+    "CommentOnIssueRequest": {
+      "type": "object",
+      "properties": {
+        "issue": {
+          "$ref": "#/$defs/IssueRef"
+        },
+        "body": {
+          "type": "string"
+        },
+        "audience": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IssueCommentAudience"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "issue",
+        "body"
+      ]
+    },
     "CompactSessionRequest": {
       "type": "object",
       "properties": {
@@ -3603,6 +4205,23 @@
       ],
       "x-unknown-kinds": "tolerated"
     },
+    "CopyProvenance": {
+      "type": "object",
+      "properties": {
+        "generated_by_errand": {
+          "type": "boolean"
+        },
+        "fallback_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "generated_by_errand"
+      ]
+    },
     "Cost": {
       "type": "number",
       "format": "double"
@@ -3767,6 +4386,49 @@
         "is_partial"
       ]
     },
+    "CreateIssueRequest": {
+      "type": "object",
+      "properties": {
+        "scope": {
+          "$ref": "#/$defs/IssueScopeRef"
+        },
+        "title": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string",
+          "default": ""
+        },
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "assignees": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "session_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        }
+      },
+      "required": [
+        "scope",
+        "title"
+      ],
+      "x-always-written": [
+        "scope",
+        "title",
+        "body"
+      ]
+    },
     "CreateSessionRequest": {
       "type": "object",
       "properties": {
@@ -3813,6 +4475,18 @@
               "type": "null"
             }
           ]
+        },
+        "linked_issues": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IssueLinkRequest"
+          }
+        },
+        "linked_pull_requests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SessionPullRequestLink"
+          }
         }
       },
       "required": [
@@ -4409,6 +5083,220 @@
         "path"
       ]
     },
+    "ForgeErrorKind": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "not_configured"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "host_disabled"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "unauthenticated"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "forbidden"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "retry_at": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SessionTimestamp"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "secondary": {
+              "type": "boolean",
+              "default": false
+            },
+            "kind": {
+              "type": "string",
+              "const": "rate_limited"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "x-always-written": [
+            "kind",
+            "secondary"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "not_found"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "unsupported_host_feature"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "upstream_unavailable"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "unknown"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "ForgeHostStatus": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/ForgeKind"
+        },
+        "host": {
+          "type": "string"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "authenticated": {
+          "type": "boolean"
+        },
+        "viewer_login": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rate_limited_until": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionTimestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "host",
+        "enabled",
+        "authenticated"
+      ]
+    },
+    "ForgeKind": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "github"
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "ForgeMediaQuery": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string"
+        },
+        "repo": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "url"
+      ]
+    },
+    "ForgeStatus": {
+      "type": "object",
+      "properties": {
+        "hosts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ForgeHostStatus"
+          }
+        }
+      },
+      "required": [
+        "hosts"
+      ]
+    },
     "FreedShare": {
       "type": "object",
       "properties": {
@@ -4426,6 +5314,671 @@
         "compactions",
         "average_millionths"
       ]
+    },
+    "GenerateCommitMessageRequest": {
+      "type": "object",
+      "properties": {
+        "directory": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "file_paths": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "feature_branch": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "directory"
+      ],
+      "x-always-written": [
+        "directory",
+        "feature_branch"
+      ]
+    },
+    "GeneratePullRequestDraftRequest": {
+      "type": "object",
+      "properties": {
+        "directory": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "base_branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "directory"
+      ]
+    },
+    "GeneratedCommitMessage": {
+      "type": "object",
+      "properties": {
+        "subject": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string",
+          "default": ""
+        },
+        "branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "generated_by_errand": {
+          "type": "boolean"
+        },
+        "fallback_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "subject",
+        "generated_by_errand"
+      ],
+      "x-always-written": [
+        "subject",
+        "body",
+        "generated_by_errand"
+      ]
+    },
+    "GeneratedPullRequestDraft": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string",
+          "default": ""
+        },
+        "base_branch": {
+          "type": "string"
+        },
+        "template": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "generated_by_errand": {
+          "type": "boolean"
+        },
+        "fallback_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "title",
+        "base_branch",
+        "generated_by_errand"
+      ],
+      "x-always-written": [
+        "title",
+        "body",
+        "base_branch",
+        "generated_by_errand"
+      ]
+    },
+    "GitActionError": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/GitActionErrorKind"
+        },
+        "message": {
+          "type": "string"
+        },
+        "working_sessions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WorkingWorktreeSession"
+          }
+        }
+      },
+      "required": [
+        "kind",
+        "message"
+      ]
+    },
+    "GitActionErrorKind": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "timed_out",
+            "cancelled"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "action_already_running"
+        },
+        {
+          "type": "string",
+          "const": "sessions_working"
+        },
+        {
+          "type": "string",
+          "const": "invalid_request"
+        },
+        {
+          "type": "string",
+          "const": "no_worktree"
+        },
+        {
+          "type": "string",
+          "const": "nothing_to_commit"
+        },
+        {
+          "type": "string",
+          "const": "conflicted"
+        },
+        {
+          "type": "string",
+          "const": "detached_head"
+        },
+        {
+          "type": "string",
+          "const": "on_base_branch"
+        },
+        {
+          "type": "string",
+          "const": "worktree_moved"
+        },
+        {
+          "type": "string",
+          "const": "hook_failed"
+        },
+        {
+          "type": "string",
+          "const": "push_rejected"
+        },
+        {
+          "type": "string",
+          "const": "not_pushable"
+        },
+        {
+          "type": "string",
+          "const": "forge_refused"
+        },
+        {
+          "type": "string",
+          "const": "git_failed"
+        },
+        {
+          "type": "string",
+          "const": "action_not_found"
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "GitActionEvent": {
+      "type": "object",
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "at": {
+          "$ref": "#/$defs/SessionTimestamp"
+        },
+        "event": {
+          "$ref": "#/$defs/GitActionEventKind"
+        }
+      },
+      "required": [
+        "seq",
+        "at",
+        "event"
+      ]
+    },
+    "GitActionEventKind": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "action": {
+              "$ref": "#/$defs/GitStackedAction"
+            },
+            "phases": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/GitActionPhase"
+              }
+            },
+            "kind": {
+              "type": "string",
+              "const": "action_started"
+            }
+          },
+          "required": [
+            "kind",
+            "action",
+            "phases"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "phase": {
+              "$ref": "#/$defs/GitActionPhase"
+            },
+            "kind": {
+              "type": "string",
+              "const": "phase_started"
+            }
+          },
+          "required": [
+            "kind",
+            "phase"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "hook": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "hook_started"
+            }
+          },
+          "required": [
+            "kind",
+            "hook"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "stream": {
+              "$ref": "#/$defs/GitHookStream"
+            },
+            "text": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "hook_output"
+            }
+          },
+          "required": [
+            "kind",
+            "stream",
+            "text"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "hook": {
+              "type": "string"
+            },
+            "exit_code": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "kind": {
+              "type": "string",
+              "const": "hook_finished"
+            }
+          },
+          "required": [
+            "kind",
+            "hook",
+            "exit_code"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "$ref": "#/$defs/GitActionOutcome"
+            },
+            "kind": {
+              "type": "string",
+              "const": "action_finished"
+            }
+          },
+          "required": [
+            "kind",
+            "outcome"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "$ref": "#/$defs/GitActionOutcome"
+            },
+            "kind": {
+              "type": "string",
+              "const": "action_failed"
+            }
+          },
+          "required": [
+            "kind",
+            "outcome"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "unknown"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "GitActionEventsQuery": {
+      "type": "object",
+      "properties": {
+        "after_seq": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      }
+    },
+    "GitActionId": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "GitActionOutcome": {
+      "type": "object",
+      "properties": {
+        "branch": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GitBranchOutcome"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "commit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GitCommitOutcome"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "push": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GitPushOutcome"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pr": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GitPullRequestOutcome"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "failed_phase": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GitActionPhase"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "error": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GitActionError"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "GitActionPhase": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "commit",
+            "push",
+            "pr"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "branch"
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "GitBranchOutcome": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ]
+    },
+    "GitCommitOutcome": {
+      "type": "object",
+      "properties": {
+        "sha": {
+          "type": "string"
+        },
+        "subject": {
+          "type": "string"
+        },
+        "copy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CopyProvenance"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "index_problem": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "sha",
+        "subject"
+      ]
+    },
+    "GitHookStream": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "stdout",
+            "stderr"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "GitPullRequestOutcome": {
+      "type": "object",
+      "properties": {
+        "pull_request": {
+          "$ref": "#/$defs/PullRequestRef"
+        },
+        "url": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "base_branch": {
+          "type": "string"
+        },
+        "is_draft": {
+          "type": "boolean",
+          "default": false
+        },
+        "already_open": {
+          "type": "boolean",
+          "default": false
+        },
+        "linked": {
+          "type": "boolean",
+          "default": false
+        },
+        "copy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CopyProvenance"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "pull_request",
+        "url",
+        "title",
+        "base_branch"
+      ],
+      "x-always-written": [
+        "pull_request",
+        "url",
+        "title",
+        "base_branch",
+        "is_draft",
+        "already_open",
+        "linked"
+      ]
+    },
+    "GitPushOutcome": {
+      "type": "object",
+      "properties": {
+        "remote": {
+          "type": "string"
+        },
+        "branch": {
+          "type": "string"
+        },
+        "sha": {
+          "type": "string"
+        },
+        "up_to_date": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "remote",
+        "branch",
+        "sha"
+      ],
+      "x-always-written": [
+        "remote",
+        "branch",
+        "sha",
+        "up_to_date"
+      ]
+    },
+    "GitStackedAction": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "commit",
+            "push",
+            "commit_push",
+            "commit_push_pr"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "create_pr"
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
     },
     "Health": {
       "type": "object",
@@ -4498,6 +6051,23 @@
         "landing_agent_selection",
         "new_session_agent_selection",
         "onboarded"
+      ]
+    },
+    "HiddenWorkspace": {
+      "type": "object",
+      "properties": {
+        "origin": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workspace_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "workspace_id"
       ]
     },
     "IdentityBlastRadius": {
@@ -4881,6 +6451,1764 @@
     "InviteText": {
       "type": "string"
     },
+    "IssueCandidates": {
+      "type": "object",
+      "properties": {
+        "assignees": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IssueUser"
+          }
+        },
+        "labels": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IssueLabel"
+          }
+        },
+        "assignee_search": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "assignees",
+        "labels"
+      ],
+      "x-always-written": [
+        "assignees",
+        "labels",
+        "assignee_search"
+      ]
+    },
+    "IssueCandidatesRequest": {
+      "type": "object",
+      "properties": {
+        "scope": {
+          "$ref": "#/$defs/IssueScopeRef"
+        },
+        "query": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "scope"
+      ]
+    },
+    "IssueCapabilities": {
+      "type": "object",
+      "properties": {
+        "labels": {
+          "type": "boolean",
+          "default": false
+        },
+        "assignees": {
+          "type": "boolean",
+          "default": false
+        },
+        "reactions": {
+          "type": "boolean",
+          "default": false
+        },
+        "comments": {
+          "type": "boolean",
+          "default": false
+        },
+        "templates": {
+          "type": "boolean",
+          "default": false
+        },
+        "rich_text_edit": {
+          "type": "boolean",
+          "default": false
+        },
+        "assignee_search": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "x-always-written": [
+        "labels",
+        "assignees",
+        "reactions",
+        "comments",
+        "templates",
+        "rich_text_edit",
+        "assignee_search"
+      ]
+    },
+    "IssueComment": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "author": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IssueUser"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "body": {
+          "type": "string"
+        },
+        "created_at": {
+          "$ref": "#/$defs/SessionTimestamp"
+        },
+        "updated_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionTimestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "internal": {
+          "type": "boolean"
+        },
+        "reactions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IssueReactionGroup"
+          }
+        }
+      },
+      "required": [
+        "id",
+        "body",
+        "created_at"
+      ]
+    },
+    "IssueCommentAudience": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "internal",
+            "public"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "IssueCommentPage": {
+      "type": "object",
+      "properties": {
+        "comments": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IssueComment"
+          }
+        },
+        "cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "comments"
+      ]
+    },
+    "IssueCommentsRequest": {
+      "type": "object",
+      "properties": {
+        "issue": {
+          "$ref": "#/$defs/IssueRef"
+        },
+        "cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "issue"
+      ]
+    },
+    "IssueDetail": {
+      "type": "object",
+      "properties": {
+        "issue": {
+          "$ref": "#/$defs/IssueRef"
+        },
+        "display_key": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/IssueState"
+        },
+        "url": {
+          "type": "string"
+        },
+        "author": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IssueUser"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "labels": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IssueLabel"
+          }
+        },
+        "assignees": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IssueUser"
+          }
+        },
+        "comment_count": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "created_at": {
+          "$ref": "#/$defs/SessionTimestamp"
+        },
+        "updated_at": {
+          "$ref": "#/$defs/SessionTimestamp"
+        },
+        "writable": {
+          "type": "boolean",
+          "default": false
+        },
+        "body": {
+          "type": "string"
+        },
+        "states": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IssueStateOption"
+          }
+        },
+        "capabilities": {
+          "$ref": "#/$defs/IssueCapabilities"
+        },
+        "viewer_permissions": {
+          "$ref": "#/$defs/IssueViewerPermissions"
+        },
+        "comment_audiences": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IssueCommentAudience"
+          }
+        },
+        "linked_pull_requests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IssueLinkedPullRequest"
+          }
+        },
+        "reactions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IssueReactionGroup"
+          }
+        },
+        "comments": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IssueComment"
+          },
+          "default": []
+        },
+        "comments_cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "timeline": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IssueEvent"
+          }
+        },
+        "closed_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionTimestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "issue",
+        "display_key",
+        "title",
+        "state",
+        "url",
+        "created_at",
+        "updated_at",
+        "body",
+        "states",
+        "capabilities",
+        "viewer_permissions"
+      ],
+      "x-always-written": [
+        "issue",
+        "display_key",
+        "title",
+        "state",
+        "url",
+        "comment_count",
+        "created_at",
+        "updated_at",
+        "writable",
+        "body",
+        "states",
+        "capabilities",
+        "viewer_permissions",
+        "comments"
+      ]
+    },
+    "IssueDetailRequest": {
+      "type": "object",
+      "properties": {
+        "issue": {
+          "$ref": "#/$defs/IssueRef"
+        },
+        "include_timeline": {
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "required": [
+        "issue"
+      ],
+      "x-always-written": [
+        "issue",
+        "include_timeline"
+      ]
+    },
+    "IssueErrorKind": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "not_configured"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "host_disabled"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "unauthenticated"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "forbidden"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "retry_at": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SessionTimestamp"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "secondary": {
+              "type": "boolean",
+              "default": false
+            },
+            "kind": {
+              "type": "string",
+              "const": "rate_limited"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "x-always-written": [
+            "kind",
+            "secondary"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "not_found"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "unsupported_feature"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "upstream_unavailable"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "read_only"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "invalid_input"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "candidates": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "kind": {
+              "type": "string",
+              "const": "ambiguous_transition"
+            }
+          },
+          "required": [
+            "kind",
+            "candidates"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "unsupported_rich_text_edit"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "reopen_required"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "audience_not_allowed"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "silent_write_rejected"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "unknown"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "IssueEvent": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/IssueEventKind"
+        },
+        "actor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IssueUser"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "at": {
+          "$ref": "#/$defs/SessionTimestamp"
+        },
+        "label": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "assignee": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "previous_title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IssueState"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "source_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "at"
+      ]
+    },
+    "IssueEventKind": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "closed",
+            "reopened",
+            "labeled",
+            "unlabeled",
+            "assigned",
+            "unassigned",
+            "renamed"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "referenced"
+        },
+        {
+          "type": "string",
+          "const": "state_changed"
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "IssueExternalTemplate": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        },
+        "about": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "url"
+      ]
+    },
+    "IssueFilter": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/IssueListState",
+          "default": "open"
+        },
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "assignee": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "author": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mentions": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sort": {
+          "$ref": "#/$defs/IssueListSort"
+        }
+      },
+      "x-always-written": [
+        "state"
+      ]
+    },
+    "IssueLabel": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "color": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name"
+      ]
+    },
+    "IssueLinkRequest": {
+      "type": "object",
+      "properties": {
+        "issue": {
+          "$ref": "#/$defs/IssueRef"
+        },
+        "display_key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "issue"
+      ]
+    },
+    "IssueLinkSource": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "manual"
+        },
+        {
+          "type": "string",
+          "const": "created"
+        },
+        {
+          "type": "string",
+          "const": "agent"
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "IssueLinkedPullRequest": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string"
+        },
+        "display_key": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/PullRequestState"
+        },
+        "closes_issue": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "url",
+        "display_key",
+        "title",
+        "state",
+        "closes_issue"
+      ]
+    },
+    "IssueLinkedSession": {
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "title": {
+          "type": "string"
+        },
+        "source": {
+          "$ref": "#/$defs/IssueLinkSource"
+        },
+        "linked_at": {
+          "$ref": "#/$defs/SessionTimestamp"
+        }
+      },
+      "required": [
+        "session_id",
+        "title",
+        "source",
+        "linked_at"
+      ]
+    },
+    "IssueLinkedSessions": {
+      "type": "object",
+      "properties": {
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IssueLinkedSessionsEntry"
+          }
+        }
+      },
+      "required": [
+        "entries"
+      ]
+    },
+    "IssueLinkedSessionsEntry": {
+      "type": "object",
+      "properties": {
+        "issue": {
+          "$ref": "#/$defs/IssueRef"
+        },
+        "sessions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IssueLinkedSession"
+          }
+        }
+      },
+      "required": [
+        "issue",
+        "sessions"
+      ]
+    },
+    "IssueLinkedSessionsRequest": {
+      "type": "object",
+      "properties": {
+        "issues": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IssueRef"
+          }
+        }
+      },
+      "required": [
+        "issues"
+      ]
+    },
+    "IssueListError": {
+      "type": "object",
+      "properties": {
+        "tracker": {
+          "$ref": "#/$defs/IssueTrackerKind"
+        },
+        "host": {
+          "type": "string"
+        },
+        "scopes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "kind": {
+          "$ref": "#/$defs/IssueErrorKind"
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "tracker",
+        "host",
+        "scopes",
+        "kind",
+        "message"
+      ]
+    },
+    "IssueListRequest": {
+      "type": "object",
+      "properties": {
+        "workspace_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "hide_workspaces": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "filter": {
+          "$ref": "#/$defs/IssueFilter",
+          "default": {
+            "state": "open"
+          }
+        },
+        "cursors": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "page_size": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "x-always-written": [
+        "filter"
+      ]
+    },
+    "IssueListSort": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "updated"
+        },
+        {
+          "type": "string",
+          "const": "created"
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "IssueListState": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "open",
+            "closed",
+            "all"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "IssueListing": {
+      "type": "object",
+      "properties": {
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IssueSummary"
+          }
+        },
+        "next_cursors": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "trackers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IssueTrackerStanding"
+          }
+        },
+        "errors": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IssueListError"
+          }
+        },
+        "settled_cursors": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "entries"
+      ]
+    },
+    "IssueReactionGroup": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/IssueReactionKind"
+        },
+        "count": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "viewer_reacted": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "kind",
+        "count"
+      ],
+      "x-always-written": [
+        "kind",
+        "count",
+        "viewer_reacted"
+      ]
+    },
+    "IssueReactionKind": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "thumbs_up",
+            "thumbs_down",
+            "laugh",
+            "hooray",
+            "confused",
+            "heart",
+            "rocket",
+            "eyes"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "IssueReactionRequest": {
+      "type": "object",
+      "properties": {
+        "issue": {
+          "$ref": "#/$defs/IssueRef"
+        },
+        "comment_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reaction": {
+          "$ref": "#/$defs/IssueReactionKind"
+        },
+        "add": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "issue",
+        "reaction",
+        "add"
+      ]
+    },
+    "IssueReactions": {
+      "type": "object",
+      "properties": {
+        "reactions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IssueReactionGroup"
+          }
+        }
+      },
+      "required": [
+        "reactions"
+      ]
+    },
+    "IssueRef": {
+      "type": "object",
+      "properties": {
+        "tracker": {
+          "$ref": "#/$defs/IssueTrackerKind"
+        },
+        "host": {
+          "type": "string"
+        },
+        "site": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "key": {
+          "type": "string"
+        },
+        "connection_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "tracker",
+        "host",
+        "scope",
+        "key"
+      ]
+    },
+    "IssueSavedView": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "filter": {
+          "$ref": "#/$defs/IssueFilter",
+          "default": {
+            "state": "open"
+          }
+        },
+        "hide_workspaces": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/HiddenWorkspace"
+          }
+        },
+        "created_at": {
+          "$ref": "#/$defs/SessionTimestamp"
+        },
+        "updated_at": {
+          "$ref": "#/$defs/SessionTimestamp"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "created_at",
+        "updated_at"
+      ],
+      "x-always-written": [
+        "id",
+        "name",
+        "filter",
+        "created_at",
+        "updated_at"
+      ]
+    },
+    "IssueSavedViewInput": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "filter": {
+          "$ref": "#/$defs/IssueFilter",
+          "default": {
+            "state": "open"
+          }
+        },
+        "hide_workspaces": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/HiddenWorkspace"
+          }
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "x-always-written": [
+        "name",
+        "filter"
+      ]
+    },
+    "IssueSavedViews": {
+      "type": "object",
+      "properties": {
+        "views": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IssueSavedView"
+          }
+        }
+      },
+      "required": [
+        "views"
+      ]
+    },
+    "IssueScopeEntry": {
+      "type": "object",
+      "properties": {
+        "scope": {
+          "$ref": "#/$defs/IssueScopeRef"
+        },
+        "workspace_id": {
+          "type": "string"
+        },
+        "primary": {
+          "type": "boolean"
+        },
+        "remote": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "issues_enabled": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "writable": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "scope",
+        "workspace_id",
+        "primary",
+        "writable"
+      ]
+    },
+    "IssueScopeRef": {
+      "type": "object",
+      "properties": {
+        "tracker": {
+          "$ref": "#/$defs/IssueTrackerKind"
+        },
+        "host": {
+          "type": "string"
+        },
+        "site": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "connection_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "tracker",
+        "host",
+        "scope"
+      ]
+    },
+    "IssueScopes": {
+      "type": "object",
+      "properties": {
+        "scopes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IssueScopeEntry"
+          }
+        },
+        "url_patterns": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IssueUrlPattern"
+          },
+          "default": []
+        }
+      },
+      "required": [
+        "scopes"
+      ],
+      "x-always-written": [
+        "scopes",
+        "url_patterns"
+      ]
+    },
+    "IssueState": {
+      "type": "object",
+      "properties": {
+        "category": {
+          "$ref": "#/$defs/IssueStateCategory"
+        },
+        "name": {
+          "type": "string"
+        },
+        "close_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "category",
+        "name"
+      ]
+    },
+    "IssueStateCategory": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "open",
+            "closed"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "IssueStateOption": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "category": {
+          "$ref": "#/$defs/IssueStateCategory"
+        },
+        "close_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "current": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "category"
+      ]
+    },
+    "IssueStatus": {
+      "type": "object",
+      "properties": {
+        "issue": {
+          "$ref": "#/$defs/IssueRef"
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IssueState"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "error": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IssueErrorKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "issue"
+      ]
+    },
+    "IssueStatuses": {
+      "type": "object",
+      "properties": {
+        "statuses": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IssueStatus"
+          }
+        }
+      },
+      "required": [
+        "statuses"
+      ]
+    },
+    "IssueStatusesRequest": {
+      "type": "object",
+      "properties": {
+        "issues": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IssueRef"
+          }
+        }
+      },
+      "required": [
+        "issues"
+      ]
+    },
+    "IssueSummary": {
+      "type": "object",
+      "properties": {
+        "issue": {
+          "$ref": "#/$defs/IssueRef"
+        },
+        "display_key": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/IssueState"
+        },
+        "url": {
+          "type": "string"
+        },
+        "author": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IssueUser"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "labels": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IssueLabel"
+          }
+        },
+        "assignees": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IssueUser"
+          }
+        },
+        "comment_count": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "created_at": {
+          "$ref": "#/$defs/SessionTimestamp"
+        },
+        "updated_at": {
+          "$ref": "#/$defs/SessionTimestamp"
+        },
+        "writable": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "issue",
+        "display_key",
+        "title",
+        "state",
+        "url",
+        "created_at",
+        "updated_at"
+      ],
+      "x-always-written": [
+        "issue",
+        "display_key",
+        "title",
+        "state",
+        "url",
+        "comment_count",
+        "created_at",
+        "updated_at",
+        "writable"
+      ]
+    },
+    "IssueTemplate": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "about": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string"
+        },
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "assignees": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "name"
+      ]
+    },
+    "IssueTemplates": {
+      "type": "object",
+      "properties": {
+        "templates": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IssueTemplate"
+          }
+        },
+        "blank_issues_enabled": {
+          "type": "boolean"
+        },
+        "external_templates": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IssueExternalTemplate"
+          }
+        },
+        "issues_enabled": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "templates",
+        "blank_issues_enabled",
+        "issues_enabled"
+      ]
+    },
+    "IssueTemplatesRequest": {
+      "type": "object",
+      "properties": {
+        "scope": {
+          "$ref": "#/$defs/IssueScopeRef"
+        }
+      },
+      "required": [
+        "scope"
+      ]
+    },
+    "IssueTrackerKind": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "github"
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "IssueTrackerStanding": {
+      "type": "object",
+      "properties": {
+        "tracker": {
+          "$ref": "#/$defs/IssueTrackerKind"
+        },
+        "host": {
+          "type": "string"
+        },
+        "site": {
+          "type": "string"
+        },
+        "viewer_login": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "capabilities": {
+          "$ref": "#/$defs/IssueCapabilities"
+        }
+      },
+      "required": [
+        "tracker",
+        "host",
+        "capabilities"
+      ]
+    },
+    "IssueUrlPattern": {
+      "type": "object",
+      "properties": {
+        "tracker": {
+          "$ref": "#/$defs/IssueTrackerKind"
+        },
+        "host": {
+          "type": "string"
+        },
+        "pattern": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "tracker",
+        "host",
+        "pattern"
+      ]
+    },
+    "IssueUrlRequest": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "url"
+      ]
+    },
+    "IssueUser": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "login": {
+          "type": "string"
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "avatar_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "login"
+      ]
+    },
+    "IssueViewerPermissions": {
+      "type": "object",
+      "properties": {
+        "can_edit": {
+          "type": "boolean",
+          "default": false
+        },
+        "can_comment": {
+          "type": "boolean",
+          "default": false
+        },
+        "can_set_state": {
+          "type": "boolean",
+          "default": false
+        },
+        "can_label": {
+          "type": "boolean",
+          "default": false
+        },
+        "can_assign": {
+          "type": "boolean",
+          "default": false
+        },
+        "can_react": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "x-always-written": [
+        "can_edit",
+        "can_comment",
+        "can_set_state",
+        "can_label",
+        "can_assign",
+        "can_react"
+      ]
+    },
     "KeyedUsageMetrics": {
       "type": "object",
       "properties": {
@@ -4976,6 +8304,64 @@
       ],
       "x-unknown-kinds": "tolerated"
     },
+    "LinkPullRequestRequest": {
+      "type": "object",
+      "properties": {
+        "pull_request": {
+          "$ref": "#/$defs/PullRequestRef"
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "$ref": "#/$defs/PullRequestLinkSource"
+        }
+      },
+      "required": [
+        "pull_request",
+        "source"
+      ]
+    },
+    "LinkSessionIssueRequest": {
+      "type": "object",
+      "properties": {
+        "issue": {
+          "$ref": "#/$defs/IssueRef"
+        },
+        "display_key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "$ref": "#/$defs/IssueLinkSource",
+          "default": "manual"
+        }
+      },
+      "required": [
+        "issue"
+      ],
+      "x-always-written": [
+        "issue",
+        "source"
+      ]
+    },
     "ListDirectoryRequest": {
       "type": "object",
       "properties": {
@@ -5009,6 +8395,25 @@
           ]
         }
       }
+    },
+    "ListedPullRequest": {
+      "type": "object",
+      "properties": {
+        "pull_request": {
+          "$ref": "#/$defs/PullRequestRef"
+        },
+        "url": {
+          "type": "string"
+        },
+        "snapshot": {
+          "$ref": "#/$defs/PullRequestSnapshot"
+        }
+      },
+      "required": [
+        "pull_request",
+        "url",
+        "snapshot"
+      ]
     },
     "ManualCompaction": {
       "oneOf": [
@@ -6274,6 +9679,21 @@
         }
       }
     },
+    "PinnedForgeRepository": {
+      "type": "object",
+      "properties": {
+        "host": {
+          "type": "string"
+        },
+        "repository": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "host",
+        "repository"
+      ]
+    },
     "Position": {
       "type": "string"
     },
@@ -6315,6 +9735,18 @@
           "type": "array",
           "items": {
             "$ref": "#/$defs/AttachmentBinding"
+          }
+        },
+        "linked_issues": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IssueLinkRequest"
+          }
+        },
+        "linked_pull_requests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SessionPullRequestLink"
           }
         }
       },
@@ -6976,6 +10408,1080 @@
       ],
       "x-unknown-kinds": "tolerated"
     },
+    "PullRequestCheck": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/PullRequestCheckState"
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "required": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "name",
+        "state"
+      ],
+      "x-always-written": [
+        "name",
+        "state",
+        "required"
+      ]
+    },
+    "PullRequestCheckCounts": {
+      "type": "object",
+      "properties": {
+        "passed": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "pending": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "failed": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "incomplete": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "passed",
+        "pending",
+        "failed"
+      ]
+    },
+    "PullRequestCheckState": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "pending",
+            "success",
+            "failure",
+            "cancelled",
+            "skipped",
+            "neutral"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "action_required"
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "PullRequestCheckout": {
+      "type": "object",
+      "properties": {
+        "pull_request": {
+          "$ref": "#/$defs/ResolvedPullRequest"
+        },
+        "execution_directory": {
+          "$ref": "#/$defs/ExecutionDirectory"
+        },
+        "branch": {
+          "type": "string"
+        },
+        "is_on_pr_head": {
+          "type": "boolean"
+        },
+        "reused_worktree": {
+          "type": "boolean",
+          "default": false
+        },
+        "pushable": {
+          "type": "boolean",
+          "default": false
+        },
+        "link": {
+          "$ref": "#/$defs/SessionPullRequestLink"
+        },
+        "suggested_prompt": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "pull_request",
+        "execution_directory",
+        "branch",
+        "is_on_pr_head",
+        "link",
+        "suggested_prompt"
+      ],
+      "x-always-written": [
+        "pull_request",
+        "execution_directory",
+        "branch",
+        "is_on_pr_head",
+        "reused_worktree",
+        "pushable",
+        "link",
+        "suggested_prompt"
+      ]
+    },
+    "PullRequestCheckoutMode": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "local"
+        },
+        {
+          "type": "string",
+          "const": "worktree"
+        }
+      ]
+    },
+    "PullRequestChecksState": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "pending",
+            "success",
+            "failure"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "none"
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "PullRequestCiLog": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "log": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "detail": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name"
+      ]
+    },
+    "PullRequestCiLogs": {
+      "type": "object",
+      "properties": {
+        "pull_request": {
+          "$ref": "#/$defs/PullRequestRef"
+        },
+        "url": {
+          "type": "string"
+        },
+        "head_sha": {
+          "type": "string"
+        },
+        "checks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PullRequestCiLog"
+          }
+        },
+        "omitted": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        }
+      },
+      "required": [
+        "pull_request",
+        "url",
+        "head_sha",
+        "checks"
+      ],
+      "x-always-written": [
+        "pull_request",
+        "url",
+        "head_sha",
+        "checks",
+        "omitted"
+      ]
+    },
+    "PullRequestCiLogsRequest": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/PullRequestTarget"
+        },
+        "check": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tail_lines": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "target"
+      ]
+    },
+    "PullRequestLinkSource": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "manual"
+        },
+        {
+          "type": "string",
+          "const": "created"
+        },
+        {
+          "type": "string",
+          "const": "checkout"
+        },
+        {
+          "type": "string",
+          "const": "agent"
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "PullRequestLinkedSessions": {
+      "type": "object",
+      "properties": {
+        "pull_request": {
+          "$ref": "#/$defs/PullRequestRef"
+        },
+        "session_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "required": [
+        "pull_request",
+        "session_ids"
+      ]
+    },
+    "PullRequestLinkedSessionsAnswer": {
+      "type": "object",
+      "properties": {
+        "pull_requests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PullRequestLinkedSessions"
+          }
+        }
+      },
+      "required": [
+        "pull_requests"
+      ]
+    },
+    "PullRequestLinkedSessionsRequest": {
+      "type": "object",
+      "properties": {
+        "pull_requests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PullRequestRef"
+          }
+        }
+      },
+      "required": [
+        "pull_requests"
+      ]
+    },
+    "PullRequestListRequest": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/PullRequestTarget"
+        },
+        "state": {
+          "$ref": "#/$defs/PullRequestListState",
+          "default": "open"
+        },
+        "text": {
+          "type": "string"
+        },
+        "author": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "head": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "base": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "page_size": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "target"
+      ],
+      "x-always-written": [
+        "target",
+        "state"
+      ]
+    },
+    "PullRequestListState": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "open",
+            "merged",
+            "all"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "closed"
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "PullRequestListing": {
+      "type": "object",
+      "properties": {
+        "host": {
+          "type": "string"
+        },
+        "repository": {
+          "type": "string"
+        },
+        "pull_requests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ListedPullRequest"
+          }
+        },
+        "next_cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "host",
+        "repository",
+        "pull_requests"
+      ]
+    },
+    "PullRequestMergeability": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "mergeable",
+            "conflicting"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "computing"
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "PullRequestReading": {
+      "type": "object",
+      "properties": {
+        "pull_request": {
+          "$ref": "#/$defs/PullRequestRef"
+        },
+        "url": {
+          "type": "string"
+        },
+        "head_sha": {
+          "type": "string"
+        },
+        "snapshot": {
+          "$ref": "#/$defs/PullRequestSnapshot"
+        },
+        "behind_by": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "auto_merge_enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "checks": {
+          "$ref": "#/$defs/PullRequestCheckCounts",
+          "default": {
+            "passed": 0,
+            "pending": 0,
+            "failed": 0
+          }
+        },
+        "unresolved_threads": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "unresolved_threads_truncated": {
+          "type": "boolean"
+        },
+        "body": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PullRequestText"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "check_runs": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/PullRequestCheck"
+          }
+        },
+        "threads": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/PullRequestThread"
+          }
+        },
+        "comments": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/PullRequestRemark"
+          }
+        },
+        "conversation_cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "diff": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PullRequestText"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "diff_cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "pull_request",
+        "url",
+        "head_sha",
+        "snapshot"
+      ],
+      "x-always-written": [
+        "pull_request",
+        "url",
+        "head_sha",
+        "snapshot",
+        "auto_merge_enabled",
+        "checks",
+        "unresolved_threads"
+      ]
+    },
+    "PullRequestRef": {
+      "type": "object",
+      "properties": {
+        "forge": {
+          "$ref": "#/$defs/ForgeKind"
+        },
+        "host": {
+          "type": "string"
+        },
+        "repository": {
+          "type": "string"
+        },
+        "number": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "forge",
+        "host",
+        "repository",
+        "number"
+      ]
+    },
+    "PullRequestRemark": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "author": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "body": {
+          "type": "string"
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "created_at": {
+          "$ref": "#/$defs/SessionTimestamp"
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "review_state": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "body",
+        "created_at"
+      ]
+    },
+    "PullRequestReviewDecision": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "review_required",
+            "changes_requested",
+            "approved"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "none"
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "PullRequestSection": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "diff"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "body"
+        },
+        {
+          "type": "string",
+          "const": "checks"
+        },
+        {
+          "type": "string",
+          "const": "threads"
+        },
+        {
+          "type": "string",
+          "const": "comments"
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "PullRequestSnapshot": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "$ref": "#/$defs/PullRequestState"
+        },
+        "is_draft": {
+          "type": "boolean",
+          "default": false
+        },
+        "title": {
+          "type": "string"
+        },
+        "head_branch": {
+          "type": "string"
+        },
+        "base_branch": {
+          "type": "string"
+        },
+        "author": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "checks_state": {
+          "$ref": "#/$defs/PullRequestChecksState"
+        },
+        "review_decision": {
+          "$ref": "#/$defs/PullRequestReviewDecision"
+        },
+        "mergeability": {
+          "$ref": "#/$defs/PullRequestMergeability"
+        },
+        "additions": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "deletions": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "changed_files": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "updated_at": {
+          "$ref": "#/$defs/SessionTimestamp"
+        },
+        "synced_at": {
+          "$ref": "#/$defs/SessionTimestamp"
+        }
+      },
+      "required": [
+        "state",
+        "title",
+        "head_branch",
+        "base_branch",
+        "checks_state",
+        "review_decision",
+        "mergeability",
+        "updated_at",
+        "synced_at"
+      ],
+      "x-always-written": [
+        "state",
+        "is_draft",
+        "title",
+        "head_branch",
+        "base_branch",
+        "checks_state",
+        "review_decision",
+        "mergeability",
+        "additions",
+        "deletions",
+        "changed_files",
+        "updated_at",
+        "synced_at"
+      ]
+    },
+    "PullRequestState": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "open",
+            "closed",
+            "merged"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "PullRequestStatus": {
+      "type": "object",
+      "properties": {
+        "pull_request": {
+          "$ref": "#/$defs/PullRequestRef"
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "snapshot": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PullRequestSnapshot"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "checks": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/PullRequestCheck"
+          }
+        },
+        "problem": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ForgeErrorKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "pull_request"
+      ]
+    },
+    "PullRequestStatuses": {
+      "type": "object",
+      "properties": {
+        "statuses": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PullRequestStatus"
+          }
+        }
+      },
+      "required": [
+        "statuses"
+      ]
+    },
+    "PullRequestStatusesRequest": {
+      "type": "object",
+      "properties": {
+        "pull_requests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PullRequestRef"
+          }
+        },
+        "include_checks": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "pull_requests"
+      ],
+      "x-always-written": [
+        "pull_requests",
+        "include_checks"
+      ]
+    },
+    "PullRequestTarget": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "host": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "repository": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "number": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "workspace_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "PullRequestText": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "text"
+      ]
+    },
+    "PullRequestThread": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "line": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "resolved": {
+          "type": "boolean",
+          "default": false
+        },
+        "outdated": {
+          "type": "boolean",
+          "default": false
+        },
+        "comments": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PullRequestRemark"
+          }
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "comments"
+      ],
+      "x-always-written": [
+        "id",
+        "resolved",
+        "outdated",
+        "comments"
+      ]
+    },
+    "PullRequestWatchSummary": {
+      "type": "object",
+      "properties": {
+        "until": {
+          "$ref": "#/$defs/PullRequestWatchUntil"
+        },
+        "holding": {
+          "type": "boolean"
+        },
+        "checks_pending": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "started_at": {
+          "$ref": "#/$defs/SessionTimestamp"
+        },
+        "holding_since": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionTimestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "last_checked_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionTimestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "until",
+        "holding",
+        "started_at"
+      ]
+    },
+    "PullRequestWatchUntil": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "checks"
+        },
+        {
+          "type": "string",
+          "const": "merged"
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "PushTarget": {
+      "type": "object",
+      "properties": {
+        "remote": {
+          "type": "string"
+        },
+        "branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "repository": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "host": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "remote"
+      ]
+    },
     "QuarterHourTurns": {
       "type": "object",
       "properties": {
@@ -7301,6 +11807,37 @@
       ],
       "x-unknown-kinds": "tolerated"
     },
+    "ReadPullRequestRequest": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/PullRequestTarget"
+        },
+        "include": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PullRequestSection"
+          }
+        },
+        "include_resolved": {
+          "type": "boolean",
+          "default": false
+        },
+        "cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "target"
+      ],
+      "x-always-written": [
+        "target",
+        "include_resolved"
+      ]
+    },
     "ReadRefusal": {
       "oneOf": [
         {
@@ -7522,6 +12059,13 @@
           "type": "integer",
           "format": "uint32",
           "minimum": 0
+        },
+        "forge": {
+          "$ref": "#/$defs/SpawnerForgeReach",
+          "default": {
+            "read_only": true,
+            "writes": "readOnly"
+          }
         }
       },
       "required": [
@@ -7532,6 +12076,16 @@
         "ancestor_depth",
         "origin_max_depth",
         "origin_max_concurrent"
+      ],
+      "x-always-written": [
+        "peer_fingerprint",
+        "peer_name",
+        "parent_session_id",
+        "root_session_id",
+        "ancestor_depth",
+        "origin_max_depth",
+        "origin_max_concurrent",
+        "forge"
       ]
     },
     "RemoveCheckoutRequest": {
@@ -7706,6 +12260,21 @@
         "reason"
       ]
     },
+    "ResolvePullRequestRequest": {
+      "type": "object",
+      "properties": {
+        "directory": {
+          "type": "string"
+        },
+        "reference": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "directory",
+        "reference"
+      ]
+    },
     "ResolveWorkspaceRequest": {
       "type": "object",
       "properties": {
@@ -7753,6 +12322,87 @@
         "workspace_id",
         "base",
         "path"
+      ]
+    },
+    "ResolvedIssueUrl": {
+      "type": "object",
+      "properties": {
+        "issue": {
+          "$ref": "#/$defs/IssueRef"
+        },
+        "display_key": {
+          "type": "string"
+        },
+        "writable": {
+          "type": "boolean"
+        },
+        "workspace_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "issue",
+        "display_key",
+        "writable"
+      ]
+    },
+    "ResolvedPullRequest": {
+      "type": "object",
+      "properties": {
+        "pull_request": {
+          "$ref": "#/$defs/PullRequestRef"
+        },
+        "url": {
+          "type": "string"
+        },
+        "snapshot": {
+          "$ref": "#/$defs/PullRequestSnapshot"
+        },
+        "head_sha": {
+          "type": "string"
+        },
+        "head_repository": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "is_cross_repository": {
+          "type": "boolean",
+          "default": false
+        },
+        "maintainer_can_modify": {
+          "type": "boolean",
+          "default": false
+        },
+        "base_remote": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "body": {
+          "type": "string",
+          "default": ""
+        }
+      },
+      "required": [
+        "pull_request",
+        "url",
+        "snapshot",
+        "head_sha"
+      ],
+      "x-always-written": [
+        "pull_request",
+        "url",
+        "snapshot",
+        "head_sha",
+        "is_cross_repository",
+        "maintainer_can_modify",
+        "body"
       ]
     },
     "ResolvedWorkspace": {
@@ -8060,6 +12710,13 @@
               "type": "null"
             }
           ]
+        },
+        "spawner_forge": {
+          "$ref": "#/$defs/SpawnerForgeReach",
+          "default": {
+            "read_only": true,
+            "writes": "readOnly"
+          }
         }
       },
       "required": [
@@ -8073,7 +12730,8 @@
         "delegator_session_id",
         "message",
         "origin_max_concurrent",
-        "delivery"
+        "delivery",
+        "spawner_forge"
       ]
     },
     "SendBrokeredDelegationResponse": {
@@ -8728,6 +13386,70 @@
         {
           "type": "object",
           "properties": {
+            "session_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "linked_issues": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/SessionIssueLink"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "linked_issues_changed"
+            }
+          },
+          "required": [
+            "type",
+            "session_id",
+            "linked_issues"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "status": {
+              "$ref": "#/$defs/BranchPullRequestStatus"
+            },
+            "type": {
+              "type": "string",
+              "const": "branch_pull_request_changed"
+            }
+          },
+          "required": [
+            "type",
+            "status"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "session_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "linked_pull_requests": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/SessionPullRequestLink"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "linked_pull_requests_changed"
+            }
+          },
+          "required": [
+            "type",
+            "session_id",
+            "linked_pull_requests"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "type": {
               "type": "string",
               "const": "unknown"
@@ -9091,6 +13813,25 @@
           "x-always-written": [
             "type",
             "approval_posture"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "linked_issues": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/SessionIssueLink"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "linked_issues_changed"
+            }
+          },
+          "required": [
+            "type",
+            "linked_issues"
           ]
         },
         {
@@ -10507,6 +15248,25 @@
         {
           "type": "object",
           "properties": {
+            "linked_pull_requests": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/SessionPullRequestLink"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "linked_pull_requests_changed"
+            }
+          },
+          "required": [
+            "type",
+            "linked_pull_requests"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "type": {
               "type": "string",
               "const": "unknown"
@@ -10542,6 +15302,36 @@
           "anyOf": [
             {
               "$ref": "#/$defs/IdentityKeyProblem"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "forge": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ForgeErrorKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "issue": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IssueErrorKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "git_action": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GitActionError"
             },
             {
               "type": "null"
@@ -10857,6 +15647,34 @@
         },
         {
           "type": "string",
+          "const": "forge_unavailable"
+        },
+        {
+          "type": "string",
+          "const": "forge_media_refused"
+        },
+        {
+          "type": "string",
+          "const": "issue_refused"
+        },
+        {
+          "type": "string",
+          "const": "issue_link_refused"
+        },
+        {
+          "type": "string",
+          "const": "saved_view_not_found"
+        },
+        {
+          "type": "string",
+          "const": "pull_request_checkout_refused"
+        },
+        {
+          "type": "string",
+          "const": "git_action_refused"
+        },
+        {
+          "type": "string",
           "const": "other"
         }
       ],
@@ -10931,6 +15749,56 @@
         "earlier"
       ]
     },
+    "SessionIssueLink": {
+      "type": "object",
+      "properties": {
+        "issue": {
+          "$ref": "#/$defs/IssueRef"
+        },
+        "display_key": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        },
+        "source": {
+          "$ref": "#/$defs/IssueLinkSource"
+        },
+        "linked_at": {
+          "$ref": "#/$defs/SessionTimestamp"
+        }
+      },
+      "required": [
+        "issue",
+        "display_key",
+        "title",
+        "url",
+        "source",
+        "linked_at"
+      ]
+    },
+    "SessionIssueLinks": {
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "links": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SessionIssueLink"
+          }
+        }
+      },
+      "required": [
+        "session_id",
+        "links"
+      ]
+    },
     "SessionListItem": {
       "oneOf": [
         {
@@ -10973,6 +15841,65 @@
         "$ref": "#/$defs/SessionListItem"
       },
       "x-unknown-kinds": "passed-over"
+    },
+    "SessionPullRequestLink": {
+      "type": "object",
+      "properties": {
+        "pull_request": {
+          "$ref": "#/$defs/PullRequestRef"
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "$ref": "#/$defs/PullRequestLinkSource"
+        },
+        "linked_at": {
+          "$ref": "#/$defs/SessionTimestamp"
+        },
+        "snapshot": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PullRequestSnapshot"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "watch": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PullRequestWatchSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "pull_request",
+        "source",
+        "linked_at"
+      ]
+    },
+    "SessionPullRequestLinks": {
+      "type": "object",
+      "properties": {
+        "linked_pull_requests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SessionPullRequestLink"
+          }
+        }
+      },
+      "required": [
+        "linked_pull_requests"
+      ]
     },
     "SessionReadingAnswer": {
       "type": "object",
@@ -11201,6 +16128,18 @@
           "type": "integer",
           "format": "uint",
           "minimum": 0
+        },
+        "linked_issues": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SessionIssueLink"
+          }
+        },
+        "linked_pull_requests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SessionPullRequestLink"
+          }
         }
       },
       "required": [
@@ -11533,11 +16472,23 @@
           ],
           "default": null
         },
+        "linked_pull_requests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SessionPullRequestLink"
+          }
+        },
         "created_at": {
           "$ref": "#/$defs/SessionTimestamp"
         },
         "updated_at": {
           "$ref": "#/$defs/SessionTimestamp"
+        },
+        "linked_issues": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SessionIssueLink"
+          }
         }
       },
       "required": [
@@ -11642,6 +16593,21 @@
         "session_id",
         "revision",
         "changes"
+      ]
+    },
+    "SetIssueStateRequest": {
+      "type": "object",
+      "properties": {
+        "issue": {
+          "$ref": "#/$defs/IssueRef"
+        },
+        "state": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "issue",
+        "state"
       ]
     },
     "SetSessionIconRequest": {
@@ -12187,6 +17153,13 @@
               "type": "null"
             }
           ]
+        },
+        "spawner_forge": {
+          "$ref": "#/$defs/SpawnerForgeReach",
+          "default": {
+            "read_only": true,
+            "writes": "readOnly"
+          }
         }
       },
       "required": [
@@ -12201,6 +17174,20 @@
         "description",
         "delegation",
         "directory"
+      ],
+      "x-always-written": [
+        "session_id",
+        "parent_session_id",
+        "root_session_id",
+        "ancestor_depth",
+        "origin_max_depth",
+        "origin_max_concurrent",
+        "selection",
+        "name",
+        "description",
+        "delegation",
+        "directory",
+        "spawner_forge"
       ]
     },
     "SpawnBrokeredSubagentResponse": {
@@ -12271,6 +17258,130 @@
         "directory",
         "branch",
         "outcome"
+      ]
+    },
+    "SpawnerForgeReach": {
+      "type": "object",
+      "properties": {
+        "read_only": {
+          "type": "boolean",
+          "default": true
+        },
+        "writes": {
+          "$ref": "#/$defs/BrokerForgeWrites",
+          "default": "readOnly"
+        },
+        "repositories": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PinnedForgeRepository"
+          }
+        }
+      },
+      "x-always-written": [
+        "read_only",
+        "writes"
+      ]
+    },
+    "StackedGitActionRequest": {
+      "type": "object",
+      "properties": {
+        "directory": {
+          "type": "string"
+        },
+        "action": {
+          "$ref": "#/$defs/GitStackedAction"
+        },
+        "session_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "feature_branch": {
+          "type": "boolean",
+          "default": false
+        },
+        "file_paths": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "draft": {
+          "type": "boolean",
+          "default": false
+        },
+        "base_branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "commit_message": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pr_title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pr_body": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expected_branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expected_head": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expected_files": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "directory",
+        "action"
+      ],
+      "x-always-written": [
+        "directory",
+        "action",
+        "feature_branch",
+        "draft"
+      ]
+    },
+    "StackedGitActionStarted": {
+      "type": "object",
+      "properties": {
+        "action_id": {
+          "$ref": "#/$defs/GitActionId"
+        }
+      },
+      "required": [
+        "action_id"
       ]
     },
     "SubagentInterventions": {
@@ -13435,6 +18546,28 @@
       ],
       "x-unknown-kinds": "tolerated"
     },
+    "UnlinkPullRequestRequest": {
+      "type": "object",
+      "properties": {
+        "pull_request": {
+          "$ref": "#/$defs/PullRequestRef"
+        }
+      },
+      "required": [
+        "pull_request"
+      ]
+    },
+    "UnlinkSessionIssueRequest": {
+      "type": "object",
+      "properties": {
+        "issue": {
+          "$ref": "#/$defs/IssueRef"
+        }
+      },
+      "required": [
+        "issue"
+      ]
+    },
     "UnreachableReason": {
       "oneOf": [
         {
@@ -13615,6 +18748,17 @@
         "workspace"
       ]
     },
+    "UnwatchPullRequestRequest": {
+      "type": "object",
+      "properties": {
+        "pull_request": {
+          "$ref": "#/$defs/PullRequestRef"
+        }
+      },
+      "required": [
+        "pull_request"
+      ]
+    },
     "UpdateAgentSelectionRequest": {
       "type": "object",
       "properties": {
@@ -13649,6 +18793,47 @@
         "posture"
       ]
     },
+    "UpdateIssueRequest": {
+      "type": "object",
+      "properties": {
+        "issue": {
+          "$ref": "#/$defs/IssueRef"
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "body": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "labels": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "assignees": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "issue"
+      ]
+    },
     "UpdateRemoteParentPostureRequest": {
       "type": "object",
       "properties": {
@@ -13661,8 +18846,18 @@
               "type": "null"
             }
           ]
+        },
+        "spawner_forge": {
+          "$ref": "#/$defs/SpawnerForgeReach",
+          "default": {
+            "read_only": true,
+            "writes": "readOnly"
+          }
         }
-      }
+      },
+      "x-always-written": [
+        "spawner_forge"
+      ]
     },
     "Usage": {
       "type": "object",
@@ -14254,6 +19449,23 @@
         "questionnaires"
       ]
     },
+    "WatchKind": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "provider"
+        },
+        {
+          "type": "string",
+          "const": "pull_request"
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
     "WatchOutcomeStatus": {
       "oneOf": [
         {
@@ -14266,10 +19478,59 @@
         },
         {
           "type": "string",
+          "const": "updated"
+        },
+        {
+          "type": "string",
           "const": "unknown"
         }
       ],
       "x-unknown-kinds": "tolerated"
+    },
+    "WatchPullRequestAnswer": {
+      "type": "object",
+      "properties": {
+        "linked_pull_requests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SessionPullRequestLink"
+          }
+        },
+        "already_ended_state": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PullRequestState"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "linked_pull_requests"
+      ]
+    },
+    "WatchPullRequestRequest": {
+      "type": "object",
+      "properties": {
+        "pull_request": {
+          "$ref": "#/$defs/PullRequestRef"
+        },
+        "until": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PullRequestWatchUntil"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "pull_request"
+      ]
     },
     "WatchSummary": {
       "type": "object",
@@ -14279,11 +19540,20 @@
         },
         "started_at": {
           "$ref": "#/$defs/SessionTimestamp"
+        },
+        "kind": {
+          "$ref": "#/$defs/WatchKind",
+          "default": "provider"
         }
       },
       "required": [
         "description",
         "started_at"
+      ],
+      "x-always-written": [
+        "description",
+        "started_at",
+        "kind"
       ]
     },
     "Way": {
@@ -14375,6 +19645,209 @@
       "required": [
         "turn_id",
         "model"
+      ]
+    },
+    "WorkingTreeChange": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "added",
+            "modified",
+            "deleted",
+            "renamed",
+            "copied"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "type_changed"
+        },
+        {
+          "type": "string",
+          "const": "unmerged"
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "WorkingTreeFile": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "change": {
+          "$ref": "#/$defs/WorkingTreeChange"
+        }
+      },
+      "required": [
+        "path",
+        "change"
+      ]
+    },
+    "WorkingTreeStatus": {
+      "type": "object",
+      "properties": {
+        "repository_id": {
+          "type": "string"
+        },
+        "branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "head_sha": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "staged": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WorkingTreeFile"
+          },
+          "default": []
+        },
+        "unstaged": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WorkingTreeFile"
+          },
+          "default": []
+        },
+        "untracked": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "is_default_branch": {
+          "type": "boolean"
+        },
+        "has_upstream": {
+          "type": "boolean"
+        },
+        "upstream_ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ahead_count": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "behind_count": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "ahead_of_default_count": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "default_base_branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "shipped_by_merged_pr": {
+          "type": "boolean",
+          "default": false
+        },
+        "pull_request": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BranchPullRequestStatus"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "push_target": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PushTarget"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "new_branch_push_target": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PushTarget"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "base_branches": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "repository_id",
+        "is_default_branch",
+        "has_upstream"
+      ],
+      "x-always-written": [
+        "repository_id",
+        "staged",
+        "unstaged",
+        "untracked",
+        "is_default_branch",
+        "has_upstream",
+        "ahead_count",
+        "behind_count",
+        "ahead_of_default_count",
+        "shipped_by_merged_pr"
+      ]
+    },
+    "WorkingTreeStatusRequest": {
+      "type": "object",
+      "properties": {
+        "directory": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "directory"
+      ]
+    },
+    "WorkingWorktreeSession": {
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "title"
       ]
     },
     "Workspace": {
