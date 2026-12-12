@@ -286,6 +286,7 @@ impl PullRequestWatcher {
         let auto_settle = self.settings.borrow().settings.sidebar.auto_settle;
         self.sessions
             .end_abandoned_pull_request_watches(auto_settle, self.clock.now());
+        self.sessions.end_unreadable_pull_request_watches();
         self.pass(None, known, waking).await;
     }
 

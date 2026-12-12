@@ -17275,6 +17275,9 @@
           "type": "boolean",
           "default": true
         },
+        "reads": {
+          "type": "boolean"
+        },
         "writes": {
           "$ref": "#/$defs/BrokerForgeWrites",
           "default": "readOnly"

@@ -477,6 +477,15 @@ pub(crate) struct SessionOperations {
 }
 
 impl SessionOperations {
+    /// The Session store, for a test in the crate to set up what no route
+    /// reaches as it would stand.
+    #[cfg(test)]
+    pub(crate) fn sessions(&self) -> &SessionStore {
+        &self.sessions
+    }
+}
+
+impl SessionOperations {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         sessions: SessionStore,

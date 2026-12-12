@@ -3023,8 +3023,7 @@ async fn forward_peer_api(
     // Peer's Server says it asks for one of its Agents, as a Sidekick links
     // a pull request or an issue to a Session here (ADR-0112). Either is the
     // Peer's own word, which only ever asks more of it.
-    let for_an_agent = request.headers().contains_key(FOR_AGENT_HEADER)
-        && access.takes(PeerCapability::SessionsOperate);
+    let for_an_agent = request.headers().contains_key(FOR_AGENT_HEADER) && access.changes();
     let as_sidekick =
         (takes_an_author && request.headers().contains_key(AUTHOR_HEADER)) || for_an_agent;
     if let Some(capability) = lacking(&peer.grant, access, as_sidekick) {

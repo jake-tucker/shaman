@@ -667,6 +667,49 @@ async fn a_peers_agent_changes_links_only_where_its_agents_may_act_and_reads_as_
     servers.shutdown().await;
 }
 
+/// What changes GitHub, asked for one of the Peer's Agents, takes its Agents'
+/// being let act beside changing GitHub, as changing a Session does; what
+/// reads GitHub so takes reading it alone (ADR-0112, ADR-0114).
+#[tokio::test]
+async fn a_peers_agent_changes_github_only_where_its_agents_may_act() {
+    use PeerCapability::{AgentsRemote, ForgeRead, ForgeWrite, SessionsRead};
+
+    let servers = Granted::holding("grants-agent-forge-writes", &paused()).await;
+    let mut peer = hostile(&servers.laptop, &servers.workstation).await;
+    servers.hold(&[SessionsRead, ForgeRead, ForgeWrite]).await;
+    for (takes, routes) in ROUTES {
+        if takes != FORGE_WRITE {
+            continue;
+        }
+        for route in routes {
+            let as_user = peer.ask(asking(route)).await.unwrap();
+            assert!(!refused_for_any(&as_user), "its user may {route}");
+            let for_an_agent = peer.ask(asking_for_an_agent(route)).await.unwrap();
+            refused_for(route, for_an_agent, AGENTS);
+        }
+    }
+    let reading = "POST /v1/issues/list";
+    let read = peer.ask(asking_for_an_agent(reading)).await.unwrap();
+    assert!(
+        !refused_for_any(&read),
+        "its Agents read GitHub as its user does"
+    );
+
+    servers
+        .hold(&[SessionsRead, ForgeRead, ForgeWrite, AgentsRemote])
+        .await;
+    for (takes, routes) in ROUTES {
+        if takes != FORGE_WRITE {
+            continue;
+        }
+        for route in routes {
+            let for_an_agent = peer.ask(asking_for_an_agent(route)).await.unwrap();
+            assert!(!refused_for_any(&for_an_agent), "its Agents may {route}");
+        }
+    }
+    servers.shutdown().await;
+}
+
 #[tokio::test]
 async fn an_invite_grants_what_it_says_and_operating_where_it_says_nothing() {
     let servers = Granted::unpaired("grants-invite").await;

@@ -889,7 +889,14 @@ impl PullRequests {
         })
     }
 
-    async fn working_tree_status(&self, directory: &Path) -> Result<WorkingTreeStatus, Failure> {
+    /// A Worktree's status, and its branch's pull request where `reads_forge`:
+    /// where not, as for a Peer that may not read GitHub here, nothing of
+    /// GitHub is told and nothing asked of it (ADR-0114).
+    async fn working_tree_status(
+        &self,
+        directory: &Path,
+        reads_forge: bool,
+    ) -> Result<WorkingTreeStatus, Failure> {
         let (repository, checkout) = self.locate(directory).await?;
         let local = self
             .source_control
@@ -899,13 +906,17 @@ impl PullRequests {
         if let Some(checkout) = &checkout {
             self.branches.observe(&checkout.id);
         }
-        let pull_request = local.branch.as_ref().and_then(|branch| {
-            let key = BranchKey::new(&repository.id, branch);
-            if self.branches.is_due(&key) {
-                self.refresh_behind(directory.to_owned(), key.clone(), ReadAgain::Due);
-            }
-            self.branches.cached(&key)
-        });
+        let pull_request = local
+            .branch
+            .as_ref()
+            .filter(|_| reads_forge)
+            .and_then(|branch| {
+                let key = BranchKey::new(&repository.id, branch);
+                if self.branches.is_due(&key) {
+                    self.refresh_behind(directory.to_owned(), key.clone(), ReadAgain::Due);
+                }
+                self.branches.cached(&key)
+            });
         let target = async {
             match &local.branch {
                 Some(branch) => self.push_target(directory, Some(branch)).await,
@@ -1411,9 +1422,16 @@ async fn working_tree_status(State(state): State<AppState>, request: Request) ->
     if let Err(refused) = refuse_browsing(&state, &headers, &request.directory) {
         return refused;
     }
+    let reads_forge = match super::brokered::asking_peer(&state, &headers) {
+        Ok(peer) => peer.is_none_or(|peer| {
+            peer.grant
+                .allows(crate::protocol::PeerCapability::ForgeRead)
+        }),
+        Err(response) => return response,
+    };
     match state
         .pull_requests
-        .working_tree_status(&request.directory)
+        .working_tree_status(&request.directory, reads_forge)
         .await
     {
         Ok(status) => Json(status).into_response(),

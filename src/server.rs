@@ -1272,6 +1272,10 @@ pub struct RunningServer {
     /// where no route yet reaches one.
     #[cfg(test)]
     operations: SessionOperations,
+    /// What the Server knows of pull requests, which a test in the crate sets
+    /// as a read of the Forge would have left it.
+    #[cfg(test)]
+    pull_requests: pull_requests::PullRequests,
 }
 
 /// What a Workspace listing has read behind its answer (ADR 0052).
@@ -2815,6 +2819,8 @@ async fn started(
     );
     #[cfg(test)]
     let tested_operations = operations.clone();
+    #[cfg(test)]
+    let tested_pull_requests = pull_requests.clone();
     let updates = updates::UpdateService::new(
         timings.updates.clone(),
         updates::UpdateContext {
@@ -3141,6 +3147,8 @@ async fn started(
         task,
         #[cfg(test)]
         operations: tested_operations,
+        #[cfg(test)]
+        pull_requests: tested_pull_requests,
     })
 }
 
@@ -4247,7 +4255,12 @@ async fn session_catalog_events(
     let Some(shutdown) = state.shutdown.attach_lifecycle_stream() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    let reads = match reads_forge(&state, &headers) {
+        Ok(reads) => reads,
+        Err(response) => return response,
+    };
     let events = session_catalog_event_stream(
+        reads,
         state
             .sessions
             .subscribe_catalog(state.workspace_paths.clone()),
@@ -4276,6 +4289,8 @@ struct SessionCatalogEventStreamState {
     model_changes: watch::Receiver<u64>,
     pushed_models: ModelCatalog,
     operations: SessionOperations,
+    /// Whether its reader may be told what GitHub holds ([`reads_forge`]).
+    reads_forge: bool,
     workspace_changes: operations::WorkspaceListingChanges,
     /// The revision of the Workspace listing this stream last pushed, so a
     /// change that leaves the listing at it is not pushed again.
@@ -4295,6 +4310,7 @@ fn workspace_listing_event(listing: &WorkspaceListing) -> Event {
 /// Peer follows it too, through the Pairing, so all of it reaches a
 /// Remote's Clients alike.
 fn session_catalog_event_stream(
+    reads_forge: bool,
     feed: SessionCatalogFeed,
     skills: broadcast::Receiver<SkillCatalog>,
     models: ModelCatalogService,
@@ -4333,6 +4349,7 @@ fn session_catalog_event_stream(
         model_changes,
         pushed_models,
         operations,
+        reads_forge,
         workspace_changes,
         pushed_workspaces,
     };
@@ -4356,6 +4373,14 @@ fn session_catalog_event_stream(
                         return None;
                     }
                     state.delivered_revision = update.revision;
+                    let update = if state.reads_forge {
+                        update
+                    } else {
+                        crate::protocol::SessionCatalogUpdate {
+                            change: update.change.without_forge(),
+                            ..update
+                        }
+                    };
                     Event::default()
                         .event(SESSION_CATALOG_UPDATED_EVENT)
                         .id(update.revision.event_id())
@@ -4851,6 +4876,7 @@ async fn create_session(State(state): State<AppState>, request: Request) -> Resp
         Ok(peer) => peer,
         Err(response) => return response,
     };
+    let headers = request.headers().clone();
     let request =
         match decode_posture_command::<CreateSessionRequest>(&state, request, "Session creation")
             .await
@@ -4858,6 +4884,18 @@ async fn create_session(State(state): State<AppState>, request: Request) -> Resp
             Ok(request) => request,
             Err(response) => return response,
         };
+    // A Session begun from issues, or on a pull request, reads each of them
+    // with this Server's sign-in as it is made, which a Peer may only where it
+    // reads GitHub here (ADR-0114).
+    if (!request.linked_issues.is_empty() || !request.linked_pull_requests.is_empty())
+        && let Err(refused) = brokered::refuse_peer_lacking(
+            &state,
+            &headers,
+            crate::protocol::PeerCapability::ForgeRead,
+        )
+    {
+        return refused;
+    }
     match state
         .operations
         .begin_session(request, peer.as_deref())
@@ -6059,6 +6097,17 @@ async fn resolve_sidekick_workspace(State(state): State<AppState>, headers: Head
     Json(resolved).into_response()
 }
 
+/// Whether whoever `headers` are of may be told what GitHub holds: anyone but a
+/// Peer whose Grant withholds `forge:read`, which is told what Sessions link and
+/// nothing GitHub said of it (ADR-0114).
+#[allow(clippy::result_large_err)]
+fn reads_forge(state: &AppState, headers: &HeaderMap) -> std::result::Result<bool, Response> {
+    Ok(brokered::asking_peer(state, headers)?.is_none_or(|peer| {
+        peer.grant
+            .allows(crate::protocol::PeerCapability::ForgeRead)
+    }))
+}
+
 async fn list_sessions(
     State(state): State<AppState>,
     Query(query): Query<crate::protocol::ListSessionsQuery>,
@@ -6095,7 +6144,14 @@ async fn list_sessions(
             );
         }
     };
-    Json(state.sessions.list(workspace.as_ref())).into_response()
+    let listing = state.sessions.list(workspace.as_ref());
+    match reads_forge(&state, &headers) {
+        Ok(true) => Json(listing).into_response(),
+        Ok(false) => {
+            Json(crate::protocol::SessionListing(listing).without_forge().0).into_response()
+        }
+        Err(response) => response,
+    }
 }
 
 /// Every Workspace this Server knows, spelled in its own paths, as a
@@ -6147,8 +6203,13 @@ async fn read_session(
     if !is_authenticated(&headers, &state.descriptor.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    let reads = match reads_forge(&state, &headers) {
+        Ok(reads) => reads,
+        Err(response) => return response,
+    };
     match state.sessions.snapshot(session_id) {
-        Some(snapshot) => Json(snapshot).into_response(),
+        Some(snapshot) if reads => Json(snapshot).into_response(),
+        Some(snapshot) => Json(snapshot.without_forge()).into_response(),
         None => session_error_response(
             StatusCode::NOT_FOUND,
             SessionErrorCode::SessionNotFound,
@@ -6168,8 +6229,13 @@ async fn read_session_with_summary(
     if !is_authenticated(&headers, &state.descriptor.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    let reads = match reads_forge(&state, &headers) {
+        Ok(reads) => reads,
+        Err(response) => return response,
+    };
     match state.operations.session_here(session_id).await {
-        Ok(read) => Json(read).into_response(),
+        Ok(read) if reads => Json(read).into_response(),
+        Ok(read) => Json(read.without_forge()).into_response(),
         Err(operations::SessionReadRefusal::NotFound) => session_error_response(
             StatusCode::NOT_FOUND,
             SessionErrorCode::SessionNotFound,
@@ -6794,18 +6860,28 @@ async fn session_events(
     let Some(shutdown) = state.shutdown.attach_lifecycle_stream() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let Some(feed) = state.sessions.subscribe(session_id) else {
+    let reads = match reads_forge(&state, &headers) {
+        Ok(reads) => reads,
+        Err(response) => return response,
+    };
+    let Some(mut feed) = state.sessions.subscribe(session_id) else {
         return session_error_response(
             StatusCode::NOT_FOUND,
             SessionErrorCode::SessionNotFound,
             "Session does not exist on this server instance",
         );
     };
-
+    let told: fn(SessionUpdate) -> SessionUpdate = if reads {
+        std::convert::identity
+    } else {
+        feed.snapshot = feed.snapshot.without_forge();
+        SessionUpdate::without_forge
+    };
     Sse::new(session_event_stream(
         feed,
         shutdown,
         state.timings.sse_keepalive_interval,
+        told,
     ))
     .into_response()
 }
@@ -6814,6 +6890,7 @@ fn session_event_stream(
     feed: SessionFeed,
     shutdown: watch::Receiver<Option<ServerShutdown>>,
     keepalive_interval: Duration,
+    told: fn(SessionUpdate) -> SessionUpdate,
 ) -> impl futures_util::Stream<Item = std::result::Result<Event, std::convert::Infallible>> {
     let revision = feed.snapshot.revision;
     snapshot_first_event_stream(
@@ -6828,6 +6905,7 @@ fn session_event_stream(
                 update: SESSION_UPDATED_EVENT,
             },
             update_revision: |update| update.revision,
+            told,
         },
     )
 }
@@ -6873,6 +6951,7 @@ async fn subagent_tree_events(
                 update: SUBAGENT_TREE_UPDATED_EVENT,
             },
             update_revision: |update: &SubagentTreeUpdate| update.revision,
+            told: std::convert::identity,
         },
     ))
     .into_response()
@@ -6887,6 +6966,8 @@ struct RevisionedEventNames {
 struct RevisionedEventProtocol<Update, Revision> {
     event_names: RevisionedEventNames,
     update_revision: fn(&Update) -> Revision,
+    /// Each update as the reader is told of it.
+    told: fn(Update) -> Update,
 }
 
 trait StreamRevision: Copy {
@@ -6939,6 +7020,7 @@ where
 {
     let event_names = protocol.event_names;
     let update_revision = protocol.update_revision;
+    let told = protocol.told;
     let snapshot_event = Event::default()
         .event(event_names.snapshot)
         .id(snapshot_revision.event_id())
@@ -6974,7 +7056,7 @@ where
                         let event = Event::default()
                             .event(event_names.update)
                             .id(next_revision.event_id())
-                            .json_data(update)
+                            .json_data(told(update))
                             .expect("update payloads always serialize");
                         Some((
                             Ok::<_, std::convert::Infallible>(event),
@@ -8122,5 +8204,307 @@ mod tests {
             host: crate::protocol::wsl::WslHostState::Unsupported,
             distros: Vec::new(),
         }
+    }
+
+    /// A Peer that may not read GitHub here is told nothing GitHub holds, by
+    /// any way it asks (ADR-0114): it begins no Session from an issue or on a
+    /// pull request, which reads each with this Server's sign-in; and what a
+    /// Session links, or a Worktree's branch has, it is told without anything
+    /// read of GitHub, while one that may is told all of it.
+    #[tokio::test]
+    async fn a_peer_that_may_not_read_github_is_told_nothing_github_said() {
+        use crate::{
+            pairing::ForwardedPeer,
+            protocol::{
+                AgentSelection, ForgeKind, ModelId, PeerCapability, PeerGrant, PostureCeiling,
+                ProviderId, PullRequestChecksState, PullRequestLinkSource, PullRequestMergeability,
+                PullRequestRef, PullRequestReviewDecision, PullRequestSnapshot, PullRequestState,
+                SessionPullRequestLink, SessionSnapshot, SessionTimestamp,
+            },
+        };
+        use PeerCapability::{ForgeRead, SessionsOperate, SessionsRead};
+
+        let state_dir = tempfile::tempdir().expect("create state directory");
+        let data_dir = tempfile::tempdir().expect("create data directory");
+        let workspace = tempfile::tempdir().expect("create a Workspace");
+        let peer = |fingerprint: &str, capabilities: &[PeerCapability]| ForwardedPeer {
+            fingerprint: fingerprint.repeat(32),
+            name: fingerprint.to_owned(),
+            grant: PeerGrant::new(capabilities.iter().copied(), PostureCeiling::Unrestricted),
+        };
+        let blind = peer("ab", &[SessionsRead, SessionsOperate]);
+        let sighted = peer("cd", &[SessionsRead, SessionsOperate, ForgeRead]);
+        let config = ServerConfig::new(state_dir.path(), "forge-withheld")
+            .expect("configure server")
+            .with_data_dir(data_dir.path());
+        std::fs::create_dir_all(config.data_dir()).expect("create the Server's data directory");
+        let stored = |peer: &ForwardedPeer, key: u8| {
+            serde_json::json!({
+                "id": peer.fingerprint,
+                "public_key": [key],
+                "name": peer.name,
+                "capabilities": peer.grant.capabilities(),
+                "posture_ceiling": "unrestricted",
+            })
+        };
+        std::fs::write(
+            config.data_dir().join("peers.json"),
+            serde_json::json!([stored(&blind, 1), stored(&sighted, 2)]).to_string(),
+        )
+        .expect("write the Peers");
+        let server = start(
+            config,
+            ProviderRegistry::new(vec![Arc::new(NeverStarting("claude"))]),
+            ServerTimings {
+                shutdown_grace: Duration::from_millis(5),
+                ..ServerTimings::default()
+            },
+            Arc::new(crate::source_control::GitSourceControl::default()),
+            None,
+        )
+        .await
+        .expect("start the server");
+        let descriptor = server.descriptor().clone();
+        let http = crate::runtime::loopback_http_client();
+        let vouched = |peer: &ForwardedPeer| {
+            let mut vouched = HeaderMap::new();
+            server.serving.vouch_for(peer, &mut vouched);
+            vouched
+        };
+        let begin = |links: serde_json::Value| {
+            let mut begun = serde_json::json!({
+                "agent_selection": AgentSelection {
+                    provider: ProviderId::new("claude"),
+                    model: ModelId::new("any"),
+                    options: Vec::new(),
+                },
+                "execution_directory": { "path": workspace.path() },
+                "prompt": {
+                    "id": crate::protocol::PromptId::new(),
+                    "text": "Look around.",
+                    "skill_invocations": [],
+                    "attachments": [],
+                },
+            });
+            begun
+                .as_object_mut()
+                .unwrap()
+                .extend(links.as_object().unwrap().clone());
+            begun
+        };
+        let pull_request = PullRequestRef {
+            forge: ForgeKind::GitHub,
+            host: "github.com".into(),
+            repository: "acme/widget".into(),
+            number: 7,
+        };
+
+        for links in [
+            serde_json::json!({ "linked_issues": [{
+                "issue": {
+                    "tracker": "github", "host": "github.com", "scope": "acme/widget",
+                    "key": "8",
+                },
+            }] }),
+            serde_json::json!({ "linked_pull_requests": [{
+                "pull_request": pull_request,
+                "source": "checkout",
+                "linked_at": 1,
+            }] }),
+        ] {
+            let refused = http
+                .post(format!("{}/v1/sessions", descriptor.base_url))
+                .bearer_auth(&descriptor.token)
+                .headers(vouched(&blind))
+                .json(&begin(links.clone()))
+                .send()
+                .await
+                .expect("ask as the Serving listener carries it");
+            assert_eq!(refused.status(), StatusCode::FORBIDDEN, "{links}");
+            let refused: SessionError = refused.json().await.expect("decode the refusal");
+            assert_eq!(refused.required_capability, Some(ForgeRead), "{links}");
+        }
+
+        // A Session of the user's here, linking a pull request read of GitHub
+        // and an issue its tracker titled.
+        let begun = http
+            .post(format!("{}/v1/sessions", descriptor.base_url))
+            .bearer_auth(&descriptor.token)
+            .json(&begin(serde_json::json!({})))
+            .send()
+            .await
+            .expect("begin as the user");
+        assert_eq!(begun.status(), StatusCode::CREATED);
+        let session_id = begun
+            .json::<SessionSnapshot>()
+            .await
+            .expect("decode the Session")
+            .session
+            .id;
+        // Each following the catalog as the link lands.
+        let follow = |peer: &ForwardedPeer| {
+            http.get(format!("{}/v1/session-events", descriptor.base_url))
+                .bearer_auth(&descriptor.token)
+                .headers(vouched(peer))
+                .send()
+        };
+        let mut blind_follows = follow(&blind).await.expect("follow the catalog");
+        let mut sighted_follows = follow(&sighted).await.expect("follow the catalog");
+        let sessions = server.operations().sessions();
+        sessions
+            .link_pull_request(
+                session_id,
+                SessionPullRequestLink {
+                    pull_request: pull_request.clone(),
+                    url: Some(pull_request.page()),
+                    source: PullRequestLinkSource::Manual,
+                    linked_at: SessionTimestamp(1),
+                    snapshot: Some(PullRequestSnapshot {
+                        state: PullRequestState::Open,
+                        is_draft: false,
+                        title: "Rotate the vault key".to_owned(),
+                        head_branch: "fix".to_owned(),
+                        base_branch: "main".to_owned(),
+                        author: Some("octocat".to_owned()),
+                        checks_state: PullRequestChecksState::Failure,
+                        review_decision: PullRequestReviewDecision::None,
+                        mergeability: PullRequestMergeability::Mergeable,
+                        additions: 1,
+                        deletions: 1,
+                        changed_files: 1,
+                        updated_at: SessionTimestamp(1),
+                        synced_at: SessionTimestamp(1),
+                    }),
+                    watch: None,
+                },
+            )
+            .expect("link the pull request");
+
+        async fn told_of_the_link(follows: &mut reqwest::Response) -> String {
+            let mut told = String::new();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !told.contains("linked_pull_requests_changed") {
+                    let chunk = follows
+                        .chunk()
+                        .await
+                        .expect("the catalog goes on")
+                        .expect("the catalog goes on");
+                    told.push_str(&String::from_utf8_lossy(&chunk));
+                }
+                // The rest of that event.
+                while !told.ends_with("\n\n") {
+                    let chunk = follows.chunk().await.unwrap().unwrap();
+                    told.push_str(&String::from_utf8_lossy(&chunk));
+                }
+            })
+            .await
+            .expect("the link is told in time");
+            told
+        }
+        let blind_told = told_of_the_link(&mut blind_follows).await;
+        assert!(blind_told.contains("acme/widget"), "{blind_told}");
+        assert!(!blind_told.contains("Rotate the vault key"), "{blind_told}");
+        let sighted_told = told_of_the_link(&mut sighted_follows).await;
+        assert!(
+            sighted_told.contains("Rotate the vault key"),
+            "{sighted_told}"
+        );
+
+        let read = |peer: ForwardedPeer, path: String| {
+            let http = http.clone();
+            let base = descriptor.base_url.clone();
+            let token = descriptor.token.clone();
+            let headers = vouched(&peer);
+            async move {
+                http.get(format!("{base}{path}"))
+                    .bearer_auth(token)
+                    .headers(headers)
+                    .send()
+                    .await
+                    .expect("read as the Serving listener carries it")
+                    .text()
+                    .await
+                    .expect("read the answer")
+            }
+        };
+        // A Worktree's branch, whose pull request a read of GitHub left known.
+        let git = |arguments: &[&str]| {
+            let ran = std::process::Command::new("git")
+                .args(["-c", "commit.gpgsign=false"])
+                .args(arguments)
+                .current_dir(workspace.path())
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .output()
+                .expect("run git");
+            assert!(ran.status.success(), "{ran:?}");
+        };
+        git(&["init", "--quiet", "--initial-branch=fix"]);
+        git(&["commit", "--quiet", "--allow-empty", "-m", "first"]);
+        let status_of = |peer: Option<ForwardedPeer>| {
+            let http = http.clone();
+            let base = descriptor.base_url.clone();
+            let token = descriptor.token.clone();
+            let headers = peer.as_ref().map(vouched).unwrap_or_default();
+            let directory = workspace.path().to_owned();
+            async move {
+                let answer = http
+                    .post(format!("{base}/v1/git/working-tree-status"))
+                    .bearer_auth(token)
+                    .headers(headers)
+                    .json(&serde_json::json!({ "directory": directory }))
+                    .send()
+                    .await
+                    .expect("ask the Worktree's status");
+                assert_eq!(answer.status(), StatusCode::OK);
+                answer
+                    .json::<crate::protocol::WorkingTreeStatus>()
+                    .await
+                    .expect("decode the status")
+            }
+        };
+        let standing = status_of(None).await;
+        let key = crate::forge::branch_status::BranchKey::new(&standing.repository_id, "fix");
+        let snapshot = sessions.snapshot(session_id).unwrap().linked_pull_requests[0]
+            .snapshot
+            .clone()
+            .unwrap();
+        server.pull_requests.branches.record_read(
+            &key,
+            Some(crate::protocol::BranchPullRequest {
+                pull_request: pull_request.clone(),
+                url: pull_request.page(),
+                head_sha: "0".repeat(40),
+                snapshot,
+            }),
+        );
+        assert!(
+            status_of(Some(sighted.clone()))
+                .await
+                .pull_request
+                .is_some()
+        );
+        let blind_status = status_of(Some(blind.clone())).await;
+        assert!(blind_status.pull_request.is_none(), "{blind_status:?}");
+        assert!(!blind_status.shipped_by_merged_pr);
+
+        for path in [
+            format!("/v1/sessions/{session_id}"),
+            format!("/v1/sessions/{session_id}/with-summary"),
+            "/v1/sessions".to_owned(),
+        ] {
+            let told = read(blind.clone(), path.clone()).await;
+            assert!(
+                told.contains("acme/widget"),
+                "the link stands: {path}: {told}"
+            );
+            assert!(!told.contains("Rotate the vault key"), "{path}: {told}");
+            assert!(!told.contains("octocat"), "{path}: {told}");
+            let told = read(sighted.clone(), path.clone()).await;
+            assert!(told.contains("Rotate the vault key"), "{path}: {told}");
+        }
+        server.shutdown().await.expect("stop the server");
     }
 }

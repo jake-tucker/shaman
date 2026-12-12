@@ -513,8 +513,49 @@ impl SessionStore {
         }
     }
 
+    /// Ends the Watches of every Session whose work may read GitHub no longer,
+    /// a Peer whose work it is having lost `forge:read` or been removed, and
+    /// tells the user so in it (ADR-0114). Until it is ended, no such Watch is
+    /// read ([`Self::watched_pull_requests`]).
+    pub(crate) fn end_unreadable_pull_request_watches(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned");
+        let unreadable = state
+            .sessions
+            .iter()
+            .filter(|(_, record)| record.watches_pull_requests())
+            .map(|(session_id, record)| {
+                let watched = record
+                    .pull_request_watches
+                    .iter()
+                    .filter(|held| held.active.is_some())
+                    .map(|held| {
+                        format!(
+                            "{}#{}",
+                            held.pull_request.repository, held.pull_request.number
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                (*session_id, watched)
+            })
+            .filter(|(session_id, _)| !state.peers_read(*session_id))
+            .collect::<Vec<_>>();
+        for (session_id, watched) in unreadable {
+            state.end_pull_request_watches(&self.storage, session_id);
+            let notice = format!(
+                "Shaman stopped watching {}: this is work for a device paired with this server, \
+                 which may no longer read GitHub here.",
+                watched.join(" and ")
+            );
+            self.tell_under_lock(&mut state, session_id, notice);
+        }
+    }
+
     /// Every Watch following a pull request now, whether or not its Session's
-    /// history is held.
+    /// history is held: but for one of work that may read GitHub no longer,
+    /// which is read no more.
     pub(crate) fn watched_pull_requests(&self) -> Vec<WatchedTarget> {
         let state = self
             .state
@@ -523,6 +564,7 @@ impl SessionStore {
         let mut targets = state
             .sessions
             .iter()
+            .filter(|(session_id, _)| state.peers_read(**session_id))
             .flat_map(|(session_id, record)| {
                 record.pull_request_watches.iter().filter_map(|held| {
                     let snapshot = record

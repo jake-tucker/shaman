@@ -281,7 +281,7 @@ impl SessionStore {
             subagent: session.is_subagent(),
             read_only: state.tree_is_read_only(session_id),
             held_to: state.held_by_peers(session_id),
-            peers_read: state.peers_allow_over(session_id, PeerCapability::ForgeRead),
+            peers_read: state.peers_read(session_id),
             peers_write: state.peers_allow_over(session_id, PeerCapability::ForgeWrite),
             writes: state.writes_allowed_above(session_id),
             pinned: state.pinned_above(session_id),
@@ -367,9 +367,21 @@ impl SessionStore {
         }
     }
 
+    /// What waits for `session_id`'s next Turn to be told in, for a test.
+    #[cfg(test)]
+    pub(crate) fn notices_owed(&self, session_id: SessionId) -> Vec<String> {
+        self.state
+            .lock()
+            .expect("Session store lock is not poisoned")
+            .remote_notices
+            .get(&session_id)
+            .map(|notices| notices.owed.clone())
+            .unwrap_or_default()
+    }
+
     /// Adds `notice` to the Turn `session_id` is at work in, or leaves it for
     /// the next, unless it was told it before.
-    fn tell_under_lock(
+    pub(super) fn tell_under_lock(
         &self,
         state: &mut SessionStoreState,
         session_id: SessionId,
@@ -521,6 +533,18 @@ impl SessionStoreState {
             .filter(|ceiling| !ceiling.is_unrestricted())
     }
 
+    /// Whether the tree of `session_id` may read GitHub: every Peer whose work
+    /// it is here lets it, and where its head is a Peer's Subagent, that
+    /// Peer's own Server said all above it may (ADR-0114).
+    pub(super) fn peers_read(&self, session_id: SessionId) -> bool {
+        let above = self.head_of(session_id).is_some_and(|(_, head)| {
+            head.remote_parent
+                .as_ref()
+                .is_none_or(|parent| parent.forge.reads)
+        });
+        above && self.peers_allow_over(session_id, PeerCapability::ForgeRead)
+    }
+
     /// What the Servers above this one let the tree of `session_id` change.
     fn writes_allowed_above(&self, session_id: SessionId) -> BrokerForgeWrites {
         match self.head_of(session_id) {
@@ -593,6 +617,7 @@ impl SessionStoreState {
             read_only: self.tree_is_read_only(spawner)
                 || self.held_by_peers(spawner).is_some()
                 || !self.peers_allow_over(spawner, PeerCapability::ForgeWrite),
+            reads: self.peers_read(spawner),
             writes: forge_writes.stricter(self.writes_allowed_above(spawner)),
             repositories,
         }

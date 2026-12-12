@@ -1,0 +1,214 @@
+//! What a reader that may not read GitHub here is told of what a Session links
+//! and of a branch's pull request (ADR-0114): which issues and pull requests
+//! a Session links, as it links them, and nothing GitHub said of any of them —
+//! no title, state, check, nor whether a branch has a pull request.
+
+use crate::{
+    SessionCatalogChange, SessionChange, SessionIssueLink, SessionPullRequestLink, SessionSnapshot,
+    SessionSummary, SessionUpdate,
+};
+
+impl SessionPullRequestLink {
+    /// The link as such a reader is told of it: which pull request, its page,
+    /// who linked it and when, and whether it is watched, and nothing read of
+    /// it.
+    #[must_use]
+    pub fn without_forge(mut self) -> Self {
+        self.snapshot = None;
+        if let Some(watch) = &mut self.watch {
+            watch.checks_pending = None;
+            watch.last_checked_at = None;
+        }
+        self
+    }
+}
+
+impl SessionIssueLink {
+    /// The link as such a reader is told of it: which issue, by its key in
+    /// place of the title its tracker gave it.
+    #[must_use]
+    pub fn without_forge(mut self) -> Self {
+        self.title.clone_from(&self.display_key);
+        self
+    }
+}
+
+fn links_without_forge(
+    issues: &mut Vec<SessionIssueLink>,
+    pull_requests: &mut Vec<SessionPullRequestLink>,
+) {
+    *issues = std::mem::take(issues)
+        .into_iter()
+        .map(SessionIssueLink::without_forge)
+        .collect();
+    *pull_requests = std::mem::take(pull_requests)
+        .into_iter()
+        .map(SessionPullRequestLink::without_forge)
+        .collect();
+}
+
+impl SessionSummary {
+    /// The summary as such a reader is told of it.
+    #[must_use]
+    pub fn without_forge(mut self) -> Self {
+        links_without_forge(&mut self.linked_issues, &mut self.linked_pull_requests);
+        self
+    }
+}
+
+impl SessionSnapshot {
+    /// The Session as such a reader is told of it.
+    #[must_use]
+    pub fn without_forge(mut self) -> Self {
+        links_without_forge(&mut self.linked_issues, &mut self.linked_pull_requests);
+        self
+    }
+}
+
+impl SessionUpdate {
+    /// The update as such a reader is told of it.
+    #[must_use]
+    pub fn without_forge(mut self) -> Self {
+        self.changes = self
+            .changes
+            .into_iter()
+            .map(SessionChange::without_forge)
+            .collect();
+        self
+    }
+}
+
+impl SessionChange {
+    /// The change as such a reader is told of it.
+    #[must_use]
+    pub fn without_forge(self) -> Self {
+        match self {
+            Self::LinkedIssuesChanged { linked_issues } => Self::LinkedIssuesChanged {
+                linked_issues: linked_issues
+                    .into_iter()
+                    .map(SessionIssueLink::without_forge)
+                    .collect(),
+            },
+            Self::LinkedPullRequestsChanged {
+                linked_pull_requests,
+            } => Self::LinkedPullRequestsChanged {
+                linked_pull_requests: linked_pull_requests
+                    .into_iter()
+                    .map(SessionPullRequestLink::without_forge)
+                    .collect(),
+            },
+            change => change,
+        }
+    }
+}
+
+impl SessionCatalogChange {
+    /// The change as such a reader is told of it. Which pull request a branch
+    /// has is GitHub's to say alone, so that change is passed over, as one of
+    /// a kind the reader does not know is, keeping the catalog's revisions in
+    /// step.
+    #[must_use]
+    pub fn without_forge(self) -> Self {
+        match self {
+            Self::BranchPullRequestChanged { .. } => Self::Unknown,
+            Self::LinkedIssuesChanged {
+                session_id,
+                linked_issues,
+            } => Self::LinkedIssuesChanged {
+                session_id,
+                linked_issues: linked_issues
+                    .into_iter()
+                    .map(SessionIssueLink::without_forge)
+                    .collect(),
+            },
+            Self::LinkedPullRequestsChanged {
+                session_id,
+                linked_pull_requests,
+            } => Self::LinkedPullRequestsChanged {
+                session_id,
+                linked_pull_requests: linked_pull_requests
+                    .into_iter()
+                    .map(SessionPullRequestLink::without_forge)
+                    .collect(),
+            },
+            change => change,
+        }
+    }
+}
+
+impl crate::SessionListing {
+    /// The listing as such a reader is told of it.
+    #[must_use]
+    pub fn without_forge(self) -> Self {
+        Self(
+            self.0
+                .into_iter()
+                .map(|item| match item {
+                    crate::SessionListItem::Readable(summary) => {
+                        crate::SessionListItem::Readable(Box::new(summary.without_forge()))
+                    }
+                    unreadable => unreadable,
+                })
+                .collect(),
+        )
+    }
+}
+
+impl crate::SnapshotWithSummary {
+    /// The Session and its summary as such a reader is told of them.
+    #[must_use]
+    pub fn without_forge(self) -> Self {
+        Self {
+            snapshot: self.snapshot.without_forge(),
+            summary: self.summary.without_forge(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        BranchPullRequestStatus, IssueLinkSource, IssueRef, IssueTrackerKind, RepositoryId,
+        SessionCatalogChange, SessionId, SessionIssueLink, SessionTimestamp,
+    };
+
+    /// Which pull request a branch has is passed over, keeping the catalog's
+    /// revisions in step, and an issue is told by its key alone.
+    #[test]
+    fn a_reader_that_may_not_read_github_is_told_links_and_nothing_github_said() {
+        let branch = SessionCatalogChange::BranchPullRequestChanged {
+            status: BranchPullRequestStatus {
+                repository_id: RepositoryId("r".into()),
+                branch: "fix".into(),
+                pull_request: None,
+                checked_at: SessionTimestamp(1),
+                problem: None,
+            },
+        };
+        assert_eq!(branch.without_forge(), SessionCatalogChange::Unknown);
+        let issue = SessionIssueLink {
+            issue: IssueRef {
+                tracker: IssueTrackerKind::GitHub,
+                host: "github.com".into(),
+                site: String::new(),
+                scope: "acme/widget".into(),
+                key: "8".into(),
+                connection_id: None,
+            },
+            display_key: "acme/widget#8".into(),
+            title: "Rotate the vault key".into(),
+            url: "https://github.com/acme/widget/issues/8".into(),
+            source: IssueLinkSource::Manual,
+            linked_at: SessionTimestamp(1),
+        };
+        let told = SessionCatalogChange::LinkedIssuesChanged {
+            session_id: SessionId::new(),
+            linked_issues: vec![issue],
+        }
+        .without_forge();
+        let SessionCatalogChange::LinkedIssuesChanged { linked_issues, .. } = told else {
+            panic!("the change stands");
+        };
+        assert_eq!(linked_issues[0].title, "acme/widget#8");
+    }
+}

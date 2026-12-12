@@ -209,7 +209,11 @@ impl Fixture {
                         ancestor_depth: 1,
                         origin_max_depth: 4,
                         origin_max_concurrent: 1_000,
-                        forge: Box::default(),
+                        // Its spawner's own Server lets it read GitHub, and change nothing.
+                        forge: Box::new(SpawnerForgeReach {
+                            reads: true,
+                            ..SpawnerForgeReach::default()
+                        }),
                     },
                     selection: selection(provider),
                     name: "Researcher".to_owned(),
@@ -1523,6 +1527,18 @@ async fn work_a_peer_set_going_reaches_github_only_as_far_as_the_peer_may() {
     for session_id in [peers, heard] {
         assert_eq!(reaches(session_id), (false, false));
     }
+    // What it delegates to a Remote reads nothing of GitHub there either.
+    let delegates_reads = |session_id| {
+        fixture
+            .store
+            .state
+            .lock()
+            .unwrap()
+            .forge_reach_beneath(session_id, crate::protocol::BrokerForgeWrites::Full)
+            .reads
+    };
+    assert!(!delegates_reads(heard));
+    assert!(delegates_reads(own));
     assert_eq!(reaches(own), (true, true), "no Peer's words are in it");
 
     // Another Peer heard that may less holds the work to what it may.
@@ -1531,5 +1547,89 @@ async fn work_a_peer_set_going_reaches_github_only_as_far_as_the_peer_may() {
     fixture.store.note_heard(heard, "another peer");
     assert_eq!(reaches(heard), (true, false));
     assert_eq!(reaches(peers), (true, true));
+    fixture.close().await;
+}
+
+/// A Subagent a Peer spawned here reads GitHub only where the Peer's own Server
+/// said every Session above it may (ADR-0114).
+#[tokio::test]
+async fn a_peers_subagent_reads_github_only_where_its_spawners_server_said_it_may() {
+    let fixture = Fixture::holding(PostureCeiling::Unrestricted).await;
+    let peers = fixture.peers_subagent("claude", claude(BypassPermissions));
+    assert!(fixture.store.forge_stand(peers).unwrap().peers_read);
+    fixture
+        .store
+        .adopt_remote_parent_posture(
+            peers,
+            None,
+            SpawnerForgeReach {
+                reads: false,
+                ..SpawnerForgeReach::default()
+            },
+        )
+        .expect("it is the Peer's");
+    assert!(!fixture.store.forge_stand(peers).unwrap().peers_read);
+    fixture.close().await;
+}
+
+/// A Watch of work a Peer's words are in is read no more once the Peer may
+/// read GitHub here no longer, and is ended saying so in its Session
+/// (ADR-0114).
+#[tokio::test]
+async fn a_watch_of_a_peers_work_ends_as_the_peer_may_read_github_no_longer() {
+    use crate::protocol::{
+        ForgeKind, PullRequestLinkSource, PullRequestRef, SessionPullRequestLink, SessionTimestamp,
+    };
+    use PeerCapability::{ForgeRead, SessionsOperate, SessionsRead};
+
+    let fixture = Fixture::holding(PostureCeiling::Unrestricted).await;
+    let heard = begun_by(&fixture, Some(PEER), AcceptEdits);
+    let link = SessionPullRequestLink {
+        pull_request: PullRequestRef {
+            forge: ForgeKind::GitHub,
+            host: "github.com".into(),
+            repository: "acme/widget".into(),
+            number: 7,
+        },
+        url: None,
+        source: PullRequestLinkSource::Manual,
+        linked_at: SessionTimestamp(0),
+        snapshot: None,
+        watch: None,
+    };
+    fixture
+        .store
+        .watch_pull_request(heard, link, None, false, Some(PEER))
+        .expect("watched for the Peer");
+    assert_eq!(fixture.store.watched_pull_requests().len(), 1);
+
+    fixture
+        .ceilings
+        .hold(PEER, &[SessionsRead, SessionsOperate]);
+    assert!(
+        fixture.store.watched_pull_requests().is_empty(),
+        "nothing is read of it from then on"
+    );
+    fixture.store.end_unreadable_pull_request_watches();
+    let snapshot = fixture.store.snapshot(heard).unwrap();
+    assert!(
+        snapshot.linked_pull_requests[0].watch.is_none(),
+        "it is ended"
+    );
+    let told = format!(
+        "{:?} {:?}",
+        snapshot.turns,
+        fixture.store.notices_owed(heard)
+    );
+    assert!(
+        told.contains("Shaman stopped watching acme/widget#7"),
+        "the Session is told, at work or as it next is: {told}"
+    );
+
+    // Given reading back, nothing is watched until somebody asks again.
+    fixture
+        .ceilings
+        .hold(PEER, &[SessionsRead, SessionsOperate, ForgeRead]);
+    assert!(fixture.store.watched_pull_requests().is_empty());
     fixture.close().await;
 }

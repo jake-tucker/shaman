@@ -57,13 +57,18 @@ pub struct InheritedApprovalPosture {
 ///
 /// Said whole or not at all. A side older than it says nothing of it, which
 /// reads as the least there is, part by part: nothing may be changed, and no
-/// repository is one the tree may change.
+/// repository is one the tree may change. Reading works as it did.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SpawnerForgeReach {
     /// Whether any of them may change nothing, by its posture.
     #[serde(default = "withheld")]
     pub read_only: bool,
+    /// Whether every one of them may read GitHub: none may that is work for
+    /// a Peer its own Server lets read nothing of GitHub (ADR-0114). Said
+    /// only where it is not so.
+    #[serde(default = "readable", skip_serializing_if = "is_readable")]
+    pub reads: bool,
     /// What `broker.forgeWrites` holds them to, the strictest of every Server
     /// above.
     #[serde(default = "least_writes")]
@@ -78,6 +83,15 @@ const fn withheld() -> bool {
     true
 }
 
+const fn readable() -> bool {
+    true
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_readable(reads: &bool) -> bool {
+    *reads
+}
+
 const fn least_writes() -> crate::BrokerForgeWrites {
     crate::BrokerForgeWrites::ReadOnly
 }
@@ -86,6 +100,7 @@ impl Default for SpawnerForgeReach {
     fn default() -> Self {
         Self {
             read_only: withheld(),
+            reads: readable(),
             writes: least_writes(),
             repositories: Vec::new(),
         }

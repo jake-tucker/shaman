@@ -34,6 +34,19 @@ impl PeerAccess {
         }
     }
 
+    /// Whether asking it changes anything here or on GitHub: what an Agent on
+    /// the Peer may ask only where the Peer's Agents may act (ADR-0112,
+    /// ADR-0114).
+    pub(super) fn changes(self) -> bool {
+        [
+            PeerCapability::SessionsOperate,
+            PeerCapability::ForgeWrite,
+            PeerCapability::AgentsRemote,
+        ]
+        .into_iter()
+        .any(|capability| self.takes(capability))
+    }
+
     /// Whether it takes `capability`, among whatever else it takes.
     pub(super) fn takes(self, capability: PeerCapability) -> bool {
         self.capabilities().contains(&capability)
