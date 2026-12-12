@@ -337,6 +337,11 @@ codegen-units = 1
 [profile.dev]
 debug = "line-tables-only"
 
+# A focused integration build uses heck only at build time. Match the full suite's debug
+# setting so switching targets can reuse the proc macros and Shaman itself.
+[profile.test.package.heck]
+debug = "line-tables-only"
+
 # An executable without an embedded build identity is identified by hashing all of it, as a test binary that does not
 # embed one and the build identity tests' fixtures are. Unoptimized, that costs seconds per Server start wherever
 # BLAKE3 has no assembly to fall back on (aarch64).
