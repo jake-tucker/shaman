@@ -6,7 +6,9 @@ use crate::session_integration::{
     failing_provider_support::spawn_with_failing_provider,
     provider_support::ControlledProvider,
     server_support::{next_catalog_change_matching, next_derived_title, open_catalog_stream},
-    support::{hosted_model, hosted_selection, receive_managed_client_initial_state},
+    support::{
+        hosted_model, hosted_selection, read_session_until, receive_managed_client_initial_state,
+    },
 };
 use crate::support::PROGRESS_DEADLINE;
 use serde_json::json;
@@ -15,7 +17,7 @@ use shaman::{
     protocol::{
         CreateSessionRequest, InitialPrompt, PromptId, ProviderId, SessionCatalogChange,
         SessionChange, SessionError, SessionErrorCode, SessionId, SessionTitleChanged,
-        SetSessionIconRequest,
+        SetSessionIconRequest, TurnStatus,
     },
     server::ServerConfig,
 };
@@ -219,14 +221,21 @@ async fn choosing_an_unknown_icon_is_refused_and_changes_nothing() {
         .await
         .expect("create Session");
     let session_id = created.session.id;
-    // Read once more before acting, rather than trusting creation's own
-    // revision to still be current: nothing about this Session's setup
-    // guarantees no other commit lands between creation and the refusal
-    // this test provokes.
-    let before = client
-        .read_session(session_id)
-        .await
-        .expect("read Session before the refusal");
+    // The failing provider commits its startup failure asynchronously. Let
+    // that revision land before measuring the effect of the refused icon.
+    let before = read_session_until(
+        &crate::support::loopback_client(),
+        server.descriptor(),
+        session_id,
+        "the initial turn fails",
+        |session| {
+            session
+                .turns
+                .first()
+                .is_some_and(|turn| turn.status == TurnStatus::Failed)
+        },
+    )
+    .await;
 
     let response = set_icon_response(server.descriptor(), session_id, "md-not-a-glyph").await;
     assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
