@@ -5876,7 +5876,7 @@ dependencies = [
 
 [[package]]
 name = "shaman"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "anyhow",
  "arboard",
@@ -6044,7 +6044,7 @@ dependencies = [
 
 [[package]]
 name = "shaman-desktop"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "anyhow",
  "axum",
