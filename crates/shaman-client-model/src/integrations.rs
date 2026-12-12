@@ -319,6 +319,17 @@ impl HostStanding {
     }
 }
 
+/// What this machine's own credential store is called where people meet it,
+/// as a badge names the store a saved token is kept in. Integrations are
+/// administered of this machine's Server alone, so the Client's platform is
+/// the Server's.
+#[cfg(target_os = "macos")]
+pub const CREDENTIAL_STORE: &str = "Keychain";
+#[cfg(target_os = "windows")]
+pub const CREDENTIAL_STORE: &str = "Credential Manager";
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub const CREDENTIAL_STORE: &str = "Keyring";
+
 /// Where the sign-in a host is reached with came from, as its badge says.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AuthBadge {
@@ -335,7 +346,7 @@ impl AuthBadge {
     pub fn label(&self) -> String {
         match self {
             Self::SettingsToken(Some(ForgeStorageTier::Keychain)) => {
-                "Settings token (Keychain)".into()
+                format!("Settings token ({CREDENTIAL_STORE})")
             }
             Self::SettingsToken(Some(ForgeStorageTier::PrivateFile)) => {
                 "Settings token (Private file)".into()
