@@ -201,6 +201,8 @@ fn newer(kept: &mut serde_json::Value) {
                     "sessions:operate",
                     "filesystem:read",
                     "usage:read",
+                    "forge:read",
+                    "forge:write",
                     "terminal:open",
                 ]);
             }

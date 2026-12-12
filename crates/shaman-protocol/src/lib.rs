@@ -102,6 +102,11 @@ pub const PROTOCOL_VERSION: u32 = 145;
 /// what it would list in their place.
 pub const ISSUE_MENTIONS_AND_SORT_SINCE: u32 = 145;
 
+/// The first protocol version whose Grants hold `forge:read` and
+/// `forge:write`: a Server speaking an older one serves nothing of GitHub, and
+/// what it grants is read by [`StatedGrant::grant_spoken_at`].
+pub const FORGE_CAPABILITIES_SINCE: u32 = 145;
+
 /// The oldest protocol version this build still speaks with across a
 /// Pairing: a Peer or a Serving Server stating one at or above it is
 /// accepted, and one stating less is refused as behind (ADR-0078). Raising

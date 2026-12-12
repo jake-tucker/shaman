@@ -32,8 +32,9 @@ use serde::{Deserialize, Serialize};
 use crate::forge::hygiene::clean_line;
 use crate::protocol::{
     AcpPermissions, Activity, ActivityId, ApprovalPosture, BrokerForgeWrites, ClaudePermissionMode,
-    CodexSandboxMode, CopilotPermissions, ModelOptionValue, PinnedForgeRepository, PostureCeiling,
-    Session, SessionChange, SessionId, SpawnerForgeReach, TurnId, Workspace, WorkspaceId,
+    CodexSandboxMode, CopilotPermissions, ModelOptionValue, PeerCapability, PinnedForgeRepository,
+    PostureCeiling, Session, SessionChange, SessionId, SpawnerForgeReach, TurnId, Workspace,
+    WorkspaceId,
 };
 
 use super::{SessionStore, SessionStoreState, projection::active_turn_id};
@@ -187,6 +188,10 @@ pub(crate) struct ForgeStand {
     /// hold it to, where any do (ADR-0107): its Agent then changes nothing on
     /// a Forge, which no Agent short of unrestricted does unasked.
     pub(crate) held_to: Option<PostureCeiling>,
+    /// Whether the Peers whose work it is, where any are, let it read GitHub
+    /// here, and change it (ADR-0114).
+    pub(crate) peers_read: bool,
+    pub(crate) peers_write: bool,
     /// What the Servers above this one hold it to, beside this one's Setting.
     pub(crate) writes: BrokerForgeWrites,
     /// The remotes it was pinned to.
@@ -276,6 +281,8 @@ impl SessionStore {
             subagent: session.is_subagent(),
             read_only: state.tree_is_read_only(session_id),
             held_to: state.held_by_peers(session_id),
+            peers_read: state.peers_allow_over(session_id, PeerCapability::ForgeRead),
+            peers_write: state.peers_allow_over(session_id, PeerCapability::ForgeWrite),
             writes: state.writes_allowed_above(session_id),
             pinned: state.pinned_above(session_id),
             unrestricted: session
@@ -583,7 +590,9 @@ impl SessionStoreState {
         SpawnerForgeReach {
             // Work a Peer holds to a ceiling changes nothing wherever it is
             // delegated.
-            read_only: self.tree_is_read_only(spawner) || self.held_by_peers(spawner).is_some(),
+            read_only: self.tree_is_read_only(spawner)
+                || self.held_by_peers(spawner).is_some()
+                || !self.peers_allow_over(spawner, PeerCapability::ForgeWrite),
             writes: forge_writes.stricter(self.writes_allowed_above(spawner)),
             repositories,
         }

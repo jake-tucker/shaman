@@ -276,12 +276,24 @@ async fn issue_templates(State(state): State<AppState>, request: Request) -> Res
 /// Files an issue, linking it to the Session named, as created from it.
 async fn create_issue(State(state): State<AppState>, request: Request) -> Response {
     let issues = trackers(&state, request.headers());
+    let headers = request.headers().clone();
     let request =
         match decode_session_command::<CreateIssueRequest>(&state, request, "Issue creation").await
         {
             Ok(request) => request,
             Err(response) => return response,
         };
+    // Linking what is filed to a Session works with that Session, which a
+    // Peer may only where it operates Sessions (ADR-0114).
+    if request.session_id.is_some()
+        && let Err(refused) = super::brokered::refuse_peer_lacking(
+            &state,
+            &headers,
+            crate::protocol::PeerCapability::SessionsOperate,
+        )
+    {
+        return refused;
+    }
     if let Some(session_id) = request.session_id
         && let Err(refusal) = state.sessions.may_link_issues(session_id)
     {

@@ -19,14 +19,39 @@ pub(super) enum PeerAccess {
     /// Nothing: any enrolled Peer may, one that is paused among them.
     Enrolled,
     Requires(PeerCapability),
+    /// Both: a route acting on a Session through what GitHub holds takes the
+    /// Session's Capability and GitHub's (ADR-0114).
+    RequiresBoth(PeerCapability, PeerCapability),
+}
+
+impl PeerAccess {
+    /// The Capabilities it takes, in the order a lack of them is named.
+    pub(super) fn capabilities(self) -> Vec<PeerCapability> {
+        match self {
+            Self::Enrolled => Vec::new(),
+            Self::Requires(capability) => vec![capability],
+            Self::RequiresBoth(first, second) => vec![first, second],
+        }
+    }
+
+    /// Whether it takes `capability`, among whatever else it takes.
+    pub(super) fn takes(self, capability: PeerCapability) -> bool {
+        self.capabilities().contains(&capability)
+    }
 }
 
 /// Every route of the Session API a Peer may ask, as the Server's route table
 /// spells it, and what asking it takes.
 pub(super) const PEER_ROUTES: [(&str, &str, PeerAccess); 95] = {
-    use PeerAccess::{Enrolled, Requires};
-    const READ: PeerAccess = Requires(PeerCapability::SessionsRead);
-    const OPERATE: PeerAccess = Requires(PeerCapability::SessionsOperate);
+    use PeerAccess::{Enrolled, Requires, RequiresBoth};
+    use PeerCapability::{ForgeRead, SessionsOperate, SessionsRead};
+    const READ: PeerAccess = Requires(SessionsRead);
+    const OPERATE: PeerAccess = Requires(SessionsOperate);
+    const FORGE: PeerAccess = Requires(ForgeRead);
+    const FORGE_WRITE: PeerAccess = Requires(PeerCapability::ForgeWrite);
+    // A Worktree's, or a Session's, as GitHub holds it.
+    const READ_FORGE: PeerAccess = RequiresBoth(SessionsRead, ForgeRead);
+    const OPERATE_FORGE: PeerAccess = RequiresBoth(SessionsOperate, ForgeRead);
     const FILES: PeerAccess = Requires(PeerCapability::FilesystemRead);
     const USAGE: PeerAccess = Requires(PeerCapability::UsageRead);
     const AGENTS: PeerAccess = Requires(PeerCapability::AgentsRemote);
@@ -53,28 +78,30 @@ pub(super) const PEER_ROUTES: [(&str, &str, PeerAccess); 95] = {
             READ,
         ),
         // What a Forge and its Issue Trackers hold, read with this Server's
-        // own sign-in, and what of it its Sessions link (ADR-0109, ADR-0110).
-        ("GET", "/v1/forge/status", READ),
-        ("GET", "/v1/forge/media", READ),
-        ("GET", "/v1/issues/scopes", READ),
-        ("POST", "/v1/issues/list", READ),
-        ("POST", "/v1/issues/resolve-url", READ),
-        ("POST", "/v1/issues/detail", READ),
-        ("POST", "/v1/issues/statuses", READ),
-        ("POST", "/v1/issues/comments/list", READ),
-        ("POST", "/v1/issues/candidates", READ),
-        ("POST", "/v1/issues/templates", READ),
+        // own sign-in (ADR-0109, ADR-0110, ADR-0114).
+        ("GET", "/v1/forge/status", FORGE),
+        ("GET", "/v1/forge/media", FORGE),
+        ("GET", "/v1/issues/scopes", FORGE),
+        ("POST", "/v1/issues/list", FORGE),
+        ("POST", "/v1/issues/resolve-url", FORGE),
+        ("POST", "/v1/issues/detail", FORGE),
+        ("POST", "/v1/issues/statuses", FORGE),
+        ("POST", "/v1/issues/comments/list", FORGE),
+        ("POST", "/v1/issues/candidates", FORGE),
+        ("POST", "/v1/issues/templates", FORGE),
+        ("GET", "/v1/issues/saved-views", FORGE),
+        ("POST", "/v1/pull-requests/read", FORGE),
+        ("POST", "/v1/pull-requests/list", FORGE),
+        ("POST", "/v1/pull-requests/ci-logs", FORGE),
+        ("POST", "/v1/pull-requests/statuses", FORGE),
+        // Which Sessions here link what, and a Worktree as it stands.
         ("POST", "/v1/issues/linked-sessions", READ),
-        ("GET", "/v1/issues/saved-views", READ),
-        ("POST", "/v1/pull-requests/read", READ),
-        ("POST", "/v1/pull-requests/list", READ),
-        ("POST", "/v1/pull-requests/ci-logs", READ),
-        ("POST", "/v1/pull-requests/statuses", READ),
         ("POST", "/v1/pull-requests/linked-sessions", READ),
         ("POST", "/v1/git/working-tree-status", READ),
-        ("POST", "/v1/git/branch-pr-status", READ),
-        ("POST", "/v1/git/resolve-pr", READ),
         ("GET", "/v1/git/stacked-actions/{action_id}/events", READ),
+        // A Worktree's pull request, and one its reference names.
+        ("POST", "/v1/git/branch-pr-status", READ_FORGE),
+        ("POST", "/v1/git/resolve-pr", READ_FORGE),
         ("GET", "/v1/workspaces/directory", FILES),
         ("POST", "/v1/workspaces/resolve", FILES),
         ("POST", "/v1/usage-metrics", USAGE),
@@ -127,32 +154,41 @@ pub(super) const PEER_ROUTES: [(&str, &str, PeerAccess); 95] = {
         ("POST", "/v1/models/refresh", OPERATE),
         ("POST", "/v1/models/warm", OPERATE),
         ("POST", "/v1/skills/refresh", OPERATE),
-        // What changes a Forge as this Server's user, what a Session links
-        // and watches, the Saved Views kept here, and the Worktrees a pull
-        // request is checked out into and committed, pushed and opened from.
-        ("POST", "/v1/issues/create", OPERATE),
-        ("POST", "/v1/issues/update", OPERATE),
-        ("POST", "/v1/issues/state", OPERATE),
-        ("POST", "/v1/issues/comments", OPERATE),
-        ("POST", "/v1/issues/reactions", OPERATE),
-        ("POST", "/v1/issues/saved-views", OPERATE),
-        ("PUT", "/v1/issues/saved-views/{view_id}", OPERATE),
-        ("DELETE", "/v1/issues/saved-views/{view_id}", OPERATE),
-        ("POST", "/v1/sessions/{session_id}/issues", OPERATE),
+        // What changes a Forge as this Server's user, and the Saved Views
+        // kept here.
+        ("POST", "/v1/issues/create", FORGE_WRITE),
+        ("POST", "/v1/issues/update", FORGE_WRITE),
+        ("POST", "/v1/issues/state", FORGE_WRITE),
+        ("POST", "/v1/issues/comments", FORGE_WRITE),
+        ("POST", "/v1/issues/reactions", FORGE_WRITE),
+        ("POST", "/v1/issues/saved-views", FORGE_WRITE),
+        ("PUT", "/v1/issues/saved-views/{view_id}", FORGE_WRITE),
+        ("DELETE", "/v1/issues/saved-views/{view_id}", FORGE_WRITE),
+        // What a Session links and watches, read of GitHub as it is linked or
+        // watched, and taken back with what the Session alone takes.
+        ("POST", "/v1/sessions/{session_id}/issues", OPERATE_FORGE),
         ("DELETE", "/v1/sessions/{session_id}/issues", OPERATE),
-        ("POST", "/v1/sessions/{session_id}/pull-requests", OPERATE),
+        (
+            "POST",
+            "/v1/sessions/{session_id}/pull-requests",
+            OPERATE_FORGE,
+        ),
         ("DELETE", "/v1/sessions/{session_id}/pull-requests", OPERATE),
         (
             "PUT",
             "/v1/sessions/{session_id}/pull-requests/watch",
-            OPERATE,
+            OPERATE_FORGE,
         ),
         (
             "DELETE",
             "/v1/sessions/{session_id}/pull-requests/watch",
             OPERATE,
         ),
-        ("POST", "/v1/git/checkout-pr", OPERATE),
+        // A pull request checked out into a Worktree, and the Worktree's
+        // changes committed, with copy an Errand writes. What of a stacked
+        // git action reaches GitHub takes forge:write beside, as its route
+        // judges what it asks (`server::git_actions`).
+        ("POST", "/v1/git/checkout-pr", OPERATE_FORGE),
         ("POST", "/v1/git/generate-commit-message", OPERATE),
         ("POST", "/v1/git/generate-pr-draft", OPERATE),
         ("POST", "/v1/git/stacked-actions", OPERATE),
@@ -274,11 +310,8 @@ pub(super) fn lacking(
     access: PeerAccess,
     as_sidekick: bool,
 ) -> Option<PeerCapability> {
-    let for_route = match access {
-        PeerAccess::Enrolled => None,
-        PeerAccess::Requires(capability) => Some(capability),
-    };
-    for_route
+    access
+        .capabilities()
         .into_iter()
         .chain(as_sidekick.then_some(PeerCapability::AgentsRemote))
         .find(|capability| !grant.allows(*capability))

@@ -1,5 +1,7 @@
 # Authorize Peers by explicit Capabilities and an exhaustive route table
 
+_Amended by ADR-0114: `forge:read` and `forge:write` join the five, Operate and Full give both, and a route acting on a Session through GitHub takes the Session's Capability and GitHub's both._
+
 _Amends ADR-0017, ADR-0044, ADR-0077, and ADR-0095: an enrolled Peer no longer receives everything short of administration by default; every Peer request is authorized against an explicit Capability Grant stored on the Serving Server._
 
 Previously, `src/serving.rs::peer_route_class` defaulted every unmatched path to `PeerRouteClass::Api`, so any enrolled Peer — Server or thin Client — could read every Session, mutate every Workspace, drive Sidekick acts, and spawn remote brokered Subagents on the Serving machine. A lost device, semi-trusted observer Peer, or over-eager remote Sidekick had no server-enforced least-privilege boundary short of removing the Pairing altogether.

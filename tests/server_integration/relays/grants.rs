@@ -34,10 +34,13 @@ const OPERATE: &str = "sessions:operate";
 const FILES: &str = "filesystem:read";
 const USAGE: &str = "usage:read";
 const AGENTS: &str = "agents:remote";
+const FORGE: &str = "forge:read";
+const FORGE_WRITE: &str = "forge:write";
 
 /// Every route a Peer may ask past the one any may, and the Capability it
-/// takes, as the decision that gave them says (ADR-0106).
-const ROUTES: [(&str, &[&str]); 5] = [
+/// takes, as the decisions that gave them say (ADR-0106, ADR-0114): one
+/// taking two under the first, which a Peer holding neither is refused for.
+const ROUTES: [(&str, &[&str]); 7] = [
     (
         READ,
         &[
@@ -57,6 +60,17 @@ const ROUTES: [(&str, &[&str]); 5] = [
             "GET /v1/sessions/{session_id}/title/proposal",
             "GET /v1/sessions/{session_id}/context",
             "GET /v1/sessions/{session_id}/activities/{activity_id}/diffs",
+            "POST /v1/issues/linked-sessions",
+            "POST /v1/pull-requests/linked-sessions",
+            "POST /v1/git/working-tree-status",
+            "GET /v1/git/stacked-actions/{action_id}/events",
+            "POST /v1/git/branch-pr-status",
+            "POST /v1/git/resolve-pr",
+        ],
+    ),
+    (
+        FORGE,
+        &[
             "GET /v1/forge/status",
             "GET /v1/forge/media",
             "GET /v1/issues/scopes",
@@ -67,17 +81,24 @@ const ROUTES: [(&str, &[&str]); 5] = [
             "POST /v1/issues/comments/list",
             "POST /v1/issues/candidates",
             "POST /v1/issues/templates",
-            "POST /v1/issues/linked-sessions",
             "GET /v1/issues/saved-views",
             "POST /v1/pull-requests/read",
             "POST /v1/pull-requests/list",
             "POST /v1/pull-requests/ci-logs",
             "POST /v1/pull-requests/statuses",
-            "POST /v1/pull-requests/linked-sessions",
-            "POST /v1/git/working-tree-status",
-            "POST /v1/git/branch-pr-status",
-            "POST /v1/git/resolve-pr",
-            "GET /v1/git/stacked-actions/{action_id}/events",
+        ],
+    ),
+    (
+        FORGE_WRITE,
+        &[
+            "POST /v1/issues/create",
+            "POST /v1/issues/update",
+            "POST /v1/issues/state",
+            "POST /v1/issues/comments",
+            "POST /v1/issues/reactions",
+            "POST /v1/issues/saved-views",
+            "PUT /v1/issues/saved-views/{view_id}",
+            "DELETE /v1/issues/saved-views/{view_id}",
         ],
     ),
     (
@@ -122,14 +143,6 @@ const ROUTES: [(&str, &[&str]); 5] = [
             "POST /v1/models/refresh",
             "POST /v1/models/warm",
             "POST /v1/skills/refresh",
-            "POST /v1/issues/create",
-            "POST /v1/issues/update",
-            "POST /v1/issues/state",
-            "POST /v1/issues/comments",
-            "POST /v1/issues/reactions",
-            "POST /v1/issues/saved-views",
-            "PUT /v1/issues/saved-views/{view_id}",
-            "DELETE /v1/issues/saved-views/{view_id}",
             "POST /v1/sessions/{session_id}/issues",
             "DELETE /v1/sessions/{session_id}/issues",
             "POST /v1/sessions/{session_id}/pull-requests",
@@ -431,13 +444,178 @@ async fn a_peers_sidekick_acts_only_where_the_peer_may_operate_and_its_agents_ma
     servers.shutdown().await;
 }
 
+/// `route` asked with `body`, as a Peer asks it over its Pairing.
+fn asking_with(route: &str, body: &Value) -> Request<Full<axum::body::Bytes>> {
+    let mut request = asking(route);
+    request.headers_mut().insert(
+        hyper::header::CONTENT_TYPE,
+        "application/json".parse().unwrap(),
+    );
+    *request.body_mut() = Full::new(serde_json::to_vec(body).unwrap().into());
+    request
+}
+
+/// An Observe Peer reads Sessions and nothing of GitHub, which takes
+/// Capabilities of its own (ADR-0114); Operate gives both of them.
+#[tokio::test]
+async fn an_observing_peer_reads_sessions_and_is_refused_github() {
+    let servers = Granted::holding("grants-observe-forge", &PeerGrantPreset::Observe.grant()).await;
+    let mut peer = hostile(&servers.laptop, &servers.workstation).await;
+    for (takes, routes) in ROUTES {
+        if takes != FORGE && takes != FORGE_WRITE {
+            continue;
+        }
+        for route in routes {
+            refused_for(route, peer.ask(asking(route)).await.unwrap(), takes);
+        }
+    }
+    let read = peer.ask(asking("GET /v1/sessions")).await.unwrap();
+    assert!(!refused_for_any(&read), "it reads sessions");
+
+    servers
+        .update(UpdatePeerRequest {
+            grant: PeerGrantPreset::Operate.grant().into(),
+            ..UpdatePeerRequest::default()
+        })
+        .await
+        .expect("edit the Peer's Grant");
+    for (takes, routes) in ROUTES {
+        if takes != FORGE && takes != FORGE_WRITE {
+            continue;
+        }
+        let answer = peer.ask(asking(routes[0])).await.unwrap();
+        assert!(!refused_for_any(&answer), "Operate allows {}", routes[0]);
+    }
+    servers.shutdown().await;
+}
+
+/// What acts on a Session, or reads a Worktree, through what GitHub holds
+/// takes the Session's Capability and GitHub's both; taking a link or a Watch
+/// back reads nothing of GitHub, and takes operating alone.
+#[tokio::test]
+async fn a_route_acting_on_a_session_through_github_takes_both_capabilities() {
+    use PeerCapability::{ForgeRead, SessionsOperate, SessionsRead};
+
+    const OPERATING: [&str; 4] = [
+        "POST /v1/sessions/{session_id}/issues",
+        "POST /v1/sessions/{session_id}/pull-requests",
+        "PUT /v1/sessions/{session_id}/pull-requests/watch",
+        "POST /v1/git/checkout-pr",
+    ];
+    const READING: [&str; 2] = ["POST /v1/git/branch-pr-status", "POST /v1/git/resolve-pr"];
+    const TAKING_BACK: [&str; 3] = [
+        "DELETE /v1/sessions/{session_id}/issues",
+        "DELETE /v1/sessions/{session_id}/pull-requests",
+        "DELETE /v1/sessions/{session_id}/pull-requests/watch",
+    ];
+    let servers = Granted::holding("grants-forge-both", &paused()).await;
+    let mut peer = hostile(&servers.laptop, &servers.workstation).await;
+
+    servers.hold(&[SessionsRead, SessionsOperate]).await;
+    for route in OPERATING.iter().chain(&READING) {
+        refused_for(route, peer.ask(asking(route)).await.unwrap(), FORGE);
+    }
+    for route in TAKING_BACK {
+        let answer = peer.ask(asking(route)).await.unwrap();
+        assert!(!refused_for_any(&answer), "operating takes back {route}");
+    }
+
+    servers.hold(&[ForgeRead]).await;
+    for route in OPERATING {
+        refused_for(route, peer.ask(asking(route)).await.unwrap(), OPERATE);
+    }
+    for route in READING {
+        refused_for(route, peer.ask(asking(route)).await.unwrap(), READ);
+    }
+
+    servers
+        .hold(&[SessionsRead, SessionsOperate, ForgeRead])
+        .await;
+    for route in OPERATING.iter().chain(&READING) {
+        let answer = peer.ask(asking(route)).await.unwrap();
+        assert!(!refused_for_any(&answer), "both allow {route}");
+    }
+    servers.shutdown().await;
+}
+
+/// A stacked git action takes changing GitHub only for what of it reaches
+/// GitHub: a push and a pull request opened, never a commit alone; and an
+/// issue filed for a Session takes operating it beside (ADR-0114).
+#[tokio::test]
+async fn what_reaches_github_of_an_act_takes_changing_github() {
+    use PeerCapability::{ForgeRead, ForgeWrite, SessionsOperate, SessionsRead};
+
+    let servers = Granted::holding("grants-forge-acts", &paused()).await;
+    let mut peer = hostile(&servers.laptop, &servers.workstation).await;
+    let directory = tempfile::tempdir().unwrap();
+    let acting = |action: &str| json!({ "directory": directory.path(), "action": action });
+    let stacked = "POST /v1/git/stacked-actions";
+
+    servers
+        .hold(&[SessionsRead, SessionsOperate, ForgeRead])
+        .await;
+    for action in [
+        "push",
+        "create_pr",
+        "commit_push",
+        "commit_push_pr",
+        "a_later_one",
+    ] {
+        let answer = peer
+            .ask(asking_with(stacked, &acting(action)))
+            .await
+            .unwrap();
+        refused_for(stacked, answer, FORGE_WRITE);
+    }
+    let committing = peer
+        .ask(asking_with(stacked, &acting("commit")))
+        .await
+        .unwrap();
+    assert!(!refused_for_any(&committing), "a commit reaches no GitHub");
+
+    let filing = "POST /v1/issues/create";
+    let issue = |session_id: Option<SessionId>| {
+        json!({
+            "scope": { "tracker": "github", "host": "github.com", "site": "", "scope": "o/r" },
+            "title": "Steady the widget",
+            "body": "",
+            "labels": [],
+            "assignees": [],
+            "session_id": session_id,
+        })
+    };
+    servers.hold(&[SessionsRead, ForgeRead, ForgeWrite]).await;
+    let for_a_session = peer
+        .ask(asking_with(filing, &issue(Some(SessionId::new()))))
+        .await
+        .unwrap();
+    refused_for(filing, for_a_session, OPERATE);
+    let alone = peer.ask(asking_with(filing, &issue(None))).await.unwrap();
+    assert!(
+        !refused_for_any(&alone),
+        "an issue filed alone takes no session"
+    );
+
+    servers
+        .hold(&[SessionsRead, SessionsOperate, ForgeRead, ForgeWrite])
+        .await;
+    for action in ["push", "commit_push_pr"] {
+        let answer = peer
+            .ask(asking_with(stacked, &acting(action)))
+            .await
+            .unwrap();
+        assert!(!refused_for_any(&answer), "{action}");
+    }
+    servers.shutdown().await;
+}
+
 /// What a Sidekick on the Peer changes here through the Peer's own Server,
 /// linking or watching a pull request or an issue, takes its Agents' being let
 /// act beside operating; what it reads takes reading alone, as its user's
 /// reading does (ADR-0112).
 #[tokio::test]
 async fn a_peers_agent_changes_links_only_where_its_agents_may_act_and_reads_as_its_user_does() {
-    use PeerCapability::{AgentsRemote, SessionsOperate, SessionsRead};
+    use PeerCapability::{AgentsRemote, ForgeRead, SessionsOperate, SessionsRead};
 
     const LINKS: [&str; 6] = [
         "POST /v1/sessions/{session_id}/pull-requests",
@@ -456,7 +634,9 @@ async fn a_peers_agent_changes_links_only_where_its_agents_may_act_and_reads_as_
     let servers = Granted::holding("grants-agent-links", &paused()).await;
     let mut peer = hostile(&servers.laptop, &servers.workstation).await;
 
-    servers.hold(&[SessionsRead, SessionsOperate]).await;
+    servers
+        .hold(&[SessionsRead, SessionsOperate, ForgeRead])
+        .await;
     for route in LINKS {
         let as_user = peer.ask(asking(route)).await.unwrap();
         assert!(!refused_for_any(&as_user), "its user may {route}");
@@ -471,13 +651,15 @@ async fn a_peers_agent_changes_links_only_where_its_agents_may_act_and_reads_as_
         );
     }
 
-    servers.hold(&[SessionsRead, AgentsRemote]).await;
+    servers.hold(&[SessionsRead, ForgeRead, AgentsRemote]).await;
     for route in LINKS {
         let for_an_agent = peer.ask(asking_for_an_agent(route)).await.unwrap();
         refused_for(route, for_an_agent, OPERATE);
     }
 
-    servers.hold(&[SessionsOperate, AgentsRemote]).await;
+    servers
+        .hold(&[SessionsOperate, ForgeRead, AgentsRemote])
+        .await;
     for route in LINKS {
         let for_an_agent = peer.ask(asking_for_an_agent(route)).await.unwrap();
         assert!(!refused_for_any(&for_an_agent), "its Agents may {route}");
@@ -708,7 +890,8 @@ async fn an_edit_in_part_changes_what_is_held_by_then_and_undoes_no_other() {
 }
 
 /// Peers enrolled before there were Grants held all there was, and hold it
-/// still, by name.
+/// still, by name: what there was then, and no Capability added since
+/// (ADR-0114).
 #[tokio::test]
 async fn a_peer_enrolled_before_grants_holds_everything_written_out() {
     let mut servers = Granted::holding("grants-upgrade", &operate()).await;
@@ -723,7 +906,17 @@ async fn a_peer_enrolled_before_grants_holds_everything_written_out() {
         })
         .await;
 
-    assert_eq!(servers.peer().await.grant.grant(), Some(full()));
+    let before_grants = PeerGrant::new(
+        [
+            PeerCapability::SessionsRead,
+            PeerCapability::SessionsOperate,
+            PeerCapability::FilesystemRead,
+            PeerCapability::UsageRead,
+            PeerCapability::AgentsRemote,
+        ],
+        PostureCeiling::Unrestricted,
+    );
+    assert_eq!(servers.peer().await.grant.grant(), Some(before_grants));
     let stored: Value = serde_json::from_slice(
         &std::fs::read(servers.workstation.config.data_dir().join("peers.json")).unwrap(),
     )
@@ -810,7 +1003,7 @@ async fn losing_a_capability_ends_the_streams_that_take_it_and_nothing_else() {
         }
         serde_json::from_slice(&line).unwrap()
     };
-    assert_eq!(told().await["capabilities"].as_array().unwrap().len(), 5);
+    assert_eq!(told().await["capabilities"].as_array().unwrap().len(), 7);
 
     // One that takes something else goes on past an edit, which is told.
     servers

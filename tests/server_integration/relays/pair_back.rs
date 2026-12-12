@@ -841,6 +841,8 @@ async fn a_peer_says_nothing_of_another_peers_offer_and_hears_nothing_of_one() {
                 "sessions:operate",
                 "filesystem:read",
                 "usage:read",
+                "forge:read",
+                "forge:write",
                 "agents:remote",
             ],
             "posture_ceiling": "unrestricted",

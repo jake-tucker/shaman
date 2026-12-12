@@ -30,6 +30,16 @@ pub enum PeerCapability {
     /// Reading Usage Metrics and Insights.
     #[serde(rename = "usage:read")]
     UsageRead,
+    /// Reading what the Server's Forge Hosts and Issue Trackers hold, with its
+    /// own sign-in: issues, pull requests, their checks, logs and statuses,
+    /// the images they show, and the Saved Views kept there (ADR-0114).
+    #[serde(rename = "forge:read")]
+    ForgeRead,
+    /// Changing what they hold as the Server's user: filing, editing,
+    /// commenting on, reacting to, reviewing and merging, the Saved Views kept
+    /// there, and pushing and opening pull requests (ADR-0114).
+    #[serde(rename = "forge:write")]
+    ForgeWrite,
     /// Having Agents on the Peer act on the Server: its Sidekicks' acts, and
     /// the remote brokered Subagents it spawns there.
     #[serde(rename = "agents:remote")]
@@ -42,11 +52,13 @@ pub enum PeerCapability {
 
 impl PeerCapability {
     /// Every Capability this build knows.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::SessionsRead,
         Self::SessionsOperate,
         Self::FilesystemRead,
         Self::UsageRead,
+        Self::ForgeRead,
+        Self::ForgeWrite,
         Self::AgentsRemote,
     ];
 
@@ -57,6 +69,8 @@ impl PeerCapability {
             Self::SessionsOperate => "sessions:operate",
             Self::FilesystemRead => "filesystem:read",
             Self::UsageRead => "usage:read",
+            Self::ForgeRead => "forge:read",
+            Self::ForgeWrite => "forge:write",
             Self::AgentsRemote => "agents:remote",
             Self::Unknown => "unknown",
         }
@@ -77,6 +91,12 @@ impl PeerCapability {
             }
             Self::UsageRead => {
                 "Usage metrics are not allowed on that server. Its owner can allow them there."
+            }
+            Self::ForgeRead => {
+                "Reading GitHub is not allowed on that server. Its owner can allow it there."
+            }
+            Self::ForgeWrite => {
+                "Changing GitHub is not allowed on that server. Its owner can allow it there."
             }
             Self::AgentsRemote => {
                 "Agents here are not allowed to act on that server. Its owner can allow it there."
@@ -243,6 +263,8 @@ impl PeerGrantPreset {
                 PeerCapability::SessionsOperate,
                 PeerCapability::FilesystemRead,
                 PeerCapability::UsageRead,
+                PeerCapability::ForgeRead,
+                PeerCapability::ForgeWrite,
             ],
             Self::Full => &PeerCapability::ALL,
         }
@@ -321,6 +343,32 @@ impl StatedGrant {
                 .copied(),
             self.posture_ceiling.unwrap_or(PostureCeiling::Unrestricted),
         ))
+    }
+}
+
+impl StatedGrant {
+    /// The Grant stated by a Server speaking `version` of the Pairing wire, as
+    /// [`Self::grant`] reads it. One older than
+    /// [`FORGE_CAPABILITIES_SINCE`](crate::FORGE_CAPABILITIES_SINCE) knows no
+    /// Capability of GitHub, and serves none of what they allow either: its
+    /// Grant is read as holding `forge:read` where it lets Sessions be read and
+    /// `forge:write` where it lets them be operated, as that work went before,
+    /// so that what it lacks is told as its Shaman being older than this side,
+    /// to be updated there, and never as its owner having withheld it.
+    pub fn grant_spoken_at(&self, version: u32) -> Option<PeerGrant> {
+        let grant = self.grant()?;
+        if version >= crate::FORGE_CAPABILITIES_SINCE {
+            return Some(grant);
+        }
+        let ceiling = grant.posture_ceiling();
+        let mut capabilities = grant.capabilities().to_vec();
+        if grant.allows(PeerCapability::SessionsRead) {
+            capabilities.push(PeerCapability::ForgeRead);
+        }
+        if grant.allows(PeerCapability::SessionsOperate) {
+            capabilities.push(PeerCapability::ForgeWrite);
+        }
+        Some(PeerGrant::new(capabilities, ceiling))
     }
 }
 
@@ -456,7 +504,7 @@ pub(crate) fn known_capability<'de, D: Deserializer<'de>>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use PeerCapability::{AgentsRemote, SessionsOperate, SessionsRead, UsageRead};
+    use PeerCapability::{AgentsRemote, FilesystemRead, SessionsOperate, SessionsRead, UsageRead};
 
     #[test]
     fn a_grant_is_summed_up_by_its_preset_and_its_ceiling() {
@@ -508,7 +556,9 @@ mod tests {
                     "sessions:read",
                     "sessions:operate",
                     "filesystem:read",
-                    "usage:read"
+                    "usage:read",
+                    "forge:read",
+                    "forge:write"
                 ]),
                 "routine",
             ),
@@ -519,6 +569,8 @@ mod tests {
                     "sessions:operate",
                     "filesystem:read",
                     "usage:read",
+                    "forge:read",
+                    "forge:write",
                     "agents:remote"
                 ]),
                 "unrestricted",
@@ -533,6 +585,37 @@ mod tests {
             );
             assert_eq!(preset.grant().preset(), Some(preset));
         }
+    }
+
+    /// A Server older than the Capabilities of GitHub serves none of GitHub:
+    /// what it grants is read as holding them as that work went before, and
+    /// one that knows them is read as it says.
+    #[test]
+    fn a_grant_from_a_server_before_forge_capabilities_reads_them_as_its_sessions_go() {
+        let stated = |capabilities: &[PeerCapability]| StatedGrant {
+            capabilities: Some(capabilities.to_vec()),
+            posture_ceiling: Some(PostureCeiling::Routine),
+        };
+        let before = crate::FORGE_CAPABILITIES_SINCE - 1;
+        let operate = stated(&[SessionsRead, SessionsOperate, FilesystemRead, UsageRead]);
+        assert_eq!(
+            operate.grant_spoken_at(before).unwrap().preset(),
+            Some(PeerGrantPreset::Operate)
+        );
+        assert_eq!(
+            stated(&[SessionsRead]).grant_spoken_at(before),
+            Some(PeerGrant::new(
+                [SessionsRead, PeerCapability::ForgeRead],
+                PostureCeiling::Routine
+            ))
+        );
+        assert_eq!(
+            stated(&[UsageRead]).grant_spoken_at(before),
+            Some(PeerGrant::new([UsageRead], PostureCeiling::Routine))
+        );
+        let since = crate::FORGE_CAPABILITIES_SINCE;
+        assert_eq!(operate.grant_spoken_at(since), operate.grant());
+        assert_eq!(StatedGrant::default().grant_spoken_at(before), None);
     }
 
     #[test]

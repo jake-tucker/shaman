@@ -16,8 +16,8 @@ use tokio::sync::watch;
 
 use super::{ApprovalPostureUpdate, HeldPosture, PostureDelivery};
 use crate::protocol::{
-    ApprovalPosture, Author, EffectiveSettings, PostureCeiling, ProviderId, SessionError,
-    SessionId, SettingsSnapshot,
+    ApprovalPosture, Author, EffectiveSettings, PeerCapability, PostureCeiling, ProviderId,
+    SessionError, SessionId, SettingsSnapshot,
 };
 use crate::provider::Report;
 use crate::sessions::{SessionRecord, SessionStore, SessionStoreState};
@@ -30,6 +30,11 @@ use crate::storage::StorageSink;
 pub(crate) trait PeerCeilings: Send + Sync {
     /// The ceiling of the Peer with fingerprint `peer`, where one is enrolled.
     fn posture_ceiling(&self, peer: &str) -> Option<PostureCeiling>;
+
+    /// Whether the Peer with fingerprint `peer` is enrolled and allowed what
+    /// `capability` allows: what its words, in the work they set going here,
+    /// reach of GitHub through the Broker (ADR-0114).
+    fn allows(&self, peer: &str, capability: PeerCapability) -> bool;
 }
 
 /// What was refused for going past a Peer's Posture Ceiling: asked by the Peer,
@@ -620,6 +625,35 @@ impl SessionStoreState {
             .into_iter()
             .chain(heard)
             .min_by_key(|ceiling| ceiling.level())
+    }
+
+    /// Whether every Peer whose work the tree of `session_id` is, as
+    /// [`Self::peers_ceiling_over`] finds them, allows what `capability`
+    /// allows: so where no Peer's it is. One removed allows nothing.
+    pub(in crate::sessions) fn peers_allow_over(
+        &self,
+        session_id: SessionId,
+        capability: PeerCapability,
+    ) -> bool {
+        let Some(ceilings) = self.peer_ceilings.as_ref() else {
+            return true;
+        };
+        let owner = self.owning_peer_of_tree(session_id);
+        let heard = self
+            .top_level_of(session_id)
+            .and_then(|head| {
+                self.sessions
+                    .get(&head)
+                    .map(|record| &record.heard_peers)
+                    .or_else(|| self.heard_by_deleted.of(head))
+            })
+            .into_iter()
+            .flatten()
+            .cloned();
+        owner
+            .into_iter()
+            .chain(heard)
+            .all(|peer| ceilings.allows(&peer, capability))
     }
 
     /// [`SessionStore::sidekick_limit`], under the store's lock.

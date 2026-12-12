@@ -19,11 +19,13 @@ use crate::support::{loopback_client, read_runtime_descriptor};
 const FAILED: i32 = cli::FAILED as i32;
 const BAD_COMMAND_LINE: i32 = cli::BAD_COMMAND_LINE as i32;
 
-const OPERATE: [&str; 4] = [
+const OPERATE: [&str; 6] = [
     "sessions:read",
     "sessions:operate",
     "filesystem:read",
     "usage:read",
+    "forge:read",
+    "forge:write",
 ];
 
 impl Machine {
@@ -144,6 +146,8 @@ async fn an_invite_grants_what_its_flags_say_and_says_it_in_json() {
                 "sessions:operate",
                 "filesystem:read",
                 "usage:read",
+                "forge:read",
+                "forge:write",
                 "agents:remote",
             ],
             "contained",
@@ -465,7 +469,7 @@ async fn what_a_peer_may_do_is_changed_whole_or_in_part_and_said_in_json() {
                 "--remove-capability",
                 "filesystem:read",
             ],
-            &[READ, "sessions:operate", USAGE],
+            &[READ, "sessions:operate", USAGE, "forge:read", "forge:write"],
             "contained",
         ),
         (&["--capability", USAGE, READ], &[READ, USAGE], "contained"),

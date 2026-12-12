@@ -242,11 +242,14 @@ impl ForgeTool {
     pub(in crate::broker) const fn is_offered_to(self, profile: BrokerProfile) -> bool {
         let forge = profile.forge();
         match profile.role() {
-            BrokerRole::Sidekick => (forge.hosts || forge.remotes) && self.is_a_sidekicks(),
+            BrokerRole::Sidekick => {
+                forge.peers_read && (forge.hosts || forge.remotes) && self.is_a_sidekicks()
+            }
             BrokerRole::Agent | BrokerRole::PeersSubagent => {
                 let subagent =
                     forge.subagent || matches!(profile.role(), BrokerRole::PeersSubagent);
                 forge.hosts
+                    && forge.peers_read
                     && match self.act() {
                         ForgeAct::Read => true,
                         ForgeAct::List => forge.own_repository || profile.reaches_directories(),
@@ -289,6 +292,17 @@ impl ForgeTool {
             format!(
                 "{name} is not offered: your session, or one above it, is read-only, so nothing on \
                  GitHub may be changed from it. Tell the user what you would have changed."
+            )
+        } else if !forge.peers_read {
+            format!(
+                "{name} is not offered: this is work for a device paired with this server, \
+                 which is not allowed to read GitHub here. Tell the user what you would have read."
+            )
+        } else if self.act() == ForgeAct::Write && !forge.peers_write {
+            format!(
+                "{name} is not offered: this is work for a device paired with this server, \
+                 which is not allowed to change GitHub here. Tell the user what you would have \
+                 changed."
             )
         } else if let Some(ceiling) = forge.held_to {
             format!(
@@ -492,6 +506,8 @@ mod tests {
         writes: BrokerForgeWrites::Full,
         read_only: false,
         held_to: None,
+        peers_read: true,
+        peers_write: true,
     };
 
     const READS: [&str; 3] = ["read_pull_request", "read_ci_logs", "read_issue"];
@@ -644,6 +660,32 @@ mod tests {
                 agent(held),
                 all(reading),
             ),
+            // And only as far as each such Peer may reach GitHub itself.
+            (
+                "work for a peer that may not change github",
+                agent(ForgeReach {
+                    peers_write: false,
+                    ..WHOLE
+                }),
+                all(reading),
+            ),
+            (
+                "work for a peer that may not read github",
+                agent(ForgeReach {
+                    peers_read: false,
+                    peers_write: false,
+                    ..WHOLE
+                }),
+                Vec::new(),
+            ),
+            (
+                "a sidekick a peer that may not read github wrote to",
+                BrokerProfile::new(Sidekick, true).reaching(ForgeReach {
+                    peers_read: false,
+                    ..paired
+                }),
+                Vec::new(),
+            ),
             (
                 "one a peer holds to nothing",
                 agent(ForgeReach {
@@ -719,6 +761,20 @@ mod tests {
                     ..WHOLE
                 },
                 "no further than `contained`",
+            ),
+            (
+                ForgeReach {
+                    peers_write: false,
+                    ..WHOLE
+                },
+                "not allowed to change GitHub here",
+            ),
+            (
+                ForgeReach {
+                    peers_read: false,
+                    ..WHOLE
+                },
+                "not allowed to read GitHub here",
             ),
             (
                 ForgeReach {

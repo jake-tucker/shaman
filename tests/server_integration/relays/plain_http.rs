@@ -203,6 +203,8 @@ async fn a_stored_plain_relay_elsewhere_is_kept_undialled_and_offered_to_nobody_
                 "sessions:operate",
                 "filesystem:read",
                 "usage:read",
+                "forge:read",
+                "forge:write",
                 "agents:remote",
             ],
             "posture_ceiling": "unrestricted",

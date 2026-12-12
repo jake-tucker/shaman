@@ -1053,6 +1053,8 @@ its code reach no Log, and neither is ever an argument.
 | `sessions:operate` | Begin, prompt, interrupt and change Sessions, and answer what they ask |
 | `filesystem:read` | Browse this machine's directories |
 | `usage:read` | Read usage metrics |
+| `forge:read` | Read GitHub's issues, pull requests and checks as this machine is signed in |
+| `forge:write` | Change GitHub as this machine is signed in: file, comment, review, merge, push and open pull requests |
 | `agents:remote` | Have Agents there act here, and run Subagents here |
 
 | Preset | Capabilities | Posture ceiling |

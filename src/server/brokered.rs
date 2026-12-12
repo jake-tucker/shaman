@@ -79,6 +79,25 @@ pub(super) fn asking_peer(
         })
 }
 
+/// Refuses the Peer asking where its Grant does not allow `capability`, which
+/// what it asked takes beside its route's own: a route judges what is asked of
+/// it past whether a Peer may ask it at all, as the Serving listener vouches
+/// what the Peer may do (ADR-0106).
+#[allow(clippy::result_large_err)]
+pub(super) fn refuse_peer_lacking(
+    state: &AppState,
+    headers: &HeaderMap,
+    capability: crate::protocol::PeerCapability,
+) -> Result<(), Response> {
+    match asking_peer(state, headers)? {
+        Some(peer) if !peer.grant.allows(capability) => Err(super::error_response(
+            StatusCode::FORBIDDEN,
+            crate::protocol::SessionError::capability_required(capability),
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// The fingerprint of the Peer asking, as [`asking_peer`] tells it.
 #[allow(clippy::result_large_err)]
 pub(super) fn asking_fingerprint(

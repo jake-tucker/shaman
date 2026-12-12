@@ -504,6 +504,12 @@ impl RemoteAccess {
             (_, PeerCapability::UsageRead) => {
                 format!("Usage metrics are not allowed on {named}")
             }
+            (_, PeerCapability::ForgeRead) => {
+                format!("Reading GitHub is not allowed on {named}")
+            }
+            (_, PeerCapability::ForgeWrite) => {
+                format!("Changing GitHub is not allowed on {named}")
+            }
             (_, PeerCapability::AgentsRemote) => {
                 format!("Agents here are not allowed to act on {named}")
             }

@@ -584,7 +584,7 @@ The redeeming side of a Pairing, a Server or a thin Client, as the Serving side 
 _Avoid_: Authorized client, key entry; revoke (for the user-facing act — **remove** is the sole verb for ending a Pairing from either side)
 
 **Capability**:
-One discrete permission a Serving Server may grant to an enrolled Peer, covering reading Sessions, operating Sessions (including answering Interventions and interrupting work), browsing directories, reading Usage Metrics, or running autonomous remote work (Sidekick-authored mutations, Workspace Clones, and remote brokered Subagents).
+One discrete permission a Serving Server may grant to an enrolled Peer, covering reading Sessions, operating Sessions (including answering Interventions and interrupting work), browsing directories, reading Usage Metrics, reading GitHub as the Server is signed in to it (issues, pull requests, checks and Saved Views), changing GitHub so (filing, commenting, reviewing, merging, pushing and opening pull requests), or running autonomous remote work (Sidekick-authored mutations, Workspace Clones, and remote brokered Subagents). What acts on a Session through GitHub, such as linking or watching a pull request, takes the Session's Capability and GitHub's both.
 _Avoid_: Scope (the Sidebar's Workspace narrowing already owns it), permission flag, privilege, entitlement
 
 **Grant**:
@@ -592,7 +592,7 @@ The explicit set of Capabilities and the Posture Ceiling a Serving Server holds 
 _Avoid_: Role, policy, ACL, access profile, scope
 
 **Preset**:
-A named shorthand for choosing a Grant — **Observe** (reading Sessions with an ask Posture Ceiling), **Operate** (operating Sessions, browsing directories, and reading Usage Metrics with a routine Posture Ceiling — the default for new Invites and offers to pair back, save that a WSL2 distro set up from Windows grants that Windows machine Full), or **Full** (all Capabilities with an unrestricted Posture Ceiling) — expanded into an explicit Grant when applied rather than stored as a wildcard.
+A named shorthand for choosing a Grant — **Observe** (reading Sessions with an ask Posture Ceiling), **Operate** (operating Sessions, browsing directories, reading Usage Metrics, and reading and changing GitHub with a routine Posture Ceiling — the default for new Invites and offers to pair back, save that a WSL2 distro set up from Windows grants that Windows machine Full), or **Full** (all Capabilities with an unrestricted Posture Ceiling) — expanded into an explicit Grant when applied rather than stored as a wildcard.
 _Avoid_: Role, tier, profile, access level (for the stored Grant)
 
 **Posture Ceiling**:

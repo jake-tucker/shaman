@@ -21,10 +21,10 @@ use crate::{
         AdmitPromptRequest, AgentSelection, AgentSelectionOperationId, ApprovalPosture,
         ApprovalPostureApplication, Author, ClaudePermissionMode, CodexApprovalPolicy,
         CodexSandboxMode, CreateSessionRequest, EffectiveSettings, ExecutionDirectory,
-        InheritedApprovalPosture, InitialPrompt, ModelId, Outlook, PostureCeiling, PromptDelivery,
-        PromptId, ProviderId, RemoteParent, ResolvedWorkspace, SessionApprovalPosture, SessionId,
-        SessionReference, SessionSnapshot, SettingsSnapshot, SpawnerForgeReach,
-        UpdateAgentSelectionRequest, UpdateApprovalPostureRequest, Workspace,
+        InheritedApprovalPosture, InitialPrompt, ModelId, Outlook, PeerCapability, PeerGrant,
+        PostureCeiling, PromptDelivery, PromptId, ProviderId, RemoteParent, ResolvedWorkspace,
+        SessionApprovalPosture, SessionId, SessionReference, SessionSnapshot, SettingsSnapshot,
+        SpawnerForgeReach, UpdateAgentSelectionRequest, UpdateApprovalPostureRequest, Workspace,
     },
     provider::{Report, SidekickReport, SidekickReportSubject, SidekickTurnOutcome},
     storage::{RestoredSessions, StorageRepository, StorageWriter},
@@ -33,18 +33,48 @@ use crate::{
 const PEER: &str = "laptop";
 
 /// The Peers' ceilings, as a test edits them.
+/// Each Peer's ceiling, and the Capabilities it holds, every one where none
+/// are given it.
 #[derive(Clone, Default)]
-struct Ceilings(Arc<Mutex<HashMap<String, PostureCeiling>>>);
+struct Ceilings(Arc<Mutex<HashMap<String, PeerGrant>>>);
 
 impl Ceilings {
     fn set(&self, peer: &str, ceiling: PostureCeiling) {
-        self.0.lock().unwrap().insert(peer.to_owned(), ceiling);
+        let mut held = self.0.lock().unwrap();
+        let capabilities = held.get(peer).map_or_else(
+            || PeerCapability::ALL.to_vec(),
+            |grant| grant.capabilities().to_vec(),
+        );
+        held.insert(peer.to_owned(), PeerGrant::new(capabilities, ceiling));
+    }
+
+    fn hold(&self, peer: &str, capabilities: &[PeerCapability]) {
+        let mut held = self.0.lock().unwrap();
+        let ceiling = held
+            .get(peer)
+            .map_or(PostureCeiling::Unrestricted, PeerGrant::posture_ceiling);
+        held.insert(
+            peer.to_owned(),
+            PeerGrant::new(capabilities.iter().copied(), ceiling),
+        );
     }
 }
 
 impl PeerCeilings for Ceilings {
     fn posture_ceiling(&self, peer: &str) -> Option<PostureCeiling> {
-        self.0.lock().unwrap().get(peer).copied()
+        self.0
+            .lock()
+            .unwrap()
+            .get(peer)
+            .map(PeerGrant::posture_ceiling)
+    }
+
+    fn allows(&self, peer: &str, capability: PeerCapability) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .get(peer)
+            .is_some_and(|grant| grant.allows(capability))
     }
 }
 
@@ -1443,5 +1473,63 @@ async fn a_peer_has_no_session_past_its_ceiling_watch_a_pull_request_for_it() {
         Some(PostureCeiling::Routine),
         "the Peer is heard in it from then on"
     );
+    fixture.close().await;
+}
+
+/// Work a paired device's words are in reaches GitHub through the Broker only
+/// as far as each such Peer may itself: without `forge:read` it reads nothing
+/// there, and without `forge:write` it changes nothing and says it is
+/// read-only of whatever it delegates to a Remote. Work no Peer is in is held
+/// to neither (ADR-0114).
+#[tokio::test]
+async fn work_a_peer_set_going_reaches_github_only_as_far_as_the_peer_may() {
+    use PeerCapability::{ForgeRead, ForgeWrite, SessionsOperate, SessionsRead};
+
+    let fixture = Fixture::holding(PostureCeiling::Unrestricted).await;
+    let stand = |session_id| fixture.store.forge_stand(session_id).expect("held here");
+    let reaches = |session_id| {
+        let stand = stand(session_id);
+        (stand.peers_read, stand.peers_write)
+    };
+    let delegates_read_only = |session_id| {
+        fixture
+            .store
+            .state
+            .lock()
+            .unwrap()
+            .forge_reach_beneath(session_id, crate::protocol::BrokerForgeWrites::Full)
+            .read_only
+    };
+    let peers = fixture.peers_subagent("claude", claude(BypassPermissions));
+    let heard = begun_by(&fixture, Some(PEER), BypassPermissions);
+    let own = fixture.own(BypassPermissions);
+
+    for session_id in [peers, heard, own] {
+        assert_eq!(reaches(session_id), (true, true));
+    }
+    // A Peer's Subagent changes nothing whose spawner said nothing of it.
+    assert!(!delegates_read_only(heard));
+    fixture
+        .ceilings
+        .hold(PEER, &[SessionsRead, SessionsOperate, ForgeRead]);
+    for session_id in [peers, heard] {
+        assert_eq!(reaches(session_id), (true, false));
+    }
+    assert!(delegates_read_only(heard));
+    assert!(!delegates_read_only(own));
+    fixture
+        .ceilings
+        .hold(PEER, &[SessionsRead, SessionsOperate]);
+    for session_id in [peers, heard] {
+        assert_eq!(reaches(session_id), (false, false));
+    }
+    assert_eq!(reaches(own), (true, true), "no Peer's words are in it");
+
+    // Another Peer heard that may less holds the work to what it may.
+    fixture.ceilings.hold(PEER, &[ForgeRead, ForgeWrite]);
+    fixture.ceilings.hold("another peer", &[ForgeRead]);
+    fixture.store.note_heard(heard, "another peer");
+    assert_eq!(reaches(heard), (true, false));
+    assert_eq!(reaches(peers), (true, true));
     fixture.close().await;
 }

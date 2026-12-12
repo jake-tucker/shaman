@@ -1574,10 +1574,27 @@ async fn generate_pull_request_draft(State(state): State<AppState>, request: Req
 }
 
 async fn begin_action(State(state): State<AppState>, request: Request) -> Response {
-    let request = match decode_session_command(&state, request, "git action").await {
-        Ok(request) => request,
-        Err(response) => return response,
-    };
+    let headers = request.headers().clone();
+    let request: StackedGitActionRequest =
+        match decode_session_command(&state, request, "git action").await {
+            Ok(request) => request,
+            Err(response) => return response,
+        };
+    // What reaches GitHub of it takes a Peer's being let change GitHub, beside
+    // operating Sessions, which its route takes (ADR-0114). One this build
+    // does not know may.
+    let reaches_github = request.action.pushes()
+        || request.action.creates_pull_request()
+        || request.action == GitStackedAction::Unknown;
+    if reaches_github
+        && let Err(refused) = super::brokered::refuse_peer_lacking(
+            &state,
+            &headers,
+            crate::protocol::PeerCapability::ForgeWrite,
+        )
+    {
+        return refused;
+    }
     match state.git_actions.begin(request).await {
         Ok(action_id) => Json(StackedGitActionStarted { action_id }).into_response(),
         Err(error) => refusal(&state, error),

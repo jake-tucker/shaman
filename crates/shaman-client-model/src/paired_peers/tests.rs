@@ -144,6 +144,8 @@ fn a_preset_chosen_is_asked_for_whole() {
                 PeerCapability::SessionsOperate,
                 PeerCapability::FilesystemRead,
                 PeerCapability::UsageRead,
+                PeerCapability::ForgeRead,
+                PeerCapability::ForgeWrite,
                 PeerCapability::AgentsRemote
             ],
             Some(PostureCeiling::Ask)
@@ -169,6 +171,8 @@ fn pausing_allows_nothing_and_leaves_the_ceiling_to_be_found_again() {
                 PeerCapability::SessionsOperate,
                 PeerCapability::FilesystemRead,
                 PeerCapability::UsageRead,
+                PeerCapability::ForgeRead,
+                PeerCapability::ForgeWrite,
                 PeerCapability::AgentsRemote
             ],
             None

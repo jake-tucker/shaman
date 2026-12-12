@@ -450,7 +450,7 @@ impl Redeemer {
         if !self.protocol.speaks_with(enrolled.protocol_version) {
             return Err(Behind::Server.pairing_refused());
         }
-        let grant = enrolled.grant.grant();
+        let grant = enrolled.grant.grant_spoken_at(enrolled.protocol_version);
         let name = request.name.unwrap_or(enrolled.hostname).trim().to_owned();
         validate_remote_name(&name)?;
         self.ensure_remote_name_free(&name, replaced)?;
@@ -496,7 +496,7 @@ impl Redeemer {
                 return Err(error);
             }
         };
-        let grant = enrolled.grant.grant();
+        let grant = enrolled.grant.grant_spoken_at(enrolled.protocol_version);
         remote.hear_grant(grant.clone());
         // The Pairing is made: whatever its records say from here on, it
         // stands, and is answered as made — unless the key it was made under
@@ -1340,17 +1340,20 @@ impl Redeemer {
             if !response.status().is_success() || !protocol.speaks_with_stated(response.headers()) {
                 return Err(Followed::Refused);
             }
+            // What the Remote grants is read as the version it speaks says.
+            let spoken =
+                crate::speaking::stated_version(response.headers()).unwrap_or(protocol.version);
             let mut told = Telling::new(response.into_body());
             let relays = told.next().await?;
-            Ok((told, relays))
+            Ok((told, relays, spoken))
         })
         .await;
-        let (mut told, said) = match first {
+        let (mut told, said, spoken) = match first {
             Ok(Ok(first)) => first,
             Ok(Err(followed)) => return followed,
             Err(_) => return Followed::Lost,
         };
-        if !self.take_up_told(remote, held, &said) {
+        if !self.take_up_told(remote, held, &said, spoken) {
             return Followed::LetGo;
         }
         self.hooked(|hooks| hooks.told(self, &*remote, &client, said.offer));
@@ -1366,7 +1369,7 @@ impl Redeemer {
                     }
                 }
                 said = told.next() => match said {
-                    Ok(said) if self.take_up_told(remote, held, &said) => {
+                    Ok(said) if self.take_up_told(remote, held, &said, spoken) => {
                         if let Some(client) = held.upgrade() {
                             self.hooked(|hooks| hooks.told(self, &*remote, &client, said.offer));
                         }
@@ -1395,6 +1398,7 @@ impl Redeemer {
         followed: &mut StoredRemote,
         client: &Weak<PairingHttpClient>,
         said: &OfferedRelays,
+        spoken: u32,
     ) -> bool {
         let _changing = self.changing();
         let clients = self
@@ -1411,7 +1415,7 @@ impl Redeemer {
         let stored = &mut remotes[index];
         let before = stored.remote.clone();
         stored.remote.ways = kept_up(&before.ways, &said.relays);
-        stored.remote.hear_grant(said.grant.grant());
+        stored.remote.hear_grant(said.grant.grant_spoken_at(spoken));
         let StoredRemote {
             remote, answered, ..
         } = stored;
@@ -1672,7 +1676,10 @@ impl Redeemer {
                         // judged this side against its own in answering.
                         Some(health) => {
                             let status = if protocol.speaks_with(health.protocol_version) {
-                                self.take_up_grant(remote, health.grant.grant());
+                                self.take_up_grant(
+                                    remote,
+                                    health.grant.grant_spoken_at(health.protocol_version),
+                                );
                                 RemoteStatus::Available
                             } else {
                                 RemoteStatus::Behind

@@ -600,6 +600,8 @@ mod tests {
             writes: BrokerForgeWrites::Full,
             read_only: false,
             held_to: None,
+            peers_read: true,
+            peers_write: true,
         };
         let told = |profile: BrokerProfile, forge| {
             note_for(

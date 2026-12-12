@@ -674,6 +674,8 @@ mod tests {
                             "sessions:operate",
                             "filesystem:read",
                             "usage:read",
+                            "forge:read",
+                            "forge:write",
                         ],
                         "posture_ceiling": "routine",
                         "paired_at": "2023-11-14T22:13:20.123Z",

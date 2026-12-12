@@ -9573,6 +9573,14 @@
         },
         {
           "type": "string",
+          "const": "forge:read"
+        },
+        {
+          "type": "string",
+          "const": "forge:write"
+        },
+        {
+          "type": "string",
           "const": "agents:remote"
         },
         {

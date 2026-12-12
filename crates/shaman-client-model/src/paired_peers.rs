@@ -96,6 +96,15 @@ pub const fn capability_words(capability: PeerCapability) -> ChoiceWords {
             ("Browse directories", "List the directories of this machine")
         }
         PeerCapability::UsageRead => ("Read usage metrics", "See what agents here have used"),
+        PeerCapability::ForgeRead => (
+            "Read GitHub",
+            "Read issues, pull requests and their checks as this machine is signed in to GitHub",
+        ),
+        PeerCapability::ForgeWrite => (
+            "Change GitHub",
+            "File, edit, comment on, review and merge, and push and open pull requests, as this \
+             machine is signed in to GitHub",
+        ),
         PeerCapability::AgentsRemote => (
             "Let its agents act here",
             "Have agents there act on sessions here, and run subagents here",

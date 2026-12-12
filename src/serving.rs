@@ -277,7 +277,7 @@ struct PeerRecords {
 /// written to disk, and the Session store, which reads this under a lock of
 /// its own, may wait on no disk.
 #[derive(Clone, Default)]
-pub(crate) struct HeldCeilings(Arc<RwLock<HashMap<String, PostureCeiling>>>);
+pub(crate) struct HeldCeilings(Arc<RwLock<HashMap<String, PeerGrant>>>);
 
 impl HeldCeilings {
     fn take_up(&self, peers: &[StoredPeer]) {
@@ -286,18 +286,27 @@ impl HeldCeilings {
             .write()
             .expect("Posture Ceilings lock is not poisoned") = peers
             .iter()
-            .map(|peer| (peer.id.clone(), peer.posture_ceiling))
+            .map(|peer| (peer.id.clone(), peer.grant()))
             .collect();
+    }
+
+    fn held(&self, peer: &str) -> Option<PeerGrant> {
+        self.0
+            .read()
+            .expect("Posture Ceilings lock is not poisoned")
+            .get(peer)
+            .cloned()
     }
 }
 
 impl crate::sessions::PeerCeilings for HeldCeilings {
     fn posture_ceiling(&self, peer: &str) -> Option<PostureCeiling> {
-        self.0
-            .read()
-            .expect("Posture Ceilings lock is not poisoned")
-            .get(peer)
-            .copied()
+        self.held(peer).map(|grant| grant.posture_ceiling())
+    }
+
+    fn allows(&self, peer: &str, capability: PeerCapability) -> bool {
+        self.held(peer)
+            .is_some_and(|grant| grant.allows(capability))
     }
 }
 
@@ -321,17 +330,23 @@ impl PeerRecords {
     }
 
     /// What resolves once the Peer enrolled with `public_key` no longer holds
-    /// `capability`, or is enrolled no longer.
+    /// each of `capabilities`, or is enrolled no longer.
     fn disallowed(
         &self,
         public_key: Vec<u8>,
-        capability: PeerCapability,
+        capabilities: Vec<PeerCapability>,
     ) -> impl Future<Output = ()> + Send + 'static {
         let peers = self.clone();
         // Listening from before it is first judged, so no change is missed.
         let mut changes = self.changes.subscribe();
         async move {
-            while peers.find(&public_key, |peer| peer.grant().allows(capability)) == Some(true) {
+            while peers.find(&public_key, |peer| {
+                let grant = peer.grant();
+                capabilities
+                    .iter()
+                    .all(|capability| grant.allows(*capability))
+            }) == Some(true)
+            {
                 if changes.changed().await.is_err() {
                     std::future::pending::<()>().await;
                 }
@@ -3009,7 +3024,7 @@ async fn forward_peer_api(
     // a pull request or an issue to a Session here (ADR-0112). Either is the
     // Peer's own word, which only ever asks more of it.
     let for_an_agent = request.headers().contains_key(FOR_AGENT_HEADER)
-        && access == PeerAccess::Requires(PeerCapability::SessionsOperate);
+        && access.takes(PeerCapability::SessionsOperate);
     let as_sidekick =
         (takes_an_author && request.headers().contains_key(AUTHOR_HEADER)) || for_an_agent;
     if let Some(capability) = lacking(&peer.grant, access, as_sidekick) {
@@ -3091,9 +3106,12 @@ async fn forward_peer_api(
     }
     let disallowed = match access {
         PeerAccess::Enrolled => None,
-        PeerAccess::Requires(capability) => {
-            Some(state.controller.peers.disallowed(peer_key, capability))
-        }
+        access => Some(
+            state
+                .controller
+                .peers
+                .disallowed(peer_key, access.capabilities()),
+        ),
     };
     match forward_to_local_api(local_api, request, vouched, gzip, disallowed).await {
         Ok(response) => response,
@@ -4944,30 +4962,37 @@ mod tests {
         );
     }
 
-    /// How many routes each Capability lets a Peer ask, as ADR-0106 counts
-    /// them.
+    /// How many routes take each Capability, as ADR-0106 and ADR-0114 count
+    /// them: a route acting on a Session through GitHub takes two.
     #[test]
     fn each_capability_lets_a_peer_ask_the_routes_it_is_known_by() {
-        let count = |access| {
+        let taking = |capability| {
             peer_access::PEER_ROUTES
                 .iter()
-                .filter(|(_, _, takes)| *takes == access)
+                .filter(|(_, _, takes)| takes.takes(capability))
                 .count()
         };
-        assert_eq!(count(PeerAccess::Enrolled), 1);
+        let enrolled = peer_access::PEER_ROUTES
+            .iter()
+            .filter(|(_, _, takes)| *takes == PeerAccess::Enrolled)
+            .count();
+        assert_eq!(enrolled, 1);
         for (capability, routes) in [
-            (PeerCapability::SessionsRead, 37),
+            (PeerCapability::SessionsRead, 22),
             (PeerCapability::FilesystemRead, 2),
             (PeerCapability::UsageRead, 2),
-            (PeerCapability::SessionsOperate, 47),
+            (PeerCapability::ForgeRead, 21),
+            (PeerCapability::ForgeWrite, 8),
+            (PeerCapability::SessionsOperate, 39),
             (PeerCapability::AgentsRemote, 6),
         ] {
-            assert_eq!(
-                count(PeerAccess::Requires(capability)),
-                routes,
-                "{capability:?}"
-            );
+            assert_eq!(taking(capability), routes, "{capability:?}");
         }
+        let both = peer_access::PEER_ROUTES
+            .iter()
+            .filter(|(_, _, takes)| matches!(takes, PeerAccess::RequiresBoth(..)))
+            .count();
+        assert_eq!(both, 6);
     }
 
     /// Every route of pull requests — a Worktree's status and its branch's

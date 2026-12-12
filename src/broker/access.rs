@@ -190,6 +190,10 @@ pub(crate) struct ForgeReach {
     /// The Posture Ceiling below `unrestricted` the Peers whose work the
     /// caller is hold it to, where any do (ADR-0107).
     pub(crate) held_to: Option<PostureCeiling>,
+    /// Whether every Peer whose work the caller is lets it read GitHub here,
+    /// and change it: so where it is no Peer's (ADR-0114).
+    pub(crate) peers_read: bool,
+    pub(crate) peers_write: bool,
 }
 
 impl ForgeReach {
@@ -203,6 +207,8 @@ impl ForgeReach {
         writes: BrokerForgeWrites::ReadOnly,
         read_only: true,
         held_to: None,
+        peers_read: false,
+        peers_write: false,
     };
 
     /// Whether the caller may change anything on a Forge.
@@ -212,6 +218,7 @@ impl ForgeReach {
             && self.pinned
             && !self.read_only
             && self.held_to.is_none()
+            && self.peers_write
             && !matches!(self.writes, BrokerForgeWrites::ReadOnly)
     }
 
@@ -277,6 +284,8 @@ impl ForgeStanding {
             writes: settings.settings.broker.forge_writes.stricter(stand.writes),
             read_only: stand.read_only,
             held_to: stand.held_to,
+            peers_read: stand.peers_read,
+            peers_write: stand.peers_write,
         }
     }
 
