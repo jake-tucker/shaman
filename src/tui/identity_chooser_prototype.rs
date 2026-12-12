@@ -95,6 +95,8 @@ const OLD_TPM: &str = "This PC's TPM (2.0, revision 1.59) cannot make ML-DSA key
                        from revision 1.85 on.";
 const TPM_DENIED: &str = "Shaman may not use this machine's TPM: /dev/tpmrm0 belongs to the \
                           group tss, and this user is not in it.";
+const WHOLE_KEY: &str = "This machine's hardware keeps the whole key, so nothing weaker is \
+                         offered.";
 const NO_TPM: &str = "This machine has no TPM, so nothing in it can keep a key in hardware.";
 
 const MACHINES: [Machine; 6] = [
@@ -108,8 +110,8 @@ const MACHINES: [Machine; 6] = [
         offers: [
             Offer::Yes,
             Offer::Skipped("This Mac's Secure Enclave makes the larger ML-DSA-87 key."),
-            Offer::Yes,
-            Offer::Yes,
+            Offer::Skipped(WHOLE_KEY),
+            Offer::Skipped(WHOLE_KEY),
         ],
         probes: &[
             Probe {
@@ -201,8 +203,8 @@ const MACHINES: [Machine; 6] = [
         offers: [
             Offer::No("This PC's TPM makes ML-DSA-65 keys and not the larger ML-DSA-87."),
             Offer::Yes,
-            Offer::Yes,
-            Offer::Yes,
+            Offer::Skipped(WHOLE_KEY),
+            Offer::Skipped(WHOLE_KEY),
         ],
         probes: &[
             Probe {
@@ -585,18 +587,19 @@ impl IdentityChooserPrototype {
     fn settle(&mut self) {
         let takes = self.probe_takes();
         let machine = self.machine();
-        let one_answer = self.variant == 0;
         if let Some(open) = self.open.as_mut()
             && open.stage == Stage::Probing
             && open.began.elapsed() >= takes
         {
             open.cursor = machine.strongest();
-            // Variant A has one answer to give; where that is software alone,
-            // the answer is the question ADR-0096 already asks.
-            open.stage = if one_answer && machine.strongest() == Strategy::Software {
-                Stage::Consenting { on_act: false }
-            } else {
-                Stage::Choosing
+            open.stage = match machine.offered().as_slice() {
+                // Software alone is all there is: the one question, with
+                // the keys on allowing it.
+                [Strategy::Software] => Stage::Consenting { on_act: true },
+                // Hardware keeps the whole key: nothing to choose, so the
+                // key is made with no step drawn at all.
+                [only] => Stage::Making(*only, Instant::now()),
+                _ => Stage::Choosing,
             };
         }
     }
@@ -701,9 +704,9 @@ impl IdentityChooserPrototype {
             }
             Stage::Making(..) => {}
             Stage::Consenting { on_act } => {
-                // Where software alone is all this machine offers, variant A
-                // asked nothing before this, so leaving it leaves the step.
-                let only = variant == 0 && machine.strongest() == Strategy::Software;
+                // Where software alone is all this machine offers, nothing
+                // was asked before this, so leaving it leaves the step.
+                let only = machine.offered() == [Strategy::Software];
                 let back = |prototype: &mut Self| {
                     if only {
                         prototype.cancel()
@@ -833,6 +836,11 @@ impl IdentityChooserPrototype {
         spinner_frame: usize,
     ) -> Option<Drawn> {
         let open = self.open.as_ref()?;
+        // Where hardware keeps the whole key there is one choice, and no
+        // step: the overlay beneath goes on saying it is preparing.
+        if matches!(self.machine().offered().as_slice(), [only] if *only != Strategy::Software) {
+            return None;
+        }
         let view = View {
             open,
             machine: self.machine(),
@@ -1430,12 +1438,14 @@ pub fn no_terminal_said() -> String {
                 Strategy::Software => "software",
             })
             .collect::<Vec<_>>();
-        said.push_str(&format!(
-            "shaman: `shaman identity show` says more. To have chosen otherwise, `--identity {}` \
-             before the first use.\n\
-             shaman-invite-v2:… (the invite, on standard output)\n",
-            weaker.join("|")
-        ));
+        said.push_str("shaman: `shaman identity show` says more.");
+        if !weaker.is_empty() {
+            said.push_str(&format!(
+                " To have chosen otherwise, `--identity {}` before the first use.",
+                weaker.join("|")
+            ));
+        }
+        said.push_str("\nshaman-invite-v2:… (the invite, on standard output)\n");
     }
     said
 }
