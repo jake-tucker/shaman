@@ -6,3 +6,8 @@
 # this workspace.
 [env]
 COPILOT_SKIP_CLI_DOWNLOAD = "1"
+
+# Share sccache entries across worktrees, except where a crate embeds its
+# checkout's manifest path or directory in the compiled output.
+SCCACHE_BASEDIRS = { value = ".", relative = true }
+SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS = "CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH"
