@@ -1,5 +1,7 @@
 # Deliver an Invite by a short code, through a PAKE, with one guess for each code
 
+_Superseded at the pairing break by ADR-0118. Retire SPAKE2 and the short code entirely._
+
 _Extends ADR-0046, which left room for a convenience that ends "in an Invite's redemption or something as strong"._
 
 A Pairing through a Relay asked for a long string to be carried between two machines, often with no good channel between them. Where a machine has been found at a Relay (ADR-0064), a reader may now type a short code that machine's `/serve` shows, and the same Invite is delivered to them. This is a **short Invite**: a second way of delivering an Invite and not a new way of forming trust. What it delivers is previewed, trusted and redeemed as any other, over the same TLS 1.3 transport with the enrollment token in the certificate (ADR-0017, ADR-0045).

@@ -1,5 +1,7 @@
 # Offer to pair back by a standing record, and a token bound to one key
 
+_Under ADR-0115 the binding is to the answering identity's full fingerprint, including both keys of a hybrid._
+
 _Leaves ADR-0017's one-way Pairing as it is. Extends it: the ceremony that forms one Pairing may offer the opposite one, which comes to be an ordinary second Pairing of its own, formed by redeeming an Invite (ADR-0046)._
 
 A Pairing is one-way, so two machines that should reach each other take two ceremonies. `A` is the machine whose user pairs, redeeming `B`'s Invite: `A` holds a Remote of `B`, and `B` a Peer for `A`. **Configure Remote** on `A` offers *Also let `B` reach this machine*, off by default, since a Pairing lets the other machine run commands here. The second Pairing would have `B` hold a Remote of `A`, and `A` a Peer for `B`. `B` redeems `A`'s Invite.

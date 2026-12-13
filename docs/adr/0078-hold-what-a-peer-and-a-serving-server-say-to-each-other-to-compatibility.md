@@ -1,5 +1,7 @@
 # Hold what a Peer and a Serving Server say to each other to compatibility
 
+_ADR-0117 records one deliberate break including the ceremony and an exception to retaining trust. Additive compatibility resumes from the new floor._
+
 _Amends ADR-0017's refusal of a Pairing whose protocol version differs: a Pairing is refused only where one side is older than the other still speaks. Amends ADR-0047: what a Shaman upgrade carries forward gains enrolled Peers and known Remotes, and the Pairing's own structures no longer reject what they do not recognize. The promise for the Relay stands as ADR-0047 made it._
 
 A thin Client's app and the Servers it pairs with are updated apart (ADR-0077), and one phone paired with two Servers cannot match both once they are on different releases. Under the exact-match rule the protocol version moved 115 times in three months, so an installed app would have been refused after nearly every Server release. So, from the release that lands the mechanism below, everything a Peer may ask of a Serving Server stays backward compatible, in both directions: an older Peer works against a newer Serving Server, and a newer Peer against an older one. The Serving side is not told whether its Peer is a phone or a Server, so the one rule covers thin Clients and paired Servers alike, the ceremony that forms a Pairing included. Until that release the wire breaks as freely as it does today, and the version that release carries is the first floor.

@@ -1,5 +1,7 @@
 # Keep the command line a Client, and say what it means for an Agent with a shell
 
+_ADR-0118 retires short-code output, including the JSON field. `shaman serve invite` prints a full Invite and exits. Only `shaman serve pair` runs the interactive exchange on the command line._
+
 _Says where ADR-0043's bound ends for the Agent's shell, as ADR-0067 says it for the Agent's file writes._
 
 _Narrowed by ADR-0099 for `shaman update`: when a Server is running it attaches as a Client, and when none is running it executes the shared updater core standalone without starting a Server so it respects a Manual stop and never starts a Server only to replace it. Its `--yes` flag follows the same Agent-shell boundary recorded here._

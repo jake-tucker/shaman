@@ -1,5 +1,7 @@
 # Keep the Server identity key in non-exportable hardware by default
 
+_ADR-0116 revises selection, consent, markers, checks, replacement and notices. ADR-0117 ends grandfathering of pre-break identities and consent._
+
 _Supersedes ADR-0050's storage default and silent-fallback clauses while carrying forward its macOS signing identifier (`ai.shaman.cli`), UUID-keyed markers, never-silently-mint-over-a-marker invariant, debug/Cargo-run file default, and loopback-token exclusion. Paired with ADR-0097 for platform hardware bridges and signing concurrency._
 
 ADR-0050 moved a Server's identity key at rest into the platform credential store, falling back silently to an owner-only file when no store answered, while still loading the private key bytes into process memory where any same-user process admitted to the store could extract them. Under ADR-0081, `crates/shaman-pairing` already signs TLS 1.3 handshakes, X.509 certificates, and Relay proofs through an abstract `Signer` (`IdentitySigner`) with zero private key bytes in `IdentityMaterial`, and thin Clients already hold non-exportable hardware keys.

@@ -1,5 +1,7 @@
 # Pair Servers with mutual-key TLS over a second listener
 
+_ADR-0115 replaces raw key pins and self-signed leaves with whole-identity fingerprints and fresh proofs. ADR-0117 changes enrolment at the pairing break._
+
 _Extended by ADR-0066: the ceremony that forms a Pairing may offer the opposite one, which comes to be its own second Pairing by redeeming an Invite. A Pairing stays one-way._
 
 _Amended by ADR-0077: a thin Client, which has no Server on its own device, redeems an Invite and reaches its Remotes itself. A Client on a machine that has a Server still never dials a Remote._

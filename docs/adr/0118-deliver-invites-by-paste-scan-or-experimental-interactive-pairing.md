@@ -1,0 +1,9 @@
+# Deliver Invites by paste, scan or experimental interactive pairing
+
+Supersede ADR-0065. The [short-code investigation](https://github.com/jake-tucker/shaman/issues/1108) identified an offline guessing risk if the discrete logarithm assumption fails. Retire SPAKE2 outright. Every delivery method carries the same one-use Invite, including the full serving fingerprint, random 32-byte token, suggested hostname and all selected ways. Base32 costs more text than base64url but lets the QR payload use alphanumeric mode. Keep the compact two-module margin tested on a phone for an 80 × 24 terminal and always offer copy in the TUI.
+
+For two attended Servers sharing a Relay, accept the cost of typing a different verification code on each trusted screen. A single approval is easy to give carelessly. Require explicit opt-in on both machines and one explicitly opened attempt across all ways. Use an isolated, fresh mutual TLS connection. Bind a commitment to the exporter, suite, roles, both proven identities, offered Relay and directions. Check each entry locally. Release the Invite only after the issuer's check. The recipient checks its entry and the delivered binding before ordinary preview and confirmation. A failed attempt alone leaves the Invite usable.
+
+Both endpoints know both answers. Delaying one display guides an honest reader but cannot prove the other entry occurred. The [verification protocol](https://github.com/jake-tucker/shaman/issues/1126#issuecomment-7669726861) therefore stays off by default in Experimental pending satisfactory independent cryptographic review of the implementation and UI. One 40-bit guess in each direction per authorised attempt is a separate target for each harm, still unproven. A practical attack disables the feature until fixed. Full Invites remain available independently.
+
+See the [implementation spec](https://github.com/jake-tucker/shaman/issues/1130).

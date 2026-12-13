@@ -1,5 +1,7 @@
 # Hold the Relay to compatibility the rest of Shaman is not held to
 
+_ADR-0117 retires legacy state before the first stable Relay release. The compatibility promise from that release stands._
+
 _Amended by ADR-0078: what a Peer and a Serving Server say to each other is held to compatibility too, from the release that lands its mechanism. A Shaman upgrade then also carries forward enrolled Peers and known Remotes, and the Pairing's own structures tolerate what they do not recognize. Everything below about the Relay stands._
 
 _Extended by ADR-0090: a Server names its key's fingerprint as it opens each connection, so a Relay can be spread over Accounts. It is part of what version 1 freezes._

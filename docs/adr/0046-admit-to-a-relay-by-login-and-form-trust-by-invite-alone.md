@@ -1,5 +1,7 @@
 # Admit to a Relay by login, and form trust by Invite alone
 
+_ADR-0118 replaces the short code with optional interactive delivery. Trust still comes from redeeming an Invite._
+
 _Amended by ADR-0064: logged-in machines can now find each other through their Relay, as this decision left room for. Finding pairs nothing, and a Pairing is still formed only by redeeming an Invite._
 
 _Extended by ADR-0065: that Invite may now be delivered by a short code, a password-authenticated key exchange the Relay carries and cannot read, which is as strong as this decision asks._

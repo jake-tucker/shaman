@@ -1,5 +1,7 @@
 # Back Server hardware keys with per-platform native bridges and a dedicated signing thread
 
+_ADR-0116 extends the native bridges, replaces the P-256-only assumptions and amends signing admission, scheduling and deadlines._
+
 _Companion to ADR-0096, which settles the hardware-by-default policy, marker schema, and replacement lifecycle. Leaves `crates/shaman-pairing::signer::Signer` (ADR-0081) synchronous and iOS-safe._
 
 Hardware-backed ECDSA P-256 signing must work across macOS (both bare signed CLI and `Shaman.app/Contents/Helpers/shaman`, ADR-0083), Windows (`x86_64` and `aarch64`), and Linux (`x86_64` and `aarch64`) without introducing macOS provisioning profiles, native C TPM library dependencies, or Tokio worker starvation from ~70–120 ms discrete TPM signatures.

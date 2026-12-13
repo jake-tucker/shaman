@@ -1,5 +1,7 @@
 # Let a Login stand until removed, and have the Relay keep its Account current
 
+_ADR-0117 retires legacy logins once. Under ADR-0116 clearing local state cannot guarantee removal at the Relay._
+
 _Amended by ADR-0064: a Server logged in by phished device login no longer holds nothing under the Account. It learns the Account's hostnames and fingerprints, and whether each is waiting to be reached, though nothing it learns lets it be trusted._
 
 A Server reached through a Relay is usually one nobody is sitting at (ADR-0046), so nothing about staying logged in may need someone at that machine. A Login is formed once: the Server's user logs in through an identity provider, and the Relay ties the resulting Account to that Server's identity key, the one ADR-0017 already gave it. From then on the Server proves itself by that key each time it connects and holds no other credential for the Relay, and the Login stands until the Server's user removes the Relay or the Relay's operator removes the Login. Whether the Account is still admitted is the Relay's to find out, without the Server: only the Relay ever speaks to an identity provider, and it checks each Account against its admission rules on its own. When an Account no longer satisfies them the Relay refuses every Login under it and cuts at once the connections it has joined for it, but forgets nothing, and one fresh login from any Server of that Account restores them all. An operator may also require a fresh login every so many days — off by default, and met the same way.

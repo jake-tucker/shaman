@@ -1,5 +1,7 @@
 # Keep a thin Client's identity key where it cannot leave its device
 
+_ADR-0116 keeps device custody and requires Secure Enclave ML-DSA for the phone. ADR-0117 retires its old identity once._
+
 _Follows ADR-0077, which left where a thin Client keeps its key to a decision of its own, and ADR-0080, which has the app hand the core a way to sign with it. Leaves ADR-0050 as it is: a Server's key stays in the platform credential store, and a Server key that never leaves hardware remains #513._
 
 _Update: Server hardware-backed identity keys have since been decided in ADR-0096 and ADR-0097, superseding ADR-0050 while leaving every thin-Client decision here untouched._
