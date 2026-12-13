@@ -40,9 +40,9 @@ use shaman_pairing::{
     },
     pq::{
         ArrivalKind, AuthenticatedPeerConnection, BoundedArrivalInbox, ClientEligibility,
-        CountingStream, ENROLL_PATH, EnrollmentRequestV2, EstablishedGuard, PqClientVerifier,
-        PqRemoteStore, PqServingMultiplexer, ServingAdmissionConfig, ServingHandshakeAdmission,
-        pq_server_config,
+        CountingStream, ENROLL_PATH, EnrollmentRequestV2, EstablishedGuard,
+        MultiplexerShutdownHandle, PqClientVerifier, PqRemoteStore, PqServingMultiplexer,
+        ServingAdmissionConfig, ServingHandshakeAdmission, pq_server_config,
     },
 };
 use tokio::{net::TcpListener, task::JoinHandle};
@@ -913,6 +913,7 @@ pub(crate) struct PqDirectServer {
     core: PqServingCore,
     verifier: Arc<PqClientVerifier>,
     admission: ServingHandshakeAdmission,
+    multiplexer_shutdown: MultiplexerShutdownHandle,
     carried_inbox: BoundedArrivalInbox,
     quic_inbox: BoundedArrivalInbox,
     task: JoinHandle<()>,
@@ -966,6 +967,7 @@ impl PqDirectServer {
         if let Some(wsl) = wsl_listener {
             multiplexer.attach_wsl_listener(wsl, None);
         }
+        let multiplexer_shutdown = multiplexer.shutdown_handle();
         let carried_inbox = multiplexer.carried_inbox();
         let quic_inbox = multiplexer.quic_inbox();
 
@@ -1004,6 +1006,7 @@ impl PqDirectServer {
             core,
             verifier,
             admission,
+            multiplexer_shutdown,
             carried_inbox,
             quic_inbox,
             task,
@@ -1022,23 +1025,23 @@ impl PqDirectServer {
         &self.verifier
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn admission(&self) -> &ServingHandshakeAdmission {
         &self.admission
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn carried_inbox(&self) -> BoundedArrivalInbox {
         self.carried_inbox.clone()
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn quic_inbox(&self) -> BoundedArrivalInbox {
         self.quic_inbox.clone()
     }
 
     pub(crate) fn shutdown(&self) {
-        self.admission.shutdown();
+        self.multiplexer_shutdown.shutdown();
         self.core.connections.revoke_all();
         self.task.abort();
     }
@@ -2389,8 +2392,10 @@ mod tests {
     #[tokio::test]
     async fn pq_direct_server_bounds_shared_handshakes_keeps_established_http2_responsive_and_recovers()
      {
-        use shaman_pairing::pq::dial_direct_pq_tls;
+        use shaman_identity::FakeSigningClock;
+        use shaman_pairing::pq::{SERVING_HANDSHAKE_TIMEOUT, dial_direct_pq_tls};
 
+        let clock = FakeSigningClock::new();
         let server_signer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [0x51; 32]);
         let peer_signer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [0x52; 32]);
         let core = PqServingCore::new(
@@ -2398,9 +2403,12 @@ mod tests {
             "admission-host",
             PairingProtocol::CURRENT,
         );
+        // Keep the REAL 10-second `SERVING_HANDSHAKE_TIMEOUT` driven by
+        // `FakeSigningClock` so silent handshakes expire deterministically with
+        // zero wall-clock sleep.
         let admission_cfg = ServingAdmissionConfig::default()
             .with_max_handshakes(4)
-            .with_handshake_timeout(Duration::from_millis(120))
+            .with_clock(clock.clone())
             .with_dialled_queue_capacity(1)
             .with_carried_queue_capacity(2);
         let server = PqDirectServer::start_with_admission(core.clone(), admission_cfg, None)
@@ -2443,7 +2451,7 @@ mod tests {
             let _ = h2_conn.await;
         });
 
-        // Saturate all 4 shared handshake slots using silent Direct + Carried arrivals.
+        // Saturate all 4 shared handshake slots using silent Direct + Carried + QUIC arrivals.
         let mut silent = Vec::new();
         for _ in 0..2 {
             let tcp = tokio::net::TcpStream::connect(server.addr())
@@ -2452,18 +2460,21 @@ mod tests {
             silent.push(Box::new(tcp) as Box<dyn ByteStream>);
         }
         let carried_inbox = server.carried_inbox();
-        for _ in 0..2 {
-            let (client_end, server_end) = tokio::io::duplex(1024);
-            let _ = carried_inbox.try_submit(server_end, None, None);
-            silent.push(Box::new(client_end));
-        }
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let (carried_client, carried_server) = tokio::io::duplex(1024);
+        let _ = carried_inbox.try_submit(carried_server, None, None);
+        silent.push(Box::new(carried_client));
+        let quic_inbox = server.quic_inbox();
+        let (quic_client, quic_server) = tokio::io::duplex(1024);
+        let _ = quic_inbox.try_submit(quic_server, None, None);
+        silent.push(Box::new(quic_client));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1000);
         while server.admission().metrics_snapshot().active_handshakes < 4 {
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "4 silent arrivals fill shared budget"
             );
-            tokio::time::sleep(Duration::from_millis(2)).await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
         // Established connection must remain responsive while all 4 handshake slots are full!
         for _ in 0..5 {
@@ -2487,16 +2498,17 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::OK);
         }
 
-        // Wait for silent handshakes to expire on the 120ms deadline and recover all 4 slots.
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Advance the injected clock by the real 10-second `SERVING_HANDSHAKE_TIMEOUT`
+        // so silent handshakes expire deterministically with zero wall-clock sleep.
+        clock.advance(SERVING_HANDSHAKE_TIMEOUT);
         drop(silent);
-        let recover_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let recover_deadline = tokio::time::Instant::now() + Duration::from_millis(1000);
         while server.admission().available_slots() < 4 {
             assert!(
                 tokio::time::Instant::now() < recover_deadline,
                 "slots must recover after silent clients expire"
             );
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
         assert_eq!(
             server.admission().metrics_snapshot().peak_active_handshakes,

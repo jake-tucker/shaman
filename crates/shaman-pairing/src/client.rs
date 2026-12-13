@@ -588,6 +588,11 @@ impl PairingHttpClient {
             self.remote_dials_coalesced.fetch_add(1, Ordering::AcqRel);
             return (flight.id, flight.outcome.clone(), waiting);
         }
+        // Cleanly abort any prior in-flight dial for a different ways snapshot
+        // so it is never stranded when `ways` changes mid-dial.
+        if let Some(prev) = current.take() {
+            prev.abort.abort();
+        }
         let id = self.remote_dials_started.fetch_add(1, Ordering::AcqRel) + 1;
         let direct_conns: Vec<(Way, Arc<SharedConnection>)> = direct
             .iter()

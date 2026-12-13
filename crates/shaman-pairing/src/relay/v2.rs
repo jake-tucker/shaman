@@ -849,6 +849,12 @@ impl PqRelayPresence {
 
     /// Stops the presence loop and cancels any in-flight join take-ups.
     pub fn shutdown(self) {
+        drop(self);
+    }
+}
+
+impl Drop for PqRelayPresence {
+    fn drop(&mut self) {
         self.cancel.cancel();
         self.task.abort();
     }

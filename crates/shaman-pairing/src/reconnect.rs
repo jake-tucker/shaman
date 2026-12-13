@@ -417,6 +417,10 @@ impl<T: Clone + Send + Sync + 'static> RemoteReconnectCoordinator<T> {
             let active = state.next_allowed_at.is_some_and(|until| until > now);
             state.next_allowed_at = None;
             state.backoff.reset();
+            // Signal bypass while holding `state` so a caller subscribing under
+            // the same lock can never miss a concurrent wakeup.
+            self.bypass
+                .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
             active
         };
         if had_active_backoff {
@@ -424,8 +428,6 @@ impl<T: Clone + Send + Sync + 'static> RemoteReconnectCoordinator<T> {
                 .explicit_retry_bypasses
                 .fetch_add(1, Ordering::AcqRel);
         }
-        self.bypass
-            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
         had_active_backoff
     }
 
@@ -472,7 +474,7 @@ impl<T: Clone + Send + Sync + 'static> RemoteReconnectCoordinator<T> {
         let dial_way = Arc::new(dial_way);
         enum Step<T> {
             Join(u64, SharedRaceFuture<T>, Arc<watch::Sender<()>>),
-            WaitUntil(tokio::time::Instant),
+            WaitUntil(tokio::time::Instant, watch::Receiver<u64>),
             Started(u64, SharedRaceFuture<T>, Arc<watch::Sender<()>>),
         }
         loop {
@@ -490,8 +492,17 @@ impl<T: Clone + Send + Sync + 'static> RemoteReconnectCoordinator<T> {
                     && let Some(until) = state.next_allowed_at
                     && until > tokio::time::Instant::now()
                 {
-                    Step::WaitUntil(until)
+                    // Subscribe while holding `state` so an ExplicitUserRetry
+                    // calling `bypass_backoff()` cannot slip between unlock and
+                    // subscribe.
+                    Step::WaitUntil(until, self.bypass.subscribe())
                 } else {
+                    // Cleanly retire any prior in-flight race (for example,
+                    // when `ways` changed mid-dial) so it cannot be stranded or
+                    // double-advance backoff.
+                    if let Some(prev) = state.in_flight.take() {
+                        prev.abort.abort();
+                    }
                     let id = state.next_id;
                     state.next_id = state.next_id.wrapping_add(1);
                     let waiting = Arc::new(watch::Sender::new(()));
@@ -508,13 +519,16 @@ impl<T: Clone + Send + Sync + 'static> RemoteReconnectCoordinator<T> {
                         let mut guard = state_for_task
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if guard.in_flight.as_ref().is_some_and(|f| f.id == id) {
+                        let is_current = guard.in_flight.as_ref().is_some_and(|f| f.id == id);
+                        if is_current {
                             guard.in_flight = None;
                         }
                         match &result {
                             Ok((way, _)) => {
-                                guard.backoff.reset();
-                                guard.next_allowed_at = None;
+                                if is_current {
+                                    guard.backoff.reset();
+                                    guard.next_allowed_at = None;
+                                }
                                 metrics_for_task
                                     .attempts_succeeded
                                     .fetch_add(1, Ordering::AcqRel);
@@ -526,8 +540,11 @@ impl<T: Clone + Send + Sync + 'static> RemoteReconnectCoordinator<T> {
                                     .fetch_add(1, Ordering::AcqRel);
                             }
                             Err(_) => {
-                                let delay = guard.backoff.next();
-                                guard.next_allowed_at = Some(tokio::time::Instant::now() + delay);
+                                if is_current {
+                                    let delay = guard.backoff.next();
+                                    guard.next_allowed_at =
+                                        Some(tokio::time::Instant::now() + delay);
+                                }
                                 metrics_for_task
                                     .attempts_failed
                                     .fetch_add(1, Ordering::AcqRel);
@@ -570,9 +587,8 @@ impl<T: Clone + Send + Sync + 'static> RemoteReconnectCoordinator<T> {
                     };
                     return future.await;
                 }
-                Step::WaitUntil(until) => {
+                Step::WaitUntil(until, mut bypass_rx) => {
                     self.metrics.backoff_waits.fetch_add(1, Ordering::AcqRel);
-                    let mut bypass_rx = self.bypass.subscribe();
                     tokio::select! {
                         biased;
                         _ = bypass_rx.changed() => {}
@@ -998,5 +1014,58 @@ mod tests {
         assert!(waiter.await.unwrap(), "explicit retry must bypass backoff");
         assert_eq!(before_bypass.elapsed(), Duration::ZERO);
         assert_eq!(recovery.bypasses(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ways_mismatch_aborts_prior_in_flight_race_without_double_advancing_backoff() {
+        let coordinator = RemoteReconnectCoordinator::<u64>::with_backoff(
+            JitteredBackoff::with_fraction_bps(
+                Duration::from_secs(10),
+                Duration::from_secs(60),
+                10_000,
+            ),
+            Duration::from_millis(50),
+        );
+        let ways_a = vec![Way::Direct("127.0.0.1:7001".parse().unwrap())];
+        let ways_b = vec![Way::Direct("127.0.0.1:7002".parse().unwrap())];
+
+        let started_a = Arc::new(Notify::new());
+        let started_a_c = Arc::clone(&started_a);
+        let c1 = coordinator.clone();
+        let w1 = ways_a.clone();
+        let task_a = tokio::spawn(async move {
+            c1.connect(&w1, ReconnectTrigger::Automatic, move |_way, _cancel| {
+                let s = Arc::clone(&started_a_c);
+                async move {
+                    s.notify_one();
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    Err("stale ways failed".to_owned())
+                }
+            })
+            .await
+        });
+        started_a.notified().await;
+
+        // A concurrent caller with updated ways cleanly aborts the prior race
+        // and only advances backoff once when the new race fails.
+        let res_b = coordinator
+            .connect(
+                &ways_b,
+                ReconnectTrigger::Automatic,
+                |_way, _cancel| async { Err("updated ways failed".to_owned()) },
+            )
+            .await;
+        assert!(res_b.is_err());
+
+        let res_a = task_a.await.unwrap();
+        assert!(
+            res_a.as_ref().is_err_and(|err| err.cancelled),
+            "superseded race must abort cleanly as cancelled, got {res_a:?}"
+        );
+        let backoff_attempts = coordinator.state.lock().unwrap().backoff.attempts();
+        assert_eq!(
+            backoff_attempts, 1,
+            "superseded race must not double-advance backoff"
+        );
     }
 }

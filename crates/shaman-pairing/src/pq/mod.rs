@@ -16,10 +16,10 @@ mod tests;
 pub use admission::{
     AdmissionShed, AdmissionWayMetrics, ArrivalKind, BoundedArrivalInbox, CARRIED_ARRIVALS_QUEUED,
     CountingStream, DIALLED_ARRIVALS_QUEUED, EstablishedGuard, EstablishedPqConnection,
-    HandshakeFailureKind, HandshakeSlot, PqServingMultiplexer, RELAY_TAKE_UPS_AT_ONCE,
-    SERVING_HANDSHAKE_TIMEOUT, SERVING_HANDSHAKES_AT_ONCE, ServingAdmissionConfig,
-    ServingAdmissionMetricsSnapshot, ServingArrival, ServingHandshakeAdmission,
-    ServingHandshakeError,
+    HandshakeFailureKind, HandshakeSlot, MultiplexerShutdownHandle, PqServingMultiplexer,
+    RELAY_TAKE_UPS_AT_ONCE, SERVING_HANDSHAKE_TIMEOUT, SERVING_HANDSHAKES_AT_ONCE,
+    ServingAdmissionConfig, ServingAdmissionMetricsSnapshot, ServingArrival,
+    ServingHandshakeAdmission, ServingHandshakeError,
 };
 
 pub use enrolment::{

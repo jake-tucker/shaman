@@ -23,7 +23,9 @@
 //!   without ever logging keys, tokens, nonces, or signatures.
 
 use std::{
-    fmt, io,
+    fmt,
+    future::Future,
+    io,
     pin::Pin,
     sync::{
         Arc,
@@ -33,12 +35,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use shaman_identity::{SignCancelToken, SignContext, SignOrigin, SigningClock, SystemSigningClock};
+use shaman_identity::{
+    DeadlineRegistration, SignCancelToken, SignContext, SignOrigin, SigningClock,
+    SystemSigningClock,
+};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpListener,
     sync::{OwnedSemaphorePermit, Semaphore, mpsc},
-    task::JoinHandle,
+    task::{AbortHandle, JoinHandle},
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 
@@ -793,17 +798,48 @@ impl ServingHandshakeAdmission {
         let slot = self
             .try_acquire_slot(kind, enclosing_deadline)
             .map_err(ServingHandshakeError::Shed)?;
+        self.accept_pq_with_slot(slot, acceptor, io, external_cancel)
+            .await
+    }
 
+    /// Runs a post-quantum mutual TLS 1.3 serving handshake using a
+    /// pre-acquired [`HandshakeSlot`], enabling callers such as
+    /// [`PqServingMultiplexer`] to shed excess arrivals synchronously before
+    /// spawning any task.
+    ///
+    /// Enforces the enclosing deadline against the configured [`SigningClock`]
+    /// (both [`shaman_identity::SystemSigningClock`] in production and
+    /// deterministic [`shaman_identity::FakeSigningClock`] in CI).
+    pub async fn accept_pq_with_slot<IO>(
+        &self,
+        slot: HandshakeSlot,
+        acceptor: &TlsAcceptor,
+        io: IO,
+        external_cancel: Option<&SignCancelToken>,
+    ) -> Result<EstablishedPqConnection<IO>, ServingHandshakeError>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let kind = slot.kind();
         let cancel_link = external_cancel.and_then(|ext| {
             let slot_cancel = slot.cancel_token();
             ext.register(move || slot_cancel.cancel())
         });
-        let remaining = slot.remaining();
+        let deadline = slot.enclosing_deadline();
         let sign_ctx = slot.sign_context();
         let (counting_io, counting_flag, client_bytes, server_bytes) = CountingStream::new(io);
 
         let handshake_fut = pq_tls_accept_with_context(acceptor, counting_io, sign_ctx);
-        let result = tokio::time::timeout(remaining, handshake_fut).await;
+        let clock_deadline = ClockDeadlineFuture {
+            clock: Arc::clone(&self.config.clock),
+            deadline,
+            registration: None,
+        };
+        let result = tokio::select! {
+            biased;
+            () = clock_deadline => Err(()),
+            io_res = handshake_fut => Ok(io_res),
+        };
         drop(cancel_link);
 
         let stream = match result {
@@ -825,7 +861,7 @@ impl ServingHandshakeAdmission {
                 slot.finish_failed(kind_fail);
                 return Err(ServingHandshakeError::Io(err));
             }
-            Err(_) => {
+            Err(()) => {
                 slot.finish_failed(HandshakeFailureKind::TimedOut);
                 return Err(ServingHandshakeError::TimedOut);
             }
@@ -860,6 +896,35 @@ impl ServingHandshakeAdmission {
             client_flight_bytes,
             _established: established,
         })
+    }
+}
+
+/// Future that completes as soon as `clock.now() >= deadline`, driven by
+/// [`SigningClock::register_deadline_waker`] so injected deterministic clocks
+/// expire handshakes immediately without wall-clock sleeps.
+struct ClockDeadlineFuture {
+    clock: Arc<dyn SigningClock>,
+    deadline: Instant,
+    registration: Option<DeadlineRegistration>,
+}
+
+impl Future for ClockDeadlineFuture {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        if this.clock.now() >= this.deadline {
+            this.registration = None;
+            return Poll::Ready(());
+        }
+        this.clock
+            .register_deadline_waker(&mut this.registration, this.deadline, cx.waker());
+        if this.clock.now() >= this.deadline {
+            this.registration = None;
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
     }
 }
 
@@ -933,9 +998,40 @@ impl BoundedArrivalInbox {
     }
 }
 
+/// Handle allowing a parent owner (such as `PqDirectServer`) to stop a
+/// [`PqServingMultiplexer`]'s dispatcher and all attached TCP/WSL listeners
+/// synchronously even when the multiplexer has been moved into an async task.
+#[derive(Clone)]
+pub struct MultiplexerShutdownHandle {
+    admission: ServingHandshakeAdmission,
+    tasks: Arc<std::sync::Mutex<Vec<AbortHandle>>>,
+}
+
+impl MultiplexerShutdownHandle {
+    /// Cancels all in-flight handshakes and aborts the dispatcher and all
+    /// attached listener tasks immediately.
+    pub fn shutdown(&self) {
+        self.admission.shutdown();
+        let handles = std::mem::take(
+            &mut *self
+                .tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for handle in handles {
+            handle.abort();
+        }
+    }
+}
+
 /// Multi-way serving acceptor that multiplexes Direct TCP, WSL, Carried
 /// (Relay), and future QUIC arrivals over ONE shared 64-slot
 /// [`ServingHandshakeAdmission`] budget with bounded arrival queues.
+///
+/// Acquires the admission slot synchronously BEFORE spawning any handshake
+/// task so excess arrivals under flood are shed immediately without spawning
+/// unbounded tasks. Dropping the multiplexer aborts its dispatcher and all
+/// attached listeners cleanly.
 pub struct PqServingMultiplexer {
     admission: ServingHandshakeAdmission,
     dialled_tx: mpsc::Sender<ServingArrival>,
@@ -944,6 +1040,7 @@ pub struct PqServingMultiplexer {
     established_rx: mpsc::Receiver<EstablishedPqConnection<Box<dyn ByteStream>>>,
     dispatcher: JoinHandle<()>,
     listener_tasks: Vec<JoinHandle<()>>,
+    shared_aborts: Arc<std::sync::Mutex<Vec<AbortHandle>>>,
 }
 
 impl PqServingMultiplexer {
@@ -966,7 +1063,18 @@ impl PqServingMultiplexer {
 
         let adm = admission.clone();
         let dispatcher = tokio::spawn(async move {
-            let spawn_arrival = |arrival: ServingArrival| {
+            let dispatch_arrival = |arrival: ServingArrival| {
+                if let Some(opening) = arrival.carried_opening_duration {
+                    adm.record_carried_opening(opening);
+                }
+                // Acquire the shared 64-slot admission permit SYNCHRONOUSLY
+                // before spawning any task so excess arrivals under flood are
+                // shed immediately without unbounded task spawning.
+                let Ok(slot) = adm.try_acquire_slot(arrival.kind, arrival.enclosing_deadline)
+                else {
+                    drop(arrival.stream);
+                    return;
+                };
                 let adm = adm.clone();
                 let acceptor = match arrival.kind {
                     ArrivalKind::Relay => carried_acceptor.clone(),
@@ -977,13 +1085,11 @@ impl PqServingMultiplexer {
                 let tx = established_tx.clone();
                 tokio::spawn(async move {
                     let established = adm
-                        .accept_pq(
-                            arrival.kind,
+                        .accept_pq_with_slot(
+                            slot,
                             &acceptor,
                             arrival.stream,
-                            arrival.enclosing_deadline,
                             arrival.cancel.as_ref(),
-                            arrival.carried_opening_duration,
                         )
                         .await;
                     if let Ok(conn) = established {
@@ -993,13 +1099,14 @@ impl PqServingMultiplexer {
             };
             loop {
                 tokio::select! {
-                    Some(arrival) = dialled_rx.recv() => spawn_arrival(arrival),
-                    Some(arrival) = carried_rx.recv() => spawn_arrival(arrival),
-                    Some(arrival) = quic_rx.recv() => spawn_arrival(arrival),
+                    Some(arrival) = dialled_rx.recv() => dispatch_arrival(arrival),
+                    Some(arrival) = carried_rx.recv() => dispatch_arrival(arrival),
+                    Some(arrival) = quic_rx.recv() => dispatch_arrival(arrival),
                     else => break,
                 }
             }
         });
+        let shared_aborts = Arc::new(std::sync::Mutex::new(vec![dispatcher.abort_handle()]));
 
         Self {
             admission,
@@ -1009,13 +1116,23 @@ impl PqServingMultiplexer {
             established_rx,
             dispatcher,
             listener_tasks: Vec::new(),
+            shared_aborts,
+        }
+    }
+
+    /// Returns a handle that shuts down the multiplexer's admission controller,
+    /// dispatcher, and all attached listener tasks synchronously.
+    pub fn shutdown_handle(&self) -> MultiplexerShutdownHandle {
+        MultiplexerShutdownHandle {
+            admission: self.admission.clone(),
+            tasks: Arc::clone(&self.shared_aborts),
         }
     }
 
     /// Attaches a Direct TCP listener to the shared dialled arrival buffer.
     pub fn attach_tcp_listener(&mut self, listener: TcpListener, cancel: Option<SignCancelToken>) {
         let tx = self.dialled_tx.clone();
-        self.listener_tasks.push(tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             loop {
                 let Ok((stream, _peer)) = listener.accept().await else {
                     break;
@@ -1031,7 +1148,12 @@ impl PqServingMultiplexer {
                     break;
                 }
             }
-        }));
+        });
+        self.shared_aborts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(task.abort_handle());
+        self.listener_tasks.push(task);
     }
 
     /// Attaches a WSL (`WslListener`) to the shared dialled arrival buffer.
@@ -1041,7 +1163,7 @@ impl PqServingMultiplexer {
         cancel: Option<SignCancelToken>,
     ) {
         let tx = self.dialled_tx.clone();
-        self.listener_tasks.push(tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             loop {
                 let Ok(stream) = listener.accept().await else {
                     break;
@@ -1057,7 +1179,12 @@ impl PqServingMultiplexer {
                     break;
                 }
             }
-        }));
+        });
+        self.shared_aborts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(task.abort_handle());
+        self.listener_tasks.push(task);
     }
 
     /// Returns a bounded inbox for carried (relay) openings sharing this
@@ -1095,11 +1222,26 @@ impl PqServingMultiplexer {
 
     /// Shuts down listeners and cancels all in-flight handshakes.
     pub fn shutdown(self) {
+        drop(self);
+    }
+}
+
+impl Drop for PqServingMultiplexer {
+    fn drop(&mut self) {
         self.admission.shutdown();
-        for task in self.listener_tasks {
+        for task in &self.listener_tasks {
             task.abort();
         }
         self.dispatcher.abort();
+        let handles = std::mem::take(
+            &mut *self
+                .shared_aborts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for handle in handles {
+            handle.abort();
+        }
     }
 }
 
@@ -1188,5 +1330,146 @@ mod tests {
         assert_eq!(admission.metrics_snapshot().active_established, 10);
         drop(established);
         assert_eq!(admission.metrics_snapshot().active_established, 0);
+    }
+
+    #[tokio::test]
+    async fn multiplexer_sheds_synchronously_expires_on_fake_clock_and_cleans_up_on_drop() {
+        use std::sync::Arc;
+
+        use shaman_identity::{
+            CanonicalIdentity, IdentitySigner, ScheduledSigner, SigningSchedulerConfig,
+            SoftwareMlDsa87Signer,
+        };
+
+        use crate::{
+            VmId, WslAccept,
+            invite_v2::InviteToken,
+            pq::{ClientEligibility, pq_server_config},
+        };
+
+        #[derive(Debug)]
+        struct DenyAllEligibility;
+
+        impl ClientEligibility for DenyAllEligibility {
+            fn is_eligible(
+                &self,
+                _identity: &CanonicalIdentity,
+                _enrollment_token: Option<&InviteToken>,
+            ) -> bool {
+                false
+            }
+        }
+
+        struct ChannelWslListener {
+            port: u32,
+            rx: tokio::sync::Mutex<mpsc::Receiver<Box<dyn ByteStream>>>,
+        }
+
+        impl WslListener for ChannelWslListener {
+            fn accept(&self) -> WslAccept<'_> {
+                Box::pin(async move {
+                    let mut rx = self.rx.lock().await;
+                    rx.recv()
+                        .await
+                        .ok_or_else(|| io::Error::new(io::ErrorKind::ConnectionAborted, "closed"))
+                })
+            }
+
+            fn port(&self) -> u32 {
+                self.port
+            }
+
+            fn vm_id(&self) -> Option<VmId> {
+                None
+            }
+        }
+
+        let clock = FakeSigningClock::new();
+        let raw_signer = SoftwareMlDsa87Signer::from_seed(&[0x77; 32]);
+        let scheduler = Arc::new(ScheduledSigner::new_software(
+            raw_signer,
+            SigningSchedulerConfig::default().with_clock(clock.clone()),
+        ));
+        let scheduled = IdentitySigner::from_arc(scheduler);
+        let elig: Arc<dyn ClientEligibility> = Arc::new(DenyAllEligibility);
+        let direct_tls =
+            pq_server_config(&scheduled, elig.clone(), vec![b"h2".to_vec()], false).unwrap();
+        let carried_tls = pq_server_config(&scheduled, elig, vec![b"h2".to_vec()], true).unwrap();
+
+        let admission = ServingHandshakeAdmission::new(
+            ServingAdmissionConfig::default()
+                .with_max_handshakes(2)
+                .with_clock(clock.clone())
+                .with_carried_queue_capacity(8),
+        );
+        let mut mux = PqServingMultiplexer::start(
+            admission.clone(),
+            TlsAcceptor::from(direct_tls.config),
+            TlsAcceptor::from(carried_tls.config),
+            8,
+        );
+        let (wsl_tx, wsl_rx) = mpsc::channel(4);
+        mux.attach_wsl_listener(
+            Box::new(ChannelWslListener {
+                port: 0x5348_0099,
+                rx: tokio::sync::Mutex::new(wsl_rx),
+            }),
+            None,
+        );
+        let carried_inbox = mux.carried_inbox();
+
+        // Fill all 2 slots with silent streams; then send 4 more carried streams
+        // which the dispatcher sheds synchronously via `try_acquire_slot` before
+        // spawning any handshake task.
+        let mut holders = Vec::new();
+        for _ in 0..2 {
+            let (c, s) = tokio::io::duplex(1024);
+            carried_inbox.try_submit(s, None, None).unwrap();
+            holders.push(c);
+        }
+        tokio::time::timeout(Duration::from_millis(500), async {
+            while admission.metrics_snapshot().active_handshakes < 2 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("2 silent handshakes occupy both slots");
+
+        for _ in 0..4 {
+            let (_c, s) = tokio::io::duplex(1024);
+            let _ = carried_inbox.try_submit(s, None, None);
+        }
+        tokio::time::timeout(Duration::from_millis(500), async {
+            while admission.metrics_snapshot().relay.shed_capacity < 4 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("4 excess arrivals shed synchronously by dispatcher");
+        assert_eq!(admission.metrics_snapshot().peak_active_handshakes, 2);
+
+        // Advance the injected clock by the full 10s default timeout -> both
+        // silent handshakes expire deterministically with zero wall-clock sleep!
+        clock.advance(SERVING_HANDSHAKE_TIMEOUT);
+        tokio::time::timeout(Duration::from_millis(500), async {
+            while admission.available_slots() < 2 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("10s deadline expires immediately on FakeSigningClock::advance");
+        assert_eq!(admission.metrics_snapshot().relay.timed_out, 2);
+        drop(holders);
+
+        // Dropping `mux` without calling `shutdown()` aborts dispatcher + WSL
+        // listener tasks cleanly (so `wsl_tx` sees the listener closed).
+        drop(mux);
+        tokio::time::timeout(Duration::from_millis(500), async {
+            while !wsl_tx.is_closed() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("Drop aborts attached listener tasks cleanly");
     }
 }
