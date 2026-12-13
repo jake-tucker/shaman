@@ -104,6 +104,8 @@ const LOWERED_CEILINGS_HELD: usize = 64;
 mod client_command_routes;
 mod hardware;
 mod identity;
+pub(crate) mod identity_custody;
+pub(crate) mod identity_marker;
 mod identity_policy;
 mod identity_selection;
 // Windows and Linux read a TPM's raw coordinates and scalars; macOS's

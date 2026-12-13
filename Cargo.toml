@@ -127,6 +127,7 @@ shaman-build-id = { path = "crates/shaman-build-id" }
 shaman-client = { path = "crates/shaman-client" }
 shaman-client-model = { path = "crates/shaman-client-model" }
 shaman-icons = { path = "crates/shaman-icons" }
+shaman-identity = { path = "crates/shaman-identity" }
 shaman-managed-client = { path = "crates/shaman-managed-client" }
 shaman-pairing = { path = "crates/shaman-pairing" }
 shaman-protocol = { path = "crates/shaman-protocol" }
