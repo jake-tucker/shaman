@@ -48,6 +48,7 @@ mod models;
 mod notices;
 mod pairing;
 mod picker;
+mod pq_identity;
 mod providers;
 mod reach;
 mod relays;
@@ -86,6 +87,12 @@ pub use models::{
 pub use notices::Notice;
 pub use pairing::{InviteReading, OfferedWay, PairingOutcome, ReadInvite, ScanWords, TryInstead};
 pub use picker::{WorkspacePicker, WorkspaceRow, WorkspaceSection};
+pub use pq_identity::{
+    LoadedPhoneIdentity, PHONE_IDENTITY_FILE, PhoneBlobStore, PhoneCreatedKey, PhoneCustodyError,
+    PhoneEnclaveBridge, PhoneEnclaveError, PhoneEnclaveKey, PhoneIdentityCustody,
+    PhoneIdentityRecord, PhoneKeyAlgorithm, PhoneStoreError, PreparedPhoneReplacement,
+    UNKNOWN_PHONE_IDENTITY_MESSAGE,
+};
 use relays::Relays;
 pub use relays::{DeviceLogin, LoginOffer, RelayRow, RelayRowState};
 use remotes::Remotes;

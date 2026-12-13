@@ -1,11 +1,15 @@
-//! This Mac's Secure Enclave, as a Server keeps its identity key in it (ADR-0097): P-256 keys made in the chip, which
-//! never leaves it, each named by an opaque blob only this chip can use, and signing on request.
+//! This Mac's Secure Enclave, as a Server keeps its identity key in it (ADR-0097, ADR-0116):
+//! ML-DSA-87, ML-DSA-65, and P-256 keys made in the chip, which never leaves it, each named by
+//! an opaque blob only this chip can use, and signing on request.
 //!
-//! Nothing here touches a keychain, or anything else on the disk: the caller keeps a key's blob where it likes, and
-//! opens the key from it again. A key made and never kept is gone once dropped.
+//! Nothing here touches a keychain, or anything else on the disk: the caller wraps a key's blob
+//! in an `AppleKeyEnvelope`, keeps it where it likes, validates the envelope BEFORE choosing an
+//! algorithm initializer, and opens the key from the raw blob again. A key made and never kept
+//! is gone once dropped.
 //!
-//! The chip is reached on macOS alone. Elsewhere only what it answers is here — [`Created`], [`Error`] and
-//! [`ErrorKind`] — so a stand-in for it can answer alike in tests on every platform.
+//! The chip is reached on macOS alone. Elsewhere only what it answers is here — [`KeyAlgorithm`],
+//! [`Created`], [`Error`], and [`ErrorKind`] — so a stand-in for it can answer alike in tests on
+//! every platform.
 
 use std::fmt;
 
@@ -13,7 +17,7 @@ use std::fmt;
 mod enclave;
 
 #[cfg(target_os = "macos")]
-pub use enclave::{Key, create, is_available};
+pub use enclave::{Key, create, create_for, is_available, supports_algorithm};
 
 // The Swift library's answers for a call that failed, as `swift/Enclave.swift` names them.
 #[cfg(any(target_os = "macos", test))]
@@ -22,9 +26,42 @@ const UNAVAILABLE: i32 = 1;
 const PERMANENT_CHIP_REFUSAL: i32 = 2;
 #[cfg(any(target_os = "macos", test))]
 const AUTH_OR_LOCK: i32 = 3;
+#[cfg(any(target_os = "macos", test))]
+const ALGORITHM_UNSUPPORTED: i32 = 5;
 
-/// A key just made in the Secure Enclave: its blob, which `Key::open` opens it from, and its DER
-/// SubjectPublicKeyInfo.
+/// Algorithm for a Secure Enclave key (ADR-0116, Spec #1130).
+///
+/// Tag values match `AppleEnvelopeAlgorithm` and `swift/Enclave.swift`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(i32)]
+pub enum KeyAlgorithm {
+    /// Hardware ML-DSA-87 (macOS 26+; 2592-byte raw public key, 4627-byte pure signature).
+    MlDsa87 = 1,
+    /// Hardware ML-DSA-65 (macOS 26+; 1952-byte raw public key, 3309-byte pure signature).
+    MlDsa65 = 2,
+    /// Hardware P-256 ECDSA (macOS 11+; 91-byte DER SPKI, ASN.1 DER signature over SHA-256).
+    P256 = 3,
+}
+
+impl KeyAlgorithm {
+    /// Human-readable algorithm name.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::MlDsa87 => "ML-DSA-87",
+            Self::MlDsa65 => "ML-DSA-65",
+            Self::P256 => "P-256",
+        }
+    }
+}
+
+impl fmt::Display for KeyAlgorithm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// A key just made in the Secure Enclave: its opaque blob, which `Key::open_for` opens it from,
+/// and its public key bytes (raw FIPS 204 bytes for ML-DSA-87/65, DER SubjectPublicKeyInfo for P-256).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Created {
     pub blob: Vec<u8>,
@@ -44,6 +81,8 @@ pub struct Error {
 pub enum ErrorKind {
     /// This Mac has no Secure Enclave.
     Unavailable,
+    /// Confirmed lack of macOS or chip support for the requested algorithm (e.g., ML-DSA on macOS < 26).
+    AlgorithmUnsupported,
     /// The Secure Enclave refuses the key for good: one another Mac's chip made, or one invalidated
     /// (`CryptoTokenKit` `-3` or `-10`, or the Apple Keystore's refusal).
     PermanentChipRefusal,
@@ -72,6 +111,7 @@ impl Error {
             UNAVAILABLE => ErrorKind::Unavailable,
             PERMANENT_CHIP_REFUSAL => ErrorKind::PermanentChipRefusal,
             AUTH_OR_LOCK => ErrorKind::AuthOrLock,
+            ALGORITHM_UNSUPPORTED => ErrorKind::AlgorithmUnsupported,
             _ => ErrorKind::Other,
         };
         Self::new(kind, error_code, message)
@@ -93,6 +133,9 @@ impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match (self.kind, self.message.is_empty()) {
             (ErrorKind::Unavailable, true) => formatter.write_str("this Mac has no Secure Enclave"),
+            (ErrorKind::AlgorithmUnsupported, true) => {
+                formatter.write_str("this Mac's Secure Enclave does not support this algorithm")
+            }
             (_, true) => write!(formatter, "the Secure Enclave failed ({})", self.error_code),
             (_, false) => formatter.write_str(&self.message),
         }
@@ -113,6 +156,7 @@ mod tests {
             (UNAVAILABLE, ErrorKind::Unavailable),
             (PERMANENT_CHIP_REFUSAL, ErrorKind::PermanentChipRefusal),
             (AUTH_OR_LOCK, ErrorKind::AuthOrLock),
+            (ALGORITHM_UNSUPPORTED, ErrorKind::AlgorithmUnsupported),
             (4, ErrorKind::Other),
             (99, ErrorKind::Other),
         ] {
@@ -121,6 +165,10 @@ mod tests {
         assert_eq!(
             Error::answered(UNAVAILABLE, 0, String::new()).to_string(),
             "this Mac has no Secure Enclave"
+        );
+        assert_eq!(
+            Error::answered(ALGORITHM_UNSUPPORTED, 0, String::new()).to_string(),
+            "this Mac's Secure Enclave does not support this algorithm"
         );
         assert_eq!(
             Error::answered(4, -7, String::new()).to_string(),

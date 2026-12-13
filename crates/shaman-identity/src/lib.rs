@@ -15,6 +15,7 @@
 //! Fingerprints are the full 32 bytes of BLAKE3 derive-key with exact UTF-8
 //! context `"Shaman identity fingerprint v1"` over those canonical bytes.
 
+pub mod apple_envelope;
 pub mod codec;
 pub mod fingerprint;
 pub mod p256;
@@ -27,6 +28,10 @@ pub mod testing;
 #[cfg(test)]
 mod tests;
 
+pub use apple_envelope::{
+    APPLE_ENVELOPE_CHECKSUM_LEN, APPLE_ENVELOPE_FORMAT_V1, APPLE_ENVELOPE_HEADER_LEN,
+    APPLE_ENVELOPE_MAGIC, AppleEnvelopeAlgorithm, AppleEnvelopeError, AppleKeyEnvelope,
+};
 pub use codec::{
     COMPOSITE_CANONICAL_LEN, COMPOSITE_PUBLIC_KEY_LEN, COMPOSITE_SIGNATURE_MAX_LEN,
     COMPOSITE_SIGNATURE_MIN_LEN, COMPOSITE_SPKI_LEN, CanonicalIdentity, DamageReason, DecodeError,

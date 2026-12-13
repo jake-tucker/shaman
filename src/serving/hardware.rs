@@ -21,6 +21,8 @@ use crate::signer::IdentitySigner;
 // for the chip.
 #[cfg(any(target_os = "macos", test))]
 mod macos;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod macos_pq;
 mod signer;
 // So is a TPM's, over a stand-in for CNG.
 #[cfg(any(windows, test))]

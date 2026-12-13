@@ -2,28 +2,31 @@
 
 use std::{ffi::c_void, ptr::NonNull, slice};
 
-use crate::{Created, Error};
+use crate::{Created, Error, KeyAlgorithm};
 
 /// The Swift library's answer for a call that did as asked, as `swift/Enclave.swift` names it.
 const OK: i32 = 0;
 
 unsafe extern "C" {
     fn shaman_se_is_available() -> bool;
-    fn shaman_se_create(
+    fn shaman_se_supports_algorithm(algorithm: i32) -> bool;
+    fn shaman_se_create_for(
+        algorithm: i32,
         out_blob: *mut *mut u8,
         out_blob_len: *mut usize,
-        out_spki: *mut *mut u8,
-        out_spki_len: *mut usize,
+        out_public_key: *mut *mut u8,
+        out_public_key_len: *mut usize,
         out_error_code: *mut i64,
         out_message: *mut *mut u8,
         out_message_len: *mut usize,
     ) -> i32;
-    fn shaman_se_open(
+    fn shaman_se_open_for(
+        algorithm: i32,
         blob: *const u8,
         blob_len: usize,
         out_handle: *mut *mut c_void,
-        out_spki: *mut *mut u8,
-        out_spki_len: *mut usize,
+        out_public_key: *mut *mut u8,
+        out_public_key_len: *mut usize,
         out_error_code: *mut i64,
         out_message: *mut *mut u8,
         out_message_len: *mut usize,
@@ -32,8 +35,8 @@ unsafe extern "C" {
         handle: *mut c_void,
         message: *const u8,
         message_len: usize,
-        out_der: *mut *mut u8,
-        out_der_len: *mut usize,
+        out_signature: *mut *mut u8,
+        out_signature_len: *mut usize,
         out_error_code: *mut i64,
         out_message: *mut *mut u8,
         out_message_len: *mut usize,
@@ -48,16 +51,28 @@ pub fn is_available() -> bool {
     unsafe { shaman_se_is_available() }
 }
 
-/// Makes a new P-256 key in the Secure Enclave, which may sign at any time after this Mac's first unlock since it
-/// started, on this Mac alone, without asking its user anything.
+/// Whether this Mac and running macOS version offer the Secure Enclave API for `algorithm`.
+pub fn supports_algorithm(algorithm: KeyAlgorithm) -> bool {
+    // SAFETY: only reads `SecureEnclave.isAvailable` and `#available(macOS 26.0, *)`.
+    unsafe { shaman_se_supports_algorithm(algorithm as i32) }
+}
+
+/// Makes a new P-256 key in the Secure Enclave (pre-cutover convenience wrapper over [`create_for`]).
 pub fn create() -> Result<Created, Error> {
+    create_for(KeyAlgorithm::P256)
+}
+
+/// Makes a new key for `algorithm` in the Secure Enclave, usable at any time after this Mac's first unlock since it
+/// started, on this Mac alone, without asking its user anything.
+pub fn create_for(algorithm: KeyAlgorithm) -> Result<Created, Error> {
     let mut blob = Bytes::default();
     let mut public_key = Bytes::default();
     let mut failure = Failure::default();
     // SAFETY: every pointer is to writable storage live for the call; what the call answers is owned by the `Bytes`
     // it is written to, which give it back.
     let code = unsafe {
-        shaman_se_create(
+        shaman_se_create_for(
+            algorithm as i32,
             &mut blob.ptr,
             &mut blob.len,
             &mut public_key.ptr,
@@ -76,23 +91,34 @@ pub fn create() -> Result<Created, Error> {
 
 /// A key in the Secure Enclave, opened from its blob, which signs.
 pub struct Key {
+    algorithm: KeyAlgorithm,
     handle: NonNull<c_void>,
     public_key: Vec<u8>,
 }
 
-// SAFETY: the handle holds an immutable CryptoKit key, which may be used, and let go of, from any thread.
+// SAFETY: the handle holds an immutable Sendable CryptoKit key closure, which may be used, and let go of, from any thread.
 unsafe impl Send for Key {}
 
 impl Key {
-    /// Opens the key `blob` names. A blob another Mac's chip made may open, and be refused only as it first signs.
+    /// Opens a P-256 key `blob` names (pre-cutover convenience wrapper over [`Self::open_for`]).
     pub fn open(blob: &[u8]) -> Result<Self, Error> {
+        Self::open_for(KeyAlgorithm::P256, blob)
+    }
+
+    /// Opens the key `blob` names using the exact CryptoKit initializer for `algorithm`.
+    ///
+    /// Callers MUST validate the Shaman `AppleKeyEnvelope` header, checksum, and algorithm tag
+    /// BEFORE calling this function; passing a blob to the wrong CryptoKit initializer can abort
+    /// the process.
+    pub fn open_for(algorithm: KeyAlgorithm, blob: &[u8]) -> Result<Self, Error> {
         let mut handle = std::ptr::null_mut();
         let mut public_key = Bytes::default();
         let mut failure = Failure::default();
         // SAFETY: `blob` is readable for its length; every other pointer is to writable storage live for the call,
         // and what the call answers is owned by what it is written to.
         let code = unsafe {
-            shaman_se_open(
+            shaman_se_open_for(
+                algorithm as i32,
                 blob.as_ptr(),
                 blob.len(),
                 &mut handle,
@@ -106,17 +132,24 @@ impl Key {
         failure.into_result(code)?;
         let handle = NonNull::new(handle).expect("an opened key has a handle");
         Ok(Self {
+            algorithm,
             handle,
             public_key: public_key.to_vec(),
         })
     }
 
-    /// The key, as a DER SubjectPublicKeyInfo.
+    /// Which algorithm this opened key signs with.
+    pub fn algorithm(&self) -> KeyAlgorithm {
+        self.algorithm
+    }
+
+    /// The key's public bytes: raw FIPS 204 bytes for ML-DSA-87 (2592B) / ML-DSA-65 (1952B),
+    /// or DER SubjectPublicKeyInfo for P-256 (91B).
     pub fn public_key(&self) -> &[u8] {
         &self.public_key
     }
 
-    /// The key's ECDSA signature over the SHA-256 digest of `message`, as ASN.1 DER.
+    /// Signs `message`: pure ML-DSA signature (4627B / 3309B) or ASN.1 DER ECDSA over SHA-256 for P-256.
     pub fn sign(&self, message: &[u8]) -> Result<Vec<u8>, Error> {
         let mut signature = Bytes::default();
         let mut failure = Failure::default();
@@ -142,7 +175,7 @@ impl Key {
 
 impl Drop for Key {
     fn drop(&mut self) {
-        // SAFETY: the handle was answered by `shaman_se_open`, and is let go of once.
+        // SAFETY: the handle was answered by `shaman_se_open_for`, and is let go of once.
         unsafe { shaman_se_free_handle(self.handle.as_ptr()) }
     }
 }
@@ -201,6 +234,8 @@ impl Failure {
 
 #[cfg(test)]
 mod tests {
+    use std::process::Command;
+
     use ring::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
 
     use super::*;
@@ -227,6 +262,9 @@ mod tests {
     #[test]
     fn whether_a_secure_enclave_is_there_answers_on_any_mac() {
         let _ = is_available();
+        let _ = supports_algorithm(KeyAlgorithm::P256);
+        let _ = supports_algorithm(KeyAlgorithm::MlDsa87);
+        let _ = supports_algorithm(KeyAlgorithm::MlDsa65);
     }
 
     /// This Mac has a Secure Enclave: CI's Apple silicon runners must, or every test below it proves nothing.
@@ -250,6 +288,7 @@ mod tests {
         assert!(!created.blob.is_empty());
 
         let key = Key::open(&created.blob).unwrap();
+        assert_eq!(key.algorithm(), KeyAlgorithm::P256);
         assert_eq!(key.public_key(), created.public_key);
         for message in [&b""[..], b"message", &[7; 10_000]] {
             let signature = key.sign(message).unwrap();
@@ -261,6 +300,47 @@ mod tests {
 
         let other = create().unwrap();
         assert_ne!(other.public_key, created.public_key, "each key is new");
+    }
+
+    /// Both ML-DSA-87 and ML-DSA-65 Secure Enclave keys create, reopen from their blob, and sign on
+    /// macOS 26+ hardware. On pre-26 macOS runners, confirmed lack of support skips cleanly; any
+    /// unexpected error fails.
+    #[test]
+    #[ignore = "uses this Mac's Secure Enclave"]
+    fn secure_enclave_supports_ml_dsa_87_and_65_create_open_and_sign() {
+        for (alg, expected_pub_len, expected_sig_len) in [
+            (KeyAlgorithm::MlDsa87, 2592, 4627),
+            (KeyAlgorithm::MlDsa65, 1952, 3309),
+        ] {
+            if !supports_algorithm(alg) {
+                eprintln!("skipping {alg}: confirmed unsupported on this macOS version");
+                continue;
+            }
+            let created = match create_for(alg) {
+                Ok(created) => created,
+                Err(err) if err.kind() == ErrorKind::AlgorithmUnsupported => {
+                    eprintln!("skipping {alg}: confirmed unsupported by Secure Enclave ({err})");
+                    continue;
+                }
+                Err(err) => panic!("unexpected {alg} create failure: {err} ({:?})", err.kind()),
+            };
+            assert_eq!(created.public_key.len(), expected_pub_len);
+            assert!(!created.blob.is_empty());
+
+            let key = Key::open_for(alg, &created.blob).unwrap();
+            assert_eq!(key.algorithm(), alg);
+            assert_eq!(key.public_key(), created.public_key);
+            for message in [&b""[..], b"message", &[7; 10_000]] {
+                let signature = key.sign(message).unwrap();
+                assert_eq!(signature.len(), expected_sig_len);
+            }
+
+            let again = Key::open_for(alg, &created.blob).unwrap();
+            let sig = std::thread::spawn(move || again.sign(b"cross-thread").unwrap())
+                .join()
+                .unwrap();
+            assert_eq!(sig.len(), expected_sig_len);
+        }
     }
 
     /// A key opened on one thread signs on another, and two handles to one key sign alike.
@@ -302,5 +382,81 @@ mod tests {
             .err()
             .expect("anything else never opens");
         assert_eq!(refused.kind(), ErrorKind::PermanentChipRefusal, "{refused}");
+    }
+
+    /// Trap-prone native negative test isolated in a child subprocess with disposable in-memory
+    /// keys (#1134, #1129): passing a raw Secure Enclave blob directly to the wrong CryptoKit
+    /// initializer MUST NOT succeed — CryptoKit either returns an error or aborts the child
+    /// process, which is why callers MUST validate `AppleKeyEnvelope` first.
+    #[test]
+    #[ignore = "uses this Mac's Secure Enclave"]
+    fn secure_enclave_wrong_initializer_is_isolated_in_subprocess() {
+        const ENV_CASE: &str = "SHAMAN_SE_SUBPROCESS_WRONG_INIT";
+        if let Ok(case) = std::env::var(ENV_CASE) {
+            let (source_alg, wrong_alg) = match case.as_str() {
+                "p256_as_87" => (KeyAlgorithm::P256, KeyAlgorithm::MlDsa87),
+                "87_as_65" => (KeyAlgorithm::MlDsa87, KeyAlgorithm::MlDsa65),
+                "87_as_p256" => (KeyAlgorithm::MlDsa87, KeyAlgorithm::P256),
+                other => panic!("unknown subprocess case: {other}"),
+            };
+            let created = create_for(source_alg).expect("create disposable key");
+            match Key::open_for(wrong_alg, &created.blob) {
+                Err(_) => {
+                    // Clean refusal without trap: exit with distinct non-zero code 42.
+                    std::process::exit(42);
+                }
+                Ok(key) => {
+                    // Even if open succeeded, signing must fail.
+                    assert!(
+                        key.sign(b"challenge").is_err(),
+                        "wrong initializer must never produce a signature"
+                    );
+                    std::process::exit(42);
+                }
+            }
+        }
+
+        if !supports_algorithm(KeyAlgorithm::MlDsa87) || !supports_algorithm(KeyAlgorithm::MlDsa65)
+        {
+            eprintln!(
+                "skipping ML-DSA wrong-initializer subprocess test: unsupported on this macOS"
+            );
+            return;
+        }
+        // Probe that disposable ML-DSA-87 creation works on this runner before running negative cases.
+        if let Err(err) = create_for(KeyAlgorithm::MlDsa87)
+            && err.kind() == ErrorKind::AlgorithmUnsupported
+        {
+            eprintln!("skipping ML-DSA wrong-initializer subprocess test: {err}");
+            return;
+        }
+
+        let exe = std::env::current_exe().expect("current test executable");
+        for case in ["p256_as_87", "87_as_65", "87_as_p256"] {
+            let output = Command::new(&exe)
+                .env(ENV_CASE, case)
+                .args([
+                    "--exact",
+                    "enclave::tests::secure_enclave_wrong_initializer_is_isolated_in_subprocess",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .output()
+                .expect("spawn isolated subprocess");
+            // Subprocess must NEVER succeed with exit code 0: either CryptoKit trapped (terminated
+            // by signal, status.code() == None) or it returned an error and exited with 42.
+            assert!(
+                !output.status.success(),
+                "wrong initializer case {case} unexpectedly succeeded: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                output.status.code().is_none() || output.status.code() == Some(42),
+                "unexpected exit status for {case}: {:?} (stderr={})",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 }

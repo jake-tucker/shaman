@@ -1,11 +1,17 @@
-// This Mac's Secure Enclave, as Shaman's server asks it for its identity key (ADR-0097): a C ABI over CryptoKit, built
-// by this crate's build script into a static library the `shaman` binary links. Nothing here touches a keychain: a key
-// is made and opened from its opaque blob, which the caller keeps where it likes.
+// This Mac's Secure Enclave, as Shaman's server asks it for its identity key (ADR-0097, ADR-0116): a C ABI over
+// CryptoKit, built by this crate's build script into a static library the `shaman` binary links. Nothing here touches a
+// keychain: a key is made and opened from its opaque blob, which the caller wraps in an `AppleKeyEnvelope` and keeps
+// where it likes.
+//
+// Callers MUST validate the `AppleKeyEnvelope` header, algorithm tag, and checksum BEFORE calling
+// `shaman_se_open_for`, because passing a Secure Enclave blob to the wrong CryptoKit algorithm initializer can abort
+// the process.
 //
 // Every call that can fail answers with one of the codes below, the `NSError.code` of the error that decided it in
 // `error_code`, and the words of every error in the chain, so the caller tells a chip that refuses a key for good from
-// one that asks for this Mac to be unlocked without reading any words. Each code is decided by an error's domain and
-// code together, never by a code alone, as a refusal for good ends the server's identity.
+// one that asks for this Mac to be unlocked or lacks OS support for an algorithm without reading any words. Each code
+// is decided by an error's domain and code together, never by a code alone, as a refusal for good ends the server's
+// identity.
 // Bytes answered are allocated here and given back to `shaman_se_free_bytes`; a key's handle to
 // `shaman_se_free_handle`.
 
@@ -23,9 +29,18 @@ private let permanentChipRefusal: Int32 = 2
 private let authOrLock: Int32 = 3
 /// It failed otherwise, as `error_code` and the message say.
 private let other: Int32 = 4
+/// Confirmed lack of OS or Secure Enclave support for the requested algorithm (e.g., ML-DSA on pre-macOS 26).
+private let algorithmUnsupported: Int32 = 5
+
+/// Algorithm tags matching `AppleEnvelopeAlgorithm`.
+private let algMlDsa87: Int32 = 1
+private let algMlDsa65: Int32 = 2
+private let algP256: Int32 = 3
 
 /// CryptoTokenKit's error domain, as `TKErrorDomain` names it.
 private let tokenErrorDomain = "CryptoTokenKit"
+/// `TKErrorCodeNotImplemented`: the chip or token does not implement this algorithm or operation.
+private let notImplemented = -1
 /// `TKErrorCodeCorruptedData`: the key's blob is not this chip's.
 private let corruptedData = -3
 /// `TKErrorCodeAuthenticationNeeded`: the chip asks for this Mac to be unlocked.
@@ -36,6 +51,8 @@ private let invalidatedDeviceKey = -10
 private let keystoreErrorDomain = "AKSError"
 /// The Apple Keystore's refusal of a key another chip made.
 private let keystoreRefusal = -536_362_989
+/// `errSecUnimplemented`, as Security answers for an unsupported algorithm.
+private let unimplementedStatus = Int(errSecUnimplemented)
 /// `errSecInteractionNotAllowed`, as Security answers while this Mac is locked, before its first unlock since it
 /// started.
 private let interactionNotAllowed = Int(errSecInteractionNotAllowed)
@@ -44,13 +61,27 @@ private let localAuthenticationErrorDomain = "com.apple.LocalAuthentication"
 /// `LAError.notInteractive`: unlocking was asked for, and nobody can be asked.
 private let notInteractive = -1004
 
-/// A key opened from its blob, as a handle holds it.
-private final class Key {
-  let key: SecureEnclave.P256.Signing.PrivateKey
+/// A key opened from its blob, as a handle holds it. Type-erases the algorithm-specific CryptoKit `PrivateKey` behind
+/// a `Sendable` signing closure so this class carries no macOS 26 availability requirement when linked for macOS 11.
+private final class Key: Sendable {
+  let signBlock: @Sendable (Data) throws -> Data
 
-  init(_ key: SecureEnclave.P256.Signing.PrivateKey) {
-    self.key = key
+  init(_ signBlock: @escaping @Sendable (Data) throws -> Data) {
+    self.signBlock = signBlock
   }
+}
+
+/// Access control for every Secure Enclave key Shaman creates: usable after first unlock, on this Mac alone,
+/// signing only, with no user presence / biometry / passcode prompt.
+private func makeAccessControl() throws -> SecAccessControl {
+  var error: Unmanaged<CFError>?
+  guard
+    let access = SecAccessControlCreateWithFlags(
+      nil, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly, [.privateKeyUsage], &error)
+  else {
+    throw error?.takeRetainedValue() ?? NSError(domain: NSOSStatusErrorDomain, code: Int(errSecParam))
+  }
+  return access
 }
 
 /// Whether this Mac has a Secure Enclave to keep keys in.
@@ -59,8 +90,25 @@ public func shamanSeIsAvailable() -> Bool {
   SecureEnclave.isAvailable
 }
 
-/// Makes a new key, which may sign at any time after this Mac's first unlock since it started, on this Mac alone, with
-/// no prompt: its opaque blob and its DER SubjectPublicKeyInfo.
+/// Whether this Mac and running macOS version offer the Secure Enclave API for `algorithm`.
+@_cdecl("shaman_se_supports_algorithm")
+public func shamanSeSupportsAlgorithm(_ algorithm: Int32) -> Bool {
+  guard SecureEnclave.isAvailable else { return false }
+  switch algorithm {
+  case algP256:
+    return true
+  case algMlDsa87, algMlDsa65:
+    if #available(macOS 26.0, *) {
+      return true
+    } else {
+      return false
+    }
+  default:
+    return false
+  }
+}
+
+/// Makes a new P-256 key, kept for the existing pre-cutover caller surface.
 @_cdecl("shaman_se_create")
 public func shamanSeCreate(
   _ outBlob: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>,
@@ -71,26 +119,69 @@ public func shamanSeCreate(
   _ outMessage: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>,
   _ outMessageLen: UnsafeMutablePointer<Int>
 ) -> Int32 {
+  shamanSeCreateFor(
+    algP256, outBlob, outBlobLen, outSpki, outSpkiLen, outErrorCode, outMessage, outMessageLen)
+}
+
+/// Makes a new key for `algorithm` (`1 = ML-DSA-87`, `2 = ML-DSA-65`, `3 = P-256`), usable after first unlock on this
+/// Mac alone with no prompt.
+///
+/// Outputs the opaque `dataRepresentation` blob and the public key bytes:
+/// - `ML-DSA-87`: 2592-byte raw FIPS 204 public key
+/// - `ML-DSA-65`: 1952-byte raw FIPS 204 public key
+/// - `P-256`: 91-byte DER SubjectPublicKeyInfo
+@_cdecl("shaman_se_create_for")
+public func shamanSeCreateFor(
+  _ algorithm: Int32,
+  _ outBlob: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>,
+  _ outBlobLen: UnsafeMutablePointer<Int>,
+  _ outPublicKey: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>,
+  _ outPublicKeyLen: UnsafeMutablePointer<Int>,
+  _ outErrorCode: UnsafeMutablePointer<Int64>,
+  _ outMessage: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>,
+  _ outMessageLen: UnsafeMutablePointer<Int>
+) -> Int32 {
   guard SecureEnclave.isAvailable else { return unavailable }
   do {
-    var error: Unmanaged<CFError>?
-    guard
-      let access = SecAccessControlCreateWithFlags(
-        nil, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly, [.privateKeyUsage], &error)
-    else {
-      throw error?.takeRetainedValue() ?? NSError(domain: NSOSStatusErrorDomain, code: Int(errSecParam))
+    let access = try makeAccessControl()
+    switch algorithm {
+    case algP256:
+      let key = try SecureEnclave.P256.Signing.PrivateKey(accessControl: access)
+      give(key.dataRepresentation, outBlob, outBlobLen)
+      give(key.publicKey.derRepresentation, outPublicKey, outPublicKeyLen)
+      return ok
+    case algMlDsa87:
+      guard #available(macOS 26.0, *) else {
+        give(
+          Data("Secure Enclave ML-DSA-87 requires macOS 26 or later".utf8),
+          outMessage, outMessageLen)
+        return algorithmUnsupported
+      }
+      let key = try SecureEnclave.MLDSA87.PrivateKey(accessControl: access)
+      give(key.dataRepresentation, outBlob, outBlobLen)
+      give(key.publicKey.rawRepresentation, outPublicKey, outPublicKeyLen)
+      return ok
+    case algMlDsa65:
+      guard #available(macOS 26.0, *) else {
+        give(
+          Data("Secure Enclave ML-DSA-65 requires macOS 26 or later".utf8),
+          outMessage, outMessageLen)
+        return algorithmUnsupported
+      }
+      let key = try SecureEnclave.MLDSA65.PrivateKey(accessControl: access)
+      give(key.dataRepresentation, outBlob, outBlobLen)
+      give(key.publicKey.rawRepresentation, outPublicKey, outPublicKeyLen)
+      return ok
+    default:
+      give(Data("unsupported Secure Enclave algorithm tag \(algorithm)".utf8), outMessage, outMessageLen)
+      return algorithmUnsupported
     }
-    let key = try SecureEnclave.P256.Signing.PrivateKey(accessControl: access)
-    give(key.dataRepresentation, outBlob, outBlobLen)
-    give(key.publicKey.derRepresentation, outSpki, outSpkiLen)
-    return ok
   } catch {
     return failed(error, outErrorCode, outMessage, outMessageLen)
   }
 }
 
-/// Opens the key `blob` names: a handle to sign with, and its DER SubjectPublicKeyInfo. A blob of another Mac's chip
-/// may open, and be refused only as it first signs.
+/// Opens a P-256 key `blob` names, kept for the existing pre-cutover caller surface.
 @_cdecl("shaman_se_open")
 public func shamanSeOpen(
   _ blob: UnsafePointer<UInt8>,
@@ -102,33 +193,91 @@ public func shamanSeOpen(
   _ outMessage: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>,
   _ outMessageLen: UnsafeMutablePointer<Int>
 ) -> Int32 {
+  shamanSeOpenFor(
+    algP256, blob, blobLen, outHandle, outSpki, outSpkiLen, outErrorCode, outMessage, outMessageLen)
+}
+
+/// Opens the key `blob` names using the exact CryptoKit initializer for `algorithm`.
+///
+/// The caller MUST have validated the Shaman `AppleKeyEnvelope` format, checksum, and algorithm tag before calling
+/// this function.
+@_cdecl("shaman_se_open_for")
+public func shamanSeOpenFor(
+  _ algorithm: Int32,
+  _ blob: UnsafePointer<UInt8>,
+  _ blobLen: Int,
+  _ outHandle: UnsafeMutablePointer<UnsafeMutableRawPointer?>,
+  _ outPublicKey: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>,
+  _ outPublicKeyLen: UnsafeMutablePointer<Int>,
+  _ outErrorCode: UnsafeMutablePointer<Int64>,
+  _ outMessage: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>,
+  _ outMessageLen: UnsafeMutablePointer<Int>
+) -> Int32 {
   guard SecureEnclave.isAvailable else { return unavailable }
+  let data = Data(bytes: blob, count: blobLen)
   do {
-    let key = try SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: Data(bytes: blob, count: blobLen))
-    give(key.publicKey.derRepresentation, outSpki, outSpkiLen)
-    outHandle.pointee = Unmanaged.passRetained(Key(key)).toOpaque()
-    return ok
+    switch algorithm {
+    case algP256:
+      let key = try SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: data)
+      give(key.publicKey.derRepresentation, outPublicKey, outPublicKeyLen)
+      outHandle.pointee = Unmanaged.passRetained(
+        Key { message in try key.signature(for: message).derRepresentation }
+      ).toOpaque()
+      return ok
+    case algMlDsa87:
+      guard #available(macOS 26.0, *) else {
+        give(
+          Data("Secure Enclave ML-DSA-87 requires macOS 26 or later".utf8),
+          outMessage, outMessageLen)
+        return algorithmUnsupported
+      }
+      let key = try SecureEnclave.MLDSA87.PrivateKey(dataRepresentation: data)
+      give(key.publicKey.rawRepresentation, outPublicKey, outPublicKeyLen)
+      outHandle.pointee = Unmanaged.passRetained(
+        Key { message in try key.signature(for: message) }
+      ).toOpaque()
+      return ok
+    case algMlDsa65:
+      guard #available(macOS 26.0, *) else {
+        give(
+          Data("Secure Enclave ML-DSA-65 requires macOS 26 or later".utf8),
+          outMessage, outMessageLen)
+        return algorithmUnsupported
+      }
+      let key = try SecureEnclave.MLDSA65.PrivateKey(dataRepresentation: data)
+      give(key.publicKey.rawRepresentation, outPublicKey, outPublicKeyLen)
+      outHandle.pointee = Unmanaged.passRetained(
+        Key { message in try key.signature(for: message) }
+      ).toOpaque()
+      return ok
+    default:
+      give(Data("unsupported Secure Enclave algorithm tag \(algorithm)".utf8), outMessage, outMessageLen)
+      return algorithmUnsupported
+    }
   } catch {
     return failed(error, outErrorCode, outMessage, outMessageLen)
   }
 }
 
-/// The key's ECDSA signature over the SHA-256 digest of `message`, as ASN.1 DER.
+/// Signs `message` with the opened key:
+/// - `ML-DSA-87`: 4627-byte pure ML-DSA signature (empty context)
+/// - `ML-DSA-65`: 3309-byte pure ML-DSA signature (empty context)
+/// - `P-256`: ASN.1 DER ECDSA signature over SHA-256(message)
 @_cdecl("shaman_se_sign")
 public func shamanSeSign(
   _ handle: UnsafeMutableRawPointer,
   _ message: UnsafePointer<UInt8>,
   _ messageLen: Int,
-  _ outDer: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>,
-  _ outDerLen: UnsafeMutablePointer<Int>,
+  _ outSignature: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>,
+  _ outSignatureLen: UnsafeMutablePointer<Int>,
   _ outErrorCode: UnsafeMutablePointer<Int64>,
   _ outMessage: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>,
   _ outMessageLen: UnsafeMutablePointer<Int>
 ) -> Int32 {
   let key = Unmanaged<Key>.fromOpaque(handle).takeUnretainedValue()
   do {
-    let signature = try key.key.signature(for: Data(bytes: message, count: messageLen))
-    give(signature.derRepresentation, outDer, outDerLen)
+    let signature = try key.signBlock(Data(bytes: message, count: messageLen))
+    give(signature, outSignature, outSignatureLen)
     return ok
   } catch {
     return failed(error, outErrorCode, outMessage, outMessageLen)
@@ -187,6 +336,8 @@ private func chain(of error: NSError) -> [NSError] {
 /// The code `error` alone answers as, by its domain and code together: none, where it says nothing of either.
 private func code(of error: NSError) -> Int32? {
   switch (error.domain, error.code) {
+  case (tokenErrorDomain, notImplemented), (NSOSStatusErrorDomain, unimplementedStatus):
+    return algorithmUnsupported
   case (tokenErrorDomain, corruptedData), (tokenErrorDomain, invalidatedDeviceKey),
     (keystoreErrorDomain, keystoreRefusal):
     return permanentChipRefusal
