@@ -55,6 +55,7 @@ use crate::{
 mod carried;
 mod dial;
 mod intake;
+pub mod v2;
 
 pub use carried::CarriedStream;
 use carried::Carrying;

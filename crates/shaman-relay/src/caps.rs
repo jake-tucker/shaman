@@ -86,6 +86,17 @@ pub const IDLE_CONNECTIONS_PER_SERVER: NonZeroU32 = NonZeroU32::new(32).unwrap()
 /// and asks what it came for at once, so it has one or two at a time.
 pub const IDLE_CONNECTIONS_PER_SERVER_WITHOUT_LOGIN: NonZeroU32 = NonZeroU32::new(4).unwrap();
 
+/// How many post-upgrade identity proof verifications an `unstable-2` Relay
+/// runs concurrently in blocking worker threads, unless its configuration says
+/// otherwise (Spec #1130, Decision #1124).
+pub const VERIFICATIONS_AT_ONCE: NonZeroU32 = NonZeroU32::new(64).unwrap();
+
+/// How many post-upgrade identity proof verifications may wait behind active
+/// verifications before excess arrivals are shed immediately with
+/// `Refusal::Unavailable` — bounding memory and latency with no unbounded wait
+/// queue (Spec #1130, Decision #1124).
+pub const VERIFICATION_QUEUE_CAPACITY: usize = 64;
+
 /// The connections joined for each Account, held to a cap.
 pub(crate) struct Joined {
     limit: NonZeroU32,
@@ -303,6 +314,92 @@ impl Drop for LoginPlace {
     }
 }
 
+/// Why a post-upgrade identity proof verification could not run.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum VerificationBusy {
+    /// Both active verification slots and the bounded waiting queue are full;
+    /// excess connections are shed immediately without unbounded waiting.
+    Shed,
+    /// Waiting for an active verification slot exceeded the greeting deadline.
+    TimedOut,
+}
+
+/// Bounds concurrent post-upgrade identity proof verification without an
+/// unbounded wait queue (Spec #1130, Decision #1124).
+///
+/// Each incoming proof first attempts a non-blocking `try_acquire` against
+/// `admitted` (`max_concurrent + max_waiting`). If that fails, it is shed
+/// immediately so wait queues never grow unboundedly. Admitted proofs then wait
+/// (bounded by the caller's deadline and cancellation) for a `running` slot
+/// before executing CPU verification on a blocking thread.
+#[derive(Clone)]
+pub(crate) struct ProofVerifier {
+    admitted: Arc<Semaphore>,
+    running: Arc<Semaphore>,
+}
+
+impl ProofVerifier {
+    pub(crate) fn new(max_concurrent: NonZeroU32, max_waiting: usize) -> Self {
+        let concurrent = max_concurrent.get() as usize;
+        let total = concurrent.saturating_add(max_waiting);
+        Self {
+            admitted: Arc::new(Semaphore::new(total)),
+            running: Arc::new(Semaphore::new(concurrent)),
+        }
+    }
+
+    /// Runs `work` on a blocking thread within the bounded concurrency and
+    /// queue limits, shedding excess work immediately without unbounded waiting
+    /// and releasing capacity on completion, timeout, or cancellation.
+    pub(crate) async fn run_bounded<T, F>(
+        &self,
+        deadline: std::time::Duration,
+        work: F,
+    ) -> Result<T, VerificationBusy>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let admitted = self
+            .admitted
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| VerificationBusy::Shed)?;
+        let running = tokio::time::timeout(deadline, self.running.clone().acquire_owned())
+            .await
+            .map_err(|_| VerificationBusy::TimedOut)?
+            .expect("the Relay's verification semaphore is never closed");
+        let result = tokio::task::spawn_blocking(move || {
+            let output = work();
+            drop(running);
+            drop(admitted);
+            output
+        })
+        .await
+        .expect("a Relay proof verification task does not panic");
+        Ok(result)
+    }
+
+    /// Verifies an `unstable-2` identity proof within the bounded post-upgrade
+    /// concurrency and queue limits.
+    pub(crate) async fn verify_v2(
+        &self,
+        version: shaman_relay_protocol::Version,
+        relay: String,
+        identity: shaman_relay_protocol::v2::CanonicalIdentity,
+        nonce: [u8; shaman_relay_protocol::NONCE_LEN],
+        signature: Vec<u8>,
+        deadline: std::time::Duration,
+    ) -> Result<Result<(), shaman_relay_protocol::v2::ProofError>, VerificationBusy> {
+        self.run_bounded(deadline, move || {
+            shaman_relay_protocol::v2::verify_proof_for_identity(
+                version, &relay, &identity, &nonce, &signature,
+            )
+        })
+        .await
+    }
+}
+
 /// What a cap holds, as it stands. Each step taken under its lock is a lookup
 /// and a count, which leave it whole however they fail.
 fn lock<T>(held: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -375,5 +472,71 @@ mod tests {
         drop((tablet, phone));
         assert!(lock(&logins.state).by_server.is_empty());
         assert_eq!(logins.places.available_permits(), 2);
+    }
+
+    #[tokio::test]
+    async fn proof_verifier_sheds_past_bounded_queue_and_recovers_capacity() {
+        use std::sync::Barrier;
+        use std::time::Duration;
+
+        let verifier = ProofVerifier::new(NonZeroU32::new(1).unwrap(), 1);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(Barrier::new(2));
+
+        // 1st job occupies the single running slot.
+        let v1 = verifier.clone();
+        let entered_c = entered.clone();
+        let release_c = release.clone();
+        let active = tokio::spawn(async move {
+            v1.run_bounded(Duration::from_secs(5), move || {
+                entered_c.notify_one();
+                release_c.wait();
+                1u32
+            })
+            .await
+        });
+        entered.notified().await;
+
+        // 2nd job takes the single bounded waiting slot.
+        let v2 = verifier.clone();
+        let queued =
+            tokio::spawn(async move { v2.run_bounded(Duration::from_secs(5), || 2u32).await });
+        // Give the queued task a moment to acquire the admitted permit and wait on `running`.
+        tokio::task::yield_now().await;
+        while verifier.admitted.available_permits() > 0 {
+            tokio::task::yield_now().await;
+        }
+
+        // 3rd job is shed immediately without waiting.
+        assert_eq!(
+            verifier.run_bounded(Duration::from_secs(5), || 3u32).await,
+            Err(VerificationBusy::Shed)
+        );
+
+        // Dropping/cancelling the queued waiter frees its admitted slot immediately.
+        queued.abort();
+        let _ = queued.await;
+        while verifier.admitted.available_permits() == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        // A timed-out waiter also releases its admitted slot cleanly.
+        assert_eq!(
+            verifier
+                .run_bounded(Duration::from_millis(5), || 4u32)
+                .await,
+            Err(VerificationBusy::TimedOut)
+        );
+        assert_eq!(verifier.admitted.available_permits(), 1);
+
+        // Releasing the active job restores full capacity (1 running + 1 waiting = 2).
+        release.wait();
+        assert_eq!(active.await.unwrap(), Ok(1));
+        assert_eq!(verifier.admitted.available_permits(), 2);
+        assert_eq!(verifier.running.available_permits(), 1);
+        assert_eq!(
+            verifier.run_bounded(Duration::from_secs(5), || 5u32).await,
+            Ok(5)
+        );
     }
 }

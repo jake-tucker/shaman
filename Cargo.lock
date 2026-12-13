@@ -6488,6 +6488,7 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
+ "shaman-identity",
  "shaman-relay-protocol",
  "shaman-tls",
  "tempfile",

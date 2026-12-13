@@ -19,3 +19,4 @@ x509-parser = "0.18.1"
 [dev-dependencies]
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring"] }
 serde_json = "1.0.143"
+shaman-identity = { path = "../shaman-identity", features = ["test-support"] }
