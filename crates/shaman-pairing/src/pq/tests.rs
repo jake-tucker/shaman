@@ -2229,3 +2229,67 @@ async fn pq_tls_threads_origin_deadline_keeps_unrelated_io_responsive_and_recove
     assert_eq!(final_metrics.local.succeeded, 1);
     assert_eq!(final_metrics.inbound.succeeded, 15);
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn pq_tls_handshake_wakes_on_deadline_and_cancel_against_silent_peer_without_outer_timeout() {
+    use std::time::Duration;
+
+    use shaman_identity::{SignCancelToken, SignContext};
+    use tokio_rustls::TlsAcceptor;
+
+    use super::tls::pq_tls_accept_with_context;
+
+    let server_signer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [0x71; 32]);
+    let server_tls = pq_server_config(
+        &server_signer,
+        Arc::new(AllowAll),
+        vec![MULTIPLEXED.to_vec()],
+        false,
+    )
+    .unwrap();
+    let acceptor = TlsAcceptor::from(server_tls.config);
+
+    // 1. Silent peer (never sends ClientHello) + enclosing deadline of 80ms:
+    //    `pq_tls_accept_with_context` MUST wake on its own deadline timer without
+    //    any outer `tokio::time::timeout`.
+    let (_silent_client_a, server_io_a) = tokio::io::duplex(4096);
+    let started_deadline = std::time::Instant::now();
+    let err_deadline = pq_tls_accept_with_context(
+        &acceptor,
+        server_io_a,
+        SignContext::inbound().with_budget(Duration::from_millis(80)),
+    )
+    .await
+    .expect_err("silent peer must time out at enclosing_deadline");
+    assert_eq!(err_deadline.kind(), std::io::ErrorKind::TimedOut);
+    assert!(
+        started_deadline.elapsed() < Duration::from_secs(2),
+        "deadline wakeup took {:?}",
+        started_deadline.elapsed()
+    );
+
+    // 2. Silent peer + external SignCancelToken cancellation after 30ms:
+    //    `pq_tls_accept_with_context` MUST wake immediately when cancelled while
+    //    parked on socket I/O.
+    let (_silent_client_b, server_io_b) = tokio::io::duplex(4096);
+    let cancel = SignCancelToken::new();
+    let cancel_trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        cancel_trigger.cancel();
+    });
+    let started_cancel = std::time::Instant::now();
+    let err_cancel = pq_tls_accept_with_context(
+        &acceptor,
+        server_io_b,
+        SignContext::inbound().with_cancel(cancel),
+    )
+    .await
+    .expect_err("silent peer must wake immediately when SignCancelToken cancels");
+    assert_eq!(err_cancel.kind(), std::io::ErrorKind::Interrupted);
+    assert!(
+        started_cancel.elapsed() < Duration::from_secs(2),
+        "cancel wakeup took {:?}",
+        started_cancel.elapsed()
+    );
+}

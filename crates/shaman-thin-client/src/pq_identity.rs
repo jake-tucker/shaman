@@ -1366,9 +1366,12 @@ mod tests {
         }
     }
 
+    type PhoneSignGate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+
     #[derive(Default)]
     struct SharedSignSpy {
         fail_sign: Mutex<Option<PhoneEnclaveError>>,
+        gate: Mutex<Option<PhoneSignGate>>,
         corrupt_sig: AtomicBool,
         sign_calls: AtomicUsize,
         live_keys: AtomicUsize,
@@ -1445,6 +1448,10 @@ mod tests {
 
         fn sign(&self, message: Vec<u8>) -> Result<Vec<u8>, PhoneEnclaveError> {
             self.sign_spy.sign_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some((entered, release)) = self.sign_spy.gate.lock().unwrap().take() {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
             if let Some(err) = self.sign_spy.fail_sign.lock().unwrap().clone() {
                 return Err(err);
             }
@@ -2173,5 +2180,61 @@ mod tests {
             let async_sig = pending.await.unwrap();
             assert!(loaded.verify(b"phone-current-thread".to_vec(), async_sig));
         });
+    }
+
+    #[test]
+    fn phone_async_permanent_invalidation_with_queued_jobs_does_not_deadlock_or_report_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = Arc::new(SpyPhoneBridge::default());
+        let store = Arc::new(MemoryPhoneStore::default());
+        let custody = PhoneIdentityCustody::new(
+            dir.path().to_string_lossy().into_owned(),
+            bridge.clone(),
+            store,
+        );
+
+        let loaded = custody.load_or_create().unwrap();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *bridge.sign_spy.gate.lock().unwrap() = Some((entered_tx, release_rx));
+        *bridge.sign_spy.fail_sign.lock().unwrap() =
+            Some(PhoneEnclaveError::PermanentChipRefusal {
+                message: "CryptoTokenKit -10: permanently erased".to_owned(),
+            });
+
+        // Submit active + queued jobs asynchronously via `PhoneWatchedSigner`.
+        // Unlike synchronous `sign()`, no caller stack holds an extra clone of
+        // `ScheduledSigner` — `PhoneSignerSlot` holds the ONLY `Arc<ScheduledSigner>`,
+        // so `PhoneWatchedSigner`'s invalidation listener drops the last
+        // `ScheduledSigner` directly on the signing worker thread!
+        let active = loaded
+            .signer()
+            .submit_with_context(b"phone-perm-active".to_vec(), &SignContext::local())
+            .unwrap();
+        entered_rx.recv().unwrap();
+
+        let queued = loaded
+            .signer()
+            .submit_with_context(b"phone-perm-queued".to_vec(), &SignContext::local())
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        release_tx.send(()).unwrap();
+
+        let active_err = active.wait().unwrap_err();
+        let queued_err = queued.wait().unwrap_err();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "PhoneWatchedSigner invalidation must not self-deadlock for 5s (took {:?})",
+            started.elapsed()
+        );
+        assert!(active_err.is_permanent(), "{active_err:?}");
+        assert!(
+            queued_err.is_permanent(),
+            "queued phone job must fail with Permanent, never Shutdown/Transient: {queued_err:?}"
+        );
+        assert!(loaded.is_invalidated());
+        assert_eq!(bridge.live_key_count(), 0);
     }
 }
