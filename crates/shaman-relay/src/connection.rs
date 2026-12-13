@@ -30,10 +30,11 @@ use shaman_relay_protocol::{
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{
-    Clock, Peer,
+    Clock, Peer, ProtocolMode,
     admission::{self, Admission, Checks, Verdict, Verdicts},
-    caps::{Idle, IdlePlace, Joined, LoginPlace, Logins, Place},
+    caps::{Idle, IdlePlace, Joined, LoginPlace, Logins, Place, ProofVerifier},
     connection_log::{ConnectionLog, Entry, Party, Room},
+    connection_v2,
     forwarded::{self, TrustedProxy},
     identity::{IdentityProvider, LoginRefusal},
     joiner::{Asking, Joiner, NotAsked, Waiting},
@@ -126,6 +127,11 @@ pub(crate) struct Relay {
     pub(crate) logins_per_account: NonZeroU32,
     /// The connections joined for each Account, held to their cap.
     pub(crate) joined: Joined,
+    /// Which single protocol generation this Relay instance speaks (never dual
+    /// acceptance).
+    pub(crate) protocol_mode: ProtocolMode,
+    /// Bounded post-upgrade identity proof verifier (used on `unstable-2`).
+    pub(crate) verifier: ProofVerifier,
     pub(crate) versions: Vec<Version>,
     pub(crate) clock: Clock,
     /// The reverse proxies whose word the Relay takes for the address a
@@ -142,27 +148,27 @@ pub(crate) struct Relay {
 
 /// The connection ended: the Server went away, or said something no
 /// conversation could go on from.
-struct Ended;
+pub(crate) struct Ended;
 
 /// What hands the connection a Server took a join up on to the Server that
 /// asked for the join.
-type Taker = oneshot::Sender<Accepted>;
+pub(crate) type Taker = oneshot::Sender<Accepted>;
 
 /// The connection a Server took a join up on, with the two Logins the join
 /// is between and the Account they stood under as it did, and the join held
 /// as standing on them.
 pub(crate) struct Accepted {
-    channel: Channel,
-    parties: Parties,
-    held: Held,
+    pub(crate) channel: Channel,
+    pub(crate) parties: Parties,
+    pub(crate) held: Held,
 }
 
 /// A join a Server took up, with what hands the connection it took it up on
 /// to the Server that asked for it.
-struct Handover {
-    taker: Taker,
-    parties: Parties,
-    held: Held,
+pub(crate) struct Handover {
+    pub(crate) taker: Taker,
+    pub(crate) parties: Parties,
+    pub(crate) held: Held,
 }
 
 impl Relay {
@@ -217,7 +223,14 @@ pub(crate) async fn connect(
             // Its conversation begun, the connection is held to what the
             // conversation allows from here.
             begun.begin();
-            converse(socket, relay, address, named)
+            async move {
+                match relay.protocol_mode {
+                    ProtocolMode::Unstable1 => converse(socket, relay, address, named).await,
+                    ProtocolMode::Unstable2 => {
+                        connection_v2::converse(socket, relay, address, named).await
+                    }
+                }
+            }
         })
 }
 
@@ -723,9 +736,9 @@ async fn join(
 /// What a join holds from just before it is asked until it ends, however it
 /// ends: its place against its Account's cap of joined connections, and room
 /// for its line in the connection log.
-struct Reserved {
-    place: Place,
-    room: Room,
+pub(crate) struct Reserved {
+    pub(crate) place: Place,
+    pub(crate) room: Room,
 }
 
 /// Asks the Server whose key is `server`, for the one whose key is `key`, to
@@ -846,7 +859,7 @@ async fn take_up(relay: &Relay, name: &[u8], key: &[u8]) -> anyhow::Result<Optio
 /// hands `entry`, the join's line in the connection log, to the log once the
 /// Relay has let go of all the join carried. A side nothing has been carried
 /// to for the keepalive interval is pinged meanwhile.
-async fn carry<S: Socket>(
+pub(crate) async fn carry<S: Socket>(
     joining: &mut Channel<S>,
     mut serving: Channel<S>,
     send_timeout: Duration,
@@ -1217,7 +1230,7 @@ fn joins_capped(cap: NonZeroU32) -> RelayMessage {
 
 /// What a connection standing on a Login that stops standing is told as it
 /// is cut.
-const STOPPED_STANDING: &str =
+pub(crate) const STOPPED_STANDING: &str =
     "this Server's Login at this Relay no longer stands; log in to it again";
 
 fn not_admitted(provider: &str, username: &str) -> RelayMessage {
@@ -1232,7 +1245,7 @@ fn not_admitted(provider: &str, username: &str) -> RelayMessage {
 
 /// Returns once `held` has been cut, saying why, where the connection stands
 /// on a Login; never, where it stands on none.
-async fn cut(held: &mut Option<Held>) -> Cut {
+pub(crate) async fn cut(held: &mut Option<Held>) -> Cut {
     match held {
         Some(held) => held.cut().await,
         None => std::future::pending().await,
@@ -1257,8 +1270,67 @@ fn refused(refusal: Refusal, message: impl Into<String>) -> RelayMessage {
     }
 }
 
+pub(crate) fn refused_v2(
+    refusal: Refusal,
+    message: impl Into<String>,
+) -> protocol::v2::RelayMessage {
+    protocol::v2::RelayMessage::Refused {
+        refusal,
+        message: message.into(),
+    }
+}
+
+pub(crate) fn login_refused_v2(refusal: LoginRefusal) -> protocol::v2::RelayMessage {
+    match login_refused(refusal) {
+        RelayMessage::Refused { refusal, message } => {
+            protocol::v2::RelayMessage::Refused { refusal, message }
+        }
+        _ => unreachable!(),
+    }
+}
+
+pub(crate) fn login_needed_v2() -> protocol::v2::RelayMessage {
+    match login_needed() {
+        RelayMessage::Refused { refusal, message } => {
+            protocol::v2::RelayMessage::Refused { refusal, message }
+        }
+        _ => unreachable!(),
+    }
+}
+
+pub(crate) fn logins_capped_v2(
+    provider: &str,
+    username: &str,
+    cap: NonZeroU32,
+) -> protocol::v2::RelayMessage {
+    match logins_capped(provider, username, cap) {
+        RelayMessage::Refused { refusal, message } => {
+            protocol::v2::RelayMessage::Refused { refusal, message }
+        }
+        _ => unreachable!(),
+    }
+}
+
+pub(crate) fn joins_capped_v2(cap: NonZeroU32) -> protocol::v2::RelayMessage {
+    match joins_capped(cap) {
+        RelayMessage::Refused { refusal, message } => {
+            protocol::v2::RelayMessage::Refused { refusal, message }
+        }
+        _ => unreachable!(),
+    }
+}
+
+pub(crate) fn not_admitted_v2(provider: &str, username: &str) -> protocol::v2::RelayMessage {
+    match not_admitted(provider, username) {
+        RelayMessage::Refused { refusal, message } => {
+            protocol::v2::RelayMessage::Refused { refusal, message }
+        }
+        _ => unreachable!(),
+    }
+}
+
 /// Says which side of a version mismatch is behind, and so which to upgrade.
-fn mismatch(offered: &[Version], spoken: &[Version], behind: Side) -> String {
+pub(crate) fn mismatch(offered: &[Version], spoken: &[Version], behind: Side) -> String {
     let named = |versions: &[Version]| {
         versions
             .iter()
@@ -1280,11 +1352,11 @@ fn mismatch(offered: &[Version], spoken: &[Version], behind: Side) -> String {
 
 /// The hostname a Server reported, as the label its Login keeps: what a
 /// reader can see of it, within [`MAX_HOSTNAME_CHARS`].
-fn label(hostname: &str) -> String {
+pub(crate) fn label(hostname: &str) -> String {
     listing::without_controls(hostname, MAX_HOSTNAME_CHARS)
 }
 
-fn fresh_nonce() -> [u8; NONCE_LEN] {
+pub(crate) fn fresh_nonce() -> [u8; NONCE_LEN] {
     let mut nonce = [0; NONCE_LEN];
     SystemRandom::new()
         .fill(&mut nonce)
@@ -1320,7 +1392,34 @@ pub(crate) struct Channel<S = WebSocket> {
 }
 
 impl<S: Socket> Channel<S> {
+    pub(crate) fn new(
+        socket: S,
+        send_timeout: Duration,
+        keepalive: Duration,
+        address: IpAddr,
+    ) -> Self {
+        Self {
+            socket,
+            send_timeout,
+            keepalive,
+            address,
+            closed: false,
+        }
+    }
+
+    pub(crate) fn address(&self) -> IpAddr {
+        self.address
+    }
+
     async fn send(&mut self, message: &RelayMessage) -> Result<(), Ended> {
+        let text = serde_json::to_string(message).expect("a Relay message always encodes");
+        self.deliver(Message::Text(text.into())).await
+    }
+
+    pub(crate) async fn send_v2(
+        &mut self,
+        message: &protocol::v2::RelayMessage,
+    ) -> Result<(), Ended> {
         let text = serde_json::to_string(message).expect("a Relay message always encodes");
         self.deliver(Message::Text(text.into())).await
     }
@@ -1345,7 +1444,7 @@ impl<S: Socket> Channel<S> {
     /// goes. A frame cut off part-way reaches the Server as no frame at all,
     /// and is not passed on. A connection is closed once; closing it again
     /// does nothing.
-    async fn close(&mut self, sender: Option<&Party>) {
+    pub(crate) async fn close(&mut self, sender: Option<&Party>) {
         if std::mem::replace(&mut self.closed, true) {
             return;
         }
@@ -1366,6 +1465,15 @@ impl<S: Socket> Channel<S> {
         message: impl Into<String>,
     ) -> Result<T, Ended> {
         self.send(&refused(refusal, message)).await?;
+        Err(Ended)
+    }
+
+    pub(crate) async fn refuse_v2<T>(
+        &mut self,
+        refusal: Refusal,
+        message: impl Into<String>,
+    ) -> Result<T, Ended> {
+        self.send_v2(&refused_v2(refusal, message)).await?;
         Err(Ended)
     }
 
@@ -1391,6 +1499,30 @@ impl<S: Socket> Channel<S> {
                     );
                 }
                 Some(Ok(Message::Binary(_))) => return Ok(ServerMessage::Unrecognized),
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                Some(Ok(Message::Close(_)) | Err(_)) | None => return Err(Ended),
+            }
+        }
+    }
+
+    pub(crate) async fn receive_v2(&mut self) -> Result<protocol::v2::ServerMessage, Ended> {
+        let mut quiet = quiet_for(self.keepalive);
+        loop {
+            let frame = tokio::select! {
+                frame = self.socket.next() => frame,
+                _ = quiet.tick() => {
+                    self.deliver(Message::Ping(Default::default())).await?;
+                    continue;
+                }
+            };
+            match frame {
+                Some(Ok(Message::Text(text))) => {
+                    return Ok(serde_json::from_str(text.as_str())
+                        .unwrap_or(protocol::v2::ServerMessage::Unrecognized));
+                }
+                Some(Ok(Message::Binary(_))) => {
+                    return Ok(protocol::v2::ServerMessage::Unrecognized);
+                }
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
                 Some(Ok(Message::Close(_)) | Err(_)) | None => return Err(Ended),
             }

@@ -179,6 +179,16 @@ pub(crate) struct Parties {
     pub(crate) serving: Login,
 }
 
+/// Summary of legacy pre-`unstable-2` login and removal records purged on
+/// startup (ADR-0117, Spec #1130).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LegacyPurgeReport {
+    /// Legacy pre-`unstable-2` rows removed from `logins`.
+    pub logins_removed: usize,
+    /// Legacy pre-`unstable-2` rows removed from `removed_logins`.
+    pub removal_records_removed: usize,
+}
+
 /// The Relay's SQLite records.
 #[derive(Clone)]
 pub struct Store {
@@ -597,6 +607,324 @@ impl Store {
                 .execute(connection)
                 .map(|removed| removed > 0)
                 .context("forget a Login")
+        })
+        .await
+    }
+
+    /// `unstable-2`: The Account the Login tied to full fingerprint
+    /// `fingerprint` stands under — by its id, and as the Server is told of it
+    /// — where there is such a Login and it stands.
+    pub(crate) async fn standing_by_fingerprint(
+        &self,
+        fingerprint: &shaman_relay_protocol::v2::Fingerprint,
+        fresh_since: Option<SystemTime>,
+    ) -> Result<Option<(i64, shaman_relay_protocol::Account)>> {
+        let fp = fingerprint.to_hex();
+        self.run(move |connection| {
+            logins::table
+                .inner_join(accounts::table)
+                .inner_join(identities::table.on(identities::account_id.eq(logins::account_id)))
+                .filter(logins::fingerprint.eq(fp))
+                .filter(stands(since(fresh_since)))
+                .select((
+                    logins::account_id,
+                    identities::provider,
+                    identities::username,
+                ))
+                .first::<(i64, String, String)>(connection)
+                .optional()
+                .map(|found| {
+                    found.map(|(account, provider, username)| {
+                        (
+                            account,
+                            shaman_relay_protocol::Account { provider, username },
+                        )
+                    })
+                })
+                .context("read a Server's Login by fingerprint")
+        })
+        .await
+    }
+
+    /// `unstable-2`: The Account the Login tied to full fingerprint
+    /// `fingerprint` stands under, by its id.
+    pub(crate) async fn account_of_fingerprint(
+        &self,
+        fingerprint: &shaman_relay_protocol::v2::Fingerprint,
+        fresh_since: Option<SystemTime>,
+    ) -> Result<Option<i64>> {
+        let fp = fingerprint.to_hex();
+        self.run(move |connection| {
+            logins::table
+                .inner_join(accounts::table)
+                .filter(logins::fingerprint.eq(fp))
+                .filter(stands(since(fresh_since)))
+                .select(logins::account_id)
+                .first::<i64>(connection)
+                .optional()
+                .context("read a Server's Account by fingerprint")
+        })
+        .await
+    }
+
+    /// `unstable-2`: The Logins under `account`, by full fingerprint and
+    /// hostname, all except `except`: latest formed first, then by fingerprint.
+    pub(crate) async fn logins_under_fingerprints(
+        &self,
+        account: i64,
+        except: &shaman_relay_protocol::v2::Fingerprint,
+        at_most: usize,
+    ) -> Result<Vec<(shaman_relay_protocol::v2::Fingerprint, String)>> {
+        let except = except.to_hex();
+        self.run(move |connection| {
+            let rows = logins::table
+                .filter(logins::account_id.eq(account))
+                .filter(logins::fingerprint.ne(except))
+                .order((logins::formed_at.desc(), logins::fingerprint))
+                .limit(i64::try_from(at_most).unwrap_or(i64::MAX))
+                .select((logins::fingerprint, logins::hostname))
+                .load::<(String, String)>(connection)
+                .context("read the Logins under an Account by fingerprint")?;
+            Ok(rows
+                .into_iter()
+                .filter_map(|(fp, hostname)| {
+                    shaman_relay_protocol::v2::Fingerprint::from_hex(&fp)
+                        .ok()
+                        .map(|fp| (fp, hostname))
+                })
+                .collect())
+        })
+        .await
+    }
+
+    /// `unstable-2`: The Logins tied to full fingerprints `joining` and
+    /// `serving`, with Account `account`, where both stand under it.
+    pub(crate) async fn parties_by_fingerprint(
+        &self,
+        joining: &shaman_relay_protocol::v2::Fingerprint,
+        serving: &shaman_relay_protocol::v2::Fingerprint,
+        account: i64,
+        fresh_since: Option<SystemTime>,
+    ) -> Result<Option<Parties>> {
+        let (joining, serving) = (joining.to_hex(), serving.to_hex());
+        self.run(move |connection| {
+            connection
+                .transaction(|connection| {
+                    let account_stands = accounts::table
+                        .find(account)
+                        .filter(stands(since(fresh_since)))
+                        .count()
+                        .get_result::<i64>(connection)?
+                        > 0;
+                    if !account_stands {
+                        return Ok(None);
+                    }
+                    let standing = |connection: &mut SqliteConnection, fp: String| {
+                        logins::table
+                            .filter(logins::fingerprint.eq(fp))
+                            .filter(logins::account_id.eq(account))
+                            .select(LOGIN_COLUMNS)
+                            .first::<LoginRow>(connection)
+                            .optional()
+                            .map(|row| row.map(login))
+                    };
+                    let (Some(joining), Some(serving)) = (
+                        standing(connection, joining)?,
+                        standing(connection, serving)?,
+                    ) else {
+                        return Ok(None);
+                    };
+                    let identity = identities::table
+                        .filter(identities::account_id.eq(account))
+                        .order((identities::provider, identities::subject))
+                        .select((
+                            identities::provider,
+                            identities::subject,
+                            identities::username,
+                        ))
+                        .first::<(String, String, String)>(connection)
+                        .optional()?;
+                    diesel::QueryResult::Ok(identity.map(|(provider, subject, username)| Parties {
+                        account: Account {
+                            id: account,
+                            provider,
+                            subject,
+                            username,
+                            lapsed: false,
+                        },
+                        joining,
+                        serving,
+                    }))
+                })
+                .context("read the Logins a join is made between by fingerprint")
+        })
+        .await
+    }
+
+    /// `unstable-2`: Records a Login for `canonical_identity`, storing its
+    /// canonical bytes in `server_key` and its full 64-hex BLAKE3-256 pin in
+    /// `fingerprint`.
+    pub(crate) async fn record_login_v2(
+        &self,
+        provider: &str,
+        identity: Identity,
+        canonical_identity: &shaman_relay_protocol::v2::CanonicalIdentity,
+        hostname: String,
+        now: SystemTime,
+        logins_per_account: NonZeroU32,
+    ) -> Result<Option<Recorded>> {
+        let provider = provider.to_owned();
+        let server_key = canonical_identity.as_bytes().to_vec();
+        let fingerprint = canonical_identity.fingerprint().to_hex();
+        let now = unix_seconds(now);
+        self.run(move |connection| {
+            connection
+                .immediate_transaction(|connection| {
+                    let previous = logins::table
+                        .filter(logins::fingerprint.eq(&fingerprint))
+                        .select(logins::account_id)
+                        .first::<i64>(connection)
+                        .optional()?;
+                    let known = identities::table
+                        .find((&provider, &identity.subject))
+                        .select(identities::account_id)
+                        .first::<i64>(connection)
+                        .optional()?;
+                    if let Some(account) = known.filter(|account| previous != Some(*account)) {
+                        let others = logins::table
+                            .filter(logins::account_id.eq(account))
+                            .filter(logins::fingerprint.ne(&fingerprint))
+                            .count()
+                            .get_result::<i64>(connection)?;
+                        if others >= i64::from(logins_per_account.get()) {
+                            return Ok(None);
+                        }
+                    }
+                    let account = match known {
+                        Some(account) => {
+                            diesel::update(accounts::table.find(account))
+                                .set((
+                                    accounts::logged_in_at.eq(now),
+                                    accounts::lapsed_at.eq(None::<i64>),
+                                ))
+                                .execute(connection)?;
+                            account
+                        }
+                        None => diesel::insert_into(accounts::table)
+                            .values((accounts::created_at.eq(now), accounts::logged_in_at.eq(now)))
+                            .returning(accounts::id)
+                            .get_result::<i64>(connection)?,
+                    };
+                    diesel::insert_into(identities::table)
+                        .values((
+                            identities::provider.eq(&provider),
+                            identities::subject.eq(&identity.subject),
+                            identities::username.eq(&identity.username),
+                            identities::account_id.eq(account),
+                        ))
+                        .on_conflict((identities::provider, identities::subject))
+                        .do_update()
+                        .set(identities::username.eq(excluded(identities::username)))
+                        .execute(connection)?;
+                    let removed = diesel::delete(
+                        removed_logins::table.filter(removed_logins::server_key.eq(&server_key)),
+                    )
+                    .execute(connection)?
+                        > 0;
+                    diesel::insert_into(logins::table)
+                        .values((
+                            logins::server_key.eq(&server_key),
+                            logins::fingerprint.eq(&fingerprint),
+                            logins::account_id.eq(account),
+                            logins::hostname.eq(&hostname),
+                            logins::formed_at.eq(now),
+                        ))
+                        .on_conflict(logins::server_key)
+                        .do_update()
+                        .set((
+                            logins::fingerprint.eq(excluded(logins::fingerprint)),
+                            logins::account_id.eq(excluded(logins::account_id)),
+                            logins::hostname.eq(excluded(logins::hostname)),
+                            logins::formed_at.eq(excluded(logins::formed_at)),
+                        ))
+                        .execute(connection)?;
+                    diesel::QueryResult::Ok(Some((account, previous, removed)))
+                })
+                .context("record an unstable-2 Login")
+                .map(|recorded| {
+                    recorded.map(|(id, previous, removed)| Recorded {
+                        account: shaman_relay_protocol::Account {
+                            provider,
+                            username: identity.username,
+                        },
+                        id,
+                        previous,
+                        removed,
+                    })
+                })
+        })
+        .await
+    }
+
+    /// `unstable-2`: Forgets the Login tied to full fingerprint `fingerprint`.
+    pub(crate) async fn forget_by_fingerprint(
+        &self,
+        fingerprint: &shaman_relay_protocol::v2::Fingerprint,
+    ) -> Result<bool> {
+        let fp = fingerprint.to_hex();
+        self.run(move |connection| {
+            diesel::delete(logins::table.filter(logins::fingerprint.eq(fp)))
+                .execute(connection)
+                .map(|removed| removed > 0)
+                .context("forget a Login by fingerprint")
+        })
+        .await
+    }
+
+    /// Idempotently removes legacy pre-`unstable-2` logins and removal records
+    /// from the database — freeing account login capacity even for absent
+    /// machines — while preserving accounts, identity-provider associations
+    /// (`identities`), admission name pins (`named_users`,
+    /// `named_organizations`), and any valid `unstable-2` logins and removal
+    /// records (ADR-0117, Spec #1130).
+    pub async fn purge_legacy_logins(&self) -> Result<LegacyPurgeReport> {
+        self.run(|connection| {
+            connection
+                .immediate_transaction(|connection| {
+                    let login_rows = logins::table
+                        .select((logins::server_key, logins::fingerprint))
+                        .load::<(Vec<u8>, String)>(connection)?;
+                    let mut logins_removed = 0usize;
+                    for (server_key, fingerprint) in login_rows {
+                        let is_current = shaman_relay_protocol::v2::decode_identity(&server_key)
+                            .ok()
+                            .is_some_and(|id| id.fingerprint().to_hex() == fingerprint);
+                        if !is_current {
+                            logins_removed += diesel::delete(logins::table.find(&server_key))
+                                .execute(connection)?;
+                        }
+                    }
+
+                    let removed_rows = removed_logins::table
+                        .select((removed_logins::id, removed_logins::server_key))
+                        .load::<(i64, Vec<u8>)>(connection)?;
+                    let mut removal_records_removed = 0usize;
+                    for (id, server_key) in removed_rows {
+                        let is_current =
+                            shaman_relay_protocol::v2::decode_identity(&server_key).is_ok();
+                        if !is_current {
+                            removal_records_removed +=
+                                diesel::delete(removed_logins::table.find(id))
+                                    .execute(connection)?;
+                        }
+                    }
+
+                    diesel::QueryResult::Ok(LegacyPurgeReport {
+                        logins_removed,
+                        removal_records_removed,
+                    })
+                })
+                .context("purge legacy pre-unstable-2 logins and removal records")
         })
         .await
     }
@@ -1586,5 +1914,142 @@ mod tests {
             1,
             "an Account's Logins go with it"
         );
+    }
+
+    #[tokio::test]
+    async fn purging_legacy_logins_is_idempotent_and_preserves_accounts_pins_and_v2_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("relay.db")).unwrap();
+
+        // Seed admission name pins, an account with legacy P-256 logins, and a legacy removal record.
+        store
+            .keep_names(
+                "github",
+                vec![("octocat".to_owned(), "42".to_owned())],
+                vec![("acme".to_owned(), "org-9".to_owned())],
+                UNIX_EPOCH + Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        let legacy_1 = rcgen::PublicKeyData::subject_public_key_info(
+            &rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap(),
+        );
+        let legacy_2 = rcgen::PublicKeyData::subject_public_key_info(
+            &rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap(),
+        );
+        let rec_1 = store
+            .record(
+                "github",
+                identity("42", "octocat"),
+                &legacy_1,
+                "old-laptop".to_owned(),
+                UNIX_EPOCH + Duration::from_secs(20),
+            )
+            .await
+            .unwrap();
+        let _ = store
+            .record(
+                "github",
+                identity("42", "octocat"),
+                &legacy_2,
+                "absent-box".to_owned(),
+                UNIX_EPOCH + Duration::from_secs(25),
+            )
+            .await
+            .unwrap();
+        let (removed, _) = store
+            .remove_login(
+                &shaman_relay_protocol::fingerprint(&legacy_1),
+                UNIX_EPOCH + Duration::from_secs(30),
+            )
+            .await
+            .unwrap();
+        assert_eq!(removed.len(), 1);
+
+        // Also seed a current unstable-2 login and a current unstable-2 removal record.
+        let signers = shaman_identity::testing::all_deterministic_signers([0x22; 32]);
+        let current_active = signers[0].identity();
+        let current_removed = signers[1].identity();
+        let rec_v2 = store
+            .record_login_v2(
+                "github",
+                identity("42", "octocat"),
+                current_active,
+                "pq-box".to_owned(),
+                UNIX_EPOCH + Duration::from_secs(40),
+                NonZeroU32::new(64).unwrap(),
+            )
+            .await
+            .unwrap()
+            .expect("v2 login fits");
+        assert_eq!(rec_v2.id, rec_1.id, "reuses existing Account id");
+        let _ = store
+            .record_login_v2(
+                "github",
+                identity("42", "octocat"),
+                current_removed,
+                "pq-removed".to_owned(),
+                UNIX_EPOCH + Duration::from_secs(41),
+                NonZeroU32::new(64).unwrap(),
+            )
+            .await
+            .unwrap()
+            .expect("second v2 login fits");
+        let _ = store
+            .remove_login(
+                &current_removed.fingerprint().to_hex(),
+                UNIX_EPOCH + Duration::from_secs(42),
+            )
+            .await
+            .unwrap();
+
+        // First purge deletes only the legacy login (`absent-box`) and the legacy removal record (`old-laptop`).
+        let first = store.purge_legacy_logins().await.unwrap();
+        assert_eq!(
+            first,
+            LegacyPurgeReport {
+                logins_removed: 1,
+                removal_records_removed: 1,
+            }
+        );
+
+        // Second purge is a complete no-op (idempotent).
+        let second = store.purge_legacy_logins().await.unwrap();
+        assert_eq!(second, LegacyPurgeReport::default());
+
+        // Account, provider association, admission pins, and current v2 records all survive intact.
+        let accounts = store.accounts().await.unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].id, rec_1.id);
+        assert_eq!(accounts[0].provider, "github");
+        assert_eq!(accounts[0].subject, "42");
+        assert_eq!(accounts[0].username, "octocat");
+        assert_eq!(
+            store
+                .named_users("github", vec!["octocat".to_owned()])
+                .await
+                .unwrap()
+                .get("octocat")
+                .map(String::as_str),
+            Some("42")
+        );
+        assert_eq!(
+            store
+                .named_organizations("github", vec!["acme".to_owned()])
+                .await
+                .unwrap()
+                .get("acme")
+                .map(String::as_str),
+            Some("org-9")
+        );
+
+        let logins = store.logins().await.unwrap();
+        assert_eq!(logins.len(), 1);
+        assert_eq!(logins[0].fingerprint, current_active.fingerprint().to_hex());
+        assert_eq!(logins[0].hostname, "pq-box");
+
+        let pending_removals = store.removed_after(0, 10).await.unwrap();
+        assert_eq!(pending_removals.len(), 1);
+        assert_eq!(pending_removals[0].1, current_removed.as_bytes());
     }
 }

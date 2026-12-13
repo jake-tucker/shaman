@@ -83,13 +83,16 @@ How the Relay listens, given exactly one way:
 
 - **`listen_http`** — listen for plain HTTP at this address, such as `127.0.0.1:8080`, behind a reverse
   proxy that serves HTTPS for the Relay. The public address is then the proxy's, and `https://`.
-  No certificate file may be given.
+  No certificate file may be given. On `unstable-2`, the TLS terminator in front of the Relay must support
+  **TLS 1.3** with hybrid post-quantum **`X25519MLKEM768`** key exchange; Shaman fails the outer HTTPS
+  handshake rather than retrying with classical key exchange or TLS 1.2.
 - **`listen_https`** — serve HTTPS at this address, such as `0.0.0.0:443`, with the certificate in
   `tls_certificate_chain_file` and its private key in `tls_private_key_file`, both PEM. The chain file
   holds the Relay's own certificate first and then the certificates that issued it, as certificate
   authorities and tools such as certbot write them (`fullchain.pem`). The key may be PKCS #8, PKCS #1
-  (RSA) or SEC1 (EC). TLS versions and cipher suites are [rustls](https://github.com/rustls/rustls)'s
-  defaults: TLS 1.3 and TLS 1.2.
+  (RSA) or SEC1 (EC). On `unstable-2`, the built-in listener requires **TLS 1.3** with **`X25519MLKEM768`**
+  key exchange and 256-bit AEAD cipher suites alone (no TLS 1.2 or classical fallback), while preserving
+  ordinary public web PKI certificate verification and loopback `http://` exceptions.
 
 The Relay never obtains a certificate itself. It reads its certificate files as it starts, refusing to
 start where they cannot be read, hold no certificate or key, or the key is not the certificate's. It
@@ -278,4 +281,5 @@ line itself, with status 2.
 - The Relay reaches GitHub through the system's HTTP proxy — `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`,
   and on Windows and macOS the system's proxy settings — and trusts what the operating system's trust
   store trusts, so a TLS-inspecting proxy's certificate authority is trusted for it once it is in that
-  store.
+  store. Outbound HTTPS to GitHub keeps ordinary HTTPS policy and is not restricted to
+  `X25519MLKEM768`-only handshakes.

@@ -44,6 +44,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 
 mod proof;
+pub mod v2;
 
 pub use proof::{NONCE_LEN, ProofError, fingerprint, proof_message, supports_key, verify_proof};
 pub use shaman_relay_address::{RelayAddressError, canonical_address, on_loopback, parse_address};

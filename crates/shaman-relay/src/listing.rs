@@ -14,6 +14,7 @@
 
 use shaman_relay_protocol::{
     Bytes, ListedLogin, MAX_LISTED_HOSTNAME_CHARS, MAX_MESSAGE_LEN, RelayMessage,
+    v2::{self, Fingerprint},
 };
 
 /// How many Logins one asking reads from the Relay's records, well past what
@@ -74,6 +75,54 @@ pub(crate) fn answer(
 /// was cut short as `cut_short` has it.
 fn fitting(logins: &[ListedLogin], cut_short: bool) -> usize {
     let mut length = encoded_length(&RelayMessage::Logins {
+        logins: Vec::new(),
+        cut_short,
+    });
+    logins
+        .iter()
+        .enumerate()
+        .take_while(|(index, login)| {
+            let comma = usize::from(*index > 0);
+            length += encoded_length(*login) + comma;
+            length <= MAX_MESSAGE_LEN
+        })
+        .count()
+}
+
+/// The `unstable-2` answer listing `logins`, by each Login's full 32-byte
+/// fingerprint pin and the hostname it reported, each said to wait as `waits`
+/// has it: cut short where they do not all fit within [`MAX_MESSAGE_LEN`], or
+/// where `more` says they were cut short already. Supplies no trusted details.
+pub(crate) fn answer_v2(
+    logins: Vec<(Fingerprint, String)>,
+    more: bool,
+    waits: impl Fn(&Fingerprint) -> bool,
+) -> v2::RelayMessage {
+    let mut logins: Vec<v2::ListedLogin> = logins
+        .into_iter()
+        .map(|(fingerprint, hostname)| v2::ListedLogin {
+            waiting: waits(&fingerprint),
+            fingerprint,
+            hostname: without_controls(&hostname, MAX_LISTED_HOSTNAME_CHARS),
+        })
+        .collect();
+    logins.sort_by_key(|login| !login.waiting);
+    let whole = !more && fitting_v2(&logins, false) == logins.len();
+    if !whole {
+        let mut kept = fitting_v2(&logins, true);
+        if !more && kept == logins.len() {
+            kept -= 1;
+        }
+        logins.truncate(kept);
+    }
+    v2::RelayMessage::Logins {
+        logins,
+        cut_short: !whole,
+    }
+}
+
+fn fitting_v2(logins: &[v2::ListedLogin], cut_short: bool) -> usize {
+    let mut length = encoded_length(&v2::RelayMessage::Logins {
         logins: Vec::new(),
         cut_short,
     });
@@ -267,5 +316,54 @@ mod tests {
         let (kept, cut_short) = listed(&whole);
         assert!(!cut_short);
         assert_eq!(kept.len(), 2);
+    }
+
+    #[test]
+    fn v2_default_cap_of_64_logins_fits_whole_even_with_worst_case_hostnames() {
+        for character in ['a', '"', '\\', 'é', '語', '🦀', '\u{202e}'] {
+            let logins: Vec<(Fingerprint, String)> = (0..crate::LOGINS_PER_ACCOUNT.get())
+                .map(|number| {
+                    let mut bytes = [0u8; 32];
+                    bytes[..4].copy_from_slice(&number.to_be_bytes());
+                    (
+                        Fingerprint::from_bytes(bytes),
+                        character.to_string().repeat(255),
+                    )
+                })
+                .collect();
+            let reply = answer_v2(logins, false, |_| true);
+            let wire = serde_json::to_vec(&reply).unwrap();
+            assert!(
+                wire.len() <= MAX_MESSAGE_LEN,
+                "{character:?}: {} bytes",
+                wire.len()
+            );
+            let v2::RelayMessage::Logins { logins, cut_short } = reply else {
+                panic!("expected Logins");
+            };
+            assert!(!cut_short, "{character:?}");
+            assert_eq!(logins.len(), crate::LOGINS_PER_ACCOUNT.get() as usize);
+        }
+    }
+
+    #[test]
+    fn v2_listing_cuts_short_within_64_kib_and_keeps_waiting_first() {
+        let logins: Vec<(Fingerprint, String)> = (0..1000u32)
+            .map(|number| {
+                let mut bytes = [0u8; 32];
+                bytes[..4].copy_from_slice(&number.to_be_bytes());
+                (Fingerprint::from_bytes(bytes), format!("box-{number}"))
+            })
+            .collect();
+        let reply = answer_v2(logins, false, |fp| fp.as_bytes()[3] % 2 == 1);
+        let wire = serde_json::to_vec(&reply).unwrap();
+        assert!(wire.len() <= MAX_MESSAGE_LEN);
+        let v2::RelayMessage::Logins { logins, cut_short } = reply else {
+            panic!("expected Logins");
+        };
+        assert!(cut_short);
+        assert!(!logins.is_empty());
+        let waiting = logins.iter().take_while(|l| l.waiting).count();
+        assert!(logins[waiting..].iter().all(|l| !l.waiting));
     }
 }

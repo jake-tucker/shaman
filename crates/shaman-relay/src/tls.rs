@@ -280,6 +280,21 @@ pub(crate) fn server_config(certificate: Arc<Certificate>) -> Arc<rustls::Server
     Arc::new(config)
 }
 
+/// How an `unstable-2` relay serves `certificate`: requiring TLS 1.3 and
+/// hybrid post-quantum `X25519MLKEM768` alone (no TLS 1.2 or classical key
+/// exchange fallback), while preserving ordinary public WebPKI server
+/// certificates (ADR-0115, ADR-0117).
+pub(crate) fn server_config_pq(certificate: Arc<Certificate>) -> Arc<rustls::ServerConfig> {
+    let mut config =
+        rustls::ServerConfig::builder_with_provider(shaman_tls::pq_relay_https_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("shaman-tls pq_relay_https_provider speaks TLS 1.3")
+            .with_no_client_auth()
+            .with_cert_resolver(certificate);
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Arc::new(config)
+}
+
 /// A listener serving HTTPS: it hands on each connection the listener it
 /// serves on takes, once its TLS handshake has completed, each handshake made
 /// on its own and given up past a timeout, so none slow to make one holds up

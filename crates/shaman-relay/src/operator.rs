@@ -652,10 +652,20 @@ pub(crate) async fn cut_removed(relay: &Relay) -> Result<()> {
                 .store
                 .removed_after(after, REMOVALS_CUT_AT_ONCE)
                 .await?;
-            let keys = removed
-                .iter()
-                .map(|(_, key)| key.clone())
-                .collect::<Vec<_>>();
+            let keys = match relay.protocol_mode {
+                crate::ProtocolMode::Unstable1 => removed
+                    .iter()
+                    .map(|(_, key)| key.clone())
+                    .collect::<Vec<_>>(),
+                crate::ProtocolMode::Unstable2 => removed
+                    .iter()
+                    .filter_map(|(_, key)| {
+                        shaman_relay_protocol::v2::decode_identity(key)
+                            .ok()
+                            .map(|id| id.fingerprint().as_bytes().to_vec())
+                    })
+                    .collect::<Vec<_>>(),
+            };
             let released = relay.cut(&standing, &keys, Cut::Refused);
             (removed, released)
         };
@@ -667,10 +677,15 @@ pub(crate) async fn cut_removed(relay: &Relay) -> Result<()> {
         match relay.store.forget_removed(numbers).await {
             Ok(()) => {
                 for (_, key) in &removed {
-                    tracing::info!(
-                        fingerprint = shaman_relay_protocol::fingerprint(key),
-                        "a Login the operator removed was cut"
-                    );
+                    let fingerprint = match relay.protocol_mode {
+                        crate::ProtocolMode::Unstable1 => shaman_relay_protocol::fingerprint(key),
+                        crate::ProtocolMode::Unstable2 => {
+                            shaman_relay_protocol::v2::decode_identity(key)
+                                .map(|id| id.fingerprint().to_hex())
+                                .unwrap_or_else(|_| shaman_relay_protocol::fingerprint(key))
+                        }
+                    };
+                    tracing::info!(fingerprint, "a Login the operator removed was cut");
                 }
             }
             Err(error) => tracing::warn!(

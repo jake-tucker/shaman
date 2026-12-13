@@ -224,6 +224,14 @@ With `listen_http`, the Relay listens for plain HTTP, and a reverse proxy in fro
 address. Servers speak WebSocket to the Relay at `/connect` beneath its address, so the proxy must pass on WebSocket
 upgrades and leave the connection open for as long as it lasts:
 
+- **TLS terminator (`unstable-2`)**: on Relay protocol `unstable-2`, every Shaman server and thin client requires
+  **TLS 1.3** with hybrid post-quantum key exchange **`X25519MLKEM768`** alone on the outer HTTPS connection to a
+  relay, with **no TLS 1.2 and no classical fallback or retry**. Any reverse proxy, load balancer, or TLS-inspecting
+  proxy terminating TLS in front of the relay must therefore support TLS 1.3 and `X25519MLKEM768` (for example,
+  Caddy built with Go 1.24 or newer, or nginx built against OpenSSL 3.5+ / BoringSSL with TLS 1.3 and
+  `X25519MLKEM768` enabled). A terminator offering only classical key exchange (`X25519`, `P-256`) or TLS 1.2 fails
+  the handshake without downgrade. Ordinary public web PKI certificate verification against the operating system's
+  trust store, loopback `http://` exceptions, and the relay's own outbound HTTPS requests to GitHub are unchanged.
 - **Upgrade**: pass on the `Upgrade` and `Connection` headers, over HTTP/1.1 to the Relay.
 - **Timeouts**: a Server keeps one connection open at the Relay for as long as it Serves through it, and one for
   each Remote it keeps in view through it, which can stay quiet for hours, and a login waits on its user. The Relay
@@ -239,7 +247,7 @@ upgrades and leave the connection open for as long as it lasts:
   proxy in `trusted_proxies`, so [the connection log](#the-connection-log) names each Server's own address. The
   Relay believes the header from the proxies you name and from nothing else, so a Server cannot forge it.
 
-**nginx**:
+**nginx** (built against OpenSSL 3.5+ or BoringSSL for `X25519MLKEM768` on `unstable-2`):
 
 ```nginx
 server {
@@ -247,6 +255,8 @@ server {
     server_name relay.example.com;
     ssl_certificate     /etc/letsencrypt/live/relay.example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/relay.example.com/privkey.pem;
+    ssl_protocols       TLSv1.3;
+    ssl_ecdh_curve      X25519MLKEM768;
 
     location = /connect {
         proxy_pass http://127.0.0.1:8080;
@@ -262,7 +272,7 @@ server {
 }
 ```
 
-**Caddy**, which passes WebSocket upgrades and sets `X-Forwarded-For` on its own, and sets no idle timeout on them:
+**Caddy** (built with Go 1.24+, which enables TLS 1.3 with `X25519MLKEM768` by default, passes WebSocket upgrades, sets `X-Forwarded-For`, and sets no idle timeout on them):
 
 ```caddy
 relay.example.com {
@@ -299,7 +309,9 @@ tls_certificate_chain_file = "/etc/shaman-relay/fullchain.pem"
 tls_private_key_file = "/etc/shaman-relay/privkey.pem"
 ```
 
-TLS versions and cipher suites are rustls's defaults, TLS 1.3 and TLS 1.2. The Relay reads the files as it starts,
+On `unstable-2`, the built-in HTTPS listener enforces **TLS 1.3** with hybrid post-quantum **`X25519MLKEM768`** key
+exchange and 256-bit AEAD cipher suites alone (no TLS 1.2 and no classical key-exchange fallback), while continuing to
+serve ordinary RSA or ECDSA public web PKI certificates from the PEM files you provide. The Relay reads the files as it starts,
 refusing to start with files it cannot serve from, and reads them again every minute: where they have changed, and
 both can be read, hold a certificate and a key, and the key is the first certificate's own, it serves what they hold
 to every new connection, with no restart. Anything else it passes over, going on serving the certificate it had and
@@ -333,9 +345,11 @@ What a network must allow, and nothing more:
   address names another. It is one WebSocket over HTTPS, the one address and port a network rule has to name. A
   Server reaches it through the system's HTTP proxy where one is set, and verifies the Relay's certificate against
   the operating system's trust store, so a TLS-inspecting proxy whose certificate authority the machine trusts
-  works, as long as it passes WebSocket upgrades on.
+  works, as long as it passes WebSocket upgrades on and (on `unstable-2`) supports TLS 1.3 with `X25519MLKEM768`.
+  Shaman never retries a failed `X25519MLKEM768` handshake with classical key exchange.
 - **From the Relay to GitHub**: outbound HTTPS to `github.com` and `api.github.com`, on port 443, for logins and
-  admission checks — through the system's HTTP proxy where one is set (`HTTPS_PROXY`).
+  admission checks — through the system's HTTP proxy where one is set (`HTTPS_PROXY`). This follows ordinary
+  outbound HTTPS policy and is unaffected by the `X25519MLKEM768`-only requirement on client-to-relay connections.
 - **To the Relay**: inbound to the port it listens at, from the reverse proxy, or from the Servers where it serves
   HTTPS itself.
 - **To the Servers**: nothing inbound. A Server Serving through a Relay needs no listening port open at all.
@@ -622,6 +636,19 @@ has carried forward is refused by an older one, so take a backup before upgradin
 Relay carries the database forward before it looks up the names in its admission rules, so a start refused there —
 GitHub not answering as it checks an organization, say — has carried it forward already, and the older Relay will
 not start on it again.
+
+### Upgrading to `unstable-2`
+
+When moving from `unstable-1` to `unstable-2`:
+
+1. Update any reverse proxy or TLS terminator in front of the relay so it supports TLS 1.3 with `X25519MLKEM768`
+   (or use the relay's built-in `listen_https`, which enforces TLS 1.3 with `X25519MLKEM768` out of the box).
+2. Upgrade and start the relay on the existing configuration and database. On startup, `unstable-2` idempotently
+   removes legacy pre-`unstable-2` logins and pending legacy removal records — freeing account login capacity even
+   for absent machines — while preserving accounts, identity-provider associations, admission rules, name pins, and
+   configuration.
+3. Upgrade every Shaman server and the iOS app in the same rollout window. Each machine logs in to the relay again
+   and pairs again under its post-quantum identity.
 
 ## Using the Relay from Shaman
 

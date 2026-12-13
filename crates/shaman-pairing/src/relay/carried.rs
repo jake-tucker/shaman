@@ -67,13 +67,13 @@ impl Carrying {
 /// Says one join a Relay carries is to end, waking whatever reads or writes
 /// it.
 #[derive(Default)]
-pub(super) struct Stop {
+pub struct Stop {
     stopped: AtomicBool,
     waker: AtomicWaker,
 }
 
 impl Stop {
-    fn stop(&self) {
+    pub(super) fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
         self.waker.wake();
     }

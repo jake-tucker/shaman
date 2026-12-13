@@ -57,6 +57,7 @@ mod clock;
 pub mod config;
 mod connection;
 mod connection_log;
+mod connection_v2;
 mod forwarded;
 mod github;
 mod identity;
@@ -74,6 +75,7 @@ pub use admission::{Admission, AdmissionRule, Undecided};
 pub use caps::{
     CONNECTIONS_AT_ONCE, IDLE_CONNECTIONS_PER_SERVER, IDLE_CONNECTIONS_PER_SERVER_WITHOUT_LOGIN,
     JOINED_CONNECTIONS_PER_ACCOUNT, LOGINS_AT_ONCE, LOGINS_PER_ACCOUNT,
+    VERIFICATION_QUEUE_CAPACITY, VERIFICATIONS_AT_ONCE,
 };
 pub use clock::Clock;
 pub use forwarded::{TrustedProxy, UnrecognizedProxy};
@@ -87,8 +89,21 @@ pub use operator::{
     AccountsCommand, Confirmation, Listing, LoginsCommand, OperatorCommand, Outcome,
     REMOVALS_CUT_AT_ONCE, operate,
 };
-pub use store::{Account, Login, Store};
+pub use store::{Account, LegacyPurgeReport, Login, Store};
 pub use tls::TlsFiles;
+
+/// Which single Relay protocol generation a Relay instance speaks.
+///
+/// Never ships dual acceptance: each Relay instance speaks either pre-cutover
+/// `unstable-1` (default until #1146 cutover) or exact-match post-quantum
+/// `unstable-2` (staged via [`RelayConfig::with_unstable_2`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProtocolMode {
+    /// Pre-cutover `unstable-1` (kept until #1146 cutover).
+    Unstable1,
+    /// Staged post-quantum exact `unstable-2` (ADR-0115, ADR-0117).
+    Unstable2,
+}
 
 /// How long a Server may take over each step of proving itself before a
 /// Relay stops waiting, unless its configuration says otherwise.
@@ -220,6 +235,9 @@ pub struct RelayConfig {
     send_timeout: Duration,
     join_timeout: Duration,
     keepalive: Duration,
+    protocol_mode: ProtocolMode,
+    verifications_at_once: NonZeroU32,
+    verification_queue_capacity: usize,
     versions: Vec<Version>,
     clock: Clock,
     trusted_proxies: Vec<TrustedProxy>,
@@ -266,6 +284,9 @@ impl RelayConfig {
             send_timeout: SEND_TIMEOUT,
             join_timeout: JOIN_TIMEOUT,
             keepalive: KEEPALIVE,
+            protocol_mode: ProtocolMode::Unstable1,
+            verifications_at_once: VERIFICATIONS_AT_ONCE,
+            verification_queue_capacity: VERIFICATION_QUEUE_CAPACITY,
             versions: SPOKEN.to_vec(),
             clock: Clock::system(),
             trusted_proxies: Vec::new(),
@@ -492,6 +513,34 @@ impl RelayConfig {
     /// build's own, so a test can stand it beside a Server it disagrees with.
     pub fn with_protocol_versions(mut self, versions: Vec<Version>) -> Self {
         self.versions = versions;
+        self
+    }
+
+    /// Runs this Relay in staged `unstable-2` post-quantum mode: exact
+    /// `unstable-2` protocol only (no fallback to `unstable-1`), canonical
+    /// identity verification under bounded post-upgrade concurrency, full
+    /// 32-byte fingerprint routing, TLS 1.3 + `X25519MLKEM768`-only built-in
+    /// HTTPS listener, and idempotent startup purge of legacy logins and
+    /// removal records (ADR-0115, ADR-0117, Spec #1130).
+    pub fn with_unstable_2(mut self) -> Self {
+        self.protocol_mode = ProtocolMode::Unstable2;
+        self.versions = shaman_relay_protocol::v2::SPOKEN.to_vec();
+        self
+    }
+
+    /// Bounds how many post-upgrade identity proof verifications an
+    /// `unstable-2` Relay runs concurrently in blocking worker threads rather
+    /// than [`VERIFICATIONS_AT_ONCE`].
+    pub fn with_verifications_at_once(mut self, cap: NonZeroU32) -> Self {
+        self.verifications_at_once = cap;
+        self
+    }
+
+    /// Bounds how many post-upgrade identity proof verifications may wait
+    /// behind active verifications before excess arrivals are shed immediately
+    /// rather than [`VERIFICATION_QUEUE_CAPACITY`].
+    pub fn with_verification_queue_capacity(mut self, capacity: usize) -> Self {
+        self.verification_queue_capacity = capacity;
         self
     }
 
@@ -740,6 +789,19 @@ pub async fn start(
         config.greeting_timeout,
     );
     let store = Store::open(&config.database)?;
+    if config.protocol_mode == ProtocolMode::Unstable2 {
+        let purged = store
+            .purge_legacy_logins()
+            .await
+            .context("remove legacy pre-unstable-2 logins and removal records before serving")?;
+        if purged.logins_removed > 0 || purged.removal_records_removed > 0 {
+            tracing::info!(
+                logins_removed = purged.logins_removed,
+                removal_records_removed = purged.removal_records_removed,
+                "removed legacy pre-unstable-2 relay records on startup"
+            );
+        }
+    }
     let admission = config
         .admission
         .looked_up(&store, &provider, config.clock.now())
@@ -782,6 +844,11 @@ pub async fn start(
         fresh_login_every: config.fresh_login_every,
         logins_per_account: config.logins_per_account,
         joined: caps::Joined::new(config.joined_connections_per_account),
+        protocol_mode: config.protocol_mode,
+        verifier: caps::ProofVerifier::new(
+            config.verifications_at_once,
+            config.verification_queue_capacity,
+        ),
         versions: config.versions,
         trusted_proxies: config.trusted_proxies,
         connection_log,
@@ -870,9 +937,13 @@ pub async fn start(
                     }
                 }
             });
+            let tls_config = match config.protocol_mode {
+                ProtocolMode::Unstable1 => tls::server_config(certificate),
+                ProtocolMode::Unstable2 => tls::server_config_pq(certificate),
+            };
             let listener = tls::TlsListener::new(
                 listener,
-                tls::server_config(certificate),
+                tls_config,
                 config.greeting_timeout,
                 config.handshakes_at_once,
             )

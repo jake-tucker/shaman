@@ -44,6 +44,7 @@ pub(super) struct Dialer {
 }
 
 /// Why a connection to a Relay could not be made.
+#[derive(Debug)]
 pub enum DialFailure {
     /// The Relay did not answer, saying why.
     Unreachable(String),
