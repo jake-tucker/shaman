@@ -397,3 +397,65 @@ fn paired_peers_stand_under_orchestrations_rows_alone() {
     crate::testing::pose(&mut rt, "settings");
     assert!(find(&rt, SECTION_KEY).is_none());
 }
+
+#[test]
+fn peer_details_reveal_full_fingerprint_and_attributed_storage_claim_without_list_warnings() {
+    use shaman_protocol::{IdentityAlgorithmTag, IdentityStrategyTag, SavedIdentityDetails};
+
+    let full_fp = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    let mut hw_peer = laptop();
+    hw_peer.fingerprint = full_fp.to_owned();
+    hw_peer.identity = Some(SavedIdentityDetails {
+        strategy: IdentityStrategyTag::Hardware,
+        algorithm: IdentityAlgorithmTag::MlDsa87,
+    });
+
+    let mut unknown_peer = phone();
+    unknown_peer.identity = Some(SavedIdentityDetails {
+        strategy: IdentityStrategyTag::Unknown,
+        algorithm: IdentityAlgorithmTag::Unknown,
+    });
+
+    let (Opened { mut rt, .. }, _replies) =
+        on_paired_peers(&[hw_peer.clone(), unknown_peer.clone()]);
+
+    // Ordinary list row has abbreviated fingerprint only — no expanded panel, no storage claim or warning.
+    assert!(find(&rt, &part_key(&hw_peer.id, "details-panel")).is_none());
+    assert!(find(&rt, &part_key(&hw_peer.id, "identity-claim")).is_none());
+    assert_eq!(
+        text_of(&rt, &part_key(&hw_peer.id, "fingerprint-text")),
+        "a1b2c3d4"
+    );
+
+    // Expanding Details reveals full 64-hex fingerprint, copy button, algorithm, and attributed claim.
+    press(&mut rt, &part_key(&hw_peer.id, "details"));
+    settled(&mut rt);
+    assert!(find(&rt, &part_key(&hw_peer.id, "details-panel")).is_some());
+    assert_eq!(
+        text_of(&rt, &part_key(&hw_peer.id, "full-fingerprint")),
+        full_fp
+    );
+    assert!(find(&rt, &part_key(&hw_peer.id, "copy-full")).is_some());
+    assert_eq!(
+        text_of(&rt, &part_key(&hw_peer.id, "identity-algorithm")),
+        "Algorithm: ML-DSA-87"
+    );
+    assert_eq!(
+        text_of(&rt, &part_key(&hw_peer.id, "identity-claim")),
+        "This machine reports keeping its key in hardware."
+    );
+
+    // Copying full fingerprint marks the peer as copied.
+    press(&mut rt, &part_key(&hw_peer.id, "copy-full"));
+    settled(&mut rt);
+    assert_eq!(text_of(&rt, &part_key(&hw_peer.id, "copy-full")), "Copied");
+
+    // Expanding Details on an unknown saved identity shows the exact update message and omits algorithm.
+    press(&mut rt, &part_key(&unknown_peer.id, "details"));
+    settled(&mut rt);
+    assert!(find(&rt, &part_key(&unknown_peer.id, "identity-algorithm")).is_none());
+    assert_eq!(
+        text_of(&rt, &part_key(&unknown_peer.id, "identity-claim")),
+        "Update Shaman on this machine to recognise this identity."
+    );
+}

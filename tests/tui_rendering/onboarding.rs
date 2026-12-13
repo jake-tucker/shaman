@@ -165,6 +165,7 @@ fn open_connect(application: &mut Application) {
                 icon: None,
                 capabilities: None,
                 posture_ceiling: None,
+                identity: None,
             },
         ]))
         .unwrap();

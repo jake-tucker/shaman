@@ -1,0 +1,610 @@
+//! "This machine's identity", beneath the Serving rows of the settings view's Orchestration group:
+//! quiet persistent local status (actual storage then algorithm, distinguishing absent, unreadable,
+//! unusable, and unsupported), full 64-hex fingerprint reveal and copy, persistent protection warning
+//! ONLY for software alone, and voluntary strongest-upgrade offers with persistent per-`(fingerprint,
+//! best_available)` dismissal and guarded confirmation (ADR-0116, Spec #1130, #1116, #1123).
+//!
+//! Opening this view reads only what the Server has already pushed (`ClientModel::identity_standing`):
+//! it NEVER creates an identity, prompts for credentials, probes hardware, or opens a desktop
+//! first-use chooser.
+
+use rune::{Cursor, El, TextStyle, Tx, col, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
+use shaman_client_model::{
+    identity_copy::{
+        LINGERING_AUTHORITY_WARNING, LocalIdentityDisplayState, REPLACEMENT_COST_EXPLANATION,
+        blast_radius_summary, describe_local_standing, upgrade_offer_summary,
+    },
+    status::StatusRole,
+};
+use shaman_client_runtime::RuntimeRequest;
+use shaman_protocol::IdentityNoticeDismissal;
+
+use super::MAIN_TAB_INDEX;
+use super::confirmation::Confirmation;
+use crate::run::Ask;
+use crate::run::own::{OwnRequest, ProviderFailure};
+use crate::theme;
+use crate::window::Window;
+
+/// Prefix shared by every element key in the local identity section.
+pub(crate) const KEY_PREFIX: &str = "settings-identity";
+
+pub(crate) const SECTION_KEY: &str = "settings-identity";
+pub(crate) const HEADING_KEY: &str = "settings-identity-heading";
+pub(crate) const STATUS_KEY: &str = "settings-identity-status";
+pub(crate) const DETAIL_KEY: &str = "settings-identity-detail";
+pub(crate) const WARNING_KEY: &str = "settings-identity-warning";
+pub(crate) const FINGERPRINT_KEY: &str = "settings-identity-fingerprint";
+pub(crate) const COPY_FINGERPRINT_KEY: &str = "settings-identity-copy-fingerprint";
+pub(crate) const UPGRADE_CARD_KEY: &str = "settings-identity-upgrade-card";
+pub(crate) const UPGRADE_TEXT_KEY: &str = "settings-identity-upgrade-text";
+pub(crate) const UPGRADE_BUTTON_KEY: &str = "settings-identity-upgrade";
+pub(crate) const DISMISS_UPGRADE_KEY: &str = "settings-identity-dismiss-upgrade";
+
+pub(crate) const DIALOG_KEY: &str = "identity-upgrade";
+pub(crate) const DIALOG_CANCEL_KEY: &str = "identity-upgrade-cancel";
+#[cfg(test)]
+pub(crate) const DIALOG_CONFIRM_KEY: &str = "identity-upgrade-confirm";
+#[cfg(test)]
+pub(crate) const DIALOG_ERROR_KEY: &str = "identity-upgrade-error";
+
+/// What heads the section.
+pub(crate) const HEADING: &str = "This machine's identity";
+
+/// Transient view state for the local identity section in desktop settings.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct IdentityView {
+    /// Whether the local full fingerprint was copied most recently.
+    copied: bool,
+    /// Active voluntary upgrade confirmation dialog, when open.
+    confirm: Option<UpgradeDialog>,
+    next_request_id: u64,
+}
+
+#[derive(Clone, Debug)]
+struct UpgradeDialog {
+    target_label: String,
+    upgrading: Option<u64>,
+    failure: Option<String>,
+}
+
+impl IdentityView {
+    pub(super) fn clear(&mut self) {
+        *self = Self {
+            next_request_id: self.next_request_id,
+            ..Self::default()
+        };
+    }
+
+    fn take_request_id(&mut self) -> u64 {
+        self.next_request_id += 1;
+        self.next_request_id
+    }
+}
+
+impl Window {
+    /// Copies the complete local identity fingerprint to the clipboard.
+    pub(crate) fn copy_local_identity_fingerprint(&mut self, tx: &mut Tx) {
+        let Some(standing) = self.model.identity_standing() else {
+            return;
+        };
+        let shown = describe_local_standing(standing);
+        let Some(fingerprint) = shown.fingerprint else {
+            return;
+        };
+        self.services.clipboard.copy(tx, fingerprint);
+        self.settings.identity.copied = true;
+    }
+
+    /// Opens the guarded confirmation dialog for the strongest available upgrade.
+    pub(crate) fn open_identity_upgrade_confirmation(&mut self, tx: &mut Tx) {
+        let Some(target_label) = self
+            .model
+            .identity_standing()
+            .and_then(|standing| standing.upgrade_offer.as_ref())
+            .map(|offer| offer.target_label.clone())
+        else {
+            return;
+        };
+        self.settings.identity.confirm = Some(UpgradeDialog {
+            target_label,
+            upgrading: None,
+            failure: None,
+        });
+        tx.focus_when_shown(DIALOG_CANCEL_KEY, false);
+    }
+
+    /// Dismisses the active voluntary upgrade offer persistently per
+    /// `(current_fingerprint, best_available)`.
+    pub(crate) fn dismiss_identity_upgrade_offer(&mut self) {
+        let Some(offer) = self
+            .model
+            .identity_standing()
+            .and_then(|standing| standing.upgrade_offer.as_ref())
+        else {
+            return;
+        };
+        let dismissal = IdentityNoticeDismissal {
+            fingerprint: offer.current_fingerprint.clone(),
+            best_available: Some(offer.best_available),
+        };
+        self.reply(vec![Ask::Runtime(
+            RuntimeRequest::DismissIdentitySoftwareNotice(dismissal),
+        )]);
+    }
+
+    /// Closes the upgrade confirmation dialog unless a replacement is in flight.
+    pub(crate) fn cancel_identity_upgrade(&mut self, tx: &mut Tx) {
+        if self
+            .settings
+            .identity
+            .confirm
+            .take_if(|dialog| dialog.upgrading.is_none())
+            .is_some()
+        {
+            tx.focus_when_shown(UPGRADE_BUTTON_KEY, false);
+        }
+    }
+
+    /// Confirms replacing the server's identity with the strongest available option.
+    pub(crate) fn confirm_identity_upgrade(&mut self) {
+        let request_id = self.settings.identity.take_request_id();
+        let Some(dialog) = self
+            .settings
+            .identity
+            .confirm
+            .as_mut()
+            .filter(|dialog| dialog.upgrading.is_none())
+        else {
+            return;
+        };
+        dialog.upgrading = Some(request_id);
+        dialog.failure = None;
+        self.reply(vec![Ask::Own(OwnRequest::RotateIdentity { request_id })]);
+    }
+
+    /// Handles the Server's response to [`OwnRequest::RotateIdentity`].
+    ///
+    /// On failure, keeps the dialog open with the failure text so the user knows
+    /// the existing identity and relationships remain intact.
+    pub(crate) fn land_identity_rotated(
+        &mut self,
+        request_id: u64,
+        result: Result<(), ProviderFailure>,
+        tx: &mut Tx,
+    ) {
+        let Some(dialog) = self.settings.identity.confirm.as_mut() else {
+            return;
+        };
+        if dialog.upgrading != Some(request_id) {
+            return;
+        }
+        dialog.upgrading = None;
+        match result {
+            Ok(()) => {
+                self.settings.identity.confirm = None;
+                self.settings.identity.copied = false;
+                tx.focus_when_shown(STATUS_KEY, false);
+            }
+            Err(failure) => {
+                dialog.failure = Some(format!(
+                    "{} Existing identity and pairings were left unchanged.",
+                    failure.message
+                ));
+            }
+        }
+    }
+}
+
+/// Renders the quiet persistent local identity section inside `Orchestration`
+/// settings (reads `ClientModel::identity_standing` with zero hardware probes).
+pub(super) fn section(window: &Window, stacked: bool, kit: &Kit) -> El {
+    let c = &kit.c;
+    let Some(standing) = window.model.identity_standing() else {
+        return col().key(SECTION_KEY).w_full();
+    };
+    let shown = describe_local_standing(standing);
+    let status_color = match shown.state {
+        LocalIdentityDisplayState::Present if shown.software_warning.is_some() => {
+            theme::role(kit, StatusRole::Warning)
+        }
+        LocalIdentityDisplayState::Unreadable | LocalIdentityDisplayState::Unusable => c.danger.fg,
+        LocalIdentityDisplayState::Unsupported => theme::role(kit, StatusRole::Warning),
+        LocalIdentityDisplayState::Absent | LocalIdentityDisplayState::Present => c.text_base,
+    };
+
+    let mut card = col()
+        .w_full()
+        .min_w(0.0)
+        .padding(12.0)
+        .gap(8.0)
+        .radius(kit.radius.lg)
+        .fill(c.bg_base)
+        .border(1.0, c.border_base)
+        .child(
+            text(shown.summary)
+                .key(STATUS_KEY)
+                .font(kit.ty.ui_medium)
+                .color(status_color)
+                .wrap(),
+        );
+
+    if let Some(detail) = shown.detail {
+        card = card.child(
+            text(detail)
+                .key(DETAIL_KEY)
+                .font(kit.ty.small)
+                .color(c.text_muted)
+                .wrap(),
+        );
+    }
+
+    // Persistent protection warning ONLY for software alone (never hardware or hybrid).
+    if let Some(warning) = shown.software_warning {
+        card = card.child(
+            text(warning)
+                .key(WARNING_KEY)
+                .font(kit.ty.small)
+                .color(theme::role(kit, StatusRole::Warning))
+                .wrap(),
+        );
+    }
+
+    // Complete copyable fingerprint (never abbreviated in local details).
+    if let Some(fingerprint) = shown.fingerprint {
+        let copy_label = if window.settings.identity.copied {
+            "Copied"
+        } else {
+            "Copy"
+        };
+        let copy_btn = Button::new(copy_label)
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press(|window: &mut Window, tx: &mut Tx| {
+                window.copy_local_identity_fingerprint(tx);
+            })
+            .build(kit)
+            .key(COPY_FINGERPRINT_KEY)
+            .tab_index(MAIN_TAB_INDEX)
+            .label("Copy full identity fingerprint");
+
+        let fp_text = text(fingerprint)
+            .key(FINGERPRINT_KEY)
+            .font(TextStyle {
+                size: 11.0,
+                line_height: 15.0,
+                ..kit.ty.mono
+            })
+            .color(c.text_muted)
+            .wrap();
+
+        let fp_block = if stacked {
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(fp_text)
+                .child(row().child(copy_btn))
+        } else {
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(10.0)
+                .center_y()
+                .child(col().grow(1.0).min_w(0.0).child(fp_text))
+                .child(copy_btn)
+        };
+        card = card.child(fp_block);
+    }
+
+    // Voluntary strongest-upgrade offer alongside the local identity.
+    if let Some(offer) = &standing.upgrade_offer
+        && standing.release_build
+    {
+        let mut actions = row().gap(8.0).center_y().child(
+            Button::new("Upgrade identity…")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(|window: &mut Window, tx: &mut Tx| {
+                    window.open_identity_upgrade_confirmation(tx);
+                })
+                .build(kit)
+                .key(UPGRADE_BUTTON_KEY)
+                .tab_index(MAIN_TAB_INDEX)
+                .cursor(Cursor::Pointer),
+        );
+        if !offer.dismissed {
+            actions = actions.child(
+                Button::new("Don't remind me again")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(|window: &mut Window, _tx: &mut Tx| {
+                        window.dismiss_identity_upgrade_offer();
+                    })
+                    .build(kit)
+                    .key(DISMISS_UPGRADE_KEY)
+                    .tab_index(MAIN_TAB_INDEX),
+            );
+        }
+        card = card.child(
+            col()
+                .key(UPGRADE_CARD_KEY)
+                .w_full()
+                .min_w(0.0)
+                .pt(8.0)
+                .gap(6.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], c.border_muted)
+                .child(
+                    text(upgrade_offer_summary(offer))
+                        .key(UPGRADE_TEXT_KEY)
+                        .font(kit.ty.small_medium)
+                        .color(c.text_base)
+                        .wrap(),
+                )
+                .child(actions),
+        );
+    }
+
+    col()
+        .key(SECTION_KEY)
+        .w_full()
+        .min_w(0.0)
+        .px(20.0)
+        .pt(16.0)
+        .gap(10.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_muted)
+        .child(
+            text(HEADING)
+                .key(HEADING_KEY)
+                .font(kit.ty.ui_medium)
+                .color(c.text_base),
+        )
+        .child(card)
+}
+
+/// Draws the guarded voluntary upgrade confirmation dialog over settings when open.
+pub(super) fn confirmation_view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
+    let Some(dialog) = &window.settings.identity.confirm else {
+        return;
+    };
+    let c = &kit.c;
+    let radius = window
+        .model
+        .identity_standing()
+        .map(|standing| standing.blast_radius)
+        .unwrap_or_default();
+    let ending = format!("This will end {}.", blast_radius_summary(radius));
+    let effects = col()
+        .w_full()
+        .gap(6.0)
+        .child(
+            text(ending)
+                .font(kit.ty.small_medium)
+                .color(c.text_base)
+                .wrap(),
+        )
+        .child(
+            text(REPLACEMENT_COST_EXPLANATION)
+                .font(kit.ty.small)
+                .color(c.text_muted)
+                .wrap(),
+        )
+        .child(
+            text(LINGERING_AUTHORITY_WARNING)
+                .font(kit.ty.small)
+                .color(c.text_muted)
+                .wrap(),
+        );
+    Confirmation {
+        key: DIALOG_KEY,
+        label: "Upgrade identity".to_owned(),
+        header: None,
+        question: format!(
+            "Replace this machine's identity with one {}?",
+            dialog.target_label
+        ),
+        effects,
+        failure: dialog.failure.clone(),
+        confirm: "Upgrade identity",
+        running: dialog.upgrading.map(|_| "Upgrading…"),
+        on_confirm: Window::confirm_identity_upgrade,
+        on_cancel: Window::cancel_identity_upgrade,
+    }
+    .draw(window, kit, layer);
+}
+
+#[cfg(test)]
+mod tests {
+    use shaman_client_model::events::ManagedEvent;
+    use shaman_client_runtime::RuntimeRequest;
+    use shaman_protocol::{
+        IdentityBacking, IdentityBlastRadius, IdentityKindId, IdentityNoticeDismissal,
+        IdentityStanding, IdentityUpgradeOffer, LocalIdentityRecordState,
+    };
+
+    use super::*;
+    use crate::run::own::{OwnAnswer, OwnRequest, ProviderFailure};
+    use crate::testing::{
+        Opened, asked, find, hand_own, land, opened, press, running, server, text_of,
+    };
+
+    type Replies = shaman_client_runtime::Replies<crate::run::Desktop>;
+
+    fn settled(rt: &mut rune::Runtime<Window>) {
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    fn standing_with(
+        record: LocalIdentityRecordState,
+        upgrade_offer: Option<IdentityUpgradeOffer>,
+    ) -> IdentityStanding {
+        IdentityStanding {
+            backing: IdentityBacking::None,
+            allow_software: None,
+            release_build: true,
+            blast_radius: IdentityBlastRadius {
+                peers: 2,
+                remotes: 1,
+                relay_logins: 1,
+            },
+            startup_serving_blocked: None,
+            runtime_permanent_failure: None,
+            record: Some(record),
+            upgrade_offer,
+            software_consent: None,
+        }
+    }
+
+    fn open_orchestration_with(standing: IdentityStanding) -> (Opened, Replies) {
+        let mut opened = opened();
+        let mut replies = running(&mut opened.rt);
+        land(
+            &mut opened.rt,
+            server(ManagedEvent::IdentityStanding(standing)),
+        );
+        opened.rt.update(|window, _| {
+            window.settings.pose_open();
+            window.settings.group = shaman_protocol::settings::SettingGroup::Orchestration;
+            window.settings.preview_scroll_bottom = true;
+        });
+        settled(&mut opened.rt);
+        let _ = asked(&mut replies);
+        (opened, replies)
+    }
+
+    #[test]
+    fn desktop_settings_shows_hybrid_without_warning_and_copies_full_64_hex_fingerprint() {
+        let full_fp = "0123456789abcdef".repeat(4);
+        let (mut opened, _replies) = open_orchestration_with(standing_with(
+            LocalIdentityRecordState::Present {
+                kind: IdentityKindId::HybridMlDsa65EcdsaP256Sha512,
+                storage: "Split between the TPM and Windows credential store".to_owned(),
+                algorithm: "P-256 with ML-DSA-65".to_owned(),
+                fingerprint: full_fp.clone(),
+                software_warning: None,
+            },
+            None,
+        ));
+        assert_eq!(
+            text_of(&opened.rt, STATUS_KEY),
+            "Split between the TPM and Windows credential store (P-256 with ML-DSA-65)"
+        );
+        assert!(find(&opened.rt, WARNING_KEY).is_none());
+        assert_eq!(text_of(&opened.rt, FINGERPRINT_KEY), full_fp);
+
+        // Press Copy -> copies full 64-hex fingerprint!
+        press(&mut opened.rt, COPY_FINGERPRINT_KEY);
+        settled(&mut opened.rt);
+        assert_eq!(text_of(&opened.rt, COPY_FINGERPRINT_KEY), "Copied");
+        assert!(opened.rt.state.settings.identity.copied);
+    }
+
+    #[test]
+    fn desktop_settings_distinguishes_absent_unreadable_unusable_and_unsupported_with_no_chooser() {
+        for (record, expected_substr) in [
+            (LocalIdentityRecordState::Absent, "No identity created yet"),
+            (
+                LocalIdentityRecordState::Unreadable {
+                    detail: "corrupt marker".to_owned(),
+                },
+                "Saved identity record cannot be read",
+            ),
+            (
+                LocalIdentityRecordState::Unusable {
+                    storage: Some("In the Secure Enclave".to_owned()),
+                    algorithm: Some("ML-DSA-87".to_owned()),
+                    fingerprint: Some("ab".repeat(32)),
+                    detail: "hardware refused key".to_owned(),
+                },
+                "cannot be used",
+            ),
+            (
+                LocalIdentityRecordState::Unsupported {
+                    fingerprint: None,
+                    message: "Update Shaman on this machine to recognise this identity.".to_owned(),
+                },
+                "Update Shaman on this machine to recognise this identity.",
+            ),
+        ] {
+            let (opened, _replies) = open_orchestration_with(standing_with(record, None));
+            let text = text_of(&opened.rt, STATUS_KEY);
+            assert!(text.contains(expected_substr), "got {text:?}");
+            // Opening settings must NEVER emit any hardware probe or first-use chooser request!
+            assert!(find(&opened.rt, WARNING_KEY).is_none());
+        }
+    }
+
+    #[test]
+    fn desktop_settings_warns_only_software_dismisses_upgrade_and_preserves_state_on_failed_replace()
+     {
+        let full_fp = "fedcba9876543210".repeat(4);
+        let (mut opened, mut replies) = open_orchestration_with(standing_with(
+            LocalIdentityRecordState::Present {
+                kind: IdentityKindId::SoftwareMlDsa87,
+                storage: "In the login keychain alone".to_owned(),
+                algorithm: "ML-DSA-87".to_owned(),
+                fingerprint: full_fp.clone(),
+                software_warning: Some(
+                    "Keys kept in the login keychain alone may be extracted.".to_owned(),
+                ),
+            },
+            Some(IdentityUpgradeOffer {
+                current_fingerprint: full_fp.clone(),
+                best_available: IdentityKindId::HardwareMlDsa87,
+                target_label: "in the Secure Enclave (ML-DSA-87)".to_owned(),
+                cli_command: "shaman server identity rotate --yes".to_owned(),
+                dismissed: false,
+            }),
+        ));
+        assert!(find(&opened.rt, WARNING_KEY).is_some());
+
+        // Dismiss sends per-(fingerprint, best_available) dismissal.
+        press(&mut opened.rt, DISMISS_UPGRADE_KEY);
+        settled(&mut opened.rt);
+        let asks = asked(&mut replies);
+        assert!(asks.iter().any(|ask| matches!(
+            ask,
+            Ask::Runtime(RuntimeRequest::DismissIdentitySoftwareNotice(
+                IdentityNoticeDismissal {
+                    fingerprint,
+                    best_available: Some(IdentityKindId::HardwareMlDsa87),
+                }
+            )) if fingerprint == &full_fp
+        )));
+
+        // Open guarded upgrade confirmation, confirm, and fail -> dialog reports error and leaves state intact.
+        press(&mut opened.rt, UPGRADE_BUTTON_KEY);
+        settled(&mut opened.rt);
+        assert!(find(&opened.rt, DIALOG_KEY).is_some());
+
+        press(&mut opened.rt, DIALOG_CONFIRM_KEY);
+        settled(&mut opened.rt);
+
+        let asks = asked(&mut replies);
+        let request_id = asks
+            .iter()
+            .find_map(|ask| match ask {
+                Ask::Own(OwnRequest::RotateIdentity { request_id }) => Some(*request_id),
+                _ => None,
+            })
+            .expect("asked server to rotate identity");
+
+        hand_own(
+            &mut opened.rt,
+            OwnAnswer::IdentityRotated {
+                request_id,
+                result: Err(ProviderFailure {
+                    kind: None,
+                    message: "Secure Enclave busy.".to_owned(),
+                }),
+            },
+        );
+        settled(&mut opened.rt);
+        let err = text_of(&opened.rt, DIALOG_ERROR_KEY);
+        assert!(err.contains("Secure Enclave busy."), "{err}");
+        assert!(err.contains("left unchanged"), "{err}");
+        assert_eq!(text_of(&opened.rt, FINGERPRINT_KEY), full_fp);
+    }
+}

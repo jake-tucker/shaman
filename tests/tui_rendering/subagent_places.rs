@@ -122,6 +122,7 @@ fn client(workspace: &Path, show_icons: bool, paired: Option<Option<&str>>) -> A
                     icon: icon.map(ToOwned::to_owned),
                     capabilities: None,
                     posture_ceiling: None,
+                    identity: None,
                 },
             ])))
             .expect("hear the paired remotes");
@@ -1090,6 +1091,7 @@ fn the_aside_and_the_picker_read_one_tree_and_follow_a_remote_renamed_alike() {
                 icon: None,
                 capabilities: None,
                 posture_ceiling: None,
+                identity: None,
             },
         ])))
         .expect("hear the remote renamed");

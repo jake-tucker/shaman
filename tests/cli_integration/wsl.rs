@@ -273,6 +273,9 @@ impl CliFakeWslHost {
                 remediation: Some("WSL2 does not expose a TPM to Linux distros.".to_owned()),
             }),
             release_build: true,
+            record: None,
+            upgrade_offer: None,
+            software_consent: None,
             strongest_software_tier: Some(strongest),
         });
     }

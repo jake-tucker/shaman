@@ -272,7 +272,10 @@ impl Relays {
             name: "iPhone".to_owned(),
             name_note: String::new(),
             fingerprint: String::new(),
+            identity_status: "In the Secure Enclave (ML-DSA-87)".to_owned(),
+            identity_state: crate::device::LocalPhoneIdentityState::Present,
             pair_again: None,
+            lingering_authority_warning: None,
             protocol_version: shaman_protocol::PROTOCOL_VERSION,
         };
         Self::open(

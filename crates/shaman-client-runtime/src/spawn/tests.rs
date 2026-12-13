@@ -132,6 +132,7 @@ fn granting(grant: PeerGrant) -> KnownAccess {
         ways: Vec::new(),
         status: RemoteStatus::Available,
         icon: None,
+        identity: None,
     }])
 }
 

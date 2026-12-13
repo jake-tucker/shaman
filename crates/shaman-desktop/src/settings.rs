@@ -62,6 +62,7 @@ use crate::whole_window::ServerStanding;
 use crate::window::Window;
 
 mod confirmation;
+pub(crate) mod identity;
 pub(crate) mod integrations;
 pub(crate) mod peers;
 pub(crate) mod providers;
@@ -675,6 +676,8 @@ pub(crate) struct SettingsView {
     pub(crate) group: SettingGroup,
     /// What the Providers group holds.
     pub(crate) providers: providers::ProvidersView,
+    /// What "This machine's identity" holds beneath the Orchestration group's rows.
+    pub(crate) identity: identity::IdentityView,
     /// What "Paired peers" holds beneath the Orchestration group's rows.
     pub(crate) peers: peers::PeersView,
     /// What the Integrations group holds beside the shared model's state.
@@ -723,6 +726,7 @@ impl Default for SettingsView {
             schema: SCHEMA,
             group: SettingGroup::General,
             providers: providers::ProvidersView::default(),
+            identity: identity::IdentityView::default(),
             peers: peers::PeersView::default(),
             integrations: integrations::IntegrationsView::default(),
             selected_by_group: [0; PANEL_GROUPS.len()],
@@ -942,6 +946,7 @@ impl SettingsView {
         self.errors.clear();
         self.providers.shut();
         self.peers.clear();
+        self.identity.clear();
     }
 
     /// Clears transient in-flight edits and errors (used on Server reattach so fresh Settings refill the sheet).
@@ -953,6 +958,7 @@ impl SettingsView {
         self.agent_picker_target = None;
         self.providers.clear_transient();
         self.peers.clear();
+        self.identity.clear();
     }
 
     /// Closes the settings sheet and clears all transient state (used when the run ends, so it never shows without a
@@ -964,6 +970,7 @@ impl SettingsView {
         self.errors.clear();
         self.providers.clear_transient();
         self.peers.clear();
+        self.identity.clear();
     }
 
     /// Drops any optimistic pending edit whose target value and pin status now match the authoritative `settings`
@@ -1456,6 +1463,7 @@ impl Window {
         self.settings.errors.clear();
         self.settings.providers.shut();
         self.settings.peers.clear();
+        self.settings.identity.clear();
         self.focus_main_foot(tx);
     }
 
@@ -2445,6 +2453,7 @@ fn sheet_key_preview(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
             || focused.is_some_and(|key| {
                 key.starts_with(ROW_COPY_KEY_PREFIX)
                     || key.starts_with(peers::KEY_PREFIX)
+                    || key.starts_with(identity::KEY_PREFIX)
                     || key.starts_with(ROW_NUMERIC_INPUT_PREFIX)
                     || key.starts_with(ROW_LIST_INPUT_KEY_PREFIX)
                     || key.starts_with(text_setting::ROW_TEXT_INPUT_KEY_PREFIX)
@@ -2786,6 +2795,7 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     );
     providers::removal::view(window, kit, layer);
     peers::removal::view(window, kit, layer);
+    identity::confirmation_view(window, kit, layer);
 }
 
 /// The sheet's header: `"Settings"` on the left and the `Close` button on the right.
@@ -3212,7 +3222,9 @@ fn group_content(
         kit,
     ));
     if group == SettingGroup::Orchestration {
-        scroll = scroll.child(peers::section(window, stacked, kit));
+        scroll = scroll
+            .child(identity::section(window, stacked, kit))
+            .child(peers::section(window, stacked, kit));
     }
 
     let mut pane = col()

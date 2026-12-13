@@ -9,11 +9,17 @@ use crossterm::event::{Event as InputEvent, KeyCode, KeyEvent, KeyModifiers};
 use shaman::{
     managed_client::ManagedEvent,
     protocol::{
-        IdentityBacking, IdentityBlastRadius, IdentityKeyProblem, IdentityProblemDisposition,
-        IdentityStanding, InvitePreview, IssuedInvite, Peer, PeerGrantPreset, Relay, RelayListing,
-        RelayState, SoftwareFallbackTier, Way,
+        IdentityAlgorithmTag, IdentityBacking, IdentityBlastRadius, IdentityKeyProblem,
+        IdentityKindId, IdentityNoticeDismissal, IdentityProblemDisposition, IdentityStanding,
+        IdentityStrategyTag, IdentityUpgradeOffer, InvitePreview, IssuedInvite,
+        LocalIdentityRecordState, Peer, PeerGrantPreset, Relay, RelayListing, RelayState, Remote,
+        RemoteStatus, SavedIdentityDetails, SoftwareFallbackTier, Way,
     },
-    tui::{Application, ApplicationEvent, ApplicationTransition, IdentityAct, IdentityRequest},
+    tui::{
+        Application, ApplicationEvent, ApplicationTransition, CANCELLED_IN_PLACE,
+        FirstUseProbeResult, FirstUseTarget, HybridOption, IdentityAct, IdentityRequest,
+        IdentityUse, ProbeRow, ProbeRowStatus, RequestingOverlay, SoftwareOption,
+    },
 };
 
 use crate::tui_rendering::support::{
@@ -25,6 +31,11 @@ fn press(application: &mut Application, code: KeyCode) -> ApplicationTransition 
     application
         .handle_terminal_event(InputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE)))
         .expect("take a key")
+}
+
+fn run_slash_command(application: &mut Application, command: &str) -> ApplicationTransition {
+    type_terminal_text(application, command);
+    press(application, KeyCode::Enter)
 }
 
 /// What a wide frame shows, joined.
@@ -98,6 +109,9 @@ fn standing(backing: IdentityBacking) -> IdentityStanding {
         },
         startup_serving_blocked: None,
         runtime_permanent_failure: None,
+        record: None,
+        upgrade_offer: None,
+        software_consent: None,
     }
 }
 
@@ -875,6 +889,7 @@ fn moving_to_hardware_from_an_invite_lists_the_peers_anew() {
             paired_at: None,
             last_seen_at: None,
             grant: PeerGrantPreset::Operate.grant().into(),
+            identity: None,
         }],
     );
     assert!(shown(&application).contains("laptop-f"));
@@ -891,4 +906,291 @@ fn moving_to_hardware_from_an_invite_lists_the_peers_anew() {
     let shown = shown(&application);
     assert!(!shown.contains("laptop-f"), "{shown}");
     assert!(shown.contains("No peers paired yet"), "{shown}");
+}
+
+#[test]
+fn inline_first_use_step_in_pair_preserves_typed_invite_across_cancellation_and_resumes_on_success()
+{
+    let mut application = Application::default();
+    let _ = run_slash_command(&mut application, "/pair");
+    type_terminal_text(&mut application, "shaman-v2-TYPEDINVITE");
+    assert!(
+        prose(&application).contains("shaman-v2-TYPEDINVITE"),
+        "invite text is typed in /pair"
+    );
+
+    // Probing opens inline inside Connect overlay (no separate Server identity modal).
+    application
+        .handle_event(ApplicationEvent::IdentityFirstUseProbing {
+            overlay: RequestingOverlay::Pair,
+            resume: IdentityUse::Redeem,
+            checklist: vec![ProbeRow {
+                label: "Hardware ML-DSA-87".to_owned(),
+                status: ProbeRowStatus::Checking,
+                detail: None,
+            }],
+        })
+        .unwrap();
+    assert_eq!(modal_prose(&application), "");
+    assert!(prose(&application).contains("This machine's identity"));
+
+    // 2s and 8s progress milestones.
+    application
+        .handle_event(ApplicationEvent::IdentityFirstUseProgress {
+            checklist: vec![ProbeRow {
+                label: "Hardware ML-DSA-87".to_owned(),
+                status: ProbeRowStatus::Checking,
+                detail: None,
+            }],
+            elapsed: std::time::Duration::from_secs(2),
+        })
+        .unwrap();
+    assert!(prose(&application).contains("Still checking this machine's hardware"));
+
+    application
+        .handle_event(ApplicationEvent::IdentityFirstUseProgress {
+            checklist: vec![ProbeRow {
+                label: "Hardware ML-DSA-87".to_owned(),
+                status: ProbeRowStatus::Checking,
+                detail: None,
+            }],
+            elapsed: std::time::Duration::from_secs(8),
+        })
+        .unwrap();
+    assert!(prose(&application).contains("Nothing has been created or changed"));
+
+    // Hybrid strongest available -> hybrid preselected with no warning, software guarded on Cancel.
+    application
+        .handle_event(ApplicationEvent::IdentityFirstUseProbed(
+            FirstUseProbeResult::HybridStrongest {
+                hybrid: HybridOption {
+                    title: "Split between the TPM and Windows credential store".to_owned(),
+                    hardware_name: "the TPM".to_owned(),
+                },
+                software: Some(SoftwareOption {
+                    tier: SoftwareFallbackTier::System,
+                    title: "In the Windows credential store alone".to_owned(),
+                    risk: "Keys kept in the Windows credential store alone may be extracted."
+                        .to_owned(),
+                }),
+                unavailable_summary: Some("TPM does not support hardware ML-DSA.".to_owned()),
+                folded_summary: "Checked hardware: TPM found · no ML-DSA in hardware".to_owned(),
+            },
+        ))
+        .unwrap();
+    let chooser = prose(&application);
+    assert!(chooser.contains("Split between the TPM and Windows credential store"));
+    assert!(chooser.contains("Two keys that must both sign"));
+    assert!(chooser.contains("Checked hardware: TPM found · no ML-DSA in hardware"));
+
+    // Esc cancels cleanly in place, keeping the typed invite intact!
+    assert_eq!(
+        press(&mut application, KeyCode::Esc),
+        ApplicationTransition::Continue
+    );
+    let after_cancel = prose(&application);
+    assert!(after_cancel.contains(CANCELLED_IN_PLACE), "{after_cancel}");
+    assert!(
+        after_cancel.contains("shaman-v2-TYPEDINVITE"),
+        "typed invite must be preserved after cancelling first-use step: {after_cancel}"
+    );
+}
+
+#[test]
+fn hardware_first_use_in_serve_shows_preparation_only_then_actual_store_and_algorithm() {
+    let mut application = Application::default();
+    let _ = run_slash_command(&mut application, "/serve");
+    application
+        .handle_event(ApplicationEvent::IdentityFirstUseProbing {
+            overlay: RequestingOverlay::Serve,
+            resume: IdentityUse::OpenServe,
+            checklist: vec![ProbeRow {
+                label: "Hardware ML-DSA-87".to_owned(),
+                status: ProbeRowStatus::Checking,
+                detail: None,
+            }],
+        })
+        .unwrap();
+    let transition = application
+        .handle_event(ApplicationEvent::IdentityFirstUseProbed(
+            FirstUseProbeResult::HardwareReady {
+                target: FirstUseTarget::HardwareMlDsa87,
+                storage_label: "the Secure Enclave".to_owned(),
+                folded_summary: "Checked hardware: Secure Enclave supports ML-DSA-87".to_owned(),
+            },
+        ))
+        .unwrap();
+    assert_eq!(
+        transition,
+        ApplicationTransition::PrepareFirstUseIdentity(FirstUseTarget::HardwareMlDsa87)
+    );
+    let prep = prose(&application);
+    assert!(prep.contains("Preparing this machine's identity in the Secure Enclave (ML-DSA-87)"));
+    assert!(!prep.contains("Use software alone?"));
+
+    application
+        .handle_event(ApplicationEvent::IdentityFirstUsePrepared { notice: None })
+        .unwrap();
+    let done = prose(&application);
+    assert!(
+        done.contains("Identity kept in the Secure Enclave (ML-DSA-87)"),
+        "{done}"
+    );
+}
+
+#[test]
+fn serve_shows_persistent_local_status_full_fingerprint_copy_peer_details_and_per_upgrade_dismissal()
+ {
+    let full_fp = "0123456789abcdef".repeat(4);
+    let peer_fp = "fedcba9876543210".repeat(4);
+
+    // Hybrid identity: quiet persistent status, NO software warning!
+    let mut hybrid_standing = standing(IdentityBacking::None);
+    hybrid_standing.record = Some(LocalIdentityRecordState::Present {
+        kind: IdentityKindId::HybridMlDsa65EcdsaP256Sha512,
+        storage: "Split between the TPM and Windows credential store".to_owned(),
+        algorithm: "P-256 with ML-DSA-65".to_owned(),
+        fingerprint: full_fp.clone(),
+        software_warning: None,
+    });
+    hybrid_standing.upgrade_offer = Some(IdentityUpgradeOffer {
+        current_fingerprint: full_fp.clone(),
+        best_available: IdentityKindId::HardwareMlDsa87,
+        target_label: "in the Secure Enclave (ML-DSA-87)".to_owned(),
+        cli_command: "shaman server identity rotate --yes".to_owned(),
+        dismissed: false,
+    });
+    let mut application = Application::default();
+    hear(&mut application, hybrid_standing);
+    let _ = run_slash_command(&mut application, "/serve");
+    deliver_peers(
+        &mut application,
+        vec![Peer {
+            id: peer_fp.clone(),
+            fingerprint: peer_fp.clone(),
+            name: "workstation".to_owned(),
+            behind: false,
+            connected: false,
+            paired_at: None,
+            last_seen_at: None,
+            grant: PeerGrantPreset::Operate.grant().into(),
+            identity: Some(SavedIdentityDetails {
+                strategy: IdentityStrategyTag::Hardware,
+                algorithm: IdentityAlgorithmTag::MlDsa87,
+            }),
+        }],
+    );
+
+    let initial = prose(&application);
+    assert!(
+        initial.contains(
+            "Identity: Split between the TPM and Windows credential store (P-256 with ML-DSA-65)"
+        ),
+        "{initial}"
+    );
+    assert!(!initial.contains("! Identity:"), "{initial}");
+    // Ordinary peer list shows NO storage claims, ratings, or warnings!
+    assert!(
+        !initial.contains("This machine reports keeping its key in hardware."),
+        "{initial}"
+    );
+    assert!(
+        initial.contains("Stronger identity available: in the Secure Enclave (ML-DSA-87)"),
+        "{initial}"
+    );
+
+    // Reveal full local 64-hex fingerprint (`f`) and copy it (`y`).
+    press(&mut application, KeyCode::Char('f'));
+    assert!(prose(&application).contains(&full_fp));
+    assert_eq!(
+        press(&mut application, KeyCode::Char('y')),
+        ApplicationTransition::CopyToClipboard(full_fp.clone().into())
+    );
+
+    // Reveal peer details (`v`) -> shows full 64-hex fingerprint + algorithm + attributed storage claim, copyable (`y`).
+    press(&mut application, KeyCode::Char('v'));
+    let peer_view = prose(&application);
+    assert!(peer_view.contains(&peer_fp), "{peer_view}");
+    assert!(peer_view.contains("Algorithm: ML-DSA-87"), "{peer_view}");
+    assert!(
+        peer_view.contains("This machine reports keeping its key in hardware."),
+        "{peer_view}"
+    );
+    assert_eq!(
+        press(&mut application, KeyCode::Char('y')),
+        ApplicationTransition::CopyToClipboard(peer_fp.into())
+    );
+
+    // Dismissing voluntary upgrade sends per-(fingerprint, best_available) dismissal!
+    assert_eq!(
+        press(&mut application, KeyCode::Char('d')),
+        ApplicationTransition::DismissIdentityUpgradeNotice(IdentityNoticeDismissal {
+            fingerprint: full_fp.clone(),
+            best_available: Some(IdentityKindId::HardwareMlDsa87),
+        })
+    );
+
+    // Opening upgrade confirmation explains re-pairing & lingering authority; failed replacement leaves state intact.
+    press(&mut application, KeyCode::Char('h'));
+    let confirm = modal_prose(&application);
+    assert!(confirm.contains("Upgrade identity"), "{confirm}");
+    assert!(
+        confirm.contains("pair devices and log in to relays again"),
+        "{confirm}"
+    );
+    assert!(confirm.contains("suspect compromise"), "{confirm}");
+    press(&mut application, KeyCode::Tab);
+    let (req, act) = acting(press(&mut application, KeyCode::Enter));
+    assert_eq!(act, IdentityAct::MoveToHardware);
+    assert_eq!(
+        acted(
+            &mut application,
+            req,
+            Err("hardware verification failed".to_owned())
+        ),
+        ApplicationTransition::Continue
+    );
+    assert!(modal_prose(&application).contains("hardware verification failed"));
+    press(&mut application, KeyCode::Esc);
+    assert!(prose(&application).contains(&full_fp));
+}
+
+#[test]
+fn connect_remote_details_show_attributed_storage_full_fingerprint_and_unknown_identity_message() {
+    let remote_fp = "aabbccdd11223344".repeat(4);
+    let mut application = Application::default();
+    let _ = run_slash_command(&mut application, "/connect");
+    application
+        .handle_event(ApplicationEvent::RemotesListed(vec![Remote {
+            name: "future-box".to_owned(),
+            fingerprint: remote_fp.clone(),
+            ways: vec![Way::Direct("10.0.0.9:7777".parse().unwrap())],
+            status: RemoteStatus::Unavailable,
+            icon: None,
+            capabilities: None,
+            posture_ceiling: None,
+            identity: Some(SavedIdentityDetails {
+                strategy: IdentityStrategyTag::Unknown,
+                algorithm: IdentityAlgorithmTag::Unknown,
+            }),
+        }]))
+        .unwrap();
+    // Move from Local to `future-box`.
+    press(&mut application, KeyCode::Down);
+    // Ordinary remote list keeps protection details out!
+    assert!(
+        !prose(&application).contains("Update Shaman on this machine to recognise this identity.")
+    );
+    // Toggle remote details (`v`) -> shows full 64-hex pin + unknown identity message, offline!
+    press(&mut application, KeyCode::Char('v'));
+    let detail = prose(&application);
+    assert!(detail.contains(&remote_fp), "{detail}");
+    assert!(
+        detail.contains("Update Shaman on this machine to recognise this identity."),
+        "{detail}"
+    );
+    assert_eq!(
+        press(&mut application, KeyCode::Char('y')),
+        ApplicationTransition::CopyToClipboard(remote_fp.into())
+    );
 }

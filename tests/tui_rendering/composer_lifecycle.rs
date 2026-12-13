@@ -648,6 +648,7 @@ fn turn_toward_studio(application: &mut Application) {
                 icon: None,
                 capabilities: None,
                 posture_ceiling: None,
+                identity: None,
             },
         ]))
         .expect("list the paired remotes");

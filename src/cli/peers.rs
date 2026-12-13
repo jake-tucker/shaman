@@ -589,6 +589,7 @@ mod tests {
             paired_at: None,
             last_seen_at: None,
             grant: PeerGrantPreset::Operate.grant().into(),
+            identity: None,
         }
     }
 

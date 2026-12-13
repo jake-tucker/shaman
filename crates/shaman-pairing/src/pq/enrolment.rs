@@ -70,6 +70,47 @@ pub struct PqStoredRemote {
     pub grant: PeerGrant,
 }
 
+impl PqStoredRemote {
+    /// Converts this authenticated remote's declared strategy and algorithm
+    /// into protocol [`shaman_protocol::SavedIdentityDetails`].
+    pub const fn saved_identity_details(&self) -> shaman_protocol::SavedIdentityDetails {
+        shaman_protocol::SavedIdentityDetails {
+            strategy: match self.strategy {
+                IdentityStrategy::Hardware => shaman_protocol::IdentityStrategyTag::Hardware,
+                IdentityStrategy::Hybrid => shaman_protocol::IdentityStrategyTag::Hybrid,
+                IdentityStrategy::Software => shaman_protocol::IdentityStrategyTag::Software,
+            },
+            algorithm: match self.algorithm {
+                IdentityAlgorithm::MlDsa87 => shaman_protocol::IdentityAlgorithmTag::MlDsa87,
+                IdentityAlgorithm::MlDsa65 => shaman_protocol::IdentityAlgorithmTag::MlDsa65,
+                IdentityAlgorithm::MlDsa65EcdsaP256Sha512 => {
+                    shaman_protocol::IdentityAlgorithmTag::MlDsa65EcdsaP256Sha512
+                }
+            },
+        }
+    }
+
+    /// Projects this authenticated remote into a client-facing [`shaman_protocol::Remote`]
+    /// carrying its full 64-hex fingerprint and saved identity details for offline display.
+    pub fn to_protocol_remote(
+        &self,
+        status: shaman_protocol::RemoteStatus,
+    ) -> shaman_protocol::Remote {
+        let mut remote = shaman_protocol::Remote {
+            name: self.name.clone(),
+            fingerprint: self.fingerprint.to_hex(),
+            ways: self.ways.clone(),
+            status,
+            icon: None,
+            capabilities: None,
+            posture_ceiling: None,
+            identity: Some(self.saved_identity_details()),
+        };
+        remote.hear_grant(Some(self.grant.clone()));
+        remote
+    }
+}
+
 /// Authenticated full-pin Remote store keyed by [`Fingerprint`].
 ///
 /// Lookups compare full 32-byte fingerprints in constant time, and updates

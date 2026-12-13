@@ -67,6 +67,41 @@ pub(super) fn peers_lines(state: &TuiState, area: Rect, theme: &Theme) -> Vec<Li
     };
     let asked = overlay.removal_asked(peers);
     let mut said = Vec::new();
+    if state.serve_peer_details_open
+        && let Some(peer) = selected.and_then(|idx| peers.get(idx))
+    {
+        let reading = PeerReading::of(peer, now);
+        said.push(Line::styled(
+            format!("Peer details · {}", peer.name),
+            theme.text.primary.add_modifier(Modifier::BOLD),
+        ));
+        said.extend(wrapped_lines(
+            &format!("Fingerprint: {}", peer.fingerprint),
+            width,
+            theme.text.primary,
+        ));
+        if let Some(identity) = reading.identity {
+            if let Some(alg) = identity.algorithm
+                && !identity.unknown
+            {
+                said.extend(wrapped_lines(
+                    &format!("Algorithm: {alg}"),
+                    width,
+                    theme.text.subdued,
+                ));
+            }
+            said.extend(wrapped_lines(
+                identity.storage_claim,
+                width,
+                theme.text.subdued,
+            ));
+        }
+        said.extend(wrapped_lines(
+            "y copy fingerprint · v hide details",
+            width,
+            theme.text.subdued,
+        ));
+    }
     if let Some(words) = &asked {
         said.extend(wrapped_lines(
             &words.question,
@@ -309,6 +344,22 @@ fn peers_keys(state: &TuiState, armed: bool, width: u16, theme: &Theme) -> Vec<L
             "c copy code",
         ),
         (code.is_some_and(|code| code.renewable), "n new code"),
+        (
+            state.local_identity_fingerprint().is_some(),
+            if state.serve_fingerprint_revealed {
+                "f hide fingerprint"
+            } else {
+                "f fingerprint"
+            },
+        ),
+        (
+            !peers.is_empty(),
+            if state.serve_peer_details_open {
+                "v hide details"
+            } else {
+                "v details"
+            },
+        ),
         (!peers.is_empty(), "x remove"),
         (peers.len() > 1, "X remove all"),
         (true, "Esc close"),

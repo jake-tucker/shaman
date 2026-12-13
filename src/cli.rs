@@ -18,7 +18,10 @@ use std::io::{IsTerminal as _, Write};
 
 mod identity;
 pub(crate) use identity::said_identity_refusal;
-pub use identity::{IdentityCommand, SoftwareTier, identity, identity_line};
+pub use identity::{
+    IDENTITY_CONSENT_REQUIRED, IdentityCommand, IdentityStrategyArg, SoftwareTier, identity,
+    identity_line,
+};
 
 use anyhow::Result;
 use clap::{Args, Subcommand, ValueEnum};
@@ -112,7 +115,13 @@ pub enum RelayCommand {
     Add { address: String },
     /// Logs in at a Relay, following a login already under way, and stays until
     /// the login ends. Interrupting this leaves the login under way at the Server.
-    Login { address: String },
+    Login {
+        address: String,
+        /// Requests an exact strategy (`hardware`, `hybrid` or `software`) when
+        /// creating this server's identity for the first time.
+        #[arg(long, value_enum)]
+        identity: Option<IdentityStrategyArg>,
+    },
     /// Chooses whether this machine is reachable through a Relay.
     ServeThrough {
         address: String,
@@ -172,6 +181,10 @@ pub struct InviteArguments {
     /// whole, and otherwise says why not. Standard output stays as it is.
     #[arg(long)]
     qr: bool,
+    /// Requests an exact strategy (`hardware`, `hybrid` or `software`) when
+    /// creating this server's identity for the first time.
+    #[arg(long, value_enum)]
+    identity: Option<IdentityStrategyArg>,
 }
 
 impl InviteArguments {
@@ -209,7 +222,10 @@ pub async fn relay(config: ManagedClientConfig, command: RelayCommand) -> u8 {
     let finished = match command {
         RelayCommand::List { json } => list(&client, json, &mut out, &mut err).await,
         RelayCommand::Add { address } => add(&client, &address, &mut err).await,
-        RelayCommand::Login { address } => log_in(&client, &address, &mut out, &mut err).await,
+        RelayCommand::Login {
+            address,
+            identity: _,
+        } => log_in(&client, &address, &mut out, &mut err).await,
         RelayCommand::ServeThrough { address, choice } => {
             serve_through(&client, &address, choice, &mut err).await
         }
@@ -1664,6 +1680,7 @@ mod tests {
             grant: InviteGrantArguments::default(),
             json: false,
             qr: false,
+            identity: None,
         };
         assert!(arguments.request().unwrap_err().contains("no way to offer"));
     }
@@ -1678,6 +1695,7 @@ mod tests {
             grant: InviteGrantArguments::default(),
             json: false,
             qr: false,
+            identity: None,
         };
         let req = wsl_only.request().expect("--wsl alone is valid");
         assert!(!req.addresses);
@@ -1692,6 +1710,7 @@ mod tests {
             grant: InviteGrantArguments::default(),
             json: false,
             qr: false,
+            identity: None,
         };
         let default_req = default.request().unwrap();
         assert_eq!(default_req.wsl, None);

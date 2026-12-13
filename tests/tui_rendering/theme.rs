@@ -399,6 +399,7 @@ fn a_remote_outlook_keeps_reading_the_clients_config_root() {
             icon: None,
             capabilities: None,
             posture_ceiling: None,
+            identity: None,
         }]))
         .expect("list remotes");
     application

@@ -47,6 +47,9 @@ impl ScriptedWslHost {
                 }),
                 release_build: true,
                 strongest_software_tier: Some(SoftwareFallbackTier::File),
+                record: None,
+                upgrade_offer: None,
+                software_consent: None,
             }),
         }
     }

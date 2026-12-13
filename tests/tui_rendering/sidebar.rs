@@ -5816,6 +5816,7 @@ fn remote(name: &str, status: RemoteStatus) -> Remote {
         icon: None,
         capabilities: None,
         posture_ceiling: None,
+        identity: None,
     }
 }
 

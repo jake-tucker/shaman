@@ -1561,6 +1561,7 @@ mod tests {
                 icon: None,
                 capabilities: None,
                 posture_ceiling: None,
+                identity: None,
             },
             public_key: key.to_vec(),
             answered: Vec::new(),

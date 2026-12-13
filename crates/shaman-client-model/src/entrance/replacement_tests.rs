@@ -1105,6 +1105,9 @@ fn the_own_servers_identity_standing_is_held_as_last_told() {
         },
         startup_serving_blocked: None,
         runtime_permanent_failure: None,
+        record: None,
+        upgrade_offer: None,
+        software_consent: None,
     };
     apply(
         &mut model,

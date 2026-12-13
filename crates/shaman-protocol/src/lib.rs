@@ -3448,6 +3448,11 @@ pub struct Remote {
     /// flattened struct and of none within it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub posture_ceiling: Option<PostureCeiling>,
+    /// Declared strategy and algorithm saved from successful authentication at
+    /// pairing for offline details (ADR-0115, #1123). Never updated by a failed
+    /// authentication attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<SavedIdentityDetails>,
 }
 
 impl Remote {
@@ -3557,6 +3562,11 @@ pub struct Peer {
     /// What it may do here.
     #[serde(flatten)]
     pub grant: StatedGrant,
+    /// Declared strategy and algorithm saved from successful authentication at
+    /// pairing for offline details (ADR-0115, #1123). Never updated by a failed
+    /// authentication attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<SavedIdentityDetails>,
 }
 
 /// What removing every Peer at once ended.

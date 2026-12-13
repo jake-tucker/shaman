@@ -792,6 +792,7 @@ fn turning_the_outlook_away_from_an_unreachable_remote_still_works() {
                 icon: None,
                 capabilities: None,
                 posture_ceiling: None,
+                identity: None,
             },
         ]))
         .expect("list the paired remotes");
@@ -939,6 +940,7 @@ fn local_work_is_untouched_while_a_remote_is_unreachable() {
                 icon: None,
                 capabilities: None,
                 posture_ceiling: None,
+                identity: None,
             },
         ]))
         .expect("list the paired remotes");
@@ -1298,6 +1300,7 @@ fn turn_toward_studio(application: &mut Application) {
                 icon: None,
                 capabilities: None,
                 posture_ceiling: None,
+                identity: None,
             },
         ]))
         .expect("list the paired remotes");
@@ -1601,6 +1604,7 @@ fn opening_an_unheld_session_of_an_unreachable_remote_waits_and_reattaches_when_
                 icon: None,
                 capabilities: None,
                 posture_ceiling: None,
+                identity: None,
             },
         ]))
         .expect("list paired remotes");

@@ -764,6 +764,15 @@ pub(super) fn command_for_serve_overlay_event(
             (KeyCode::Char('c'), KeyModifiers::NONE) => Some(SemanticCommandId::ServeCopyShortCode),
             (KeyCode::Char('n'), KeyModifiers::NONE) => Some(SemanticCommandId::ServeNewShortCode),
             (KeyCode::Char('q'), KeyModifiers::NONE) => Some(SemanticCommandId::ServeShowQrCode),
+            (KeyCode::Char('f'), KeyModifiers::NONE) => {
+                Some(SemanticCommandId::ServeToggleFingerprint)
+            }
+            (KeyCode::Char('y'), KeyModifiers::NONE) => {
+                Some(SemanticCommandId::ServeCopyFingerprint)
+            }
+            (KeyCode::Char('v'), KeyModifiers::NONE) => {
+                Some(SemanticCommandId::ServeTogglePeerDetails)
+            }
             (KeyCode::Char('x'), KeyModifiers::NONE) => Some(SemanticCommandId::ServeRemovePeer),
             (KeyCode::Char('X'), KeyModifiers::NONE) => {
                 Some(SemanticCommandId::ServeRemoveEveryPeer)
@@ -881,6 +890,9 @@ pub(super) fn command_for_connect_overlay_event(
         | (ConnectInputMode::Confirm, KeyCode::Char('n'), KeyModifiers::CONTROL) => Some(
             CommandId::InvokeSemantic(SemanticCommandId::ConnectScrollDown),
         ),
+        (ConnectInputMode::Confirm, KeyCode::Char('y'), KeyModifiers::NONE) => Some(
+            CommandId::InvokeSemantic(SemanticCommandId::ConnectCopyFingerprint),
+        ),
         (
             ConnectInputMode::Confirm
             | ConnectInputMode::Name
@@ -940,6 +952,12 @@ pub(super) fn command_for_connect_overlay_event(
         ),
         (ConnectInputMode::Picker, KeyCode::Char('w'), KeyModifiers::NONE) => Some(
             CommandId::InvokeSemantic(SemanticCommandId::ConnectWithdrawOffer),
+        ),
+        (ConnectInputMode::Picker, KeyCode::Char('v'), KeyModifiers::NONE) => Some(
+            CommandId::InvokeSemantic(SemanticCommandId::ConnectToggleRemoteDetails),
+        ),
+        (ConnectInputMode::Picker, KeyCode::Char('y'), KeyModifiers::NONE) => Some(
+            CommandId::InvokeSemantic(SemanticCommandId::ConnectCopyFingerprint),
         ),
         (ConnectInputMode::PairBack, KeyCode::Char(' '), KeyModifiers::NONE) => Some(
             CommandId::InvokeSemantic(SemanticCommandId::ConnectPairBackAct),
@@ -1164,6 +1182,31 @@ pub(super) fn command_for_directory_browser_event(event: InputEvent) -> Option<C
                 character.to_string(),
             ));
         }
+        _ => return None,
+    };
+    Some(CommandId::InvokeSemantic(semantic))
+}
+
+/// The inline first-use identity step owns the keys while active inside a
+/// requesting overlay (`/serve`, `/pair`, `/connect`, `/relay`): arrows or Tab
+/// move choices, Enter confirms, `r` checks hardware again, and Esc backs out
+/// or cancels without changing anything.
+pub(super) fn command_for_identity_step_event(event: InputEvent) -> Option<CommandId> {
+    let InputEvent::Key(key) = event else {
+        return None;
+    };
+    if key.kind != KeyEventKind::Press {
+        return None;
+    }
+    let semantic = match (key.code, key.modifiers) {
+        (KeyCode::Up | KeyCode::Left, KeyModifiers::NONE)
+        | (KeyCode::Char('p'), KeyModifiers::CONTROL)
+        | (KeyCode::BackTab, _) => SemanticCommandId::IdentityStepPrevious,
+        (KeyCode::Down | KeyCode::Right | KeyCode::Tab, KeyModifiers::NONE)
+        | (KeyCode::Char('n'), KeyModifiers::CONTROL) => SemanticCommandId::IdentityStepNext,
+        (KeyCode::Enter, KeyModifiers::NONE) => SemanticCommandId::IdentityStepConfirm,
+        (KeyCode::Char('r'), KeyModifiers::NONE) => SemanticCommandId::IdentityStepRetry,
+        (KeyCode::Esc, KeyModifiers::NONE) => SemanticCommandId::IdentityStepCancel,
         _ => return None,
     };
     Some(CommandId::InvokeSemantic(semantic))

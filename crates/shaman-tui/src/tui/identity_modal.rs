@@ -34,7 +34,9 @@ use std::cell::RefCell;
 use ratatui::layout::{Position, Rect};
 
 use shaman_client_model::{
-    identity_copy::{FILE_RISK, SYSTEM_RISK},
+    identity_copy::{
+        FILE_RISK, LINGERING_AUTHORITY_WARNING, REPLACEMENT_COST_EXPLANATION, SYSTEM_RISK,
+    },
     provider_management::refusal_sentence,
 };
 
@@ -58,7 +60,7 @@ pub(super) const CANCEL: &str = "Cancel";
 /// The use of the identity key a problem interrupted, tried again once it is
 /// put right.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) enum IdentityUse {
+pub enum IdentityUse {
     /// `/serve` opening where the key was refused while Serving ran, to
     /// recover from that first.
     OpenServe,
@@ -173,6 +175,8 @@ struct Open {
     problem: Option<IdentityKeyProblem>,
     /// What a new identity would end.
     blast_radius: IdentityBlastRadius,
+    /// Optional human-readable target label for a voluntary strongest upgrade.
+    upgrade_target: Option<String>,
     /// The use to try again once its problem is put right.
     retry: Option<IdentityUse>,
     /// Whether the keys are on the act's button rather than on `Cancel`.
@@ -226,6 +230,7 @@ impl IdentityModal {
         self.open = Some(Open {
             ask,
             blast_radius: problem.blast_radius.unwrap_or(blast_radius),
+            upgrade_target: None,
             problem: Some(problem),
             retry: Some(retry),
             on_act: ask == Ask::Retry,
@@ -245,6 +250,30 @@ impl IdentityModal {
             ask: Ask::Act(IdentityAct::MoveToHardware),
             problem: None,
             blast_radius,
+            upgrade_target: None,
+            retry: None,
+            on_act: false,
+            acting: None,
+            error: None,
+        });
+    }
+
+    /// Opens the guarded confirmation for a voluntary strongest identity upgrade
+    /// (defaulting to Cancel, explaining re-pairing/relay-login costs and
+    /// lingering authority; a failed replacement leaves everything intact).
+    pub(super) fn open_voluntary_upgrade(
+        &mut self,
+        target_label: String,
+        blast_radius: IdentityBlastRadius,
+    ) {
+        if self.is_acting() {
+            return;
+        }
+        self.open = Some(Open {
+            ask: Ask::Act(IdentityAct::MoveToHardware),
+            problem: None,
+            blast_radius,
+            upgrade_target: Some(target_label),
             retry: None,
             on_act: false,
             acting: None,
@@ -400,10 +429,21 @@ impl IdentityModal {
                 "This server's identity key is lost for good"
             }
             Ask::Act(IdentityAct::MoveToHardware) => {
-                said.push((MOVES.to_owned(), false));
-                said.push(ending);
-                said.push((UNINTERRUPTED.to_owned(), false));
-                "Move to hardware"
+                if let Some(target_label) = &open.upgrade_target {
+                    said.push((
+                        format!("A new identity will be created {target_label}."),
+                        false,
+                    ));
+                    said.push((REPLACEMENT_COST_EXPLANATION.to_owned(), false));
+                    said.push(ending);
+                    said.push((LINGERING_AUTHORITY_WARNING.to_owned(), false));
+                    "Upgrade identity"
+                } else {
+                    said.push((MOVES.to_owned(), false));
+                    said.push(ending);
+                    said.push((UNINTERRUPTED.to_owned(), false));
+                    "Move to hardware"
+                }
             }
         };
         Some(IdentityModalView {

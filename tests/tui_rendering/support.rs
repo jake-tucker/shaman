@@ -473,6 +473,7 @@ pub fn remote_granting(
         icon: None,
         capabilities,
         posture_ceiling,
+        identity: None,
     }
 }
 
@@ -1198,6 +1199,7 @@ pub fn application_looking_at_studio() -> Application {
                 icon: None,
                 capabilities: None,
                 posture_ceiling: None,
+                identity: None,
             },
         ]))
         .expect("list the paired remotes");

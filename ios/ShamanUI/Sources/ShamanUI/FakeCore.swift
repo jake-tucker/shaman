@@ -1125,7 +1125,10 @@
         ways: [
           WayRow(address: "192.168.1.20:7791", state: .answering, words: "answering", login: nil),
           WayRow(address: "100.64.0.7:7791", state: .notAnswering, words: "not answering", login: nil),
-        ], removal: removal(of: name))
+        ], removal: removal(of: name),
+        identityAlgorithm: "ML-DSA-87",
+        identityStorageClaim: "This machine reports keeping its key in hardware.",
+        identityUnknown: false)
     }
 
     /// What removing the Remote `name` asks, as the core says it.
@@ -1139,19 +1142,28 @@
       remote: "0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9", name: "scratch",
       fingerprint: "0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9", access: "Full",
       ways: [WayRow(address: "192.168.1.50:7791", state: .answering, words: "answering", login: nil)],
-      removal: removal(of: "scratch"))
+      removal: removal(of: "scratch"),
+      identityAlgorithm: "P-256 + ML-DSA-65",
+      identityStorageClaim: "This machine reports keeping its hardware key in hardware with a companion software key.",
+      identityUnknown: false)
 
     private static let laptop = ServerRow(
       remote: "5d1e8f0a2c4b6d8e0f1a3c5e7b9d2f4a6c8e0b1d3f5a7c9e2b4d6f8a0c1e3b5d", name: "laptop",
       fingerprint: "5d1e8f0a2c4b6d8e0f1a3c5e7b9d2f4a6c8e0b1d3f5a7c9e2b4d6f8a0c1e3b5d", access: "Full",
       ways: [WayRow(address: "100.84.12.7:7791", state: .answering, words: "answering", login: nil)],
-      removal: removal(of: "laptop"))
+      removal: removal(of: "laptop"),
+      identityAlgorithm: "ML-DSA-87",
+      identityStorageClaim: "This machine reports keeping its key in hardware.",
+      identityUnknown: false)
 
     private static let homelab = ServerRow(
       remote: "e2b4d6f8a0c1e3b55d1e8f0a2c4b6d8e0f1a3c5e7b9d2f4a6c8e0b1d3f5a7c9a", name: "homelab",
       fingerprint: "e2b4d6f8a0c1e3b55d1e8f0a2c4b6d8e0f1a3c5e7b9d2f4a6c8e0b1d3f5a7c9a", access: "Full",
       ways: [WayRow(address: "192.168.1.40:7791", state: .answering, words: "answering", login: nil)],
-      removal: removal(of: "homelab"))
+      removal: removal(of: "homelab"),
+      identityAlgorithm: "ML-DSA-87",
+      identityStorageClaim: "This machine reports keeping its key in software (file).",
+      identityUnknown: false)
 
     private static func device(in scenario: Scenario) -> ThisDevice {
       let note =
@@ -1159,9 +1171,15 @@
       let fingerprint = "3f9a1c07d24e8b56a0c3e19f7d5b2a48c6e0f1d39b7a25c84e6d0f2a1b3c5d7e"
       let pairAgain =
         "This phone has a new identity key, so no server it was paired with knows it any more. Pair with each of them again."
+      let lingeringWarning =
+        "Servers and relays that were previously paired or signed in with this phone can retain old peer and relay login entries indefinitely. Making a fresh pairing or logging in again under a new fingerprint does not revoke those old records, and anyone able to prove the old identity can still exercise remaining trust there. If you suspect compromise, remove surviving old peer and relay login entries on those servers and relays."
       let name = scenario == .fresh ? "iPhone" : "Pocket"
       return ThisDevice(
-        name: name, nameNote: note, fingerprint: fingerprint, pairAgain: scenario == .pairAgain ? pairAgain : nil,
+        name: name, nameNote: note, fingerprint: fingerprint,
+        identityStatus: "In the Secure Enclave (ML-DSA-87)",
+        identityState: .present,
+        pairAgain: scenario == .pairAgain ? pairAgain : nil,
+        lingeringAuthorityWarning: scenario == .pairAgain ? lingeringWarning : nil,
         protocolVersion: 116)
     }
   }

@@ -694,6 +694,9 @@ mod tests {
             blast_radius: shaman_protocol::IdentityBlastRadius::default(),
             startup_serving_blocked: None,
             runtime_permanent_failure: problem,
+            record: None,
+            upgrade_offer: None,
+            software_consent: None,
         }
     }
 
@@ -818,7 +821,10 @@ mod tests {
             asks.iter().any(|ask| matches!(
                 ask,
                 crate::run::Ask::Runtime(RuntimeRequest::DismissIdentitySoftwareNotice(
-                    shaman_protocol::IdentityNoticeDismissal { fingerprint }
+                    shaman_protocol::IdentityNoticeDismissal {
+                        fingerprint,
+                        best_available: None,
+                    }
                 )) if fingerprint == "sha256:soft"
             )),
             "the dismissal is kept by the server: {asks:?}"

@@ -28,6 +28,7 @@ mod grant_editor;
 mod hyperlink;
 mod icon_picker;
 mod identity_modal;
+mod identity_step;
 mod integrations;
 mod issues;
 mod keymap;
@@ -90,7 +91,13 @@ pub use context_overlay::ContextBreakdownRefusal;
 pub use directory_browser::DirectoryListingId;
 pub use event_loop::{HeadlessRun, run};
 pub use field_caret::TextEdit;
-pub use identity_modal::{IdentityAct, IdentityRequest};
+pub use identity_modal::{IdentityAct, IdentityRequest, IdentityUse};
+pub use identity_step::{
+    CANCELLED_IN_PLACE, FirstUseProbeResult, FirstUseTarget, HEADING as IDENTITY_STEP_HEADING,
+    HybridOption, IdentityStep, IdentityStepAction, LONG_WAIT_AT, LONG_WAIT_NOTICE, ProbeRow,
+    ProbeRowStatus, RequestingOverlay, SLOW_WAIT_AT, SLOW_WAIT_NOTICE, SOFTWARE_QUESTION,
+    SoftwareOption,
+};
 pub use integrations::{
     ForgeAnswer, ForgeAsk, IntegrationsInputCommand, IntegrationsTarget, TypedText,
 };

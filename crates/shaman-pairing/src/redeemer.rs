@@ -526,6 +526,7 @@ impl Redeemer {
             icon: None,
             capabilities: None,
             posture_ceiling: None,
+            identity: None,
         };
         remote.hear_grant(grant);
         // Stored ahead of the commit that makes it, so a crash can leave this
@@ -2795,6 +2796,7 @@ mod tests {
                 icon: None,
                 capabilities: None,
                 posture_ceiling: None,
+                identity: None,
             },
             public_key: key.to_vec(),
             answered: Vec::new(),
@@ -3083,6 +3085,7 @@ mod tests {
                 icon: None,
                 capabilities: None,
                 posture_ceiling: None,
+                identity: None,
             },
             public_key: status.as_bytes().to_vec(),
             answered: Vec::new(),
@@ -3367,6 +3370,7 @@ mod tests {
                 icon: None,
                 capabilities: None,
                 posture_ceiling: None,
+                identity: None,
             },
             public_key: Vec::new(),
             answered: Vec::new(),
@@ -3570,6 +3574,7 @@ mod tests {
                         icon: None,
                         capabilities: None,
                         posture_ceiling: None,
+                        identity: None,
                     },
                     public_key: key,
                     answered: Vec::new(),
@@ -4036,6 +4041,7 @@ mod tests {
                         icon: None,
                         capabilities: None,
                         posture_ceiling: None,
+                        identity: None,
                     },
                     public_key: key,
                     answered: Vec::new(),

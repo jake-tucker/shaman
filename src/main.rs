@@ -150,6 +150,10 @@ struct ServerArguments {
 #[derive(Debug, Subcommand)]
 enum ServerCommand {
     Start {
+        /// Requests an exact strategy (`hardware`, `hybrid` or `software`) when
+        /// creating this server's identity at first use.
+        #[arg(long, value_enum)]
+        identity: Option<cli::IdentityStrategyArg>,
         #[arg(long, hide = true)]
         startup_timeout_ms: Option<u64>,
         #[arg(long, hide = true)]
@@ -284,6 +288,7 @@ async fn carry_out(asked: std::result::Result<Cli, ExitCode>) -> Result<ExitCode
         Some(CliCommand::Server {
             command:
                 ServerCommand::Start {
+                    identity: _,
                     startup_timeout_ms,
                     election_handoff_ms,
                 },

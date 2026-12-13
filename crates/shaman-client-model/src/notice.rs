@@ -9,8 +9,8 @@
 //! view — and may keep Notices of its own beside these.
 
 use shaman_protocol::{
-    IdentityBacking, IdentityNoticeDismissal, IdentityStanding, Outlook, SettingsDiagnostic,
-    SettingsDiagnosticSeverity,
+    IdentityBacking, IdentityKindId, IdentityNoticeDismissal, IdentityStanding, Outlook,
+    SettingsDiagnostic, SettingsDiagnosticSeverity,
 };
 
 use crate::remotes::{RemoteLeftReason, RemoteRenames};
@@ -42,6 +42,11 @@ pub const IDENTITY_RUNTIME_FAILED: &str = "This server's hardware identity key c
 /// instead says, before where to act on it.
 pub const IDENTITY_SOFTWARE_KEY: &str =
     "This server's identity key is software-backed, and hardware security is available";
+
+/// What the Notice of a stronger voluntary post-quantum identity upgrade says,
+/// before where to act on it.
+pub const IDENTITY_UPGRADE_AVAILABLE: &str =
+    "A stronger identity option is available on this machine";
 
 /// How loudly a Notice reads.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -121,6 +126,12 @@ pub enum NoticeIdentity {
     /// The software-backed identity key of this fingerprint could be kept by
     /// hardware instead.
     IdentitySoftwareKeyHardwareAvailable(String),
+    /// A stronger post-quantum identity upgrade (`best_available`) is available
+    /// for the working identity (`fingerprint`); dismissed persistently per pair.
+    IdentityUpgradeAvailable {
+        fingerprint: String,
+        best_available: IdentityKindId,
+    },
     /// One rollback, by its id, whose Notice the Server gave this Client.
     UpdateRolledBack(uuid::Uuid),
 }
@@ -137,6 +148,9 @@ impl NoticeIdentity {
             Self::IdentityRuntimeFailed(_) => (IDENTITY_RUNTIME_FAILED, "recover"),
             Self::IdentitySoftwareKeyHardwareAvailable(_) => {
                 (IDENTITY_SOFTWARE_KEY, "move to hardware")
+            }
+            Self::IdentityUpgradeAvailable { .. } => {
+                (IDENTITY_UPGRADE_AVAILABLE, "upgrade identity")
             }
             Self::ServerRestarted(_)
             | Self::StartupDiagnostics(_)
@@ -158,8 +172,16 @@ impl NoticeIdentity {
             Self::IdentitySoftwareKeyHardwareAvailable(fingerprint) => {
                 Some(IdentityNoticeDismissal {
                     fingerprint: fingerprint.clone(),
+                    best_available: None,
                 })
             }
+            Self::IdentityUpgradeAvailable {
+                fingerprint,
+                best_available,
+            } => Some(IdentityNoticeDismissal {
+                fingerprint: fingerprint.clone(),
+                best_available: Some(*best_available),
+            }),
             _ => None,
         }
     }
@@ -381,19 +403,31 @@ impl ModelNotices {
                 )
             });
         self.stand(NoticeKind::IdentityRuntimeFailed, failed);
-        let software = match &standing.backing {
-            IdentityBacking::Software {
-                fingerprint,
-                hardware_available: true,
-                notice_dismissed: false,
-                ..
-            } if release => Some((
-                NoticeIdentity::IdentitySoftwareKeyHardwareAvailable(fingerprint.clone()),
-                NoticeSeverity::Warning,
-            )),
-            _ => None,
+        let upgrade = if let Some(offer) = &standing.upgrade_offer {
+            (release && !offer.dismissed).then(|| {
+                (
+                    NoticeIdentity::IdentityUpgradeAvailable {
+                        fingerprint: offer.current_fingerprint.clone(),
+                        best_available: offer.best_available,
+                    },
+                    NoticeSeverity::Info,
+                )
+            })
+        } else {
+            match &standing.backing {
+                IdentityBacking::Software {
+                    fingerprint,
+                    hardware_available: true,
+                    notice_dismissed: false,
+                    ..
+                } if release => Some((
+                    NoticeIdentity::IdentitySoftwareKeyHardwareAvailable(fingerprint.clone()),
+                    NoticeSeverity::Warning,
+                )),
+                _ => None,
+            }
         };
-        self.stand(NoticeKind::IdentitySoftwareKeyHardwareAvailable, software);
+        self.stand(NoticeKind::IdentitySoftwareKeyHardwareAvailable, upgrade);
     }
 
     /// Raises the identity Notice of `kind` as `raised` names it, or

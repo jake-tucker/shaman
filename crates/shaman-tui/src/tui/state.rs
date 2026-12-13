@@ -81,13 +81,18 @@ use super::{
         IdentityAct, IdentityActed, IdentityChoice, IdentityModal, IdentityPress, IdentityRequest,
         IdentityUse,
     },
+    identity_step::{
+        FirstUseProbeResult, FirstUseTarget, IdentityStep, IdentityStepAction, ProbeRow,
+        RequestingOverlay,
+    },
     keymap::{
         MetricsKeys, command_for_approval_posture_picker_event, command_for_aside_event,
         command_for_completion_event, command_for_composer_menu_event,
         command_for_connect_overlay_event, command_for_context_overlay_event,
         command_for_directory_browser_event, command_for_icon_picker_event,
-        command_for_identity_modal_event, command_for_interrupt_confirmation_event,
-        command_for_leader_event, command_for_list_editor_event, command_for_manual_form_event,
+        command_for_identity_modal_event, command_for_identity_step_event,
+        command_for_interrupt_confirmation_event, command_for_leader_event,
+        command_for_list_editor_event, command_for_manual_form_event,
         command_for_metrics_view_event, command_for_model_options_event,
         command_for_model_picker_event, command_for_monitoring_subagent_view_event,
         command_for_numeric_editor_event, command_for_queued_prompt_event,
@@ -614,6 +619,18 @@ pub struct TuiState {
     pub(super) rename_dialog: RenameDialog,
     /// The guarded modal over this machine's own Server's identity key.
     pub(super) identity_modal: IdentityModal,
+    /// Inline first-use identity step drawn inside `/serve`, `/pair`,
+    /// `/connect`, or `/relay` without opening a modal or losing overlay input.
+    pub(super) identity_step: IdentityStep,
+    /// Quiet completion notice or in-place cancellation explanation left in
+    /// the requesting overlay after [`Self::identity_step`] settles.
+    pub(super) identity_step_notice: Option<(RequestingOverlay, String, bool)>,
+    /// Whether `/serve` currently reveals this machine's complete 64-hex fingerprint.
+    pub(super) serve_fingerprint_revealed: bool,
+    /// Whether `/serve` currently expands the selected peer's saved identity details.
+    pub(super) serve_peer_details_open: bool,
+    /// Whether `/connect` currently expands the selected remote's saved identity details.
+    pub(super) connect_remote_details_open: bool,
     /// Where the last frame drew the Session header's Title text, so a press
     /// there opens the rename dialog over the open Session.
     pub(super) header_title_area: RefCell<Option<PointableSpan>>,
@@ -839,6 +856,11 @@ impl TuiState {
             icon_picker: IconPicker::default(),
             rename_dialog: RenameDialog::default(),
             identity_modal: IdentityModal::default(),
+            identity_step: IdentityStep::default(),
+            identity_step_notice: None,
+            serve_fingerprint_revealed: false,
+            serve_peer_details_open: false,
+            connect_remote_details_open: false,
             header_title_area: RefCell::new(None),
             header_icon_area: RefCell::new(None),
             unreachable_banner_area: RefCell::new(None),
@@ -2317,15 +2339,24 @@ impl TuiState {
         }
     }
 
-    /// The keys `/serve` offers of the Client's own Server's software-backed
-    /// identity key: only while `/serve` draws the line saying the key is
-    /// software-backed — not while it prepares Serving or edits a Grant, nor
-    /// with an Invite's QR code in its place.
+    /// The keys `/serve` offers of the Client's own Server's identity:
+    /// voluntary strongest upgrade (or legacy move to hardware) and persistent
+    /// dismissal of the upgrade notice.
     pub(super) fn serve_identity_keys(&self) -> ServeIdentityKeys {
         let drawn = self.serve_overlay.says_the_identity_key();
         let Some(standing) = self.model.identity_standing().filter(|_| drawn) else {
             return ServeIdentityKeys::default();
         };
+        if let Some(offer) = &standing.upgrade_offer {
+            return if standing.release_build {
+                ServeIdentityKeys {
+                    move_to_hardware: true,
+                    dismiss_notice: !offer.dismissed,
+                }
+            } else {
+                ServeIdentityKeys::default()
+            };
+        }
         match standing.backing {
             crate::protocol::IdentityBacking::Software {
                 hardware_available,
@@ -2339,29 +2370,55 @@ impl TuiState {
         }
     }
 
-    /// The fingerprint of the software-backed identity key whose Notice
-    /// `/serve`'s key has the Server keep dismissed, where it offers that.
-    fn identity_notice_to_dismiss(&self) -> Option<String> {
+    /// The complete fingerprint of this machine's own identity, when known.
+    pub(super) fn local_identity_fingerprint(&self) -> Option<&str> {
+        let standing = self.model.identity_standing()?;
+        standing
+            .record
+            .as_ref()
+            .and_then(crate::protocol::LocalIdentityRecordState::fingerprint)
+            .or_else(|| standing.backing.fingerprint())
+    }
+
+    /// The dismissal payload `/serve`'s key has the Server persist across
+    /// restarts, keyed by `(fingerprint, best_available)` for voluntary upgrades
+    /// or `fingerprint` alone for legacy software-backed notices.
+    fn identity_notice_to_dismiss(&self) -> Option<crate::protocol::IdentityNoticeDismissal> {
         if !self.serve_identity_keys().dismiss_notice || !self.serve_overlay_has_the_keys() {
             return None;
         }
-        self.model
-            .identity_standing()?
+        let standing = self.model.identity_standing()?;
+        if let Some(offer) = &standing.upgrade_offer {
+            return Some(crate::protocol::IdentityNoticeDismissal {
+                fingerprint: offer.current_fingerprint.clone(),
+                best_available: Some(offer.best_available),
+            });
+        }
+        standing
             .backing
             .fingerprint()
-            .map(str::to_owned)
+            .map(|fingerprint| crate::protocol::IdentityNoticeDismissal {
+                fingerprint: fingerprint.to_owned(),
+                best_available: None,
+            })
     }
 
-    /// What moving the software-backed identity key to hardware would end,
-    /// where `/serve` offers it with the keys: moving one hardware key to
-    /// another is the command line's alone.
-    fn move_to_hardware_offered(&self) -> Option<crate::protocol::IdentityBlastRadius> {
+    /// What upgrading or moving this server's identity would end, plus an
+    /// optional voluntary upgrade target label.
+    fn move_to_hardware_offered(
+        &self,
+    ) -> Option<(Option<String>, crate::protocol::IdentityBlastRadius)> {
         if !self.serve_identity_keys().move_to_hardware || !self.serve_overlay_has_the_keys() {
             return None;
         }
-        self.model
-            .identity_standing()
-            .map(|standing| standing.blast_radius)
+        let standing = self.model.identity_standing()?;
+        Some((
+            standing
+                .upgrade_offer
+                .as_ref()
+                .map(|offer| offer.target_label.clone()),
+            standing.blast_radius,
+        ))
     }
 
     /// Whether `/serve`'s overlay has the keys, with nothing standing over it.
@@ -4444,6 +4501,30 @@ pub enum ApplicationEvent {
         request: IdentityRequest,
         result: Result<(), String>,
     },
+    /// Opens the inline first-use identity probe inside `overlay` while holding
+    /// `resume` and preserving everything typed or chosen in that overlay.
+    IdentityFirstUseProbing {
+        overlay: RequestingOverlay,
+        resume: IdentityUse,
+        checklist: Vec<ProbeRow>,
+    },
+    /// Updates live probe checklist rows and elapsed wait duration (for 2s/8s notices).
+    IdentityFirstUseProgress {
+        checklist: Vec<ProbeRow>,
+        elapsed: std::time::Duration,
+    },
+    /// Delivers the completed capability probe result to the inline step.
+    IdentityFirstUseProbed(FirstUseProbeResult),
+    /// Reports that the chosen first-use identity has been prepared and installed,
+    /// resuming the held overlay action automatically.
+    IdentityFirstUsePrepared {
+        notice: Option<String>,
+    },
+    /// Reports that first-use identity preparation failed without changing anything.
+    IdentityFirstUseFailed {
+        cause: String,
+        remediation: String,
+    },
     /// How the login the follower `request` followed ended.
     RelayLoginSettled {
         request: RelayRequest,
@@ -5099,6 +5180,14 @@ pub enum ApplicationTransition {
     DismissIdentitySoftwareNotice {
         fingerprint: String,
     },
+    /// Has the Client's own Server persist dismissal of a voluntary post-quantum
+    /// upgrade notice keyed by `(fingerprint, best_available)` across restarts.
+    DismissIdentityUpgradeNotice(crate::protocol::IdentityNoticeDismissal),
+    /// Asks the Server/custody layer to prepare and install the chosen first-use
+    /// identity target (`hardware`, `hybrid`, or confirmed `software`).
+    PrepareFirstUseIdentity(FirstUseTarget),
+    /// Re-runs the capability probe from the inline first-use identity step (`r`).
+    RetryFirstUseIdentityProbe,
     /// Remove the Relay at `address`, which the reader confirmed by pressing
     /// the removal key a second time.
     RemoveRelay {
@@ -6507,6 +6596,42 @@ impl Application {
                     Some(_) | None => ApplicationTransition::Continue,
                 })
             }
+            ApplicationEvent::IdentityFirstUseProbing {
+                overlay,
+                resume,
+                checklist,
+            } => {
+                self.state.identity_step_notice = None;
+                self.state
+                    .identity_step
+                    .begin_probing(overlay, resume, checklist);
+                Ok(ApplicationTransition::Continue)
+            }
+            ApplicationEvent::IdentityFirstUseProgress { checklist, elapsed } => {
+                self.state
+                    .identity_step
+                    .update_probe_progress(checklist, elapsed);
+                Ok(ApplicationTransition::Continue)
+            }
+            ApplicationEvent::IdentityFirstUseProbed(result) => {
+                let action = self.state.identity_step.finish_probe(result);
+                Ok(self.take_identity_step_action(action))
+            }
+            ApplicationEvent::IdentityFirstUsePrepared { notice } => {
+                if let Some(completed) = self.state.identity_step.preparation_succeeded(notice) {
+                    self.state.identity_step_notice =
+                        Some((completed.overlay, completed.notice, false));
+                    Ok(self.use_identity_again(completed.resume))
+                } else {
+                    Ok(ApplicationTransition::Continue)
+                }
+            }
+            ApplicationEvent::IdentityFirstUseFailed { cause, remediation } => {
+                self.state
+                    .identity_step
+                    .preparation_failed(cause, remediation);
+                Ok(ApplicationTransition::Continue)
+            }
             // How the Relay stands once its login has ended is the Server's
             // to picture, so it is asked for afresh. A redemption waiting on
             // that login carries on, or stops there, as it ended.
@@ -7395,6 +7520,25 @@ impl Application {
             IdentityChoice::Retry(interrupted) => self.use_identity_again(interrupted),
             IdentityChoice::Act { request, act } => {
                 ApplicationTransition::ActOnIdentity { request, act }
+            }
+        }
+    }
+
+    /// Maps an inline [`IdentityStepAction`] into the corresponding transition,
+    /// preserving overlay state and explaining cancellation in place.
+    fn take_identity_step_action(&mut self, action: IdentityStepAction) -> ApplicationTransition {
+        match action {
+            IdentityStepAction::Nothing => ApplicationTransition::Continue,
+            IdentityStepAction::RetryProbe => ApplicationTransition::RetryFirstUseIdentityProbe,
+            IdentityStepAction::Prepare(target) => {
+                ApplicationTransition::PrepareFirstUseIdentity(target)
+            }
+            IdentityStepAction::Cancelled {
+                overlay,
+                explanation,
+            } => {
+                self.state.identity_step_notice = Some((overlay, explanation.to_owned(), true));
+                ApplicationTransition::Continue
             }
         }
     }
@@ -11489,10 +11633,17 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ServeMoveToHardware => {
-                if let Some(blast_radius) = self.state.move_to_hardware_offered() {
-                    self.state
-                        .identity_modal
-                        .open_move_to_hardware(blast_radius);
+                if let Some((upgrade_target, blast_radius)) = self.state.move_to_hardware_offered()
+                {
+                    if let Some(target_label) = upgrade_target {
+                        self.state
+                            .identity_modal
+                            .open_voluntary_upgrade(target_label, blast_radius);
+                    } else {
+                        self.state
+                            .identity_modal
+                            .open_move_to_hardware(blast_radius);
+                    }
                 }
                 Ok(ApplicationTransition::Continue)
             }
@@ -11503,9 +11654,93 @@ impl Application {
             SemanticCommandId::ServeDismissIdentityNotice => Ok(self
                 .state
                 .identity_notice_to_dismiss()
-                .map_or(ApplicationTransition::Continue, |fingerprint| {
-                    ApplicationTransition::DismissIdentitySoftwareNotice { fingerprint }
+                .map_or(ApplicationTransition::Continue, |dismissal| {
+                    if dismissal.best_available.is_some() {
+                        ApplicationTransition::DismissIdentityUpgradeNotice(dismissal)
+                    } else {
+                        ApplicationTransition::DismissIdentitySoftwareNotice {
+                            fingerprint: dismissal.fingerprint,
+                        }
+                    }
                 })),
+            SemanticCommandId::ServeToggleFingerprint => {
+                if self.state.local_identity_fingerprint().is_some() {
+                    self.state.serve_fingerprint_revealed = !self.state.serve_fingerprint_revealed;
+                }
+                Ok(ApplicationTransition::Continue)
+            }
+            SemanticCommandId::ServeCopyFingerprint => {
+                let text = if self.state.serve_peer_details_open {
+                    let peers = self.state.model.peers();
+                    self.state
+                        .serve_overlay
+                        .selected(peers)
+                        .and_then(|idx| peers.get(idx))
+                        .map(|peer| peer.fingerprint.clone())
+                } else if self.state.serve_fingerprint_revealed {
+                    self.state.local_identity_fingerprint().map(str::to_owned)
+                } else {
+                    None
+                };
+                Ok(text.map(Into::into).map_or(
+                    ApplicationTransition::Continue,
+                    ApplicationTransition::CopyToClipboard,
+                ))
+            }
+            SemanticCommandId::ServeTogglePeerDetails => {
+                if !self.state.model.peers().is_empty() {
+                    self.state.serve_peer_details_open = !self.state.serve_peer_details_open;
+                }
+                Ok(ApplicationTransition::Continue)
+            }
+            SemanticCommandId::ConnectToggleRemoteDetails => {
+                if matches!(
+                    self.state.connect_overlay.selected_row(),
+                    Some(super::pair_back::PickerRow::Remote(_))
+                ) {
+                    self.state.connect_remote_details_open =
+                        !self.state.connect_remote_details_open;
+                }
+                Ok(ApplicationTransition::Continue)
+            }
+            SemanticCommandId::ConnectCopyFingerprint => {
+                let text = if let Some(preview) = self.state.connect_overlay.confirmation() {
+                    Some(preview.fingerprint.clone())
+                } else if self.state.connect_remote_details_open {
+                    match self.state.connect_overlay.selected_row() {
+                        Some(super::pair_back::PickerRow::Remote(remote)) => {
+                            Some(remote.fingerprint.clone())
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                Ok(text.map(Into::into).map_or(
+                    ApplicationTransition::Continue,
+                    ApplicationTransition::CopyToClipboard,
+                ))
+            }
+            SemanticCommandId::IdentityStepPrevious => {
+                self.state.identity_step.step_selection(-1);
+                Ok(ApplicationTransition::Continue)
+            }
+            SemanticCommandId::IdentityStepNext => {
+                self.state.identity_step.step_selection(1);
+                Ok(ApplicationTransition::Continue)
+            }
+            SemanticCommandId::IdentityStepConfirm => {
+                let action = self.state.identity_step.confirm();
+                Ok(self.take_identity_step_action(action))
+            }
+            SemanticCommandId::IdentityStepRetry => {
+                let action = self.state.identity_step.retry_probe(Vec::new());
+                Ok(self.take_identity_step_action(action))
+            }
+            SemanticCommandId::IdentityStepCancel => {
+                let action = self.state.identity_step.cancel();
+                Ok(self.take_identity_step_action(action))
+            }
             SemanticCommandId::IdentityModalChoose => {
                 let choice = self.state.identity_modal.choose();
                 Ok(self.take_identity_choice(choice))
@@ -14290,12 +14525,30 @@ impl Application {
                 SelectionSurface::IdentityModal => return command_for_identity_modal_event(event),
                 SelectionSurface::Icons => return command_for_icon_picker_event(event),
                 SelectionSurface::Connect => {
+                    if self
+                        .state
+                        .identity_step
+                        .is_open_for(RequestingOverlay::Pair)
+                        || self
+                            .state
+                            .identity_step
+                            .is_open_for(RequestingOverlay::Connect)
+                    {
+                        return command_for_identity_step_event(event);
+                    }
                     return command_for_connect_overlay_event(
                         event,
                         self.state.connect_overlay.input_mode(),
                     );
                 }
                 SelectionSurface::Serve => {
+                    if self
+                        .state
+                        .identity_step
+                        .is_open_for(RequestingOverlay::Serve)
+                    {
+                        return command_for_identity_step_event(event);
+                    }
                     return command_for_serve_overlay_event(
                         event,
                         self.state.serve_overlay.input_mode(self.state.serve_ways()),
@@ -14303,6 +14556,13 @@ impl Application {
                     );
                 }
                 SelectionSurface::Relay => {
+                    if self
+                        .state
+                        .identity_step
+                        .is_open_for(RequestingOverlay::Relay)
+                    {
+                        return command_for_identity_step_event(event);
+                    }
                     return command_for_relay_overlay_event(
                         event,
                         self.state.relay_overlay.input_mode(),

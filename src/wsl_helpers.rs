@@ -683,6 +683,7 @@ mod tests {
             icon: None,
             capabilities: None,
             posture_ceiling: None,
+            identity: None,
         };
         let same_fp = "fp-windows-host";
         let other_fp = "fp-other-host";

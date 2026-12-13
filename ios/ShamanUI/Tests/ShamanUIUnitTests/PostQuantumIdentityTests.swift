@@ -307,4 +307,32 @@ private func scratchDirectory() throws -> URL {
     #expect(updatedDevice["pair_again"] as? Bool == true)
     #expect(try store.readBlob(itemAccount: initial.keychainAccount()) == nil)
   }
+
+  @Test func deviceAndServerModelsExposeIdentityStatusAndAttributedClaimsOffline() async {
+    let several = FakeCore(.several)
+    var deviceIterator = several.thisDevice().makeAsyncIterator()
+    let device = await deviceIterator.next()
+    #expect(device?.identityState == .present)
+    #expect(device?.identityStatus == "In the Secure Enclave (ML-DSA-87)")
+    #expect(device?.fingerprint.count == 64)
+    #expect(device?.lingeringAuthorityWarning == nil)
+
+    var serversIterator = several.servers().makeAsyncIterator()
+    let servers = await serversIterator.next()
+    let workstation = servers?.remotes.first { $0.name == "workstation" }
+    #expect(workstation?.fingerprint.count == 64)
+    #expect(workstation?.identityAlgorithm == "ML-DSA-87")
+    #expect(workstation?.identityStorageClaim == "This machine reports keeping its key in hardware.")
+    #expect(workstation?.identityUnknown == false)
+
+    let homelab = servers?.remotes.first { $0.name == "homelab" }
+    #expect(homelab?.identityAlgorithm == "ML-DSA-87")
+    #expect(homelab?.identityStorageClaim == "This machine reports keeping its key in software (file).")
+
+    let pairAgainCore = FakeCore(.pairAgain)
+    var pairAgainIterator = pairAgainCore.thisDevice().makeAsyncIterator()
+    let recovered = await pairAgainIterator.next()
+    #expect(recovered?.pairAgain != nil)
+    #expect(recovered?.lingeringAuthorityWarning?.contains("old peer and relay login entries") == true)
+  }
 }

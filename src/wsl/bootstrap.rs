@@ -2226,6 +2226,7 @@ impl WslService {
             icon: None,
             capabilities: None,
             posture_ceiling: None,
+            identity: None,
         });
         Ok(remote.name)
     }
@@ -2639,6 +2640,9 @@ mod tests {
             hardware_probe: None,
             release_build: true,
             strongest_software_tier: None,
+            record: None,
+            upgrade_offer: None,
+            software_consent: None,
         }
     }
 

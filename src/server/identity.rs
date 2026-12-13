@@ -102,11 +102,7 @@ async fn dismiss_software_notice(State(state): State<AppState>, request: Request
         Ok(request) => request,
         Err(response) => return response,
     };
-    match state
-        .identity
-        .dismiss_software_notice(request.fingerprint)
-        .await
-    {
+    match state.identity.dismiss_software_notice(request).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(failed) => failure_response(&state, &failed),
     }

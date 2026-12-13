@@ -18,6 +18,7 @@ use shaman_protocol::{
 use shaman_text::shown_text::short_fingerprint;
 
 use crate::figures::ago;
+use crate::identity_copy::{SavedIdentityDisplay, describe_saved_identity};
 
 #[cfg(test)]
 mod tests;
@@ -39,6 +40,9 @@ pub struct PeerReading<'a> {
     pub behind: Option<&'static str>,
     /// Its Grant in a few words: "Operate · routine".
     pub access: Option<String>,
+    /// Saved authenticated identity details (algorithm and attributed storage
+    /// claim) for Peer details views; kept out of ordinary list summaries.
+    pub identity: Option<SavedIdentityDisplay>,
 }
 
 impl<'a> PeerReading<'a> {
@@ -59,6 +63,7 @@ impl<'a> PeerReading<'a> {
             paired: peer.paired_at.map(|at| format!("Paired {}", ago(at, now))),
             behind: peer.behind.then_some("Too old · update Shaman there"),
             access: peer.grant.grant().map(|grant| grant.summary()),
+            identity: peer.identity.as_ref().map(describe_saved_identity),
         }
     }
 }

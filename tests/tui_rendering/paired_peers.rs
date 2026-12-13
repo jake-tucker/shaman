@@ -46,6 +46,7 @@ fn peer(name: &str, grant: PeerGrant) -> Peer {
         paired_at: None,
         last_seen_at: None,
         grant: grant.into(),
+        identity: None,
     }
 }
 
