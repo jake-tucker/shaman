@@ -43,6 +43,7 @@ rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "
 # `system-proxy` reads the operating system's HTTP proxy, which the way to a Relay honours; direct Pairing dials opt
 # out of every proxy.
 reqwest = { version = "0.12.23", default-features = false, features = ["json", "rustls-tls", "stream", "system-proxy"] }
+ring = "0.17.14"
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 # An HTTPS Relay is verified against the operating system's trust store, so a company's TLS-inspecting proxy trusted
 # there is trusted for it too.
@@ -70,8 +71,6 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Netwo
 libc = "0.2"
 
 [dev-dependencies]
-# Verifies what a signer signs, as a Relay and a TLS peer would.
-ring = "0.17.14"
 shaman-identity = { path = "../shaman-identity", features = ["test-support"] }
 # A real Relay in-process, which the redeeming half of the Relays is tested against.
 shaman-relay = { path = "../shaman-relay" }

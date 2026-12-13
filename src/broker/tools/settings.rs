@@ -1173,7 +1173,8 @@ mod tests {
                 "provider.copilot.fusionTiers",
                 "compaction.scheduled.enabled",
                 "compaction.scheduled.minimumPenalty",
-                "compaction.scheduled.sessions"
+                "compaction.scheduled.sessions",
+                "interactive_pairing",
             ]
         );
     }

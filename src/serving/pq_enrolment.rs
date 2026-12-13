@@ -45,7 +45,7 @@ use shaman_pairing::{
         ServingAdmissionConfig, ServingHandshakeAdmission, pq_server_config,
     },
 };
-use tokio::{net::TcpListener, task::JoinHandle};
+use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 use tokio_rustls::TlsAcceptor;
 use uuid::Uuid;
 
@@ -205,6 +205,20 @@ impl PqInviteLedger {
         self.issued
             .iter()
             .any(|issued| issued.token == *token && issued.admits_to_handshake(peer_pin))
+    }
+
+    /// Looks up an outstanding, unexpired token's expiry instant.
+    pub(crate) fn outstanding_expiry(
+        &self,
+        token: &InviteToken,
+        now: tokio::time::Instant,
+    ) -> Option<tokio::time::Instant> {
+        self.issued.iter().find_map(|issued| {
+            (issued.token == *token
+                && matches!(issued.state, TokenStateV2::Outstanding)
+                && now < issued.expires_at)
+                .then_some(issued.expires_at)
+        })
     }
 
     /// Retires any pair-back tokens bound to `peer_pin` (e.g. on peer removal
@@ -375,6 +389,7 @@ pub(crate) struct PqServingCore {
     remotes: PqRemoteStore,
     grant_replacements: Arc<StdMutex<Vec<GrantReplacement>>>,
     commit_writes: Arc<AtomicU64>,
+    invite_changes: watch::Sender<u64>,
     now: ClockFn,
 }
 
@@ -410,6 +425,7 @@ impl PqServingCore {
             remotes: PqRemoteStore::new(),
             grant_replacements: Arc::default(),
             commit_writes: Arc::new(AtomicU64::new(0)),
+            invite_changes: watch::channel(0).0,
             now,
         }
     }
@@ -446,7 +462,8 @@ impl PqServingCore {
         ttl: Duration,
     ) -> std::result::Result<(InviteV2, InviteText), PairingFailure> {
         let now = (self.now)();
-        self.invites
+        let result = self
+            .invites
             .lock()
             .expect("PQ invite ledger lock is not poisoned")
             .issue_invite_at(
@@ -455,7 +472,38 @@ impl PqServingCore {
                 ways,
                 grant,
                 now + ttl,
-            )
+            );
+        if result.is_ok() {
+            self.notify_invite_changed();
+        }
+        result
+    }
+
+    /// Returns `Some(expires_at)` if `token` is currently `Outstanding` and
+    /// unexpired at `now`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn outstanding_invite_expiry(
+        &self,
+        token: &InviteToken,
+        now: tokio::time::Instant,
+    ) -> Option<tokio::time::Instant> {
+        self.invites
+            .lock()
+            .expect("PQ invite ledger lock is not poisoned")
+            .outstanding_expiry(token, now)
+    }
+
+    /// Subscribes to invite ledger changes (supersession, commit redemption,
+    /// discard, trust clear).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn subscribe_invite_changes(&self) -> watch::Receiver<u64> {
+        self.invite_changes.subscribe()
+    }
+
+    fn notify_invite_changed(&self) {
+        self.invite_changes.send_modify(|epoch| {
+            *epoch = epoch.wrapping_add(1);
+        });
     }
 
     /// Issues a pair-back v2 Invite bound to `bound_to`'s full 32-byte pin.
@@ -500,6 +548,7 @@ impl PqServingCore {
             .lock()
             .expect("PQ invite ledger lock is not poisoned")
             .discard_all();
+        self.notify_invite_changed();
     }
 
     /// Clears all in-memory pairing trust on this Serving core (invites,
@@ -538,6 +587,7 @@ impl PqServingCore {
         drop(invites);
         self.connections.revoke_all();
         self.remotes.clear();
+        self.notify_invite_changed();
     }
 
     #[cfg(test)]
@@ -807,6 +857,8 @@ impl PqServingCore {
         }
 
         issued.state = TokenStateV2::Spent { by: peer_pin };
+        drop(invites);
+        self.notify_invite_changed();
         Ok(grant)
     }
 

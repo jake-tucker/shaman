@@ -3836,6 +3836,11 @@ pub struct EffectiveSettings {
     /// The Forge Hosts this Server reaches, and how (ADR-0109).
     pub forge: ForgeSettings,
     pub source_control: SourceControlSettings,
+    /// Whether this Server may participate in experimental interactive pairing
+    /// over a shared Relay (ADR-0118). Off by default pending independent
+    /// cryptographic review.
+    #[serde(default)]
+    pub interactive_pairing: bool,
 }
 
 /// The Provider-native controls that govern which tool uses require an
@@ -4282,6 +4287,9 @@ pub enum SettingMutation {
     },
     UpdatesMode {
         value: Option<UpdateMode>,
+    },
+    InteractivePairing {
+        value: Option<bool>,
     },
 }
 

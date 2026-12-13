@@ -118,6 +118,7 @@ mod peer_access;
 mod peer_activity;
 #[allow(dead_code)]
 mod pq_enrolment;
+mod pq_interactive;
 pub(crate) mod pq_replacement;
 #[cfg(test)]
 mod session_resumption;
@@ -249,6 +250,11 @@ pub(crate) struct ServingController {
     /// The user-set description of this machine (`server.description`),
     /// reported to Peers on health probes when non-empty.
     description: Arc<StdMutex<String>>,
+    /// Immediate local opt-in gate for experimental interactive pairing
+    /// (`interactive_pairing`, ADR-0118). Turning it off notifies and aborts
+    /// any pending interactive verification exchanges without disturbing
+    /// ordinary Invites or Pairings; turning it on opens nothing by itself.
+    interactive_pairing: watch::Sender<bool>,
     /// Tells the fingerprint of each Peer whose Pairing ended here — revoked
     /// by this Server's user, or withdrawn by the Peer — or that may have
     /// Agents act here no longer, so what this Server holds for it is let go
@@ -1197,6 +1203,7 @@ impl ServingController {
             offers_loopback: false,
             channel: None,
             description: Arc::new(StdMutex::new(String::new())),
+            interactive_pairing: watch::channel(false).0,
             data_dir,
             gone_peers: broadcast::channel(GONE_PEERS_HELD).0,
             lowered_ceilings: broadcast::channel(LOWERED_CEILINGS_HELD).0,
@@ -1245,6 +1252,33 @@ impl ServingController {
             .description
             .lock()
             .expect("serving description lock is never poisoned") = description;
+    }
+
+    /// Updates the immediate local `interactive_pairing` gate (ADR-0118).
+    /// Turning it off wakes subscribers immediately so any pending interactive
+    /// exchange aborts without affecting ordinary Invites or Pairings; turning
+    /// it on opens no attempt by itself.
+    pub(crate) fn set_interactive_pairing(&self, enabled: bool) {
+        let _ = self.interactive_pairing.send_if_modified(|current| {
+            if *current == enabled {
+                false
+            } else {
+                *current = enabled;
+                true
+            }
+        });
+    }
+
+    /// Whether experimental interactive pairing is currently opted in locally.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn interactive_pairing_enabled(&self) -> bool {
+        *self.interactive_pairing.borrow()
+    }
+
+    /// Subscribes to live changes of the local `interactive_pairing` gate.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn subscribe_interactive_pairing(&self) -> watch::Receiver<bool> {
+        self.interactive_pairing.subscribe()
     }
 
     /// Machine and build metadata for this Serving Server, shared with

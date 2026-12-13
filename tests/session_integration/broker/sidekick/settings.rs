@@ -303,7 +303,8 @@ async fn list_settings_lists_every_setting_but_servings_by_key_and_value_in_forc
             "provider.copilot.fusionTiers",
             "compaction.scheduled.enabled",
             "compaction.scheduled.minimumPenalty",
-            "compaction.scheduled.sessions"
+            "compaction.scheduled.sessions",
+            "interactive_pairing",
         ]
     );
     assert_eq!(

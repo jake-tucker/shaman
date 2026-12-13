@@ -621,6 +621,18 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
                 })
             },
         },
+        // A change through `POST /v1/settings` takes effect immediately,
+        // aborting any pending interactive pairing exchange when turned off; an
+        // outside edit waits for the next start so an agent cannot enable it
+        // silently via the Config Document (ADR-0067, ADR-0118).
+        SettingMutation::InteractivePairing { .. } => ServerDeclaration {
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |enabled| {
+                    settings.interactive_pairing = enabled;
+                })
+            },
+        },
     }
 }
 
@@ -1400,6 +1412,7 @@ fn pin_for(mutation: &SettingMutation) -> (Cow<'static, str>, Option<Value>) {
             (COMPACTION_SCHEDULED_SESSIONS, pinned(value))
         }
         SettingMutation::UpdatesMode { value } => (UPDATES_MODE, pinned(value)),
+        SettingMutation::InteractivePairing { value } => (INTERACTIVE_PAIRING, pinned(value)),
     };
     (Cow::Borrowed(key), value)
 }
@@ -2317,6 +2330,7 @@ mod tests {
                 // An amount of money is described, since no word lists it.
                 "a dollar amount from 0 to 1000000, to the cent".to_owned(),
                 "one of \"active\" or \"all\"".to_owned(),
+                "one of false or true".to_owned(),
                 "one of \"auto\", \"check_only\", or \"off\"".to_owned(),
             ]
         );
@@ -3090,12 +3104,13 @@ mod tests {
                 "compaction.scheduled.enabled",
                 "compaction.scheduled.minimumPenalty",
                 "compaction.scheduled.sessions",
+                "interactive_pairing",
                 "updates.mode",
             ]
         );
         assert_eq!(
             declaring(|access| access == SidekickAccess::ReadAndChange).len(),
-            SCHEMA.len() - 21
+            SCHEMA.len() - 22
         );
         for descriptor in SCHEMA {
             if let SidekickAccess::ReadOnly { why } = descriptor.sidekick {

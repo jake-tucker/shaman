@@ -6,6 +6,7 @@
 
 pub mod admission;
 pub mod enrolment;
+pub mod interactive;
 pub mod leaf;
 pub mod telemetry;
 pub mod tls;
