@@ -26,7 +26,11 @@
 use std::{
     collections::HashMap,
     num::NonZeroU32,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
@@ -324,6 +328,209 @@ pub(crate) enum VerificationBusy {
     TimedOut,
 }
 
+/// Secret-free snapshot of relay-side post-upgrade identity proof verification,
+/// strictly separated from endpoint signing metrics (Spec #1130 "Capacity",
+/// Decision #1124, Issue #1145).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct VerificationMetricsSnapshot {
+    pub max_concurrent: usize,
+    pub max_waiting: usize,
+    pub submitted: u64,
+    pub succeeded: u64,
+    pub invalid_proof: u64,
+    pub shed: u64,
+    pub timed_out: u64,
+    pub cancelled: u64,
+    pub active: usize,
+    pub peak_active: usize,
+    pub waiting: usize,
+    pub peak_waiting: usize,
+    pub queue_delay_max: Duration,
+    pub queue_delay_sum: Duration,
+    pub queue_delay_samples: u64,
+    pub verify_duration_max: Duration,
+    pub verify_duration_sum: Duration,
+    pub verify_duration_samples: u64,
+}
+
+/// Secret-free snapshot of relay-level capacity defaults, connection/join
+/// outcomes, and bounded post-upgrade proof verification (never logs secrets).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RelayWorkloadMetricsSnapshot {
+    /// Relay-side CPU proof verification metrics, separate from endpoint signing.
+    pub verification: VerificationMetricsSnapshot,
+    /// Configured capacity limits in effect on this relay instance.
+    pub handshakes_at_once: usize,
+    pub connections_at_once: u32,
+    pub joined_connections_per_account: u32,
+    pub pending_joins_per_destination: usize,
+    /// Observed workload counters.
+    pub connections_shed: u64,
+    pub joins_succeeded: u64,
+    pub joins_busy_destination: u64,
+    pub joins_account_capped: u64,
+    pub joins_not_waiting: u64,
+    pub joins_timed_out: u64,
+    pub active_joins: usize,
+    pub peak_active_joins: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct RelayWorkloadCounters {
+    pub(crate) connections_shed: Arc<AtomicU64>,
+    pub(crate) joins_succeeded: AtomicU64,
+    pub(crate) joins_busy_destination: AtomicU64,
+    pub(crate) joins_account_capped: AtomicU64,
+    pub(crate) joins_not_waiting: AtomicU64,
+    pub(crate) joins_timed_out: AtomicU64,
+    pub(crate) active_joins: AtomicUsize,
+    pub(crate) peak_active_joins: AtomicUsize,
+}
+
+impl RelayWorkloadCounters {
+    pub(crate) fn begin_join(self: &Arc<Self>) -> ActiveJoinGuard {
+        let active = self.active_joins.fetch_add(1, Ordering::AcqRel) + 1;
+        self.peak_active_joins.fetch_max(active, Ordering::AcqRel);
+        ActiveJoinGuard {
+            counters: Arc::clone(self),
+        }
+    }
+}
+
+pub(crate) struct ActiveJoinGuard {
+    counters: Arc<RelayWorkloadCounters>,
+}
+
+impl Drop for ActiveJoinGuard {
+    fn drop(&mut self) {
+        self.counters.active_joins.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct VerificationMetrics {
+    max_concurrent: usize,
+    max_waiting: usize,
+    submitted: AtomicU64,
+    succeeded: AtomicU64,
+    invalid_proof: AtomicU64,
+    shed: AtomicU64,
+    timed_out: AtomicU64,
+    cancelled: AtomicU64,
+    active: AtomicUsize,
+    peak_active: AtomicUsize,
+    waiting: AtomicUsize,
+    peak_waiting: AtomicUsize,
+    queue_delay_max_nanos: AtomicU64,
+    queue_delay_sum_nanos: AtomicU64,
+    queue_delay_samples: AtomicU64,
+    verify_duration_max_nanos: AtomicU64,
+    verify_duration_sum_nanos: AtomicU64,
+    verify_duration_samples: AtomicU64,
+}
+
+impl VerificationMetrics {
+    fn new(max_concurrent: usize, max_waiting: usize) -> Self {
+        Self {
+            max_concurrent,
+            max_waiting,
+            submitted: AtomicU64::new(0),
+            succeeded: AtomicU64::new(0),
+            invalid_proof: AtomicU64::new(0),
+            shed: AtomicU64::new(0),
+            timed_out: AtomicU64::new(0),
+            cancelled: AtomicU64::new(0),
+            active: AtomicUsize::new(0),
+            peak_active: AtomicUsize::new(0),
+            waiting: AtomicUsize::new(0),
+            peak_waiting: AtomicUsize::new(0),
+            queue_delay_max_nanos: AtomicU64::new(0),
+            queue_delay_sum_nanos: AtomicU64::new(0),
+            queue_delay_samples: AtomicU64::new(0),
+            verify_duration_max_nanos: AtomicU64::new(0),
+            verify_duration_sum_nanos: AtomicU64::new(0),
+            verify_duration_samples: AtomicU64::new(0),
+        }
+    }
+
+    fn record_queue_delay(&self, duration: Duration) {
+        let nanos = duration.as_nanos().min(u128::from(u64::MAX)) as u64;
+        self.queue_delay_max_nanos
+            .fetch_max(nanos, Ordering::AcqRel);
+        self.queue_delay_sum_nanos
+            .fetch_add(nanos, Ordering::AcqRel);
+        self.queue_delay_samples.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn record_verify_duration(&self, duration: Duration) {
+        let nanos = duration.as_nanos().min(u128::from(u64::MAX)) as u64;
+        self.verify_duration_max_nanos
+            .fetch_max(nanos, Ordering::AcqRel);
+        self.verify_duration_sum_nanos
+            .fetch_add(nanos, Ordering::AcqRel);
+        self.verify_duration_samples.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn snapshot(&self) -> VerificationMetricsSnapshot {
+        VerificationMetricsSnapshot {
+            max_concurrent: self.max_concurrent,
+            max_waiting: self.max_waiting,
+            submitted: self.submitted.load(Ordering::Acquire),
+            succeeded: self.succeeded.load(Ordering::Acquire),
+            invalid_proof: self.invalid_proof.load(Ordering::Acquire),
+            shed: self.shed.load(Ordering::Acquire),
+            timed_out: self.timed_out.load(Ordering::Acquire),
+            cancelled: self.cancelled.load(Ordering::Acquire),
+            active: self.active.load(Ordering::Acquire),
+            peak_active: self.peak_active.load(Ordering::Acquire),
+            waiting: self.waiting.load(Ordering::Acquire),
+            peak_waiting: self.peak_waiting.load(Ordering::Acquire),
+            queue_delay_max: Duration::from_nanos(
+                self.queue_delay_max_nanos.load(Ordering::Acquire),
+            ),
+            queue_delay_sum: Duration::from_nanos(
+                self.queue_delay_sum_nanos.load(Ordering::Acquire),
+            ),
+            queue_delay_samples: self.queue_delay_samples.load(Ordering::Acquire),
+            verify_duration_max: Duration::from_nanos(
+                self.verify_duration_max_nanos.load(Ordering::Acquire),
+            ),
+            verify_duration_sum: Duration::from_nanos(
+                self.verify_duration_sum_nanos.load(Ordering::Acquire),
+            ),
+            verify_duration_samples: self.verify_duration_samples.load(Ordering::Acquire),
+        }
+    }
+}
+
+struct WaitingGuard {
+    metrics: Arc<VerificationMetrics>,
+    settled: bool,
+}
+
+impl WaitingGuard {
+    fn enter(metrics: &Arc<VerificationMetrics>) -> Self {
+        let waiting = metrics.waiting.fetch_add(1, Ordering::AcqRel) + 1;
+        metrics.peak_waiting.fetch_max(waiting, Ordering::AcqRel);
+        Self {
+            metrics: Arc::clone(metrics),
+            settled: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.settled = true;
+    }
+}
+
+impl Drop for WaitingGuard {
+    fn drop(&mut self) {
+        self.metrics.waiting.fetch_sub(1, Ordering::AcqRel);
+        if !self.settled {
+            self.metrics.cancelled.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
 /// Bounds concurrent post-upgrade identity proof verification without an
 /// unbounded wait queue (Spec #1130, Decision #1124).
 ///
@@ -336,6 +543,7 @@ pub(crate) enum VerificationBusy {
 pub(crate) struct ProofVerifier {
     admitted: Arc<Semaphore>,
     running: Arc<Semaphore>,
+    metrics: Arc<VerificationMetrics>,
 }
 
 impl ProofVerifier {
@@ -345,7 +553,14 @@ impl ProofVerifier {
         Self {
             admitted: Arc::new(Semaphore::new(total)),
             running: Arc::new(Semaphore::new(concurrent)),
+            metrics: Arc::new(VerificationMetrics::new(concurrent, max_waiting)),
         }
+    }
+
+    /// Secret-free snapshot of relay proof verification occupancy, outcomes,
+    /// and latency.
+    pub(crate) fn metrics_snapshot(&self) -> VerificationMetricsSnapshot {
+        self.metrics.snapshot()
     }
 
     /// Runs `work` on a blocking thread within the bounded concurrency and
@@ -360,17 +575,40 @@ impl ProofVerifier {
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
-        let admitted = self
-            .admitted
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| VerificationBusy::Shed)?;
-        let running = tokio::time::timeout(deadline, self.running.clone().acquire_owned())
-            .await
-            .map_err(|_| VerificationBusy::TimedOut)?
-            .expect("the Relay's verification semaphore is never closed");
+        self.metrics.submitted.fetch_add(1, Ordering::AcqRel);
+        let admitted = match self.admitted.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                self.metrics.shed.fetch_add(1, Ordering::AcqRel);
+                return Err(VerificationBusy::Shed);
+            }
+        };
+        let queued_at = Instant::now();
+        let mut waiting_guard = WaitingGuard::enter(&self.metrics);
+        let running =
+            match tokio::time::timeout(deadline, self.running.clone().acquire_owned()).await {
+                Ok(permit) => {
+                    waiting_guard.disarm();
+                    drop(waiting_guard);
+                    permit.expect("the Relay's verification semaphore is never closed")
+                }
+                Err(_) => {
+                    waiting_guard.disarm();
+                    drop(waiting_guard);
+                    self.metrics.timed_out.fetch_add(1, Ordering::AcqRel);
+                    return Err(VerificationBusy::TimedOut);
+                }
+            };
+        self.metrics.record_queue_delay(queued_at.elapsed());
+
+        let metrics = Arc::clone(&self.metrics);
+        let active = metrics.active.fetch_add(1, Ordering::AcqRel) + 1;
+        metrics.peak_active.fetch_max(active, Ordering::AcqRel);
         let result = tokio::task::spawn_blocking(move || {
+            let started = Instant::now();
             let output = work();
+            metrics.record_verify_duration(started.elapsed());
+            metrics.active.fetch_sub(1, Ordering::AcqRel);
             drop(running);
             drop(admitted);
             output
@@ -391,12 +629,22 @@ impl ProofVerifier {
         signature: Vec<u8>,
         deadline: std::time::Duration,
     ) -> Result<Result<(), shaman_relay_protocol::v2::ProofError>, VerificationBusy> {
-        self.run_bounded(deadline, move || {
-            shaman_relay_protocol::v2::verify_proof_for_identity(
-                version, &relay, &identity, &nonce, &signature,
-            )
-        })
-        .await
+        let outcome = self
+            .run_bounded(deadline, move || {
+                shaman_relay_protocol::v2::verify_proof_for_identity(
+                    version, &relay, &identity, &nonce, &signature,
+                )
+            })
+            .await?;
+        match &outcome {
+            Ok(()) => {
+                self.metrics.succeeded.fetch_add(1, Ordering::AcqRel);
+            }
+            Err(_) => {
+                self.metrics.invalid_proof.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        Ok(outcome)
     }
 }
 

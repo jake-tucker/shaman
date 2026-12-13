@@ -265,8 +265,12 @@ impl SessionOperations {
     async fn keep_in_view(self, remote: String, asked: Arc<Asked>) {
         let mut last_paired = None;
         let mut parking = Parking::default();
-        let mut backoff =
-            RecoveryBackoff::new(self.remote_following.retry, self.remote_following.retry);
+        let retry_initial = self.remote_following.retry;
+        let retry_max = retry_initial
+            .saturating_mul(16)
+            .min(std::time::Duration::from_secs(30))
+            .max(retry_initial);
+        let mut backoff = RecoveryBackoff::new(retry_initial, retry_max);
         loop {
             // Only what was owed through the Pairing that was followed — or,
             // where none stood, through any made before it was looked for —
@@ -282,6 +286,7 @@ impl SessionOperations {
                 // where the name is paired anew, it is followed afresh under
                 // the new one.
                 Followed::Unpaired | Followed::Repaired => {
+                    backoff.reset();
                     self.sessions
                         .remote_reports_lost(&remote, ended, SidekickOriginLoss::Unpaired);
                     self.sessions.forget_remote_reading(&remote);
@@ -299,18 +304,28 @@ impl SessionOperations {
                     if self.let_go_unless_owed(&remote) {
                         return;
                     }
-                    tokio::select! {
-                        () = tokio::time::sleep(self.remote_following.retry) => {}
-                        () = asked.reread.notified() => {}
+                    let delay = backoff.next();
+                    let bypassed = tokio::select! {
+                        biased;
+                        () = asked.reread.notified() => true,
+                        () = tokio::time::sleep(delay) => false,
+                    };
+                    if bypassed {
+                        backoff.reset();
                     }
                 }
                 Followed::Faltered => {
                     if self.let_go_unless_owed(&remote) {
                         return;
                     }
-                    tokio::select! {
-                        () = tokio::time::sleep(self.remote_following.retry) => {}
-                        () = asked.reread.notified() => {}
+                    let delay = backoff.next();
+                    let bypassed = tokio::select! {
+                        biased;
+                        () = asked.reread.notified() => true,
+                        () = tokio::time::sleep(delay) => false,
+                    };
+                    if bypassed {
+                        backoff.reset();
                     }
                 }
                 // Nothing is asked of it until it says this Server may, and

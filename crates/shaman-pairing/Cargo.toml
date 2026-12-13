@@ -77,3 +77,4 @@ shaman-identity = { path = "../shaman-identity", features = ["test-support"] }
 shaman-relay = { path = "../shaman-relay" }
 shaman-tls = { path = "../shaman-tls", features = ["test-support"] }
 tempfile = "3.21.0"
+tokio = { version = "1.47.1", features = ["test-util"] }

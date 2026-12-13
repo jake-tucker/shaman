@@ -60,6 +60,7 @@ pub mod compression;
 pub mod invite_v2;
 mod peer_name;
 pub mod pq;
+pub mod reconnect;
 mod redeemer;
 pub mod relay;
 pub mod signer;
@@ -73,6 +74,10 @@ pub use client::{
     PairingHttpClient, SOCKET_KEEPALIVE, SOCKET_KEEPALIVE_PROBES, StrongClient, WayAttempt,
 };
 pub use peer_name::{MAX_PEER_NAME_CHARS, PeerNameRefusal, shown_peer_name};
+pub use reconnect::{
+    JitteredBackoff, ReconnectFailure, ReconnectMetricsSnapshot, ReconnectTrigger,
+    RelayRecoveryBackoff, RemoteReconnectCoordinator,
+};
 pub use redeemer::{
     AWAITED_AT_ONCE, Carried, ConnectionsChecked, REMOTES_FILE, Redeemer, RedeemerHooks,
     RedeemerTimings, Redemption, StoredMadeOffer, StoredRemote, WayStanding,

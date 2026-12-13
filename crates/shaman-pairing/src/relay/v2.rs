@@ -18,7 +18,10 @@
 //!   without classical downgrade if a proxy or TLS terminator fails handshake.
 
 use std::{
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -49,12 +52,17 @@ pub use super::{
     carried::{CarriedStream, Stop},
     dial::{DialFailure, Ending, Unsaid},
 };
-#[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
-use crate::SOCKET_USER_TIMEOUT;
 use crate::{
     SOCKET_KEEPALIVE, SOCKET_KEEPALIVE_PROBES, canonical_relay,
+    pq::{BoundedArrivalInbox, RELAY_TAKE_UPS_AT_ONCE, SERVING_HANDSHAKE_TIMEOUT},
+    reconnect::{JitteredBackoff, RelayRecoveryBackoff},
     shown_text::{shown, unseen},
 };
+use shaman_identity::SignCancelToken;
+use tokio::task::{JoinHandle, JoinSet};
+
+#[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+use crate::SOCKET_USER_TIMEOUT;
 
 const MAX_USERNAME_CHARS: usize = 254;
 const MAX_PROVIDER_CHARS: usize = 64;
@@ -224,15 +232,30 @@ impl PqDialer {
         let unanswered = || DialFailure::Unreachable("the relay did not answer in time".to_owned());
         let unusable =
             || DialFailure::Refused("the server could not use its identity key".to_owned());
+        let step_budget = |deadline: Option<Instant>| -> Result<Duration, DialFailure> {
+            if sign_context.cancel.is_cancelled() {
+                return Err(unanswered());
+            }
+            match deadline {
+                Some(dl) => {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        Err(unanswered())
+                    } else {
+                        Ok(answer_timeout.min(rem))
+                    }
+                }
+                None => Ok(answer_timeout),
+            }
+        };
 
         let fingerprint = signer.fingerprint();
         let canonical_identity = signer.identity().as_bytes().to_vec();
-        let mut conversation = tokio::time::timeout(
-            answer_timeout,
-            self.websocket(address, &fingerprint, answer_timeout),
-        )
-        .await
-        .map_err(|_| unanswered())??;
+        let ws_budget = step_budget(sign_context.enclosing_deadline)?;
+        let mut conversation =
+            tokio::time::timeout(ws_budget, self.websocket(address, &fingerprint, ws_budget))
+                .await
+                .map_err(|_| unanswered())??;
 
         conversation
             .say(&ServerMessage::Hello {
@@ -242,7 +265,9 @@ impl PqDialer {
             .await
             .map_err(|_| unanswered())?;
 
-        let (version, nonce) = match tokio::time::timeout(answer_timeout, conversation.hear()).await
+        let challenge_budget = step_budget(sign_context.enclosing_deadline)?;
+        let (version, nonce) = match tokio::time::timeout(challenge_budget, conversation.hear())
+            .await
         {
             Ok(Some(RelayMessage::Challenge {
                 version,
@@ -296,7 +321,8 @@ impl PqDialer {
             Ok(None) | Err(_) => return Err(unanswered()),
         };
 
-        let sign_deadline = Instant::now().checked_add(answer_timeout).map_or(
+        let sign_budget = step_budget(sign_context.enclosing_deadline)?;
+        let sign_deadline = Instant::now().checked_add(sign_budget).map_or(
             sign_context.enclosing_deadline,
             |deadline| {
                 Some(match sign_context.enclosing_deadline {
@@ -308,12 +334,12 @@ impl PqDialer {
         let effective_ctx = SignContext {
             origin: sign_context.origin,
             enclosing_deadline: sign_deadline,
-            cancel: sign_context.cancel,
+            cancel: sign_context.cancel.clone(),
         };
         let pending =
             v2::submit_proof_with_context(signer, version, address, &nonce, &effective_ctx)
                 .map_err(|_| unusable())?;
-        let signature = tokio::time::timeout(answer_timeout, pending)
+        let signature = tokio::time::timeout(sign_budget, pending)
             .await
             .map_err(|_| unanswered())?
             .map_err(|_| unusable())?;
@@ -324,7 +350,8 @@ impl PqDialer {
             .await
             .map_err(|_| unanswered())?;
 
-        match tokio::time::timeout(answer_timeout, conversation.hear()).await {
+        let proven_budget = step_budget(sign_context.enclosing_deadline)?;
+        match tokio::time::timeout(proven_budget, conversation.hear()).await {
             Ok(Some(RelayMessage::Proven { login })) => Ok((conversation, login)),
             Ok(Some(RelayMessage::Refused { message, .. })) => Err(DialFailure::Refused(message)),
             Ok(Some(_)) => Err(DialFailure::Refused(
@@ -458,9 +485,17 @@ impl PqDialer {
             origin: SignOrigin::Inbound,
             ..sign_context
         };
+        let enclosing_deadline = inbound_ctx.enclosing_deadline;
+        let cancel = inbound_ctx.cancel.clone();
         let (mut conversation, _) = self
             .open_with_context(address, signer, answer_timeout, inbound_ctx)
             .await?;
+        if cancel.is_cancelled() {
+            conversation.close().await;
+            return Err(DialFailure::Unreachable(
+                "the join acceptance was cancelled".to_owned(),
+            ));
+        }
         if conversation
             .say(&ServerMessage::Accept { join: Bytes(join) })
             .await
@@ -470,7 +505,20 @@ impl PqDialer {
                 "the relay did not answer in time".to_owned(),
             ));
         }
-        match tokio::time::timeout(answer_timeout, conversation.hear()).await {
+        let join_budget = match enclosing_deadline {
+            Some(dl) => {
+                let rem = dl.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    conversation.close().await;
+                    return Err(DialFailure::Unreachable(
+                        "the relay did not answer in time".to_owned(),
+                    ));
+                }
+                answer_timeout.min(rem)
+            }
+            None => answer_timeout,
+        };
+        match tokio::time::timeout(join_budget, conversation.hear()).await {
             Ok(Some(RelayMessage::Joined)) => Ok(conversation.carried(stop)),
             Ok(Some(RelayMessage::Refused { message, .. })) => {
                 conversation.close().await;
@@ -563,6 +611,246 @@ impl PqDialer {
             socket: WebSocketStream::from_raw_socket(upgraded, Role::Client, Some(limits)).await,
             send_timeout,
         })
+    }
+}
+
+/// Timings and concurrency limits for a staged `unstable-2` relay waiting
+/// connection ([`PqRelayPresence`]).
+#[derive(Clone, Debug)]
+pub struct PqRelayPresenceConfig {
+    pub answer_timeout: Duration,
+    /// Enclosing deadline covering BOTH carried opening (`accept_with_context`)
+    /// and the inner PQ mTLS handshake on the serving acceptor (10 s default).
+    pub handshake_timeout: Duration,
+    pub retry_initial: Duration,
+    pub retry_max: Duration,
+    pub max_take_ups_at_once: usize,
+    pub jitter_seed: Option<u64>,
+}
+
+impl Default for PqRelayPresenceConfig {
+    fn default() -> Self {
+        Self {
+            answer_timeout: Duration::from_secs(10),
+            handshake_timeout: SERVING_HANDSHAKE_TIMEOUT,
+            retry_initial: Duration::from_secs(1),
+            retry_max: Duration::from_secs(30),
+            max_take_ups_at_once: RELAY_TAKE_UPS_AT_ONCE,
+            jitter_seed: None,
+        }
+    }
+}
+
+/// Secret-free counters for [`PqRelayPresence`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PqRelayPresenceMetrics {
+    pub connect_attempts: u64,
+    pub waiting_established: u64,
+    pub reaches_received: u64,
+    pub take_ups_shed: u64,
+    pub take_ups_handed_off: u64,
+    pub take_ups_failed: u64,
+    pub backoff_waits: u64,
+    pub explicit_retry_bypasses: u64,
+}
+
+#[derive(Default)]
+struct AtomicPresenceMetrics {
+    connect_attempts: AtomicU64,
+    waiting_established: AtomicU64,
+    reaches_received: AtomicU64,
+    take_ups_shed: AtomicU64,
+    take_ups_handed_off: AtomicU64,
+    take_ups_failed: AtomicU64,
+}
+
+/// Staged `unstable-2` serving presence loop at one relay:
+/// - Maintains its own waiting connection under [`SignOrigin::Local`] with
+///   jittered exponential backoff and explicit user-retry bypass.
+/// - Takes up each `RelayMessage::Reach { join }` up to `max_take_ups_at_once`
+///   (`16` default), ALWAYS attributing the outgoing join-accept WebSocket
+///   proof to [`SignOrigin::Inbound`] and propagating the 10-second enclosing
+///   deadline started at carried opening into the serving endpoint's shared
+///   [`BoundedArrivalInbox`].
+pub struct PqRelayPresence {
+    recovery: Arc<RelayRecoveryBackoff>,
+    cancel: SignCancelToken,
+    metrics: Arc<AtomicPresenceMetrics>,
+    waiting_rx: tokio::sync::watch::Receiver<bool>,
+    task: JoinHandle<()>,
+}
+
+impl PqRelayPresence {
+    /// Starts keeping a waiting connection to `address` for `signer`, handing
+    /// accepted carried joins into `carried_inbox`.
+    pub fn start(
+        dialer: PqDialer,
+        address: String,
+        signer: IdentitySigner,
+        carried_inbox: BoundedArrivalInbox,
+        stop: Arc<Stop>,
+        config: PqRelayPresenceConfig,
+    ) -> Self {
+        let backoff = match config.jitter_seed {
+            Some(seed) => JitteredBackoff::with_seed(config.retry_initial, config.retry_max, seed),
+            None => JitteredBackoff::new(config.retry_initial, config.retry_max),
+        };
+        let recovery = Arc::new(RelayRecoveryBackoff::with_backoff(backoff));
+        let cancel = SignCancelToken::new();
+        let metrics = Arc::new(AtomicPresenceMetrics::default());
+        let (waiting_tx, waiting_rx) = tokio::sync::watch::channel(false);
+
+        let recovery_task = Arc::clone(&recovery);
+        let cancel_task = cancel.clone();
+        let metrics_task = Arc::clone(&metrics);
+        let task = tokio::spawn(async move {
+            loop {
+                if cancel_task.is_cancelled() {
+                    break;
+                }
+                metrics_task.connect_attempts.fetch_add(1, Ordering::AcqRel);
+                let local_ctx = SignContext::local().with_cancel(cancel_task.clone());
+                let opened = dialer
+                    .open_with_context(&address, &signer, config.answer_timeout, local_ctx)
+                    .await;
+                if let Ok((mut conversation, Some(_account))) = opened {
+                    if conversation.say(&ServerMessage::Wait).await.is_ok()
+                        && matches!(
+                            tokio::time::timeout(config.answer_timeout, conversation.hear()).await,
+                            Ok(Some(RelayMessage::Waiting))
+                        )
+                    {
+                        recovery_task.reset();
+                        metrics_task
+                            .waiting_established
+                            .fetch_add(1, Ordering::AcqRel);
+                        let _ = waiting_tx.send(true);
+
+                        let mut take_ups = JoinSet::new();
+                        while !cancel_task.is_cancelled() {
+                            match conversation.hear().await {
+                                Some(RelayMessage::Reach { join }) => {
+                                    metrics_task.reaches_received.fetch_add(1, Ordering::AcqRel);
+                                    while take_ups.try_join_next().is_some() {}
+                                    if take_ups.len() >= config.max_take_ups_at_once {
+                                        metrics_task.take_ups_shed.fetch_add(1, Ordering::AcqRel);
+                                        continue;
+                                    }
+                                    let d = dialer.clone();
+                                    let addr = address.clone();
+                                    let s = signer.clone();
+                                    let inbox = carried_inbox.clone();
+                                    let stop_c = Arc::clone(&stop);
+                                    let m = Arc::clone(&metrics_task);
+                                    let answer_timeout = config.answer_timeout;
+                                    let handshake_timeout = config.handshake_timeout;
+                                    let join_cancel = cancel_task.clone();
+                                    take_ups.spawn(async move {
+                                        let opened_at = Instant::now();
+                                        let enclosing_deadline = opened_at + handshake_timeout;
+                                        // Relay-requested join take-up ALWAYS counts as Inbound,
+                                        // even for the outgoing WebSocket proof!
+                                        let ctx = SignContext::inbound()
+                                            .with_enclosing_deadline(enclosing_deadline)
+                                            .with_cancel(join_cancel);
+                                        match d
+                                            .accept_with_context(
+                                                &addr,
+                                                &s,
+                                                join.0,
+                                                answer_timeout,
+                                                stop_c,
+                                                ctx,
+                                            )
+                                            .await
+                                        {
+                                            Ok(carried) => {
+                                                let opening = opened_at.elapsed();
+                                                if inbox
+                                                    .try_submit(
+                                                        carried,
+                                                        Some(enclosing_deadline),
+                                                        Some(opening),
+                                                    )
+                                                    .is_ok()
+                                                {
+                                                    m.take_ups_handed_off
+                                                        .fetch_add(1, Ordering::AcqRel);
+                                                } else {
+                                                    m.take_ups_shed.fetch_add(1, Ordering::AcqRel);
+                                                }
+                                            }
+                                            Err(_) => {
+                                                m.take_ups_failed.fetch_add(1, Ordering::AcqRel);
+                                            }
+                                        }
+                                    });
+                                }
+                                Some(RelayMessage::Refused { .. }) | None => break,
+                                Some(_) => {}
+                            }
+                        }
+                        let _ = waiting_tx.send(false);
+                        take_ups.abort_all();
+                        conversation.close().await;
+                    } else {
+                        conversation.close().await;
+                    }
+                }
+                if cancel_task.is_cancelled() {
+                    break;
+                }
+                recovery_task.wait_next().await;
+            }
+            let _ = waiting_tx.send(false);
+        });
+
+        Self {
+            recovery,
+            cancel,
+            metrics,
+            waiting_rx,
+            task,
+        }
+    }
+
+    /// Explicitly retries connecting to the relay immediately, bypassing any
+    /// active jittered exponential backoff wait.
+    pub fn retry_now(&self) {
+        self.recovery.retry_now();
+    }
+
+    /// Waits until the presence connection is actively in `Waiting` state.
+    pub async fn wait_until_waiting(&mut self) -> bool {
+        if *self.waiting_rx.borrow() {
+            return true;
+        }
+        self.waiting_rx.wait_for(|waiting| *waiting).await.is_ok()
+    }
+
+    /// Whether the presence connection is currently waiting at the relay.
+    pub fn is_waiting(&self) -> bool {
+        *self.waiting_rx.borrow()
+    }
+
+    /// Returns secret-free counters for this relay presence loop.
+    pub fn metrics(&self) -> PqRelayPresenceMetrics {
+        PqRelayPresenceMetrics {
+            connect_attempts: self.metrics.connect_attempts.load(Ordering::Acquire),
+            waiting_established: self.metrics.waiting_established.load(Ordering::Acquire),
+            reaches_received: self.metrics.reaches_received.load(Ordering::Acquire),
+            take_ups_shed: self.metrics.take_ups_shed.load(Ordering::Acquire),
+            take_ups_handed_off: self.metrics.take_ups_handed_off.load(Ordering::Acquire),
+            take_ups_failed: self.metrics.take_ups_failed.load(Ordering::Acquire),
+            backoff_waits: self.recovery.waits(),
+            explicit_retry_bypasses: self.recovery.bypasses(),
+        }
+    }
+
+    /// Stops the presence loop and cancels any in-flight join take-ups.
+    pub fn shutdown(self) {
+        self.cancel.cancel();
+        self.task.abort();
     }
 }
 

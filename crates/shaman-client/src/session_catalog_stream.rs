@@ -1068,8 +1068,12 @@ mod tests {
         };
 
         assert!(
-            matches!(next().await, Some(SessionCatalogEvent::Recovering(status)) if status.retry_in == hour),
-            "the first try fails, and the next is an hour off"
+            matches!(
+                next().await,
+                Some(SessionCatalogEvent::Recovering(status))
+                    if status.retry_in >= hour / 2 && status.retry_in <= hour
+            ),
+            "the first try fails, and the next is jittered within [hour/2, hour]"
         );
         transport.say_try_now();
 
@@ -1203,7 +1207,11 @@ mod tests {
         let begun = tokio::time::Instant::now();
         transport.say_allowed();
         until_waiting(2).await;
-        assert!(begun.elapsed() >= hour, "{:?}", begun.elapsed());
+        assert!(
+            begun.elapsed() >= hour / 2 && begun.elapsed() <= hour + Duration::from_secs(1),
+            "{:?}",
+            begun.elapsed()
+        );
         assert_eq!(transport.asked(), 2);
         transport.say_allowed();
 

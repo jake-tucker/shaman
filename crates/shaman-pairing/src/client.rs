@@ -369,6 +369,13 @@ pub struct PairingHttpClient {
     pub dialer: WayDialer,
     /// The connection each way asked by so far is asked over.
     pub over_ways: StdMutex<HashMap<Way, Arc<SharedConnection>>>,
+    /// Single in-flight way-race dial coalesced across concurrent callers for
+    /// this remote, preserving the direct/WSL head start racing relay ways.
+    pub in_flight_dial: Arc<StdMutex<Option<InFlightRemoteDial>>>,
+    /// Monotonic identifier for remote-wide coalesced dials.
+    pub remote_dials_started: AtomicU64,
+    /// How many concurrent callers coalesced onto an in-flight remote dial.
+    pub remote_dials_coalesced: AtomicU64,
     pub server_key_rejections: Arc<AtomicU64>,
     /// Lets go, as the client goes, of every connection still being made for
     /// it, so none is made, and no join asked at a Relay, once nothing is
@@ -388,6 +395,47 @@ pub struct PairingHttpClient {
     /// Which of the Pairings made since this Server started the client was
     /// made for, as [`super::StoredRemote`]'s generation says.
     pub generation: u64,
+}
+
+/// Outcome of one coalesced remote-wide way-race dial.
+#[derive(Clone)]
+pub struct RemoteDialOutcome {
+    pub winner: Option<(Way, Carrier)>,
+    pub failed: Vec<Way>,
+    pub refused: Option<RelayRefusal>,
+}
+
+/// A remote-wide way-race dial shared across concurrent callers asking for the
+/// same remote.
+pub struct InFlightRemoteDial {
+    pub id: u64,
+    pub ways: Vec<Way>,
+    pub outcome: Shared<BoxFuture<'static, RemoteDialOutcome>>,
+    pub waiting: Weak<watch::Sender<()>>,
+    pub abort: tokio::task::AbortHandle,
+}
+
+struct WaitingOnRemoteDial {
+    in_flight: Arc<StdMutex<Option<InFlightRemoteDial>>>,
+    id: u64,
+    waiting: Option<Arc<watch::Sender<()>>>,
+}
+
+impl Drop for WaitingOnRemoteDial {
+    fn drop(&mut self) {
+        drop(self.waiting.take());
+        let mut current = self
+            .in_flight
+            .lock()
+            .expect("in-flight remote dial lock is not poisoned");
+        if current
+            .as_ref()
+            .is_some_and(|flight| flight.id == self.id && flight.waiting.strong_count() == 0)
+            && let Some(flight) = current.take()
+        {
+            flight.abort.abort();
+        }
+    }
 }
 
 /// Whether what a Serving Server tells its Peer is followed through a client.
@@ -475,6 +523,18 @@ impl PairingHttpClient {
                 return Some((way.clone(), standing));
             }
         }
+        if asked.failed.is_empty() {
+            let (id, outcome, waiting) = self.coalesced_remote_dial(ways, &direct, &relayed);
+            let _guard = WaitingOnRemoteDial {
+                in_flight: Arc::clone(&self.in_flight_dial),
+                id,
+                waiting: Some(waiting),
+            };
+            let result = outcome.await;
+            asked.failed.extend(result.failed);
+            asked.refused_also(result.refused);
+            return result.winner;
+        }
         let (mut direct_failed, mut relayed_failed) = (Vec::new(), Vec::new());
         let dialling = async {
             for way in &direct {
@@ -503,6 +563,126 @@ impl PairingHttpClient {
             asked.refused_also(refused);
         }
         carrier
+    }
+
+    /// Joins an already-running remote-wide way-race dial for `ways`, or starts
+    /// one preserving the direct/WSL head start racing relay ways.
+    fn coalesced_remote_dial(
+        &self,
+        ways: &[Way],
+        direct: &[Way],
+        relayed: &[Way],
+    ) -> (
+        u64,
+        Shared<BoxFuture<'static, RemoteDialOutcome>>,
+        Arc<watch::Sender<()>>,
+    ) {
+        let mut current = self
+            .in_flight_dial
+            .lock()
+            .expect("in-flight remote dial lock is not poisoned");
+        if let Some(flight) = current.as_ref()
+            && flight.ways == ways
+            && let Some(waiting) = flight.waiting.upgrade()
+        {
+            self.remote_dials_coalesced.fetch_add(1, Ordering::AcqRel);
+            return (flight.id, flight.outcome.clone(), waiting);
+        }
+        let id = self.remote_dials_started.fetch_add(1, Ordering::AcqRel) + 1;
+        let direct_conns: Vec<(Way, Arc<SharedConnection>)> = direct
+            .iter()
+            .map(|way| (way.clone(), self.over(way)))
+            .collect();
+        let relayed_conns: Vec<(Way, Arc<SharedConnection>)> = relayed
+            .iter()
+            .map(|way| (way.clone(), self.over(way)))
+            .collect();
+        let head_start = self.dialer.direct_head_start;
+        let waiting = Arc::new(watch::Sender::new(()));
+        let mut interest = waiting.subscribe();
+        let in_flight = Arc::clone(&self.in_flight_dial);
+        let task = tokio::spawn(async move {
+            let mut direct_failed = Vec::new();
+            let mut relayed_failed = Vec::new();
+            let racing = async {
+                let dialling = async {
+                    for (way, conn) in &direct_conns {
+                        match conn.carrier().await {
+                            Ok(carrier) => return Some((way.clone(), carrier)),
+                            Err(_) => direct_failed.push(way.clone()),
+                        }
+                    }
+                    None
+                };
+                let joining = async {
+                    for (way, conn) in &relayed_conns {
+                        match conn.carrier().await {
+                            Ok(carrier) => return Some((way.clone(), carrier)),
+                            Err(error) => {
+                                relayed_failed
+                                    .push((way.clone(), relay_refusal(error.as_ref()).cloned()));
+                            }
+                        }
+                    }
+                    None
+                };
+                race(dialling, joining, head_start).await
+            };
+            let winner = tokio::select! {
+                biased;
+                () = async { while interest.changed().await.is_ok() {} } => None,
+                winner = racing => winner,
+            };
+            let mut failed = direct_failed;
+            let mut merged_refusal = Asked::default();
+            for (way, refused) in relayed_failed {
+                failed.push(way);
+                merged_refusal.refused_also(refused);
+            }
+            {
+                let mut slot = in_flight
+                    .lock()
+                    .expect("in-flight remote dial lock is not poisoned");
+                if slot.as_ref().is_some_and(|flight| flight.id == id) {
+                    *slot = None;
+                }
+            }
+            RemoteDialOutcome {
+                winner,
+                failed,
+                refused: merged_refusal.refused,
+            }
+        });
+        let abort = task.abort_handle();
+        let outcome: Shared<BoxFuture<'static, RemoteDialOutcome>> = async move {
+            task.await.unwrap_or(RemoteDialOutcome {
+                winner: None,
+                failed: Vec::new(),
+                refused: None,
+            })
+        }
+        .boxed()
+        .shared();
+        *current = Some(InFlightRemoteDial {
+            id,
+            ways: ways.to_vec(),
+            outcome: outcome.clone(),
+            waiting: Arc::downgrade(&waiting),
+            abort,
+        });
+        (id, outcome, waiting)
+    }
+
+    /// Abandons any currently in-flight coalesced remote dial (e.g. during an
+    /// explicit foreground/network check).
+    pub fn abandon_in_flight_dial(&self) {
+        let mut current = self
+            .in_flight_dial
+            .lock()
+            .expect("in-flight remote dial lock is not poisoned");
+        if let Some(flight) = current.take() {
+            flight.abort.abort();
+        }
     }
 
     /// Tries the direct ways `direct` again in the background, one after
@@ -1328,6 +1508,9 @@ impl PairingHttpClient {
             tls: tls.tls,
             dialer,
             over_ways: StdMutex::default(),
+            in_flight_dial: Arc::default(),
+            remote_dials_started: AtomicU64::default(),
+            remote_dials_coalesced: AtomicU64::default(),
             server_key_rejections: tls.server_key_rejections,
             interest: watch::Sender::new(()),
             direct_retry: Arc::default(),
@@ -2441,6 +2624,86 @@ mod tests {
             0,
             "Relay must not be dialled when Way::Wsl answers within direct head start"
         );
+        server_task.abort();
+    }
+
+    /// Concurrent callers asking for the same Remote coalesce onto one single
+    /// remote-wide way-race dial without duplicating direct or relay dials.
+    #[tokio::test]
+    async fn concurrent_callers_for_same_remote_coalesce_preserving_way_race() {
+        let identity = IdentityMaterial::fresh();
+        let bus = crate::wsl::testing::VirtualWslBus::new(crate::VmId(uuid::Uuid::new_v4()));
+        let wsl_port = 0x5348_00A1;
+        let wsl_listener = bus.wsl_transport().bind(None, wsl_port).unwrap();
+        let tls = standing_in(&identity);
+        let server_accepts = Arc::new(AtomicU64::new(0));
+        let accepts_c = Arc::clone(&server_accepts);
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok(stream) = wsl_listener.accept().await else {
+                    break;
+                };
+                accepts_c.fetch_add(1, Ordering::AcqRel);
+                let tls = tls.clone();
+                tokio::spawn(async move {
+                    let Ok(tls_stream) = tls.accept(stream).await else {
+                        return;
+                    };
+                    let service = hyper::service::service_fn(|_req| async {
+                        Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                            http_body_util::Full::new(Bytes::from_static(b"ok")),
+                        ))
+                    });
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(tls_stream), service)
+                        .await;
+                });
+            }
+        });
+
+        let relays = Arc::new(CountingRelays::default());
+        let given = GivenRelays::default();
+        let _ = given.set(relays.clone());
+        let dialer = WayDialer {
+            proxies: DirectProxies::given("", ""),
+            relays: given,
+            wsl: bus.windows_transport(),
+            server: identity.public_key().into(),
+            handshake_timeout: tokio::time::Duration::from_secs(5),
+            direct_head_start: tokio::time::Duration::from_secs(5),
+            direct_retry_interval: tokio::time::Duration::from_secs(5),
+            keepalive: TEST_KEEPALIVE,
+        };
+        let client =
+            Arc::new(paired_http_client(identity.public_key(), &identity, None, dialer).unwrap());
+        let ways = vec![
+            Way::Wsl { port: wsl_port },
+            Way::Relay("https://relay.invalid".to_owned()),
+        ];
+
+        let mut tasks = Vec::new();
+        for _ in 0..6 {
+            let c = Arc::clone(&client);
+            let w = ways.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut asked = Asked::default();
+                c.carrier(&w, &mut asked).await.is_some()
+            }));
+        }
+        for res in futures_util::future::join_all(tasks).await {
+            assert!(res.unwrap(), "every coalesced caller gets a usable carrier");
+        }
+        assert_eq!(
+            client.remote_dials_started.load(Ordering::Acquire),
+            1,
+            "6 concurrent callers for the same remote launch exactly 1 remote way race"
+        );
+        assert!(
+            client.remote_dials_coalesced.load(Ordering::Acquire) >= 1,
+            "concurrent callers coalesced onto the in-flight remote dial"
+        );
+        assert_eq!(server_accepts.load(Ordering::Acquire), 1);
+        assert_eq!(relays.asked.load(Ordering::Acquire), 0);
         server_task.abort();
     }
 }

@@ -11,7 +11,11 @@
 //! - Routes joins, listings, waiting state, idle caps, and removals by full
 //!   32-byte fingerprint pins.
 
-use std::{future::Future, net::IpAddr, sync::Arc};
+use std::{
+    future::Future,
+    net::IpAddr,
+    sync::{Arc, atomic::Ordering},
+};
 
 use axum::extract::ws::WebSocket;
 use shaman_relay_protocol::{
@@ -520,6 +524,10 @@ async fn join_v2(
         }
         Err(_) => {
             drop(reserved);
+            relay
+                .workload
+                .joins_timed_out
+                .fetch_add(1, Ordering::AcqRel);
             return channel
                 .send_v2(&not_waiting(
                     "the server named did not take the join up in time",
@@ -540,10 +548,16 @@ async fn join_v2(
         .connection_log
         .begin(room, parties, channel.address(), serving.address());
     channel.send_v2(&RelayMessage::Joined).await?;
+    relay
+        .workload
+        .joins_succeeded
+        .fetch_add(1, Ordering::AcqRel);
+    let _active_join = relay.workload.begin_join();
     let cut = async {
         held.cut().await;
     };
     carry(channel, serving, relay.send_timeout, entry, cut).await;
+    drop(_active_join);
     drop(place);
     Ok(true)
 }
@@ -557,6 +571,10 @@ fn ask_v2(
 ) -> Result<(Asking<Accepted>, Reserved), RelayMessage> {
     let not_waiting = |message| refused_v2(Refusal::NotWaiting, message);
     let Some(place) = relay.joined.take(standing, account) else {
+        relay
+            .workload
+            .joins_account_capped
+            .fetch_add(1, Ordering::AcqRel);
         return Err(joins_capped_v2(relay.joined.limit()));
     };
     let Some(room) = relay.connection_log.room() else {
@@ -571,9 +589,17 @@ fn ask_v2(
         .ask(server_fp.as_bytes(), caller_fp.as_bytes(), account)
         .map_err(|not_asked| match not_asked {
             NotAsked::NotWaiting => {
+                relay
+                    .workload
+                    .joins_not_waiting
+                    .fetch_add(1, Ordering::AcqRel);
                 not_waiting("the server named is not waiting to be reached at this relay")
             }
             NotAsked::Busy => {
+                relay
+                    .workload
+                    .joins_busy_destination
+                    .fetch_add(1, Ordering::AcqRel);
                 not_waiting("the server named has as many joins asked of it as it may; ask again")
             }
         })?;

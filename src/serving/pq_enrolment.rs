@@ -30,28 +30,26 @@ use hyper_util::{
 };
 use shaman_identity::{
     CanonicalIdentity, Fingerprint, IdentityAlgorithm, IdentitySigner, IdentityStrategy,
-    SignContext,
 };
 use shaman_pairing::{
     Behind, ByteStream, EnrollmentPhase, EnrollmentResponse, MULTIPLEXED, PAIRING_WITHDRAWAL_PATH,
-    PairingFailure, PairingHealth, PairingProtocol,
+    PairingFailure, PairingHealth, PairingProtocol, WslListener,
     invite_v2::{
         InviteDecodeError, InviteErrorKind, InviteToken, InviteV2, encode_invite_v2,
         parse_user_invite_v2,
     },
     pq::{
-        AuthenticatedPeerConnection, ClientEligibility, ENROLL_PATH, EnrollmentRequestV2,
-        PqClientVerifier, PqRemoteStore, pq_server_config, pq_tls_accept_with_context,
+        ArrivalKind, AuthenticatedPeerConnection, BoundedArrivalInbox, ClientEligibility,
+        CountingStream, ENROLL_PATH, EnrollmentRequestV2, EstablishedGuard, PqClientVerifier,
+        PqRemoteStore, PqServingMultiplexer, ServingAdmissionConfig, ServingHandshakeAdmission,
+        pq_server_config,
     },
 };
 use tokio::{net::TcpListener, task::JoinHandle};
 use tokio_rustls::TlsAcceptor;
 use uuid::Uuid;
 
-use super::{
-    ArrivedFrom, ConnectionRevocation, RevocableConnections, RevocableTlsStream, failure_response,
-    peer_name,
-};
+use super::{ConnectionRevocation, RevocableConnections, failure_response, peer_name};
 use crate::protocol::{
     InvitePreview, InviteText, PeerGrant, SessionErrorCode, SessionTimestamp, Way,
 };
@@ -847,11 +845,76 @@ impl PqServingCore {
 }
 
 /// Direct fresh-mTLS 1.3 + HTTP/2 Serving test harness exercising the full
-/// staged PQ stack (`PqServingCore` + `pq_server_config` + `axum` routes).
+/// Revocable established PQ mTLS stream that releases its serving handshake
+/// admission slot upon establishment and drops its [`EstablishedGuard`] when
+/// the HTTP/2 session ends.
+struct RevocablePqStream {
+    stream: tokio_rustls::server::TlsStream<CountingStream<Box<dyn ByteStream>>>,
+    connection_revocation: Arc<ConnectionRevocation>,
+    _established: EstablishedGuard,
+}
+
+impl tokio::io::AsyncRead for RevocablePqStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.connection_revocation.poll(cx) {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "Pairing connection was revoked",
+            )));
+        }
+        std::pin::Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for RevocablePqStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.connection_revocation.poll(cx) {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "Pairing connection was revoked",
+            )));
+        }
+        std::pin::Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.connection_revocation.poll(cx) {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "Pairing connection was revoked",
+            )));
+        }
+        std::pin::Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+/// staged PQ stack (`PqServingCore` + `pq_server_config` + shared
+/// `ServingHandshakeAdmission` + `axum` routes).
 pub(crate) struct PqDirectServer {
     addr: SocketAddr,
     core: PqServingCore,
     verifier: Arc<PqClientVerifier>,
+    admission: ServingHandshakeAdmission,
+    carried_inbox: BoundedArrivalInbox,
+    quic_inbox: BoundedArrivalInbox,
     task: JoinHandle<()>,
 }
 
@@ -865,20 +928,46 @@ impl PqDirectServer {
     }
 
     pub(crate) async fn start_with_core(core: PqServingCore) -> Result<Self> {
-        let server_tls = pq_server_config(
+        Self::start_with_admission(core, ServingAdmissionConfig::default(), None).await
+    }
+
+    pub(crate) async fn start_with_admission(
+        core: PqServingCore,
+        admission_config: ServingAdmissionConfig,
+        wsl_listener: Option<Box<dyn WslListener>>,
+    ) -> Result<Self> {
+        let direct_tls = pq_server_config(
             core.signer(),
             core.eligibility(),
             vec![MULTIPLEXED.to_vec()],
             false,
         )
         .context("build PQ direct Serving TLS config")?;
-        let verifier = server_tls.verifier.clone();
-        let acceptor = TlsAcceptor::from(server_tls.config);
+        let carried_tls = pq_server_config(
+            core.signer(),
+            core.eligibility(),
+            vec![MULTIPLEXED.to_vec()],
+            true,
+        )
+        .context("build PQ carried Serving TLS config")?;
+        let verifier = direct_tls.verifier.clone();
+        let direct_acceptor = TlsAcceptor::from(direct_tls.config);
+        let carried_acceptor = TlsAcceptor::from(carried_tls.config);
 
         let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .await
             .context("bind PQ direct test listener")?;
         let addr = listener.local_addr().context("read bound local addr")?;
+
+        let admission = ServingHandshakeAdmission::new(admission_config);
+        let mut multiplexer =
+            PqServingMultiplexer::start(admission.clone(), direct_acceptor, carried_acceptor, 128);
+        multiplexer.attach_tcp_listener(listener, None);
+        if let Some(wsl) = wsl_listener {
+            multiplexer.attach_wsl_listener(wsl, None);
+        }
+        let carried_inbox = multiplexer.carried_inbox();
+        let quic_inbox = multiplexer.quic_inbox();
 
         let router = Router::new()
             .route(ENROLL_PATH, post(pq_enroll_handler))
@@ -888,32 +977,18 @@ impl PqDirectServer {
 
         let serve_core = core.clone();
         let task = tokio::spawn(async move {
-            while let Ok((tcp, peer_addr)) = listener.accept().await {
-                let acceptor = acceptor.clone();
+            while let Some(established) = multiplexer.next_established().await {
                 let router = router.clone();
                 let core = serve_core.clone();
                 tokio::spawn(async move {
-                    let Ok(tls_stream) = pq_tls_accept_with_context(
-                        &acceptor,
-                        Box::new(tcp) as Box<dyn ByteStream>,
-                        SignContext::inbound().with_budget(Duration::from_secs(10)),
-                    )
-                    .await
-                    else {
-                        return;
-                    };
-                    let Ok(conn) = AuthenticatedPeerConnection::from_server_connection(
-                        tls_stream.get_ref().1,
-                        false,
-                    ) else {
-                        return;
-                    };
+                    let conn = established.authenticated;
                     let connection_revocation = core.connections.register();
                     core.bind_connection_revocation(&conn.fingerprint(), &connection_revocation);
-                    let revocable = RevocableTlsStream {
-                        stream: tls_stream,
-                        from: ArrivedFrom::Direct(peer_addr),
+                    let _kind: ArrivalKind = established.kind;
+                    let revocable = RevocablePqStream {
+                        stream: established.stream,
                         connection_revocation,
+                        _established: established._established,
                     };
                     let service =
                         TowerToHyperService::new(router.layer(axum::Extension(ConnectInfo(conn))));
@@ -921,12 +996,16 @@ impl PqDirectServer {
                     let _ = h2.serve_connection(TokioIo::new(revocable), service).await;
                 });
             }
+            multiplexer.shutdown();
         });
 
         Ok(Self {
             addr,
             core,
             verifier,
+            admission,
+            carried_inbox,
+            quic_inbox,
             task,
         })
     }
@@ -943,7 +1022,23 @@ impl PqDirectServer {
         &self.verifier
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn admission(&self) -> &ServingHandshakeAdmission {
+        &self.admission
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn carried_inbox(&self) -> BoundedArrivalInbox {
+        self.carried_inbox.clone()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn quic_inbox(&self) -> BoundedArrivalInbox {
+        self.quic_inbox.clone()
+    }
+
     pub(crate) fn shutdown(&self) {
+        self.admission.shutdown();
         self.core.connections.revoke_all();
         self.task.abort();
     }
@@ -2289,5 +2384,138 @@ mod tests {
             .expect_err("oversize invite must fail");
         assert_eq!(oversize.code, SessionErrorCode::InvalidInvite);
         assert!(oversize.message.contains("32 KiB"), "{}", oversize.message);
+    }
+
+    #[tokio::test]
+    async fn pq_direct_server_bounds_shared_handshakes_keeps_established_http2_responsive_and_recovers()
+     {
+        use shaman_pairing::pq::dial_direct_pq_tls;
+
+        let server_signer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [0x51; 32]);
+        let peer_signer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [0x52; 32]);
+        let core = PqServingCore::new(
+            server_signer.clone(),
+            "admission-host",
+            PairingProtocol::CURRENT,
+        );
+        let admission_cfg = ServingAdmissionConfig::default()
+            .with_max_handshakes(4)
+            .with_handshake_timeout(Duration::from_millis(120))
+            .with_dialled_queue_capacity(1)
+            .with_carried_queue_capacity(2);
+        let server = PqDirectServer::start_with_admission(core.clone(), admission_cfg, None)
+            .await
+            .expect("start admission-bounded PQ server");
+
+        // Enroll peer cleanly first.
+        let (invite, _encoded) = ok_or_panic(core.issue_invite(
+            vec![Way::Direct(server.addr())],
+            PeerGrantPreset::Operate.grant(),
+            DEFAULT_INVITE_TTL,
+        ));
+        let _ = ok_or_panic(
+            redeem_invite_v2_direct(
+                server.addr(),
+                &invite,
+                &peer_signer,
+                PairingProtocol::CURRENT,
+                Some("peer-box".to_owned()),
+                None,
+            )
+            .await,
+        );
+        assert_eq!(core.peers.read().unwrap().len(), 1);
+
+        // Open one persistent established HTTP/2 connection to /health BEFORE overload.
+        let (live_tls, _auth, _) = dial_direct_pq_tls(
+            server.addr(),
+            server_signer.fingerprint(),
+            &peer_signer,
+            None,
+        )
+        .await
+        .expect("open persistent PQ mTLS connection");
+        let (mut sender, h2_conn) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(live_tls))
+                .await
+                .expect("HTTP/2 handshake");
+        let h2_driver = tokio::spawn(async move {
+            let _ = h2_conn.await;
+        });
+
+        // Saturate all 4 shared handshake slots using silent Direct + Carried arrivals.
+        let mut silent = Vec::new();
+        for _ in 0..2 {
+            let tcp = tokio::net::TcpStream::connect(server.addr())
+                .await
+                .expect("silent tcp");
+            silent.push(Box::new(tcp) as Box<dyn ByteStream>);
+        }
+        let carried_inbox = server.carried_inbox();
+        for _ in 0..2 {
+            let (client_end, server_end) = tokio::io::duplex(1024);
+            let _ = carried_inbox.try_submit(server_end, None, None);
+            silent.push(Box::new(client_end));
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while server.admission().metrics_snapshot().active_handshakes < 4 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "4 silent arrivals fill shared budget"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        // Established connection must remain responsive while all 4 handshake slots are full!
+        for _ in 0..5 {
+            let mut req = axum::http::Request::builder()
+                .method(axum::http::Method::GET)
+                .uri(format!(
+                    "https://{}/health",
+                    shaman_pairing::SERVING_IDENTITY_NAME
+                ))
+                .body(http_body_util::Full::new(bytes::Bytes::new()))
+                .unwrap();
+            for (k, v) in PairingProtocol::CURRENT.stated() {
+                if let Some(k) = k {
+                    req.headers_mut().insert(k, v);
+                }
+            }
+            let resp = sender
+                .send_request(req)
+                .await
+                .expect("established HTTP/2 request succeeds during handshake saturation");
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+
+        // Wait for silent handshakes to expire on the 120ms deadline and recover all 4 slots.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(silent);
+        let recover_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while server.admission().available_slots() < 4 {
+            assert!(
+                tokio::time::Instant::now() < recover_deadline,
+                "slots must recover after silent clients expire"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            server.admission().metrics_snapshot().peak_active_handshakes,
+            4,
+            "shared 4-slot cap never exceeded"
+        );
+        // Peer trust is completely preserved and a brand-new health probe succeeds!
+        assert_eq!(core.peers.read().unwrap().len(), 1);
+        let (health_status, _health_body, _server_auth) = dial_health_direct(
+            server.addr(),
+            server_signer.fingerprint(),
+            &peer_signer,
+            PairingProtocol::CURRENT,
+        )
+        .await
+        .expect("fresh PQ health probe succeeds after stress recovery");
+        assert_eq!(health_status, StatusCode::OK);
+
+        h2_driver.abort();
+        server.shutdown();
     }
 }

@@ -75,7 +75,8 @@ pub use admission::{Admission, AdmissionRule, Undecided};
 pub use caps::{
     CONNECTIONS_AT_ONCE, IDLE_CONNECTIONS_PER_SERVER, IDLE_CONNECTIONS_PER_SERVER_WITHOUT_LOGIN,
     JOINED_CONNECTIONS_PER_ACCOUNT, LOGINS_AT_ONCE, LOGINS_PER_ACCOUNT,
-    VERIFICATION_QUEUE_CAPACITY, VERIFICATIONS_AT_ONCE,
+    RelayWorkloadMetricsSnapshot, VERIFICATION_QUEUE_CAPACITY, VERIFICATIONS_AT_ONCE,
+    VerificationMetricsSnapshot,
 };
 pub use clock::Clock;
 pub use forwarded::{TrustedProxy, UnrecognizedProxy};
@@ -626,6 +627,28 @@ impl RunningRelay {
         &self.store
     }
 
+    /// Secret-free snapshot of relay proof verification and capacity workload
+    /// metrics, separated from endpoint signing (Spec #1130 "Capacity", #1145).
+    pub fn workload_metrics(&self) -> Option<RelayWorkloadMetricsSnapshot> {
+        let relay = self.relay.upgrade()?;
+        let ordering = std::sync::atomic::Ordering::Acquire;
+        Some(RelayWorkloadMetricsSnapshot {
+            verification: relay.verifier.metrics_snapshot(),
+            handshakes_at_once: relay.handshakes_at_once,
+            connections_at_once: relay.connections_at_once.get(),
+            joined_connections_per_account: relay.joined.limit().get(),
+            pending_joins_per_destination: JOINS_ASKED_PER_SERVER,
+            connections_shed: relay.workload.connections_shed.load(ordering),
+            joins_succeeded: relay.workload.joins_succeeded.load(ordering),
+            joins_busy_destination: relay.workload.joins_busy_destination.load(ordering),
+            joins_account_capped: relay.workload.joins_account_capped.load(ordering),
+            joins_not_waiting: relay.workload.joins_not_waiting.load(ordering),
+            joins_timed_out: relay.workload.joins_timed_out.load(ordering),
+            active_joins: relay.workload.active_joins.load(ordering),
+            peak_active_joins: relay.workload.peak_active_joins.load(ordering),
+        })
+    }
+
     /// Looks at once for Logins the Relay's operator has removed, cutting
     /// what stands on them and confirming the cut, as the Relay does on its
     /// own every removal interval.
@@ -780,6 +803,7 @@ pub async fn start(
         .await
         .with_context(|| format!("listen at {}", config.listen))?;
     let address = listener.local_addr().context("read the Relay's address")?;
+    let workload = Arc::new(caps::RelayWorkloadCounters::default());
     // Every connection the Relay takes counts against its cap from the moment
     // it is taken — before its TLS handshake, where it serves HTTPS — until
     // it ends, and must begin its conversation within the greeting timeout.
@@ -787,6 +811,7 @@ pub async fn start(
         listener,
         config.connections_at_once,
         config.greeting_timeout,
+        Some(Arc::clone(&workload.connections_shed)),
     );
     let store = Store::open(&config.database)?;
     if config.protocol_mode == ProtocolMode::Unstable2 {
@@ -849,6 +874,9 @@ pub async fn start(
             config.verifications_at_once,
             config.verification_queue_capacity,
         ),
+        workload,
+        handshakes_at_once: config.handshakes_at_once,
+        connections_at_once: config.connections_at_once,
         versions: config.versions,
         trusted_proxies: config.trusted_proxies,
         connection_log,
