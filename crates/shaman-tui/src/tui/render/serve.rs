@@ -50,6 +50,10 @@ fn fit(parts: &mut [Part], room: usize) {
 /// issued while it stands, the Peers, and what their removal asks for.
 pub(super) fn peers_lines(state: &TuiState, area: Rect, theme: &Theme) -> Vec<Line<'static>> {
     let overlay = &state.serve_overlay;
+    if let Some(interactive) = overlay.interactive() {
+        let width = area.width.saturating_sub(2);
+        return interactive.render_lines(state.interactive_now(), width, theme);
+    }
     let peers = state.model.peers();
     let width = area.width.saturating_sub(2);
     let height = usize::from(area.height.saturating_sub(2));
@@ -350,6 +354,10 @@ fn peers_keys(state: &TuiState, armed: bool, width: u16, theme: &Theme) -> Vec<L
         (!serving, "i turn serving on and issue invite"),
         (live, "Ctrl+C copy invite"),
         (live, "q QR code"),
+        (
+            overlay.can_open_interactive(state.settings().interactive_pairing),
+            "p interactive pairing",
+        ),
         (
             code.as_ref().is_some_and(|code| code.code.is_some()),
             "c copy code",

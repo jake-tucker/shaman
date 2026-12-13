@@ -82,6 +82,7 @@ macro_rules! travels_as {
 pub mod approval;
 mod file_change_diffs;
 mod identity;
+pub mod interactive_pairing;
 pub mod questionnaire;
 pub mod session_projection;
 pub mod settings;

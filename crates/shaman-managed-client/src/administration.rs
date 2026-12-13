@@ -18,6 +18,13 @@ use crate::protocol::{
     SetRemoteIconRequest, SettingMutation, SettingsSnapshot, UpdatePeerRequest,
 };
 
+use crate::protocol::interactive_pairing::{
+    CancelInteractiveRequest, INTERACTIVE_DESKTOP_EVENT, INTERACTIVE_LAPTOP_EVENT,
+    InteractiveDesktopCancelAnswer, InteractiveDesktopState, InteractiveDesktopSubmitAnswer,
+    InteractiveLaptopCancelAnswer, InteractiveLaptopState, InteractiveLaptopSubmitAnswer,
+    InteractivePairingStatus, OpenInteractiveDesktopRequest, StartInteractiveLaptopRequest,
+    SubmitInteractiveCodeRequest,
+};
 use crate::protocol::update::{
     ApplyUpdateRequest, ApplyUpdateResponse, ReleaseNotesResponse, RollbackNoticeClaim,
     RollbackNoticeClaimRequest, SnoozeRequest, UpdateRefusal, UpdateSnapshot,
@@ -131,6 +138,110 @@ impl Administration {
             &["pairing", "invites", "delivery"],
             &request,
             "Short Invite delivery command",
+        )
+        .await
+    }
+
+    /// Reads whether `interactive_pairing` is currently enabled on this Server.
+    pub async fn interactive_pairing_status(&self) -> Result<InteractivePairingStatus> {
+        self.get(
+            &["pairing", "interactive", "status"],
+            "Interactive pairing status",
+        )
+        .await
+    }
+
+    /// Explicitly opens ONE interactive pairing attempt on `D`, returning a
+    /// live SSE state stream owned by `request.owner_id`. Dropping the returned
+    /// stream closes the connection and signals UI closure to the Server.
+    pub async fn open_interactive_desktop(
+        &self,
+        request: OpenInteractiveDesktopRequest,
+    ) -> Result<InteractiveDesktopStream> {
+        let response = self
+            .send(
+                reqwest::Method::POST,
+                &["pairing", "interactive", "desktop"],
+                Some(&request),
+            )
+            .await
+            .context("open interactive pairing attempt")?;
+        if !response.status().is_success() {
+            return Err(decode_api_error(response, "Interactive pairing open").await);
+        }
+        Ok(InteractiveDesktopStream::from_response(response))
+    }
+
+    /// Submits the user-typed `L -> D` verification code on `D` as `request.owner_id`.
+    pub async fn submit_interactive_desktop_code(
+        &self,
+        request: SubmitInteractiveCodeRequest,
+    ) -> Result<InteractiveDesktopSubmitAnswer> {
+        self.post(
+            &["pairing", "interactive", "desktop", "code"],
+            &request,
+            "Interactive pairing verification code",
+        )
+        .await
+    }
+
+    /// Cancels `D`'s active interactive pairing attempt as `request.owner_id`,
+    /// serialized against Invite release.
+    pub async fn cancel_interactive_desktop(
+        &self,
+        request: CancelInteractiveRequest,
+    ) -> Result<InteractiveDesktopCancelAnswer> {
+        self.post(
+            &["pairing", "interactive", "desktop", "cancel"],
+            &request,
+            "Interactive pairing cancel",
+        )
+        .await
+    }
+
+    /// Starts ONE locked interactive pairing exchange on `L`, returning a live
+    /// SSE state stream owned by `request.owner_id`. Dropping the returned
+    /// stream closes the connection and signals UI closure to the Server.
+    pub async fn start_interactive_laptop(
+        &self,
+        request: StartInteractiveLaptopRequest,
+    ) -> Result<InteractiveLaptopStream> {
+        let response = self
+            .send(
+                reqwest::Method::POST,
+                &["pairing", "interactive", "laptop"],
+                Some(&request),
+            )
+            .await
+            .context("start interactive pairing exchange")?;
+        if !response.status().is_success() {
+            return Err(decode_api_error(response, "Interactive pairing start").await);
+        }
+        Ok(InteractiveLaptopStream::from_response(response))
+    }
+
+    /// Submits the user-typed `D -> L` verification code on `L` as `request.owner_id`.
+    pub async fn submit_interactive_laptop_code(
+        &self,
+        request: SubmitInteractiveCodeRequest,
+    ) -> Result<InteractiveLaptopSubmitAnswer> {
+        self.post(
+            &["pairing", "interactive", "laptop", "code"],
+            &request,
+            "Interactive pairing verification code",
+        )
+        .await
+    }
+
+    /// Cancels `L`'s active interactive pairing exchange as `request.owner_id`.
+    pub async fn cancel_interactive_laptop(
+        &self,
+        request: CancelInteractiveRequest,
+    ) -> Result<InteractiveLaptopCancelAnswer> {
+        self.post(
+            &["pairing", "interactive", "laptop", "cancel"],
+            &request,
+            "Interactive pairing cancel",
         )
         .await
     }
@@ -1009,6 +1120,88 @@ impl Administration {
             .await
             .with_context(|| format!("send {operation}"))?;
         decode_api_response(response, answered(operation)).await
+    }
+}
+
+/// Live SSE stream of Desktop (`D`) interactive pairing states for the owning
+/// UI. Dropping this stream closes the loopback connection so the Server
+/// immediately tears down the attempt as UI closure.
+pub struct InteractiveDesktopStream {
+    events:
+        std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<InteractiveDesktopState>> + Send>>,
+}
+
+impl InteractiveDesktopStream {
+    fn from_response(response: TransportResponse) -> Self {
+        use eventsource_stream::Eventsource;
+        use futures_util::StreamExt;
+        use http_body_util::BodyExt;
+
+        let events = response
+            .into_body()
+            .into_data_stream()
+            .eventsource()
+            .filter_map(|item| async move {
+                match item {
+                    Ok(event) if event.event == INTERACTIVE_DESKTOP_EVENT => Some(
+                        serde_json::from_str::<InteractiveDesktopState>(&event.data)
+                            .context("decode interactive pairing desktop state"),
+                    ),
+                    Ok(_) => None,
+                    Err(error) => Some(
+                        Err(anyhow!("{error}")).context("read interactive pairing state update"),
+                    ),
+                }
+            });
+        Self {
+            events: Box::pin(events),
+        }
+    }
+
+    pub async fn next(&mut self) -> Option<Result<InteractiveDesktopState>> {
+        use futures_util::StreamExt;
+        self.events.next().await
+    }
+}
+
+/// Live SSE stream of Laptop (`L`) interactive pairing states for the owning
+/// UI. Dropping this stream closes the loopback connection so the Server
+/// immediately tears down the exchange as UI closure.
+pub struct InteractiveLaptopStream {
+    events:
+        std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<InteractiveLaptopState>> + Send>>,
+}
+
+impl InteractiveLaptopStream {
+    fn from_response(response: TransportResponse) -> Self {
+        use eventsource_stream::Eventsource;
+        use futures_util::StreamExt;
+        use http_body_util::BodyExt;
+
+        let events = response
+            .into_body()
+            .into_data_stream()
+            .eventsource()
+            .filter_map(|item| async move {
+                match item {
+                    Ok(event) if event.event == INTERACTIVE_LAPTOP_EVENT => Some(
+                        serde_json::from_str::<InteractiveLaptopState>(&event.data)
+                            .context("decode interactive pairing laptop state"),
+                    ),
+                    Ok(_) => None,
+                    Err(error) => Some(
+                        Err(anyhow!("{error}")).context("read interactive pairing state update"),
+                    ),
+                }
+            });
+        Self {
+            events: Box::pin(events),
+        }
+    }
+
+    pub async fn next(&mut self) -> Option<Result<InteractiveLaptopState>> {
+        use futures_util::StreamExt;
+        self.events.next().await
     }
 }
 

@@ -25,6 +25,7 @@ mod icon_picker;
 mod identity;
 mod image_paste;
 mod integrations;
+mod interactive_pairing;
 mod interventions;
 mod issues;
 mod issues_served;

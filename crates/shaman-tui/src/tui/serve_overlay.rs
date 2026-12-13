@@ -71,18 +71,20 @@ use std::{
 use crate::{
     invite_qr::InviteQrCode,
     protocol::{
-        InviteStanding, InviteState, IssueInviteRequest, IssuedInvite, IssuedShortCode,
+        InviteStanding, InviteState, InviteText, IssueInviteRequest, IssuedInvite, IssuedShortCode,
         ListenerState, Peer, PeerGrant, PeerGrantPreset, ShortCodeStanding, ShortCodeState,
-        UpdatePeerRequest, Way,
+        UpdatePeerRequest, Way, interactive_pairing::OpenInteractiveDesktopRequest,
     },
     relay_said::{REACHABLE, RelayWithheld},
 };
 
 use shaman_client_model::paired_peers::{GrantDraft, PeerEdit, PeerEditAnswered, RemovalWords};
+use uuid::Uuid;
 
 use super::{
     commands::SemanticCommandId,
     grant_editor::GrantFocus,
+    interactive_pairing::DesktopInteractiveSession,
     list_window::{ListWindow, WindowEntry},
     relay_overlay::{ListNote, RelayOutcome, RelayOverlay},
 };
@@ -166,6 +168,11 @@ pub(super) struct ServeOverlay {
     /// The Invite this Client last issued, kept while it stands whether or not
     /// the overlay is open.
     invite: Option<ShownInvite>,
+    /// Active or concluded experimental interactive pairing session on `D`,
+    /// opened only by explicit user action while a live invite offers a relay.
+    interactive: Option<DesktopInteractiveSession>,
+    /// Pending replacement invite request triggered after uncertain delivery.
+    interactive_replacement: Option<(ServeRequest, PeerGrant)>,
     /// The window over whichever list the overlay stands on: the Peers, the
     /// rows of a Grant, or the ways an Invite may offer.
     window: ListWindow,
@@ -300,6 +307,14 @@ pub(super) enum ServeInputMode {
     RemovalArmed { every: bool },
     /// The Invite drawn as a QR code.
     QrCode,
+    /// Typing the `L -> D` verification code during interactive pairing.
+    InteractiveCode,
+    /// Interactive pairing closed with uncertain delivery; offers immediate
+    /// replacement (`r`) or back (`Esc`).
+    InteractiveUncertain,
+    /// Interactive pairing waiting on peer/handshake/conclusion (`Esc` cancels
+    /// or goes back).
+    InteractiveWaiting,
     /// The editor of a Grant.
     Grant,
     /// The picker, with what can be done on the row the keys are on.
@@ -827,6 +842,8 @@ impl ServeOverlay {
     fn close(&mut self) {
         self.state = ServeOverlayState::Closed;
         self.hide_qr_code();
+        self.interactive = None;
+        self.interactive_replacement = None;
         if self.invite_ended().is_some() {
             self.invite = None;
         }
@@ -840,6 +857,16 @@ impl ServeOverlay {
             | ServeOverlayState::Issuing { .. } => ServeInputMode::Waiting,
             _ if self.grant_editor().is_some() => ServeInputMode::Grant,
             ServeOverlayState::Choosing(_) => ServeInputMode::Ways(self.focused_action(ways)),
+            ServeOverlayState::Viewing(_) if self.interactive.is_some() => {
+                let session = self.interactive.as_ref().expect("checked is_some");
+                if session.is_awaiting_code_input() {
+                    ServeInputMode::InteractiveCode
+                } else if session.is_uncertain_delivery() {
+                    ServeInputMode::InteractiveUncertain
+                } else {
+                    ServeInputMode::InteractiveWaiting
+                }
+            }
             ServeOverlayState::Viewing(_) if self.qr_code().is_some() => ServeInputMode::QrCode,
             ServeOverlayState::Viewing(view) if view.armed.is_some() => {
                 ServeInputMode::RemovalArmed {
@@ -848,6 +875,126 @@ impl ServeOverlay {
             }
             ServeOverlayState::Viewing(_) => ServeInputMode::Peers,
         }
+    }
+
+    /// Whether explicit interactive pairing can be opened for the currently
+    /// shown invite (requires local `interactive_pairing` opt-in AND a live
+    /// invite offering at least one relay).
+    pub(super) fn can_open_interactive(&self, interactive_enabled: bool) -> bool {
+        if !interactive_enabled || self.interactive.is_some() {
+            return false;
+        }
+        let Some(shown) = self.shown() else {
+            return false;
+        };
+        shown.ended.is_none()
+            && shown
+                .invite
+                .ways
+                .iter()
+                .any(|way| matches!(way, Way::Relay(_)))
+    }
+
+    /// Explicitly opens ONE interactive pairing attempt on `D` for the live
+    /// invite shown. Refuses cleanly when `interactive_pairing` is off or no
+    /// live relay-offering invite stands.
+    pub(super) fn open_interactive(
+        &mut self,
+        interactive_enabled: bool,
+    ) -> Result<OpenInteractiveDesktopRequest, String> {
+        if !interactive_enabled {
+            return Err(
+                "Interactive pairing is turned off in Experimental settings on this server."
+                    .to_owned(),
+            );
+        }
+        if self.interactive.is_some() {
+            return Err(
+                "An interactive pairing attempt is already open; cancel or finish it first."
+                    .to_owned(),
+            );
+        }
+        let Some(shown) = self.shown() else {
+            return Err(
+                "Issue an invite offering a relay before starting interactive pairing.".to_owned(),
+            );
+        };
+        if shown.ended.is_some() {
+            return Err("This invite is no longer live; issue a fresh invite first.".to_owned());
+        }
+        let offered_relays: Vec<String> = shown
+            .invite
+            .ways
+            .iter()
+            .filter_map(|way| match way {
+                Way::Relay(address) => Some(address.clone()),
+                _ => None,
+            })
+            .collect();
+        if offered_relays.is_empty() {
+            return Err(
+                "Interactive pairing requires an invite offering at least one shared relay."
+                    .to_owned(),
+            );
+        }
+        let owner_id = Uuid::new_v4();
+        let invite = InviteText(shown.invite.invite.0.clone());
+        self.interactive = Some(DesktopInteractiveSession::opening(
+            owner_id,
+            offered_relays.clone(),
+        ));
+        Ok(OpenInteractiveDesktopRequest {
+            owner_id,
+            invite,
+            offered_relays,
+        })
+    }
+
+    pub(super) fn interactive(&self) -> Option<&DesktopInteractiveSession> {
+        self.interactive.as_ref()
+    }
+
+    pub(super) fn interactive_mut(&mut self) -> Option<&mut DesktopInteractiveSession> {
+        self.interactive.as_mut()
+    }
+
+    /// Clears the interactive pairing screen (wiping displayed codes and typed
+    /// input). Returns `None` if not in interactive mode,
+    /// `Some(Some(owner_id))` if a live server attempt must be cancelled, or
+    /// `Some(None)` if it was already concluded.
+    pub(super) fn dismiss_interactive(&mut self) -> Option<Option<Uuid>> {
+        let session = self.interactive.take()?;
+        self.interactive_replacement = None;
+        Some(session.is_live().then(|| session.owner_id()))
+    }
+
+    pub(super) fn set_view_error(&mut self, error: String) {
+        if let Some(view) = self.view_mut() {
+            view.error = Some(error);
+        }
+    }
+
+    /// Immediately issues a replacement invite with the same ways and grant
+    /// after uncertain delivery, superseding the uncertain original invite.
+    pub(super) fn begin_interactive_replacement(
+        &mut self,
+    ) -> Option<(ServeRequest, IssueInviteRequest)> {
+        if !self
+            .interactive
+            .as_ref()
+            .is_some_and(DesktopInteractiveSession::is_uncertain_delivery)
+        {
+            return None;
+        }
+        let shown = self.invite.as_ref()?;
+        let ways = shown.invite.ways.clone();
+        let grant = shown.grant.clone();
+        let request = self.issue();
+        self.interactive_replacement = Some((request, grant.clone()));
+        if let Some(session) = self.interactive.as_mut() {
+            session.mark_replacing();
+        }
+        Some((request, IssueInviteRequest::offering(ways).granting(grant)))
     }
 
     /// Whether the line saying how this Server's identity key is kept is drawn
@@ -1353,6 +1500,21 @@ impl ServeOverlay {
     /// Shows the Invite the Server issued for the request awaited, beside the
     /// Peers.
     pub(super) fn show_invite(&mut self, request: ServeRequest, invite: IssuedInvite) {
+        if let Some((awaited, grant)) = self.interactive_replacement.take() {
+            if awaited == request {
+                self.invite = Some(ShownInvite {
+                    invite,
+                    grant,
+                    renewing: None,
+                    ended: None,
+                    paired: None,
+                    qr_code: None,
+                });
+                self.interactive = None;
+                return;
+            }
+            self.interactive_replacement = Some((awaited, grant));
+        }
         let ServeOverlayState::Issuing {
             request: awaited,
             choice,
@@ -1371,6 +1533,7 @@ impl ServeOverlay {
             paired: None,
             qr_code: None,
         });
+        self.interactive = None;
         self.open();
     }
 
@@ -1617,6 +1780,8 @@ impl ServeOverlay {
         if !self.is_open() {
             self.invite = None;
         }
+        self.interactive = None;
+        self.interactive_replacement = None;
         if let Some(shown) = &mut self.invite {
             shown.invite.short_code = None;
             shown.renewing = None;
@@ -1632,6 +1797,15 @@ impl ServeOverlay {
     /// Returns the picker to the ways as the reader chose them, with why the
     /// Server issued no Invite for the request awaited.
     pub(super) fn issuance_failed(&mut self, request: ServeRequest, error: String) {
+        if let Some((awaited, grant)) = self.interactive_replacement.take() {
+            if awaited == request {
+                if let Some(session) = self.interactive.as_mut() {
+                    session.apply_replace_failed(error);
+                }
+                return;
+            }
+            self.interactive_replacement = Some((awaited, grant));
+        }
         if !self.awaits_issuance(request) {
             return;
         }

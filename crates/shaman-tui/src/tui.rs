@@ -30,6 +30,7 @@ mod icon_picker;
 mod identity_modal;
 mod identity_step;
 mod integrations;
+mod interactive_pairing;
 mod issues;
 mod keymap;
 mod list_editor;

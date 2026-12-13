@@ -1024,10 +1024,22 @@ impl RunLoop {
     fn sync(&mut self) {
         self.sync_move_follow();
         self.sync_title_proposal();
+        self.sync_interactive_owners();
         self.sync_update();
         self.sync_wsl();
         self.sync_forge();
         self.sync_issues();
+    }
+
+    /// Drops any interactive pairing SSE stream whose owning `/serve` or `/pair`
+    /// screen is no longer live, so UI closure immediately terminates the
+    /// Server-side attempt.
+    fn sync_interactive_owners(&mut self) {
+        let (desktop, laptop) = self.application.live_interactive_owners();
+        let _ = self.carry_out(vec![Ask::Own(TuiRequest::KeepInteractiveOwners {
+            desktop,
+            laptop,
+        })]);
     }
 
     fn sync_issues(&mut self) {
@@ -1948,6 +1960,27 @@ impl RunLoop {
             }
             PairingResult::ShortCodeIssuanceFailed { request, error } => {
                 ApplicationEvent::ShortCodeIssuanceFailed { request, error }
+            }
+            PairingResult::InteractiveDesktopUpdated { owner_id, state } => {
+                ApplicationEvent::InteractiveDesktopUpdated { owner_id, state }
+            }
+            PairingResult::InteractiveDesktopOpenFailed { owner_id, error } => {
+                ApplicationEvent::InteractiveDesktopOpenFailed { owner_id, error }
+            }
+            PairingResult::InteractiveDesktopCodeAnswered { owner_id, answer } => {
+                ApplicationEvent::InteractiveDesktopCodeAnswered { owner_id, answer }
+            }
+            PairingResult::InteractiveDesktopCancelAnswered { owner_id, answer } => {
+                ApplicationEvent::InteractiveDesktopCancelAnswered { owner_id, answer }
+            }
+            PairingResult::InteractiveLaptopUpdated { owner_id, state } => {
+                ApplicationEvent::InteractiveLaptopUpdated { owner_id, state }
+            }
+            PairingResult::InteractiveLaptopStartFailed { owner_id, error } => {
+                ApplicationEvent::InteractiveLaptopStartFailed { owner_id, error }
+            }
+            PairingResult::InteractiveLaptopCodeAnswered { owner_id, answer } => {
+                ApplicationEvent::InteractiveLaptopCodeAnswered { owner_id, answer }
             }
             PairingResult::InvitePreviewed {
                 request,

@@ -80,6 +80,7 @@ mod election;
 mod forge;
 mod git_actions;
 mod identity;
+mod interactive_pairing;
 mod issues;
 mod older_peers;
 pub(crate) mod operations;
@@ -379,6 +380,11 @@ pub struct ServerTimings {
     /// separate consent tests).
     #[doc(hidden)]
     pub identity_test_override: Option<TestIdentityOverride>,
+    /// Staged post-quantum interactive pairing hook binding a live
+    /// `PqServingCore` and carried-stream dialler to this Server's immediate
+    /// `interactive_pairing` setting watch channel.
+    #[doc(hidden)]
+    pub interactive_pairing_hook: Option<InteractivePairingHookHandle>,
     /// How long each call to the platform credential store, or to the
     /// hardware, the Server's identity key is kept in may take before it
     /// counts as unavailable.
@@ -620,6 +626,7 @@ impl Default for ServerTimings {
             wsl_supervisor: crate::wsl::WslSupervisorTimings::default(),
             wsl_env_binary: None,
             identity_test_override: None,
+            interactive_pairing_hook: None,
         }
     }
 }
@@ -651,6 +658,12 @@ impl std::fmt::Debug for SharedWslHost {
             .finish()
     }
 }
+
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct InteractivePairingHookHandle(
+    pub(crate) crate::serving::pq_interactive::InteractivePairingHook,
+);
 
 #[doc(hidden)]
 #[derive(Clone)]
@@ -1927,6 +1940,9 @@ struct ServerParts {
     /// now: an outside edit of most Settings waits for the next start.
     settings: Arc<watch::Sender<SettingsSnapshot>>,
     serving: ServingController,
+    /// Experimental post-quantum interactive pairing bridge bound to
+    /// `serving.subscribe_interactive_pairing()` (ADR-0118, #1144).
+    interactive_pairing: crate::serving::pq_interactive::InteractivePairingBridge,
     /// Windows WSL2 supervisor owning lazy wake gating, anchors, and watcher.
     wsl: crate::wsl::WslSupervisor,
     /// Windows WSL2 orchestration service owning bootstrap, updates, and live snapshots.
@@ -2863,6 +2879,15 @@ async fn started(
         timings: timings.pull_request_watches,
     }
     .spawn(shutdown.provider_shutdown.subscribe());
+    let interactive_pairing = match timings.interactive_pairing_hook.as_ref() {
+        Some(hook) => crate::serving::pq_interactive::InteractivePairingBridge::from_hook(
+            &hook.0,
+            serving.subscribe_interactive_pairing(),
+        ),
+        None => crate::serving::pq_interactive::InteractivePairingBridge::new_unattached(
+            serving.subscribe_interactive_pairing(),
+        ),
+    };
     let state = AppState(Arc::new(ServerParts {
         channel: Arc::<str>::from(config.channel()),
         preparations,
@@ -2884,6 +2909,7 @@ async fn started(
         onboarded,
         settings,
         serving: serving.clone(),
+        interactive_pairing,
         wsl: wsl.clone(),
         wsl_service: wsl_service.clone(),
         relays: relays.clone(),
@@ -4617,6 +4643,7 @@ fn served_routes(state: Option<&AppState>) -> Routes<AppState> {
         .merge(identity::routes())
         .merge(providers::routes())
         .merge(serve::routes())
+        .merge(interactive_pairing::routes())
         .merge(wsl::routes())
         .merge(forge::routes())
         .merge(issues::routes())

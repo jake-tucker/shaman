@@ -112,6 +112,14 @@ impl UiOwnerId {
     pub fn fresh() -> Self {
         Self(Uuid::new_v4())
     }
+
+    pub const fn from_uuid(id: Uuid) -> Self {
+        Self(id)
+    }
+
+    pub const fn as_uuid(self) -> Uuid {
+        self.0
+    }
 }
 
 /// Cryptographic random source for `X` (10 bytes), `salt` (32 bytes), and `Y`
@@ -2076,6 +2084,33 @@ pub fn prepare_laptop_attempt(
 }
 
 impl LaptopInteractiveRunner {
+    /// Dials ONE locked carried stream using `dial` within `network_deadline`
+    /// while racing against cancellation, UI closure, and disabling
+    /// `interactive_pairing`, then runs [`Self::run_over_stream`] on that single
+    /// connection with no retry or fallback.
+    pub async fn run_with_dialer<F, Fut, S, E>(
+        self,
+        signer: &IdentitySigner,
+        dial: F,
+    ) -> Result<DeliveredInvite, LaptopCloseReason>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<S, E>>,
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let guard = LaptopRunnerGuard::new(self.control.clone());
+        let mut gate = self.spec.gate.clone();
+        let dial_deadline = Instant::now() + self.spec.timings.network_deadline;
+        let stream =
+            match run_until_laptop_abort(&self.control, &mut gate, dial_deadline, dial()).await {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(_)) => return guard.finish_err(LaptopCloseReason::Disconnected),
+                Err(reason) => return guard.finish_err(reason),
+            };
+        guard.disarm();
+        self.run_over_stream(signer, stream).await
+    }
+
     /// Performs the fresh PQ mTLS 1.3 handshake over `shaman-interactive/1` on
     /// `stream` (one locked connection, no retry or fallback) and runs the
     /// four-frame verification exchange.

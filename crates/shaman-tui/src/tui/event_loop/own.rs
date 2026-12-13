@@ -55,6 +55,14 @@ pub(super) struct TuiClient {
     /// answers, so stopping the wait abandons the request — and the Errand
     /// behind it — rather than letting it run on unheard.
     title_proposal: Option<(uuid::Uuid, JoinHandle<()>)>,
+    /// Owning SSE stream task for an active Desktop (`D`) interactive pairing
+    /// attempt in `/serve`. Aborting drops the loopback HTTP stream immediately
+    /// so the Server tears down the attempt as UI closure.
+    interactive_desktop: Option<(uuid::Uuid, JoinHandle<()>)>,
+    /// Owning SSE stream task for an active Laptop (`L`) interactive pairing
+    /// exchange in `/pair`. Aborting drops the loopback HTTP stream immediately
+    /// so the Server tears down the exchange as UI closure.
+    interactive_laptop: Option<(uuid::Uuid, JoinHandle<()>)>,
 }
 
 impl TuiClient {
@@ -65,6 +73,8 @@ impl TuiClient {
             relay_followers: HashMap::new(),
             notice_claimant: uuid::Uuid::new_v4(),
             title_proposal: None,
+            interactive_desktop: None,
+            interactive_laptop: None,
         }
     }
 }
@@ -87,6 +97,13 @@ pub(super) enum TuiRequest {
     /// The rename dialog waits on the Title proposal `awaited`, or on none:
     /// one held for any other is abandoned, and the Errand behind it with it.
     KeepTitleProposal(Option<uuid::Uuid>),
+    /// Keep only the live interactive pairing SSE streams still displayed on
+    /// `/serve` (`desktop`) and `/pair` (`laptop`); abort and drop any stream
+    /// whose UI has closed so the Server immediately observes `UiClosed`.
+    KeepInteractiveOwners {
+        desktop: Option<uuid::Uuid>,
+        laptop: Option<uuid::Uuid>,
+    },
 }
 
 /// What one of the TUI's own requests answered.
@@ -165,6 +182,20 @@ impl Client for TuiClient {
                     task.abort();
                 }
             }
+            TuiRequest::KeepInteractiveOwners { desktop, laptop } => {
+                if let Some((_, task)) = self
+                    .interactive_desktop
+                    .take_if(|(owner, _)| Some(*owner) != desktop)
+                {
+                    task.abort();
+                }
+                if let Some((_, task)) = self
+                    .interactive_laptop
+                    .take_if(|(owner, _)| Some(*owner) != laptop)
+                {
+                    task.abort();
+                }
+            }
         }
     }
 
@@ -217,6 +248,12 @@ impl Client for TuiClient {
     }
 
     fn shutdown(&mut self) {
+        if let Some((_, task)) = self.interactive_desktop.take() {
+            task.abort();
+        }
+        if let Some((_, task)) = self.interactive_laptop.take() {
+            task.abort();
+        }
         self.clipboard_reader.shutdown();
     }
 }
@@ -540,6 +577,75 @@ impl TuiClient {
             ApplicationTransition::IssueShortCode(request) => {
                 spawn_short_code_issuance(managed.administration(), request, pairing());
             }
+            ApplicationTransition::OpenInteractiveDesktop(request) => {
+                if let Some((_, previous)) = self.interactive_desktop.take() {
+                    previous.abort();
+                }
+                let owner_id = request.owner_id;
+                let task =
+                    spawn_interactive_desktop_stream(managed.administration(), request, pairing());
+                self.interactive_desktop = Some((owner_id, task));
+            }
+            ApplicationTransition::SubmitInteractiveDesktopCode(request) => {
+                spawn_interactive_desktop_code(managed.administration(), request, pairing());
+            }
+            ApplicationTransition::CancelInteractiveDesktop { owner_id } => {
+                let commands = managed.administration();
+                let results = pairing();
+                let stream_task = self
+                    .interactive_desktop
+                    .take_if(|(active, _)| *active == owner_id)
+                    .map(|(_, task)| task);
+                tokio::spawn(async move {
+                    let answer = commands
+                        .cancel_interactive_desktop(
+                            crate::protocol::interactive_pairing::CancelInteractiveRequest {
+                                owner_id,
+                            },
+                        )
+                        .await;
+                    if let Some(task) = stream_task {
+                        task.abort();
+                    }
+                    if let Ok(answer) = answer {
+                        let _ = results.send(PairingResult::InteractiveDesktopCancelAnswered {
+                            owner_id,
+                            answer,
+                        });
+                    }
+                });
+            }
+            ApplicationTransition::StartInteractiveLaptop(request) => {
+                if let Some((_, previous)) = self.interactive_laptop.take() {
+                    previous.abort();
+                }
+                let owner_id = request.owner_id;
+                let task =
+                    spawn_interactive_laptop_stream(managed.administration(), request, pairing());
+                self.interactive_laptop = Some((owner_id, task));
+            }
+            ApplicationTransition::SubmitInteractiveLaptopCode(request) => {
+                spawn_interactive_laptop_code(managed.administration(), request, pairing());
+            }
+            ApplicationTransition::CancelInteractiveLaptop { owner_id } => {
+                let commands = managed.administration();
+                let stream_task = self
+                    .interactive_laptop
+                    .take_if(|(active, _)| *active == owner_id)
+                    .map(|(_, task)| task);
+                tokio::spawn(async move {
+                    let _ = commands
+                        .cancel_interactive_laptop(
+                            crate::protocol::interactive_pairing::CancelInteractiveRequest {
+                                owner_id,
+                            },
+                        )
+                        .await;
+                    if let Some(task) = stream_task {
+                        task.abort();
+                    }
+                });
+            }
             ApplicationTransition::PreviewInvite { request, invite } => {
                 spawn_invite_preview(managed.administration(), request, invite, pairing());
             }
@@ -676,6 +782,34 @@ pub(super) enum PairingResult {
         request: crate::tui::ServeRequest,
         error: String,
     },
+    InteractiveDesktopUpdated {
+        owner_id: uuid::Uuid,
+        state: crate::protocol::interactive_pairing::InteractiveDesktopState,
+    },
+    InteractiveDesktopOpenFailed {
+        owner_id: uuid::Uuid,
+        error: String,
+    },
+    InteractiveDesktopCodeAnswered {
+        owner_id: uuid::Uuid,
+        answer: crate::protocol::interactive_pairing::InteractiveDesktopSubmitAnswer,
+    },
+    InteractiveDesktopCancelAnswered {
+        owner_id: uuid::Uuid,
+        answer: crate::protocol::interactive_pairing::InteractiveDesktopCancelAnswer,
+    },
+    InteractiveLaptopUpdated {
+        owner_id: uuid::Uuid,
+        state: crate::protocol::interactive_pairing::InteractiveLaptopState,
+    },
+    InteractiveLaptopStartFailed {
+        owner_id: uuid::Uuid,
+        error: String,
+    },
+    InteractiveLaptopCodeAnswered {
+        owner_id: uuid::Uuid,
+        answer: crate::protocol::interactive_pairing::InteractiveLaptopSubmitAnswer,
+    },
     InvitePreviewed {
         request: crate::tui::ConnectRequest,
         invite: crate::protocol::InviteText,
@@ -811,6 +945,139 @@ fn spawn_short_code_issuance(
             },
         };
         let _ = results.send(result);
+    });
+}
+
+fn spawn_interactive_desktop_stream(
+    commands: Administration,
+    request: crate::protocol::interactive_pairing::OpenInteractiveDesktopRequest,
+    results: Answers<PairingResult>,
+) -> JoinHandle<()> {
+    let owner_id = request.owner_id;
+    tokio::spawn(async move {
+        let mut stream = match commands.open_interactive_desktop(request).await {
+            Ok(stream) => stream,
+            Err(error) => {
+                let _ = results.send(PairingResult::InteractiveDesktopOpenFailed {
+                    owner_id,
+                    error: error.to_string(),
+                });
+                return;
+            }
+        };
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(state) => {
+                    let closed = matches!(
+                        state,
+                        crate::protocol::interactive_pairing::InteractiveDesktopState::Closed { .. }
+                    );
+                    if results
+                        .send(PairingResult::InteractiveDesktopUpdated { owner_id, state })
+                        .is_err()
+                        || closed
+                    {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    let _ = results.send(PairingResult::InteractiveDesktopOpenFailed {
+                        owner_id,
+                        error: error.to_string(),
+                    });
+                    break;
+                }
+            }
+        }
+    })
+}
+
+fn spawn_interactive_desktop_code(
+    commands: Administration,
+    request: crate::protocol::interactive_pairing::SubmitInteractiveCodeRequest,
+    results: Answers<PairingResult>,
+) {
+    let owner_id = request.owner_id;
+    tokio::spawn(async move {
+        let answer = match commands.submit_interactive_desktop_code(request).await {
+            Ok(answer) => answer,
+            Err(error) => {
+                crate::protocol::interactive_pairing::InteractiveDesktopSubmitAnswer::Err {
+                    error:
+                        crate::protocol::interactive_pairing::InteractiveCodeSubmitError::Closed {
+                            notice: error.to_string(),
+                        },
+                }
+            }
+        };
+        let _ = results.send(PairingResult::InteractiveDesktopCodeAnswered { owner_id, answer });
+    });
+}
+
+fn spawn_interactive_laptop_stream(
+    commands: Administration,
+    request: crate::protocol::interactive_pairing::StartInteractiveLaptopRequest,
+    results: Answers<PairingResult>,
+) -> JoinHandle<()> {
+    let owner_id = request.owner_id;
+    tokio::spawn(async move {
+        let mut stream = match commands.start_interactive_laptop(request).await {
+            Ok(stream) => stream,
+            Err(error) => {
+                let _ = results.send(PairingResult::InteractiveLaptopStartFailed {
+                    owner_id,
+                    error: error.to_string(),
+                });
+                return;
+            }
+        };
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(state) => {
+                    let settled = matches!(
+                        state,
+                        crate::protocol::interactive_pairing::InteractiveLaptopState::Delivered { .. }
+                            | crate::protocol::interactive_pairing::InteractiveLaptopState::Closed { .. }
+                    );
+                    if results
+                        .send(PairingResult::InteractiveLaptopUpdated { owner_id, state })
+                        .is_err()
+                        || settled
+                    {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    let _ = results.send(PairingResult::InteractiveLaptopStartFailed {
+                        owner_id,
+                        error: error.to_string(),
+                    });
+                    break;
+                }
+            }
+        }
+    })
+}
+
+fn spawn_interactive_laptop_code(
+    commands: Administration,
+    request: crate::protocol::interactive_pairing::SubmitInteractiveCodeRequest,
+    results: Answers<PairingResult>,
+) {
+    let owner_id = request.owner_id;
+    tokio::spawn(async move {
+        let answer = match commands.submit_interactive_laptop_code(request).await {
+            Ok(answer) => answer,
+            Err(error) => {
+                crate::protocol::interactive_pairing::InteractiveLaptopSubmitAnswer::Err {
+                    error:
+                        crate::protocol::interactive_pairing::InteractiveCodeSubmitError::Closed {
+                            notice: error.to_string(),
+                        },
+                }
+            }
+        };
+        let _ = results.send(PairingResult::InteractiveLaptopCodeAnswered { owner_id, answer });
     });
 }
 
