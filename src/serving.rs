@@ -118,7 +118,7 @@ mod peer_access;
 mod peer_activity;
 #[allow(dead_code)]
 mod pq_enrolment;
-mod pq_interactive;
+pub(crate) mod pq_interactive;
 pub(crate) mod pq_replacement;
 #[cfg(test)]
 mod session_resumption;

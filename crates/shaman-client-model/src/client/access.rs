@@ -499,6 +499,8 @@ const fn needed_by(id: SemanticCommandId) -> Option<PeerCapability> {
         | Id::ServeRemoveEveryPeer
         | Id::ServeShowQrCode
         | Id::ServeHideQrCode
+        | Id::ServeInteractivePair
+        | Id::ServeInteractiveReplace
         | Id::ServeRelayLogin
         | Id::ServeRelayServeThrough
         | Id::ServeRelayAdd

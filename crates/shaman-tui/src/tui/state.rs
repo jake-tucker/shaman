@@ -692,6 +692,9 @@ pub struct TuiState {
     pub(super) manual_form: ManualForm,
     pub(super) connect_overlay: ConnectOverlay,
     pub(super) serve_overlay: ServeOverlay,
+    /// Injectable clock override for deterministic interactive pairing
+    /// countdown tests (`None` uses `std::time::Instant::now()`).
+    interactive_now_override: Option<std::time::Instant>,
     /// What the event being taken moved of what the Remotes allow, for the
     /// Application to follow once the event is taken.
     access_moved: AccessMoved,
@@ -877,6 +880,7 @@ impl TuiState {
             manual_form: ManualForm::default(),
             connect_overlay: ConnectOverlay::default(),
             serve_overlay: ServeOverlay::default(),
+            interactive_now_override: None,
             access_moved: AccessMoved::default(),
             outlook_unresolved: false,
             serving_listener: ListenerState::default(),
@@ -2245,7 +2249,15 @@ impl TuiState {
     }
 
     /// Has `/serve`'s overlay do `act` with the ways as they stand now.
-    fn with_serve_ways<T>(&mut self, act: impl FnOnce(&mut ServeOverlay, ServeWays<'_>) -> T) -> T {
+    pub(super) fn interactive_now(&self) -> std::time::Instant {
+        self.interactive_now_override
+            .unwrap_or_else(std::time::Instant::now)
+    }
+
+    pub(super) fn with_serve_ways<T>(
+        &mut self,
+        act: impl FnOnce(&mut ServeOverlay, ServeWays<'_>) -> T,
+    ) -> T {
         let ways = ServeWays::of(&self.serving_listener, &self.relay_overlay);
         act(&mut self.serve_overlay, ways)
     }
@@ -4419,6 +4431,42 @@ pub enum ApplicationEvent {
         request: ServeRequest,
         error: String,
     },
+    /// Live state update from `D`'s interactive pairing SSE stream.
+    InteractiveDesktopUpdated {
+        owner_id: uuid::Uuid,
+        state: crate::protocol::interactive_pairing::InteractiveDesktopState,
+    },
+    /// Opening `D`'s interactive pairing attempt failed before streaming began.
+    InteractiveDesktopOpenFailed {
+        owner_id: uuid::Uuid,
+        error: String,
+    },
+    /// Answer to submitting `L -> D` on `D`.
+    InteractiveDesktopCodeAnswered {
+        owner_id: uuid::Uuid,
+        answer: crate::protocol::interactive_pairing::InteractiveDesktopSubmitAnswer,
+    },
+    /// Answer to cancelling `D`'s interactive pairing attempt (serialized
+    /// against Invite release).
+    InteractiveDesktopCancelAnswered {
+        owner_id: uuid::Uuid,
+        answer: crate::protocol::interactive_pairing::InteractiveDesktopCancelAnswer,
+    },
+    /// Live state update from `L`'s interactive pairing SSE stream.
+    InteractiveLaptopUpdated {
+        owner_id: uuid::Uuid,
+        state: crate::protocol::interactive_pairing::InteractiveLaptopState,
+    },
+    /// Starting `L`'s interactive pairing exchange failed before streaming began.
+    InteractiveLaptopStartFailed {
+        owner_id: uuid::Uuid,
+        error: String,
+    },
+    /// Answer to submitting `D -> L` on `L`.
+    InteractiveLaptopCodeAnswered {
+        owner_id: uuid::Uuid,
+        answer: crate::protocol::interactive_pairing::InteractiveLaptopSubmitAnswer,
+    },
     /// What the preview `request` asked for found the Invite to offer.
     InvitePreviewed {
         request: ConnectRequest,
@@ -4825,6 +4873,8 @@ pub enum CommandId {
     PasteText(String),
     InsertConnectText(String),
     DeleteConnectTextBackward,
+    InsertServeInteractiveText(String),
+    DeleteServeInteractiveTextBackward,
 }
 
 /// What one terminal event came to: whether it changed anything on screen,
@@ -5225,6 +5275,28 @@ pub enum ApplicationTransition {
     /// [`ApplicationEvent::ShortCodeIssued`] or
     /// [`ApplicationEvent::ShortCodeIssuanceFailed`], either naming the request.
     IssueShortCode(ServeRequest),
+    /// Explicitly open ONE interactive pairing attempt on `D` and stream state
+    /// updates back to `/serve`.
+    OpenInteractiveDesktop(crate::protocol::interactive_pairing::OpenInteractiveDesktopRequest),
+    /// Submit the user-typed `L -> D` code on `D`.
+    SubmitInteractiveDesktopCode(
+        crate::protocol::interactive_pairing::SubmitInteractiveCodeRequest,
+    ),
+    /// Explicitly cancel `D`'s active interactive pairing attempt (serialized
+    /// against release) and drop the owning stream.
+    CancelInteractiveDesktop {
+        owner_id: uuid::Uuid,
+    },
+    /// Start ONE locked interactive pairing exchange on `L` and stream state
+    /// updates back to `/pair`.
+    StartInteractiveLaptop(crate::protocol::interactive_pairing::StartInteractiveLaptopRequest),
+    /// Submit the user-typed `D -> L` code on `L`.
+    SubmitInteractiveLaptopCode(crate::protocol::interactive_pairing::SubmitInteractiveCodeRequest),
+    /// Explicitly cancel `L`'s active interactive pairing exchange and drop the
+    /// owning stream.
+    CancelInteractiveLaptop {
+        owner_id: uuid::Uuid,
+    },
     /// Inspect a pasted Invite, and answer with
     /// [`ApplicationEvent::InvitePreviewed`] or
     /// [`ApplicationEvent::InvitePreviewFailed`], either naming `request`.
@@ -6420,6 +6492,77 @@ impl Application {
                 self.state.serve_overlay.new_code_refused(request, error);
                 Ok(ApplicationTransition::Continue)
             }
+            ApplicationEvent::InteractiveDesktopUpdated { owner_id, state } => {
+                let now = self.state.interactive_now();
+                if let Some(session) = self.state.serve_overlay.interactive_mut()
+                    && session.owner_id() == owner_id
+                {
+                    session.apply_state(state, now);
+                }
+                Ok(ApplicationTransition::Continue)
+            }
+            ApplicationEvent::InteractiveDesktopOpenFailed { owner_id, error } => {
+                if let Some(session) = self.state.serve_overlay.interactive_mut()
+                    && session.owner_id() == owner_id
+                {
+                    session.apply_open_failed(error);
+                }
+                Ok(ApplicationTransition::Continue)
+            }
+            ApplicationEvent::InteractiveDesktopCodeAnswered { owner_id, answer } => {
+                if let Some(session) = self.state.serve_overlay.interactive_mut()
+                    && session.owner_id() == owner_id
+                {
+                    session.apply_submit_answer(answer);
+                }
+                Ok(ApplicationTransition::Continue)
+            }
+            ApplicationEvent::InteractiveDesktopCancelAnswered { owner_id, answer } => {
+                if let Some(session) = self.state.serve_overlay.interactive_mut()
+                    && session.owner_id() == owner_id
+                {
+                    session.apply_cancel_answer(answer);
+                }
+                Ok(ApplicationTransition::Continue)
+            }
+            ApplicationEvent::InteractiveLaptopUpdated { owner_id, state } => {
+                match state {
+                    crate::protocol::interactive_pairing::InteractiveLaptopState::Delivered {
+                        invite,
+                        preview,
+                        ..
+                    } => {
+                        self.state
+                            .connect_overlay
+                            .interactive_delivered(owner_id, invite, preview);
+                    }
+                    other => {
+                        let now = self.state.interactive_now();
+                        if let Some(session) = self.state.connect_overlay.interactive_mut()
+                            && session.owner_id() == owner_id
+                        {
+                            session.apply_state(other, now);
+                        }
+                    }
+                }
+                Ok(ApplicationTransition::Continue)
+            }
+            ApplicationEvent::InteractiveLaptopStartFailed { owner_id, error } => {
+                if let Some(session) = self.state.connect_overlay.interactive_mut()
+                    && session.owner_id() == owner_id
+                {
+                    session.apply_start_failed(error);
+                }
+                Ok(ApplicationTransition::Continue)
+            }
+            ApplicationEvent::InteractiveLaptopCodeAnswered { owner_id, answer } => {
+                if let Some(session) = self.state.connect_overlay.interactive_mut()
+                    && session.owner_id() == owner_id
+                {
+                    session.apply_submit_answer(answer);
+                }
+                Ok(ApplicationTransition::Continue)
+            }
             ApplicationEvent::InvitePreviewed {
                 request,
                 invite,
@@ -7177,6 +7320,18 @@ impl Application {
             }
             CommandId::DeleteConnectTextBackward => {
                 self.state.connect_overlay.delete_backward();
+                Ok(ApplicationTransition::Continue)
+            }
+            CommandId::InsertServeInteractiveText(text) => {
+                if let Some(session) = self.state.serve_overlay.interactive_mut() {
+                    session.insert_text(&text);
+                }
+                Ok(ApplicationTransition::Continue)
+            }
+            CommandId::DeleteServeInteractiveTextBackward => {
+                if let Some(session) = self.state.serve_overlay.interactive_mut() {
+                    session.delete_backward();
+                }
                 Ok(ApplicationTransition::Continue)
             }
             CommandId::ActivateCompletion(mode) => {
@@ -11445,9 +11600,28 @@ impl Application {
                 if self.state.connect_overlay.accepting().is_some() {
                     return Ok(ApplicationTransition::Continue);
                 }
-                if self.state.connect_overlay.confirm()
-                    || self.state.connect_overlay.choose_machine()
-                {
+                if let Some(session) = self.state.connect_overlay.interactive_mut() {
+                    if let Some(start_req) = session.confirm_relay() {
+                        return Ok(ApplicationTransition::StartInteractiveLaptop(start_req));
+                    }
+                    if let Some(code_req) = session.submit_code() {
+                        return Ok(ApplicationTransition::SubmitInteractiveLaptopCode(code_req));
+                    }
+                    return Ok(ApplicationTransition::Continue);
+                }
+                if self.state.connect_overlay.confirm() {
+                    return Ok(ApplicationTransition::Continue);
+                }
+                if self.state.settings().interactive_pairing {
+                    if let Some(maybe_start) =
+                        self.state.connect_overlay.choose_machine_interactive()
+                    {
+                        return Ok(maybe_start.map_or(
+                            ApplicationTransition::Continue,
+                            ApplicationTransition::StartInteractiveLaptop,
+                        ));
+                    }
+                } else if self.state.connect_overlay.choose_machine() {
                     return Ok(ApplicationTransition::Continue);
                 }
                 if let Some((request, fetch)) = self.state.connect_overlay.begin_fetching() {
@@ -11570,6 +11744,13 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ConnectClose => {
+                if let Some(live_owner) = self.state.connect_overlay.leave_interactive() {
+                    return Ok(
+                        live_owner.map_or(ApplicationTransition::Continue, |owner_id| {
+                            ApplicationTransition::CancelInteractiveLaptop { owner_id }
+                        }),
+                    );
+                }
                 self.state.connect_overlay.back();
                 Ok(ApplicationTransition::Continue)
             }
@@ -11761,12 +11942,20 @@ impl Application {
                 self.state.with_serve_ways(ServeOverlay::toggle_selected);
                 Ok(ApplicationTransition::Continue)
             }
-            SemanticCommandId::ServeConfirm => Ok(self
-                .state
-                .with_serve_ways(ServeOverlay::issue_request)
-                .map_or(ApplicationTransition::Continue, |(request, issuance)| {
-                    ApplicationTransition::IssueInvite { request, issuance }
-                })),
+            SemanticCommandId::ServeConfirm => {
+                if let Some(session) = self.state.serve_overlay.interactive_mut() {
+                    return Ok(session.submit_code().map_or(
+                        ApplicationTransition::Continue,
+                        ApplicationTransition::SubmitInteractiveDesktopCode,
+                    ));
+                }
+                Ok(self
+                    .state
+                    .with_serve_ways(ServeOverlay::issue_request)
+                    .map_or(ApplicationTransition::Continue, |(request, issuance)| {
+                        ApplicationTransition::IssueInvite { request, issuance }
+                    }))
+            }
             SemanticCommandId::ServeCopyInvite => {
                 Ok(self.state.serve_overlay.copy_text().map(Into::into).map_or(
                     ApplicationTransition::Continue,
@@ -11835,7 +12024,32 @@ impl Application {
                 self.state.serve_overlay.hide_qr_code();
                 Ok(ApplicationTransition::Continue)
             }
+            SemanticCommandId::ServeInteractivePair => {
+                let enabled = self.state.settings().interactive_pairing;
+                match self.state.serve_overlay.open_interactive(enabled) {
+                    Ok(request) => Ok(ApplicationTransition::OpenInteractiveDesktop(request)),
+                    Err(error) => {
+                        self.state.serve_overlay.set_view_error(error);
+                        Ok(ApplicationTransition::Continue)
+                    }
+                }
+            }
+            SemanticCommandId::ServeInteractiveReplace => Ok(self
+                .state
+                .serve_overlay
+                .begin_interactive_replacement()
+                .map_or(ApplicationTransition::Continue, |(request, issuance)| {
+                    ApplicationTransition::IssueInvite { request, issuance }
+                })),
             SemanticCommandId::ServeClose => {
+                if let Some(session) = self.state.serve_overlay.interactive() {
+                    if session.is_live() {
+                        let owner_id = session.owner_id();
+                        return Ok(ApplicationTransition::CancelInteractiveDesktop { owner_id });
+                    }
+                    let _ = self.state.serve_overlay.dismiss_interactive();
+                    return Ok(ApplicationTransition::Continue);
+                }
                 self.state.serve_overlay.back();
                 Ok(ApplicationTransition::Continue)
             }
@@ -15094,7 +15308,37 @@ impl Application {
                 .rename_dialog
                 .view()
                 .is_some_and(|dialog| dialog.deriving)
+            || self
+                .state
+                .serve_overlay
+                .interactive()
+                .is_some_and(|session| session.has_live_countdown())
+            || self
+                .state
+                .connect_overlay
+                .interactive()
+                .is_some_and(|session| session.has_live_countdown())
             || self.transcript_drag_scroll().is_some()
+    }
+
+    /// The owning `Uuid`s of any currently live interactive pairing sessions on
+    /// `/serve` (`D`) and `/pair` (`L`), so the event loop drops any SSE stream
+    /// whose UI has closed.
+    pub(super) fn live_interactive_owners(&self) -> (Option<uuid::Uuid>, Option<uuid::Uuid>) {
+        let desktop = self
+            .state
+            .serve_overlay
+            .interactive()
+            .filter(|session| session.is_live())
+            .map(|session| session.owner_id());
+        let laptop = self.state.connect_overlay.live_interactive_owner();
+        (desktop, laptop)
+    }
+
+    /// Sets a deterministic clock instant for interactive pairing countdown
+    /// rendering tests.
+    pub fn set_interactive_now_for_tests(&mut self, now: std::time::Instant) {
+        self.state.interactive_now_override = Some(now);
     }
 
     /// Advances presentation animation one frame. Called from the run loop's

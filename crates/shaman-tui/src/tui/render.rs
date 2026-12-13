@@ -822,6 +822,20 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         }
         return;
     }
+    if let Some(interactive) = overlay.interactive() {
+        let width = area.width.saturating_sub(2);
+        let lines = interactive.render_lines(state.interactive_now(), width, theme);
+        render_overlay_box(
+            frame,
+            state,
+            SelectionSurface::Connect,
+            area,
+            lines,
+            " Connect ",
+            theme,
+        );
+        return;
+    }
     if let Some((machine, typed, error)) = overlay.code_entry() {
         let lines = code_entry_lines(machine, typed, error, area, theme);
         render_overlay_box(

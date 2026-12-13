@@ -681,8 +681,12 @@ pub(super) fn command_for_serve_overlay_event(
     mode: ServeInputMode,
     identity: ServeIdentityKeys,
 ) -> Option<CommandId> {
-    let InputEvent::Key(key) = event else {
-        return None;
+    let key = match event {
+        InputEvent::Paste(text) if mode == ServeInputMode::InteractiveCode => {
+            return Some(CommandId::InsertServeInteractiveText(text));
+        }
+        InputEvent::Key(key) => key,
+        _ => return None,
     };
     if key.kind != KeyEventKind::Press {
         return None;
@@ -721,6 +725,28 @@ pub(super) fn command_for_serve_overlay_event(
             (KeyCode::Esc | KeyCode::Char('q'), KeyModifiers::NONE) => {
                 Some(SemanticCommandId::ServeHideQrCode)
             }
+            _ => None,
+        },
+        ServeInputMode::InteractiveCode => match (key.code, key.modifiers) {
+            (KeyCode::Esc, KeyModifiers::NONE) => Some(SemanticCommandId::ServeClose),
+            (KeyCode::Enter, KeyModifiers::NONE) => Some(SemanticCommandId::ServeConfirm),
+            (KeyCode::Backspace, KeyModifiers::NONE) => {
+                return Some(CommandId::DeleteServeInteractiveTextBackward);
+            }
+            (KeyCode::Char(character), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                return Some(CommandId::InsertServeInteractiveText(character.to_string()));
+            }
+            _ => None,
+        },
+        ServeInputMode::InteractiveUncertain => match pressed {
+            (KeyCode::Char('r'), KeyModifiers::NONE) => {
+                Some(SemanticCommandId::ServeInteractiveReplace)
+            }
+            (KeyCode::Esc, KeyModifiers::NONE) => Some(SemanticCommandId::ServeClose),
+            _ => None,
+        },
+        ServeInputMode::InteractiveWaiting => match pressed {
+            (KeyCode::Esc, KeyModifiers::NONE) => Some(SemanticCommandId::ServeClose),
             _ => None,
         },
         ServeInputMode::RemovalArmed { every } => match pressed {
@@ -770,6 +796,9 @@ pub(super) fn command_for_serve_overlay_event(
             (KeyCode::Char('c'), KeyModifiers::NONE) => Some(SemanticCommandId::ServeCopyShortCode),
             (KeyCode::Char('n'), KeyModifiers::NONE) => Some(SemanticCommandId::ServeNewShortCode),
             (KeyCode::Char('q'), KeyModifiers::NONE) => Some(SemanticCommandId::ServeShowQrCode),
+            (KeyCode::Char('p'), KeyModifiers::NONE) => {
+                Some(SemanticCommandId::ServeInteractivePair)
+            }
             (KeyCode::Char('f'), KeyModifiers::NONE) => {
                 Some(SemanticCommandId::ServeToggleFingerprint)
             }
@@ -869,7 +898,10 @@ pub(super) fn command_for_connect_overlay_event(
         InputEvent::Paste(text)
             if matches!(
                 mode,
-                ConnectInputMode::Invite | ConnectInputMode::Code | ConnectInputMode::Name
+                ConnectInputMode::Invite
+                    | ConnectInputMode::Code
+                    | ConnectInputMode::InteractiveCode
+                    | ConnectInputMode::Name
             ) =>
         {
             return Some(CommandId::InsertConnectText(text));
@@ -923,14 +955,28 @@ pub(super) fn command_for_connect_overlay_event(
         (ConnectInputMode::Login, KeyCode::Char('c'), KeyModifiers::NONE) => {
             Some(CommandId::InvokeSemantic(SemanticCommandId::RelayCopyCode))
         }
-        (ConnectInputMode::Invite, KeyCode::Up, KeyModifiers::NONE)
-        | (ConnectInputMode::Invite, KeyCode::Char('p'), KeyModifiers::CONTROL) => Some(
-            CommandId::InvokeSemantic(SemanticCommandId::ConnectPrevious),
-        ),
-        (ConnectInputMode::Invite, KeyCode::Down, KeyModifiers::NONE)
-        | (ConnectInputMode::Invite, KeyCode::Char('n'), KeyModifiers::CONTROL) => {
-            Some(CommandId::InvokeSemantic(SemanticCommandId::ConnectNext))
-        }
+        (
+            ConnectInputMode::Invite | ConnectInputMode::InteractiveRelay,
+            KeyCode::Up,
+            KeyModifiers::NONE,
+        )
+        | (
+            ConnectInputMode::Invite | ConnectInputMode::InteractiveRelay,
+            KeyCode::Char('p'),
+            KeyModifiers::CONTROL,
+        ) => Some(CommandId::InvokeSemantic(
+            SemanticCommandId::ConnectPrevious,
+        )),
+        (
+            ConnectInputMode::Invite | ConnectInputMode::InteractiveRelay,
+            KeyCode::Down,
+            KeyModifiers::NONE,
+        )
+        | (
+            ConnectInputMode::Invite | ConnectInputMode::InteractiveRelay,
+            KeyCode::Char('n'),
+            KeyModifiers::CONTROL,
+        ) => Some(CommandId::InvokeSemantic(SemanticCommandId::ConnectNext)),
         (ConnectInputMode::Invite, KeyCode::Tab, KeyModifiers::NONE) => Some(
             CommandId::InvokeSemantic(SemanticCommandId::ConnectFocusNext),
         ),
@@ -1038,6 +1084,8 @@ pub(super) fn command_for_connect_overlay_event(
         (
             ConnectInputMode::Invite
             | ConnectInputMode::Code
+            | ConnectInputMode::InteractiveRelay
+            | ConnectInputMode::InteractiveCode
             | ConnectInputMode::Confirm
             | ConnectInputMode::Name
             | ConnectInputMode::Ways
@@ -1047,12 +1095,18 @@ pub(super) fn command_for_connect_overlay_event(
             KeyModifiers::NONE,
         ) => Some(CommandId::InvokeSemantic(SemanticCommandId::ConnectConfirm)),
         (
-            ConnectInputMode::Invite | ConnectInputMode::Code | ConnectInputMode::Name,
+            ConnectInputMode::Invite
+            | ConnectInputMode::Code
+            | ConnectInputMode::InteractiveCode
+            | ConnectInputMode::Name,
             KeyCode::Backspace,
             KeyModifiers::NONE,
         ) => Some(CommandId::DeleteConnectTextBackward),
         (
-            ConnectInputMode::Invite | ConnectInputMode::Code | ConnectInputMode::Name,
+            ConnectInputMode::Invite
+            | ConnectInputMode::Code
+            | ConnectInputMode::InteractiveCode
+            | ConnectInputMode::Name,
             KeyCode::Char(character),
             KeyModifiers::NONE | KeyModifiers::SHIFT,
         ) => Some(CommandId::InsertConnectText(character.to_string())),

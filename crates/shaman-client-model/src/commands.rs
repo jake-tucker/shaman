@@ -454,6 +454,12 @@ pub enum SemanticCommandId {
     /// takes it down again.
     ServeShowQrCode,
     ServeHideQrCode,
+    /// Explicitly opens one experimental interactive pairing attempt for the
+    /// live invite shown in `/serve`.
+    ServeInteractivePair,
+    /// Immediately issues a replacement invite after uncertain interactive
+    /// delivery in `/serve`.
+    ServeInteractiveReplace,
     ServeRelayLogin,
     ServeRelayServeThrough,
     ServeRelayAdd,
@@ -1081,6 +1087,8 @@ impl SemanticCommandId {
             Self::ServeRemoveEveryPeer => "serve.peers.remove",
             Self::ServeShowQrCode => "serve.qr-code.show",
             Self::ServeHideQrCode => "serve.qr-code.hide",
+            Self::ServeInteractivePair => "serve.interactive-pairing.open",
+            Self::ServeInteractiveReplace => "serve.interactive-pairing.replace",
             Self::ServeRelayLogin => "serve.relay.login",
             Self::ServeRelayServeThrough => "serve.relay.serve-through",
             Self::ServeRelayAdd => "serve.relay.add",

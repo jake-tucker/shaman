@@ -10,6 +10,7 @@
 //! command exits is [`EXIT_STATUSES`], which `docs/relay/README.md` repeats.
 
 mod interrupted;
+mod pair;
 mod peers;
 mod update;
 mod wsl;
@@ -39,6 +40,7 @@ use crate::{
     relay_said,
 };
 
+pub use pair::PairArguments;
 pub use peers::{InviteGrantArguments, PeersArguments};
 pub use update::{
     NOT_UPDATED, UPDATE_EXIT_STATUSES, UpdateArguments, update, update_exit_status_help,
@@ -149,6 +151,10 @@ pub enum ServeCommand {
     /// before it, so running this twice kills the first.
     #[command(after_help = exit_status_help())]
     Invite(InviteArguments),
+    /// Guides an interactive terminal (locally or over authenticated SSH)
+    /// through experimental two-code interactive pairing over a shared relay.
+    #[command(after_help = exit_status_help())]
+    Pair(PairArguments),
     /// Lists this server's peers, the servers and phones that may reach it,
     /// removes them, and changes what each may do here.
     #[command(after_help = exit_status_help())]
@@ -255,6 +261,7 @@ pub async fn relay(config: ManagedClientConfig, command: RelayCommand) -> u8 {
 pub async fn serve(config: ManagedClientConfig, command: ServeCommand) -> u8 {
     match command {
         ServeCommand::Invite(arguments) => invite(config, arguments).await,
+        ServeCommand::Pair(arguments) => pair::pair(config, arguments).await,
         ServeCommand::Peers(arguments) => peers::peers(config, arguments).await,
     }
 }

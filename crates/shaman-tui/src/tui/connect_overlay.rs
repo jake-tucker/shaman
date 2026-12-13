@@ -32,16 +32,19 @@
 
 use std::collections::HashMap;
 
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::protocol::{
     DeliveredInvite, FetchShortInviteRequest, InvitePreview, InviteText, Outlook, PairBackOffers,
     RedeemInviteRequest, RelayLogin, RelayLoginOutcome, Remote, RemoteHealth, RemoteStatus,
-    ShortCode, UnreachableReason, Way, opens_as_an_invite,
+    ShortCode, UnreachableReason, Way, interactive_pairing::StartInteractiveLaptopRequest,
+    opens_as_an_invite,
 };
 
 use super::{
     found_machines::{FoundMachine, FoundMachines, MachineChoice},
+    interactive_pairing::LaptopInteractiveSession,
     list_window::ListWindow,
     pair_back::{Accepting, OfferBook, PairBackChoice, PickerRow, PickerRows},
     pointer_targets::PointerTargets,
@@ -115,6 +118,9 @@ enum ConnectOverlayState {
     },
     /// A machine chosen, its code being typed.
     CodeEntry(CodeEntry),
+    /// Experimental post-quantum interactive pairing on `L` through a shared
+    /// relay (ADR-0118, #1144).
+    Interactive(InteractiveEntry),
     /// That code asked for the machine's Invite under `request`. Its one try is
     /// under way and ends within a bound, so the reader stays to hear how: it
     /// says whether the code is dead, or brings the preview. Should they press
@@ -176,6 +182,15 @@ struct CodeEntry {
 /// it goes, and saying nothing of itself.
 #[derive(Clone, Default)]
 struct TypedCode(Zeroizing<String>);
+
+/// Active or concluded interactive pairing on `L` alongside the Invite entry
+/// state to restore when stepping back.
+#[derive(Clone, Debug)]
+struct InteractiveEntry {
+    session: LaptopInteractiveSession,
+    invite: InviteText,
+    invite_oversize: bool,
+}
 
 impl std::fmt::Debug for TypedCode {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -319,6 +334,13 @@ pub(super) enum ConnectInputMode {
     /// A machine's code, which takes what is typed and pasted as the Invite
     /// field does.
     Code,
+    /// Choosing which shared relay to lock interactive pairing to.
+    InteractiveRelay,
+    /// Typing the `D -> L` verification code in Step 1 of interactive pairing.
+    InteractiveCode,
+    /// Handshaking, showing `L -> D` in Step 2, or concluded interactive
+    /// pairing (`Esc` cancels or steps back).
+    InteractiveWaiting,
     Confirm,
     Name,
     Ways,
@@ -409,6 +431,104 @@ impl ConnectOverlay {
                 true
             }
         }
+    }
+
+    /// Chooses the machine Row Focus stands on at Invite entry when
+    /// `interactive_pairing` is enabled: begins experimental two-code
+    /// interactive pairing through the selected peer's shared relay(s).
+    ///
+    /// Returns `Some(maybe_start)` when a `Serving` peer was chosen;
+    /// `maybe_start` is `Some(req)` when a single shared relay is immediately
+    /// locked, or `None` when the user must pick among multiple shared relays.
+    pub(super) fn choose_machine_interactive(
+        &mut self,
+    ) -> Option<Option<StartInteractiveLaptopRequest>> {
+        let ConnectOverlayState::InviteEntry {
+            invite, oversize, ..
+        } = &self.state
+        else {
+            return None;
+        };
+        let invite = invite.clone();
+        let invite_oversize = *oversize;
+        match self.machines.choose() {
+            MachineChoice::Nothing | MachineChoice::Told => None,
+            MachineChoice::AsksForItsCode(machine) => {
+                let owner_id = Uuid::new_v4();
+                let (session, start_req) = LaptopInteractiveSession::begin(
+                    owner_id,
+                    machine.fingerprint,
+                    machine.waiting_at,
+                );
+                self.state = ConnectOverlayState::Interactive(InteractiveEntry {
+                    session,
+                    invite,
+                    invite_oversize,
+                });
+                Some(start_req)
+            }
+        }
+    }
+
+    pub(super) fn interactive(&self) -> Option<&LaptopInteractiveSession> {
+        match &self.state {
+            ConnectOverlayState::Interactive(entry) => Some(&entry.session),
+            _ => None,
+        }
+    }
+
+    pub(super) fn interactive_mut(&mut self) -> Option<&mut LaptopInteractiveSession> {
+        match &mut self.state {
+            ConnectOverlayState::Interactive(entry) => Some(&mut entry.session),
+            _ => None,
+        }
+    }
+
+    /// Returns the owning `Uuid` of any currently live interactive pairing
+    /// exchange before tearing down the overlay (e.g. closing `/pair`).
+    pub(super) fn live_interactive_owner(&self) -> Option<Uuid> {
+        self.interactive()
+            .filter(|session| session.is_live())
+            .map(LaptopInteractiveSession::owner_id)
+    }
+
+    /// Transitions from interactive pairing straight to the ordinary Invite
+    /// preview & confirmation screen once `L` receives a validated Invite.
+    /// Delivery alone grants nothing; the user must still confirm and redeem.
+    pub(super) fn interactive_delivered(
+        &mut self,
+        owner_id: Uuid,
+        invite: InviteText,
+        preview: InvitePreview,
+    ) {
+        if self
+            .interactive()
+            .is_some_and(|session| session.owner_id() == owner_id)
+        {
+            self.state = ConnectOverlayState::Confirming { invite, preview };
+            self.preview_window.scroll_to(0);
+        }
+    }
+
+    /// Leaves the interactive pairing screen back to Invite entry, wiping any
+    /// displayed code. Returns `None` if not in interactive pairing,
+    /// `Some(Some(owner_id))` if a live exchange must be cancelled on the
+    /// Server, or `Some(None)` if it was not live (e.g. choosing relay or
+    /// already closed).
+    pub(super) fn leave_interactive(&mut self) -> Option<Option<Uuid>> {
+        if !matches!(self.state, ConnectOverlayState::Interactive(_)) {
+            return None;
+        }
+        let ConnectOverlayState::Interactive(entry) = std::mem::take(&mut self.state) else {
+            return None;
+        };
+        let live_owner = entry.session.is_live().then(|| entry.session.owner_id());
+        self.state = ConnectOverlayState::InviteEntry {
+            invite: entry.invite,
+            oversize: entry.invite_oversize,
+            error: None,
+        };
+        Some(live_owner)
     }
 
     /// Asks for the Invite of the machine chosen by the code typed, where it is
@@ -657,6 +777,15 @@ impl ConnectOverlay {
         match &self.state {
             ConnectOverlayState::InviteEntry { .. } => ConnectInputMode::Invite,
             ConnectOverlayState::CodeEntry(_) => ConnectInputMode::Code,
+            ConnectOverlayState::Interactive(entry) => {
+                if entry.session.is_choosing_relay() {
+                    ConnectInputMode::InteractiveRelay
+                } else if entry.session.is_awaiting_code_input() {
+                    ConnectInputMode::InteractiveCode
+                } else {
+                    ConnectInputMode::InteractiveWaiting
+                }
+            }
             ConnectOverlayState::Confirming { .. } => ConnectInputMode::Confirm,
             ConnectOverlayState::Details(draft) => match draft.focus {
                 ConnectFocus::Name => ConnectInputMode::Name,
@@ -772,6 +901,9 @@ impl ConnectOverlay {
                 entry.typed = TypedCode(Zeroizing::new(prefix));
                 entry.error = None;
             }
+            ConnectOverlayState::Interactive(entry) => {
+                entry.session.insert_text(text);
+            }
             ConnectOverlayState::Details(draft) if draft.focus == ConnectFocus::Name => {
                 draft
                     .name
@@ -802,6 +934,9 @@ impl ConnectOverlay {
             ConnectOverlayState::CodeEntry(entry) => {
                 entry.typed.0.pop();
                 entry.error = None;
+            }
+            ConnectOverlayState::Interactive(entry) => {
+                entry.session.delete_backward();
             }
             ConnectOverlayState::Details(draft) if draft.focus == ConnectFocus::Name => {
                 draft.name.pop();
@@ -952,6 +1087,7 @@ impl ConnectOverlay {
     pub(super) fn select_previous(&mut self) {
         match &mut self.state {
             ConnectOverlayState::InviteEntry { .. } => self.machines.walk(false),
+            ConnectOverlayState::Interactive(entry) => entry.session.select_previous_relay(),
             ConnectOverlayState::Details(draft) => {
                 draft.select_previous();
                 self.ways_window.reveal();
@@ -968,6 +1104,7 @@ impl ConnectOverlay {
     pub(super) fn select_next(&mut self) {
         match &mut self.state {
             ConnectOverlayState::InviteEntry { .. } => self.machines.walk(true),
+            ConnectOverlayState::Interactive(entry) => entry.session.select_next_relay(),
             ConnectOverlayState::Details(draft) => {
                 draft.select_next();
                 self.ways_window.reveal();

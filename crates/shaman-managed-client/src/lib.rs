@@ -52,7 +52,7 @@ mod recovery;
 pub mod temporary;
 pub mod update_leftovers;
 
-pub use administration::Administration;
+pub use administration::{Administration, InteractiveDesktopStream, InteractiveLaptopStream};
 pub use handover::{LaunchedServer, ReplacementStop, ask_replacement_stop, launch_server};
 pub use keeper::{
     KeeperTimings, WSL_KEEP_MANUAL_STOP_EXIT_CODE, WslKeepOutcome, keep_server, keep_wsl_server,
@@ -729,6 +729,75 @@ impl ManagedClient {
         request: crate::protocol::FetchShortInviteRequest,
     ) -> Result<crate::protocol::DeliveredInvite> {
         self.administration().fetch_short_invite(request).await
+    }
+
+    /// Reads whether `interactive_pairing` is currently enabled on this Server.
+    pub async fn interactive_pairing_status(
+        &self,
+    ) -> Result<crate::protocol::interactive_pairing::InteractivePairingStatus> {
+        self.administration().interactive_pairing_status().await
+    }
+
+    /// Explicitly opens ONE interactive pairing attempt on `D` owned by
+    /// `request.owner_id`.
+    pub async fn open_interactive_desktop(
+        &self,
+        request: crate::protocol::interactive_pairing::OpenInteractiveDesktopRequest,
+    ) -> Result<InteractiveDesktopStream> {
+        self.administration()
+            .open_interactive_desktop(request)
+            .await
+    }
+
+    /// Submits the user-typed `L -> D` code on `D` as `request.owner_id`.
+    pub async fn submit_interactive_desktop_code(
+        &self,
+        request: crate::protocol::interactive_pairing::SubmitInteractiveCodeRequest,
+    ) -> Result<crate::protocol::interactive_pairing::InteractiveDesktopSubmitAnswer> {
+        self.administration()
+            .submit_interactive_desktop_code(request)
+            .await
+    }
+
+    /// Cancels `D`'s active interactive pairing attempt as `request.owner_id`.
+    pub async fn cancel_interactive_desktop(
+        &self,
+        request: crate::protocol::interactive_pairing::CancelInteractiveRequest,
+    ) -> Result<crate::protocol::interactive_pairing::InteractiveDesktopCancelAnswer> {
+        self.administration()
+            .cancel_interactive_desktop(request)
+            .await
+    }
+
+    /// Starts ONE locked interactive pairing exchange on `L` owned by
+    /// `request.owner_id`.
+    pub async fn start_interactive_laptop(
+        &self,
+        request: crate::protocol::interactive_pairing::StartInteractiveLaptopRequest,
+    ) -> Result<InteractiveLaptopStream> {
+        self.administration()
+            .start_interactive_laptop(request)
+            .await
+    }
+
+    /// Submits the user-typed `D -> L` code on `L` as `request.owner_id`.
+    pub async fn submit_interactive_laptop_code(
+        &self,
+        request: crate::protocol::interactive_pairing::SubmitInteractiveCodeRequest,
+    ) -> Result<crate::protocol::interactive_pairing::InteractiveLaptopSubmitAnswer> {
+        self.administration()
+            .submit_interactive_laptop_code(request)
+            .await
+    }
+
+    /// Cancels `L`'s active interactive pairing exchange as `request.owner_id`.
+    pub async fn cancel_interactive_laptop(
+        &self,
+        request: crate::protocol::interactive_pairing::CancelInteractiveRequest,
+    ) -> Result<crate::protocol::interactive_pairing::InteractiveLaptopCancelAnswer> {
+        self.administration()
+            .cancel_interactive_laptop(request)
+            .await
     }
 
     pub async fn preview_invite(
