@@ -1,5 +1,6 @@
 // Throwaway: can a phone scan three invite sizes in a terminal?
 // Left/right changes the fixture, up/down compares L2, L4, M2 and M4.
+mod paint;
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
     event::{
@@ -95,6 +96,15 @@ fn report() {
         }
         for (level, margin) in MODES {
             if let Some(code) = qr::draw(&text, level, margin) {
+                if level == EcLevel::L && margin == 2 {
+                    for (style, name) in paint::NAMES.iter().enumerate() {
+                        println!(
+                            "{name} simulated exact at full / quarter resolution = {} / {}",
+                            paint::simulated(&code, style, &text, 1),
+                            paint::simulated(&code, style, &text, 4)
+                        );
+                    }
+                }
                 let exact = reader::read_back(&code.lines()).as_deref() == Some(&text);
                 println!(
                     "{level:?}{margin}  {}x{}  software exact = {exact}",
@@ -110,20 +120,25 @@ fn report() {
 
 fn run(out: &mut impl Write) -> io::Result<()> {
     let (mut case, mut mode) = (0, 0);
+    let mut style = 0;
     let mut status = String::new();
     let mut clipboard = None;
     loop {
         let (w, h) = terminal::size()?;
-        let (bytes, text) = fixture(case);
+        let (_, text) = fixture(case);
         let (level, margin) = MODES[mode];
         let code = qr::draw(&text, level, margin);
         let mut lines = vec![];
         let mut size = String::new();
         if let Some(code) = code {
-            let (cols, rows) = (code.columns(), code.rows() + 1);
+            let (cols, rows) = if style == 1 {
+                (2 * code.columns(), code.columns() + 1)
+            } else {
+                (code.columns(), code.rows() + 1)
+            };
             size = format!("{cols}x{rows}");
             if cols <= w as usize && rows <= h as usize {
-                lines = code.ansi_lines();
+                lines = paint::lines(&code, style);
             } else {
                 lines.push(format!("Need {size}  c copy"));
             }
@@ -132,9 +147,10 @@ fn run(out: &mut impl Write) -> io::Result<()> {
         }
         let caption = if status.is_empty() {
             format!(
-                "{} {} {level:?}{margin} {size} in {w}x{h}  {bytes}B  1-4  up/down  v check  c copy  q quit",
+                "{} {} {level:?}{margin} {size} in {w}x{h}  {} [r]  1-4  v check  c copy  q quit",
                 case + 1,
-                CASES[case]
+                CASES[case],
+                paint::NAMES[style]
             )
         } else {
             status.clone()
@@ -202,6 +218,7 @@ fn run(out: &mut impl Write) -> io::Result<()> {
                             "Clipboard unavailable".into()
                         };
                     }
+                    KeyCode::Char('r') => style = (style + 1) % paint::NAMES.len(),
                     KeyCode::Right => case = (case + 1) % 4,
                     KeyCode::Left => case = (case + 3) % 4,
                     KeyCode::Char(n @ '1'..='4') => case = n as usize - '1' as usize,

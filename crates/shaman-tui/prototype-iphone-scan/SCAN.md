@@ -16,3 +16,13 @@ Use iPhone Camera or Code Scanner to copy the decoded text. With Universal Clipb
 Try five independent acquisitions per case, pointing away between attempts. Start with 1 and 2 at L2, then enlarge to at least 80 × 28 for 3. Record phone, iOS, scanner, display scaling, terminal, font, successes within two seconds, slower reads, misses and mismatches. Verify exact text at least once per case and retain any unexpected synthetic output. Repeat with another font or terminal if available. For misses compare L4 then M2 with the same setup and enough rows. Record the trade-off before choosing a default.
 
 The software reader reconstructs ideal square pixels from half blocks. It cannot assess glyph seams, display scaling, physical camera focus or the iOS app's VisionKit scanner.
+
+## After the first physical failure
+
+Press **r** to cycle renderers. Keep the fixture and correction unchanged.
+
+- **Compact** paints the upper module as the cell background and draws only a lower half block where the two modules differ. This keeps the sizes above.
+- **Large** uses only background colours, two spaces per module. At L2 it needs 90 × 46 for LAN + relay, 82 × 42 for LAN and 106 × 54 for multi-address.
+- **Original** reproduces the white seams reported in the first screenshot.
+
+The report now also approximates the screenshot with 14 × 30 pixel cells and a 24 pixel high glyph, and repeats decoding after 4 × 4 pixel averaging. For all three fixtures at L2, Original failed both simulations, Compact passed only after averaging, and Large passed both. These are synthetic raster checks. The iPhone has not yet been tried on either replacement.
