@@ -24,14 +24,15 @@
 use std::{
     fmt, fs, io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
 };
 
 use serde::{Deserialize, Serialize};
 use shaman_identity::{
     AppleEnvelopeAlgorithm, AppleEnvelopeError, AppleKeyEnvelope, CallbackSigner,
     CanonicalIdentity, FORMAT_V1, Fingerprint, IdentitySigner, ML_DSA_65_PUBLIC_KEY_LEN,
-    ML_DSA_87_PUBLIC_KEY_LEN, SelfCheckError, SignError as IdentitySignError, generate_ml_dsa_seed,
+    ML_DSA_87_PUBLIC_KEY_LEN, SelfCheckError, SignError as IdentitySignError, Signer,
+    generate_ml_dsa_seed,
 };
 use shaman_pairing::relay::RELAYS_FILE;
 
@@ -360,14 +361,77 @@ impl PhoneIdentityRecord {
     }
 }
 
+enum PhoneSignerState {
+    Active(IdentitySigner),
+    Invalidated(String),
+}
+
+struct PhoneSignerSlot {
+    identity: CanonicalIdentity,
+    state: RwLock<PhoneSignerState>,
+}
+
+/// Wraps a loaded phone [`IdentitySigner`] so any permanent hardware signing
+/// failure immediately drops the held key handle and latches persistent
+/// invalidation for every subsequent caller (`LoadedPhoneIdentity::sign` and
+/// `LoadedPhoneIdentity::signer`) without invoking the hardware bridge again.
+struct PhoneWatchedSigner(Arc<PhoneSignerSlot>);
+
+impl Signer for PhoneWatchedSigner {
+    fn identity(&self) -> &CanonicalIdentity {
+        &self.0.identity
+    }
+
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, IdentitySignError> {
+        let active = {
+            let guard = self.0.state.read().expect("phone signer state lock");
+            match &*guard {
+                PhoneSignerState::Active(signer) => signer.clone(),
+                PhoneSignerState::Invalidated(reason) => {
+                    return Err(IdentitySignError::permanent(reason.clone()));
+                }
+            }
+        };
+        match active.sign(message) {
+            Ok(signature) => Ok(signature),
+            Err(IdentitySignError::Permanent(reason)) => {
+                // Drop the active handle outside the write lock so any hardware
+                // bridge Drop runs without holding the state lock.
+                let previous = {
+                    let mut guard = self.0.state.write().expect("phone signer state lock");
+                    std::mem::replace(&mut *guard, PhoneSignerState::Invalidated(reason.clone()))
+                };
+                drop(previous);
+                drop(active);
+                Err(IdentitySignError::permanent(reason))
+            }
+            Err(transient @ IdentitySignError::Transient(_)) => Err(transient),
+        }
+    }
+}
+
 /// Active, verified post-quantum phone identity ready to sign.
 #[derive(uniffi::Object)]
 pub struct LoadedPhoneIdentity {
     record: PhoneIdentityRecord,
+    slot: Arc<PhoneSignerSlot>,
     signer: IdentitySigner,
 }
 
 impl LoadedPhoneIdentity {
+    fn new(record: PhoneIdentityRecord, inner: IdentitySigner) -> Arc<Self> {
+        let slot = Arc::new(PhoneSignerSlot {
+            identity: inner.identity().clone(),
+            state: RwLock::new(PhoneSignerState::Active(inner)),
+        });
+        let signer = IdentitySigner::new(PhoneWatchedSigner(Arc::clone(&slot)));
+        Arc::new(Self {
+            record,
+            slot,
+            signer,
+        })
+    }
+
     /// Internal accessor for Rust callers (`shaman-thin-client` cutover #1146).
     #[allow(dead_code)]
     pub(crate) fn signer(&self) -> &IdentitySigner {
@@ -402,6 +466,23 @@ impl LoadedPhoneIdentity {
 
     pub fn canonical_identity_bytes(&self) -> Vec<u8> {
         self.signer.identity().as_bytes().to_vec()
+    }
+
+    /// Returns `true` once a permanent hardware signing failure has invalidated
+    /// this loaded identity (preserving stored relationships until explicit recovery).
+    pub fn is_invalidated(&self) -> bool {
+        matches!(
+            *self.slot.state.read().expect("phone signer state lock"),
+            PhoneSignerState::Invalidated(_)
+        )
+    }
+
+    /// Persistent invalidation explanation if [`Self::is_invalidated`] is `true`.
+    pub fn invalidation_reason(&self) -> Option<String> {
+        match &*self.slot.state.read().expect("phone signer state lock") {
+            PhoneSignerState::Active(_) => None,
+            PhoneSignerState::Invalidated(reason) => Some(reason.clone()),
+        }
     }
 
     pub fn sign(&self, message: Vec<u8>) -> Result<Vec<u8>, PhoneCustodyError> {
@@ -493,10 +574,7 @@ impl PhoneIdentityCustody {
                     let _ = self.store.delete_blob(verified.record.keychain_account);
                     return Err(err);
                 }
-                Ok(Arc::new(LoadedPhoneIdentity {
-                    record: verified.record,
-                    signer: verified.signer,
-                }))
+                Ok(LoadedPhoneIdentity::new(verified.record, verified.signer))
             }
         }
     }
@@ -568,10 +646,7 @@ impl PhoneIdentityCustody {
             let _ = self.store.delete_blob(old_account);
         }
 
-        Ok(Arc::new(LoadedPhoneIdentity {
-            record: verified.record,
-            signer: verified.signer,
-        }))
+        Ok(LoadedPhoneIdentity::new(verified.record, verified.signer))
     }
 
     /// Discards an uncommitted [`PreparedPhoneReplacement`] and deletes its
@@ -870,7 +945,7 @@ impl PhoneIdentityCustody {
             .self_check(&challenge)
             .map_err(error_from_self_check)?;
 
-        Ok(Arc::new(LoadedPhoneIdentity { record, signer }))
+        Ok(LoadedPhoneIdentity::new(record, signer))
     }
 
     fn clear_relationships_keeping_name(&self) -> Result<(), PhoneCustodyError> {
@@ -879,7 +954,14 @@ impl PhoneIdentityCustody {
                 message: format!("Could not open phone records directory: {err:#}"),
             }
         })?;
-        let existing_record: DeviceRecord = records.read().unwrap_or_default();
+        // `Records::read()` already returns `Ok(DeviceRecord::default())` when absent;
+        // propagate read/parse errors so unreadable `thin-client.json` never silently
+        // resets the device name.
+        let existing_record = records
+            .read()
+            .map_err(|err| PhoneCustodyError::Persistence {
+                message: format!("Could not read saved device record: {err:#}"),
+            })?;
 
         let entries =
             fs::read_dir(&self.directory).map_err(|err| PhoneCustodyError::Persistence {
@@ -1035,7 +1117,7 @@ fn error_from_self_check(err: SelfCheckError) -> PhoneCustodyError {
 mod tests {
     use std::{
         collections::HashMap,
-        sync::atomic::{AtomicBool, Ordering},
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
     use shaman_identity::{ML_DSA_SEED_LEN, SoftwareMlDsa65Signer, SoftwareMlDsa87Signer};
@@ -1092,6 +1174,14 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct SharedSignSpy {
+        fail_sign: Mutex<Option<PhoneEnclaveError>>,
+        corrupt_sig: AtomicBool,
+        sign_calls: AtomicUsize,
+        live_keys: AtomicUsize,
+    }
+
     struct SpyPhoneBridge {
         available: AtomicBool,
         supports_87: AtomicBool,
@@ -1099,8 +1189,7 @@ mod tests {
         fail_create_87: Mutex<Option<PhoneEnclaveError>>,
         fail_create_65: Mutex<Option<PhoneEnclaveError>>,
         fail_open: Mutex<Option<PhoneEnclaveError>>,
-        fail_sign: Mutex<Option<PhoneEnclaveError>>,
-        corrupt_sig: AtomicBool,
+        sign_spy: Arc<SharedSignSpy>,
         open_calls: Mutex<Vec<(PhoneKeyAlgorithm, Vec<u8>)>>,
     }
 
@@ -1113,8 +1202,7 @@ mod tests {
                 fail_create_87: Mutex::default(),
                 fail_create_65: Mutex::default(),
                 fail_open: Mutex::default(),
-                fail_sign: Mutex::default(),
-                corrupt_sig: AtomicBool::new(false),
+                sign_spy: Arc::default(),
                 open_calls: Mutex::default(),
             }
         }
@@ -1125,8 +1213,17 @@ mod tests {
             self.open_calls.lock().unwrap().len()
         }
 
+        fn sign_count(&self) -> usize {
+            self.sign_spy.sign_calls.load(Ordering::SeqCst)
+        }
+
+        fn live_key_count(&self) -> usize {
+            self.sign_spy.live_keys.load(Ordering::SeqCst)
+        }
+
         fn clear_spy(&self) {
             self.open_calls.lock().unwrap().clear();
+            self.sign_spy.sign_calls.store(0, Ordering::SeqCst);
         }
     }
 
@@ -1137,7 +1234,13 @@ mod tests {
 
     struct SpyPhoneKey {
         material: FakePhoneMaterial,
-        bridge: Arc<SpyPhoneBridge>,
+        sign_spy: Arc<SharedSignSpy>,
+    }
+
+    impl Drop for SpyPhoneKey {
+        fn drop(&mut self) {
+            self.sign_spy.live_keys.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 
     impl PhoneEnclaveKey for SpyPhoneKey {
@@ -1149,14 +1252,15 @@ mod tests {
         }
 
         fn sign(&self, message: Vec<u8>) -> Result<Vec<u8>, PhoneEnclaveError> {
-            if let Some(err) = self.bridge.fail_sign.lock().unwrap().clone() {
+            self.sign_spy.sign_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(err) = self.sign_spy.fail_sign.lock().unwrap().clone() {
                 return Err(err);
             }
             let mut sig = match &self.material {
                 FakePhoneMaterial::MlDsa87(s) => s.sign_pure(&message).unwrap().to_vec(),
                 FakePhoneMaterial::MlDsa65(s) => s.sign_pure(&message).unwrap().to_vec(),
             };
-            if self.bridge.corrupt_sig.load(Ordering::SeqCst) {
+            if self.sign_spy.corrupt_sig.load(Ordering::SeqCst) {
                 sig[0] ^= 0xff;
             }
             Ok(sig)
@@ -1255,14 +1359,10 @@ mod tests {
                     FakePhoneMaterial::MlDsa65(Box::new(SoftwareMlDsa65Signer::from_seed(&seed)))
                 }
             };
-            // Clone bridge reference via a thin wrapper in tests.
+            self.sign_spy.live_keys.fetch_add(1, Ordering::SeqCst);
             Ok(Arc::new(SpyPhoneKey {
                 material,
-                bridge: Arc::new(SpyPhoneBridge {
-                    fail_sign: Mutex::new(self.fail_sign.lock().unwrap().clone()),
-                    corrupt_sig: AtomicBool::new(self.corrupt_sig.load(Ordering::SeqCst)),
-                    ..Self::default()
-                }),
+                sign_spy: Arc::clone(&self.sign_spy),
             }))
         }
     }
@@ -1466,7 +1566,7 @@ mod tests {
         // 2. Restore original key + corrupt signature -> caught by fresh local challenge!
         store.write_blob(account, orig_envelope).unwrap();
         shaman_pairing::write_private_json(&record_path, &orig_record).unwrap();
-        bridge.corrupt_sig.store(true, Ordering::SeqCst);
+        bridge.sign_spy.corrupt_sig.store(true, Ordering::SeqCst);
         let err = custody.load_existing().err().unwrap();
         assert!(
             matches!(err, PhoneCustodyError::PermanentLoss { ref message } if message.contains("signature check")),
@@ -1520,7 +1620,7 @@ mod tests {
         *bridge.fail_open.lock().unwrap() = None;
 
         // 2. Failed replacement preparation leaves everything intact and cleans up its orphan Keychain item.
-        bridge.corrupt_sig.store(true, Ordering::SeqCst);
+        bridge.sign_spy.corrupt_sig.store(true, Ordering::SeqCst);
         assert!(matches!(
             custody.prepare_replacement(),
             Err(PhoneCustodyError::PermanentLoss { .. })
@@ -1528,7 +1628,7 @@ mod tests {
         assert_eq!(store.items.lock().unwrap().len(), 1, "no orphan left");
         assert!(remotes_path.exists());
         assert!(drafts_path.exists());
-        bridge.corrupt_sig.store(false, Ordering::SeqCst);
+        bridge.sign_spy.corrupt_sig.store(false, Ordering::SeqCst);
 
         // 3. Successful replacement preparation does NOT clear relationships yet!
         let prepared = custody.prepare_replacement().unwrap();
@@ -1558,5 +1658,135 @@ mod tests {
         // 5. Reload after simulated restart finds the committed replacement.
         let reloaded = custody.load_existing().unwrap();
         assert_eq!(reloaded.fingerprint(), committed.fingerprint());
+    }
+
+    #[test]
+    fn phone_permanent_signing_failure_invalidates_identity_immediately_without_reinvoking_bridge()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = Arc::new(SpyPhoneBridge::default());
+        let store = Arc::new(MemoryPhoneStore::default());
+        let custody = PhoneIdentityCustody::new(
+            dir.path().to_string_lossy().into_owned(),
+            bridge.clone(),
+            store.clone(),
+        );
+
+        let loaded = custody.load_or_create().unwrap();
+        assert!(!loaded.is_invalidated());
+        assert!(loaded.invalidation_reason().is_none());
+        assert_eq!(bridge.live_key_count(), 1);
+
+        let remotes_path = dir.path().join(shaman_pairing::REMOTES_FILE);
+        fs::write(&remotes_path, br#"[{"name":"desk"}]"#).unwrap();
+
+        // 1. Transient AuthOrLock does NOT invalidate; signing recovers once unlocked.
+        bridge.clear_spy();
+        *bridge.sign_spy.fail_sign.lock().unwrap() = Some(PhoneEnclaveError::AuthOrLock {
+            message: "phone locked".to_owned(),
+        });
+        assert!(matches!(
+            loaded.sign(b"locked".to_vec()),
+            Err(PhoneCustodyError::Blocked { .. })
+        ));
+        assert!(!loaded.is_invalidated());
+        assert_eq!(bridge.live_key_count(), 1);
+        assert_eq!(bridge.sign_count(), 1);
+
+        *bridge.sign_spy.fail_sign.lock().unwrap() = None;
+        let sig = loaded.sign(b"unlocked".to_vec()).unwrap();
+        assert!(loaded.verify(b"unlocked".to_vec(), sig));
+        assert_eq!(bridge.sign_count(), 2);
+
+        // 2. Permanent chip refusal immediately invalidates, drops the hardware key handle,
+        //    and fails all subsequent calls via both `sign()` and `signer()` without invoking
+        //    the hardware bridge again.
+        bridge.clear_spy();
+        *bridge.sign_spy.fail_sign.lock().unwrap() =
+            Some(PhoneEnclaveError::PermanentChipRefusal {
+                message: "CryptoTokenKit -10: invalidated".to_owned(),
+            });
+        let err = loaded.sign(b"first-permanent".to_vec()).unwrap_err();
+        assert!(
+            matches!(err, PhoneCustodyError::PermanentLoss { .. }),
+            "{err:?}"
+        );
+        assert!(loaded.is_invalidated());
+        assert!(
+            loaded
+                .invalidation_reason()
+                .as_deref()
+                .is_some_and(|r| r.contains("CryptoTokenKit -10")),
+            "{:?}",
+            loaded.invalidation_reason()
+        );
+        assert_eq!(
+            bridge.live_key_count(),
+            0,
+            "held hardware key handle must be dropped on permanent invalidation"
+        );
+        assert_eq!(bridge.sign_count(), 1);
+
+        // Even if the bridge error clears, subsequent sign calls through BOTH `sign()` and
+        // `signer()` fail persistently without ever touching the hardware bridge again.
+        *bridge.sign_spy.fail_sign.lock().unwrap() = None;
+        assert!(matches!(
+            loaded.sign(b"after-invalidation".to_vec()),
+            Err(PhoneCustodyError::PermanentLoss { .. })
+        ));
+        let signer_err = loaded.signer().sign(b"via-signer").unwrap_err();
+        assert!(signer_err.is_permanent(), "{signer_err:?}");
+        assert_eq!(
+            bridge.sign_count(),
+            1,
+            "bridge must never be reinvoked once invalidated"
+        );
+        // Stored relationships and identity record stay intact until explicit recovery.
+        assert!(remotes_path.exists());
+        assert!(dir.path().join(PHONE_IDENTITY_FILE).exists());
+    }
+
+    #[test]
+    fn phone_commit_replacement_propagates_corrupt_device_record_without_resetting_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = Arc::new(SpyPhoneBridge::default());
+        let store = Arc::new(MemoryPhoneStore::default());
+        let custody = PhoneIdentityCustody::new(
+            dir.path().to_string_lossy().into_owned(),
+            bridge.clone(),
+            store.clone(),
+        );
+
+        let initial = custody.load_or_create().unwrap();
+        let device_record_path = dir.path().join(RECORD_FILE);
+        let remotes_path = dir.path().join(shaman_pairing::REMOTES_FILE);
+        fs::write(&device_record_path, b"{ corrupt json").unwrap();
+        fs::write(&remotes_path, br#"[{"name":"desk"}]"#).unwrap();
+
+        let prepared = custody.prepare_replacement().unwrap();
+        let err = custody
+            .commit_replacement(prepared.clone())
+            .err()
+            .expect("corrupt thin-client.json must fail commit_replacement");
+        assert!(
+            matches!(err, PhoneCustodyError::Persistence { .. }),
+            "{err:?}"
+        );
+        // Neither thin-client.json nor remotes.json nor phone-identity.json was overwritten.
+        assert_eq!(fs::read(&device_record_path).unwrap(), b"{ corrupt json");
+        assert!(remotes_path.exists());
+        assert_eq!(
+            custody.load_existing().unwrap().fingerprint(),
+            initial.fingerprint()
+        );
+
+        // Once thin-client.json is repaired, the same prepared replacement commits cleanly.
+        fs::write(&device_record_path, br#"{"name":"Saved Name"}"#).unwrap();
+        let committed = custody.commit_replacement(prepared).unwrap();
+        assert_ne!(committed.fingerprint(), initial.fingerprint());
+        assert!(!remotes_path.exists());
+        let records = Records::open(dir.path().to_path_buf()).unwrap();
+        assert_eq!(records.read().unwrap().name, "Saved Name");
+        assert!(records.read().unwrap().pair_again);
     }
 }

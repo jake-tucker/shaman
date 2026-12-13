@@ -352,30 +352,28 @@ impl<E: PqEnclave> MacosIdentityBackend<E> {
         }
 
         let p256_key = std::sync::Mutex::new(p256_key);
+        let hardware_err = Arc::new(std::sync::Mutex::new(None::<EnclaveError>));
+        let hardware_err_cb = Arc::clone(&hardware_err);
         let composite = CompositeSigner::new(ml_dsa_65, p256_pub, move |m_prime| {
             p256_key
                 .lock()
                 .expect("probe P-256 lock")
                 .sign(m_prime)
-                .map_err(sign_error_from_enclave_error)
+                .map_err(|err| {
+                    *hardware_err_cb.lock().expect("probe hardware err lock") = Some(err.clone());
+                    sign_error_from_enclave_error(err)
+                })
         });
         let signer = IdentitySigner::new(composite);
         if let Err(err) = signer.self_check(ctx.challenge()) {
-            return match err {
-                shaman_identity::SelfCheckError::Sign(SignError::Transient(msg))
-                    if msg.contains("unlocked") || msg.contains("AuthOrLock") =>
-                {
-                    CapabilityProbeResult::Blocked {
-                        cause: CustodyBlockCause::HardwareAuthLocked,
-                        detail: msg,
-                        remediation: "Unlock this Mac and try again.".to_owned(),
-                    }
-                }
-                other => CapabilityProbeResult::Blocked {
-                    cause: CustodyBlockCause::UnknownSupport,
-                    detail: format!("Hybrid probe challenge failed: {other}"),
-                    remediation: "Try again or check macOS security services.".to_owned(),
-                },
+            if let Some(enclave_err) = hardware_err.lock().expect("probe hardware err lock").take()
+            {
+                return probe_result_from_enclave_error(KeyAlgorithm::P256, enclave_err);
+            }
+            return CapabilityProbeResult::Blocked {
+                cause: CustodyBlockCause::UnknownSupport,
+                detail: format!("Hybrid probe challenge failed: {err}"),
+                remediation: "Try again or check macOS security services.".to_owned(),
             };
         }
         if let Some(early) = check_probe_tick(ctx) {
@@ -965,7 +963,14 @@ impl PqHardwareWorker {
                     }
                 };
                 while let Ok(request) = waiting.recv() {
-                    if closed.load(Ordering::Acquire) || Instant::now() >= request.deadline {
+                    if closed.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    if Instant::now() >= request.deadline {
+                        let _ = request.answer.send(Err(SignError::transient(format!(
+                            "the hardware key did not sign within {:?}",
+                            signing.sign_timeout
+                        ))));
                         continue;
                     }
                     let result = job.sign(&request.message);
@@ -1030,9 +1035,18 @@ impl PqHardwareWorker {
                 "the hardware key did not sign within {:?}",
                 self.sign_timeout
             ))),
-            Err(RecvTimeoutError::Disconnected) => Err(SignError::transient(
-                "the hardware signing thread ended without answering",
-            )),
+            Err(RecvTimeoutError::Disconnected) => {
+                if Instant::now() >= deadline {
+                    Err(SignError::transient(format!(
+                        "the hardware key did not sign within {:?}",
+                        self.sign_timeout
+                    )))
+                } else {
+                    Err(SignError::transient(
+                        "the hardware signing thread ended without answering",
+                    ))
+                }
+            }
         }
     }
 }
@@ -1789,6 +1803,313 @@ mod tests {
         let loaded = restarted.load().unwrap();
         assert_eq!(loaded.fingerprint(), installed.loaded.fingerprint());
         assert_eq!(enclave.open_call_count(), 1);
+    }
+
+    /// Bridge spy for `MacosHybrid` proves damaged headers, bad checksums, marker checksum
+    /// mismatches, raw blobs, and ML-DSA-87 / ML-DSA-65 envelopes swapped into the hybrid P-256
+    /// slot (as well as corrupt ML-DSA-65 seeds) are ALL rejected BEFORE CryptoKit `open(P256)`
+    /// is ever invoked.
+    #[test]
+    fn hybrid_bridge_spy_rejects_damaged_and_swapped_p256_envelopes_before_cryptokit() {
+        let dir = tempfile::tempdir().unwrap();
+        let enclave = Arc::new(SpyFakeEnclave::default());
+        let blobs = Arc::new(FakeSecretStore::default());
+        let unlocked = Arc::new(AtomicBool::new(true));
+        let custody = custody_for(
+            dir.path(),
+            &enclave,
+            &blobs,
+            &unlocked,
+            Duration::from_secs(5),
+        );
+
+        let prepared = custody
+            .prepare(PrepareRequest {
+                target: SelectedTarget::Hybrid,
+                grants_consent: None,
+            })
+            .unwrap();
+        let verified = custody.verify(prepared).unwrap();
+        let installed = custody.install(verified, InstallMode::FirstUse).unwrap();
+        let StorageReference::MacosHybrid {
+            p256_enclave_item,
+            p256_envelope_checksum,
+            ml_dsa_65_keychain_item,
+        } = installed.loaded.marker.marker.storage.clone()
+        else {
+            panic!("expected MacosHybrid");
+        };
+        let Stored::Found(good_p256_envelope) = blobs.get(&p256_enclave_item).unwrap() else {
+            panic!("expected stored hybrid P-256 envelope");
+        };
+        let Stored::Found(good_ml_dsa_65_seed) = blobs.get(&ml_dsa_65_keychain_item).unwrap()
+        else {
+            panic!("expected stored hybrid ML-DSA-65 seed");
+        };
+
+        // Genuine ML-DSA-87 and ML-DSA-65 envelopes to swap into the hybrid P-256 slot.
+        let other_87 = enclave.create(KeyAlgorithm::MlDsa87).unwrap();
+        let (env_87, checksum_87) =
+            AppleKeyEnvelope::encode(AppleEnvelopeAlgorithm::MlDsa87, &other_87.blob).unwrap();
+        let other_65 = enclave.create(KeyAlgorithm::MlDsa65).unwrap();
+        let (env_65, checksum_65) =
+            AppleKeyEnvelope::encode(AppleEnvelopeAlgorithm::MlDsa65, &other_65.blob).unwrap();
+
+        let bad_cases: Vec<(&str, Vec<u8>, Option<String>, PermanentLossCause)> = vec![
+            (
+                "hybrid P-256 damaged magic header",
+                {
+                    let mut b = good_p256_envelope.to_vec();
+                    b[0] ^= 0xff;
+                    b
+                },
+                None,
+                PermanentLossCause::CorruptMaterial,
+            ),
+            (
+                "hybrid P-256 unsupported format",
+                {
+                    let mut b = good_p256_envelope.to_vec();
+                    b[4] = 0x02;
+                    b
+                },
+                None,
+                PermanentLossCause::CorruptMaterial,
+            ),
+            (
+                "hybrid P-256 flipped blob byte (checksum mismatch)",
+                {
+                    let mut b = good_p256_envelope.to_vec();
+                    b[14] ^= 0x01;
+                    b
+                },
+                None,
+                PermanentLossCause::CorruptMaterial,
+            ),
+            (
+                "hybrid P-256 truncated envelope",
+                good_p256_envelope[..good_p256_envelope.len() - 1].to_vec(),
+                None,
+                PermanentLossCause::CorruptMaterial,
+            ),
+            (
+                "hybrid P-256 raw un-enveloped blob",
+                other_87.blob.clone(),
+                None,
+                PermanentLossCause::CorruptMaterial,
+            ),
+            (
+                "swapped ML-DSA-87 envelope into hybrid P-256 without marker checksum update",
+                env_87.clone(),
+                None,
+                PermanentLossCause::CorruptMaterial,
+            ),
+            (
+                "swapped ML-DSA-87 envelope into hybrid P-256 with updated marker checksum",
+                env_87,
+                Some(checksum_87),
+                PermanentLossCause::AlgorithmMismatch,
+            ),
+            (
+                "swapped ML-DSA-65 envelope into hybrid P-256 without marker checksum update",
+                env_65.clone(),
+                None,
+                PermanentLossCause::CorruptMaterial,
+            ),
+            (
+                "swapped ML-DSA-65 envelope into hybrid P-256 with updated marker checksum",
+                env_65,
+                Some(checksum_65),
+                PermanentLossCause::AlgorithmMismatch,
+            ),
+        ];
+
+        let marker_path = dir.path().join("server-identity.json");
+        let original_marker_bytes = std::fs::read(&marker_path).unwrap();
+
+        for (label, tampered_blob, override_checksum, expected_cause) in bad_cases {
+            if let Some(new_cs) = override_checksum {
+                let mut marker = installed.loaded.marker.marker.clone();
+                marker.storage = StorageReference::MacosHybrid {
+                    p256_enclave_item,
+                    p256_envelope_checksum: new_cs,
+                    ml_dsa_65_keychain_item,
+                };
+                std::fs::write(&marker_path, marker.to_json_bytes().unwrap()).unwrap();
+            } else {
+                std::fs::write(&marker_path, &original_marker_bytes).unwrap();
+            }
+            blobs
+                .put(&p256_enclave_item, "tampered", &tampered_blob)
+                .unwrap();
+
+            enclave.clear_spy();
+            let restarted = custody_for(
+                dir.path(),
+                &enclave,
+                &blobs,
+                &unlocked,
+                Duration::from_secs(5),
+            );
+            let err = restarted.load().err().unwrap_or_else(|| {
+                panic!("case {label:?} must fail to load");
+            });
+            assert_eq!(
+                enclave.open_call_count(),
+                0,
+                "case {label:?} invoked CryptoKit open before envelope rejection!"
+            );
+            match err {
+                CustodyFailure::Problem(problem) => {
+                    assert_eq!(
+                        problem.disposition,
+                        RecoveryDisposition::ConfirmedPermanentLoss,
+                        "{label}: {problem:?}"
+                    );
+                    assert_eq!(
+                        problem.permanent_cause,
+                        Some(expected_cause),
+                        "{label}: {problem:?}"
+                    );
+                }
+                other => panic!("{label}: unexpected error {other:?}"),
+            }
+        }
+
+        // Corrupt ML-DSA-65 seed length must also reject BEFORE calling CryptoKit open(P256).
+        std::fs::write(&marker_path, &original_marker_bytes).unwrap();
+        blobs
+            .put(&p256_enclave_item, "good", &good_p256_envelope)
+            .unwrap();
+        blobs
+            .put(&ml_dsa_65_keychain_item, "short-seed", &[0u8; 16])
+            .unwrap();
+        enclave.clear_spy();
+        let restarted = custody_for(
+            dir.path(),
+            &enclave,
+            &blobs,
+            &unlocked,
+            Duration::from_secs(5),
+        );
+        let err = restarted.load().err().unwrap();
+        assert_eq!(enclave.open_call_count(), 0);
+        assert!(matches!(
+            err,
+            CustodyFailure::Problem(ref p)
+                if p.permanent_cause == Some(PermanentLossCause::CorruptMaterial)
+        ));
+
+        // Restore both halves and verify clean reload works.
+        blobs
+            .put(&ml_dsa_65_keychain_item, "good-seed", &good_ml_dsa_65_seed)
+            .unwrap();
+        assert_eq!(p256_envelope_checksum.len(), 64);
+        enclave.clear_spy();
+        let restarted = custody_for(
+            dir.path(),
+            &enclave,
+            &blobs,
+            &unlocked,
+            Duration::from_secs(5),
+        );
+        let loaded = restarted.load().unwrap();
+        assert_eq!(loaded.fingerprint(), installed.loaded.fingerprint());
+        assert_eq!(enclave.open_call_count(), 1);
+    }
+
+    /// Hybrid probe classifies structured `EnclaveErrorKind` from the P-256 signing half without
+    /// string matching, and `PqHardwareWorker` reports timeout (never "thread ended") when a
+    /// queued or late request expires past its deadline.
+    #[test]
+    fn hybrid_probe_classifies_enclave_error_kind_and_worker_reports_timeout_accurately() {
+        let dir = tempfile::tempdir().unwrap();
+        let enclave = Arc::new(SpyFakeEnclave::pre_26_mac());
+        let blobs = Arc::new(FakeSecretStore::default());
+        let unlocked = Arc::new(AtomicBool::new(true));
+        let custody = custody_for(
+            dir.path(),
+            &enclave,
+            &blobs,
+            &unlocked,
+            Duration::from_millis(60),
+        );
+
+        let hybrid_controls = IdentityControls {
+            build: IdentityBuildKind::Release,
+            strategy: Some(StrategyControl::Hybrid),
+            software_store: None,
+            interaction: InteractionMode::Unattended,
+        };
+
+        // AuthOrLock during hybrid P-256 signing -> Blocked(HardwareAuthLocked).
+        *enclave.fail_sign.lock().unwrap() = Some(EnclaveErrorKind::AuthOrLock);
+        let ProbeOutcome::Completed(report) =
+            custody.probe(&hybrid_controls, &ProbeCancellation::new(), &mut |_| {})
+        else {
+            panic!("probe completes");
+        };
+        assert!(
+            matches!(
+                report.capabilities.hybrid,
+                Some(CapabilityProbeResult::Blocked {
+                    cause: CustodyBlockCause::HardwareAuthLocked,
+                    ..
+                })
+            ),
+            "{:?}",
+            report.capabilities.hybrid
+        );
+
+        // Unavailable during hybrid P-256 signing -> ConfirmedUnsupported(NoHardware).
+        *enclave.fail_sign.lock().unwrap() = Some(EnclaveErrorKind::Unavailable);
+        let ProbeOutcome::Completed(report) =
+            custody.probe(&hybrid_controls, &ProbeCancellation::new(), &mut |_| {})
+        else {
+            panic!("probe completes");
+        };
+        assert!(
+            matches!(
+                report.capabilities.hybrid,
+                Some(CapabilityProbeResult::ConfirmedUnsupported {
+                    reason: UnsupportedReason::NoHardware,
+                    ..
+                })
+            ),
+            "{:?}",
+            report.capabilities.hybrid
+        );
+        *enclave.fail_sign.lock().unwrap() = None;
+
+        // Queued request that expires while an earlier slow request holds the worker MUST report
+        // timeout ("did not sign within"), never "the hardware signing thread ended without answering".
+        let prepared = custody
+            .prepare(PrepareRequest {
+                target: SelectedTarget::Hybrid,
+                grants_consent: None,
+            })
+            .unwrap();
+        let verified = custody.verify(prepared).unwrap();
+        let installed = custody.install(verified, InstallMode::FirstUse).unwrap();
+
+        let (release, gate) = mpsc::channel();
+        *enclave.sign_gate.lock().unwrap() = Some(gate);
+        let signer_a = installed.loaded.signer.clone();
+        let signer_b = installed.loaded.signer.clone();
+        let first = thread::spawn(move || signer_a.sign(b"blocking"));
+        thread::sleep(Duration::from_millis(10));
+        let second = thread::spawn(move || signer_b.sign(b"queued-expired"));
+        let err_a = first.join().unwrap().unwrap_err();
+        let err_b = second.join().unwrap().unwrap_err();
+        release.send(()).unwrap();
+        assert!(
+            err_a.message().contains("did not sign within"),
+            "first request error: {err_a:?}"
+        );
+        assert!(
+            err_b.message().contains("did not sign within"),
+            "expired queued request must report timeout, not thread exit: {err_b:?}"
+        );
     }
 
     /// Same-algorithm substitutions (valid envelope + matching algorithm + updated envelope
