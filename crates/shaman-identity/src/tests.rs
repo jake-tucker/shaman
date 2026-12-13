@@ -327,11 +327,69 @@ fn rfc10073_composite_vector_certificate_and_signer_match_byte_for_byte() {
 }
 
 #[test]
+fn frozen_rfc_fingerprint_vectors_match_literal_blake3_context() {
+    let fixtures = load_fixtures();
+    let spki65 = decode_b64(&fixtures.rfc9881.mldsa65_spki_b64);
+    let spki87 = decode_b64(&fixtures.rfc9881.mldsa87_spki_b64);
+    let cert_comp_der = decode_b64(&fixtures.rfc10073.x5c_b64);
+    let (_, cert_comp) = X509Certificate::from_der(&cert_comp_der).expect("RFC 10073 cert");
+
+    let hw87 =
+        CanonicalIdentity::from_parts(FORMAT_V1, IdentityStrategy::Hardware.to_byte(), &spki87)
+            .expect("RFC 9881 hardware ML-DSA-87");
+    let hw65 =
+        CanonicalIdentity::from_parts(FORMAT_V1, IdentityStrategy::Hardware.to_byte(), &spki65)
+            .expect("RFC 9881 hardware ML-DSA-65");
+    let hybrid = CanonicalIdentity::from_parts(
+        FORMAT_V1,
+        IdentityStrategy::Hybrid.to_byte(),
+        cert_comp.public_key().raw,
+    )
+    .expect("RFC 10073 hybrid");
+    let sw87 =
+        CanonicalIdentity::from_parts(FORMAT_V1, IdentityStrategy::Software.to_byte(), &spki87)
+            .expect("RFC 9881 software ML-DSA-87");
+
+    // Frozen vectors independently computed with BLAKE3 derive-key mode using the
+    // literal UTF-8 context `"Shaman identity fingerprint v1"`.
+    const LITERAL_CONTEXT: &str = "Shaman identity fingerprint v1";
+    assert_eq!(FINGERPRINT_CONTEXT, LITERAL_CONTEXT);
+
+    let frozen = [
+        (
+            &hw87,
+            "87a0dafc7540982d2ca56d9a46931bbd2c587737eca61d401f99f517b7daa73b",
+        ),
+        (
+            &hw65,
+            "36a5217180d3d16acfe96e6e0e04052d2fdbdf94acb19b6cd85ab603256b5527",
+        ),
+        (
+            &hybrid,
+            "a508794c13316af1198421da02b8d9c92ee05fc274ab7a799577a41058f353d3",
+        ),
+        (
+            &sw87,
+            "329a0a8fb1978eed465d37bb7d87a284025b81c05ea450302a938046dc5805e6",
+        ),
+    ];
+    for (identity, expected_hex) in frozen {
+        assert_eq!(identity.fingerprint().to_hex(), expected_hex);
+        let independent = blake3::derive_key(LITERAL_CONTEXT, identity.as_bytes());
+        assert_eq!(identity.fingerprint().as_bytes(), &independent);
+        assert_eq!(
+            Fingerprint::from_hex(expected_hex),
+            Ok(identity.fingerprint())
+        );
+    }
+}
+
+#[test]
 fn fingerprint_matches_independent_blake3_derive_key_and_rejects_noncanonical_text() {
     let seed = [0x42u8; 32];
     for signer in testing::all_deterministic_signers(seed) {
         let id = signer.identity();
-        let expected_raw = blake3::derive_key(FINGERPRINT_CONTEXT, id.as_bytes());
+        let expected_raw = blake3::derive_key("Shaman identity fingerprint v1", id.as_bytes());
         assert_eq!(id.fingerprint().as_bytes(), &expected_raw);
 
         // Must never equal a legacy raw SPKI BLAKE3 hash.
@@ -835,6 +893,58 @@ fn rejects_noncanonical_der_trailing_bytes_truncation_parameters_and_invalid_poi
     let flipped_id = CanonicalIdentity::from_bytes(&flipped_ml).expect("valid ML-DSA-87");
     assert_ne!(flipped_id.fingerprint(), hw87.fingerprint());
 
+    // 5b. Mutating only the ML-DSA-65 half OR only the P-256 half of a valid `02 hybrid`
+    // identity yields distinct fingerprints.
+    let mut hybrid_flipped_mldsa = hybrid.identity().as_bytes().to_vec();
+    hybrid_flipped_mldsa[2 + 21] ^= 0x01;
+    let hybrid_mldsa_changed =
+        CanonicalIdentity::from_bytes(&hybrid_flipped_mldsa).expect("valid mutated ML-DSA half");
+    assert_ne!(hybrid_mldsa_changed.fingerprint(), hybrid.fingerprint());
+
+    let other_hybrid =
+        testing::deterministic_signer(IdentityKind::HybridMlDsa65EcdsaP256Sha512, [0x99; 32]);
+    let PublicKeyMaterial::Composite {
+        ml_dsa_65: orig_mldsa65,
+        ..
+    } = hybrid.identity().public_key_material()
+    else {
+        unreachable!();
+    };
+    let PublicKeyMaterial::Composite {
+        p256_uncompressed: other_p256,
+        ..
+    } = other_hybrid.identity().public_key_material()
+    else {
+        unreachable!();
+    };
+    let hybrid_p256_changed = CanonicalIdentity::hybrid(
+        orig_mldsa65,
+        P256PublicKey::from_uncompressed(other_p256).expect("valid alternate P-256 point"),
+    );
+    assert_ne!(hybrid_p256_changed.fingerprint(), hybrid.fingerprint());
+    assert_ne!(
+        hybrid_p256_changed.fingerprint(),
+        hybrid_mldsa_changed.fingerprint()
+    );
+
+    // 5c. Under format 0x01, unknown strategy tags paired with truncated, non-DER, or
+    // trailing-byte SPKIs classify as Damaged rather than UnsupportedStrategy.
+    assert_eq!(
+        CanonicalIdentity::from_bytes(&[FORMAT_V1, 0x04]),
+        Err(DecodeError::Damaged(DamageReason::Truncated))
+    );
+    assert_eq!(
+        CanonicalIdentity::from_bytes(&[FORMAT_V1, 0x04, 0xde, 0xad, 0xbe, 0xef]),
+        Err(DecodeError::Damaged(DamageReason::NonCanonicalDer))
+    );
+    let mut unknown_strat_with_trailing = hw87.identity().as_bytes().to_vec();
+    unknown_strat_with_trailing[1] = 0x04;
+    unknown_strat_with_trailing.push(0x00);
+    assert_eq!(
+        CanonicalIdentity::from_bytes(&unknown_strat_with_trailing),
+        Err(DecodeError::Damaged(DamageReason::TrailingBytes))
+    );
+
     // 6. AlgorithmIdentifier with NULL parameters on composite SPKI is also rejected.
     let mut composite_null = Vec::new();
     composite_null.push(FORMAT_V1);
@@ -1151,6 +1261,16 @@ fn opaque_signers_propagate_transient_and_permanent_errors_and_catch_bad_callbac
     let hw87_id = CanonicalIdentity::hardware_ml_dsa_87(sw87.public_key_bytes());
     let short_cb = IdentitySigner::new(CallbackSigner::new(hw87_id.clone(), |_| Ok(vec![0; 10])));
     assert!(short_cb.sign(b"hello").unwrap_err().is_permanent());
+
+    // CallbackSigner with a hybrid identity rejects a valid-length response whose ECDSA tail is not strict DER.
+    let hybrid_id = CanonicalIdentity::hybrid(
+        SoftwareMlDsa65Signer::from_seed(&[0xbb; 32]).public_key_bytes(),
+        p256_pub,
+    );
+    let bad_tail_cb = IdentitySigner::new(CallbackSigner::new(hybrid_id, |_| {
+        Ok(vec![0x42u8; ML_DSA_65_SIGNATURE_LEN + 64])
+    }));
+    assert!(bad_tail_cb.sign(b"hello").unwrap_err().is_permanent());
 
     // Self-check catches a callback returning valid-length garbage.
     let garbage_cb = IdentitySigner::new(CallbackSigner::new(hw87_id, |_| {

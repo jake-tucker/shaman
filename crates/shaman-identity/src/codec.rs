@@ -438,17 +438,31 @@ impl CanonicalIdentity {
 
     /// Combines a declared `(format, strategy)` pair with a canonical DER
     /// `SubjectPublicKeyInfo` (such as from an RFC 9925 unsigned X.509 leaf).
+    ///
+    /// Under format `0x01`, structural DER SPKI validity is checked before
+    /// classifying unknown strategy bytes so truncated or corrupt inputs fail
+    /// as [`DecodeError::Damaged`] rather than [`DecodeError::UnsupportedStrategy`].
     pub fn from_parts(format: u8, strategy: u8, spki_der: &[u8]) -> Result<Self, DecodeError> {
         if format != FORMAT_V1 {
             return Err(DecodeError::UnsupportedFormat(format));
         }
+        let parsed = parse_canonical_spki_structure(spki_der)?;
         let strategy = IdentityStrategy::from_byte(strategy)?;
-        Self::from_spki(strategy, spki_der)
+        Self::from_parsed_spki(strategy, spki_der, parsed)
     }
 
     /// Combines a validated [`IdentityStrategy`] with a canonical DER `SubjectPublicKeyInfo`.
     pub fn from_spki(strategy: IdentityStrategy, spki_der: &[u8]) -> Result<Self, DecodeError> {
-        let algorithm = validate_canonical_spki(spki_der)?;
+        let parsed = parse_canonical_spki_structure(spki_der)?;
+        Self::from_parsed_spki(strategy, spki_der, parsed)
+    }
+
+    fn from_parsed_spki(
+        strategy: IdentityStrategy,
+        spki_der: &[u8],
+        parsed: ParsedSpki<'_>,
+    ) -> Result<Self, DecodeError> {
+        let algorithm = validate_parsed_spki(spki_der, parsed)?;
         let Some(kind) = IdentityKind::from_parts(strategy, algorithm) else {
             return Err(DecodeError::UnsupportedCombination {
                 strategy,
@@ -640,9 +654,18 @@ pub fn encode_composite_spki(
     spki
 }
 
-/// Strictly parses a DER `SubjectPublicKeyInfo` and classifies unknown OIDs
-/// (`UnsupportedAlgorithm`) separately from structurally damaged DER (`Damaged`).
-fn validate_canonical_spki(spki: &[u8]) -> Result<IdentityAlgorithm, DecodeError> {
+/// Structurally validated DER `SubjectPublicKeyInfo` fields.
+struct ParsedSpki<'a> {
+    oid_bytes: &'a [u8],
+    has_params: bool,
+    unused_bits: u8,
+    key_bytes: &'a [u8],
+}
+
+/// Strictly parses a DER `SubjectPublicKeyInfo` container without yet
+/// interpreting the algorithm OID, returning [`DecodeError::Damaged`] for any
+/// truncation, trailing bytes, or non-canonical DER.
+fn parse_canonical_spki_structure(spki: &[u8]) -> Result<ParsedSpki<'_>, DecodeError> {
     if spki.is_empty() {
         return Err(DecodeError::Damaged(DamageReason::Truncated));
     }
@@ -691,6 +714,27 @@ fn validate_canonical_spki(spki: &[u8]) -> Result<IdentityAlgorithm, DecodeError
             return Err(DecodeError::Damaged(DamageReason::NonCanonicalDer));
         }
     }
+
+    Ok(ParsedSpki {
+        oid_bytes,
+        has_params,
+        unused_bits,
+        key_bytes,
+    })
+}
+
+/// Identifies and validates the algorithm-specific requirements of a structurally
+/// valid DER `SubjectPublicKeyInfo`.
+fn validate_parsed_spki(
+    spki: &[u8],
+    parsed: ParsedSpki<'_>,
+) -> Result<IdentityAlgorithm, DecodeError> {
+    let ParsedSpki {
+        oid_bytes,
+        has_params,
+        unused_bits,
+        key_bytes,
+    } = parsed;
 
     // Identify the algorithm OID; any well-formed SPKI with another OID is UnsupportedAlgorithm.
     let algorithm = if oid_bytes == OID_ML_DSA_87 {
