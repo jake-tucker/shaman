@@ -451,7 +451,14 @@ impl RelayController {
                 .send_modify(|choice| *choice = choice.made_again(serve_through));
             self.layer().publish(&relays);
         }
-        Ok(relay(&relays[index]))
+        let out = relay(&relays[index]);
+        drop(relays);
+        if serve_through {
+            // Explicitly choosing to serve through a relay bypasses any active
+            // reconnect backoff delay so presence recovers at once.
+            self.retry_now(&address);
+        }
+        Ok(out)
     }
 
     /// Has the Server log in at the Relay at `address`: a login under way there
@@ -467,13 +474,19 @@ impl RelayController {
             .client
             .log_in(address, afresh, |held| Box::new(relay(held)))
             .await?;
+        let standing = match lead.standing {
+            LoginStanding::UnderWay(login) => RelayLoginStanding::UnderWay { login },
+            LoginStanding::Begun(login) => RelayLoginStanding::Begun { login },
+            LoginStanding::Standing(relay) => {
+                // Explicitly retrying login on a standing entry bypasses any
+                // active reconnect backoff delay on its kept connection.
+                self.retry_now(&lead.address);
+                RelayLoginStanding::Standing { relay }
+            }
+        };
         Ok(RelayLoginLead {
             address: lead.address,
-            standing: match lead.standing {
-                LoginStanding::UnderWay(login) => RelayLoginStanding::UnderWay { login },
-                LoginStanding::Begun(login) => RelayLoginStanding::Begun { login },
-                LoginStanding::Standing(relay) => RelayLoginStanding::Standing { relay },
-            },
+            standing,
         })
     }
 
@@ -531,7 +544,6 @@ impl RelayController {
 
     /// Explicitly retries the kept connection to the Relay at `address` now,
     /// bypassing any active jittered exponential backoff delay.
-    #[allow(dead_code)]
     pub(crate) fn retry_now(&self, address: &str) {
         let Ok(address) = relay_address(address) else {
             return;
@@ -578,6 +590,10 @@ impl RelayController {
                             }),
                         );
                         backoff.reset();
+                        // Drop any stale retry permit that arrived before this
+                        // connection succeeded so a later disconnect still backs off.
+                        let _ =
+                            futures_util::FutureExt::now_or_never(std::pin::pin!(retry.notified()));
                         controller
                             .attend(&address, conversation, waiting, &mut wish)
                             .await
@@ -1398,5 +1414,98 @@ mod tests {
             }
         });
         assert!(wish.departs_from(waiting).now_or_never().is_some());
+    }
+
+    /// Explicitly turning on `serve_through` (or retrying) bypasses an active
+    /// long jittered exponential backoff delay immediately without waiting out
+    /// the backoff schedule.
+    #[tokio::test]
+    async fn explicit_user_retry_bypasses_relay_reconnect_backoff() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepted_notify = Arc::new(Notify::new());
+        let accepts_c = Arc::clone(&accepts);
+        let notify_c = Arc::clone(&accepted_notify);
+        let probe_server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+                accepts_c.fetch_add(1, Ordering::AcqRel);
+                notify_c.notify_waiters();
+            }
+        });
+
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join(crate::pairing::relay::RELAYS_FILE),
+            serde_json::json!([{
+                "address": address,
+                "logged_in": true,
+                "login_needed": false,
+                "serve_through": false,
+            }])
+            .to_string(),
+        )
+        .unwrap();
+
+        let serving = ServingController::for_tests(
+            directory.path(),
+            IdentityKey::new(directory.path()),
+            "http://127.0.0.1:1".to_owned(),
+        );
+        let relays = RelayController::new(
+            directory.path(),
+            WorkspacePaths::default(),
+            serving,
+            RelayTimings {
+                answer_timeout: Duration::from_secs(1),
+                // Very long backoff ([300s, 600s]) so a second dial within
+                // 500ms proves explicit user retry bypassed the backoff.
+                retry_initial: Duration::from_secs(600),
+                retry_max: Duration::from_secs(600),
+                heartbeat_interval: Duration::from_secs(30),
+                heartbeat_timeout: Duration::from_secs(10),
+            },
+            Uuid::new_v4(),
+        )
+        .unwrap();
+        relays.start();
+
+        // Wait for the initial dial to fail and enter the [300s, 600s] backoff.
+        tokio::time::timeout(Duration::from_millis(500), async {
+            while accepts.load(Ordering::Acquire) < 1 {
+                accepted_notify.notified().await;
+            }
+        })
+        .await
+        .expect("initial relay dial fires promptly");
+
+        // Wait briefly for the kept connection to settle into Unreachable + backoff sleep.
+        tokio::time::timeout(Duration::from_millis(500), async {
+            while relays.list().relays[0].state != crate::protocol::RelayState::Unreachable {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("relay reports Unreachable after failed dial");
+
+        // Explicit user action: turning on serve_through calls retry_now() and
+        // wakes the kept connection out of its [300s, 600s] backoff immediately.
+        relays.set_serve_through(&address, true).unwrap();
+
+        tokio::time::timeout(Duration::from_millis(500), async {
+            while accepts.load(Ordering::Acquire) < 2 {
+                accepted_notify.notified().await;
+            }
+        })
+        .await
+        .expect("explicit user retry must bypass 300s-600s backoff immediately");
+
+        relays.shutdown();
+        probe_server.abort();
     }
 }

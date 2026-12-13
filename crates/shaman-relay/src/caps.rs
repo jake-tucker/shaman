@@ -531,28 +531,51 @@ impl Drop for WaitingGuard {
     }
 }
 
+struct ActiveGuard {
+    metrics: Arc<VerificationMetrics>,
+    started: Instant,
+}
+
+impl ActiveGuard {
+    fn enter(metrics: &Arc<VerificationMetrics>) -> Self {
+        let active = metrics.active.fetch_add(1, Ordering::AcqRel) + 1;
+        metrics.peak_active.fetch_max(active, Ordering::AcqRel);
+        Self {
+            metrics: Arc::clone(metrics),
+            started: Instant::now(),
+        }
+    }
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.metrics.record_verify_duration(self.started.elapsed());
+        self.metrics.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Bounds concurrent post-upgrade identity proof verification without an
 /// unbounded wait queue (Spec #1130, Decision #1124).
 ///
 /// Each incoming proof first attempts a non-blocking `try_acquire` against
-/// `admitted` (`max_concurrent + max_waiting`). If that fails, it is shed
-/// immediately so wait queues never grow unboundedly. Admitted proofs then wait
-/// (bounded by the caller's deadline and cancellation) for a `running` slot
-/// before executing CPU verification on a blocking thread.
+/// `running` (`max_concurrent`). When all running slots are busy, it attempts a
+/// non-blocking `try_acquire` against `waiting` (`max_waiting`): if that fails,
+/// the proof is shed immediately so wait queues never grow past `max_waiting`.
+/// Waiting proofs then await a `running` slot (bounded by the caller's deadline
+/// and cancellation) before executing CPU verification on a blocking thread.
 #[derive(Clone)]
 pub(crate) struct ProofVerifier {
-    admitted: Arc<Semaphore>,
     running: Arc<Semaphore>,
+    waiting: Arc<Semaphore>,
     metrics: Arc<VerificationMetrics>,
 }
 
 impl ProofVerifier {
     pub(crate) fn new(max_concurrent: NonZeroU32, max_waiting: usize) -> Self {
         let concurrent = max_concurrent.get() as usize;
-        let total = concurrent.saturating_add(max_waiting);
         Self {
-            admitted: Arc::new(Semaphore::new(total)),
             running: Arc::new(Semaphore::new(concurrent)),
+            waiting: Arc::new(Semaphore::new(max_waiting)),
             metrics: Arc::new(VerificationMetrics::new(concurrent, max_waiting)),
         }
     }
@@ -576,42 +599,54 @@ impl ProofVerifier {
         F: FnOnce() -> T + Send + 'static,
     {
         self.metrics.submitted.fetch_add(1, Ordering::AcqRel);
-        let admitted = match self.admitted.clone().try_acquire_owned() {
-            Ok(permit) => permit,
+        // Fast path: acquire a running slot immediately without touching the
+        // waiting queue, so uncontested proofs record zero queue delay.
+        let running = match self.running.clone().try_acquire_owned() {
+            Ok(permit) => {
+                self.metrics.record_queue_delay(Duration::ZERO);
+                permit
+            }
             Err(_) => {
-                self.metrics.shed.fetch_add(1, Ordering::AcqRel);
-                return Err(VerificationBusy::Shed);
+                // Slow path: acquire a bounded waiting slot BEFORE incrementing
+                // `waiting`, and declare `waiting_permit` before `waiting_guard`
+                // so `waiting_guard` always decrements `waiting` before
+                // `waiting_permit` is released (even on timeout or cancellation).
+                let waiting_permit = match self.waiting.clone().try_acquire_owned() {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        self.metrics.shed.fetch_add(1, Ordering::AcqRel);
+                        return Err(VerificationBusy::Shed);
+                    }
+                };
+                let queued_at = Instant::now();
+                let mut waiting_guard = WaitingGuard::enter(&self.metrics);
+                match tokio::time::timeout(deadline, self.running.clone().acquire_owned()).await {
+                    Ok(permit) => {
+                        waiting_guard.disarm();
+                        drop(waiting_guard);
+                        drop(waiting_permit);
+                        self.metrics.record_queue_delay(queued_at.elapsed());
+                        permit.expect("the Relay's verification semaphore is never closed")
+                    }
+                    Err(_) => {
+                        waiting_guard.disarm();
+                        drop(waiting_guard);
+                        drop(waiting_permit);
+                        self.metrics.timed_out.fetch_add(1, Ordering::AcqRel);
+                        return Err(VerificationBusy::TimedOut);
+                    }
+                }
             }
         };
-        let queued_at = Instant::now();
-        let mut waiting_guard = WaitingGuard::enter(&self.metrics);
-        let running =
-            match tokio::time::timeout(deadline, self.running.clone().acquire_owned()).await {
-                Ok(permit) => {
-                    waiting_guard.disarm();
-                    drop(waiting_guard);
-                    permit.expect("the Relay's verification semaphore is never closed")
-                }
-                Err(_) => {
-                    waiting_guard.disarm();
-                    drop(waiting_guard);
-                    self.metrics.timed_out.fetch_add(1, Ordering::AcqRel);
-                    return Err(VerificationBusy::TimedOut);
-                }
-            };
-        self.metrics.record_queue_delay(queued_at.elapsed());
 
-        let metrics = Arc::clone(&self.metrics);
-        let active = metrics.active.fetch_add(1, Ordering::AcqRel) + 1;
-        metrics.peak_active.fetch_max(active, Ordering::AcqRel);
+        let active_guard = ActiveGuard::enter(&self.metrics);
         let result = tokio::task::spawn_blocking(move || {
-            let started = Instant::now();
-            let output = work();
-            metrics.record_verify_duration(started.elapsed());
-            metrics.active.fetch_sub(1, Ordering::AcqRel);
-            drop(running);
-            drop(admitted);
-            output
+            // Declare `_running` before `_active_guard` so `_active_guard`
+            // drops (decrementing `active`) BEFORE `_running` releases the
+            // semaphore permit, even if `work()` panics.
+            let _running = running;
+            let _active_guard = active_guard;
+            work()
         })
         .await
         .expect("a Relay proof verification task does not panic");
@@ -749,9 +784,9 @@ mod tests {
         let v2 = verifier.clone();
         let queued =
             tokio::spawn(async move { v2.run_bounded(Duration::from_secs(5), || 2u32).await });
-        // Give the queued task a moment to acquire the admitted permit and wait on `running`.
+        // Give the queued task a moment to acquire the waiting permit and wait on `running`.
         tokio::task::yield_now().await;
-        while verifier.admitted.available_permits() > 0 {
+        while verifier.waiting.available_permits() > 0 {
             tokio::task::yield_now().await;
         }
 
@@ -761,30 +796,66 @@ mod tests {
             Err(VerificationBusy::Shed)
         );
 
-        // Dropping/cancelling the queued waiter frees its admitted slot immediately.
+        // Dropping/cancelling the queued waiter frees its waiting slot immediately.
         queued.abort();
         let _ = queued.await;
-        while verifier.admitted.available_permits() == 0 {
+        while verifier.waiting.available_permits() == 0 {
             tokio::task::yield_now().await;
         }
 
-        // A timed-out waiter also releases its admitted slot cleanly.
+        // A timed-out waiter also releases its waiting slot cleanly.
         assert_eq!(
             verifier
                 .run_bounded(Duration::from_millis(5), || 4u32)
                 .await,
             Err(VerificationBusy::TimedOut)
         );
-        assert_eq!(verifier.admitted.available_permits(), 1);
+        assert_eq!(verifier.waiting.available_permits(), 1);
 
-        // Releasing the active job restores full capacity (1 running + 1 waiting = 2).
+        // Releasing the active job restores full capacity (1 running + 1 waiting).
         release.wait();
         assert_eq!(active.await.unwrap(), Ok(1));
-        assert_eq!(verifier.admitted.available_permits(), 2);
+        assert_eq!(verifier.waiting.available_permits(), 1);
         assert_eq!(verifier.running.available_permits(), 1);
+        let snap = verifier.metrics_snapshot();
+        assert_eq!(snap.active, 0);
+        assert_eq!(snap.waiting, 0);
+        assert!(
+            snap.peak_waiting <= 1,
+            "peak_waiting must never exceed max_waiting (1), got {}",
+            snap.peak_waiting
+        );
         assert_eq!(
             verifier.run_bounded(Duration::from_secs(5), || 5u32).await,
             Ok(5)
         );
+        // Immediate execution when a running slot is free must not increment waiting.
+        let uncontested = ProofVerifier::new(NonZeroU32::new(2).unwrap(), 2);
+        assert_eq!(
+            uncontested
+                .run_bounded(Duration::from_secs(5), || 9u32)
+                .await,
+            Ok(9)
+        );
+        assert_eq!(uncontested.metrics_snapshot().peak_waiting, 0);
+        assert_eq!(uncontested.metrics_snapshot().active, 0);
+    }
+
+    #[tokio::test]
+    async fn proof_verifier_releases_active_counter_and_permits_if_work_panics() {
+        let verifier = ProofVerifier::new(NonZeroU32::new(1).unwrap(), 1);
+        let v = verifier.clone();
+        let join = tokio::spawn(async move {
+            let _ = v
+                .run_bounded(Duration::from_secs(5), || -> u32 {
+                    panic!("injected verification panic")
+                })
+                .await;
+        });
+        assert!(join.await.is_err(), "panic propagates to test task");
+        let snap = verifier.metrics_snapshot();
+        assert_eq!(snap.active, 0, "active counter must not leak on panic");
+        assert_eq!(verifier.running.available_permits(), 1);
+        assert_eq!(verifier.waiting.available_permits(), 1);
     }
 }

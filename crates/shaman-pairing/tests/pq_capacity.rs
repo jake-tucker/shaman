@@ -35,8 +35,8 @@ use futures_util::future::join_all;
 use rustls::pki_types::ServerName;
 use shaman_identity::{
     AttemptGuard, CanonicalIdentity, FakeSigningClock, Fingerprint, HardwareSigningJob,
-    IdentitySigner, JobFailure, ScheduledSigner, SignContext, Signer, SigningSchedulerConfig,
-    SoftwareMlDsa87Signer,
+    IdentitySigner, JobFailure, ScheduledSigner, SignContext, Signer, SigningClock,
+    SigningSchedulerConfig, SoftwareMlDsa87Signer,
 };
 use shaman_pairing::{
     ByteStream, JitteredBackoff, MULTIPLEXED, ReconnectTrigger, RemoteReconnectCoordinator,
@@ -399,14 +399,15 @@ async fn shared_admission_withstands_silent_invalid_cancelled_overload_while_est
     )
     .expect("carried tls");
 
-    // Use a compact 8-slot shared budget & short 120ms handshake timeout for
-    // fast deterministic CI execution (defaults verified separately above).
+    // Use a compact 8-slot shared budget with the REAL 10-second
+    // `SERVING_HANDSHAKE_TIMEOUT` driven deterministically by `FakeSigningClock`
+    // (zero wall-clock sleeps to expire silent handshakes).
+    let clock = FakeSigningClock::new();
     let max_slots = 8;
-    let handshake_timeout = Duration::from_millis(120);
     let admission = ServingHandshakeAdmission::new(
         ServingAdmissionConfig::default()
             .with_max_handshakes(max_slots)
-            .with_handshake_timeout(handshake_timeout)
+            .with_clock(clock.clone())
             .with_dialled_queue_capacity(2)
             .with_carried_queue_capacity(4),
     );
@@ -502,14 +503,14 @@ async fn shared_admission_withstands_silent_invalid_cancelled_overload_while_est
         silent_holders.push(Box::new(client_end));
     }
     // Wait until all 8 shared slots are occupied.
-    let saturate_deadline = Instant::now() + Duration::from_secs(2);
+    let saturate_deadline = Instant::now() + Duration::from_millis(1000);
     while admission.metrics_snapshot().active_handshakes < max_slots {
         assert!(
             Instant::now() < saturate_deadline,
             "silent arrivals across all 4 ways should fill shared budget, got {:?}",
             admission.metrics_snapshot()
         );
-        tokio::time::sleep(Duration::from_millis(2)).await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
     }
 
     // 2. While all 8 handshake slots are saturated, submit 12 excess carried/QUIC
@@ -549,21 +550,22 @@ async fn shared_admission_withstands_silent_invalid_cancelled_overload_while_est
         established_ok += 1;
     }
 
-    // Drop half the silent clients early (simulating cancellations) and let the
-    // rest hit the 120ms enclosing deadline.
+    // Drop half the silent clients early (simulating cancellations) and advance
+    // the injected clock by the full 10-second `SERVING_HANDSHAKE_TIMEOUT` so
+    // the remaining silent handshakes expire deterministically with zero sleep.
     silent_holders.truncate(4);
-    tokio::time::sleep(handshake_timeout + Duration::from_millis(80)).await;
+    clock.advance(SERVING_HANDSHAKE_TIMEOUT);
     drop(silent_holders);
 
     // Wait for all handshake slots to drain back to full capacity (8/8).
     let recover_start = Instant::now();
     while admission.available_slots() < max_slots {
         assert!(
-            recover_start.elapsed() < Duration::from_secs(2),
+            recover_start.elapsed() < Duration::from_millis(1000),
             "slots must recover completely after overload, got {:?}",
             admission.metrics_snapshot()
         );
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
     }
 
     // 4. Inject invalid/ineligible client proof attempts — verify ZERO auth
@@ -617,13 +619,14 @@ async fn shared_admission_withstands_silent_invalid_cancelled_overload_while_est
     post_direct.read_exact(&mut direct_echo).await.unwrap();
     assert_eq!(&direct_echo, b"direct-ok");
 
-    // Fresh carried (relay) over duplex with explicit enclosing deadline
+    // Fresh carried (relay) over duplex with explicit enclosing deadline on the
+    // same injected clock
     let t1 = Instant::now();
     let (carried_client_io, carried_server_io) = tokio::io::duplex(64 * 1024);
     carried_inbox
         .try_submit(
             carried_server_io,
-            Some(Instant::now() + Duration::from_secs(5)),
+            Some(clock.now() + Duration::from_secs(5)),
             Some(Duration::from_millis(5)),
         )
         .expect("submit carried stream after recovery");
@@ -1121,8 +1124,8 @@ async fn distributed_relay_workload_and_simultaneous_recovery_separate_verificat
         relay_report.peak_active_verifications
     );
     assert!(
-        relay_report.peak_waiting_verifications <= 8,
-        "relay waiting verifications strictly bounded, got {}",
+        relay_report.peak_waiting_verifications <= 4,
+        "relay waiting verifications strictly bounded to max_waiting (4), got {}",
         relay_report.peak_waiting_verifications
     );
     assert!(
@@ -1253,8 +1256,8 @@ async fn simultaneous_relay_restart_recovers_all_waiting_servers_automatically()
             PqRelayPresenceConfig {
                 answer_timeout: Duration::from_secs(3),
                 handshake_timeout: Duration::from_secs(10),
-                retry_initial: Duration::from_millis(25),
-                retry_max: Duration::from_millis(120),
+                retry_initial: Duration::from_millis(10),
+                retry_max: Duration::from_millis(40),
                 max_take_ups_at_once: RELAY_TAKE_UPS_AT_ONCE,
                 jitter_seed: Some(200 + u64::from(idx)),
             },
@@ -1268,10 +1271,18 @@ async fn simultaneous_relay_restart_recovers_all_waiting_servers_automatically()
         presences.push(presence);
     }
 
-    // Stop the relay cleanly to simulate a relay outage / restart; all 4 waiting
-    // servers disconnect simultaneously and enter jittered exponential backoff.
+    // Stop the relay cleanly to simulate a relay outage / restart; wait
+    // deterministically until all 4 waiting servers detect the disconnect and
+    // enter jittered exponential backoff.
     relay1.shutdown().await.expect("stop relay1");
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    let drop_deadline = Instant::now() + Duration::from_millis(1000);
+    while presences.iter().any(PqRelayPresence::is_waiting) {
+        assert!(
+            Instant::now() < drop_deadline,
+            "all waiting servers should observe relay shutdown promptly"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
 
     // Restart the relay on the exact same address & SQLite database!
     let provider = Arc::new(ScriptedProvider::new().standing_in_for("github"));
