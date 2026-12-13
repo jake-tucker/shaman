@@ -328,6 +328,20 @@ impl Administration {
         .await
     }
 
+    /// Revokes persisted software-only consent for `tier` on the local Server's
+    /// machine, leaving any existing working identity intact.
+    pub async fn revoke_identity_software(
+        &self,
+        tier: crate::protocol::SoftwareFallbackTier,
+    ) -> Result<crate::protocol::IdentityStatus> {
+        self.post(
+            &["server", "identity", "revoke-software"],
+            &crate::protocol::IdentityFallbackRequest { tier },
+            "Identity software consent revocation command",
+        )
+        .await
+    }
+
     /// Allows no software to keep a new identity key on the local Server's
     /// machine.
     pub async fn require_identity_hardware(&self) -> Result<crate::protocol::IdentityStatus> {

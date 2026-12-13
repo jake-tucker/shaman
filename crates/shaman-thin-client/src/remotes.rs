@@ -987,9 +987,16 @@ fn row(remote: &Remote, standings: Option<&Standings>, relays: &Relays) -> Serve
             .as_ref()
             .and_then(|details| details.algorithm)
             .map(str::to_owned),
-        identity_storage_claim: saved_identity
-            .as_ref()
-            .map(|details| details.storage_claim.to_owned()),
+        identity_storage_claim: saved_identity.as_ref().map(|details| {
+            if let Some(failed) = &details.failed_attempt {
+                match &failed.saved_pairing_label {
+                    Some(saved) => format!("{saved}\n{}", failed.failed_attempt_message),
+                    None => failed.failed_attempt_message.to_owned(),
+                }
+            } else {
+                details.storage_claim.to_owned()
+            }
+        }),
         identity_unknown: saved_identity.is_some_and(|details| details.unknown),
     }
 }
@@ -1106,6 +1113,7 @@ mod tests {
             identity: Some(SavedIdentityDetails {
                 strategy: IdentityStrategyTag::Hardware,
                 algorithm: IdentityAlgorithmTag::MlDsa87,
+                unknown_attempt: false,
             }),
         };
         let details = super::describe_saved_identity(saved.identity.as_ref().unwrap());
@@ -1116,10 +1124,32 @@ mod tests {
         );
         assert!(!details.unknown);
 
+        // Unknown proof attempt preserves previously authenticated saved pairing details.
+        let preserved = super::describe_saved_identity(&SavedIdentityDetails {
+            strategy: IdentityStrategyTag::Hardware,
+            algorithm: IdentityAlgorithmTag::MlDsa87,
+            unknown_attempt: true,
+        });
+        let attempt = preserved
+            .failed_attempt
+            .expect("unknown_attempt preserves saved pairing beside update message");
+        assert!(
+            attempt
+                .saved_pairing_label
+                .as_deref()
+                .unwrap()
+                .contains("Saved pairing: ML-DSA-87")
+        );
+        assert_eq!(
+            attempt.failed_attempt_message,
+            "Update Shaman on this machine to recognise this identity."
+        );
+
         // Unknown identity reads the exact update message and omits algorithm.
         let unknown = SavedIdentityDetails {
             strategy: IdentityStrategyTag::Unknown,
             algorithm: IdentityAlgorithmTag::Unknown,
+            unknown_attempt: false,
         };
         let unknown_display = super::describe_saved_identity(&unknown);
         assert_eq!(unknown_display.algorithm, None);

@@ -68,7 +68,7 @@ pub const fn wsl_risk_for_tier(tier: SoftwareFallbackTier) -> &'static str {
 
 /// How a paired peer's or remote's saved identity is shown in its details view
 /// (offline-capable, attributed to that machine, never rated or warned).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SavedIdentityDisplay {
     /// Algorithm proved at authentication, e.g. `"ML-DSA-87"` or `"P-256 with ML-DSA-65"`.
     /// `None` when the saved algorithm is unrecognised.
@@ -78,6 +78,10 @@ pub struct SavedIdentityDisplay {
     pub storage_claim: &'static str,
     /// True when this installation cannot recognise the saved strategy or algorithm.
     pub unknown: bool,
+    /// Populated when an unsupported proof attempt occurred against this pairing:
+    /// separates and explicitly labels the previously authenticated saved pairing
+    /// details beside the failed-attempt message (#1123).
+    pub failed_attempt: Option<FailedAttemptWithSavedDetails>,
 }
 
 /// Formats saved authenticated identity details for a paired peer or remote
@@ -85,12 +89,24 @@ pub struct SavedIdentityDisplay {
 ///
 /// Always attributes storage claims to the other machine ("This machine reports…")
 /// and never produces badges, ratings, or warnings.
-pub const fn describe_saved_identity(details: &SavedIdentityDetails) -> SavedIdentityDisplay {
+pub fn describe_saved_identity(details: &SavedIdentityDetails) -> SavedIdentityDisplay {
+    let base = describe_saved_identity_base(details);
+    let failed_attempt = details
+        .unknown_attempt
+        .then(|| describe_unknown_attempt_preserving_saved(Some(details)));
+    SavedIdentityDisplay {
+        failed_attempt,
+        ..base
+    }
+}
+
+const fn describe_saved_identity_base(details: &SavedIdentityDetails) -> SavedIdentityDisplay {
     if details.is_unknown() {
         return SavedIdentityDisplay {
             algorithm: details.algorithm.display_name(),
             storage_claim: UNKNOWN_IDENTITY_MESSAGE,
             unknown: true,
+            failed_attempt: None,
         };
     }
     let storage_claim = match details.strategy {
@@ -105,6 +121,7 @@ pub const fn describe_saved_identity(details: &SavedIdentityDetails) -> SavedIde
         algorithm: details.algorithm.display_name(),
         storage_claim,
         unknown: false,
+        failed_attempt: None,
     }
 }
 
@@ -125,7 +142,7 @@ pub fn describe_unknown_attempt_preserving_saved(
     saved: Option<&SavedIdentityDetails>,
 ) -> FailedAttemptWithSavedDetails {
     let saved_pairing_label = saved.map(|details| {
-        let shown = describe_saved_identity(details);
+        let shown = describe_saved_identity_base(details);
         match shown.algorithm {
             Some(alg) if !shown.unknown => {
                 format!("Saved pairing: {alg} · {}", shown.storage_claim)
@@ -333,6 +350,7 @@ mod tests {
         let hw = describe_saved_identity(&SavedIdentityDetails {
             strategy: IdentityStrategyTag::Hardware,
             algorithm: IdentityAlgorithmTag::MlDsa87,
+            unknown_attempt: false,
         });
         assert_eq!(hw.algorithm, Some("ML-DSA-87"));
         assert_eq!(
@@ -344,6 +362,7 @@ mod tests {
         let hybrid = describe_saved_identity(&SavedIdentityDetails {
             strategy: IdentityStrategyTag::Hybrid,
             algorithm: IdentityAlgorithmTag::MlDsa65EcdsaP256Sha512,
+            unknown_attempt: false,
         });
         assert_eq!(hybrid.algorithm, Some("P-256 with ML-DSA-65"));
         assert_eq!(
@@ -355,6 +374,7 @@ mod tests {
         let sw = describe_saved_identity(&SavedIdentityDetails {
             strategy: IdentityStrategyTag::Software,
             algorithm: IdentityAlgorithmTag::MlDsa87,
+            unknown_attempt: false,
         });
         assert_eq!(
             sw.storage_claim,
@@ -365,6 +385,7 @@ mod tests {
         let unknown = describe_saved_identity(&SavedIdentityDetails {
             strategy: IdentityStrategyTag::Unknown,
             algorithm: IdentityAlgorithmTag::MlDsa87,
+            unknown_attempt: false,
         });
         assert_eq!(unknown.storage_claim, UNKNOWN_IDENTITY_MESSAGE);
         assert!(unknown.unknown);
@@ -372,10 +393,25 @@ mod tests {
         let failed = describe_unknown_attempt_preserving_saved(Some(&SavedIdentityDetails {
             strategy: IdentityStrategyTag::Hardware,
             algorithm: IdentityAlgorithmTag::MlDsa87,
+            unknown_attempt: false,
         }));
         assert_eq!(failed.failed_attempt_message, UNKNOWN_IDENTITY_MESSAGE);
         assert_eq!(
             failed.saved_pairing_label.as_deref(),
+            Some("Saved pairing: ML-DSA-87 · This machine reports keeping its key in hardware.")
+        );
+
+        let preserved = describe_saved_identity(&SavedIdentityDetails {
+            strategy: IdentityStrategyTag::Hardware,
+            algorithm: IdentityAlgorithmTag::MlDsa87,
+            unknown_attempt: true,
+        });
+        let attempt = preserved
+            .failed_attempt
+            .expect("unknown_attempt preserves saved pairing details");
+        assert_eq!(attempt.failed_attempt_message, UNKNOWN_IDENTITY_MESSAGE);
+        assert_eq!(
+            attempt.saved_pairing_label.as_deref(),
             Some("Saved pairing: ML-DSA-87 · This machine reports keeping its key in hardware.")
         );
     }

@@ -1475,12 +1475,13 @@ impl Window {
             || self.in_integrations_subview()
     }
 
-    /// Whether group cycling (`Ctrl+Tab` / `Ctrl+Shift+Tab`) is suppressed by a subview or a Provider's removal dialog.
+    /// Whether group cycling (`Ctrl+Tab` / `Ctrl+Shift+Tab`) is suppressed by a subview or a modal dialog.
     fn group_cycling_suppressed(&self) -> bool {
         self.in_settings_subview()
             || (self.settings.group == SettingGroup::Providers
                 && self.settings.providers.removal.is_some())
             || self.settings.peers.removal.is_some()
+            || self.settings.identity.has_confirm()
     }
 
     /// Switches the displayed group from a rail/pill focus change without moving focus out of the rail.

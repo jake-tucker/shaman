@@ -87,6 +87,7 @@ impl PqStoredRemote {
                     shaman_protocol::IdentityAlgorithmTag::MlDsa65EcdsaP256Sha512
                 }
             },
+            unknown_attempt: false,
         }
     }
 

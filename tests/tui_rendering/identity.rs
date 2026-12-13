@@ -1077,6 +1077,7 @@ fn serve_shows_persistent_local_status_full_fingerprint_copy_peer_details_and_pe
             identity: Some(SavedIdentityDetails {
                 strategy: IdentityStrategyTag::Hardware,
                 algorithm: IdentityAlgorithmTag::MlDsa87,
+                unknown_attempt: false,
             }),
         }],
     );
@@ -1161,19 +1162,36 @@ fn connect_remote_details_show_attributed_storage_full_fingerprint_and_unknown_i
     let mut application = Application::default();
     let _ = run_slash_command(&mut application, "/connect");
     application
-        .handle_event(ApplicationEvent::RemotesListed(vec![Remote {
-            name: "future-box".to_owned(),
-            fingerprint: remote_fp.clone(),
-            ways: vec![Way::Direct("10.0.0.9:7777".parse().unwrap())],
-            status: RemoteStatus::Unavailable,
-            icon: None,
-            capabilities: None,
-            posture_ceiling: None,
-            identity: Some(SavedIdentityDetails {
-                strategy: IdentityStrategyTag::Unknown,
-                algorithm: IdentityAlgorithmTag::Unknown,
-            }),
-        }]))
+        .handle_event(ApplicationEvent::RemotesListed(vec![
+            Remote {
+                name: "future-box".to_owned(),
+                fingerprint: remote_fp.clone(),
+                ways: vec![Way::Direct("10.0.0.9:7777".parse().unwrap())],
+                status: RemoteStatus::Unavailable,
+                icon: None,
+                capabilities: None,
+                posture_ceiling: None,
+                identity: Some(SavedIdentityDetails {
+                    strategy: IdentityStrategyTag::Unknown,
+                    algorithm: IdentityAlgorithmTag::Unknown,
+                    unknown_attempt: false,
+                }),
+            },
+            Remote {
+                name: "saved-studio".to_owned(),
+                fingerprint: "1122334455667788".repeat(4),
+                ways: vec![Way::Direct("10.0.0.10:7777".parse().unwrap())],
+                status: RemoteStatus::Unavailable,
+                icon: None,
+                capabilities: None,
+                posture_ceiling: None,
+                identity: Some(SavedIdentityDetails {
+                    strategy: IdentityStrategyTag::Hardware,
+                    algorithm: IdentityAlgorithmTag::MlDsa87,
+                    unknown_attempt: true,
+                }),
+            },
+        ]))
         .unwrap();
     // Move from Local to `future-box`.
     press(&mut application, KeyCode::Down);
@@ -1192,5 +1210,46 @@ fn connect_remote_details_show_attributed_storage_full_fingerprint_and_unknown_i
     assert_eq!(
         press(&mut application, KeyCode::Char('y')),
         ApplicationTransition::CopyToClipboard(remote_fp.into())
+    );
+
+    // Move to `saved-studio` which had an unsupported proof attempt -> preserves and labels saved pairing.
+    press(&mut application, KeyCode::Down);
+    let preserved = prose(&application);
+    assert!(
+        preserved.contains(
+            "Saved pairing: ML-DSA-87 · This machine reports keeping its key in hardware."
+        ),
+        "{preserved}"
+    );
+    assert!(
+        preserved.contains("Update Shaman on this machine to recognise this identity."),
+        "{preserved}"
+    );
+}
+
+#[test]
+fn serve_ways_mode_reveals_and_copies_full_local_fingerprint_when_serving_is_off() {
+    let full_fp = "a1b2c3d4e5f60718".repeat(4);
+    let mut standing_off = standing(IdentityBacking::None);
+    standing_off.record = Some(LocalIdentityRecordState::Present {
+        kind: IdentityKindId::HardwareMlDsa87,
+        storage: "In the Secure Enclave".to_owned(),
+        algorithm: "ML-DSA-87".to_owned(),
+        fingerprint: full_fp.clone(),
+        software_warning: None,
+    });
+    // serving_with opens `/serve` directly in ServeInputMode::Ways ("Choose invite addresses").
+    let mut application = serving_with(standing_off);
+    assert!(prose(&application).contains("Choose invite addresses"));
+    assert!(!prose(&application).contains(&full_fp));
+
+    press(&mut application, KeyCode::Char('f'));
+    assert!(
+        prose(&application).contains(&full_fp),
+        "f must reveal full 64-hex fingerprint in ServeInputMode::Ways"
+    );
+    assert_eq!(
+        press(&mut application, KeyCode::Char('y')),
+        ApplicationTransition::CopyToClipboard(full_fp.into())
     );
 }

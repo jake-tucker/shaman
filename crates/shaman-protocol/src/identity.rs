@@ -218,6 +218,11 @@ impl IdentityKindId {
 pub struct SavedIdentityDetails {
     pub strategy: IdentityStrategyTag,
     pub algorithm: IdentityAlgorithmTag,
+    /// Set when a later authentication attempt used an unrecognised identity
+    /// proof; `strategy` and `algorithm` still describe only the previously
+    /// authenticated saved pairing and are never overwritten or guessed (#1123).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unknown_attempt: bool,
 }
 
 impl SavedIdentityDetails {

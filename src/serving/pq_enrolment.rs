@@ -267,6 +267,7 @@ impl PqStoredPeer {
                     crate::protocol::IdentityAlgorithmTag::MlDsa65EcdsaP256Sha512
                 }
             },
+            unknown_attempt: false,
         }
     }
 

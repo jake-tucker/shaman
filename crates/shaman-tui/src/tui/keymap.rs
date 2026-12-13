@@ -751,6 +751,12 @@ pub(super) fn command_for_serve_overlay_event(
             (KeyCode::Char(' '), KeyModifiers::NONE) => action.map(WayAction::command),
             (KeyCode::Char('a'), KeyModifiers::NONE) => Some(SemanticCommandId::ServeRelayAdd),
             (KeyCode::Char('g'), KeyModifiers::NONE) => Some(SemanticCommandId::ServeInviteGrant),
+            (KeyCode::Char('f'), KeyModifiers::NONE) => {
+                Some(SemanticCommandId::ServeToggleFingerprint)
+            }
+            (KeyCode::Char('y'), KeyModifiers::NONE) => {
+                Some(SemanticCommandId::ServeCopyFingerprint)
+            }
             (KeyCode::Enter, KeyModifiers::NONE) => Some(SemanticCommandId::ServeConfirm),
             (KeyCode::Esc, KeyModifiers::NONE) => Some(SemanticCommandId::ServeClose),
             _ => None,

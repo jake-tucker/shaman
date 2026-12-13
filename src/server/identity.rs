@@ -26,6 +26,7 @@ pub(super) fn routes() -> crate::route_table::Routes<AppState> {
     crate::route_table::Routes::new()
         .get("/v1/server/identity", identity_status)
         .post("/v1/server/identity/fallback", allow_software)
+        .post("/v1/server/identity/revoke-software", revoke_software)
         .delete("/v1/server/identity/fallback", require_hardware)
         .post("/v1/server/identity/rotate", rotate_identity)
         .post("/v1/server/identity/reset", reset_identity)
@@ -60,6 +61,20 @@ async fn allow_software(State(state): State<AppState>, request: Request) -> Resp
         Err(response) => return response,
     };
     answered(&state, state.identity.allow_software(request.tier).await)
+}
+
+async fn revoke_software(State(state): State<AppState>, request: Request) -> Response {
+    let request = match decode_session_command::<IdentityFallbackRequest>(
+        &state,
+        request,
+        "Software consent revocation",
+    )
+    .await
+    {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    answered(&state, state.identity.revoke_software(request.tier).await)
 }
 
 async fn require_hardware(State(state): State<AppState>, headers: HeaderMap) -> Response {

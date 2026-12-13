@@ -1501,7 +1501,7 @@ async fn server_identity_works_on_the_data_directory_where_no_server_runs() {
     );
     let stdout = String::from_utf8_lossy(&status.stdout);
     assert!(
-        stdout.starts_with("Identity: not created yet\n"),
+        stdout.starts_with("Identity: No identity created yet\n"),
         "{stdout}"
     );
     assert!(
@@ -1691,7 +1691,7 @@ async fn server_identity_asks_the_running_server() {
     assert!(!data_dir.join("server-identity.json").exists());
     let ready = run_server_cli(&servers, channel, "status").await;
     assert!(
-        String::from_utf8_lossy(&ready.stdout).contains("Identity: not created yet"),
+        String::from_utf8_lossy(&ready.stdout).contains("Identity: No identity created yet"),
         "{}",
         String::from_utf8_lossy(&ready.stdout)
     );
