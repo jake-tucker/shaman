@@ -1221,20 +1221,35 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         ));
         if let Some(identity) = &remote.identity {
             let shown = shaman_client_model::identity_copy::describe_saved_identity(identity);
-            if let Some(alg) = shown.algorithm
-                && !shown.unknown
-            {
+            if let Some(failed) = shown.failed_attempt {
+                if let Some(saved_label) = failed.saved_pairing_label {
+                    details.extend(wrapped_lines(
+                        &saved_label,
+                        content_width,
+                        theme.text.subdued,
+                    ));
+                }
                 details.extend(wrapped_lines(
-                    &format!("Algorithm: {alg}"),
+                    failed.failed_attempt_message,
+                    content_width,
+                    theme.text.subdued,
+                ));
+            } else {
+                if let Some(alg) = shown.algorithm
+                    && !shown.unknown
+                {
+                    details.extend(wrapped_lines(
+                        &format!("Algorithm: {alg}"),
+                        content_width,
+                        theme.text.subdued,
+                    ));
+                }
+                details.extend(wrapped_lines(
+                    shown.storage_claim,
                     content_width,
                     theme.text.subdued,
                 ));
             }
-            details.extend(wrapped_lines(
-                shown.storage_claim,
-                content_width,
-                theme.text.subdued,
-            ));
         }
         details.extend(wrapped_lines(
             "y copy fingerprint · v hide details",

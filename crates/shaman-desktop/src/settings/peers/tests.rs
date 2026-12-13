@@ -408,16 +408,28 @@ fn peer_details_reveal_full_fingerprint_and_attributed_storage_claim_without_lis
     hw_peer.identity = Some(SavedIdentityDetails {
         strategy: IdentityStrategyTag::Hardware,
         algorithm: IdentityAlgorithmTag::MlDsa87,
+        unknown_attempt: false,
     });
 
     let mut unknown_peer = phone();
     unknown_peer.identity = Some(SavedIdentityDetails {
         strategy: IdentityStrategyTag::Unknown,
         algorithm: IdentityAlgorithmTag::Unknown,
+        unknown_attempt: false,
     });
 
-    let (Opened { mut rt, .. }, _replies) =
-        on_paired_peers(&[hw_peer.clone(), unknown_peer.clone()]);
+    let mut preserved_peer = fixtures::peer("studio", "11223344", PeerGrantPreset::Operate.grant());
+    preserved_peer.identity = Some(SavedIdentityDetails {
+        strategy: IdentityStrategyTag::Hardware,
+        algorithm: IdentityAlgorithmTag::MlDsa87,
+        unknown_attempt: true,
+    });
+
+    let (Opened { mut rt, .. }, _replies) = on_paired_peers(&[
+        hw_peer.clone(),
+        unknown_peer.clone(),
+        preserved_peer.clone(),
+    ]);
 
     // Ordinary list row has abbreviated fingerprint only — no expanded panel, no storage claim or warning.
     assert!(find(&rt, &part_key(&hw_peer.id, "details-panel")).is_none());
@@ -456,6 +468,21 @@ fn peer_details_reveal_full_fingerprint_and_attributed_storage_claim_without_lis
     assert!(find(&rt, &part_key(&unknown_peer.id, "identity-algorithm")).is_none());
     assert_eq!(
         text_of(&rt, &part_key(&unknown_peer.id, "identity-claim")),
+        "Update Shaman on this machine to recognise this identity."
+    );
+
+    // Expanding Details on a peer after an unsupported proof attempt preserves and labels the saved pairing.
+    press(&mut rt, &part_key(&preserved_peer.id, "details"));
+    settled(&mut rt);
+    assert_eq!(
+        text_of(&rt, &part_key(&preserved_peer.id, "identity-claim")),
+        "Saved pairing: ML-DSA-87 · This machine reports keeping its key in hardware."
+    );
+    assert_eq!(
+        text_of(
+            &rt,
+            &part_key(&preserved_peer.id, "identity-unknown-attempt")
+        ),
         "Update Shaman on this machine to recognise this identity."
     );
 }

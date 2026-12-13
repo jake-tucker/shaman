@@ -81,20 +81,31 @@ pub(super) fn peers_lines(state: &TuiState, area: Rect, theme: &Theme) -> Vec<Li
             theme.text.primary,
         ));
         if let Some(identity) = reading.identity {
-            if let Some(alg) = identity.algorithm
-                && !identity.unknown
-            {
+            if let Some(failed) = identity.failed_attempt {
+                if let Some(saved_label) = failed.saved_pairing_label {
+                    said.extend(wrapped_lines(&saved_label, width, theme.text.subdued));
+                }
                 said.extend(wrapped_lines(
-                    &format!("Algorithm: {alg}"),
+                    failed.failed_attempt_message,
+                    width,
+                    theme.text.subdued,
+                ));
+            } else {
+                if let Some(alg) = identity.algorithm
+                    && !identity.unknown
+                {
+                    said.extend(wrapped_lines(
+                        &format!("Algorithm: {alg}"),
+                        width,
+                        theme.text.subdued,
+                    ));
+                }
+                said.extend(wrapped_lines(
+                    identity.storage_claim,
                     width,
                     theme.text.subdued,
                 ));
             }
-            said.extend(wrapped_lines(
-                identity.storage_claim,
-                width,
-                theme.text.subdued,
-            ));
         }
         said.extend(wrapped_lines(
             "y copy fingerprint · v hide details",

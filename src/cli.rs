@@ -19,8 +19,9 @@ use std::io::{IsTerminal as _, Write};
 mod identity;
 pub(crate) use identity::said_identity_refusal;
 pub use identity::{
-    IDENTITY_CONSENT_REQUIRED, IdentityCommand, IdentityStrategyArg, SoftwareTier, identity,
-    identity_line,
+    IDENTITY_CONSENT_REQUIRED, IDENTITY_STORE_ENV, IdentityCommand, IdentityStrategyArg,
+    SoftwareTier, enforce_identity_strategy_arg, enforce_identity_strategy_arg_for_this_build,
+    identity, identity_line,
 };
 
 use anyhow::Result;
@@ -216,6 +217,22 @@ impl InviteArguments {
 /// answering the status to exit with.
 pub async fn relay(config: ManagedClientConfig, command: RelayCommand) -> u8 {
     let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
+    if let RelayCommand::Login {
+        identity: Some(strategy),
+        ..
+    } = &command
+    {
+        let store_env = std::env::var(IDENTITY_STORE_ENV).ok();
+        if let Err(code) = enforce_identity_strategy_arg(
+            config.runtime().data_dir(),
+            Some(*strategy),
+            store_env.as_deref(),
+            crate::runtime::this_build_ships(),
+            &mut err,
+        ) {
+            return code;
+        }
+    }
     let Some(client) = reach_server(config, &mut err).await else {
         return FAILED;
     };
@@ -252,6 +269,18 @@ async fn invite(config: ManagedClientConfig, arguments: InviteArguments) -> u8 {
             return BAD_COMMAND_LINE;
         }
     };
+    if let Some(strategy) = arguments.identity {
+        let store_env = std::env::var(IDENTITY_STORE_ENV).ok();
+        if let Err(code) = enforce_identity_strategy_arg(
+            config.runtime().data_dir(),
+            Some(strategy),
+            store_env.as_deref(),
+            crate::runtime::this_build_ships(),
+            &mut err,
+        ) {
+            return code;
+        }
+    }
     let Some(client) = reach_server(config, &mut err).await else {
         return FAILED;
     };

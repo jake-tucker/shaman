@@ -288,12 +288,22 @@ async fn carry_out(asked: std::result::Result<Cli, ExitCode>) -> Result<ExitCode
         Some(CliCommand::Server {
             command:
                 ServerCommand::Start {
-                    identity: _,
+                    identity,
                     startup_timeout_ms,
                     election_handoff_ms,
                 },
         }) => {
             let mut config = default_client_config()?;
+            if let Some(strategy) = identity {
+                let mut err = std::io::stderr();
+                if let Err(code) = cli::enforce_identity_strategy_arg_for_this_build(
+                    config.runtime().data_dir(),
+                    Some(strategy),
+                    &mut err,
+                ) {
+                    return Ok(ExitCode::from(code));
+                }
+            }
             if let Some(timeout_ms) = startup_timeout_ms {
                 config = config.with_startup_timeout(std::time::Duration::from_millis(timeout_ms));
             }

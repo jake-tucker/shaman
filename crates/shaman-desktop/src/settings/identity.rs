@@ -77,6 +77,10 @@ impl IdentityView {
         };
     }
 
+    pub(super) fn has_confirm(&self) -> bool {
+        self.confirm.is_some()
+    }
+
     fn take_request_id(&mut self) -> u64 {
         self.next_request_id += 1;
         self.next_request_id
@@ -574,9 +578,28 @@ mod tests {
             )) if fingerprint == &full_fp
         )));
 
-        // Open guarded upgrade confirmation, confirm, and fail -> dialog reports error and leaves state intact.
+        // Open guarded upgrade confirmation, verify Ctrl+Tab cannot cycle settings tabs beneath it,
+        // confirm, and fail -> dialog reports error and leaves state intact.
         press(&mut opened.rt, UPGRADE_BUTTON_KEY);
         settled(&mut opened.rt);
+        assert!(find(&opened.rt, DIALOG_KEY).is_some());
+        assert_eq!(
+            opened.rt.state.settings.group,
+            shaman_protocol::settings::SettingGroup::Orchestration
+        );
+        opened.rt.key(rune::KeyEvent {
+            key: rune::Key::Tab,
+            mods: rune::Mods {
+                ctrl: true,
+                ..rune::Mods::default()
+            },
+        });
+        settled(&mut opened.rt);
+        assert_eq!(
+            opened.rt.state.settings.group,
+            shaman_protocol::settings::SettingGroup::Orchestration,
+            "Ctrl+Tab must not switch settings tabs beneath an open upgrade confirmation dialog"
+        );
         assert!(find(&opened.rt, DIALOG_KEY).is_some());
 
         press(&mut opened.rt, DIALOG_CONFIRM_KEY);

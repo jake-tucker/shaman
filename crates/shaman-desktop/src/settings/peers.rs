@@ -541,24 +541,43 @@ fn card(window: &Window, peer: &Peer, stacked: bool, kit: &Kit) -> El {
                     ),
             );
         if let Some(identity) = said.identity {
-            if let Some(algorithm) = identity.algorithm
-                && !identity.unknown
-            {
+            if let Some(failed) = identity.failed_attempt {
+                if let Some(saved_label) = failed.saved_pairing_label {
+                    panel = panel.child(
+                        text(saved_label)
+                            .key(key("identity-claim"))
+                            .font(kit.ty.small)
+                            .color(c.text_muted)
+                            .wrap(),
+                    );
+                }
                 panel = panel.child(
-                    text(format!("Algorithm: {algorithm}"))
-                        .key(key("identity-algorithm"))
+                    text(failed.failed_attempt_message)
+                        .key(key("identity-unknown-attempt"))
+                        .font(kit.ty.small)
+                        .color(c.text_muted)
+                        .wrap(),
+                );
+            } else {
+                if let Some(algorithm) = identity.algorithm
+                    && !identity.unknown
+                {
+                    panel = panel.child(
+                        text(format!("Algorithm: {algorithm}"))
+                            .key(key("identity-algorithm"))
+                            .font(kit.ty.small)
+                            .color(c.text_muted)
+                            .wrap(),
+                    );
+                }
+                panel = panel.child(
+                    text(identity.storage_claim)
+                        .key(key("identity-claim"))
                         .font(kit.ty.small)
                         .color(c.text_muted)
                         .wrap(),
                 );
             }
-            panel = panel.child(
-                text(identity.storage_claim)
-                    .key(key("identity-claim"))
-                    .font(kit.ty.small)
-                    .color(c.text_muted)
-                    .wrap(),
-            );
         }
         card = card.child(panel);
     }

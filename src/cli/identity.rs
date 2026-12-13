@@ -34,14 +34,18 @@ use crate::{
             InstallMode, LoadedIdentity, PrepareRequest, ProbeCancellation, ProbeOutcome,
             ProbeReport,
         },
-        identity_policy::{PqIdentityPolicy, SoftwareFallbackTier as CustodySoftwareTier},
+        identity_policy::PqIdentityPolicy,
         identity_selection::{
-            IDENTITY_CONSENT_REQUIRED_EXIT_CODE, IdentityControls, SelectedTarget,
-            SelectionDecision, SoftwareStoreControl, StrategyControl,
+            IDENTITY_CONSENT_REQUIRED_EXIT_CODE, IdentityBuildKind, IdentityControls,
+            InteractionMode, SelectedTarget, SelectionDecision, SoftwareStoreControl,
+            StrategyControl,
         },
         pq_replacement::{CoordinationError, CoordinationMode, PqIdentityCoordinator},
     },
 };
+
+/// Environment variable naming software storage preference (`system` or `file`).
+pub const IDENTITY_STORE_ENV: &str = "SHAMAN_IDENTITY_STORE";
 
 /// Distinct CLI exit status returned when an unattended command or startup
 /// requires software-only identity storage without recorded tier consent
@@ -157,6 +161,22 @@ impl From<SoftwareTier> for SoftwareFallbackTier {
 pub async fn identity(config: ManagedClientConfig, command: Option<IdentityCommand>) -> u8 {
     let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
     let command = command.unwrap_or(IdentityCommand::Status { json: false });
+    if let IdentityCommand::Rotate {
+        identity: Some(strategy),
+        ..
+    } = &command
+    {
+        let store_env = std::env::var(IDENTITY_STORE_ENV).ok();
+        if let Err(code) = enforce_identity_strategy_arg(
+            config.runtime().data_dir(),
+            Some(*strategy),
+            store_env.as_deref(),
+            crate::runtime::this_build_ships(),
+            &mut err,
+        ) {
+            return code;
+        }
+    }
     let reached = match Reached::now(&config).await {
         Ok(reached) => reached,
         Err(why) => {
@@ -169,22 +189,145 @@ pub async fn identity(config: ManagedClientConfig, command: Option<IdentityComma
         IdentityCommand::AllowSoftware { tier } => {
             allow_software(&reached, tier.into(), &mut err).await
         }
-        IdentityCommand::RevokeSoftware { tier } => revoke_software(&config, tier.into(), &mut err),
+        IdentityCommand::RevokeSoftware { tier } => {
+            revoke_software(&reached, tier.into(), &mut err).await
+        }
         IdentityCommand::RequireHardware => require_hardware(&reached, &mut err).await,
-        IdentityCommand::Rotate { identity: _, yes } => rotate(&reached, yes, &mut err).await,
+        IdentityCommand::Rotate { identity, yes } => {
+            rotate(&reached, identity, yes, &mut err).await
+        }
         IdentityCommand::Reset { yes } => reset(&reached, yes, &mut err).await,
     };
     finished.unwrap_or_else(|error| identity_failed(&error, &mut err))
 }
 
+/// Validates and enforces an explicit `--identity hardware|hybrid|software` CLI
+/// flag alongside `SHAMAN_IDENTITY_STORE` and persisted software consent.
+///
+/// Rejects `SHAMAN_IDENTITY_STORE=hardware` and conflicting hardware/store
+/// overrides with `BAD_COMMAND_LINE`, and rejects unconsented `--identity
+/// software` on release builds with `IDENTITY_CONSENT_REQUIRED` (`6`) and an
+/// actionable remedy.
+pub fn enforce_identity_strategy_arg(
+    data_dir: &std::path::Path,
+    strategy: Option<IdentityStrategyArg>,
+    store_env_raw: Option<&str>,
+    release_build: bool,
+    err: &mut dyn Write,
+) -> Result<(), u8> {
+    build_identity_controls(data_dir, strategy, store_env_raw, release_build, err).map(|_| ())
+}
+
+/// Convenience wrapper over [`enforce_identity_strategy_arg`] reading
+/// `SHAMAN_IDENTITY_STORE` and this build's release/debug mode.
+pub fn enforce_identity_strategy_arg_for_this_build(
+    data_dir: &std::path::Path,
+    strategy: Option<IdentityStrategyArg>,
+    err: &mut dyn Write,
+) -> Result<(), u8> {
+    let store_env = std::env::var(IDENTITY_STORE_ENV).ok();
+    enforce_identity_strategy_arg(
+        data_dir,
+        strategy,
+        store_env.as_deref(),
+        crate::runtime::this_build_ships(),
+        err,
+    )
+}
+
+pub(crate) fn build_identity_controls(
+    data_dir: &std::path::Path,
+    strategy: Option<IdentityStrategyArg>,
+    store_env_raw: Option<&str>,
+    release_build: bool,
+    err: &mut dyn Write,
+) -> Result<Option<IdentityControls>, u8> {
+    let Some(arg) = strategy else {
+        return Ok(None);
+    };
+    let software_store = match parse_pq_software_store_env(store_env_raw) {
+        Ok(store) => store,
+        Err(message) => {
+            say(err, &format!("Error: {message}"));
+            return Err(BAD_COMMAND_LINE);
+        }
+    };
+    if arg == IdentityStrategyArg::Hardware && software_store.is_some() {
+        say(
+            err,
+            "Error: --identity hardware conflicts with SHAMAN_IDENTITY_STORE (which only controls \
+             software storage). Unset SHAMAN_IDENTITY_STORE or pass --identity software.",
+        );
+        return Err(BAD_COMMAND_LINE);
+    }
+    let build = if release_build {
+        IdentityBuildKind::Release
+    } else {
+        IdentityBuildKind::Debug
+    };
+    let controls = IdentityControls {
+        build,
+        strategy: Some(arg.into()),
+        software_store,
+        interaction: InteractionMode::Unattended,
+    };
+    if arg == IdentityStrategyArg::Software && release_build {
+        let policy = PqIdentityPolicy::read(data_dir).unwrap_or_default();
+        let (consented, remedy_tier) = match software_store {
+            Some(SoftwareStoreControl::System) => (policy.software_consent.system, "system"),
+            Some(SoftwareStoreControl::File) => (policy.software_consent.file, "file"),
+            None => (
+                policy.software_consent.system || policy.software_consent.file,
+                "system",
+            ),
+        };
+        if !consented {
+            say(
+                err,
+                "Error: software-only identity requires explicit consent on this machine.",
+            );
+            say(
+                err,
+                &format!(
+                    "Run `shaman server identity allow-software {remedy_tier}` to allow \
+                     software-only identity creation on this machine, then retry."
+                ),
+            );
+            return Err(IDENTITY_CONSENT_REQUIRED);
+        }
+    }
+    Ok(Some(controls))
+}
+
 /// What this machine's own Server says of its identity key: the `Identity:`
-/// line `shaman server status` prints, read without asking any store or
+/// block `shaman server status` prints, read without asking any store or
 /// hardware anything.
 pub async fn identity_line(administration: &Administration) -> String {
     match administration.identity_status(false).await {
-        Ok(status) => format!("Identity: {}", backing_said(&status, true)),
+        Ok(status) => format_identity_line(&status),
         Err(error) => format!("Identity: unknown ({error:#})"),
     }
+}
+
+/// Formats the `Identity:` lines printed by `shaman server status` from
+/// `status` without probing hardware.
+pub(crate) fn format_identity_line(status: &IdentityStatus) -> String {
+    let mut lines = vec![format!("Identity: {}", backing_said(status, true))];
+    if let Some(LocalIdentityRecordState::Present {
+        software_warning: Some(warning),
+        ..
+    }) = &status.record
+    {
+        lines.push(format!("Warning: {warning}"));
+    }
+    if let Some(offer) = &status.upgrade_offer {
+        lines.push(format!(
+            "Upgrade available: {} (`{}`)",
+            upgrade_offer_summary(offer),
+            offer.cli_command
+        ));
+    }
+    lines.join("\n")
 }
 
 /// Where the identity is administered: by the Channel's running Server, or
@@ -326,19 +469,32 @@ fn backing_said(status: &IdentityStatus, with_allowance: bool) -> String {
     // When a post-quantum marker record is present (or unreadable/unusable/unsupported),
     // lead with the actual storage then algorithm in parentheses (Spec #1130, #1123).
     if let Some(record) = &status.record {
-        let use_pq_record = match record {
-            LocalIdentityRecordState::Present { algorithm, .. } => algorithm != "P-256",
+        match record {
+            LocalIdentityRecordState::Absent => {
+                return match status.allow_software {
+                    Some(tier) if with_allowance => {
+                        format!("{NO_IDENTITY_CREATED_YET} (software fallback allowed: {tier})")
+                    }
+                    _ => NO_IDENTITY_CREATED_YET.to_owned(),
+                };
+            }
+            LocalIdentityRecordState::Present { algorithm, .. } if algorithm != "P-256" => {
+                let shown = describe_local_record(record);
+                return match shown.detail {
+                    Some(detail) => format!("{} ({detail})", shown.summary),
+                    None => shown.summary,
+                };
+            }
             LocalIdentityRecordState::Unreadable { .. }
             | LocalIdentityRecordState::Unusable { .. }
-            | LocalIdentityRecordState::Unsupported { .. } => true,
-            LocalIdentityRecordState::Absent => false,
-        };
-        if use_pq_record {
-            let shown = describe_local_record(record);
-            return match shown.detail {
-                Some(detail) => format!("{} ({detail})", shown.summary),
-                None => shown.summary,
-            };
+            | LocalIdentityRecordState::Unsupported { .. } => {
+                let shown = describe_local_record(record);
+                return match shown.detail {
+                    Some(detail) => format!("{} ({detail})", shown.summary),
+                    None => shown.summary,
+                };
+            }
+            LocalIdentityRecordState::Present { .. } => {}
         }
     }
     match &status.backing {
@@ -414,33 +570,28 @@ async fn allow_software(
     Ok(SUCCESS)
 }
 
-fn revoke_software(
-    config: &ManagedClientConfig,
+async fn revoke_software(
+    reached: &Reached,
     tier: SoftwareFallbackTier,
     err: &mut dyn Write,
 ) -> anyhow::Result<u8> {
-    let custody_tier = match tier {
-        SoftwareFallbackTier::System => CustodySoftwareTier::System,
-        SoftwareFallbackTier::File => CustodySoftwareTier::File,
-        SoftwareFallbackTier::Unknown => {
-            say(
-                err,
-                "Error: this Shaman knows no such software tier to revoke",
-            );
-            return Ok(BAD_COMMAND_LINE);
-        }
+    if matches!(tier, SoftwareFallbackTier::Unknown) {
+        say(
+            err,
+            "Error: this Shaman knows no such software tier to revoke",
+        );
+        return Ok(BAD_COMMAND_LINE);
+    }
+    let status = match reached {
+        Reached::Online(administration) => administration.revoke_identity_software(tier).await?,
+        Reached::AtRest { admin, .. } => admin.revoke_software(tier).await?,
     };
-    let data_dir = config.runtime().data_dir();
-    std::fs::create_dir_all(data_dir)?;
-    PqIdentityPolicy::change_with(data_dir, crate::runtime::replace_private_file, |policy| {
-        policy.software_consent.revoke(custody_tier);
-    })?;
     say(
         err,
         &format!(
-            "Revoked software consent for the {} on this machine. Any existing working identity \
-             stays as it is.",
-            tier_said(tier)
+            "Revoked software consent for the {} on this machine. {}",
+            tier_said(tier),
+            kept_already(&status)
         ),
     );
     Ok(SUCCESS)
@@ -521,7 +672,27 @@ async fn confirmed(
     Ok(false)
 }
 
-async fn rotate(reached: &Reached, yes: bool, err: &mut dyn Write) -> anyhow::Result<u8> {
+async fn rotate(
+    reached: &Reached,
+    strategy: Option<IdentityStrategyArg>,
+    yes: bool,
+    err: &mut dyn Write,
+) -> anyhow::Result<u8> {
+    if strategy == Some(IdentityStrategyArg::Hardware) {
+        let current = reached.status(false).await?;
+        if let Some(chosen @ ("system" | "file")) =
+            current.shaman_identity_store_override.as_deref()
+        {
+            say(
+                err,
+                &format!(
+                    "Error: --identity hardware conflicts with SHAMAN_IDENTITY_STORE={chosen} \
+                     on this server. Unset SHAMAN_IDENTITY_STORE before rotating to hardware."
+                ),
+            );
+            return Ok(BAD_COMMAND_LINE);
+        }
+    }
     if !confirmed(
         reached,
         yes,
@@ -1548,5 +1719,149 @@ mod tests {
             }
             other => panic!("original identity must remain intact, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn enforce_identity_strategy_validates_store_env_and_software_consent() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // SHAMAN_IDENTITY_STORE=hardware rejected with BAD_COMMAND_LINE.
+        let mut err = Vec::new();
+        assert_eq!(
+            enforce_identity_strategy_arg(
+                dir.path(),
+                Some(IdentityStrategyArg::Software),
+                Some("hardware"),
+                true,
+                &mut err,
+            ),
+            Err(BAD_COMMAND_LINE)
+        );
+        assert!(String::from_utf8(err).unwrap().contains("hardware"));
+
+        // --identity hardware conflicts with SHAMAN_IDENTITY_STORE=file.
+        let mut err = Vec::new();
+        assert_eq!(
+            enforce_identity_strategy_arg(
+                dir.path(),
+                Some(IdentityStrategyArg::Hardware),
+                Some("file"),
+                true,
+                &mut err,
+            ),
+            Err(BAD_COMMAND_LINE)
+        );
+        assert!(String::from_utf8(err).unwrap().contains("conflicts"));
+
+        // --identity software on release build without consent returns exit 6 + remedy.
+        let mut err = Vec::new();
+        assert_eq!(
+            enforce_identity_strategy_arg(
+                dir.path(),
+                Some(IdentityStrategyArg::Software),
+                Some("file"),
+                true,
+                &mut err,
+            ),
+            Err(IDENTITY_CONSENT_REQUIRED)
+        );
+        let msg = String::from_utf8(err).unwrap();
+        assert!(msg.contains("allow-software file"), "{msg}");
+
+        // Granting file consent allows --identity software with SHAMAN_IDENTITY_STORE=file.
+        PqIdentityPolicy::change_with(dir.path(), crate::runtime::replace_private_file, |policy| {
+            policy
+                .software_consent
+                .grant(crate::serving::identity_policy::SoftwareFallbackTier::File);
+        })
+        .unwrap();
+        let mut err = Vec::new();
+        let controls = build_identity_controls(
+            dir.path(),
+            Some(IdentityStrategyArg::Software),
+            Some("file"),
+            true,
+            &mut err,
+        )
+        .expect("consented software allowed")
+        .expect("controls populated");
+        assert_eq!(controls.strategy, Some(StrategyControl::Software));
+        assert_eq!(controls.software_store, Some(SoftwareStoreControl::File));
+        assert_eq!(
+            enforce_identity_strategy_arg(
+                dir.path(),
+                Some(IdentityStrategyArg::Software),
+                Some("file"),
+                true,
+                &mut Vec::new(),
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn server_status_identity_line_prints_absent_warning_and_upgrade_offer() {
+        let base =
+            |record: LocalIdentityRecordState,
+             upgrade_offer: Option<crate::protocol::IdentityUpgradeOffer>| {
+                IdentityStatus {
+                    backing: IdentityBacking::None,
+                    allow_software: None,
+                    dismissed_software_notice_fingerprint: None,
+                    blast_radius: IdentityBlastRadius::default(),
+                    shaman_identity_store_override: None,
+                    hardware_probe: None,
+                    release_build: true,
+                    strongest_software_tier: None,
+                    record: Some(record),
+                    upgrade_offer,
+                    software_consent: None,
+                }
+            };
+
+        // Absent -> exact "No identity created yet".
+        let absent = format_identity_line(&base(LocalIdentityRecordState::Absent, None));
+        assert_eq!(absent, "Identity: No identity created yet");
+
+        // Hybrid -> actual storage + algorithm, NO warning.
+        let hybrid = format_identity_line(&base(
+            LocalIdentityRecordState::Present {
+                kind: crate::protocol::IdentityKindId::HybridMlDsa65EcdsaP256Sha512,
+                storage: "Split between the TPM and Windows credential store".to_owned(),
+                algorithm: "P-256 with ML-DSA-65".to_owned(),
+                fingerprint: "ab".repeat(32),
+                software_warning: None,
+            },
+            None,
+        ));
+        assert_eq!(
+            hybrid,
+            "Identity: Split between the TPM and Windows credential store (P-256 with ML-DSA-65)"
+        );
+        assert!(!hybrid.contains("Warning:"));
+
+        // Software alone + upgrade offer -> prints Warning + Upgrade available with CLI command.
+        let sw = format_identity_line(&base(
+            LocalIdentityRecordState::Present {
+                kind: crate::protocol::IdentityKindId::SoftwareMlDsa87,
+                storage: "In an owner-only file alone".to_owned(),
+                algorithm: "ML-DSA-87".to_owned(),
+                fingerprint: "cd".repeat(32),
+                software_warning: Some("Plaintext private key on disk.".to_owned()),
+            },
+            Some(crate::protocol::IdentityUpgradeOffer {
+                current_fingerprint: "cd".repeat(32),
+                best_available: crate::protocol::IdentityKindId::HardwareMlDsa65,
+                target_label: "in the Secure Enclave (ML-DSA-65)".to_owned(),
+                cli_command: "shaman server identity rotate --identity hardware --yes".to_owned(),
+                dismissed: false,
+            }),
+        ));
+        assert!(sw.contains("Identity: In an owner-only file alone (ML-DSA-87)"));
+        assert!(sw.contains("Warning: Plaintext private key on disk."));
+        assert!(sw.contains(
+            "Upgrade available: Stronger identity available: in the Secure Enclave (ML-DSA-65) \
+             (`shaman server identity rotate --identity hardware --yes`)"
+        ));
     }
 }
