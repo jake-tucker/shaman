@@ -7,7 +7,7 @@
 //! Canonical bytes are `0x01 || strategy || DER SubjectPublicKeyInfo`:
 //! - `0x01` hardware + ML-DSA-87 (RFC 9881, TLS `0x0906`, 4,627-byte signature)
 //! - `0x01` hardware + ML-DSA-65 (RFC 9881, TLS `0x0905`, 3,309-byte signature)
-//! - `0x02` hybrid + `id-MLDSA65-ECDSA-P256-SHA512` (RFC 10073, TLS `0xFE01`,
+//! - `0x02` hybrid + `id-MLDSA65-ECDSA-P256-SHA512` (RFC 10073, TLS `0xFE45`,
 //!   3,309-byte ML-DSA-65 signature followed by one strict DER ECDSA-P256
 //!   signature, at most 3,381 bytes total)
 //! - `0x03` software + ML-DSA-87 (RFC 9881, TLS `0x0906`, 4,627-byte signature)

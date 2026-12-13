@@ -258,7 +258,7 @@ fn rfc10073_composite_vector_certificate_and_signer_match_byte_for_byte() {
     // Verify both the published message signature (empty context) and the certificate self-signature.
     assert_eq!(identity.verify(&message, &sig_empty_ctx), Ok(()));
     assert_eq!(
-        identity.verify_with_tls_scheme(0xFE01, &message, &sig_empty_ctx),
+        identity.verify_with_tls_scheme(0xFE45, &message, &sig_empty_ctx),
         Ok(())
     );
     assert_eq!(

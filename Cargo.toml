@@ -251,6 +251,7 @@ shaman-client-runtime = { path = "crates/shaman-client-runtime", features = ["te
 # The managed Client's fixtures, such as `ManagedClient::offline`, which the TUI's tests stand a client of no Server in with.
 shaman-managed-client = { path = "crates/shaman-managed-client", features = ["test-support"] }
 # The pairing fixtures, such as `IdentityMaterial::fresh`, which the Serving side's tests build a redeemer from.
+shaman-identity = { path = "crates/shaman-identity", features = ["test-support"] }
 shaman-pairing = { path = "crates/shaman-pairing", features = ["test-support"] }
 # Test-only classical ring TLS provider for tests that verify fallback or bespoke server fixtures.
 shaman-tls = { path = "crates/shaman-tls", features = ["test-support"] }

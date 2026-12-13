@@ -11,7 +11,7 @@ publish = false
 
 [features]
 # Fixtures, such as `IdentityMaterial::fresh`, that Shaman's own tests build a redeemer from.
-test-support = []
+test-support = ["shaman-identity/test-support"]
 # The JSON Schema of each wire type, which `shaman-pairing-wire` builds the Pairing wire's schema from.
 schema = ["dep:schemars", "shaman-protocol/schema"]
 
@@ -72,6 +72,8 @@ libc = "0.2"
 [dev-dependencies]
 # Verifies what a signer signs, as a Relay and a TLS peer would.
 ring = "0.17.14"
+shaman-identity = { path = "../shaman-identity", features = ["test-support"] }
 # A real Relay in-process, which the redeeming half of the Relays is tested against.
 shaman-relay = { path = "../shaman-relay" }
+shaman-tls = { path = "../shaman-tls", features = ["test-support"] }
 tempfile = "3.21.0"
