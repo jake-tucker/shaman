@@ -400,6 +400,96 @@ fn unread(failure: PairingFailure) -> String {
     }
 }
 
+/// What a phone's confirmation screen reads from a version 2 Invite,
+/// preserving the old, newer and malformed error categories alongside the
+/// phone-worded message. Staged behind internal interfaces until cutover
+/// (#1146).
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum InviteReadingV2 {
+    Readable {
+        invite: ReadInvite,
+    },
+    Unreadable {
+        kind: shaman_pairing::invite_v2::InviteErrorKind,
+        message: String,
+    },
+}
+
+/// Phone-worded refusal for a version 2 Invite decode or preview error,
+/// keeping older-machine errors distinct from local-app-update errors and
+/// malformed invites (ADR-0118).
+#[allow(dead_code)]
+pub(crate) fn unread_v2(error: &shaman_pairing::invite_v2::InviteDecodeError) -> String {
+    match error.kind() {
+        shaman_pairing::invite_v2::InviteErrorKind::OlderVersion => {
+            shaman_pairing::invite_v2::OLD_INVITE_MESSAGE.to_owned()
+        }
+        shaman_pairing::invite_v2::InviteErrorKind::NewerVersion => {
+            "That invite is from a newer Shaman than this app can pair with; update the app"
+                .to_owned()
+        }
+        shaman_pairing::invite_v2::InviteErrorKind::Malformed => error.message().to_owned(),
+    }
+}
+
+/// Reads `text` as a version 2 Invite for the phone confirmation screen
+/// without dialling anything. Staged behind internal interfaces until cutover
+/// (#1146).
+#[allow(dead_code)]
+pub(crate) fn read_v2(inner: &Inner, text: &str) -> InviteReadingV2 {
+    let invite = match shaman_pairing::invite_v2::parse_user_invite_v2(text) {
+        Ok(invite) => invite,
+        Err(error) => {
+            return InviteReadingV2::Unreadable {
+                kind: error.kind(),
+                message: unread_v2(&error),
+            };
+        }
+    };
+    let fingerprint = invite.serving_pin.to_hex();
+    let held = inner
+        .redeemer
+        .records()
+        .into_iter()
+        .find(|stored| stored.remote.fingerprint == fingerprint)
+        .map(|stored| stored.remote.name);
+    let hostname =
+        shaman_pairing::invite_v2::shown_invite_hostname(&invite.hostname, &invite.serving_pin);
+    InviteReadingV2::Readable {
+        invite: ReadInvite {
+            fingerprint,
+            ways: invite
+                .ways
+                .iter()
+                .map(|way| {
+                    let hint = inner.relays.hint(std::slice::from_ref(way));
+                    OfferedWay {
+                        address: way.to_string(),
+                        note: match &hint {
+                            Some(RelayHint::LoginNeeded { .. }) => Some("login needed".to_owned()),
+                            Some(RelayHint::OtherAccount { .. }) => {
+                                Some("logged in under another account".to_owned())
+                            }
+                            None => (!dialled(way)).then(|| "not dialled from a phone".to_owned()),
+                        },
+                        login: hint.as_ref().map(RelayHint::offer),
+                    }
+                })
+                .collect(),
+            remote_name: held.clone().unwrap_or_else(|| hostname.clone()),
+            held: held.map(|name| {
+                format!(
+                    "This phone is already paired with this server as {name}. Pairing again \
+                     replaces that pairing."
+                )
+            }),
+            hostname,
+            device_name: inner.device.borrow().name.clone(),
+        },
+    }
+}
+
 /// A pairing that failed with `failure`, in the words the confirmation
 /// screen shows.
 fn failed(failure: PairingFailure) -> PairingOutcome {
@@ -477,4 +567,148 @@ fn dialled(way: &Way) -> bool {
         way,
         Way::Direct(SocketAddr::V6(address)) if address.ip().is_unicast_link_local()
     ) && !matches!(way, Way::Wsl { .. } | Way::Unknown)
+}
+
+#[cfg(test)]
+mod tests {
+    use shaman_pairing::invite_v2::{
+        IdentityPin, InviteErrorKind, InviteToken, InviteV2, OLD_INVITE_MESSAGE, encode_invite_v2,
+        parse_user_invite_v2,
+    };
+
+    use super::*;
+
+    /// The phone must preserve the distinction between an old `shaman-v1-`
+    /// invite (update the other machine), a newer invite or unknown-only ways
+    /// (update this app), and a malformed invite.
+    #[test]
+    fn phone_v2_preview_preserves_old_newer_and_malformed_categories() {
+        let old_err = parse_user_invite_v2("shaman-v1-eyJ3IjpbXX0").unwrap_err();
+        assert_eq!(old_err.kind(), InviteErrorKind::OlderVersion);
+        assert_eq!(unread_v2(&old_err), OLD_INVITE_MESSAGE);
+        assert!(
+            !unread_v2(&old_err).contains("update the app"),
+            "an old v1 invite must ask to update the other machine, never this app"
+        );
+
+        let newer_err = parse_user_invite_v2("shaman-v3-AAAA").unwrap_err();
+        assert_eq!(newer_err.kind(), InviteErrorKind::NewerVersion);
+        assert_eq!(
+            unread_v2(&newer_err),
+            "That invite is from a newer Shaman than this app can pair with; update the app"
+        );
+
+        let malformed_err = parse_user_invite_v2("shaman-v2-@@@").unwrap_err();
+        assert_eq!(malformed_err.kind(), InviteErrorKind::Malformed);
+        assert_eq!(unread_v2(&malformed_err), malformed_err.message());
+        assert!(
+            !unread_v2(&malformed_err).contains("update the app"),
+            "a malformed invite must not be rewritten as a local update"
+        );
+
+        let missing_prefix = parse_user_invite_v2("not-an-invite").unwrap_err();
+        assert_eq!(missing_prefix.kind(), InviteErrorKind::Malformed);
+        assert_eq!(
+            unread_v2(&missing_prefix),
+            "Invite must start with `shaman-`; was all of it copied?"
+        );
+    }
+
+    #[test]
+    fn phone_v2_preview_reads_valid_invite_and_sanitises_hostile_hostname() {
+        use shaman_pairing::signer::{Signer, testing::CallbackSigner};
+
+        struct TestSigner(CallbackSigner);
+
+        impl crate::KeySigner for TestSigner {
+            fn public_key(&self) -> Vec<u8> {
+                self.0.public_key()
+            }
+
+            fn sign(&self, message: Vec<u8>) -> Result<Vec<u8>, crate::SignError> {
+                self.0
+                    .sign(&message)
+                    .map_err(|refused| crate::SignError::Refused {
+                        message: format!("{refused:#}"),
+                    })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::ThinClient::open(
+            dir.path().to_string_lossy().into_owned(),
+            Arc::new(TestSigner(CallbackSigner::elsewhere())),
+        )
+        .unwrap();
+
+        let pin = IdentityPin::from_bytes([0xAB; 32]);
+        let token = InviteToken::from_bytes([0xCD; 32]);
+        let invite = encode_invite_v2(&InviteV2 {
+            serving_pin: pin,
+            token,
+            hostname: "evil\u{202e}txt.exe".to_owned(),
+            ways: vec![
+                Way::Direct("192.168.1.20:7777".parse().unwrap()),
+                Way::Wsl { port: 4096 },
+            ],
+        })
+        .unwrap();
+
+        let InviteReadingV2::Readable { invite: read } =
+            read_v2(&core.inner, &format!(" {}\n", invite.0))
+        else {
+            panic!("expected readable v2 invite");
+        };
+        assert_eq!(read.hostname, "eviltxt.exe");
+        assert_eq!(read.remote_name, "eviltxt.exe");
+        assert_eq!(read.fingerprint, pin.to_hex());
+        assert_eq!(read.ways.len(), 2);
+        assert_eq!(read.ways[0].note, None);
+        assert_eq!(
+            read.ways[1].note.as_deref(),
+            Some("not dialled from a phone")
+        );
+
+        // Unseen-only hostname falls back to `machine <short-pin>`.
+        let invisible_invite = encode_invite_v2(&InviteV2 {
+            serving_pin: pin,
+            token: InviteToken::from_bytes([0xEF; 32]),
+            hostname: "\u{202e}\u{200b}\u{2066}".to_owned(),
+            ways: vec![Way::Direct("192.168.1.20:7777".parse().unwrap())],
+        })
+        .unwrap();
+        let InviteReadingV2::Readable { invite: read } = read_v2(&core.inner, &invisible_invite)
+        else {
+            panic!("expected readable invisible-hostname invite");
+        };
+        assert_eq!(read.hostname, format!("machine {}", pin.short_hex()));
+        assert_eq!(read.remote_name, read.hostname);
+
+        // Old / newer / malformed categories survive through `read_v2`.
+        assert_eq!(
+            read_v2(&core.inner, "shaman-v1-eyJ3IjpbXX0"),
+            InviteReadingV2::Unreadable {
+                kind: InviteErrorKind::OlderVersion,
+                message: OLD_INVITE_MESSAGE.to_owned(),
+            }
+        );
+        assert_eq!(
+            read_v2(&core.inner, "shaman-v9-AAAA"),
+            InviteReadingV2::Unreadable {
+                kind: InviteErrorKind::NewerVersion,
+                message:
+                    "That invite is from a newer Shaman than this app can pair with; update the app"
+                        .to_owned(),
+            }
+        );
+        let InviteReadingV2::Unreadable { kind, message } =
+            read_v2(&core.inner, "shaman-v2-INVALID!")
+        else {
+            panic!("expected malformed invite");
+        };
+        assert_eq!(kind, InviteErrorKind::Malformed);
+        assert_eq!(message, "Invite payload is malformed");
+
+        drop(core);
+    }
 }

@@ -57,6 +57,7 @@ use crate::{
 
 mod client;
 pub mod compression;
+pub mod invite_v2;
 mod peer_name;
 mod redeemer;
 pub mod relay;
