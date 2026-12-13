@@ -893,19 +893,29 @@
         return .unreadable(message: "Invite exceeds the 32 KiB size limit")
       }
       let trimmed = invite.trimmingCharacters(in: .whitespacesAndNewlines)
-      guard let rest = trimmed.split(separator: "-", maxSplits: 2).dropFirst().first,
-        trimmed.hasPrefix("shaman-")
-      else {
+      guard trimmed.hasPrefix("shaman-") else {
         return .unreadable(message: "Invite must start with `shaman-`; was all of it copied?")
       }
-      if rest == "v1" {
+      let rest = trimmed.dropFirst("shaman-".count)
+      guard let dash = rest.firstIndex(of: "-") else {
+        return .unreadable(message: "Invite is malformed")
+      }
+      let version = rest[..<dash]
+      let payload = rest[rest.index(after: dash)...]
+      if version == "v1" {
         return .unreadable(message: "Update Shaman on the other machine and create a new invite.")
       }
-      if rest == "v2" {
+      if version == "v2" {
+        guard !payload.isEmpty else {
+          return .unreadable(message: "Invite payload is malformed")
+        }
         return fakeReadInvite(trimmed)
       }
-      if rest.hasPrefix("v"), let number = Int(rest.dropFirst()), number > 2 {
-        return .unreadable(message: "That invite is from a newer Shaman than this app can pair with; update the app")
+      if version.hasPrefix("v") {
+        let digits = version.dropFirst()
+        if !digits.isEmpty && !digits.hasPrefix("0") && digits.allSatisfy({ $0.isASCII && $0.isNumber }) {
+          return .unreadable(message: "That invite is from a newer Shaman than this app can pair with; update the app")
+        }
       }
       return .unreadable(message: "Invite is malformed")
     }
