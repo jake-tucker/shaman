@@ -148,50 +148,62 @@ pub(crate) fn read(inner: &Inner, text: &str) -> InviteReading {
         }
     };
     let held = held_as(inner, &invite);
+    let fingerprint = shaman_pairing::fingerprint(&invite.server_key);
+    InviteReading::Readable {
+        invite: build_read_invite(inner, fingerprint, invite.hostname, &invite.ways, held),
+    }
+}
+
+/// Records any Relays offered by an Invite so a login may be asked for before
+/// the Server becomes a Remote, and builds the confirmation screen's
+/// [`ReadInvite`].
+fn build_read_invite(
+    inner: &Inner,
+    fingerprint: String,
+    hostname: String,
+    ways: &[Way],
+    held: Option<String>,
+) -> ReadInvite {
     // A login may be asked for at a Relay the Invite offers before its
     // Server is a Remote.
     *inner
         .invited_relays
         .lock()
-        .unwrap_or_else(|poison| poison.into_inner()) = invite
-        .ways
+        .unwrap_or_else(|poison| poison.into_inner()) = ways
         .iter()
         .filter_map(|way| match way {
             Way::Relay(relay) => Some(relay.clone()),
             _ => None,
         })
         .collect();
-    InviteReading::Readable {
-        invite: ReadInvite {
-            fingerprint: shaman_pairing::fingerprint(&invite.server_key),
-            ways: invite
-                .ways
-                .iter()
-                .map(|way| {
-                    let hint = inner.relays.hint(std::slice::from_ref(way));
-                    OfferedWay {
-                        address: way.to_string(),
-                        note: match &hint {
-                            Some(RelayHint::LoginNeeded { .. }) => Some("login needed".to_owned()),
-                            Some(RelayHint::OtherAccount { .. }) => {
-                                Some("logged in under another account".to_owned())
-                            }
-                            None => (!dialled(way)).then(|| "not dialled from a phone".to_owned()),
-                        },
-                        login: hint.as_ref().map(RelayHint::offer),
-                    }
-                })
-                .collect(),
-            remote_name: held.clone().unwrap_or_else(|| invite.hostname.clone()),
-            held: held.map(|name| {
-                format!(
-                    "This phone is already paired with this server as {name}. Pairing again \
-                     replaces that pairing."
-                )
-            }),
-            hostname: invite.hostname,
-            device_name: inner.device.borrow().name.clone(),
-        },
+    ReadInvite {
+        fingerprint,
+        ways: ways
+            .iter()
+            .map(|way| {
+                let hint = inner.relays.hint(std::slice::from_ref(way));
+                OfferedWay {
+                    address: way.to_string(),
+                    note: match &hint {
+                        Some(RelayHint::LoginNeeded { .. }) => Some("login needed".to_owned()),
+                        Some(RelayHint::OtherAccount { .. }) => {
+                            Some("logged in under another account".to_owned())
+                        }
+                        None => (!dialled(way)).then(|| "not dialled from a phone".to_owned()),
+                    },
+                    login: hint.as_ref().map(RelayHint::offer),
+                }
+            })
+            .collect(),
+        remote_name: held.clone().unwrap_or_else(|| hostname.clone()),
+        held: held.map(|name| {
+            format!(
+                "This phone is already paired with this server as {name}. Pairing again replaces \
+                 that pairing."
+            )
+        }),
+        hostname,
+        device_name: inner.device.borrow().name.clone(),
     }
 }
 
@@ -457,36 +469,7 @@ pub(crate) fn read_v2(inner: &Inner, text: &str) -> InviteReadingV2 {
     let hostname =
         shaman_pairing::invite_v2::shown_invite_hostname(&invite.hostname, &invite.serving_pin);
     InviteReadingV2::Readable {
-        invite: ReadInvite {
-            fingerprint,
-            ways: invite
-                .ways
-                .iter()
-                .map(|way| {
-                    let hint = inner.relays.hint(std::slice::from_ref(way));
-                    OfferedWay {
-                        address: way.to_string(),
-                        note: match &hint {
-                            Some(RelayHint::LoginNeeded { .. }) => Some("login needed".to_owned()),
-                            Some(RelayHint::OtherAccount { .. }) => {
-                                Some("logged in under another account".to_owned())
-                            }
-                            None => (!dialled(way)).then(|| "not dialled from a phone".to_owned()),
-                        },
-                        login: hint.as_ref().map(RelayHint::offer),
-                    }
-                })
-                .collect(),
-            remote_name: held.clone().unwrap_or_else(|| hostname.clone()),
-            held: held.map(|name| {
-                format!(
-                    "This phone is already paired with this server as {name}. Pairing again \
-                     replaces that pairing."
-                )
-            }),
-            hostname,
-            device_name: inner.device.borrow().name.clone(),
-        },
+        invite: build_read_invite(inner, fingerprint, hostname, &invite.ways, held),
     }
 }
 
@@ -649,6 +632,7 @@ mod tests {
             hostname: "evil\u{202e}txt.exe".to_owned(),
             ways: vec![
                 Way::Direct("192.168.1.20:7777".parse().unwrap()),
+                Way::Relay("https://relay.example.com".to_owned()),
                 Way::Wsl { port: 4096 },
             ],
         })
@@ -662,14 +646,20 @@ mod tests {
         assert_eq!(read.hostname, "eviltxt.exe");
         assert_eq!(read.remote_name, "eviltxt.exe");
         assert_eq!(read.fingerprint, pin.to_hex());
-        assert_eq!(read.ways.len(), 2);
+        assert_eq!(read.ways.len(), 3);
         assert_eq!(read.ways[0].note, None);
+        assert_eq!(read.ways[1].note.as_deref(), Some("login needed"));
         assert_eq!(
-            read.ways[1].note.as_deref(),
+            read.ways[2].note.as_deref(),
             Some("not dialled from a phone")
         );
+        // `read_v2` records offered Relays in `invited_relays`, enabling
+        // pre-pairing Relay login checks through `offers_relay`.
+        assert!(core.inner.offers_relay("https://relay.example.com"));
+        assert!(!core.inner.offers_relay("https://other.example.com"));
 
-        // Unseen-only hostname falls back to `machine <short-pin>`.
+        // Unseen-only hostname falls back to `machine <short-pin>`, and reading
+        // a direct-only Invite replaces `invited_relays`.
         let invisible_invite = encode_invite_v2(&InviteV2 {
             serving_pin: pin,
             token: InviteToken::from_bytes([0xEF; 32]),
@@ -683,8 +673,10 @@ mod tests {
         };
         assert_eq!(read.hostname, format!("machine {}", pin.short_hex()));
         assert_eq!(read.remote_name, read.hostname);
+        assert!(!core.inner.offers_relay("https://relay.example.com"));
 
-        // Old / newer / malformed categories survive through `read_v2`.
+        // Old / newer (both future prefix and unknown-only ways) / malformed
+        // categories survive through `read_v2`.
         assert_eq!(
             read_v2(&core.inner, "shaman-v1-eyJ3IjpbXX0"),
             InviteReadingV2::Unreadable {
@@ -694,6 +686,18 @@ mod tests {
         );
         assert_eq!(
             read_v2(&core.inner, "shaman-v9-AAAA"),
+            InviteReadingV2::Unreadable {
+                kind: InviteErrorKind::NewerVersion,
+                message:
+                    "That invite is from a newer Shaman than this app can pair with; update the app"
+                        .to_owned(),
+            }
+        );
+        // Frozen unknown-only-ways v2 invite (types 6 and 200) must also yield
+        // NewerVersion with the phone's local-update message.
+        let unknown_only_v2 = "shaman-v2-GMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZUIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRALMZ2XI5LSMUWW63TMPEDAGAICAPEAO4LVNFRS25RS";
+        assert_eq!(
+            read_v2(&core.inner, unknown_only_v2),
             InviteReadingV2::Unreadable {
                 kind: InviteErrorKind::NewerVersion,
                 message:
