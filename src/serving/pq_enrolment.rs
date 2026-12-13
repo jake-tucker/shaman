@@ -10,7 +10,7 @@ use std::{
     fmt,
     net::{Ipv4Addr, SocketAddr},
     sync::{
-        Arc, Mutex as StdMutex, RwLock,
+        Arc, Mutex as StdMutex, RwLock, Weak,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -305,9 +305,18 @@ impl ClientEligibility for PqServingEligibility {
 /// deterministic expiry without wall-clock sleeps).
 pub(crate) type ClockFn = Arc<dyn Fn() -> tokio::time::Instant + Send + Sync>;
 
+/// Connections opened for a Peer fingerprint that has no live revocation yet
+/// (such as enrolment connections opened before Commit, or tombstone
+/// connections before re-enrolment). Attached to the Peer's live revocation
+/// atomically on Commit, or revoked directly if the Peer is revoked.
+type PqAwaitingRevocation = Arc<StdMutex<HashMap<Fingerprint, Vec<Weak<ConnectionRevocation>>>>>;
+
 /// Staged Serving core implementing full-pin peer, revocation, and remote
 /// lookups, tokenless connection-bound Prepare/Commit, pin-based pair-back
 /// binding, and grant replacement.
+///
+/// Lock acquisition order (strictly preserved across all methods):
+/// `invites` -> `peers` -> `revocations` -> `awaiting_revocation`.
 #[derive(Clone)]
 pub(crate) struct PqServingCore {
     signer: IdentitySigner,
@@ -316,6 +325,7 @@ pub(crate) struct PqServingCore {
     invites: Arc<StdMutex<PqInviteLedger>>,
     peers: Arc<RwLock<Vec<PqStoredPeer>>>,
     revocations: Arc<RwLock<HashMap<Fingerprint, Arc<ConnectionRevocation>>>>,
+    awaiting_revocation: PqAwaitingRevocation,
     connections: Arc<RevocableConnections>,
     remotes: PqRemoteStore,
     grant_replacements: Arc<StdMutex<Vec<GrantReplacement>>>,
@@ -350,6 +360,7 @@ impl PqServingCore {
             invites: Arc::default(),
             peers: Arc::default(),
             revocations: Arc::default(),
+            awaiting_revocation: Arc::default(),
             connections: Arc::default(),
             remotes: PqRemoteStore::new(),
             grant_replacements: Arc::default(),
@@ -479,16 +490,23 @@ impl PqServingCore {
     }
 
     /// Revokes an enrolled Peer by full 32-byte pin (ADR-0108):
-    /// removes the peer record, cuts all live connections, retains a revocation
+    /// removes the peer record, cuts all live connections (both post-Commit and
+    /// any pre-Commit connections awaiting revocation), retains a revocation
     /// tombstone so the peer receives HTTP 401 after fresh TLS proof, and
     /// retires any bound pair-back tokens.
+    ///
+    /// Keeps `invites` -> `peers` -> `revocations` -> `awaiting_revocation`
+    /// locked together so no concurrent Commit can interleave between removing
+    /// the peer record and installing the tombstone.
     pub(crate) fn revoke_peer(&self, pin: &Fingerprint) -> bool {
-        let removed = {
-            let mut peers = self.peers.write().expect("PQ peers lock is not poisoned");
-            let before = peers.len();
-            peers.retain(|peer| peer.fingerprint != *pin);
-            peers.len() != before
-        };
+        let mut invites = self
+            .invites
+            .lock()
+            .expect("PQ invite ledger lock is not poisoned");
+        let mut peers = self.peers.write().expect("PQ peers lock is not poisoned");
+        let before = peers.len();
+        peers.retain(|peer| peer.fingerprint != *pin);
+        let removed = peers.len() != before;
         if removed {
             let mut revocations = self
                 .revocations
@@ -496,11 +514,16 @@ impl PqServingCore {
                 .expect("PQ revocations lock is not poisoned");
             let revocation = revocations.entry(*pin).or_default();
             revocation.revoke();
-            drop(revocations);
-            self.invites
+            let awaiting = self
+                .awaiting_revocation
                 .lock()
-                .expect("PQ invite ledger lock is not poisoned")
-                .retire_bound_to(pin);
+                .expect("PQ awaiting revocation lock is not poisoned")
+                .remove(pin);
+            for connection in awaiting.into_iter().flatten().filter_map(|c| c.upgrade()) {
+                connection.revoke();
+            }
+            drop(revocations);
+            invites.retire_bound_to(pin);
         }
         removed
     }
@@ -514,22 +537,21 @@ impl PqServingCore {
         conn: &AuthenticatedPeerConnection,
     ) -> std::result::Result<(), PairingFailure> {
         let pin = conn.fingerprint();
-        let removed = {
-            let mut peers = self.peers.write().expect("PQ peers lock is not poisoned");
-            let before = peers.len();
-            peers.retain(|peer| peer.fingerprint != pin);
-            peers.len() != before
-        };
+        let mut invites = self
+            .invites
+            .lock()
+            .expect("PQ invite ledger lock is not poisoned");
+        let mut peers = self.peers.write().expect("PQ peers lock is not poisoned");
+        let before = peers.len();
+        peers.retain(|peer| peer.fingerprint != pin);
+        let removed = peers.len() != before;
         if !removed {
             return Err(PairingFailure::new(
                 SessionErrorCode::PairingAuthenticationFailed,
                 "Peer is not enrolled",
             ));
         }
-        self.invites
-            .lock()
-            .expect("PQ invite ledger lock is not poisoned")
-            .retire_bound_to(&pin);
+        invites.retire_bound_to(&pin);
         Ok(())
     }
 
@@ -575,7 +597,7 @@ impl PqServingCore {
             TokenStateV2::Superseded => {
                 return Err(PairingFailure::new(
                     SessionErrorCode::InviteSuperseded,
-                    "Invite was superseded by a newer Invite",
+                    "Invite was superseded by a newer invite",
                 ));
             }
             TokenStateV2::Spent { .. } => {
@@ -602,6 +624,10 @@ impl PqServingCore {
         let peer_id_hex = peer_pin.to_hex();
         let now = SessionTimestamp::now();
 
+        // Atomic Commit: hold `invites` -> `peers` -> `revocations` ->
+        // `awaiting_revocation` so peer insertion, tombstone clearing, and
+        // attaching pre-Commit connections are atomic with respect to
+        // `revoke_peer`.
         let held_before = {
             let mut peers = self.peers.write().expect("PQ peers lock is not poisoned");
             let others: Vec<String> = peers
@@ -636,6 +662,34 @@ impl PqServingCore {
                 None => peers.push(enrolled),
             }
             self.commit_writes.fetch_add(1, Ordering::AcqRel);
+
+            // Clear any prior revocation tombstone, ensure a live revocation
+            // entry, and attach every pre-Commit connection awaiting revocation.
+            let mut revocations = self
+                .revocations
+                .write()
+                .expect("PQ revocations lock is not poisoned");
+            let revocation = match revocations
+                .get(&peer_pin)
+                .filter(|revocation| revocation.is_live())
+            {
+                Some(revocation) => revocation.clone(),
+                None => {
+                    let fresh = Arc::new(ConnectionRevocation::default());
+                    revocations.insert(peer_pin, fresh.clone());
+                    fresh
+                }
+            };
+            let awaiting = self
+                .awaiting_revocation
+                .lock()
+                .expect("PQ awaiting revocation lock is not poisoned")
+                .remove(&peer_pin);
+            for connection in awaiting.into_iter().flatten().filter_map(|c| c.upgrade()) {
+                revocation.revokes_with_it(&connection);
+            }
+            drop(revocations);
+
             existing.map(|peer| peer.grant)
         };
 
@@ -648,20 +702,6 @@ impl PqServingCore {
                     previous,
                     current: grant.clone(),
                 });
-        }
-
-        // Clear any prior revocation tombstone and ensure a live revocation entry.
-        {
-            let mut revocations = self
-                .revocations
-                .write()
-                .expect("PQ revocations lock is not poisoned");
-            let needs_fresh = revocations
-                .get(&peer_pin)
-                .is_none_or(|revocation| !revocation.is_live());
-            if needs_fresh {
-                revocations.insert(peer_pin, Arc::new(ConnectionRevocation::default()));
-            }
         }
 
         issued.state = TokenStateV2::Spent { by: peer_pin };
@@ -682,7 +722,23 @@ impl PqServingCore {
             .filter(|revocation| revocation.is_live())
         {
             peer_revocation.revokes_with_it(connection);
+            return;
         }
+        // Record under awaiting_revocation while holding `revocations` read
+        // lock so no concurrent Commit can create a live revocation between
+        // seeing none and recording this connection.
+        let mut awaiting = self
+            .awaiting_revocation
+            .lock()
+            .expect("PQ awaiting revocation lock is not poisoned");
+        awaiting.retain(|_, connections| {
+            connections.retain(|entry| entry.strong_count() > 0);
+            !connections.is_empty()
+        });
+        awaiting
+            .entry(*pin)
+            .or_default()
+            .push(Arc::downgrade(connection));
     }
 }
 
@@ -1175,6 +1231,15 @@ mod tests {
             server.verifier().last_failure(),
             Some(PeerAuthFailure::NotEligible)
         );
+        let prepare_body = Bytes::from(
+            serde_json::to_vec(&EnrollmentRequestV2 {
+                protocol_version: PairingProtocol::CURRENT.version,
+                phase: EnrollmentPhase::Prepare,
+                hostname: None,
+                offer: None,
+            })
+            .unwrap(),
+        );
         assert!(
             send_fresh_direct_request(
                 PqDirectTarget {
@@ -1186,7 +1251,7 @@ mod tests {
                 PairingProtocol::CURRENT,
                 Method::POST,
                 ENROLL_PATH,
-                Bytes::from_static(br#"{"protocol_version":146,"phase":"prepare"}"#),
+                prepare_body,
             )
             .await
             .is_err(),
@@ -1544,8 +1609,476 @@ mod tests {
             encoded_req.get("token").is_none(),
             "EnrollmentRequestV2 must never serialize an HTTP token field"
         );
-        let _ = InviteToken::from_bytes([0u8; 32]);
 
         server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn revoke_peer_cuts_pre_commit_and_post_commit_live_connections_and_re_enrolment_clears_tombstone()
+     {
+        use http::{Method, Request, header};
+        use http_body_util::{BodyExt, Full};
+        use hyper::client::conn::http2;
+        use shaman_pairing::{SERVING_IDENTITY_NAME, pq::dial_direct_pq_tls};
+
+        let server_signer = deterministic_signer(IdentityKind::HardwareMlDsa87, [41; 32]);
+        let peer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [42; 32]);
+        let server = PqDirectServer::start(
+            server_signer.clone(),
+            "workstation",
+            PairingProtocol::CURRENT,
+        )
+        .await
+        .unwrap();
+        let ways = vec![Way::Direct(server.addr())];
+        let (invite1, _) = ok_or_panic(server.core().issue_invite(
+            ways.clone(),
+            PeerGrantPreset::Full.grant(),
+            DEFAULT_INVITE_TTL,
+        ));
+
+        // 1. Open a live connection BEFORE Commit completes (during Prepare) and
+        //    keep it open across Commit so it must be tracked via awaiting_revocation.
+        let (pre_stream, _, _) = dial_direct_pq_tls(
+            server.addr(),
+            server_signer.fingerprint(),
+            &peer,
+            Some(&invite1.token),
+        )
+        .await
+        .unwrap();
+        let (mut pre_sender, pre_conn) =
+            http2::handshake(TokioExecutor::new(), TokioIo::new(pre_stream))
+                .await
+                .unwrap();
+        let pre_driver = tokio::spawn(pre_conn);
+
+        let prepare_body = Bytes::from(
+            serde_json::to_vec(&EnrollmentRequestV2 {
+                protocol_version: PairingProtocol::CURRENT.version,
+                phase: EnrollmentPhase::Prepare,
+                hostname: None,
+                offer: None,
+            })
+            .unwrap(),
+        );
+        let pre_resp = pre_sender
+            .send_request(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("https://{SERVING_IDENTITY_NAME}{ENROLL_PATH}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Full::new(prepare_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pre_resp.status(), StatusCode::OK);
+        let _ = pre_resp.into_body().collect().await.unwrap();
+
+        // 2. Complete Commit on a separate fresh connection.
+        ok_or_panic(
+            dial_enroll_commit_direct(
+                server.addr(),
+                &invite1,
+                &peer,
+                PairingProtocol::CURRENT,
+                Some("laptop".to_owned()),
+                None,
+            )
+            .await,
+        );
+
+        // 3. Open a second live standing connection AFTER Commit.
+        let (post_stream, _, _) =
+            dial_direct_pq_tls(server.addr(), server_signer.fingerprint(), &peer, None)
+                .await
+                .unwrap();
+        let (mut post_sender, post_conn) =
+            http2::handshake(TokioExecutor::new(), TokioIo::new(post_stream))
+                .await
+                .unwrap();
+        let post_driver = tokio::spawn(post_conn);
+
+        // Confirm BOTH live connections (pre-Commit and post-Commit) serve /health 200 OK.
+        for sender in [&mut pre_sender, &mut post_sender] {
+            let resp = sender
+                .send_request(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(format!("https://{SERVING_IDENTITY_NAME}/health"))
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let _ = resp.into_body().collect().await.unwrap();
+        }
+
+        // 4. Revoke the peer: BOTH live connections must be cut immediately!
+        assert!(server.core().revoke_peer(&peer.fingerprint()));
+        assert!(server.core().is_revoked_pin(&peer.fingerprint()));
+
+        tokio::time::timeout(Duration::from_secs(2), pre_driver)
+            .await
+            .expect("pre-Commit live connection must close promptly on revoke_peer")
+            .ok();
+        tokio::time::timeout(Duration::from_secs(2), post_driver)
+            .await
+            .expect("post-Commit live connection must close promptly on revoke_peer")
+            .ok();
+
+        assert!(
+            pre_sender
+                .send_request(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(format!("https://{SERVING_IDENTITY_NAME}/health"))
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                )
+                .await
+                .is_err(),
+            "revoked pre-Commit connection must reject further requests"
+        );
+        assert!(
+            post_sender
+                .send_request(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(format!("https://{SERVING_IDENTITY_NAME}/health"))
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                )
+                .await
+                .is_err(),
+            "revoked post-Commit connection must reject further requests"
+        );
+
+        // Fresh connection under tombstone receives HTTP 401.
+        let (status, health, _) = dial_health_direct(
+            server.addr(),
+            server_signer.fingerprint(),
+            &peer,
+            PairingProtocol::CURRENT,
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(health.is_none());
+
+        // 5. Post-revocation re-enrolment with a new invite clears the tombstone
+        //    and restores peer access with the new grant.
+        let new_grant = PeerGrantPreset::Operate.grant();
+        let (invite2, _) = ok_or_panic(server.core().issue_invite(
+            ways,
+            new_grant.clone(),
+            DEFAULT_INVITE_TTL,
+        ));
+        ok_or_panic(
+            redeem_invite_v2_direct(
+                server.addr(),
+                &invite2,
+                &peer,
+                PairingProtocol::CURRENT,
+                Some("laptop-repaired".to_owned()),
+                None,
+            )
+            .await,
+        );
+        assert!(
+            !server.core().is_revoked_pin(&peer.fingerprint()),
+            "re-enrolment after revocation must clear the tombstone"
+        );
+        let (status, health, _) = dial_health_direct(
+            server.addr(),
+            server_signer.fingerprint(),
+            &peer,
+            PairingProtocol::CURRENT,
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            health
+                .unwrap()
+                .grant
+                .grant_spoken_at(PairingProtocol::CURRENT.version),
+            Some(new_grant)
+        );
+
+        server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn direct_tls_preserves_structured_auth_failures_and_enforces_answer_budget() {
+        use rustls::sign::SingleCertAndKey;
+        use shaman_identity::{CallbackSigner, DecodeError, VerifyError};
+        use shaman_pairing::{
+            PAIRING_ANSWER_BUDGET,
+            pq::{
+                LeafError, PqDialError, dial_direct_pq_tls, leaf::testing as leaf_testing,
+                pq_server_config_with_resolver, tls::certified_custom_leaf,
+            },
+        };
+
+        #[derive(Debug)]
+        struct AllowAll;
+        impl ClientEligibility for AllowAll {
+            fn is_eligible(
+                &self,
+                _identity: &CanonicalIdentity,
+                _enrollment_token: Option<&InviteToken>,
+            ) -> bool {
+                true
+            }
+        }
+
+        async fn spawn_custom_tls_server(
+            server_cfg: Arc<rustls::ServerConfig>,
+            response_body: Vec<u8>,
+        ) -> (SocketAddr, JoinHandle<()>) {
+            let acceptor = TlsAcceptor::from(server_cfg);
+            let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+                .await
+                .unwrap();
+            let addr = listener.local_addr().unwrap();
+            let task = tokio::spawn(async move {
+                while let Ok((tcp, _)) = listener.accept().await {
+                    let acceptor = acceptor.clone();
+                    let body = response_body.clone();
+                    tokio::spawn(async move {
+                        let Ok(stream) = acceptor.accept(tcp).await else {
+                            return;
+                        };
+                        let router = Router::new().route(
+                            "/oversize",
+                            get(move || {
+                                let body = body.clone();
+                                async move { (StatusCode::OK, body) }
+                            }),
+                        );
+                        let service = TowerToHyperService::new(router);
+                        let h2 = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+                        let _ = h2.serve_connection(TokioIo::new(stream), service).await;
+                    });
+                }
+            });
+            (addr, task)
+        }
+
+        let server_signer = deterministic_signer(IdentityKind::HardwareMlDsa87, [51; 32]);
+        let other_signer = deterministic_signer(IdentityKind::HardwareMlDsa65, [52; 32]);
+        let client_signer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [53; 32]);
+        let token = InviteToken::from_bytes([0x55; InviteToken::LEN]);
+
+        // 1. WrongPin preserved on direct dial and enrolment prepare
+        let normal_server = PqDirectServer::start(
+            server_signer.clone(),
+            "workstation",
+            PairingProtocol::CURRENT,
+        )
+        .await
+        .unwrap();
+        let err = dial_direct_pq_tls(
+            normal_server.addr(),
+            other_signer.fingerprint(),
+            &client_signer,
+            Some(&token),
+        )
+        .await
+        .err()
+        .expect("wrong pin must fail");
+        assert_eq!(
+            err.auth_failure(),
+            Some(&PeerAuthFailure::WrongPin {
+                expected: other_signer.fingerprint(),
+                actual: server_signer.fingerprint(),
+            })
+        );
+        let wrong_pin_invite = InviteV2 {
+            serving_pin: other_signer.fingerprint(),
+            token: token.clone(),
+            hostname: "workstation".to_owned(),
+            ways: vec![Way::Direct(normal_server.addr())],
+        };
+        let prepare_err = dial_enroll_prepare_direct(
+            normal_server.addr(),
+            &wrong_pin_invite,
+            &client_signer,
+            PairingProtocol::CURRENT,
+        )
+        .await
+        .err()
+        .expect("wrong pin must fail prepare");
+        assert_eq!(
+            prepare_err.code,
+            SessionErrorCode::PairingAuthenticationFailed
+        );
+        assert!(prepare_err.message.contains("pin"));
+        normal_server.shutdown();
+
+        // 2. Unsupported identity preserved as PeerAuthFailure::Unsupported and PairingPeerBehind
+        let future_leaf = leaf_testing::custom_unsigned_leaf(
+            0x02,
+            0x01,
+            server_signer.identity().spki_der(),
+            None,
+        );
+        let future_cfg = pq_server_config_with_resolver(
+            Arc::new(SingleCertAndKey::from(certified_custom_leaf(
+                future_leaf,
+                &server_signer,
+            ))),
+            Arc::new(AllowAll),
+            vec![MULTIPLEXED.to_vec()],
+        )
+        .unwrap();
+        let (future_addr, future_task) =
+            spawn_custom_tls_server(future_cfg.config, Vec::new()).await;
+        let err = dial_direct_pq_tls(
+            future_addr,
+            server_signer.fingerprint(),
+            &client_signer,
+            Some(&token),
+        )
+        .await
+        .err()
+        .expect("unsupported format must fail");
+        assert_eq!(
+            err.auth_failure(),
+            Some(&PeerAuthFailure::Unsupported(
+                DecodeError::UnsupportedFormat(0x02)
+            ))
+        );
+        let future_invite = InviteV2 {
+            serving_pin: server_signer.fingerprint(),
+            token: token.clone(),
+            hostname: "workstation".to_owned(),
+            ways: vec![Way::Direct(future_addr)],
+        };
+        let prepare_err = dial_enroll_prepare_direct(
+            future_addr,
+            &future_invite,
+            &client_signer,
+            PairingProtocol::CURRENT,
+        )
+        .await
+        .err()
+        .expect("unsupported format must fail prepare");
+        assert_eq!(prepare_err.code, SessionErrorCode::PairingPeerBehind);
+        assert_eq!(
+            prepare_err.message,
+            "Update Shaman on this machine to recognise this identity."
+        );
+        future_task.abort();
+
+        // 3. Damaged leaf (non-empty signatureValue) preserved as PeerAuthFailure::Damaged
+        let valid_ext = leaf_testing::raw_extension_tlv(
+            &shaman_pairing::pq::SHAMAN_IDENTITY_EXT_OID_BYTES,
+            Some(&[0x01, 0x01, 0xff]),
+            &[0x04, 0x02, 0x01, 0x01],
+        );
+        let exts = leaf_testing::wrap_extensions_field(&[&valid_ext]);
+        let damaged_leaf = leaf_testing::raw_leaf_with_parts(
+            server_signer.identity().spki_der(),
+            &leaf_testing::UNSIGNED_ISSUER_NAME,
+            &leaf_testing::EMPTY_NAME,
+            &leaf_testing::UNSIGNED_ALG_ID,
+            &leaf_testing::UNSIGNED_ALG_ID,
+            &[0x03, 0x02, 0x00, 0xAA],
+            Some(&exts),
+        );
+        let damaged_cfg = pq_server_config_with_resolver(
+            Arc::new(SingleCertAndKey::from(certified_custom_leaf(
+                damaged_leaf,
+                &server_signer,
+            ))),
+            Arc::new(AllowAll),
+            vec![MULTIPLEXED.to_vec()],
+        )
+        .unwrap();
+        let (damaged_addr, damaged_task) =
+            spawn_custom_tls_server(damaged_cfg.config, Vec::new()).await;
+        let err = dial_direct_pq_tls(
+            damaged_addr,
+            server_signer.fingerprint(),
+            &client_signer,
+            Some(&token),
+        )
+        .await
+        .err()
+        .expect("damaged leaf must fail");
+        assert!(matches!(
+            err.auth_failure(),
+            Some(PeerAuthFailure::Damaged(LeafError::NotUnsigned(_)))
+        ));
+        damaged_task.abort();
+
+        // 4. FailedProof (corrupted server CertificateVerify signature) preserved
+        let base_signer = server_signer.clone();
+        let bad_proof_signer = IdentitySigner::new(CallbackSigner::new(
+            server_signer.identity().clone(),
+            move |msg| {
+                let mut sig = base_signer.sign(msg)?;
+                sig[0] ^= 0x01;
+                Ok(sig)
+            },
+        ));
+        let bad_proof_cfg = pq_server_config(
+            &bad_proof_signer,
+            Arc::new(AllowAll),
+            vec![MULTIPLEXED.to_vec()],
+            false,
+        )
+        .unwrap();
+        let (bad_proof_addr, bad_proof_task) =
+            spawn_custom_tls_server(bad_proof_cfg.config, Vec::new()).await;
+        let err = dial_direct_pq_tls(
+            bad_proof_addr,
+            server_signer.fingerprint(),
+            &client_signer,
+            Some(&token),
+        )
+        .await
+        .err()
+        .expect("failed proof must fail");
+        assert_eq!(
+            err.auth_failure(),
+            Some(&PeerAuthFailure::FailedProof(
+                VerifyError::SignatureVerificationFailed
+            ))
+        );
+        bad_proof_task.abort();
+
+        // 5. Response body exceeding PAIRING_ANSWER_BUDGET rejected before buffering
+        let budget_cfg = pq_server_config(
+            &server_signer,
+            Arc::new(AllowAll),
+            vec![MULTIPLEXED.to_vec()],
+            false,
+        )
+        .unwrap();
+        let (budget_addr, budget_task) =
+            spawn_custom_tls_server(budget_cfg.config, vec![b'x'; PAIRING_ANSWER_BUDGET + 1]).await;
+        let err = send_fresh_direct_request(
+            PqDirectTarget {
+                addr: budget_addr,
+                expected_pin: server_signer.fingerprint(),
+                signer: &client_signer,
+                enrollment_token: None,
+            },
+            PairingProtocol::CURRENT,
+            Method::GET,
+            "/oversize",
+            Bytes::new(),
+        )
+        .await
+        .err()
+        .expect("response body exceeding PAIRING_ANSWER_BUDGET must be rejected");
+        assert!(matches!(err, PqDialError::Transport(_)));
+        assert!(err.auth_failure().is_none());
+        budget_task.abort();
     }
 }

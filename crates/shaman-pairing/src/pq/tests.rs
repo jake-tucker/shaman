@@ -30,11 +30,11 @@ use x509_parser::prelude::{FromDer, X509Certificate};
 
 use super::{
     AuthenticatedPeerConnection, AuthenticatedServerConnection, ClientEligibility,
-    ID_ALG_UNSIGNED_OID_STR, LeafError, LeafRole, MAX_UNSIGNED_LEAF_DER_LEN, PeerAuthFailure,
-    PqClientVerifier, PqPinnedServerVerifier, PqRemoteStore, SHAMAN_IDENTITY_EXT_OID_BYTES,
-    SHAMAN_IDENTITY_EXT_OID_STR, build_client_leaf, build_server_leaf, certified_client_leaf,
-    certified_server_leaf, leaf::testing as leaf_testing, parse_unsigned_leaf, pq_client_config,
-    pq_client_config_with_resolver, pq_server_config, pq_server_config_with_resolver,
+    ID_ALG_UNSIGNED_OID_STR, ID_RDNA_UNSIGNED_OID_STR, LeafError, LeafRole,
+    MAX_UNSIGNED_LEAF_DER_LEN, PeerAuthFailure, PqClientVerifier, PqPinnedServerVerifier,
+    PqRemoteStore, SHAMAN_IDENTITY_EXT_OID_BYTES, SHAMAN_IDENTITY_EXT_OID_STR, build_client_leaf,
+    build_server_leaf, certified_client_leaf, certified_server_leaf, leaf::testing as leaf_testing,
+    parse_unsigned_leaf, pq_client_config, pq_server_config, pq_server_config_with_resolver,
     tls::certified_custom_leaf,
 };
 use crate::{MULTIPLEXED, SERVING_IDENTITY_NAME, invite_v2::InviteToken};
@@ -191,14 +191,23 @@ fn unsigned_leaves_round_trip_and_parse_with_independent_x509_parser() {
             &[0x04, 0x02, identity.format(), identity.strategy().to_byte()]
         );
 
-        // 2. Non-enrolment client leaf
+        // 2. Non-enrolment client leaf (RFC 9925 §3.2 id-rdna-unsigned issuer, empty subject)
         let client_leaf = build_client_leaf(identity, None);
         assert!(client_leaf.len() <= MAX_UNSIGNED_LEAF_DER_LEN);
         let parsed = parse_unsigned_leaf(&client_leaf, &[], LeafRole::Client).unwrap();
         assert_eq!(parsed.identity, *identity);
         assert!(parsed.enrollment_token.is_none());
+        let (_, client_x509) = X509Certificate::from_der(client_leaf.as_ref()).unwrap();
+        let issuer_attrs: Vec<_> = client_x509.issuer().iter_attributes().collect();
+        assert_eq!(issuer_attrs.len(), 1);
+        assert_eq!(
+            issuer_attrs[0].attr_type().to_id_string(),
+            ID_RDNA_UNSIGNED_OID_STR
+        );
+        assert_eq!(issuer_attrs[0].as_str().unwrap(), "");
+        assert_eq!(client_x509.subject().iter().count(), 0);
 
-        // 3. Enrolment client leaf
+        // 3. Enrolment client leaf (RFC 9925 §3.2 id-rdna-unsigned issuer, token CN subject)
         let enroll_leaf = build_client_leaf(identity, Some(&token));
         assert!(enroll_leaf.len() <= MAX_UNSIGNED_LEAF_DER_LEN);
         let parsed = parse_unsigned_leaf(&enroll_leaf, &[], LeafRole::Client).unwrap();
@@ -212,7 +221,13 @@ fn unsigned_leaves_round_trip_and_parse_with_independent_x509_parser() {
             .map(|attr| attr.as_str().unwrap())
             .collect();
         assert_eq!(cns, vec![expected_cn.as_str()]);
-        assert_eq!(enroll_x509.issuer().iter().count(), 0);
+        let enroll_issuer_attrs: Vec<_> = enroll_x509.issuer().iter_attributes().collect();
+        assert_eq!(enroll_issuer_attrs.len(), 1);
+        assert_eq!(
+            enroll_issuer_attrs[0].attr_type().to_id_string(),
+            ID_RDNA_UNSIGNED_OID_STR
+        );
+        assert_eq!(enroll_issuer_attrs[0].as_str().unwrap(), "");
     }
 }
 
@@ -263,7 +278,7 @@ fn unsigned_leaf_rejects_oversize_chains_self_signed_and_extension_violations() 
 
     let with_null_params = leaf_testing::raw_leaf_with_parts(
         identity.spki_der(),
-        &leaf_testing::EMPTY_NAME,
+        &leaf_testing::UNSIGNED_ISSUER_NAME,
         &leaf_testing::EMPTY_NAME,
         &alg_with_null,
         &alg_with_null,
@@ -278,7 +293,7 @@ fn unsigned_leaf_rejects_oversize_chains_self_signed_and_extension_violations() 
     // Non-empty signatureValue rejected as NotUnsigned
     let non_empty_sig = leaf_testing::raw_leaf_with_parts(
         identity.spki_der(),
-        &leaf_testing::EMPTY_NAME,
+        &leaf_testing::UNSIGNED_ISSUER_NAME,
         &leaf_testing::EMPTY_NAME,
         &leaf_testing::UNSIGNED_ALG_ID,
         &leaf_testing::UNSIGNED_ALG_ID,
@@ -293,7 +308,7 @@ fn unsigned_leaf_rejects_oversize_chains_self_signed_and_extension_violations() 
     // Missing extensions field rejected
     let no_exts = leaf_testing::raw_leaf_with_parts(
         identity.spki_der(),
-        &leaf_testing::EMPTY_NAME,
+        &leaf_testing::UNSIGNED_ISSUER_NAME,
         &leaf_testing::EMPTY_NAME,
         &leaf_testing::UNSIGNED_ALG_ID,
         &leaf_testing::UNSIGNED_ALG_ID,
@@ -309,7 +324,7 @@ fn unsigned_leaf_rejects_oversize_chains_self_signed_and_extension_violations() 
     let empty_exts = leaf_testing::wrap_extensions_field(&[]);
     let leaf_empty_exts = leaf_testing::raw_leaf_with_parts(
         identity.spki_der(),
-        &leaf_testing::EMPTY_NAME,
+        &leaf_testing::UNSIGNED_ISSUER_NAME,
         &leaf_testing::EMPTY_NAME,
         &leaf_testing::UNSIGNED_ALG_ID,
         &leaf_testing::UNSIGNED_ALG_ID,
@@ -325,7 +340,7 @@ fn unsigned_leaf_rejects_oversize_chains_self_signed_and_extension_violations() 
     let dup_exts = leaf_testing::wrap_extensions_field(&[&valid_ext, &valid_ext]);
     let leaf_dup_exts = leaf_testing::raw_leaf_with_parts(
         identity.spki_der(),
-        &leaf_testing::EMPTY_NAME,
+        &leaf_testing::UNSIGNED_ISSUER_NAME,
         &leaf_testing::EMPTY_NAME,
         &leaf_testing::UNSIGNED_ALG_ID,
         &leaf_testing::UNSIGNED_ALG_ID,
@@ -351,7 +366,7 @@ fn unsigned_leaf_rejects_oversize_chains_self_signed_and_extension_violations() 
         let field = leaf_testing::wrap_extensions_field(&[&ext]);
         let leaf = leaf_testing::raw_leaf_with_parts(
             identity.spki_der(),
-            &leaf_testing::EMPTY_NAME,
+            &leaf_testing::UNSIGNED_ISSUER_NAME,
             &leaf_testing::EMPTY_NAME,
             &leaf_testing::UNSIGNED_ALG_ID,
             &leaf_testing::UNSIGNED_ALG_ID,
@@ -373,7 +388,7 @@ fn unsigned_leaf_rejects_oversize_chains_self_signed_and_extension_violations() 
     let field = leaf_testing::wrap_extensions_field(&[&wrong_oid_ext]);
     let leaf = leaf_testing::raw_leaf_with_parts(
         identity.spki_der(),
-        &leaf_testing::EMPTY_NAME,
+        &leaf_testing::UNSIGNED_ISSUER_NAME,
         &leaf_testing::EMPTY_NAME,
         &leaf_testing::UNSIGNED_ALG_ID,
         &leaf_testing::UNSIGNED_ALG_ID,
@@ -399,7 +414,7 @@ fn unsigned_leaf_rejects_oversize_chains_self_signed_and_extension_violations() 
         let field = leaf_testing::wrap_extensions_field(&[&ext]);
         let leaf = leaf_testing::raw_leaf_with_parts(
             identity.spki_der(),
-            &leaf_testing::EMPTY_NAME,
+            &leaf_testing::UNSIGNED_ISSUER_NAME,
             &leaf_testing::EMPTY_NAME,
             &leaf_testing::UNSIGNED_ALG_ID,
             &leaf_testing::UNSIGNED_ALG_ID,
@@ -492,6 +507,185 @@ fn unsigned_leaf_separates_unsupported_identities_from_damaged_and_bad_subjects(
             "bad client CN {bad_cn:?} must be rejected"
         );
     }
+}
+
+#[test]
+fn unsigned_leaf_rejects_empty_issuer_token_smuggling_and_invalid_validity() {
+    let signer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [4; 32]);
+    let identity = signer.identity();
+    let token = InviteToken::from_bytes([0xAB; InviteToken::LEN]);
+    let cn = token.enrollment_common_name();
+
+    let valid_ext = leaf_testing::raw_extension_tlv(
+        &SHAMAN_IDENTITY_EXT_OID_BYTES,
+        Some(&[0x01, 0x01, 0xff]),
+        &[0x04, 0x02, 0x01, 0x03],
+    );
+    let exts = leaf_testing::wrap_extensions_field(&[&valid_ext]);
+
+    // 1. Empty issuer rejected (RFC 5280 §4.1.2.4 / RFC 9925 §3.2)
+    let empty_issuer = leaf_testing::raw_leaf_with_parts(
+        identity.spki_der(),
+        &leaf_testing::EMPTY_NAME,
+        &leaf_testing::EMPTY_NAME,
+        &leaf_testing::UNSIGNED_ALG_ID,
+        &leaf_testing::UNSIGNED_ALG_ID,
+        &leaf_testing::EMPTY_SIG_BIT_STRING,
+        Some(&exts),
+    );
+    assert!(matches!(
+        parse_unsigned_leaf(&empty_issuer, &[], LeafRole::Client),
+        Err(LeafError::MalformedDer(_))
+    ));
+
+    // 2. Non-canonical or truncated OID in issuer rejected
+    for bad_oid in [&[0x80, 0x01][..], &[0x81][..], &[][..]] {
+        let bad_issuer = leaf_testing::single_attr_name(bad_oid, 0x0c, b"ok");
+        let leaf = leaf_testing::raw_leaf_with_parts(
+            identity.spki_der(),
+            &bad_issuer,
+            &leaf_testing::EMPTY_NAME,
+            &leaf_testing::UNSIGNED_ALG_ID,
+            &leaf_testing::UNSIGNED_ALG_ID,
+            &leaf_testing::EMPTY_SIG_BIT_STRING,
+            Some(&exts),
+        );
+        assert!(
+            matches!(
+                parse_unsigned_leaf(&leaf, &[], LeafRole::Client),
+                Err(LeafError::MalformedDer(_))
+            ),
+            "bad issuer OID {bad_oid:?} must be rejected"
+        );
+    }
+
+    // 3. Token smuggling in ANY ASN.1 string type or non-CN attribute rejected
+    let utf16_be: Vec<u8> = cn
+        .as_str()
+        .encode_utf16()
+        .flat_map(u16::to_be_bytes)
+        .collect();
+    let utf32_be: Vec<u8> = cn
+        .as_str()
+        .chars()
+        .flat_map(|ch| (ch as u32).to_be_bytes())
+        .collect();
+    let smuggled_cases: &[(&str, &[u8], u8, &[u8])] = &[
+        (
+            "CN UTF8String",
+            &[0x55, 0x04, 0x03],
+            0x0c,
+            cn.as_str().as_bytes(),
+        ),
+        (
+            "CN IA5String",
+            &[0x55, 0x04, 0x03],
+            0x16,
+            cn.as_str().as_bytes(),
+        ),
+        ("CN BMPString", &[0x55, 0x04, 0x03], 0x1e, &utf16_be),
+        ("CN UniversalString", &[0x55, 0x04, 0x03], 0x1c, &utf32_be),
+        (
+            "OrgName UTF8String",
+            &[0x55, 0x04, 0x0a],
+            0x0c,
+            cn.as_str().as_bytes(),
+        ),
+        ("OrgName BMPString", &[0x55, 0x04, 0x0a], 0x1e, &utf16_be),
+    ];
+    for &(label, oid, tag, bytes) in smuggled_cases {
+        let issuer = leaf_testing::single_attr_name(oid, tag, bytes);
+        let leaf = leaf_testing::raw_leaf_with_parts(
+            identity.spki_der(),
+            &issuer,
+            &leaf_testing::EMPTY_NAME,
+            &leaf_testing::UNSIGNED_ALG_ID,
+            &leaf_testing::UNSIGNED_ALG_ID,
+            &leaf_testing::EMPTY_SIG_BIT_STRING,
+            Some(&exts),
+        );
+        assert!(
+            matches!(
+                parse_unsigned_leaf(&leaf, &[], LeafRole::Client),
+                Err(LeafError::InvalidSubject(_))
+            ),
+            "issuer token smuggling via {label} must be rejected"
+        );
+    }
+
+    // 4. Validity time checks: notBefore <= notAfter, valid calendar dates, RFC 5280 tag bounds
+    type ValidityCase<'a> = (&'a str, u8, &'a [u8], u8, &'a [u8]);
+    let invalid_validities: &[ValidityCase<'_>] = &[
+        (
+            "inverted range",
+            0x17,
+            b"260101000000Z",
+            0x17,
+            b"250101000000Z",
+        ),
+        ("month 13", 0x17, b"251301000000Z", 0x18, b"99991231235959Z"),
+        ("day 00", 0x17, b"250100000000Z", 0x18, b"99991231235959Z"),
+        (
+            "non-leap Feb 29",
+            0x17,
+            b"250229000000Z",
+            0x18,
+            b"99991231235959Z",
+        ),
+        ("hour 24", 0x17, b"250101240000Z", 0x18, b"99991231235959Z"),
+        (
+            "minute 60",
+            0x17,
+            b"250101006000Z",
+            0x18,
+            b"99991231235959Z",
+        ),
+        (
+            "second 60",
+            0x17,
+            b"250101000060Z",
+            0x18,
+            b"99991231235959Z",
+        ),
+        (
+            "GeneralizedTime before 2050",
+            0x18,
+            b"20250101000000Z",
+            0x18,
+            b"99991231235959Z",
+        ),
+    ];
+    for &(label, nb_tag, nb, na_tag, na) in invalid_validities {
+        let validity = leaf_testing::validity_tlv(nb_tag, nb, na_tag, na);
+        let leaf = leaf_testing::raw_leaf_with_validity(
+            identity.format(),
+            identity.strategy().to_byte(),
+            identity.spki_der(),
+            &validity,
+        );
+        assert!(
+            matches!(
+                parse_unsigned_leaf(&leaf, &[], LeafRole::Client),
+                Err(LeafError::MalformedDer(_))
+            ),
+            "invalid validity ({label}) must be rejected"
+        );
+    }
+
+    // Valid leap-year boundary accepted
+    let leap_validity = leaf_testing::validity_tlv(0x17, b"240229000000Z", 0x17, b"280229235959Z");
+    let leap_leaf = leaf_testing::raw_leaf_with_validity(
+        identity.format(),
+        identity.strategy().to_byte(),
+        identity.spki_der(),
+        &leap_validity,
+    );
+    assert_eq!(
+        parse_unsigned_leaf(&leap_leaf, &[], LeafRole::Client)
+            .unwrap()
+            .identity,
+        *identity
+    );
 }
 
 #[test]
@@ -1021,6 +1215,185 @@ fn tampered_server_finished_aborts_without_disclosing_client_leaf_or_token() {
     assert_client_emitted_only_fatal_alert(&client_reply, &key_log, &token);
 }
 
+/// Decrypts every `0x17` encrypted TLS 1.3 handshake record in `wire` using
+/// `hs_secret` (AES-256-GCM-SHA384), replaces the single Shaman extension
+/// strategy byte (`from_strategy` -> `to_strategy`) inside the wire
+/// `Certificate` message while leaving genuine `CertificateVerify` and
+/// `Finished` untouched, and re-encrypts each record with its original sequence
+/// number and nonce.
+fn substitute_strategy_byte_in_wire_certificate(
+    wire: &[u8],
+    hs_secret: &[u8],
+    format: u8,
+    from_strategy: u8,
+    to_strategy: u8,
+) -> Vec<u8> {
+    assert_eq!(hs_secret.len(), 48, "AES-256-GCM-SHA384 48-byte secret");
+    let key_bytes = tls13_hkdf_expand_label_sha384(hs_secret, b"key", 32);
+    let iv_bytes = tls13_hkdf_expand_label_sha384(hs_secret, b"iv", 12);
+    let open_key =
+        aead::LessSafeKey::new(aead::UnboundKey::new(&aead::AES_256_GCM, &key_bytes).unwrap());
+    let seal_key =
+        aead::LessSafeKey::new(aead::UnboundKey::new(&aead::AES_256_GCM, &key_bytes).unwrap());
+
+    struct RawRecord {
+        rec_type: u8,
+        version: [u8; 2],
+        payload: Vec<u8>,
+        app_seq: Option<u64>,
+        hs_inner_len: Option<usize>,
+        inner_type: Option<u8>,
+    }
+
+    let mut records = Vec::new();
+    let mut hs_stream = Vec::new();
+    let mut offset = 0;
+    let mut app_seq = 0u64;
+    while offset < wire.len() {
+        let rec_type = wire[offset];
+        let version = [wire[offset + 1], wire[offset + 2]];
+        let len = u16::from_be_bytes([wire[offset + 3], wire[offset + 4]]) as usize;
+        let mut payload = wire[offset + 5..offset + 5 + len].to_vec();
+        offset += 5 + len;
+
+        if rec_type == 0x17 {
+            let seq = app_seq;
+            app_seq += 1;
+            let mut nonce = [0u8; 12];
+            nonce.copy_from_slice(&iv_bytes);
+            for (b, s) in nonce[4..].iter_mut().zip(seq.to_be_bytes()) {
+                *b ^= s;
+            }
+            let aad_bytes = [
+                rec_type,
+                version[0],
+                version[1],
+                (payload.len() >> 8) as u8,
+                (payload.len() & 0xff) as u8,
+            ];
+            let plaintext = open_key
+                .open_in_place(
+                    aead::Nonce::assume_unique_for_key(nonce),
+                    aead::Aad::from(aad_bytes),
+                    &mut payload,
+                )
+                .unwrap();
+            let mut pt = plaintext.to_vec();
+            while pt.last() == Some(&0) {
+                pt.pop();
+            }
+            let inner_type = pt.pop().expect("TLS 1.3 inner content type");
+            if inner_type == 0x16 {
+                let inner_len = pt.len();
+                hs_stream.extend_from_slice(&pt);
+                records.push(RawRecord {
+                    rec_type,
+                    version,
+                    payload: Vec::new(),
+                    app_seq: Some(seq),
+                    hs_inner_len: Some(inner_len),
+                    inner_type: Some(inner_type),
+                });
+            } else {
+                pt.push(inner_type);
+                records.push(RawRecord {
+                    rec_type,
+                    version,
+                    payload: pt,
+                    app_seq: Some(seq),
+                    hs_inner_len: None,
+                    inner_type: Some(inner_type),
+                });
+            }
+        } else {
+            records.push(RawRecord {
+                rec_type,
+                version,
+                payload,
+                app_seq: None,
+                hs_inner_len: None,
+                inner_type: None,
+            });
+        }
+    }
+
+    // Locate the exact critical Shaman extension inside the Certificate message:
+    // 06 14 <20-byte OID> 01 01 ff 04 04 04 02 <format> <from_strategy>
+    let mut needle = Vec::with_capacity(2 + SHAMAN_IDENTITY_EXT_OID_BYTES.len() + 9);
+    needle.extend_from_slice(&[0x06, SHAMAN_IDENTITY_EXT_OID_BYTES.len() as u8]);
+    needle.extend_from_slice(&SHAMAN_IDENTITY_EXT_OID_BYTES);
+    needle.extend_from_slice(&[
+        0x01,
+        0x01,
+        0xff,
+        0x04,
+        0x04,
+        0x04,
+        0x02,
+        format,
+        from_strategy,
+    ]);
+    let mut replacement = needle.clone();
+    *replacement.last_mut().unwrap() = to_strategy;
+
+    let matches: Vec<usize> = hs_stream
+        .windows(needle.len())
+        .enumerate()
+        .filter_map(|(idx, window)| (window == needle.as_slice()).then_some(idx))
+        .collect();
+    assert_eq!(
+        matches.len(),
+        1,
+        "expected exactly one Shaman identity extension in wire Certificate flight"
+    );
+    let pos = matches[0];
+    hs_stream[pos..pos + needle.len()].copy_from_slice(&replacement);
+
+    let mut hs_cursor = 0usize;
+    let mut out = Vec::with_capacity(wire.len());
+    for rec in records {
+        let final_payload = if let Some(seq) = rec.app_seq {
+            let mut plaintext = if let Some(inner_len) = rec.hs_inner_len {
+                let mut slice = hs_stream[hs_cursor..hs_cursor + inner_len].to_vec();
+                hs_cursor += inner_len;
+                slice.push(rec.inner_type.unwrap());
+                slice
+            } else {
+                rec.payload
+            };
+            let sealed_len = plaintext.len() + 16;
+            let mut nonce = [0u8; 12];
+            nonce.copy_from_slice(&iv_bytes);
+            for (b, s) in nonce[4..].iter_mut().zip(seq.to_be_bytes()) {
+                *b ^= s;
+            }
+            let aad_bytes = [
+                rec.rec_type,
+                rec.version[0],
+                rec.version[1],
+                (sealed_len >> 8) as u8,
+                (sealed_len & 0xff) as u8,
+            ];
+            seal_key
+                .seal_in_place_append_tag(
+                    aead::Nonce::assume_unique_for_key(nonce),
+                    aead::Aad::from(aad_bytes),
+                    &mut plaintext,
+                )
+                .unwrap();
+            plaintext
+        } else {
+            rec.payload
+        };
+        out.push(rec.rec_type);
+        out.extend_from_slice(&rec.version);
+        out.extend_from_slice(&(final_payload.len() as u16).to_be_bytes());
+        out.extend_from_slice(&final_payload);
+    }
+    assert_eq!(hs_cursor, hs_stream.len());
+    out
+}
+
 /// Changing only the declared strategy byte (`0x01` hardware -> `0x03` software)
 /// on the exact same ML-DSA-87 SPKI invalidates the TLS proof even on first use
 /// (no prior pin), and fails `WrongPin` against a pinned peer even if freshly
@@ -1062,117 +1435,183 @@ fn substituting_strategy_declaration_invalidates_proof_even_on_first_use() {
     assert_eq!(client_sign_calls.load(Ordering::Acquire), 0);
     assert_client_emitted_only_fatal_alert(&client_reply, &secrets, &token);
 
-    // 2. First-use declaration substitution with reused proof:
-    //    Take an honest hardware ML-DSA-87 leaf and its valid TLS CertificateVerify
-    //    signature, then substitute ONLY the strategy byte in the leaf from 0x01
-    //    to 0x03 while reusing the signature -> even with NO prior pin (client
-    //    authenticating to server for the first time, OR server pinning the
-    //    modified 0x03 fingerprint!), the transcript hash changes so proof MUST fail.
-    let hw_leaf = build_client_leaf(hw_87.identity(), None);
-    let sw_leaf = build_client_leaf(sw_87.identity(), None);
-    assert_eq!(hw_leaf.len(), sw_leaf.len());
+    // 2. Wire-level Server Certificate strategy substitution (`0x01` -> `0x03`)
+    //    reusing the honest hardware server's genuine CertificateVerify:
+    //    Even when the client pins the SUBSTITUTED software fingerprint (`sw_87`),
+    //    the transcript hash changes so proof fails with FailedProof and zero
+    //    client token disclosure.
+    let server_key_log = Arc::new(CaptureHsSecrets::default());
+    let mut honest_hw_server_cfg = (*pq_server_config(
+        &hw_87,
+        Arc::new(AllowAll),
+        vec![MULTIPLEXED.to_vec()],
+        false,
+    )
+    .unwrap()
+    .config)
+        .clone();
+    honest_hw_server_cfg.key_log = server_key_log.clone();
 
-    // Capture a real CertificateVerify signature made for `hw_leaf`, then
-    // present `sw_leaf` with that reused signature by wrapping `Sign` in a
-    // `SigningKey` that signs over the hardware transcript instead of the
-    // software transcript.
+    let (client_signer2, client_sign_calls2) = counting_signer(deterministic_signer(
+        IdentityKind::HardwareMlDsa65,
+        [0x7a; 32],
+    ));
+    let client_tls_pinning_sw = pq_client_config(
+        sw_87.fingerprint(),
+        &client_signer2,
+        Some(&token),
+        vec![MULTIPLEXED.to_vec()],
+    )
+    .unwrap();
+
+    let mut client = ClientConnection::new(
+        client_tls_pinning_sw.config,
+        ServerName::try_from(SERVING_IDENTITY_NAME).unwrap(),
+    )
+    .unwrap();
+    let mut server = ServerConnection::new(Arc::new(honest_hw_server_cfg)).unwrap();
+
+    let mut c2s = Vec::new();
+    client.write_tls(&mut c2s).unwrap();
+    server.read_tls(&mut Cursor::new(&c2s)).unwrap();
+    server.process_new_packets().unwrap();
+
+    let mut s2c = Vec::new();
+    server.write_tls(&mut s2c).unwrap();
+    let server_hs = server_key_log
+        .server_hs
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("SERVER_HANDSHAKE_TRAFFIC_SECRET captured");
+    let tampered_s2c = substitute_strategy_byte_in_wire_certificate(
+        &s2c,
+        &server_hs,
+        0x01,
+        IdentityStrategy::Hardware.to_byte(),
+        IdentityStrategy::Software.to_byte(),
+    );
+
+    let mut cursor = Cursor::new(tampered_s2c);
+    let mut client_err = None;
+    while cursor.position() < cursor.get_ref().len() as u64 {
+        client.read_tls(&mut cursor).unwrap();
+        if let Err(err) = client.process_new_packets() {
+            client_err = Some(err);
+            break;
+        }
+    }
+    assert!(
+        client_err.is_some(),
+        "wire strategy substitution on server Certificate must fail handshake"
+    );
+    assert_eq!(
+        client_tls_pinning_sw.verifier.cert_verified_count(),
+        1,
+        "substituted server leaf matched sw_87 pin before CertificateVerify"
+    );
+    assert_eq!(
+        client_tls_pinning_sw.verifier.last_failure(),
+        Some(PeerAuthFailure::FailedProof(
+            VerifyError::SignatureVerificationFailed
+        ))
+    );
+    assert_eq!(client_sign_calls2.load(Ordering::Acquire), 0);
+    let mut client_reply2 = Vec::new();
+    client.write_tls(&mut client_reply2).unwrap();
+    assert_client_emitted_only_fatal_alert(&client_reply2, &server_key_log, &token);
+
+    // 3. Wire-level Client Certificate strategy substitution (`0x01` -> `0x03`)
+    //    on FIRST USE (server uses `AllowAll` — NO prior pin on client!):
+    //    Honest `hw_87` client signs genuine CertificateVerify over its `0x01`
+    //    leaf; MITM flips ONLY `0x01` -> `0x03` in the encrypted client
+    //    Certificate record and re-encrypts -> server verifies eligibility on
+    //    the substituted `sw_87` identity and rejects the reused genuine proof
+    //    with `PeerAuthFailure::FailedProof(SignatureVerificationFailed)`.
     let server_signer = deterministic_signer(IdentityKind::HardwareMlDsa65, [0x79; 32]);
-    #[derive(Debug)]
-    struct ReusedProofSigningKey {
-        real_signer: IdentitySigner,
-    }
-    impl rustls::sign::SigningKey for ReusedProofSigningKey {
-        fn choose_scheme(
-            &self,
-            offered: &[SignatureScheme],
-        ) -> Option<Box<dyn rustls::sign::Signer>> {
-            offered.contains(&SignatureScheme::ML_DSA_87).then(|| {
-                Box::new(ReusedProofSigner(self.real_signer.clone()))
-                    as Box<dyn rustls::sign::Signer>
-            })
-        }
-        fn algorithm(&self) -> SignatureAlgorithm {
-            SignatureAlgorithm::Unknown(0)
-        }
-        fn public_key(&self) -> Option<SubjectPublicKeyInfoDer<'_>> {
-            Some(SubjectPublicKeyInfoDer::from(
-                self.real_signer.identity().spki_der(),
-            ))
-        }
-    }
-    #[derive(Debug)]
-    struct ReusedProofSigner(IdentitySigner);
-    impl rustls::sign::Signer for ReusedProofSigner {
-        fn sign(&self, message: &[u8]) -> Result<Vec<u8>, TlsError> {
-            // Simulate reusing a signature produced over the unmodified (0x01
-            // hardware) leaf transcript when the wire carries the 0x03 software leaf.
-            let mut original_transcript_msg = message.to_vec();
-            let last = original_transcript_msg.last_mut().unwrap();
-            *last ^= 0x01;
-            self.0
-                .sign(&original_transcript_msg)
-                .map_err(|e| TlsError::General(e.to_string()))
-        }
-        fn scheme(&self) -> SignatureScheme {
-            SignatureScheme::ML_DSA_87
-        }
-    }
-
-    // Test on client first contact (AllowAll — no prior pin on client!)
-    let server_tls = pq_server_config(
+    let first_use_server_tls = pq_server_config(
         &server_signer,
         Arc::new(AllowAll),
         vec![MULTIPLEXED.to_vec()],
         false,
     )
     .unwrap();
-    let forged_client_ck = Arc::new(CertifiedKey::new(
-        vec![sw_leaf],
-        Arc::new(ReusedProofSigningKey {
-            real_signer: hw_87.clone(),
-        }),
-    ));
-    let client_tls = pq_client_config_with_resolver(
+    let client_key_log = Arc::new(CaptureHsSecrets::default());
+    let mut honest_hw_client_cfg = (*pq_client_config(
         server_signer.fingerprint(),
-        Arc::new(SingleCertAndKey::from(forged_client_ck)),
-        vec![MULTIPLEXED.to_vec()],
-    )
-    .unwrap();
-    assert!(
-        run_memory_handshake(client_tls.config, server_tls.config).is_err(),
-        "reused proof over substituted declaration must fail even with no prior pin"
-    );
-    assert_eq!(
-        server_tls.verifier.last_failure(),
-        Some(PeerAuthFailure::FailedProof(
-            VerifyError::SignatureVerificationFailed
-        ))
-    );
-
-    // Also test on server side with a matching modified pin (`sw_87.fingerprint()`)!
-    let forged_server_ck = Arc::new(CertifiedKey::new(
-        vec![build_server_leaf(sw_87.identity())],
-        Arc::new(ReusedProofSigningKey { real_signer: hw_87 }),
-    ));
-    let forged_server_tls = pq_server_config_with_resolver(
-        Arc::new(SingleCertAndKey::from(forged_server_ck)),
-        Arc::new(AllowAll),
-        vec![MULTIPLEXED.to_vec()],
-    )
-    .unwrap();
-    let client_tls = pq_client_config(
-        sw_87.fingerprint(),
-        &client_signer,
+        &hw_87,
         None,
         vec![MULTIPLEXED.to_vec()],
     )
+    .unwrap()
+    .config)
+        .clone();
+    honest_hw_client_cfg.key_log = client_key_log.clone();
+
+    let mut client = ClientConnection::new(
+        Arc::new(honest_hw_client_cfg),
+        ServerName::try_from(SERVING_IDENTITY_NAME).unwrap(),
+    )
     .unwrap();
+    let mut server = ServerConnection::new(first_use_server_tls.config).unwrap();
+
+    // ClientHello -> Server
+    let mut c2s = Vec::new();
+    client.write_tls(&mut c2s).unwrap();
+    server.read_tls(&mut Cursor::new(&c2s)).unwrap();
+    server.process_new_packets().unwrap();
+
+    // ServerHello + Server flight -> Client
+    let mut s2c = Vec::new();
+    server.write_tls(&mut s2c).unwrap();
+    let mut cursor = Cursor::new(&s2c);
+    while cursor.position() < cursor.get_ref().len() as u64 {
+        client.read_tls(&mut cursor).unwrap();
+        client.process_new_packets().unwrap();
+    }
+
+    // Honest client emits Certificate (0x01) + genuine CertificateVerify + Finished
+    let mut client_flight = Vec::new();
+    client.write_tls(&mut client_flight).unwrap();
+    let client_hs = client_key_log
+        .client_hs
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("CLIENT_HANDSHAKE_TRAFFIC_SECRET captured");
+    let tampered_client_flight = substitute_strategy_byte_in_wire_certificate(
+        &client_flight,
+        &client_hs,
+        0x01,
+        IdentityStrategy::Hardware.to_byte(),
+        IdentityStrategy::Software.to_byte(),
+    );
+
+    let mut cursor = Cursor::new(tampered_client_flight);
+    let mut server_err = None;
+    while cursor.position() < cursor.get_ref().len() as u64 {
+        server.read_tls(&mut cursor).unwrap();
+        if let Err(err) = server.process_new_packets() {
+            server_err = Some(err);
+            break;
+        }
+    }
     assert!(
-        run_memory_handshake(client_tls.config, forged_server_tls.config).is_err(),
-        "reused proof over substituted server declaration must fail even with matching modified pin"
+        server_err.is_some(),
+        "wire strategy substitution on client Certificate must fail even on first use"
     );
     assert_eq!(
-        client_tls.verifier.last_failure(),
+        first_use_server_tls.verifier.eligibility_checks(),
+        1,
+        "server accepted substituted leaf into eligibility check on first use"
+    );
+    assert_eq!(
+        first_use_server_tls.verifier.signature_verifications(),
+        1,
+        "server verified genuine CertificateVerify against substituted leaf transcript"
+    );
+    assert_eq!(
+        first_use_server_tls.verifier.last_failure(),
         Some(PeerAuthFailure::FailedProof(
             VerifyError::SignatureVerificationFailed
         ))

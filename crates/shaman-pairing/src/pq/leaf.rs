@@ -36,6 +36,9 @@ pub const MAX_UNSIGNED_LEAF_DER_LEN: usize = 4096;
 /// RFC 9925 `id-alg-unsigned` OID (`1.3.6.1.5.5.7.6.36`).
 pub const ID_ALG_UNSIGNED_OID_STR: &str = "1.3.6.1.5.5.7.6.36";
 
+/// RFC 9925 §3.2 `id-rdna-unsigned` placeholder issuer RDN OID (`1.3.6.1.5.5.7.25.1`).
+pub const ID_RDNA_UNSIGNED_OID_STR: &str = "1.3.6.1.5.5.7.25.1";
+
 /// Shaman private critical extension OID carrying `(format, strategy)`.
 pub const SHAMAN_IDENTITY_EXT_OID_STR: &str = "2.25.249296541580861452721866263687334012414";
 
@@ -73,8 +76,18 @@ const VALIDITY_DER: [u8; 34] = [
     0x0f, b'9', b'9', b'9', b'9', b'1', b'2', b'3', b'1', b'2', b'3', b'5', b'9', b'5', b'9', b'Z',
 ];
 
-/// Empty DER `Name` (`SEQUENCE {}`).
+/// Empty DER `Name` (`SEQUENCE {}`), used for non-enrolment client `subject`.
 const EMPTY_NAME_DER: [u8; 2] = [0x30, 0x00];
+
+/// Canonical DER `Name` carrying RFC 9925 §3.2 `id-rdna-unsigned`
+/// (`1.3.6.1.5.5.7.25.1`) with an empty `UTF8String` (`0c 00`).
+const UNSIGNED_ISSUER_NAME_DER: [u8; 18] = [
+    0x30, 0x10, // Name SEQUENCE (16)
+    0x31, 0x0e, // RDN SET (14)
+    0x30, 0x0c, // AttributeTypeAndValue SEQUENCE (12)
+    0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x19, 0x01, // OID 1.3.6.1.5.5.7.25.1
+    0x0c, 0x00, // empty UTF8String
+];
 
 /// Endpoint role for leaf profile validation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,9 +192,12 @@ pub fn build_server_leaf(identity: &CanonicalIdentity) -> CertificateDer<'static
 
 /// Builds a canonical RFC 9925 unsigned leaf for a Peer client.
 ///
-/// When `enrollment_token` is `Some`, the leaf's subject carries a single
-/// `CommonName` `shaman-invite-<43 base64url chars>` and its issuer is empty so
-/// the token is never duplicated. Otherwise both subject and issuer are empty.
+/// The `issuer` is always the RFC 9925 §3.2 `id-rdna-unsigned` placeholder RDN
+/// (`1.3.6.1.5.5.7.25.1` with an empty `UTF8String`) so the leaf satisfies
+/// RFC 5280's non-empty issuer requirement without duplicating any enrolment
+/// token. When `enrollment_token` is `Some`, `subject` carries a single
+/// `CommonName` `shaman-invite-<43 base64url chars>`; otherwise `subject` is
+/// empty.
 pub fn build_client_leaf(
     identity: &CanonicalIdentity,
     enrollment_token: Option<&InviteToken>,
@@ -197,7 +213,7 @@ pub fn build_client_leaf(
         identity.format(),
         identity.strategy().to_byte(),
         identity.spki_der(),
-        &EMPTY_NAME_DER,
+        &UNSIGNED_ISSUER_NAME_DER,
         &subject,
     )
 }
@@ -471,28 +487,49 @@ fn validate_positive_der_integer(bytes: &[u8]) -> Result<(), LeafError> {
 }
 
 fn validate_validity(validity_body: &[u8]) -> Result<(), LeafError> {
-    let rest = read_der_time(validity_body)?;
-    let rest = read_der_time(rest)?;
+    let (not_before, rest) = read_der_time(validity_body)?;
+    let (not_after, rest) = read_der_time(rest)?;
     if !rest.is_empty() {
         return Err(LeafError::MalformedDer("trailing bytes in Validity"));
+    }
+    if not_before > not_after {
+        return Err(LeafError::MalformedDer(
+            "Validity notBefore must not be after notAfter",
+        ));
     }
     Ok(())
 }
 
-fn read_der_time(input: &[u8]) -> Result<&[u8], LeafError> {
+type CalendarTime = (u16, u8, u8, u8, u8, u8);
+
+fn read_der_time(input: &[u8]) -> Result<(CalendarTime, &[u8]), LeafError> {
     let Some(&tag) = input.first() else {
         return Err(LeafError::MalformedDer("truncated Validity time"));
     };
     let (bytes, rest) = read_der_length_and_value(&input[1..])?;
-    match tag {
-        // UTCTime: YYMMDDHHMMSSZ (13 ASCII bytes)
+    let (year, month, day, hour, minute, second) = match tag {
+        // UTCTime: YYMMDDHHMMSSZ (13 ASCII bytes, RFC 5280 years 1950..=2049)
         0x17 => {
             if bytes.len() != 13 || bytes[12] != b'Z' || !bytes[..12].iter().all(u8::is_ascii_digit)
             {
                 return Err(LeafError::MalformedDer("malformed UTCTime in Validity"));
             }
+            let yy = parse_two_digits(&bytes[0..2]);
+            let year = if yy >= 50 {
+                1900 + u16::from(yy)
+            } else {
+                2000 + u16::from(yy)
+            };
+            (
+                year,
+                parse_two_digits(&bytes[2..4]),
+                parse_two_digits(&bytes[4..6]),
+                parse_two_digits(&bytes[6..8]),
+                parse_two_digits(&bytes[8..10]),
+                parse_two_digits(&bytes[10..12]),
+            )
         }
-        // GeneralizedTime: YYYYMMDDHHMMSSZ (15 ASCII bytes)
+        // GeneralizedTime: YYYYMMDDHHMMSSZ (15 ASCII bytes, RFC 5280 years >= 2050)
         0x18 => {
             if bytes.len() != 15 || bytes[14] != b'Z' || !bytes[..14].iter().all(u8::is_ascii_digit)
             {
@@ -500,19 +537,70 @@ fn read_der_time(input: &[u8]) -> Result<&[u8], LeafError> {
                     "malformed GeneralizedTime in Validity",
                 ));
             }
+            let year = u16::from(parse_two_digits(&bytes[0..2])) * 100
+                + u16::from(parse_two_digits(&bytes[2..4]));
+            if year < 2050 {
+                return Err(LeafError::MalformedDer(
+                    "GeneralizedTime in Validity must represent year 2050 or later",
+                ));
+            }
+            (
+                year,
+                parse_two_digits(&bytes[4..6]),
+                parse_two_digits(&bytes[6..8]),
+                parse_two_digits(&bytes[8..10]),
+                parse_two_digits(&bytes[10..12]),
+                parse_two_digits(&bytes[12..14]),
+            )
         }
         _ => {
             return Err(LeafError::MalformedDer(
                 "Validity field must be UTCTime or GeneralizedTime",
             ));
         }
+    };
+    if !(1..=12).contains(&month)
+        || day == 0
+        || day > days_in_month(year, month)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return Err(LeafError::MalformedDer("invalid calendar time in Validity"));
     }
-    Ok(rest)
+    Ok(((year, month, day, hour, minute, second), rest))
 }
 
-/// Validates an `issuer` `Name` is canonical DER and carries no `shaman-invite-`
-/// CN (preventing credential duplication in issuer).
+fn parse_two_digits(bytes: &[u8]) -> u8 {
+    (bytes[0] - b'0') * 10 + (bytes[1] - b'0')
+}
+
+const fn is_leap_year(year: u16) -> bool {
+    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
+}
+
+const fn days_in_month(year: u16, month: u8) -> u8 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Validates an `issuer` `Name` is non-empty canonical DER (RFC 5280 §4.1.2.4 /
+/// RFC 9925 §3.2) and carries no `shaman-invite-` token in any attribute or
+/// ASN.1 string representation.
 fn validate_issuer_name(mut body: &[u8]) -> Result<(), LeafError> {
+    if body.is_empty() {
+        return Err(LeafError::MalformedDer("issuer Name must not be empty"));
+    }
     while !body.is_empty() {
         let (mut rdn_body, next_rdn) = read_der_tlv(body, 0x31)?;
         if rdn_body.is_empty() {
@@ -521,24 +609,119 @@ fn validate_issuer_name(mut body: &[u8]) -> Result<(), LeafError> {
         while !rdn_body.is_empty() {
             let (atv_body, next_atv) = read_der_tlv(rdn_body, 0x30)?;
             let (oid, val_tlv) = read_der_tlv(atv_body, 0x06)?;
+            validate_der_oid(oid)?;
             let (val_tag, val_bytes, trailing) = read_any_der_tlv(val_tlv)?;
             if !trailing.is_empty() {
                 return Err(LeafError::MalformedDer(
                     "trailing bytes in issuer attribute",
                 ));
             }
-            if oid == OID_COMMON_NAME
-                && matches!(val_tag, 0x0c | 0x13 | 0x16)
-                && let Ok(text) = std::str::from_utf8(val_bytes)
-                && text.starts_with(ENROLLMENT_CN_PREFIX)
-            {
-                return Err(LeafError::InvalidSubject(
-                    "enrolment token must not appear in issuer",
-                ));
-            }
+            validate_issuer_attr_value(val_tag, val_bytes)?;
             rdn_body = next_atv;
         }
         body = next_rdn;
+    }
+    Ok(())
+}
+
+fn validate_der_oid(oid: &[u8]) -> Result<(), LeafError> {
+    if oid.is_empty() {
+        return Err(LeafError::MalformedDer("empty OID in issuer attribute"));
+    }
+    let mut i = 0;
+    while i < oid.len() {
+        if oid[i] == 0x80 {
+            return Err(LeafError::MalformedDer(
+                "non-minimal base-128 OID arc in issuer attribute",
+            ));
+        }
+        while (oid[i] & 0x80) != 0 {
+            i += 1;
+            if i >= oid.len() {
+                return Err(LeafError::MalformedDer(
+                    "truncated base-128 OID arc in issuer attribute",
+                ));
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn validate_issuer_attr_value(tag: u8, bytes: &[u8]) -> Result<(), LeafError> {
+    match tag {
+        // UTF8String
+        0x0c => {
+            let text = std::str::from_utf8(bytes)
+                .map_err(|_| LeafError::MalformedDer("invalid UTF8String in issuer"))?;
+            reject_issuer_token_smuggling(text)?;
+        }
+        // NumericString, PrintableString, IA5String, VisibleString (ASCII subsets)
+        0x12 | 0x13 | 0x16 | 0x1a => {
+            if !bytes.is_ascii() {
+                return Err(LeafError::MalformedDer(
+                    "non-ASCII bytes in issuer ASCII string",
+                ));
+            }
+            let text = std::str::from_utf8(bytes).expect("ASCII is valid UTF-8");
+            reject_issuer_token_smuggling(text)?;
+        }
+        // TeletexString / GeneralString
+        0x14 | 0x1b => {
+            reject_issuer_token_bytes(bytes)?;
+        }
+        // BMPString (UCS-2 / UTF-16BE)
+        0x1e => {
+            let (chunks, remainder) = bytes.as_chunks::<2>();
+            if !remainder.is_empty() {
+                return Err(LeafError::MalformedDer(
+                    "odd byte length in issuer BMPString",
+                ));
+            }
+            let units: Vec<u16> = chunks.iter().copied().map(u16::from_be_bytes).collect();
+            let text = String::from_utf16(&units)
+                .map_err(|_| LeafError::MalformedDer("invalid UTF-16BE in issuer BMPString"))?;
+            reject_issuer_token_smuggling(&text)?;
+        }
+        // UniversalString (UTF-32BE)
+        0x1c => {
+            let (chunks, remainder) = bytes.as_chunks::<4>();
+            if !remainder.is_empty() {
+                return Err(LeafError::MalformedDer(
+                    "invalid byte length in issuer UniversalString",
+                ));
+            }
+            let mut text = String::with_capacity(chunks.len());
+            for &chunk in chunks {
+                let code = u32::from_be_bytes(chunk);
+                let ch = char::from_u32(code).ok_or(LeafError::MalformedDer(
+                    "invalid scalar in issuer UniversalString",
+                ))?;
+                text.push(ch);
+            }
+            reject_issuer_token_smuggling(&text)?;
+        }
+        // Any other ASN.1 value tag: still forbid raw enrolment prefix bytes.
+        _ => {
+            reject_issuer_token_bytes(bytes)?;
+        }
+    }
+    Ok(())
+}
+
+fn reject_issuer_token_smuggling(text: &str) -> Result<(), LeafError> {
+    reject_issuer_token_bytes(text.as_bytes())
+}
+
+fn reject_issuer_token_bytes(bytes: &[u8]) -> Result<(), LeafError> {
+    let needle = ENROLLMENT_CN_PREFIX.as_bytes();
+    if bytes
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+    {
+        return Err(LeafError::InvalidSubject(
+            "enrolment token must not appear in issuer",
+        ));
     }
     Ok(())
 }
@@ -721,7 +904,39 @@ pub mod testing {
             Some(cn) => encode_single_cn_name(cn),
             None => EMPTY_NAME_DER.to_vec(),
         };
-        build_raw_unsigned_leaf(format, strategy, spki_der, &EMPTY_NAME_DER, &subject)
+        build_raw_unsigned_leaf(
+            format,
+            strategy,
+            spki_der,
+            &UNSIGNED_ISSUER_NAME_DER,
+            &subject,
+        )
+    }
+
+    /// Builds a leaf with custom `validity_der` (raw `Validity` SEQUENCE TLV)
+    /// to test calendar date and `notBefore <= notAfter` validation.
+    pub fn raw_leaf_with_validity(
+        format: u8,
+        strategy: u8,
+        spki_der: &[u8],
+        validity_der: &[u8],
+    ) -> CertificateDer<'static> {
+        let ext_der = encode_shaman_extensions(format, strategy);
+        let mut tbs_body = Vec::new();
+        tbs_body.extend_from_slice(&VERSION_V3_DER);
+        tbs_body.extend_from_slice(&SERIAL_ONE_DER);
+        tbs_body.extend_from_slice(&ID_ALG_UNSIGNED_ALG_ID);
+        tbs_body.extend_from_slice(&UNSIGNED_ISSUER_NAME_DER);
+        tbs_body.extend_from_slice(validity_der);
+        tbs_body.extend_from_slice(&EMPTY_NAME_DER);
+        tbs_body.extend_from_slice(spki_der);
+        tbs_body.extend_from_slice(&ext_der);
+        let tbs_der = wrap_der_tlv(0x30, &tbs_body);
+        let mut cert_body = Vec::new();
+        cert_body.extend_from_slice(&tbs_der);
+        cert_body.extend_from_slice(&ID_ALG_UNSIGNED_ALG_ID);
+        cert_body.extend_from_slice(&EMPTY_BIT_STRING);
+        CertificateDer::from(wrap_der_tlv(0x30, &cert_body))
     }
 
     /// Builds a leaf with completely custom `extensions` raw DER bytes (or `None`
@@ -786,4 +1001,28 @@ pub mod testing {
     pub const EMPTY_SIG_BIT_STRING: [u8; 3] = EMPTY_BIT_STRING;
     /// Re-exports `EMPTY_NAME_DER` for negative tests.
     pub const EMPTY_NAME: [u8; 2] = EMPTY_NAME_DER;
+    /// Re-exports RFC 9925 §3.2 `UNSIGNED_ISSUER_NAME_DER` for negative tests.
+    pub const UNSIGNED_ISSUER_NAME: [u8; 18] = UNSIGNED_ISSUER_NAME_DER;
+    /// Encodes a single-attribute DER `Name` with arbitrary OID, string tag, and value bytes.
+    pub fn single_attr_name(oid_bytes: &[u8], value_tag: u8, value_bytes: &[u8]) -> Vec<u8> {
+        let oid_tlv = wrap_der_tlv(0x06, oid_bytes);
+        let val_tlv = wrap_der_tlv(value_tag, value_bytes);
+        let mut atv_body = Vec::with_capacity(oid_tlv.len() + val_tlv.len());
+        atv_body.extend_from_slice(&oid_tlv);
+        atv_body.extend_from_slice(&val_tlv);
+        let atv = wrap_der_tlv(0x30, &atv_body);
+        let rdn = wrap_der_tlv(0x31, &atv);
+        wrap_der_tlv(0x30, &rdn)
+    }
+    /// Encodes a DER `Validity` SEQUENCE from two `(tag, bytes)` pairs.
+    pub fn validity_tlv(
+        not_before_tag: u8,
+        not_before: &[u8],
+        not_after_tag: u8,
+        not_after: &[u8],
+    ) -> Vec<u8> {
+        let mut body = wrap_der_tlv(not_before_tag, not_before);
+        body.extend_from_slice(&wrap_der_tlv(not_after_tag, not_after));
+        wrap_der_tlv(0x30, &body)
+    }
 }
