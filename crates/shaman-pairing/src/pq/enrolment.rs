@@ -158,6 +158,18 @@ impl PqRemoteStore {
         let idx = remotes.iter().position(|r| r.fingerprint == *pin)?;
         Some(remotes.remove(idx))
     }
+
+    /// Clears every stored Remote record (used when replacing or resetting the
+    /// local identity). Returns the number of records removed.
+    pub fn clear(&self) -> usize {
+        let mut remotes = self
+            .remotes
+            .write()
+            .expect("PQ remote store lock is not poisoned");
+        let count = remotes.len();
+        remotes.clear();
+        count
+    }
 }
 
 /// Result of a completed direct-TLS v2 HTTP response alongside the verified

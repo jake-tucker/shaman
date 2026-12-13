@@ -462,6 +462,41 @@ impl PqServingCore {
             .discard_all();
     }
 
+    /// Clears all in-memory pairing trust on this Serving core (invites,
+    /// enrolled peers, revocation tombstones, awaiting connections, and remote
+    /// records) in strict lock order, revoking any active peer connections.
+    pub(crate) fn clear_all_trust(&self) {
+        let mut invites = self
+            .invites
+            .lock()
+            .expect("PQ invite ledger lock is not poisoned");
+        let mut peers = self.peers.write().expect("PQ peers lock is not poisoned");
+        let mut revocations = self
+            .revocations
+            .write()
+            .expect("PQ revocations lock is not poisoned");
+        let mut awaiting = self
+            .awaiting_revocation
+            .lock()
+            .expect("PQ awaiting revocation lock is not poisoned");
+        invites.discard_all();
+        peers.clear();
+        for revocation in revocations.values() {
+            revocation.revoke();
+        }
+        revocations.clear();
+        for waiting in awaiting.drain().flat_map(|(_, list)| list) {
+            if let Some(conn) = waiting.upgrade() {
+                conn.revoke();
+            }
+        }
+        drop(awaiting);
+        drop(revocations);
+        drop(peers);
+        drop(invites);
+        self.remotes.clear();
+    }
+
     /// Looks up an enrolled Peer from a freshly authenticated connection
     /// (constant-time comparison on the full 32-byte fingerprint).
     pub(crate) fn enrolled_peer(&self, conn: &AuthenticatedPeerConnection) -> Option<PqStoredPeer> {

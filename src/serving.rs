@@ -108,6 +108,7 @@ pub(crate) mod identity_custody;
 pub(crate) mod identity_marker;
 mod identity_policy;
 mod identity_selection;
+pub(crate) mod legacy_migration;
 // Windows and Linux read a TPM's raw coordinates and scalars; macOS's
 // Secure Enclave answers with DER already.
 #[cfg(any(windows, target_os = "linux", test))]
@@ -117,6 +118,7 @@ mod peer_access;
 mod peer_activity;
 #[allow(dead_code)]
 mod pq_enrolment;
+pub(crate) mod pq_replacement;
 #[cfg(test)]
 mod session_resumption;
 mod short_invite;

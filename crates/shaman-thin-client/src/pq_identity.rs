@@ -49,6 +49,15 @@ const LOCAL_CHALLENGE_PREFIX: &[u8] = b"shaman-phone-identity-local-check-v1\0";
 pub const UNKNOWN_PHONE_IDENTITY_MESSAGE: &str =
     "Update Shaman on this machine to recognise this identity.";
 
+/// Persistent warning surfaced whenever a phone replaces or recovers its
+/// identity (ADR-0116, Spec #1130, #1116).
+pub const PHONE_LINGERING_AUTHORITY_WARNING: &str = "Servers and relays that were previously \
+     paired or signed in with this phone can retain old peer and relay login entries \
+     indefinitely. Making a fresh pairing or logging in again under a new fingerprint does not \
+     revoke those old records, and anyone able to prove the old identity can still exercise \
+     remaining trust there. If you suspect compromise, remove surviving old peer and relay login \
+     entries on those servers and relays.";
+
 /// Algorithms permitted on an iPhone: hardware Secure Enclave ML-DSA only.
 ///
 /// The phone never serves and never chooses hybrid or software-only storage.
@@ -305,7 +314,7 @@ impl PhoneIdentityRecord {
         })
     }
 
-    fn from_json_bytes(bytes: &[u8]) -> Result<(Self, Fingerprint), PhoneCustodyError> {
+    pub(crate) fn from_json_bytes(bytes: &[u8]) -> Result<(Self, Fingerprint), PhoneCustodyError> {
         let value: serde_json::Value =
             serde_json::from_slice(bytes).map_err(|err| PhoneCustodyError::PermanentLoss {
                 message: format!("Saved phone identity record is corrupt: {err}"),
@@ -532,6 +541,17 @@ impl PreparedPhoneReplacement {
     }
 }
 
+/// Structured summary returned when explicit phone recovery commits a verified
+/// replacement identity.
+#[derive(Clone, uniffi::Record)]
+pub struct PhoneRecoverySummary {
+    pub loaded: Arc<LoadedPhoneIdentity>,
+    pub old_fingerprint: Option<String>,
+    pub preserved_device_name: String,
+    pub had_relationships: bool,
+    pub lingering_authority_warning: String,
+}
+
 /// Phone post-quantum identity custody coordinator (ADR-0116, #1134).
 #[derive(uniffi::Object)]
 pub struct PhoneIdentityCustody {
@@ -564,6 +584,7 @@ impl PhoneIdentityCustody {
     /// and never deletes relationships on failure.
     pub fn load_or_create(&self) -> Result<Arc<LoadedPhoneIdentity>, PhoneCustodyError> {
         let _guard = self.op_lock.lock().expect("phone custody lock");
+        self.ensure_no_pending_legacy_migration()?;
         match self.read_record()? {
             Some((record, expected_fp)) => self.open_and_verify_record(record, expected_fp),
             None => {
@@ -582,6 +603,7 @@ impl PhoneIdentityCustody {
     /// Loads an existing phone identity strictly without auto-creating.
     pub fn load_existing(&self) -> Result<Arc<LoadedPhoneIdentity>, PhoneCustodyError> {
         let _guard = self.op_lock.lock().expect("phone custody lock");
+        self.ensure_no_pending_legacy_migration()?;
         let Some((record, expected_fp)) = self.read_record()? else {
             return Err(PhoneCustodyError::PermanentLoss {
                 message: "No saved phone identity record exists yet.".to_owned(),
@@ -612,41 +634,18 @@ impl PhoneIdentityCustody {
         &self,
         prepared: Arc<PreparedPhoneReplacement>,
     ) -> Result<Arc<LoadedPhoneIdentity>, PhoneCustodyError> {
-        let _guard = self.op_lock.lock().expect("phone custody lock");
-        let verified = prepared
-            .inner
-            .lock()
-            .expect("prepared replacement lock")
-            .take()
-            .ok_or_else(|| PhoneCustodyError::Persistence {
-                message: "Prepared replacement was already committed or discarded.".to_owned(),
-            })?;
+        Ok(self.commit_replacement_with_summary(prepared)?.loaded)
+    }
 
-        let old_account = match self.read_record() {
-            Ok(Some((old, _))) if old.keychain_account != verified.record.keychain_account => {
-                Some(old.keychain_account)
-            }
-            _ => None,
-        };
-
-        // Clear local trust (remotes, relays, drafts) while preserving device name
-        // BEFORE installing the replacement marker (ADR-0116, Spec #1130).
-        if let Err(err) = self.clear_relationships_keeping_name() {
-            // Put the replacement back so caller can retry or discard it.
-            *prepared.inner.lock().expect("prepared replacement lock") = Some(verified);
-            return Err(err);
-        }
-
-        if let Err(err) = self.write_record(&verified.record) {
-            *prepared.inner.lock().expect("prepared replacement lock") = Some(verified);
-            return Err(err);
-        }
-
-        if let Some(old_account) = old_account {
-            let _ = self.store.delete_blob(old_account);
-        }
-
-        Ok(LoadedPhoneIdentity::new(verified.record, verified.signer))
+    /// Commits a verified [`PreparedPhoneReplacement`] and returns a
+    /// [`PhoneRecoverySummary`] carrying the preserved device name, replaced
+    /// fingerprint, whether prior relationships existed, and
+    /// [`PHONE_LINGERING_AUTHORITY_WARNING`].
+    pub fn commit_replacement_with_summary(
+        &self,
+        prepared: Arc<PreparedPhoneReplacement>,
+    ) -> Result<PhoneRecoverySummary, PhoneCustodyError> {
+        self.commit_replacement_inner(prepared, &mut |_| Ok(()))
     }
 
     /// Discards an uncommitted [`PreparedPhoneReplacement`] and deletes its
@@ -665,6 +664,75 @@ impl PhoneIdentityCustody {
 }
 
 impl PhoneIdentityCustody {
+    fn ensure_no_pending_legacy_migration(&self) -> Result<(), PhoneCustodyError> {
+        if crate::pq_migration::has_pending_phone_legacy_migration(&self.directory)? {
+            return Err(PhoneCustodyError::Persistence {
+                message: "A legacy phone identity migration is still in progress; finish \
+                          retiring legacy trust before loading or creating a new identity."
+                    .to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    fn commit_replacement_inner(
+        &self,
+        prepared: Arc<PreparedPhoneReplacement>,
+        on_step: &mut dyn FnMut(PhoneRecoveryStep) -> Result<(), PhoneCustodyError>,
+    ) -> Result<PhoneRecoverySummary, PhoneCustodyError> {
+        let _guard = self.op_lock.lock().expect("phone custody lock");
+        self.ensure_no_pending_legacy_migration()?;
+        let verified = prepared
+            .inner
+            .lock()
+            .expect("prepared replacement lock")
+            .take()
+            .ok_or_else(|| PhoneCustodyError::Persistence {
+                message: "Prepared replacement was already committed or discarded.".to_owned(),
+            })?;
+
+        let (old_fingerprint, old_account) = match self.read_record() {
+            Ok(Some((old, _))) => {
+                let account = (old.keychain_account != verified.record.keychain_account)
+                    .then_some(old.keychain_account);
+                (Some(old.fingerprint), account)
+            }
+            _ => (None, None),
+        };
+
+        // Clear local trust (remotes, relays, drafts) while preserving device name
+        // BEFORE installing the replacement marker (ADR-0116, Spec #1130).
+        let (preserved_device_name, had_relationships) =
+            match self.clear_relationships_keeping_name(on_step) {
+                Ok(cleared) => cleared,
+                Err(err) => {
+                    // Put the replacement back so caller can retry or discard it.
+                    *prepared.inner.lock().expect("prepared replacement lock") = Some(verified);
+                    return Err(err);
+                }
+            };
+
+        if let Err(err) = on_step(PhoneRecoveryStep::WriteIdentityRecord)
+            .and_then(|()| self.write_record(&verified.record))
+        {
+            *prepared.inner.lock().expect("prepared replacement lock") = Some(verified);
+            return Err(err);
+        }
+
+        if let Some(old_account) = old_account {
+            let _ = self.store.delete_blob(old_account);
+        }
+
+        let loaded = LoadedPhoneIdentity::new(verified.record, verified.signer);
+        Ok(PhoneRecoverySummary {
+            loaded,
+            old_fingerprint,
+            preserved_device_name,
+            had_relationships,
+            lingering_authority_warning: PHONE_LINGERING_AUTHORITY_WARNING.to_owned(),
+        })
+    }
+
     fn record_path(&self) -> PathBuf {
         self.directory.join(PHONE_IDENTITY_FILE)
     }
@@ -948,7 +1016,10 @@ impl PhoneIdentityCustody {
         Ok(LoadedPhoneIdentity::new(record, signer))
     }
 
-    fn clear_relationships_keeping_name(&self) -> Result<(), PhoneCustodyError> {
+    fn clear_relationships_keeping_name(
+        &self,
+        on_step: &mut dyn FnMut(PhoneRecoveryStep) -> Result<(), PhoneCustodyError>,
+    ) -> Result<(String, bool), PhoneCustodyError> {
         let records = Records::open(self.directory.clone()).map_err(|err| {
             PhoneCustodyError::Persistence {
                 message: format!("Could not open phone records directory: {err:#}"),
@@ -984,6 +1055,8 @@ impl PhoneIdentityCustody {
             to_remove.push(path);
         }
 
+        on_step(PhoneRecoveryStep::UpdateDeviceRecord)?;
+        let preserved_name = existing_record.name.clone();
         let updated = DeviceRecord {
             pair_again: existing_record.pair_again || had_relationships,
             ..DeviceRecord::named(existing_record.name)
@@ -994,6 +1067,7 @@ impl PhoneIdentityCustody {
                 message: format!("Could not update device record: {err:#}"),
             })?;
 
+        on_step(PhoneRecoveryStep::RemoveRemoteFiles)?;
         for path in to_remove {
             let removed = if path.is_dir() {
                 fs::remove_dir_all(&path)
@@ -1004,8 +1078,15 @@ impl PhoneIdentityCustody {
                 message: format!("Could not remove {}: {err}", path.display()),
             })?;
         }
-        Ok(())
+        Ok((preserved_name, had_relationships))
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PhoneRecoveryStep {
+    UpdateDeviceRecord,
+    RemoveRemoteFiles,
+    WriteIdentityRecord,
 }
 
 fn held_relationship(path: &Path) -> bool {
@@ -1788,5 +1869,126 @@ mod tests {
         let records = Records::open(dir.path().to_path_buf()).unwrap();
         assert_eq!(records.read().unwrap().name, "Saved Name");
         assert!(records.read().unwrap().pair_again);
+    }
+
+    #[test]
+    fn phone_lingering_authority_warning_has_no_capitalised_domain_terms() {
+        for term in [
+            "Server", "Pairing", "Relay", "Login", "Peer", "Remote", "Invite", "Notice",
+        ] {
+            // Allow sentence-initial "Servers" only at index 0; verify no mid-sentence domain term caps.
+            assert!(
+                !PHONE_LINGERING_AUTHORITY_WARNING
+                    .split(|c: char| !c.is_alphanumeric())
+                    .skip(1)
+                    .any(|word| word == term || word.strip_suffix('s') == Some(term)),
+                "{term} is capitalised in: {PHONE_LINGERING_AUTHORITY_WARNING}"
+            );
+        }
+        assert!(PHONE_LINGERING_AUTHORITY_WARNING.contains("compromise"));
+        assert!(PHONE_LINGERING_AUTHORITY_WARNING.contains("remove surviving"));
+    }
+
+    #[test]
+    fn phone_recovery_interrupted_at_every_durable_step_preserves_old_marker_and_resumes_cleanly() {
+        for target_step in [
+            PhoneRecoveryStep::UpdateDeviceRecord,
+            PhoneRecoveryStep::RemoveRemoteFiles,
+            PhoneRecoveryStep::WriteIdentityRecord,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let bridge = Arc::new(SpyPhoneBridge::default());
+            let store = Arc::new(MemoryPhoneStore::default());
+            let custody = PhoneIdentityCustody::new(
+                dir.path().to_string_lossy().into_owned(),
+                bridge,
+                store.clone(),
+            );
+            let initial = custody.load_or_create().unwrap();
+
+            let records = Records::open(dir.path().to_path_buf()).unwrap();
+            let mut device = DeviceRecord::named("Pocket iPhone".to_owned());
+            device.turn("desk", None);
+            records.write(&device).unwrap();
+            fs::write(
+                dir.path().join(shaman_pairing::REMOTES_FILE),
+                br#"[{"name":"desk"}]"#,
+            )
+            .unwrap();
+            fs::write(
+                dir.path().join(RELAYS_FILE),
+                br#"[{"address":"https://r.example"}]"#,
+            )
+            .unwrap();
+            fs::write(dir.path().join("drafts.json"), br#"{"s":"draft"}"#).unwrap();
+
+            let prepared = custody.prepare_replacement().unwrap();
+            let err = custody
+                .commit_replacement_inner(prepared.clone(), &mut |step| {
+                    if step == target_step {
+                        Err(PhoneCustodyError::Persistence {
+                            message: format!("simulated crash at {step:?}"),
+                        })
+                    } else {
+                        Ok(())
+                    }
+                })
+                .err()
+                .expect("expected injected crash");
+            assert!(matches!(err, PhoneCustodyError::Persistence { .. }));
+
+            // Old `phone-identity.json` MUST still stand before WriteIdentityRecord finishes!
+            assert_eq!(
+                custody.load_existing().unwrap().fingerprint(),
+                initial.fingerprint(),
+                "old phone identity must stand when interrupted at {target_step:?}"
+            );
+
+            // Retry committing the SAME prepared replacement -> completes cleanly!
+            let summary = custody.commit_replacement_with_summary(prepared).unwrap();
+            assert_eq!(summary.old_fingerprint, Some(initial.fingerprint()));
+            assert_ne!(summary.loaded.fingerprint(), initial.fingerprint());
+            assert_eq!(summary.preserved_device_name, "Pocket iPhone");
+            assert_eq!(
+                summary.lingering_authority_warning,
+                PHONE_LINGERING_AUTHORITY_WARNING
+            );
+            assert!(!dir.path().join(shaman_pairing::REMOTES_FILE).exists());
+            assert!(!dir.path().join(RELAYS_FILE).exists());
+            assert!(!dir.path().join("drafts.json").exists());
+            let final_rec = records.read().unwrap();
+            assert_eq!(final_rec.name, "Pocket iPhone");
+            assert!(final_rec.turned.is_empty());
+            assert!(final_rec.pair_again);
+        }
+    }
+
+    #[test]
+    fn phone_custody_refuses_load_create_or_commit_while_legacy_migration_journal_is_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path()
+                .join(crate::pq_migration::LEGACY_PHONE_MIGRATION_JOURNAL_FILE),
+            b"{\"version\":1}",
+        )
+        .unwrap();
+        let custody = PhoneIdentityCustody::new(
+            dir.path().to_string_lossy().into_owned(),
+            Arc::new(SpyPhoneBridge::default()),
+            Arc::new(MemoryPhoneStore::default()),
+        );
+        assert!(matches!(
+            custody.load_or_create(),
+            Err(PhoneCustodyError::Persistence { .. })
+        ));
+        assert!(matches!(
+            custody.load_existing(),
+            Err(PhoneCustodyError::Persistence { .. })
+        ));
+        let prepared = custody.prepare_replacement().unwrap();
+        assert!(matches!(
+            custody.commit_replacement(prepared),
+            Err(PhoneCustodyError::Persistence { .. })
+        ));
     }
 }
