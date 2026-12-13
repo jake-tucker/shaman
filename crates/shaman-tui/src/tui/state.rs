@@ -70,7 +70,7 @@ use super::{
     completion::{CompletionConfirmation, CompletionMode, ComposerCompletion},
     composer::{ComposerCarets, Composers, ComposersMut, DraftKey, SelectionMotion},
     composer_menu::{ComposerMenu, ComposerMenuItem},
-    connect_overlay::{ConnectOverlay, ConnectRequest, LoginStep},
+    connect_overlay::{ConnectOverlay, ConnectRequest, InteractiveMachineChoice, LoginStep},
     context_overlay::{ContextBreakdownRefusal, ContextOverlay},
     destination::{Destination, DestinationPurpose},
     directory_browser::{
@@ -11613,13 +11613,17 @@ impl Application {
                     return Ok(ApplicationTransition::Continue);
                 }
                 if self.state.settings().interactive_pairing {
-                    if let Some(maybe_start) =
-                        self.state.connect_overlay.choose_machine_interactive()
-                    {
-                        return Ok(maybe_start.map_or(
-                            ApplicationTransition::Continue,
-                            ApplicationTransition::StartInteractiveLaptop,
-                        ));
+                    match self.state.connect_overlay.choose_machine_interactive() {
+                        InteractiveMachineChoice::Started(maybe_start) => {
+                            return Ok(maybe_start.map_or(
+                                ApplicationTransition::Continue,
+                                ApplicationTransition::StartInteractiveLaptop,
+                            ));
+                        }
+                        InteractiveMachineChoice::Told => {
+                            return Ok(ApplicationTransition::Continue);
+                        }
+                        InteractiveMachineChoice::Nothing => {}
                     }
                 } else if self.state.connect_overlay.choose_machine() {
                     return Ok(ApplicationTransition::Continue);

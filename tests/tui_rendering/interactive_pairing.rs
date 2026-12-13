@@ -557,4 +557,126 @@ fn pair_cancel_and_toggle_off_clear_display_and_emit_cancel() {
     );
     let back = shown(&app);
     assert!(back.contains("Paste invite"), "{back}");
+
+    // Live cancellation in AwaitingFirstCode: pressing Esc while live must emit
+    // CancelInteractiveLaptop and wipe the interactive screen immediately.
+    let ApplicationTransition::StartInteractiveLaptop(await_req) = press(&mut app, KeyCode::Enter)
+    else {
+        panic!("re-selecting serving peer starts a new interactive attempt");
+    };
+    let await_owner = await_req.owner_id;
+    app.handle_event(ApplicationEvent::InteractiveLaptopUpdated {
+        owner_id: await_owner,
+        state: InteractiveLaptopState::AwaitingFirstCode {
+            role: InteractivePairingRole::LaptopClient,
+            selected_relay: RELAY_A.to_owned(),
+            remaining_ms: 100_000,
+        },
+    })
+    .unwrap();
+    assert!(shown(&app).contains("Step 1 of 2"));
+    assert_eq!(
+        press(&mut app, KeyCode::Esc),
+        ApplicationTransition::CancelInteractiveLaptop {
+            owner_id: await_owner,
+        }
+    );
+    let after_await_cancel = shown(&app);
+    assert!(
+        !after_await_cancel.contains("Step 1 of 2"),
+        "{after_await_cancel}"
+    );
+    assert!(
+        after_await_cancel.contains("Paste invite"),
+        "{after_await_cancel}"
+    );
+
+    // Live cancellation in ShowingSecondCode: pressing Esc while live must emit
+    // CancelInteractiveLaptop and immediately wipe the displayed verification code.
+    let ApplicationTransition::StartInteractiveLaptop(show_req) = press(&mut app, KeyCode::Enter)
+    else {
+        panic!("re-selecting serving peer starts another interactive attempt");
+    };
+    let show_owner = show_req.owner_id;
+    app.handle_event(ApplicationEvent::InteractiveLaptopUpdated {
+        owner_id: show_owner,
+        state: InteractiveLaptopState::ShowingSecondCode {
+            role: InteractivePairingRole::LaptopClient,
+            selected_relay: RELAY_A.to_owned(),
+            l_to_d_code: RedactedInteractiveCode::new("WXYZ-2345"),
+            remaining_ms: 90_000,
+        },
+    })
+    .unwrap();
+    assert!(shown(&app).contains("WXYZ-2345"));
+    assert_eq!(
+        press(&mut app, KeyCode::Esc),
+        ApplicationTransition::CancelInteractiveLaptop {
+            owner_id: show_owner,
+        }
+    );
+    let after_show_cancel = shown(&app);
+    assert!(
+        !after_show_cancel.contains("WXYZ-2345"),
+        "live Esc cancel must wipe displayed code immediately: {after_show_cancel}"
+    );
+    assert!(
+        after_show_cancel.contains("Paste invite"),
+        "{after_show_cancel}"
+    );
+}
+
+#[test]
+fn pair_selecting_non_serving_machine_with_interactive_pairing_keeps_status_note() {
+    let mut app = Application::default();
+    deliver_settings(
+        &mut app,
+        EffectiveSettings {
+            interactive_pairing: true,
+            ..EffectiveSettings::default()
+        },
+    );
+
+    type_terminal_text(&mut app, "/pair");
+    let ApplicationTransition::BeginPairing(find_req) = press(&mut app, KeyCode::Enter) else {
+        panic!("begin pairing");
+    };
+    app.handle_event(ApplicationEvent::MachineRelaysKnown {
+        request: find_req,
+        relays: vec![RELAY_A.to_owned()],
+    })
+    .unwrap();
+    app.handle_event(ApplicationEvent::RelayMachinesAnswered {
+        request: find_req,
+        machines: RelayMachines {
+            address: RELAY_A.to_owned(),
+            answer: RelayMachinesAnswer::Listed {
+                machines: vec![RelayMachine {
+                    key: "unused".to_owned(),
+                    fingerprint: DESKTOP_PIN.to_owned(),
+                    hostname: "quiet-box".to_owned(),
+                    waiting: false,
+                    remote: None,
+                }],
+                cut_short: false,
+            },
+        },
+    })
+    .unwrap();
+
+    // Choosing a peer that is not currently waiting for a pairing must keep
+    // its status note instead of falling through to invite preview.
+    assert_eq!(
+        press(&mut app, KeyCode::Enter),
+        ApplicationTransition::Continue
+    );
+    let screen = shown(&app);
+    assert!(
+        !screen.contains("Paste an invite"),
+        "choosing a non-serving peer must not fall through to invite preview: {screen}"
+    );
+    assert!(
+        screen.contains("quiet-box") && screen.contains("/serve"),
+        "expected non-serving machine status note to remain visible: {screen}"
+    );
 }

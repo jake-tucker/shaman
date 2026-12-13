@@ -24,8 +24,10 @@ use zeroize::Zeroizing;
 
 use crate::{
     managed_client::{InteractiveDesktopStream, ManagedClient, ManagedClientConfig},
+    pairing::relay::relay_address,
     protocol::{
-        InviteOfferAnswer, InviteRelays, InviteText, OfferInviteRequest, Way,
+        InviteOfferAnswer, InviteRelays, InviteText, OfferInviteRequest, Relay, RelayListing, Way,
+        WayLeftOut,
         interactive_pairing::{
             CancelInteractiveRequest, InteractiveCode, InteractiveCodeSubmitError,
             InteractiveDesktopCancelAnswer, InteractiveDesktopCancelOutcome,
@@ -34,6 +36,7 @@ use crate::{
             SubmitInteractiveCodeRequest,
         },
     },
+    relay_said::RelayWithheld,
 };
 
 use super::{
@@ -46,10 +49,6 @@ use super::{
 /// no button approval, no expected answer, and no remote success claim).
 pub const DESKTOP_DIRECT_TRANSFER_INSTRUCTION: &str =
     "Transfer codes directly between your two intended Shaman screens only.";
-
-/// Clear-line escape emitted when erasing displayed verification codes on an
-/// interactive terminal so no stale code stays visible on screen.
-const TERMINAL_CLEAR_DISPLAY: &str = "\x1b[2K\r";
 
 /// Arguments for `shaman serve pair`.
 #[derive(Args, Debug)]
@@ -116,7 +115,8 @@ pub(crate) trait PairTerminal: Send {
 
     /// Awaits either one line of user input (in a zeroizing buffer), EOF /
     /// terminal closure, or Ctrl+C interruption. When `read_lines` is `false`,
-    /// only Ctrl+C interruption resolves.
+    /// Ctrl+C interruption and stdin EOF still resolve immediately while any
+    /// premature typed lines are discarded and zeroized.
     fn next_input(
         &mut self,
         read_lines: bool,
@@ -128,6 +128,8 @@ pub(crate) trait PairBackend: Send + Sync {
     fn interactive_pairing_enabled(
         &self,
     ) -> Pin<Box<dyn Future<Output = Result<bool>> + Send + '_>>;
+
+    fn list_relays(&self) -> Pin<Box<dyn Future<Output = Result<RelayListing>> + Send + '_>>;
 
     fn offer_invite(
         &self,
@@ -209,6 +211,10 @@ impl PairBackend for ManagedPairBackend {
         })
     }
 
+    fn list_relays(&self) -> Pin<Box<dyn Future<Output = Result<RelayListing>> + Send + '_>> {
+        Box::pin(async move { self.client.list_relays().await })
+    }
+
     fn offer_invite(
         &self,
         request: OfferInviteRequest,
@@ -241,12 +247,53 @@ impl PairBackend for ManagedPairBackend {
     }
 }
 
+/// Computes how many terminal rows writing `line` (followed by a newline)
+/// advances the cursor on a terminal of width `terminal_width`.
+fn terminal_rows_for_line(line: &str, terminal_width: Option<u16>) -> u16 {
+    let width = terminal_width.filter(|&w| w > 0).map(usize::from);
+    let mut total: u16 = 0;
+    for segment in line.split('\n') {
+        let rows = match width {
+            Some(w) => segment.chars().count().max(1).div_ceil(w),
+            None => 1,
+        };
+        total = total.saturating_add(u16::try_from(rows).unwrap_or(u16::MAX));
+    }
+    total.max(1)
+}
+
+fn current_terminal_width() -> Option<u16> {
+    crossterm::terminal::size().ok().map(|(cols, _)| cols)
+}
+
+/// Erases the displayed verification code line and every subsequent prompt,
+/// user-echoed input, and retry line below it using `crossterm` so erasure
+/// works across macOS, Linux, and Windows terminals.
+fn erase_displayed_code_from<W: Write>(out: &mut W, rows_since_code: u16) {
+    let _ = if rows_since_code > 0 {
+        crossterm::execute!(
+            out,
+            crossterm::cursor::MoveToColumn(0),
+            crossterm::cursor::MoveUp(rows_since_code),
+            crossterm::terminal::Clear(crossterm::terminal::ClearType::FromCursorDown),
+        )
+    } else {
+        crossterm::execute!(
+            out,
+            crossterm::cursor::MoveToColumn(0),
+            crossterm::terminal::Clear(crossterm::terminal::ClearType::FromCursorDown),
+        )
+    };
+    let _ = out.flush();
+}
+
 /// Production interactive terminal using stdin/stderr TTY detection (works both
 /// locally and over authenticated SSH PTYs).
 struct StdPairTerminal {
     interactive: bool,
     line_rx: Option<tokio::sync::mpsc::Receiver<Option<Zeroizing<String>>>>,
     code_shown: bool,
+    rows_since_code: u16,
 }
 
 impl StdPairTerminal {
@@ -256,6 +303,7 @@ impl StdPairTerminal {
             interactive,
             line_rx: None,
             code_shown: false,
+            rows_since_code: 0,
         }
     }
 
@@ -295,56 +343,62 @@ impl PairTerminal for StdPairTerminal {
     }
 
     fn write_line(&mut self, line: &str) {
+        if self.code_shown {
+            self.rows_since_code = self
+                .rows_since_code
+                .saturating_add(terminal_rows_for_line(line, current_terminal_width()));
+        }
         let mut err = std::io::stderr();
         say(&mut err, line);
     }
 
     fn show_code(&mut self, grouped_code: &str) {
+        let line = format!("Code to type on the other machine: {grouped_code}");
         self.code_shown = true;
+        self.rows_since_code = terminal_rows_for_line(&line, current_terminal_width());
         let mut err = std::io::stderr();
-        say(
-            &mut err,
-            &format!("Code to type on the other machine: {grouped_code}"),
-        );
+        say(&mut err, &line);
     }
 
     fn clear_displayed_code(&mut self) {
         if !self.code_shown {
             return;
         }
+        let rows = self.rows_since_code;
         self.code_shown = false;
+        self.rows_since_code = 0;
         let mut err = std::io::stderr();
-        // Move up and erase the displayed code line so it is cleared from the
-        // live terminal view once verification ends.
-        let _ = write!(
-            err,
-            "{TERMINAL_CLEAR_DISPLAY}\x1b[1A{TERMINAL_CLEAR_DISPLAY}"
-        );
-        let _ = err.flush();
+        erase_displayed_code_from(&mut err, rows);
     }
 
     fn next_input(
         &mut self,
         read_lines: bool,
     ) -> Pin<Box<dyn Future<Output = TerminalInput> + Send + '_>> {
-        if read_lines {
-            self.ensure_reader();
-        }
+        self.ensure_reader();
         Box::pin(async move {
-            if !read_lines {
-                let _ = tokio::signal::ctrl_c().await;
-                return TerminalInput::Interrupted;
-            }
             let Some(rx) = self.line_rx.as_mut() else {
                 let _ = tokio::signal::ctrl_c().await;
                 return TerminalInput::Interrupted;
             };
-            tokio::select! {
-                biased;
-                _ = tokio::signal::ctrl_c() => TerminalInput::Interrupted,
-                maybe = rx.recv() => match maybe.flatten() {
-                    Some(line) => TerminalInput::Line(line),
-                    None => TerminalInput::Eof,
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = tokio::signal::ctrl_c() => return TerminalInput::Interrupted,
+                    maybe = rx.recv() => match maybe {
+                        None | Some(None) => return TerminalInput::Eof,
+                        Some(Some(line)) => {
+                            if self.code_shown {
+                                let trimmed = line.trim_end_matches(['\r', '\n']);
+                                self.rows_since_code = self.rows_since_code.saturating_add(
+                                    terminal_rows_for_line(trimmed, current_terminal_width()),
+                                );
+                            }
+                            if read_lines {
+                                return TerminalInput::Line(line);
+                            }
+                        }
+                    }
                 }
             }
         })
@@ -429,6 +483,21 @@ pub(crate) async fn run_interactive_pair(
     }
 
     let offer_request = arguments.offer_request();
+
+    // Check relay preconditions BEFORE calling `offer_invite` (ADR-0068) so
+    // `shaman serve pair` never turns serving on or supersedes an existing
+    // invite only to refuse because no canonical relay can be offered.
+    let relays = match backend.list_relays().await {
+        Ok(listing) => listing.relays,
+        Err(error) => {
+            terminal.write_line(&format!("Error: {error}"));
+            return FAILED;
+        }
+    };
+    if let Err(code) = check_relays_before_offer(&offer_request.relays, &relays, terminal) {
+        return code;
+    }
+
     let offered = match backend.offer_invite(offer_request.clone()).await {
         Ok(InviteOfferAnswer::Issued(offered)) => offered,
         Ok(refused) => {
@@ -498,6 +567,30 @@ pub(crate) async fn run_interactive_pair(
         let next_input = terminal.next_input(awaiting_code_input);
         tokio::select! {
             biased;
+            maybe_event = next_event => match maybe_event {
+                Some(Ok(state)) => {
+                    if let Some(exit) = handle_desktop_state(
+                        backend,
+                        terminal,
+                        &offer_request,
+                        state,
+                        &mut awaiting_code_input,
+                        &mut deadline,
+                    ).await {
+                        break exit;
+                    }
+                }
+                Some(Err(error)) => {
+                    terminal.clear_displayed_code();
+                    terminal.write_line(&format!("Interactive pairing ended: {error}"));
+                    break FAILED;
+                }
+                None => {
+                    terminal.clear_displayed_code();
+                    terminal.write_line("Interactive pairing ended because the server closed the session.");
+                    break FAILED;
+                }
+            },
             input = next_input => match input {
                 TerminalInput::Interrupted => {
                     terminal.clear_displayed_code();
@@ -559,30 +652,6 @@ pub(crate) async fn run_interactive_pair(
                     }
                 }
             },
-            maybe_event = next_event => match maybe_event {
-                Some(Ok(state)) => {
-                    if let Some(exit) = handle_desktop_state(
-                        backend,
-                        terminal,
-                        &offer_request,
-                        state,
-                        &mut awaiting_code_input,
-                        &mut deadline,
-                    ).await {
-                        break exit;
-                    }
-                }
-                Some(Err(error)) => {
-                    terminal.clear_displayed_code();
-                    terminal.write_line(&format!("Interactive pairing ended: {error}"));
-                    break FAILED;
-                }
-                None => {
-                    terminal.clear_displayed_code();
-                    terminal.write_line("Interactive pairing ended because the server closed the session.");
-                    break FAILED;
-                }
-            }
         }
     };
 
@@ -765,6 +834,90 @@ async fn handle_uncertain_delivery(
     }
 }
 
+/// Validates that at least one canonical relay can be offered BEFORE calling
+/// `offer_invite` (ADR-0068), so `shaman serve pair` never turns serving on or
+/// supersedes an existing invite only to refuse because no relay is available.
+fn check_relays_before_offer(
+    asked: &InviteRelays,
+    held: &[Relay],
+    terminal: &mut dyn PairTerminal,
+) -> std::result::Result<(), u8> {
+    let way_withheld = |relay: &Relay, withheld: RelayWithheld| match withheld {
+        RelayWithheld::AddressUnusable => WayLeftOut::RelayAddressUnusable {
+            address: relay.address.clone(),
+        },
+        RelayWithheld::LoginNeeded => WayLeftOut::RelayLoginNeeded {
+            relay: Box::new(relay.clone()),
+        },
+        RelayWithheld::NotServedThrough => WayLeftOut::RelayNotServedThrough {
+            address: relay.address.clone(),
+        },
+    };
+
+    match asked {
+        InviteRelays::None => {
+            terminal.write_line(
+                "Error: interactive pairing requires at least one canonical offered relay. Log in \
+                 and serve through a relay first, or use `shaman serve invite` for a direct invite.",
+            );
+            Err(BAD_COMMAND_LINE)
+        }
+        InviteRelays::Every => {
+            if held.iter().any(|relay| RelayWithheld::of(relay).is_none()) {
+                Ok(())
+            } else {
+                terminal.write_line(
+                    "Error: interactive pairing requires at least one canonical offered relay. \
+                     Log in and serve through a relay first, or use `shaman serve invite` for a \
+                     direct invite.",
+                );
+                Err(BAD_COMMAND_LINE)
+            }
+        }
+        InviteRelays::Only(addresses) => {
+            if addresses.is_empty() {
+                terminal.write_line(
+                    "Error: interactive pairing requires at least one canonical offered relay. \
+                     Log in and serve through a relay first, or use `shaman serve invite` for a \
+                     direct invite.",
+                );
+                return Err(BAD_COMMAND_LINE);
+            }
+            let mut refusals = Vec::new();
+            for asked_address in addresses {
+                let address = match relay_address(asked_address) {
+                    Ok(address) => address,
+                    Err(failure) => {
+                        terminal.write_line(&format!("Error: {}", failure.message));
+                        return Err(BAD_COMMAND_LINE);
+                    }
+                };
+                match held.iter().find(|relay| relay.address == address) {
+                    None => refusals.push(WayLeftOut::NoRelayAt {
+                        address,
+                        held: held.iter().map(|relay| relay.address.clone()).collect(),
+                    }),
+                    Some(relay) => {
+                        if let Some(withheld) = RelayWithheld::of(relay) {
+                            refusals.push(way_withheld(relay, withheld));
+                        }
+                    }
+                }
+            }
+            if !refusals.is_empty() {
+                let refused = InviteOfferAnswer::RelayWithheld { why: refusals };
+                let mut buf = Vec::new();
+                let code = invite_refused(&refused, &mut buf);
+                for line in String::from_utf8_lossy(&buf).lines() {
+                    terminal.write_line(line);
+                }
+                return Err(code);
+            }
+            Ok(())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{
@@ -776,7 +929,7 @@ mod tests {
 
     use super::*;
     use crate::protocol::{
-        IssuedInvite, PeerGrantPreset, interactive_pairing::RedactedInteractiveCode,
+        IssuedInvite, PeerGrantPreset, RelayState, interactive_pairing::RedactedInteractiveCode,
     };
 
     struct ScriptedTerminal {
@@ -836,24 +989,40 @@ mod tests {
         ) -> Pin<Box<dyn Future<Output = TerminalInput> + Send + '_>> {
             let notify = self.interrupt.clone();
             Box::pin(async move {
-                if !read_lines {
-                    notify.notified().await;
-                    return TerminalInput::Interrupted;
-                }
-                tokio::select! {
-                    biased;
-                    () = notify.notified() => TerminalInput::Interrupted,
-                    maybe = self.inputs.recv() => match maybe.flatten() {
-                        Some(line) => TerminalInput::Line(line),
-                        None => TerminalInput::Eof,
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = notify.notified() => return TerminalInput::Interrupted,
+                        maybe = self.inputs.recv() => match maybe {
+                            None | Some(None) => return TerminalInput::Eof,
+                            Some(Some(line)) => {
+                                if read_lines {
+                                    return TerminalInput::Line(line);
+                                }
+                            }
+                        }
                     }
                 }
             })
         }
     }
 
+    fn served_relay(address: &str) -> Relay {
+        Relay {
+            address: address.to_owned(),
+            state: RelayState::LoggedIn,
+            unreachable: None,
+            account: None,
+            login: None,
+            serve_through: true,
+            login_needed_notice: None,
+            pinned_in: None,
+        }
+    }
+
     struct FakePairBackend {
         enabled: AtomicBool,
+        relays: Mutex<Vec<Relay>>,
         offer_calls: AtomicUsize,
         open_calls: AtomicUsize,
         submitted_codes: Mutex<Vec<String>>,
@@ -877,6 +1046,7 @@ mod tests {
             (
                 Self {
                     enabled: AtomicBool::new(enabled),
+                    relays: Mutex::new(vec![served_relay("https://relay.example.com")]),
                     offer_calls: AtomicUsize::new(0),
                     open_calls: AtomicUsize::new(0),
                     submitted_codes: Mutex::new(Vec::new()),
@@ -909,6 +1079,17 @@ mod tests {
         ) -> Pin<Box<dyn Future<Output = Result<bool>> + Send + '_>> {
             let enabled = self.enabled.load(Ordering::Acquire);
             Box::pin(async move { Ok(enabled) })
+        }
+
+        fn list_relays(&self) -> Pin<Box<dyn Future<Output = Result<RelayListing>> + Send + '_>> {
+            let relays = self.relays.lock().unwrap().clone();
+            Box::pin(async move {
+                Ok(RelayListing {
+                    instance: Uuid::nil(),
+                    revision: 1,
+                    relays,
+                })
+            })
         }
 
         fn offer_invite(
@@ -1240,6 +1421,90 @@ mod tests {
                 .any(|l| l.contains("turned off in Experimental settings")),
             "{:?}",
             terminal.lines_out
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_or_withheld_relay_refuses_before_offering_invite() {
+        // 1. No eligible relay held at all -> refuses BAD_COMMAND_LINE without calling offer_invite.
+        let (backend, _tx, _dropped) = FakePairBackend::new(true);
+        backend.relays.lock().unwrap().clear();
+        let (mut terminal, _in_tx, _interrupt) = ScriptedTerminal::new(true);
+        let code =
+            run_interactive_pair(&backend, &mut terminal, &default_args(), Uuid::new_v4()).await;
+        assert_eq!(code, BAD_COMMAND_LINE);
+        assert_eq!(
+            backend.offer_calls.load(Ordering::Acquire),
+            0,
+            "must not turn serving on or supersede an existing invite before checking relays"
+        );
+        assert_eq!(backend.open_calls.load(Ordering::Acquire), 0);
+
+        // 2. Named `--relay` is not served through -> refuses without calling offer_invite.
+        let (backend2, _tx2, _dropped2) = FakePairBackend::new(true);
+        let mut relay = served_relay("https://relay.example.com");
+        relay.serve_through = false;
+        *backend2.relays.lock().unwrap() = vec![relay];
+        let mut args = default_args();
+        args.relay = vec!["https://relay.example.com".to_owned()];
+        let (mut terminal2, _in_tx2, _interrupt2) = ScriptedTerminal::new(true);
+        let code2 = run_interactive_pair(&backend2, &mut terminal2, &args, Uuid::new_v4()).await;
+        assert_eq!(code2, FAILED);
+        assert_eq!(backend2.offer_calls.load(Ordering::Acquire), 0);
+        assert_eq!(backend2.open_calls.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn terminal_eof_during_awaiting_peer_immediately_drops_stream() {
+        let (backend, tx, dropped) = FakePairBackend::new(true);
+        let (mut terminal, in_tx, _int) = ScriptedTerminal::new(true);
+        tx.send(Ok(InteractiveDesktopState::AwaitingPeer {
+            role: InteractivePairingRole::DesktopServer,
+            offered_relays: vec!["https://relay.example.com".to_owned()],
+            remaining_ms: 120_000,
+        }))
+        .unwrap();
+        // Close stdin while still in AwaitingPeer (read_lines == false).
+        in_tx.send(None).unwrap();
+
+        let code =
+            run_interactive_pair(&backend, &mut terminal, &default_args(), Uuid::new_v4()).await;
+        assert_eq!(code, FAILED);
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "EOF during AwaitingPeer must drop SSE stream immediately"
+        );
+    }
+
+    #[test]
+    fn terminal_row_counting_and_crossterm_erasure_cover_wrapped_and_retry_lines() {
+        // Code line (44 chars) on an 80-col terminal = 1 row.
+        let code_rows =
+            terminal_rows_for_line("Code to type on the other machine: K7QF-2MXP", Some(80));
+        assert_eq!(code_rows, 1);
+
+        // Long Step 2 prompt (107 chars) on an 80-col terminal wraps to 2 rows.
+        let prompt_rows = terminal_rows_for_line(
+            "Step 2 of 2: type the eight-character code shown on the other machine's screen \
+             (or press Ctrl+C to cancel):",
+            Some(80),
+        );
+        assert_eq!(prompt_rows, 2);
+
+        // User malformed input + retry error + valid input = 3 more rows -> 6 total.
+        let total = code_rows
+            + prompt_rows
+            + terminal_rows_for_line("07QF-2MXP", Some(80))
+            + terminal_rows_for_line("bad char (time remaining: 01:28). Try again:", Some(80))
+            + terminal_rows_for_line("WXYZ-2345", Some(80));
+        assert_eq!(total, 6);
+
+        let mut buf = Vec::new();
+        erase_displayed_code_from(&mut buf, total);
+        let written = String::from_utf8(buf).expect("crossterm ANSI output is UTF-8");
+        assert!(
+            written.contains("\x1b[6A") && written.contains("\x1b[J"),
+            "expected crossterm MoveUp(6) + Clear(FromCursorDown): {written:?}"
         );
     }
 }

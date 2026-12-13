@@ -323,6 +323,12 @@ impl DesktopInteractiveSession {
     }
 
     pub(super) fn apply_state(&mut self, state: InteractiveDesktopState, now: Instant) {
+        if matches!(
+            self.phase,
+            DesktopInteractivePhase::UncertainDelivery { .. }
+        ) {
+            return;
+        }
         match state {
             InteractiveDesktopState::AwaitingPeer {
                 role,
@@ -383,6 +389,12 @@ impl DesktopInteractiveSession {
     }
 
     pub(super) fn apply_submit_answer(&mut self, answer: InteractiveDesktopSubmitAnswer) {
+        if matches!(
+            self.phase,
+            DesktopInteractivePhase::UncertainDelivery { .. }
+        ) {
+            return;
+        }
         match answer {
             InteractiveDesktopSubmitAnswer::Ok {
                 outcome: InteractiveDesktopSubmitOutcome::Delivered,
@@ -448,6 +460,12 @@ impl DesktopInteractiveSession {
     }
 
     pub(super) fn apply_cancel_answer(&mut self, answer: InteractiveDesktopCancelAnswer) {
+        if matches!(
+            self.phase,
+            DesktopInteractivePhase::UncertainDelivery { .. }
+        ) {
+            return;
+        }
         match answer {
             InteractiveDesktopCancelAnswer::Ok {
                 outcome: InteractiveDesktopCancelOutcome::UncertainDelivery,
@@ -502,6 +520,12 @@ impl DesktopInteractiveSession {
     }
 
     pub(super) fn apply_open_failed(&mut self, message: String) {
+        if matches!(
+            self.phase,
+            DesktopInteractivePhase::UncertainDelivery { .. }
+        ) {
+            return;
+        }
         self.phase = DesktopInteractivePhase::Closed {
             reason: InteractiveDesktopCloseReason::ProtocolError,
             notice: message,
@@ -1307,6 +1331,33 @@ mod tests {
         assert!(!text.contains("K7QF-2MXP"), "code must be cleared: {text}");
         assert!(text.contains("uncertain"), "{text}");
         assert!(text.contains("r replace invite now"), "{text}");
+
+        // Late generic Closed/Cancelled/ProtocolError answers must NOT overwrite UncertainDelivery!
+        session.apply_state(
+            InteractiveDesktopState::Closed {
+                reason: InteractiveDesktopCloseReason::Disconnected,
+            },
+            now,
+        );
+        session.apply_submit_answer(InteractiveDesktopSubmitAnswer::Err {
+            error: InteractiveCodeSubmitError::Closed {
+                notice: "connection closed".to_owned(),
+            },
+        });
+        session.apply_cancel_answer(InteractiveDesktopCancelAnswer::Ok {
+            outcome: InteractiveDesktopCancelOutcome::CancelledBeforeRelease,
+        });
+        session.apply_cancel_answer(InteractiveDesktopCancelAnswer::Err {
+            error: InteractiveCodeSubmitError::Closed {
+                notice: "cancelled".to_owned(),
+            },
+        });
+        assert!(session.is_uncertain_delivery());
+        let still_uncertain = rendered_text(&session.render_lines(now, 80, &theme));
+        assert!(
+            still_uncertain.contains("r replace invite now"),
+            "{still_uncertain}"
+        );
     }
 
     #[test]

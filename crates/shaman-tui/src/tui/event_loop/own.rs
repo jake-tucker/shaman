@@ -607,12 +607,18 @@ impl TuiClient {
                     if let Some(task) = stream_task {
                         task.abort();
                     }
-                    if let Ok(answer) = answer {
-                        let _ = results.send(PairingResult::InteractiveDesktopCancelAnswered {
-                            owner_id,
-                            answer,
-                        });
-                    }
+                    let answer = match answer {
+                        Ok(answer) => answer,
+                        Err(_) => {
+                            crate::protocol::interactive_pairing::InteractiveDesktopCancelAnswer::Ok {
+                                outcome: crate::protocol::interactive_pairing::InteractiveDesktopCancelOutcome::AlreadyClosed {
+                                    reason: crate::protocol::interactive_pairing::InteractiveDesktopCloseReason::Disconnected,
+                                },
+                            }
+                        }
+                    };
+                    let _ = results
+                        .send(PairingResult::InteractiveDesktopCancelAnswered { owner_id, answer });
                 });
             }
             ApplicationTransition::StartInteractiveLaptop(request) => {
@@ -965,6 +971,7 @@ fn spawn_interactive_desktop_stream(
                 return;
             }
         };
+        let mut settled = false;
         while let Some(item) = stream.next().await {
             match item {
                 Ok(state) => {
@@ -977,6 +984,7 @@ fn spawn_interactive_desktop_stream(
                         .is_err()
                         || closed
                     {
+                        settled = true;
                         break;
                     }
                 }
@@ -985,9 +993,18 @@ fn spawn_interactive_desktop_stream(
                         owner_id,
                         error: error.to_string(),
                     });
+                    settled = true;
                     break;
                 }
             }
+        }
+        if !settled {
+            let _ = results.send(PairingResult::InteractiveDesktopUpdated {
+                owner_id,
+                state: crate::protocol::interactive_pairing::InteractiveDesktopState::Closed {
+                    reason: crate::protocol::interactive_pairing::InteractiveDesktopCloseReason::Disconnected,
+                },
+            });
         }
     })
 }
@@ -1031,10 +1048,11 @@ fn spawn_interactive_laptop_stream(
                 return;
             }
         };
+        let mut settled = false;
         while let Some(item) = stream.next().await {
             match item {
                 Ok(state) => {
-                    let settled = matches!(
+                    let is_terminal = matches!(
                         state,
                         crate::protocol::interactive_pairing::InteractiveLaptopState::Delivered { .. }
                             | crate::protocol::interactive_pairing::InteractiveLaptopState::Closed { .. }
@@ -1042,8 +1060,9 @@ fn spawn_interactive_laptop_stream(
                     if results
                         .send(PairingResult::InteractiveLaptopUpdated { owner_id, state })
                         .is_err()
-                        || settled
+                        || is_terminal
                     {
+                        settled = true;
                         break;
                     }
                 }
@@ -1052,9 +1071,18 @@ fn spawn_interactive_laptop_stream(
                         owner_id,
                         error: error.to_string(),
                     });
+                    settled = true;
                     break;
                 }
             }
+        }
+        if !settled {
+            let _ = results.send(PairingResult::InteractiveLaptopUpdated {
+                owner_id,
+                state: crate::protocol::interactive_pairing::InteractiveLaptopState::Closed {
+                    reason: crate::protocol::interactive_pairing::InteractiveLaptopCloseReason::Disconnected,
+                },
+            });
         }
     })
 }
