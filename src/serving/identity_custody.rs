@@ -1479,23 +1479,26 @@ impl IdentityCustody {
         let inner = &self.0;
         let _op = inner.lock_op();
 
-        if mode == InstallMode::FirstUse {
-            match super::legacy_migration::has_pending_server_legacy_migration(&inner.data_dir) {
-                Ok(true) => {
-                    self.discard_verified(verified);
-                    return Err(CustodyFailure::AlreadyExists {
-                        detail: "a legacy identity migration is still in progress; finish \
-                                 retiring legacy trust before creating a new identity"
-                            .to_owned(),
-                    });
-                }
-                Ok(false) => {}
-                Err(err) => {
-                    self.discard_verified(verified);
-                    return Err(CustodyFailure::Persistence {
-                        detail: format!("{err:#}"),
-                    });
-                }
+        // Guard BOTH FirstUse and Replace against an unfinished legacy migration
+        // journal or an unretired unmarked legacy `server-identity.pk8` key.
+        match super::legacy_migration::unretired_legacy_guard_reason(&inner.data_dir) {
+            Ok(Some(reason)) => {
+                self.discard_verified(verified);
+                return Err(match mode {
+                    InstallMode::FirstUse => CustodyFailure::AlreadyExists {
+                        detail: reason.to_owned(),
+                    },
+                    InstallMode::Replace => CustodyFailure::Persistence {
+                        detail: reason.to_owned(),
+                    },
+                });
+            }
+            Ok(None) => {}
+            Err(err) => {
+                self.discard_verified(verified);
+                return Err(CustodyFailure::Persistence {
+                    detail: format!("{err:#}"),
+                });
             }
         }
 
@@ -1686,15 +1689,13 @@ impl IdentityCustody {
         }
 
         let _op = inner.lock_op();
-        match super::legacy_migration::has_pending_server_legacy_migration(&inner.data_dir) {
-            Ok(true) => {
+        match super::legacy_migration::unretired_legacy_guard_reason(&inner.data_dir) {
+            Ok(Some(reason)) => {
                 return Err(CustodyFailure::Persistence {
-                    detail: "a legacy identity migration is still in progress; finish retiring \
-                             legacy trust before loading an identity"
-                        .to_owned(),
+                    detail: reason.to_owned(),
                 });
             }
-            Ok(false) => {}
+            Ok(None) => {}
             Err(err) => {
                 return Err(CustodyFailure::Persistence {
                     detail: format!("{err:#}"),
@@ -1858,6 +1859,19 @@ impl IdentityCustody {
     ) -> std::result::Result<Option<Fingerprint>, CustodyFailure> {
         let inner = &self.0;
         let _op = inner.lock_op();
+        match super::legacy_migration::unretired_legacy_guard_reason(&inner.data_dir) {
+            Ok(Some(reason)) => {
+                return Err(CustodyFailure::Persistence {
+                    detail: reason.to_owned(),
+                });
+            }
+            Ok(None) => {}
+            Err(err) => {
+                return Err(CustodyFailure::Persistence {
+                    detail: format!("{err:#}"),
+                });
+            }
+        }
         let old_marker = IdentityMarker::read_file(&inner.marker_path);
 
         // Delete local seed file before removing marker so a crash never leaves an unmarked seed.
