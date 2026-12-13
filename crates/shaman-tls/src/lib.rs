@@ -17,8 +17,10 @@ use webpki::ring as webpki_algs;
 use zeroize::Zeroizing;
 
 mod kx;
+mod pq_sig;
 
-use kx::X25519MLKEM768;
+use kx::{X25519MLKEM768, X25519MLKEM768_STRICT};
+pub use pq_sig::{PQ_SIGNATURE_SCHEMES, SHAMAN_COMPOSITE_TLS_SCHEME, rustls_signature_scheme};
 
 /// Signature verification algorithms backed by `ring`, explicitly assembled so
 /// `shaman-tls` does not call the deprecated `rustls::crypto::ring::default_provider()`.
@@ -116,6 +118,11 @@ const KX_GROUPS: &[&dyn SupportedKxGroup] = &[
     ring::kx_group::SECP384R1,
 ];
 
+/// Key exchange group for post-quantum-only connections: `X25519MLKEM768`
+/// alone, with no classical fallback or classical key-share component
+/// (ADR-0115, ADR-0117).
+const PQ_ONLY_KX_GROUPS: &[&dyn SupportedKxGroup] = &[X25519MLKEM768_STRICT];
+
 /// 256-bit TLS 1.3 AEAD cipher suites alone, dropping AES-128-GCM.
 const TLS13_CIPHER_SUITES: &[SupportedCipherSuite] = &[
     ring::cipher_suite::TLS13_AES_256_GCM_SHA384,
@@ -146,6 +153,38 @@ pub fn tls13_provider() -> Arc<CryptoProvider> {
 /// suites.
 pub fn https_provider() -> Arc<CryptoProvider> {
     provider_with_suites(HTTPS_CIPHER_SUITES)
+}
+
+/// Staged post-quantum-only `rustls` crypto provider for Shaman pairing mTLS
+/// (ADR-0115, ADR-0117):
+/// - TLS 1.3 256-bit AEAD cipher suites only (`AES_256_GCM_SHA384`,
+///   `CHACHA20_POLY1305_SHA256`)
+/// - `X25519MLKEM768` key exchange only (no classical fallback or retry)
+/// - Post-quantum signature verification schemes only (`0x0906`, `0x0905`,
+///   `0xFE45`; no standalone P-256, P-384, RSA, or Ed25519)
+pub fn pq_pairing_provider() -> Arc<CryptoProvider> {
+    Arc::new(CryptoProvider {
+        cipher_suites: TLS13_CIPHER_SUITES.to_vec(),
+        kx_groups: PQ_ONLY_KX_GROUPS.to_vec(),
+        signature_verification_algorithms: pq_sig::PQ_SIG_ALGS,
+        secure_random: &RingBackend,
+        key_provider: &RingBackend,
+    })
+}
+
+/// Staged post-quantum-only `rustls` crypto provider for outer HTTPS to Relays
+/// (ADR-0115, ADR-0117):
+/// - TLS 1.3 256-bit AEAD cipher suites only
+/// - `X25519MLKEM768` key exchange only (no classical fallback or retry)
+/// - Public web PKI signature verification algorithms preserved via `ring`
+pub fn pq_relay_https_provider() -> Arc<CryptoProvider> {
+    Arc::new(CryptoProvider {
+        cipher_suites: TLS13_CIPHER_SUITES.to_vec(),
+        kx_groups: PQ_ONLY_KX_GROUPS.to_vec(),
+        signature_verification_algorithms: RING_SIG_ALGS,
+        secure_random: &RingBackend,
+        key_provider: &RingBackend,
+    })
 }
 
 fn provider_with_suites(cipher_suites: &[SupportedCipherSuite]) -> Arc<CryptoProvider> {
@@ -645,5 +684,142 @@ mod tests {
         // Protocol version gating.
         assert!(X25519MLKEM768.usable_for_version(rustls::ProtocolVersion::TLSv1_3));
         assert!(!X25519MLKEM768.usable_for_version(rustls::ProtocolVersion::TLSv1_2));
+    }
+
+    #[test]
+    fn strict_x25519_mlkem768_exposes_no_classical_hybrid_component() {
+        let active = X25519MLKEM768_STRICT.start().unwrap();
+        assert_eq!(active.group(), NamedGroup::X25519MLKEM768);
+        assert!(
+            active.hybrid_component().is_none(),
+            "strict KEM-only key exchange must not send a classical fallback key share"
+        );
+        assert!(active.complete_hybrid_component(&[0u8; 32]).is_err());
+    }
+
+    #[test]
+    fn pq_pairing_provider_offers_only_kem_256bit_tls13_and_pq_schemes() {
+        let provider = pq_pairing_provider();
+        assert_eq!(provider.kx_groups.len(), 1);
+        assert_eq!(provider.kx_groups[0].name(), NamedGroup::X25519MLKEM768);
+        assert_eq!(provider.cipher_suites.len(), 2);
+        assert_eq!(
+            provider
+                .signature_verification_algorithms
+                .supported_schemes(),
+            PQ_SIGNATURE_SCHEMES.to_vec()
+        );
+        // No TLS 1.2 support.
+        assert!(
+            ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS12])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn pq_relay_https_provider_requires_x25519_mlkem768_with_no_classical_fallback() {
+        let cert = make_cert();
+
+        // Both ends on pq_relay_https_provider succeed with X25519MLKEM768.
+        let pq_client = client_config(
+            pq_relay_https_provider(),
+            &[&rustls::version::TLS13],
+            &cert.cert,
+        );
+        let pq_server = server_config(pq_relay_https_provider(), &[&rustls::version::TLS13], &cert);
+        let outcome = handshake(pq_client, pq_server).unwrap();
+        assert_eq!(outcome.server_flights, 1);
+        assert_eq!(
+            outcome
+                .client
+                .negotiated_key_exchange_group()
+                .unwrap()
+                .name(),
+            NamedGroup::X25519MLKEM768
+        );
+        assert_eq!(
+            outcome
+                .server
+                .negotiated_key_exchange_group()
+                .unwrap()
+                .name(),
+            NamedGroup::X25519MLKEM768
+        );
+
+        // Classical-only server must be rejected by PQ client (no classical fallback/retry).
+        let pq_client = client_config(
+            pq_relay_https_provider(),
+            &[&rustls::version::TLS13],
+            &cert.cert,
+        );
+        let classical_server = server_config(
+            Arc::new(testing::ring_provider()),
+            &[&rustls::version::TLS13],
+            &cert,
+        );
+        assert!(
+            handshake(pq_client, classical_server).is_err(),
+            "PQ client must refuse a classical-only server without classical retry"
+        );
+
+        // Classical-only client must be rejected by PQ server.
+        let classical_client = client_config(
+            Arc::new(testing::ring_provider()),
+            &[&rustls::version::TLS13],
+            &cert.cert,
+        );
+        let pq_server = server_config(pq_relay_https_provider(), &[&rustls::version::TLS13], &cert);
+        assert!(
+            handshake(classical_client, pq_server).is_err(),
+            "PQ server must refuse a classical-only client"
+        );
+
+        // TLS 1.2 is rejected.
+        assert!(
+            ClientConfig::builder_with_provider(pq_relay_https_provider())
+                .with_protocol_versions(&[&rustls::version::TLS12])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn pq_sig_algorithms_verify_all_four_canonical_identity_rows() {
+        use shaman_identity::{IdentityKind, PublicKeyMaterial, testing::deterministic_signer};
+
+        let message = b"shaman-tls signature verification smoke check";
+        for (i, kind) in IdentityKind::ALL.into_iter().enumerate() {
+            let signer = deterministic_signer(kind, [i as u8 + 1; 32]);
+            let sig = signer.sign(message).unwrap();
+            let raw_pk: Vec<u8> = match signer.identity().public_key_material() {
+                PublicKeyMaterial::MlDsa87(pk) => pk.to_vec(),
+                PublicKeyMaterial::MlDsa65(pk) => pk.to_vec(),
+                PublicKeyMaterial::Composite {
+                    ml_dsa_65,
+                    p256_uncompressed,
+                } => [ml_dsa_65.as_slice(), p256_uncompressed.as_slice()].concat(),
+            };
+            let scheme = rustls_signature_scheme(signer.tls_scheme());
+            let algs = pq_pairing_provider()
+                .signature_verification_algorithms
+                .mapping
+                .iter()
+                .find(|(s, _)| *s == scheme)
+                .map(|(_, algs)| *algs)
+                .expect("PQ scheme must be mapped");
+            assert_eq!(algs.len(), 1);
+            assert!(
+                algs[0].verify_signature(&raw_pk, message, &sig).is_ok(),
+                "{kind:?} signature should verify"
+            );
+            let mut tampered = sig.clone();
+            tampered[0] ^= 0x01;
+            assert!(
+                algs[0]
+                    .verify_signature(&raw_pk, message, &tampered)
+                    .is_err(),
+                "{kind:?} tampered signature must fail"
+            );
+        }
     }
 }

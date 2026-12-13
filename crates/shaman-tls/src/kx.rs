@@ -31,11 +31,22 @@ const COMBINED_SECRET_LEN: usize = SHARED_SECRET_SIZE + X25519_SHARE_LEN;
 
 const INVALID_KEY_SHARE: Error = Error::PeerMisbehaved(PeerMisbehaved::InvalidKeyShare);
 
-/// Hybrid post-quantum key exchange combining FIPS 203 ML-KEM-768 with X25519.
-pub(crate) static X25519MLKEM768: &dyn SupportedKxGroup = &X25519MlKem768;
+/// Hybrid post-quantum key exchange combining FIPS 203 ML-KEM-768 with X25519
+/// (exposing the classical X25519 share for pre-cutover fallback providers).
+pub(crate) static X25519MLKEM768: &dyn SupportedKxGroup = &X25519MlKem768 {
+    allow_classical_component: true,
+};
+
+/// Strict hybrid post-quantum `X25519MLKEM768` key exchange with no classical
+/// component fallback or retry (ADR-0115, ADR-0117).
+pub(crate) static X25519MLKEM768_STRICT: &dyn SupportedKxGroup = &X25519MlKem768 {
+    allow_classical_component: false,
+};
 
 #[derive(Debug)]
-struct X25519MlKem768;
+struct X25519MlKem768 {
+    allow_classical_component: bool,
+}
 
 struct ZeroizedMlKem768PrivateKey(MlKem768PrivateKey);
 
@@ -64,6 +75,7 @@ impl SupportedKxGroup for X25519MlKem768 {
             classical,
             private_key: ZeroizedMlKem768PrivateKey(private_key),
             combined_pub_key,
+            allow_classical_component: self.allow_classical_component,
         }))
     }
 
@@ -116,6 +128,7 @@ struct ActiveX25519MlKem768 {
     classical: Box<dyn ActiveKeyExchange>,
     private_key: ZeroizedMlKem768PrivateKey,
     combined_pub_key: Vec<u8>,
+    allow_classical_component: bool,
 }
 
 impl ActiveKeyExchange for ActiveX25519MlKem768 {
@@ -132,17 +145,20 @@ impl ActiveKeyExchange for ActiveX25519MlKem768 {
         combine_secrets(&mut pq_secret, classical_secret.secret_bytes())
     }
 
-    /// Expose the classical X25519 share so `rustls` sends both key shares in the
-    /// initial `ClientHello`, avoiding a `HelloRetryRequest` round-trip when
-    /// speaking to a classical peer.
+    /// Expose the classical X25519 share only when classical fallback is enabled;
+    /// strict post-quantum providers send and accept `X25519MLKEM768` alone.
     fn hybrid_component(&self) -> Option<(NamedGroup, &[u8])> {
-        Some((self.classical.group(), self.classical.pub_key()))
+        self.allow_classical_component
+            .then(|| (self.classical.group(), self.classical.pub_key()))
     }
 
     fn complete_hybrid_component(
         self: Box<Self>,
         peer_pub_key: &[u8],
     ) -> Result<SharedSecret, Error> {
+        if !self.allow_classical_component {
+            return Err(INVALID_KEY_SHARE);
+        }
         self.classical.complete(peer_pub_key)
     }
 

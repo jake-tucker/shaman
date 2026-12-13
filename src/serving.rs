@@ -115,6 +115,8 @@ mod p256_der;
 mod pair_back;
 mod peer_access;
 mod peer_activity;
+#[allow(dead_code)]
+mod pq_enrolment;
 #[cfg(test)]
 mod session_resumption;
 mod short_invite;

@@ -59,6 +59,7 @@ mod client;
 pub mod compression;
 pub mod invite_v2;
 mod peer_name;
+pub mod pq;
 mod redeemer;
 pub mod relay;
 pub mod signer;
@@ -390,7 +391,7 @@ pub struct EnrollmentRequest {
     pub offer: Option<Uuid>,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum EnrollmentPhase {

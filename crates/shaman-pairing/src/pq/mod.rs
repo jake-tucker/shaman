@@ -1,0 +1,30 @@
+//! Staged post-quantum mutual TLS 1.3 leaf profile, verifiers, typed
+//! authenticated connections, and tokenless v2 enrolment primitives (ADR-0108,
+//! ADR-0115, ADR-0117).
+//!
+//! Kept behind internal interfaces pending the coordinated cutover (#1146).
+
+pub mod enrolment;
+pub mod leaf;
+pub mod tls;
+
+#[cfg(test)]
+mod tests;
+
+pub use enrolment::{
+    ENROLL_PATH, EnrollmentRequestV2, PqDirectTarget, PqHttpOutcome, PqRedemptionOutcome,
+    PqRemoteStore, PqStoredRemote, dial_direct_pq_tls, dial_enroll_commit_direct,
+    dial_enroll_prepare_direct, dial_health_direct, dial_withdrawal_direct,
+    redeem_invite_v2_direct, send_fresh_direct_request,
+};
+pub use leaf::{
+    ID_ALG_UNSIGNED_OID_STR, LeafError, LeafRole, MAX_UNSIGNED_LEAF_DER_LEN, ParsedUnsignedLeaf,
+    SHAMAN_IDENTITY_EXT_OID_BYTES, SHAMAN_IDENTITY_EXT_OID_STR, build_client_leaf,
+    build_server_leaf, parse_unsigned_leaf,
+};
+pub use tls::{
+    AuthenticatedPeerConnection, AuthenticatedServerConnection, ClientEligibility,
+    ConnectionAuthError, PeerAuthFailure, PqClientTls, PqClientVerifier, PqPinnedServerVerifier,
+    PqServerTls, certified_client_leaf, certified_server_leaf, pq_client_config,
+    pq_client_config_with_resolver, pq_server_config, pq_server_config_with_resolver,
+};

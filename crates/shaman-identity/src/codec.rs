@@ -7,7 +7,7 @@
 //! |---|---|---|---|
 //! | `0x01` hardware | ML-DSA-87 | `0x0906` | 4627 |
 //! | `0x01` hardware | ML-DSA-65 | `0x0905` | 3309 |
-//! | `0x02` hybrid | `id-MLDSA65-ECDSA-P256-SHA512` | `0xFE01` | 3309 + strict DER ECDSA (<= 3381) |
+//! | `0x02` hybrid | `id-MLDSA65-ECDSA-P256-SHA512` | `0xFE45` | 3309 + strict DER ECDSA (<= 3381) |
 //! | `0x03` software | ML-DSA-87 | `0x0906` | 4627 |
 
 use std::fmt;
@@ -211,8 +211,14 @@ pub enum TlsSignatureScheme {
     MlDsa65 = 0x0905,
     /// IANA registered `mldsa87` (`0x0906`).
     MlDsa87 = 0x0906,
-    /// Shaman private-use scheme for RFC 10073 `id-MLDSA65-ECDSA-P256-SHA512` (`0xFE01`).
-    ShamanCompositeMlDsa65EcdsaP256Sha512 = 0xFE01,
+    /// Shaman private-use scheme for RFC 10073 `id-MLDSA65-ECDSA-P256-SHA512` (`0xFE45`).
+    ///
+    /// Uses `0xFE45` (private-use range `0xFE00..=0xFFFF`, matching RFC 10073 OID
+    /// arc `.45`) rather than `0xFE01` because `rustls 0.23.49`'s
+    /// `SignatureScheme::supported_in_tls13()` unconditionally filters out any
+    /// scheme whose low byte is `0x00`, `0x01`, or `0x02` (`Anonymous`, `RSA`,
+    /// `DSA`).
+    ShamanCompositeMlDsa65EcdsaP256Sha512 = 0xFE45,
 }
 
 impl TlsSignatureScheme {
@@ -233,7 +239,7 @@ impl TlsSignatureScheme {
         match value {
             0x0905 => Some(Self::MlDsa65),
             0x0906 => Some(Self::MlDsa87),
-            0xFE01 => Some(Self::ShamanCompositeMlDsa65EcdsaP256Sha512),
+            0xFE45 => Some(Self::ShamanCompositeMlDsa65EcdsaP256Sha512),
             _ => None,
         }
     }
@@ -246,7 +252,7 @@ pub enum IdentityKind {
     HardwareMlDsa87,
     /// `0x01` hardware + ML-DSA-65 (`0x0905`).
     HardwareMlDsa65,
-    /// `0x02` hybrid + `id-MLDSA65-ECDSA-P256-SHA512` (`0xFE01`).
+    /// `0x02` hybrid + `id-MLDSA65-ECDSA-P256-SHA512` (`0xFE45`).
     HybridMlDsa65EcdsaP256Sha512,
     /// `0x03` software + ML-DSA-87 (`0x0906`).
     SoftwareMlDsa87,
