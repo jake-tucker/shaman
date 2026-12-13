@@ -1143,8 +1143,8 @@
       fingerprint: "0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9", access: "Full",
       ways: [WayRow(address: "192.168.1.50:7791", state: .answering, words: "answering", login: nil)],
       removal: removal(of: "scratch"),
-      identityAlgorithm: "P-256 + ML-DSA-65",
-      identityStorageClaim: "This machine reports keeping its hardware key in hardware with a companion software key.",
+      identityAlgorithm: "P-256 with ML-DSA-65",
+      identityStorageClaim: "This machine reports splitting its key between hardware and software.",
       identityUnknown: false)
 
     private static let laptop = ServerRow(
@@ -1162,7 +1162,7 @@
       ways: [WayRow(address: "192.168.1.40:7791", state: .answering, words: "answering", login: nil)],
       removal: removal(of: "homelab"),
       identityAlgorithm: "ML-DSA-87",
-      identityStorageClaim: "This machine reports keeping its key in software (file).",
+      identityStorageClaim: "This machine reports keeping its key in software.",
       identityUnknown: false)
 
     private static func device(in scenario: Scenario) -> ThisDevice {
