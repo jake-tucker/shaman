@@ -4,12 +4,23 @@
 //!
 //! Kept behind internal interfaces pending the coordinated cutover (#1146).
 
+pub mod admission;
 pub mod enrolment;
 pub mod leaf;
+pub mod telemetry;
 pub mod tls;
 
 #[cfg(test)]
 mod tests;
+
+pub use admission::{
+    AdmissionShed, AdmissionWayMetrics, ArrivalKind, BoundedArrivalInbox, CARRIED_ARRIVALS_QUEUED,
+    CountingStream, DIALLED_ARRIVALS_QUEUED, EstablishedGuard, EstablishedPqConnection,
+    HandshakeFailureKind, HandshakeSlot, PqServingMultiplexer, RELAY_TAKE_UPS_AT_ONCE,
+    SERVING_HANDSHAKE_TIMEOUT, SERVING_HANDSHAKES_AT_ONCE, ServingAdmissionConfig,
+    ServingAdmissionMetricsSnapshot, ServingArrival, ServingHandshakeAdmission,
+    ServingHandshakeError,
+};
 
 pub use enrolment::{
     ENROLL_PATH, EnrollmentRequestV2, PqDialError, PqDirectTarget, PqHttpOutcome,
@@ -21,6 +32,10 @@ pub use leaf::{
     ID_ALG_UNSIGNED_OID_STR, ID_RDNA_UNSIGNED_OID_STR, LeafError, LeafRole,
     MAX_UNSIGNED_LEAF_DER_LEN, ParsedUnsignedLeaf, SHAMAN_IDENTITY_EXT_OID_BYTES,
     SHAMAN_IDENTITY_EXT_OID_STR, build_client_leaf, build_server_leaf, parse_unsigned_leaf,
+};
+pub use telemetry::{
+    DistributedWorkloadReport, EndpointSigningReport, LatencySummary, OneMachineWorkloadReport,
+    RelayVerificationReport,
 };
 pub use tls::{
     AuthenticatedPeerConnection, AuthenticatedServerConnection, ClientEligibility,

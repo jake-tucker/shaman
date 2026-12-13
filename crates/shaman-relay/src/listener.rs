@@ -23,7 +23,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
@@ -46,19 +46,28 @@ pub(crate) struct Capped<L> {
     /// Whether the last connection that came was let go, so the Relay's log
     /// says once that it is at its cap, and once that it is no longer.
     refusing: AtomicBool,
+    /// Shared secret-free counter incremented whenever a connection is shed at
+    /// the listener cap.
+    connections_shed: Option<Arc<AtomicU64>>,
 }
 
 impl<L> Capped<L> {
     /// Takes the connections `listener` takes, no more than `cap` at once,
     /// letting go of each that has not begun its conversation within
     /// `begin_within` of being taken.
-    pub(crate) fn new(listener: L, cap: NonZeroU32, begin_within: Duration) -> Self {
+    pub(crate) fn new(
+        listener: L,
+        cap: NonZeroU32,
+        begin_within: Duration,
+        connections_shed: Option<Arc<AtomicU64>>,
+    ) -> Self {
         Self {
             listener,
             places: Arc::new(Semaphore::new(cap.get() as usize)),
             cap,
             begin_within,
             refusing: AtomicBool::new(false),
+            connections_shed,
         }
     }
 }
@@ -89,6 +98,9 @@ where
                     return (counted, address);
                 }
                 Err(_) => {
+                    if let Some(counter) = &self.connections_shed {
+                        counter.fetch_add(1, Ordering::AcqRel);
+                    }
                     if !self.refusing.swap(true, Ordering::Relaxed) {
                         tracing::warn!(
                             "the Relay holds as many connections as it may at once, {}, so it lets \

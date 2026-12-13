@@ -32,7 +32,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::{
     Clock, Peer, ProtocolMode,
     admission::{self, Admission, Checks, Verdict, Verdicts},
-    caps::{Idle, IdlePlace, Joined, LoginPlace, Logins, Place, ProofVerifier},
+    caps::{
+        Idle, IdlePlace, Joined, LoginPlace, Logins, Place, ProofVerifier, RelayWorkloadCounters,
+    },
     connection_log::{ConnectionLog, Entry, Party, Room},
     connection_v2,
     forwarded::{self, TrustedProxy},
@@ -132,6 +134,11 @@ pub(crate) struct Relay {
     pub(crate) protocol_mode: ProtocolMode,
     /// Bounded post-upgrade identity proof verifier (used on `unstable-2`).
     pub(crate) verifier: ProofVerifier,
+    /// Secret-free relay workload counters separated from endpoint signing.
+    pub(crate) workload: Arc<RelayWorkloadCounters>,
+    /// Configured outer HTTPS handshake cap and connection cap for reporting.
+    pub(crate) handshakes_at_once: usize,
+    pub(crate) connections_at_once: NonZeroU32,
     pub(crate) versions: Vec<Version>,
     pub(crate) clock: Clock,
     /// The reverse proxies whose word the Relay takes for the address a

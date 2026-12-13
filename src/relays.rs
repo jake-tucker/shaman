@@ -41,7 +41,7 @@ use uuid::Uuid;
 
 use crate::{
     pairing::{
-        RelayJoin, RelayWays, Wanted, canonical_relay,
+        JitteredBackoff, RelayJoin, RelayWays, Wanted, canonical_relay,
         relay::{
             Conversation, Ending, HeldRelay, LoginStanding, Observed, RelayClient,
             RelayClientTimings, RelayFailure, RelayHooks, RelayJoiner, StoredRelay,
@@ -529,11 +529,27 @@ impl RelayController {
         Ok(forgotten)
     }
 
+    /// Explicitly retries the kept connection to the Relay at `address` now,
+    /// bypassing any active jittered exponential backoff delay.
+    #[allow(dead_code)]
+    pub(crate) fn retry_now(&self, address: &str) {
+        let Ok(address) = relay_address(address) else {
+            return;
+        };
+        let relays = self.client.lock();
+        if let Some(held) = relays.iter().find(|held| held.address() == address)
+            && let Some(connection) = held.beside.connection.as_ref()
+        {
+            connection.retry_now.notify_one();
+        }
+    }
+
     /// Keeps a connection to the Relay `held` names, trying again with
-    /// backoff whenever it ends or cannot be made — even while the Relay
-    /// refuses the Server's Login, since one fresh login elsewhere may
-    /// restore it — and waiting on it to be reached while the Server Serves
-    /// through that Relay.
+    /// jittered exponential backoff whenever it ends or cannot be made — even
+    /// while the Relay refuses the Server's Login, since one fresh login
+    /// elsewhere may restore it — and waiting on it to be reached while the
+    /// Server Serves through that Relay. An explicit retry (`retry_now`)
+    /// bypasses the backoff delay and resets the schedule.
     fn keep_connected(&self, held: &Held) -> KeptConnection {
         let address = held.address().to_owned();
         let mut wish = WaitingWish {
@@ -549,7 +565,7 @@ impl RelayController {
                 retry_max,
                 ..
             } = controller.layer().timings;
-            let mut backoff = retry_initial;
+            let mut backoff = JitteredBackoff::new(retry_initial, retry_max);
             loop {
                 let waiting = wish.now();
                 let rewished = match controller.client.dial(&address).await {
@@ -561,7 +577,7 @@ impl RelayController {
                                 username: account.username,
                             }),
                         );
-                        backoff = retry_initial;
+                        backoff.reset();
                         controller
                             .attend(&address, conversation, waiting, &mut wish)
                             .await
@@ -588,11 +604,15 @@ impl RelayController {
                 if rewished {
                     continue;
                 }
-                tokio::select! {
-                    () = tokio::time::sleep(backoff) => {}
-                    () = retry.notified() => {}
+                let delay = backoff.next();
+                let bypassed = tokio::select! {
+                    biased;
+                    () = retry.notified() => true,
+                    () = tokio::time::sleep(delay) => false,
+                };
+                if bypassed {
+                    backoff.reset();
                 }
-                backoff = (backoff * 2).min(retry_max);
             }
         });
         KeptConnection { task, retry_now }

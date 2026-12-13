@@ -21,7 +21,9 @@ use std::{
 };
 
 use shaman_client_model::{identity_copy::describe_saved_identity, remote_access::RemoteAccess};
-use shaman_pairing::{Redeemer, StoredRemote, WayStanding, canonical_relay, relay::undiallable};
+use shaman_pairing::{
+    JitteredBackoff, Redeemer, StoredRemote, WayStanding, canonical_relay, relay::undiallable,
+};
 use shaman_protocol::{Remote, Way};
 use tokio::sync::watch;
 
@@ -729,11 +731,12 @@ impl Remotes {
         self.refresh();
     }
 
-    /// Asks again, at once and each time `pace` passes, each Remote a way of
-    /// which did not answer when last asked, for as long as this is awaited:
-    /// what kept it from answering then may have passed, and nothing else
-    /// would ever say so.
+    /// Asks again, on a jittered exponential schedule starting at `pace` while
+    /// unanswered ways remain (resetting once all answer), for as long as this
+    /// is awaited: what kept a way from answering may have passed, and nothing
+    /// else would ever say so.
     pub async fn ask_unanswered_again(&self, pace: Duration) {
+        let mut backoff = JitteredBackoff::new(pace, pace.saturating_mul(8).max(pace));
         loop {
             let unanswered = self
                 .servers
@@ -747,9 +750,16 @@ impl Remotes {
                 })
                 .map(|row| row.name.clone())
                 .collect::<Vec<_>>();
-            futures_util::future::join_all(unanswered.iter().map(|name| self.ask_ways_again(name)))
+            if unanswered.is_empty() {
+                backoff.reset();
+                tokio::time::sleep(pace).await;
+            } else {
+                futures_util::future::join_all(
+                    unanswered.iter().map(|name| self.ask_ways_again(name)),
+                )
                 .await;
-            tokio::time::sleep(pace).await;
+                tokio::time::sleep(backoff.next()).await;
+            }
         }
     }
 

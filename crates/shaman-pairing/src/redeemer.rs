@@ -1914,10 +1914,14 @@ impl Redeemer {
         });
         let checked = futures_util::future::join_all(checks).await;
         let count = |kind| checked.iter().filter(|checked| **checked == kind).count();
+        let abandoned = count(CheckedConnection::Abandoned);
+        if abandoned > 0 {
+            client.abandon_in_flight_dial();
+        }
         ConnectionsChecked {
             answered: count(CheckedConnection::Answered),
             given_up: count(CheckedConnection::GivenUp),
-            abandoned: count(CheckedConnection::Abandoned),
+            abandoned,
         }
     }
 
