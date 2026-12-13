@@ -10,6 +10,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use shaman_identity::{Fingerprint, IdentityKind};
 
 use crate::runtime::{protect_current_user_file, replace_private_file};
 
@@ -18,7 +19,7 @@ const POLICY_FILE: &str = "server-identity-policy.json";
 
 /// Software a Server's user may let a new identity key be kept in where no
 /// hardware can keep it, each with risks of its own.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum SoftwareFallbackTier {
     /// The platform credential store, from which the key can be read by
@@ -123,6 +124,289 @@ impl IdentityPolicy {
     }
 }
 
+/// Persisted serialization tag for one of the four canonical post-quantum
+/// identity rows (ADR-0115, ADR-0116).
+///
+/// Staged behind internal interfaces until cutover (#1146).
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
+pub(crate) enum IdentityKindTag {
+    #[serde(rename = "hardware_ml_dsa_87")]
+    HardwareMlDsa87,
+    #[serde(rename = "hardware_ml_dsa_65")]
+    HardwareMlDsa65,
+    #[serde(rename = "hybrid_ml_dsa_65_ecdsa_p256_sha512")]
+    HybridMlDsa65EcdsaP256Sha512,
+    #[serde(rename = "software_ml_dsa_87")]
+    SoftwareMlDsa87,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl IdentityKindTag {
+    /// Converts a canonical [`IdentityKind`] into its persisted tag.
+    pub(crate) const fn from_kind(kind: IdentityKind) -> Self {
+        match kind {
+            IdentityKind::HardwareMlDsa87 => Self::HardwareMlDsa87,
+            IdentityKind::HardwareMlDsa65 => Self::HardwareMlDsa65,
+            IdentityKind::HybridMlDsa65EcdsaP256Sha512 => Self::HybridMlDsa65EcdsaP256Sha512,
+            IdentityKind::SoftwareMlDsa87 => Self::SoftwareMlDsa87,
+        }
+    }
+
+    /// Converts this persisted tag back into its canonical [`IdentityKind`].
+    pub(crate) const fn into_kind(self) -> IdentityKind {
+        match self {
+            Self::HardwareMlDsa87 => IdentityKind::HardwareMlDsa87,
+            Self::HardwareMlDsa65 => IdentityKind::HardwareMlDsa65,
+            Self::HybridMlDsa65EcdsaP256Sha512 => IdentityKind::HybridMlDsa65EcdsaP256Sha512,
+            Self::SoftwareMlDsa87 => IdentityKind::SoftwareMlDsa87,
+        }
+    }
+
+    /// Preference strength rank matching first-use order:
+    /// hardware ML-DSA-87 > hardware ML-DSA-65 > hybrid > software ML-DSA-87.
+    pub(crate) const fn strength_rank(self) -> u8 {
+        match self {
+            Self::HardwareMlDsa87 => 4,
+            Self::HardwareMlDsa65 => 3,
+            Self::HybridMlDsa65EcdsaP256Sha512 => 2,
+            Self::SoftwareMlDsa87 => 1,
+        }
+    }
+}
+
+impl From<IdentityKind> for IdentityKindTag {
+    fn from(kind: IdentityKind) -> Self {
+        Self::from_kind(kind)
+    }
+}
+
+impl From<IdentityKindTag> for IdentityKind {
+    fn from(tag: IdentityKindTag) -> Self {
+        tag.into_kind()
+    }
+}
+
+/// Machine-local, per-tier consent for keeping a new software-only ML-DSA-87
+/// identity key (ADR-0116).
+///
+/// Each tier (`system` and `file`) is granted and revoked independently.
+/// Consenting to `system` never cascades to `file`, and revoking consent never
+/// invalidates an already-created working identity.
+///
+/// Staged behind internal interfaces until cutover (#1146).
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub(crate) struct SoftwareTierConsent {
+    /// Whether this machine's user consented to keeping a software-only key in
+    /// the platform credential store.
+    pub(crate) system: bool,
+    /// Whether this machine's user consented to keeping a software-only key in
+    /// an owner-only plaintext file in the data directory.
+    pub(crate) file: bool,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl SoftwareTierConsent {
+    /// Returns whether consent is recorded for `tier`.
+    pub(crate) const fn is_allowed(self, tier: SoftwareFallbackTier) -> bool {
+        match tier {
+            SoftwareFallbackTier::System => self.system,
+            SoftwareFallbackTier::File => self.file,
+        }
+    }
+
+    /// Grants consent for `tier` alone, without affecting the other tier.
+    pub(crate) fn grant(&mut self, tier: SoftwareFallbackTier) {
+        match tier {
+            SoftwareFallbackTier::System => self.system = true,
+            SoftwareFallbackTier::File => self.file = true,
+        }
+    }
+
+    /// Revokes consent for `tier` alone, without affecting the other tier.
+    pub(crate) fn revoke(&mut self, tier: SoftwareFallbackTier) {
+        match tier {
+            SoftwareFallbackTier::System => self.system = false,
+            SoftwareFallbackTier::File => self.file = false,
+        }
+    }
+}
+
+/// One persistently dismissed voluntary upgrade notice, keyed by both the
+/// current identity's full 64-hex fingerprint and the strongest newly
+/// available upgrade kind (ADR-0116, #1116).
+///
+/// Dismissing `hybrid` still allows a later notice when `hardware_ml_dsa_65` or
+/// `hardware_ml_dsa_87` becomes available.
+///
+/// Staged behind internal interfaces until cutover (#1146).
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct DismissedUpgradeNotice {
+    /// Full 64-character lowercase hex fingerprint of the working identity.
+    pub(crate) fingerprint: String,
+    /// The strongest upgrade kind whose notice was dismissed for `fingerprint`.
+    pub(crate) best_available: IdentityKindTag,
+}
+
+/// Machine-local post-quantum identity policy persisted in
+/// `data_dir/server-identity-policy.json` (ADR-0116).
+///
+/// - Never stored in a synced Config Document.
+/// - Per-tier software consent persists across identity resets and is
+///   separately revocable.
+/// - Pre-break `allow_software` fields are ignored by construction so legacy
+///   P-256 fallback consent never carries over to post-quantum identities.
+/// - Unknown future fields are preserved in `later`.
+///
+/// Staged behind internal interfaces until cutover (#1146).
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub(crate) struct PqIdentityPolicy {
+    /// Per-tier software-only consent for future key creation.
+    pub(crate) software_consent: SoftwareTierConsent,
+    /// Voluntary upgrade notices dismissed for a specific `(fingerprint, best_available)` pair.
+    pub(crate) dismissed_upgrades: Vec<DismissedUpgradeNotice>,
+    /// Unknown fields written by a newer Shaman, preserved verbatim.
+    #[serde(flatten)]
+    pub(crate) later: serde_json::Map<String, serde_json::Value>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl PqIdentityPolicy {
+    /// Where the policy for `data_dir` lives.
+    pub(crate) fn path(data_dir: &Path) -> PathBuf {
+        data_dir.join(POLICY_FILE)
+    }
+
+    /// Reads the machine-local policy from `data_dir`.
+    ///
+    /// Returns the default (no consent, no dismissals) only when the file does
+    /// not exist. Corrupt or unreadable files fail closed and are never treated
+    /// as the default.
+    pub(crate) fn read(data_dir: &Path) -> Result<Self> {
+        let path = Self::path(data_dir);
+        match fs::read(&path) {
+            Ok(bytes) => {
+                protect_current_user_file(&path)?;
+                let policy: Self = serde_json::from_slice(&bytes)
+                    .with_context(|| format!("read server identity policy {path:?}"))?;
+                policy.validate(&path)?;
+                Ok(policy)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => {
+                Err(error).with_context(|| format!("read server identity policy {path:?}"))
+            }
+        }
+    }
+
+    /// Validates persisted invariants (strict 64-hex fingerprints in dismissal entries).
+    fn validate(&self, path: &Path) -> Result<()> {
+        for dismissed in &self.dismissed_upgrades {
+            Fingerprint::from_hex(&dismissed.fingerprint).with_context(|| {
+                format!(
+                    "read server identity policy {path:?}: invalid dismissed upgrade fingerprint"
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Writes this policy atomically, owner-only, using [`replace_private_file`].
+    pub(crate) fn write(&self, data_dir: &Path) -> Result<()> {
+        self.write_with(data_dir, replace_private_file)
+    }
+
+    /// Writes this policy atomically, owner-only, using an injectable writer
+    /// (for disk failure tests).
+    pub(crate) fn write_with(
+        &self,
+        data_dir: &Path,
+        write_file: impl FnOnce(&Path, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let path = Self::path(data_dir);
+        let mut encoded =
+            serde_json::to_vec_pretty(self).context("encode server identity policy")?;
+        encoded.push(b'\n');
+        write_file(&path, &encoded)
+            .with_context(|| format!("write server identity policy {path:?}"))
+    }
+
+    /// Reads, mutates, and atomically persists this policy using `write_file`.
+    pub(crate) fn change_with(
+        data_dir: &Path,
+        write_file: impl FnOnce(&Path, &[u8]) -> Result<()>,
+        change: impl FnOnce(&mut Self),
+    ) -> Result<Self> {
+        let mut policy = Self::read(data_dir)?;
+        change(&mut policy);
+        policy.write_with(data_dir, write_file)?;
+        Ok(policy)
+    }
+
+    /// Returns whether consent is recorded for `tier`.
+    pub(crate) const fn allows_software(&self, tier: SoftwareFallbackTier) -> bool {
+        self.software_consent.is_allowed(tier)
+    }
+
+    /// Grants consent for `tier` alone.
+    pub(crate) fn grant_consent(&mut self, tier: SoftwareFallbackTier) {
+        self.software_consent.grant(tier);
+    }
+
+    /// Revokes consent for `tier` alone.
+    pub(crate) fn revoke_consent(&mut self, tier: SoftwareFallbackTier) {
+        self.software_consent.revoke(tier);
+    }
+
+    /// Returns whether the voluntary upgrade notice for `(current_fingerprint, best_available)`
+    /// has already been dismissed.
+    ///
+    /// Dismissing a weaker upgrade (such as hybrid) never suppresses a stronger
+    /// newly available upgrade (such as hardware ML-DSA-65 or ML-DSA-87).
+    pub(crate) fn is_upgrade_dismissed(
+        &self,
+        current_fingerprint: &Fingerprint,
+        best_available: IdentityKind,
+    ) -> bool {
+        let fp_hex = current_fingerprint.to_hex();
+        let target_rank = IdentityKindTag::from_kind(best_available).strength_rank();
+        self.dismissed_upgrades.iter().any(|entry| {
+            entry.fingerprint == fp_hex && entry.best_available.strength_rank() >= target_rank
+        })
+    }
+
+    /// Records dismissal of the upgrade notice for `(current_fingerprint, best_available)`.
+    pub(crate) fn dismiss_upgrade(
+        &mut self,
+        current_fingerprint: &Fingerprint,
+        best_available: IdentityKind,
+    ) {
+        let fp_hex = current_fingerprint.to_hex();
+        let tag = IdentityKindTag::from_kind(best_available);
+        if !self
+            .dismissed_upgrades
+            .iter()
+            .any(|entry| entry.fingerprint == fp_hex && entry.best_available == tag)
+        {
+            self.dismissed_upgrades.push(DismissedUpgradeNotice {
+                fingerprint: fp_hex,
+                best_available: tag,
+            });
+        }
+    }
+
+    /// Clears upgrade dismissals on identity replacement or reset while
+    /// preserving per-tier software consent.
+    pub(crate) fn clear_dismissed_upgrades(&mut self) {
+        self.dismissed_upgrades.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -213,5 +497,119 @@ mod tests {
             format!("{error:#}").starts_with("read server identity policy"),
             "{error:#}"
         );
+    }
+
+    #[test]
+    fn pq_policy_per_tier_consent_is_independent_and_owner_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut policy = PqIdentityPolicy::read(dir.path()).unwrap();
+        assert!(!policy.allows_software(SoftwareFallbackTier::System));
+        assert!(!policy.allows_software(SoftwareFallbackTier::File));
+
+        policy.grant_consent(SoftwareFallbackTier::System);
+        assert!(policy.allows_software(SoftwareFallbackTier::System));
+        assert!(
+            !policy.allows_software(SoftwareFallbackTier::File),
+            "system consent must never cascade to file"
+        );
+
+        policy.grant_consent(SoftwareFallbackTier::File);
+        assert!(policy.allows_software(SoftwareFallbackTier::System));
+        assert!(policy.allows_software(SoftwareFallbackTier::File));
+
+        policy.write(dir.path()).unwrap();
+        let path = PqIdentityPolicy::path(dir.path());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        let mut loaded = PqIdentityPolicy::read(dir.path()).unwrap();
+        assert_eq!(loaded, policy);
+
+        loaded.revoke_consent(SoftwareFallbackTier::System);
+        assert!(!loaded.allows_software(SoftwareFallbackTier::System));
+        assert!(
+            loaded.allows_software(SoftwareFallbackTier::File),
+            "revoking system consent must leave file consent intact"
+        );
+
+        loaded.revoke_consent(SoftwareFallbackTier::File);
+        assert!(!loaded.allows_software(SoftwareFallbackTier::File));
+    }
+
+    #[test]
+    fn pq_policy_ignores_pre_break_legacy_allow_software_consent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = PqIdentityPolicy::path(dir.path());
+        fs::write(
+            &path,
+            r#"{ "allow_software": "file", "dismissed_software_notice_fingerprint": "sha256:old" }"#,
+        )
+        .unwrap();
+
+        let policy = PqIdentityPolicy::read(dir.path()).unwrap();
+        assert!(!policy.allows_software(SoftwareFallbackTier::System));
+        assert!(!policy.allows_software(SoftwareFallbackTier::File));
+    }
+
+    #[test]
+    fn pq_policy_upgrade_dismissal_is_per_fingerprint_and_strongest_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let fp_a = Fingerprint::from_bytes([0x11; 32]);
+        let fp_b = Fingerprint::from_bytes([0x22; 32]);
+
+        let mut policy = PqIdentityPolicy::default();
+        policy.grant_consent(SoftwareFallbackTier::System);
+        policy.dismiss_upgrade(&fp_a, IdentityKind::HybridMlDsa65EcdsaP256Sha512);
+        policy.write(dir.path()).unwrap();
+
+        let mut loaded = PqIdentityPolicy::read(dir.path()).unwrap();
+        assert!(loaded.is_upgrade_dismissed(&fp_a, IdentityKind::HybridMlDsa65EcdsaP256Sha512));
+        assert!(
+            !loaded.is_upgrade_dismissed(&fp_a, IdentityKind::HardwareMlDsa65),
+            "dismissing hybrid must still allow a later hardware ML-DSA-65 offer"
+        );
+        assert!(
+            !loaded.is_upgrade_dismissed(&fp_a, IdentityKind::HardwareMlDsa87),
+            "dismissing hybrid must still allow a later hardware ML-DSA-87 offer"
+        );
+        assert!(
+            !loaded.is_upgrade_dismissed(&fp_b, IdentityKind::HybridMlDsa65EcdsaP256Sha512),
+            "dismissing for one fingerprint must not suppress another"
+        );
+
+        loaded.clear_dismissed_upgrades();
+        assert!(!loaded.is_upgrade_dismissed(&fp_a, IdentityKind::HybridMlDsa65EcdsaP256Sha512));
+        assert!(
+            loaded.allows_software(SoftwareFallbackTier::System),
+            "clearing dismissals on reset/replacement must preserve per-tier software consent"
+        );
+    }
+
+    #[test]
+    fn pq_policy_fails_closed_on_invalid_dismissed_fingerprint_and_preserves_later_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = PqIdentityPolicy::path(dir.path());
+        fs::write(
+            &path,
+            r#"{ "dismissed_upgrades": [{ "fingerprint": "not-64-hex", "best_available": "hardware_ml_dsa_87" }] }"#,
+        )
+        .unwrap();
+        assert!(PqIdentityPolicy::read(dir.path()).is_err());
+
+        fs::write(
+            &path,
+            r#"{ "software_consent": { "system": true }, "future_flag": "kept" }"#,
+        )
+        .unwrap();
+        let policy = PqIdentityPolicy::read(dir.path()).unwrap();
+        assert!(policy.allows_software(SoftwareFallbackTier::System));
+        assert!(!policy.allows_software(SoftwareFallbackTier::File));
+        assert_eq!(policy.later.get("future_flag"), Some(&json!("kept")));
     }
 }

@@ -6179,6 +6179,7 @@ dependencies = [
  "shaman-client-model",
  "shaman-client-runtime",
  "shaman-icons",
+ "shaman-identity",
  "shaman-macos-enclave",
  "shaman-managed-client",
  "shaman-pairing",
