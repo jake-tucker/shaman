@@ -1130,3 +1130,359 @@ fn clearing_context_fill_drops_stale_breakdown_from_previous_model() {
         "late pre-clear breakdown reply is ignored after context_fill clears"
     );
 }
+
+#[test]
+fn switching_to_unvisited_session_holds_previous_context_and_position_while_loading() {
+    let now = Rc::new(Cell::new(NOW));
+    let (mut rt, mut replies, _) = open_session(now, |snap| {
+        snap.session.agent_selection = Some(selection("claude", "claude-sonnet-4-6"));
+        snap.session.context_fill = Some(ContextFill {
+            occupied_tokens: 54_200,
+            capacity_tokens: Some(200_000),
+        });
+        snap.own_cost = Some(CostTotal {
+            cost: Cost::from_usd(0.48).unwrap(),
+            is_partial: false,
+        });
+    });
+
+    let first_req = context_breakdown_requests(&mut replies)[0];
+    hand(
+        &mut rt,
+        RuntimeEvent::ContextBreakdownRead {
+            request_id: first_req,
+            result: Ok(ContextBreakdown {
+                fill: ContextFill {
+                    occupied_tokens: 54_200,
+                    capacity_tokens: Some(200_000),
+                },
+                parts: vec![ContextPart {
+                    source: ContextSource::Messages,
+                    tokens: 54_200,
+                    items: Vec::new(),
+                }],
+                reserved_tokens: None,
+                recorded: false,
+            }),
+        },
+    );
+    settle(&mut rt);
+
+    let subagents_y_before = element(&rt, "aside-subagents").rect[1];
+    assert!(find(&rt, ASIDE_CONTEXT_BAR_SEGMENTED_KEY).is_some());
+
+    // Switch to an unvisited session without delivering its snapshot yet.
+    let next_session = fixtures::session();
+    let next_ref = SessionReference::new(Outlook::Local, next_session.id);
+    rt.update({
+        let next_ref = next_ref.clone();
+        move |window, _| window.open_session(next_ref)
+    });
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    assert!(
+        find(&rt, ASIDE_CONTEXT_KEY).is_some(),
+        "context section stays mounted while the next session's snapshot is in flight"
+    );
+    assert_eq!(
+        text_of(&rt, ASIDE_CONTEXT_FILL_KEY),
+        "27%",
+        "previous fill stays visible while loading an unvisited session"
+    );
+    assert!(
+        find(&rt, ASIDE_CONTEXT_BAR_SEGMENTED_KEY).is_some(),
+        "previous segmented bar stays visible while loading an unvisited session"
+    );
+    let subagents_y_loading = element(&rt, "aside-subagents").rect[1];
+    assert!(
+        (subagents_y_loading - subagents_y_before).abs() < 1.0,
+        "subagents section must not jump while switching sessions (before={subagents_y_before}, loading={subagents_y_loading})"
+    );
+
+    // Once the new session hydrates, Context updates in place.
+    let mut next_snap = fixtures::snapshot(&next_session, "Second session");
+    next_snap.session.agent_selection = Some(selection("codex", "gpt-5.4"));
+    next_snap.session.context_fill = Some(ContextFill {
+        occupied_tokens: 120_000,
+        capacity_tokens: Some(200_000),
+    });
+    next_snap.total_cost = Some(CostTotal {
+        cost: Cost::from_usd(0.12).unwrap(),
+        is_partial: false,
+    });
+    next_snap.own_cost = next_snap.total_cost;
+    hand(
+        &mut rt,
+        RuntimeEvent::SessionAttached {
+            reference: next_ref,
+            snapshot: Box::new(next_snap),
+        },
+    );
+    settle(&mut rt);
+
+    assert_eq!(text_of(&rt, ASIDE_CONTEXT_FILL_KEY), "60%");
+    assert_eq!(text_of(&rt, ASIDE_CONTEXT_COST_KEY), "Cost\n$0.12");
+
+    // Switching to a session that hydrates with empty telemetry hides Context once it lands.
+    let empty_session = fixtures::session();
+    let empty_ref = SessionReference::new(Outlook::Local, empty_session.id);
+    rt.update({
+        let empty_ref = empty_ref.clone();
+        move |window, _| window.open_session(empty_ref)
+    });
+    rt.frame(0.0);
+    assert!(find(&rt, ASIDE_CONTEXT_KEY).is_some());
+
+    let empty_snap = fixtures::snapshot(&empty_session, "Empty session");
+    hand(
+        &mut rt,
+        RuntimeEvent::SessionAttached {
+            reference: empty_ref,
+            snapshot: Box::new(empty_snap),
+        },
+    );
+    settle(&mut rt);
+    assert!(
+        find(&rt, ASIDE_CONTEXT_KEY).is_none(),
+        "context hides once an open session hydrates with no telemetry"
+    );
+}
+
+#[test]
+fn switching_back_to_visited_session_restores_cached_telemetry_and_breakdown_immediately() {
+    let now = Rc::new(Cell::new(NOW));
+    let (mut rt, mut replies, ref_a) = open_session(now, |snap| {
+        snap.session.agent_selection = Some(selection("claude", "claude-sonnet-4-6"));
+        snap.session.context_fill = Some(ContextFill {
+            occupied_tokens: 54_200,
+            capacity_tokens: Some(200_000),
+        });
+        snap.total_cost = Some(CostTotal {
+            cost: Cost::from_usd(0.48).unwrap(),
+            is_partial: false,
+        });
+        snap.own_cost = snap.total_cost;
+    });
+    let snap_a = rt
+        .state
+        .model
+        .open()
+        .snapshot()
+        .expect("snapshot A")
+        .clone();
+
+    let req_a = context_breakdown_requests(&mut replies)[0];
+    hand(
+        &mut rt,
+        RuntimeEvent::ContextBreakdownRead {
+            request_id: req_a,
+            result: Ok(ContextBreakdown {
+                fill: ContextFill {
+                    occupied_tokens: 54_200,
+                    capacity_tokens: Some(200_000),
+                },
+                parts: vec![
+                    ContextPart {
+                        source: ContextSource::SystemPrompt,
+                        tokens: 4_200,
+                        items: Vec::new(),
+                    },
+                    ContextPart {
+                        source: ContextSource::Messages,
+                        tokens: 50_000,
+                        items: Vec::new(),
+                    },
+                ],
+                reserved_tokens: None,
+                recorded: false,
+            }),
+        },
+    );
+    settle(&mut rt);
+
+    // Visit session B and load its breakdown.
+    let session_b = fixtures::session();
+    let ref_b = SessionReference::new(Outlook::Local, session_b.id);
+    rt.update({
+        let ref_b = ref_b.clone();
+        move |window, _| window.open_session(ref_b)
+    });
+    rt.frame(0.0);
+    let mut snap_b = fixtures::snapshot(&session_b, "Subagent B");
+    snap_b.session.agent_selection = Some(selection("claude", "claude-sonnet-4-6"));
+    snap_b.session.context_fill = Some(ContextFill {
+        occupied_tokens: 120_000,
+        capacity_tokens: Some(200_000),
+    });
+    snap_b.total_cost = Some(CostTotal {
+        cost: Cost::from_usd(0.12).unwrap(),
+        is_partial: false,
+    });
+    snap_b.own_cost = snap_b.total_cost;
+    hand(
+        &mut rt,
+        RuntimeEvent::SessionAttached {
+            reference: ref_b,
+            snapshot: Box::new(snap_b),
+        },
+    );
+    settle(&mut rt);
+    let req_b = context_breakdown_requests(&mut replies)[0];
+    hand(
+        &mut rt,
+        RuntimeEvent::ContextBreakdownRead {
+            request_id: req_b,
+            result: Ok(ContextBreakdown {
+                fill: ContextFill {
+                    occupied_tokens: 120_000,
+                    capacity_tokens: Some(200_000),
+                },
+                parts: vec![ContextPart {
+                    source: ContextSource::Messages,
+                    tokens: 120_000,
+                    items: Vec::new(),
+                }],
+                reserved_tokens: None,
+                recorded: false,
+            }),
+        },
+    );
+    settle(&mut rt);
+    assert_eq!(text_of(&rt, ASIDE_CONTEXT_FILL_KEY), "60%");
+    let subagents_y_before = element(&rt, "aside-subagents").rect[1];
+
+    // Switch back to A — before SessionAttached(A) arrives, A's cached telemetry & segmented bar appear immediately.
+    rt.update({
+        let ref_a = ref_a.clone();
+        move |window, _| window.open_session(ref_a)
+    });
+    rt.frame(0.0);
+
+    assert!(find(&rt, ASIDE_CONTEXT_KEY).is_some());
+    assert_eq!(
+        text_of(&rt, ASIDE_CONTEXT_FILL_KEY),
+        "27%",
+        "switching back to a visited session shows its cached fill on frame 0"
+    );
+    assert_eq!(text_of(&rt, ASIDE_CONTEXT_COST_KEY), "Cost\n$0.48");
+    assert!(
+        find(&rt, ASIDE_CONTEXT_BAR_SEGMENTED_KEY).is_some(),
+        "switching back to a visited session restores its cached segmented bar on frame 0"
+    );
+    let subagents_y_after = element(&rt, "aside-subagents").rect[1];
+    assert!(
+        (subagents_y_after - subagents_y_before).abs() < 1.0,
+        "subagents section does not shift when switching back to a visited session"
+    );
+
+    // When SessionAttached(A) arrives with the same stamp, no redundant breakdown read is requested.
+    hand(
+        &mut rt,
+        RuntimeEvent::SessionAttached {
+            reference: ref_a.clone(),
+            snapshot: Box::new(snap_a.clone()),
+        },
+    );
+    settle(&mut rt);
+    assert!(find(&rt, ASIDE_CONTEXT_BAR_SEGMENTED_KEY).is_some());
+    assert!(
+        context_breakdown_requests(&mut replies).is_empty(),
+        "fresh cached breakdown is reused without re-fetching"
+    );
+
+    // If A's fill moved while we were away, returning to A keeps the cached segmented bar while refreshing once.
+    let mut moved_a = snap_a;
+    moved_a.session.context_fill = Some(ContextFill {
+        occupied_tokens: 100_000,
+        capacity_tokens: Some(200_000),
+    });
+    hand(
+        &mut rt,
+        RuntimeEvent::SessionAttached {
+            reference: ref_a,
+            snapshot: Box::new(moved_a),
+        },
+    );
+    settle(&mut rt);
+    assert_eq!(text_of(&rt, ASIDE_CONTEXT_FILL_KEY), "50%");
+    assert!(find(&rt, ASIDE_CONTEXT_BAR_SEGMENTED_KEY).is_some());
+    assert_eq!(
+        context_breakdown_requests(&mut replies).len(),
+        1,
+        "stale cached breakdown triggers one background refresh"
+    );
+}
+
+#[test]
+fn landing_and_attach_error_clear_held_context_while_band_pill_and_dividers_stay_keyed() {
+    let now = Rc::new(Cell::new(NOW));
+    let (mut rt, _, _) = open_session(now, |snap| {
+        snap.session.context_fill = Some(ContextFill {
+            occupied_tokens: 54_200,
+            capacity_tokens: Some(200_000),
+        });
+    });
+
+    assert!(find(&rt, "aside-context-divider").is_some());
+    assert!(find(&rt, "aside-subagents-divider").is_some());
+    assert!(find(&rt, "aside-context-bar-solid-fill").is_some());
+
+    // With the Aside shut, switching to another session keeps the Band pill mounted while loading.
+    rt.update(|w, _| w.panes.aside.set_open(false));
+    settle(&mut rt);
+    assert!(find(&rt, BAND_CONTEXT_PILL_KEY).is_some());
+
+    let next_session = fixtures::session();
+    let next_ref = SessionReference::new(Outlook::Local, next_session.id);
+    rt.update({
+        let next_ref = next_ref.clone();
+        move |window, _| window.open_session(next_ref)
+    });
+    rt.frame(0.0);
+    assert!(
+        find(&rt, BAND_CONTEXT_PILL_KEY).is_some(),
+        "band fallback pill stays mounted while the next session is loading"
+    );
+
+    // An attach failure clears held context so stale telemetry is not shown over an error.
+    hand(
+        &mut rt,
+        RuntimeEvent::SessionAttachFailed {
+            reference: next_ref,
+            failure: shaman_client_model::session::AttachFailure::other("session not found"),
+        },
+    );
+    settle(&mut rt);
+    assert!(find(&rt, BAND_CONTEXT_PILL_KEY).is_none());
+
+    // Reopen Aside, hydrate a session with telemetry, then leave to Landing: context hides at once.
+    rt.update(|w, _| w.panes.aside.set_open(true));
+    let third = fixtures::session();
+    let third_ref = SessionReference::new(Outlook::Local, third.id);
+    let mut third_snap = fixtures::snapshot(&third, "Third");
+    third_snap.session.context_fill = Some(ContextFill {
+        occupied_tokens: 40_000,
+        capacity_tokens: Some(200_000),
+    });
+    rt.update({
+        let third_ref = third_ref.clone();
+        move |window, _| window.open_session(third_ref)
+    });
+    hand(
+        &mut rt,
+        RuntimeEvent::SessionAttached {
+            reference: third_ref,
+            snapshot: Box::new(third_snap),
+        },
+    );
+    settle(&mut rt);
+    assert!(find(&rt, ASIDE_CONTEXT_KEY).is_some());
+
+    rt.update(|w, _| w.leave_session());
+    rt.frame(0.0);
+    assert!(
+        find(&rt, ASIDE_CONTEXT_KEY).is_none(),
+        "leaving to Landing clears held context immediately"
+    );
+}

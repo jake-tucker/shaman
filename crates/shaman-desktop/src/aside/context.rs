@@ -141,6 +141,36 @@ impl BreakdownOutcome {
     }
 }
 
+/// Maximum number of recently visited sessions kept in the per-window context cache.
+const CONTEXT_CACHE_CAP: usize = 64;
+
+/// Last rendered context telemetry held across an in-flight session switch so the Aside
+/// Context section stays mounted without jumping while an unvisited session's snapshot arrives.
+#[derive(Clone, Debug)]
+struct HeldContext {
+    telemetry: SessionTelemetry,
+    summary: Option<ContextBreakdownSummary>,
+    is_subagent: bool,
+}
+
+/// Per-session cached telemetry and breakdown outcome so switching back to a previously
+/// visited session or subagent renders its own telemetry and segmented bar on frame 0.
+#[derive(Clone, Debug)]
+struct CachedSessionContext {
+    telemetry: Option<SessionTelemetry>,
+    outcome: BreakdownOutcome,
+    is_subagent: bool,
+}
+
+fn cacheable_outcome(outcome: &BreakdownOutcome) -> BreakdownOutcome {
+    match outcome {
+        BreakdownOutcome::Read { .. } | BreakdownOutcome::Unsupported => outcome.clone(),
+        BreakdownOutcome::None
+        | BreakdownOutcome::Unavailable { .. }
+        | BreakdownOutcome::Failed { .. } => BreakdownOutcome::None,
+    }
+}
+
 /// Per-window state for the Aside's Context & Cost section.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AsideContextState {
@@ -151,6 +181,8 @@ pub(crate) struct AsideContextState {
     in_flight: Option<InFlightRead>,
     pub(crate) section_h: f32,
     last_cache_line: Option<PromptCacheLine>,
+    held: Option<HeldContext>,
+    cache: Vec<(SessionReference, CachedSessionContext)>,
 }
 
 impl AsideContextState {
@@ -163,6 +195,33 @@ impl AsideContextState {
     pub(crate) fn rename_origins(&mut self, renames: &RemoteRenames) {
         if let Some(session) = &mut self.session {
             renames.apply_reference(session);
+        }
+        for (session, _) in &mut self.cache {
+            renames.apply_reference(session);
+        }
+    }
+
+    fn cached(&self, session: &SessionReference) -> Option<&CachedSessionContext> {
+        self.cache
+            .iter()
+            .rev()
+            .find(|(key, _)| key == session)
+            .map(|(_, entry)| entry)
+    }
+
+    fn cache_upsert(&mut self, session: SessionReference, entry: CachedSessionContext) {
+        if let Some(pos) = self.cache.iter().position(|(key, _)| *key == session) {
+            self.cache.remove(pos);
+        }
+        self.cache.push((session, entry));
+        if self.cache.len() > CONTEXT_CACHE_CAP {
+            self.cache.remove(0);
+        }
+    }
+
+    fn cache_update_outcome(&mut self, session: &SessionReference, outcome: &BreakdownOutcome) {
+        if let Some((_, entry)) = self.cache.iter_mut().rev().find(|(key, _)| key == session) {
+            entry.outcome = cacheable_outcome(outcome);
         }
     }
 
@@ -188,13 +247,44 @@ impl AsideContextState {
     }
 
     fn reset_for_session(&mut self, session: Option<SessionReference>) {
+        if let Some(prev) = self.session.clone() {
+            let outcome = self.outcome.clone();
+            self.cache_update_outcome(&prev, &outcome);
+        }
         self.session = session;
         self.detail_open = false;
         self.expanded_source = None;
-        self.outcome = BreakdownOutcome::None;
         self.in_flight = None;
-        self.section_h = 0.0;
         self.last_cache_line = None;
+        match self.session.clone() {
+            None => {
+                self.outcome = BreakdownOutcome::None;
+                self.clear_held();
+            }
+            Some(next) => {
+                if let Some(cached) = self.cached(&next).cloned() {
+                    self.outcome = cached.outcome;
+                    if let Some(telemetry) = cached.telemetry {
+                        self.held = Some(HeldContext {
+                            telemetry,
+                            summary: self.outcome.summary().cloned(),
+                            is_subagent: cached.is_subagent,
+                        });
+                    } else {
+                        self.clear_held();
+                    }
+                } else {
+                    self.outcome = BreakdownOutcome::None;
+                }
+            }
+        }
+    }
+
+    fn clear_held(&mut self) -> bool {
+        let had = self.held.take().is_some();
+        let had_h = self.section_h != 0.0;
+        self.section_h = 0.0;
+        had || had_h
     }
 
     pub(crate) fn expects(&self, request_id: Uuid) -> bool {
@@ -228,6 +318,13 @@ impl AsideContextState {
                 BreakdownOutcome::Failed { message, stamp }
             }
         };
+        if let Some(held) = &mut self.held {
+            held.summary = self.outcome.summary().cloned();
+        }
+        if let Some(session) = self.session.clone() {
+            let outcome = self.outcome.clone();
+            self.cache_update_outcome(&session, &outcome);
+        }
         true
     }
 }
@@ -282,10 +379,14 @@ impl Window {
     /// refresh while preserving any last read breakdown so neither the bar nor Details snaps.
     pub(crate) fn sync_aside_context(&mut self) -> bool {
         let mut changed = false;
-        let open_ref = self.model.open().reference().cloned();
-        if open_ref != self.aside_state.context.session {
-            self.aside_state.context.reset_for_session(open_ref);
+        let open_route = self.model.open().route().cloned();
+        if open_route != self.aside_state.context.session {
+            self.aside_state.context.reset_for_session(open_route);
             changed = true;
+        }
+        if self.model.open().opening_error().is_some() || self.model.open_session_is_unreachable() {
+            changed |= self.aside_state.context.clear_held();
+            return changed;
         }
         let Some(snapshot) = self.model.open().snapshot() else {
             return changed;
@@ -324,6 +425,31 @@ impl Window {
         {
             self.aside_state.context.outcome = BreakdownOutcome::None;
             changed = true;
+        }
+
+        let telemetry = SessionTelemetry::of(snapshot, self.session_clock.now());
+        let is_subagent = snapshot.session.is_subagent();
+        let cached_telemetry = if telemetry.is_empty() {
+            changed |= self.aside_state.context.clear_held();
+            None
+        } else {
+            self.aside_state.context.held = Some(HeldContext {
+                telemetry: telemetry.clone(),
+                summary: self.aside_state.context.outcome.summary().cloned(),
+                is_subagent,
+            });
+            Some(telemetry)
+        };
+        if let Some(route) = self.aside_state.context.session.clone() {
+            let outcome = cacheable_outcome(&self.aside_state.context.outcome);
+            self.aside_state.context.cache_upsert(
+                route,
+                CachedSessionContext {
+                    telemetry: cached_telemetry,
+                    outcome,
+                    is_subagent,
+                },
+            );
         }
 
         if !self.aside_context_wants_breakdown(snapshot) {
@@ -387,27 +513,77 @@ pub(crate) fn poll_cache_tick(window: &mut Window, tx: &mut Tx) -> bool {
     changed
 }
 
-/// Reads the open Session's snapshot and non-empty telemetry when ready to draw.
-fn open_telemetry(window: &Window) -> Option<(&SessionSnapshot, SessionTelemetry)> {
-    let snapshot = window.model.open().snapshot()?;
-    if window.model.open().opening_error().is_some() {
+struct ResolvedContext<'a> {
+    telemetry: SessionTelemetry,
+    display_summary: Option<&'a ContextBreakdownSummary>,
+    summary_is_fresh: bool,
+    is_subagent: bool,
+    is_live: bool,
+}
+
+/// Resolves the telemetry and breakdown to draw for the current open route:
+/// - Live snapshot telemetry when hydrated and non-empty.
+/// - Held telemetry from the previous session while an unvisited session's snapshot is in flight.
+/// - `None` on the Landing, on opening error / unreachable remote, or once hydrated with no telemetry.
+fn resolved_context(window: &Window) -> Option<ResolvedContext<'_>> {
+    let route = window.model.open().route()?;
+    if window.model.open().opening_error().is_some() || window.model.open_session_is_unreachable() {
         return None;
     }
-    let telemetry = SessionTelemetry::of(snapshot, window.session_clock.now());
-    (!telemetry.is_empty()).then_some((snapshot, telemetry))
+    let state = &window.aside_state.context;
+    if let Some(snapshot) = window.model.open().snapshot() {
+        let telemetry = SessionTelemetry::of(snapshot, window.session_clock.now());
+        if telemetry.is_empty() {
+            return None;
+        }
+        let outcome = if state.session.as_ref() == Some(route) {
+            Some(&state.outcome)
+        } else {
+            state.cached(route).map(|cached| &cached.outcome)
+        };
+        let current = BreakdownStamp::of(snapshot);
+        let display_summary = outcome.and_then(BreakdownOutcome::summary);
+        let summary_is_fresh = outcome.is_some_and(|outcome| outcome.is_fresh_summary(current));
+        return Some(ResolvedContext {
+            telemetry,
+            display_summary,
+            summary_is_fresh,
+            is_subagent: snapshot.session.is_subagent(),
+            is_live: true,
+        });
+    }
+    if let Some(cached) = state.cached(route) {
+        let telemetry = cached.telemetry.as_ref()?.clone();
+        return Some(ResolvedContext {
+            telemetry,
+            display_summary: cached.outcome.summary(),
+            summary_is_fresh: false,
+            is_subagent: cached.is_subagent,
+            is_live: false,
+        });
+    }
+    let held = state.held.as_ref()?;
+    Some(ResolvedContext {
+        telemetry: held.telemetry.clone(),
+        display_summary: held.summary.as_ref(),
+        summary_is_fresh: false,
+        is_subagent: held.is_subagent,
+        is_live: false,
+    })
 }
 
 /// Draws the Aside's top Context & Cost section (B1 flat layout), or `None` when no open Session
 /// carries context, cost, or prompt-cache telemetry yet.
 pub(crate) fn view(window: &Window, kit: &Kit) -> Option<El> {
-    let (snapshot, telemetry) = open_telemetry(window)?;
+    let resolved = resolved_context(window)?;
+    let telemetry = resolved.telemetry;
 
     let c = &kit.c;
     let state = &window.aside_state.context;
-    let expanded = state.detail_open;
-    let current = BreakdownStamp::of(snapshot);
-    let display_summary = state.outcome.summary();
-    let summary_is_fresh = state.outcome.is_fresh_summary(current);
+    let same_session = state.session.as_ref() == window.model.open().route();
+    let expanded = resolved.is_live && same_session && state.detail_open;
+    let display_summary = resolved.display_summary;
+    let summary_is_fresh = resolved.summary_is_fresh;
 
     // Header: `Context 27%` on the left (matching `Subagents 2` / `Changes 1`), `Details ▾` on the right.
     let mut title_row = row().gap(5.0).center_y().child(
@@ -508,7 +684,7 @@ pub(crate) fn view(window: &Window, kit: &Kit) -> Option<El> {
             &telemetry,
             display_summary,
             summary_is_fresh,
-            snapshot.session.is_subagent(),
+            resolved.is_subagent,
             kit,
         ));
     }
@@ -535,7 +711,7 @@ pub(crate) fn band_fallback_pill(window: &Window, kit: &Kit) -> Option<El> {
     if window.panes.aside.is_open() {
         return None;
     }
-    let (_, telemetry) = open_telemetry(window)?;
+    let telemetry = resolved_context(window)?.telemetry;
 
     let c = &kit.c;
     let mut pill = row()
@@ -1036,9 +1212,14 @@ fn context_bar(
         && !summary.parts.is_empty()
     {
         track = track.key(ASIDE_CONTEXT_BAR_SEGMENTED_KEY);
-        for part in &summary.parts {
+        for (idx, part) in summary.parts.iter().enumerate() {
+            let duplicate = summary.parts[..idx]
+                .iter()
+                .any(|prev| prev.source == part.source);
+            let seg_key = segment_bar_key(&part.source, duplicate.then_some(idx));
             track = track.child(
-                el().grow(part.raw_tokens as f32)
+                el().key(seg_key)
+                    .grow(part.raw_tokens as f32)
                     .min_w(2.0)
                     .h(height)
                     .fill(source_color(&part.source, kit)),
@@ -1046,14 +1227,20 @@ fn context_bar(
         }
         if let Some(reserved) = summary.reserved_tokens.filter(|r| *r > 0) {
             track = track.child(
-                el().grow(reserved as f32)
+                el().key("aside-context-bar-seg-reserved")
+                    .grow(reserved as f32)
                     .min_w(2.0)
                     .h(height)
                     .fill(c.border_base),
             );
         }
         if let Some(free) = summary.free_tokens.filter(|f| *f > 0) {
-            track = track.child(el().grow(free as f32).min_w(0.0).h(height));
+            track = track.child(
+                el().key("aside-context-bar-seg-free")
+                    .grow(free as f32)
+                    .min_w(0.0)
+                    .h(height),
+            );
         }
     } else {
         track = track.key(ASIDE_CONTEXT_BAR_SOLID_KEY);
@@ -1062,14 +1249,37 @@ fn context_bar(
             .max(if fill.occupied_tokens > 0 { 0.02 } else { 0.0 });
         let rem = (1.0 - frac).max(0.0);
         if frac > 0.0 {
-            track = track.child(el().grow(frac).h(height).fill(fill_tone(fill, kit)));
+            track = track.child(
+                el().key("aside-context-bar-solid-fill")
+                    .grow(frac)
+                    .h(height)
+                    .fill(fill_tone(fill, kit)),
+            );
         }
         if rem > 0.001 {
-            track = track.child(el().grow(rem).h(height));
+            track = track.child(el().key("aside-context-bar-solid-free").grow(rem).h(height));
         }
     }
 
     Some(track.a11y_hidden())
+}
+
+fn segment_bar_key(source: &ContextSource, duplicate_idx: Option<usize>) -> String {
+    let base = match source {
+        ContextSource::Messages => "messages".to_owned(),
+        ContextSource::Instructions => "instructions".to_owned(),
+        ContextSource::Skills => "skills".to_owned(),
+        ContextSource::McpTools => "mcp-tools".to_owned(),
+        ContextSource::SystemTools => "system-tools".to_owned(),
+        ContextSource::Agents => "agents".to_owned(),
+        ContextSource::SystemPrompt => "system-prompt".to_owned(),
+        ContextSource::Other { label } => format!("other-{label}"),
+        ContextSource::Unknown => "unknown".to_owned(),
+    };
+    match duplicate_idx {
+        Some(idx) => format!("aside-context-bar-seg-{base}-{idx}"),
+        None => format!("aside-context-bar-seg-{base}"),
+    }
 }
 
 fn mini_fill_bar(width: f32, height: f32, fill: &ContextFillReading, kit: &Kit) -> El {

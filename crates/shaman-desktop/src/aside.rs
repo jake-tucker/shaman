@@ -355,7 +355,8 @@ pub(crate) fn view(window: &Window, kit: &Kit) -> El {
         .on_key(|_: &mut Window, _, _| false);
     if let Some(context_el) = context_el {
         container = container.child(context_el).child(
-            el().w_full()
+            el().key("aside-context-divider")
+                .w_full()
                 .h(ASIDE_RULE_H)
                 .fill(kit.c.border_muted)
                 .a11y_hidden(),
@@ -364,7 +365,8 @@ pub(crate) fn view(window: &Window, kit: &Kit) -> El {
     container = container
         .child(subagents_el)
         .child(
-            el().w_full()
+            el().key("aside-subagents-divider")
+                .w_full()
                 .h(ASIDE_RULE_H)
                 .fill(kit.c.border_muted)
                 .a11y_hidden(),
