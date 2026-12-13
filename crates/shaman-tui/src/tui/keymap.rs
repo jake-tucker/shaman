@@ -715,6 +715,9 @@ pub(super) fn command_for_serve_overlay_event(
     };
     let command = match mode {
         ServeInputMode::QrCode => match pressed {
+            (KeyCode::Char('c'), KeyModifiers::NONE | KeyModifiers::CONTROL) => {
+                Some(SemanticCommandId::ServeCopyInvite)
+            }
             (KeyCode::Esc | KeyCode::Char('q'), KeyModifiers::NONE) => {
                 Some(SemanticCommandId::ServeHideQrCode)
             }

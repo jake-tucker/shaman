@@ -866,3 +866,93 @@ async fn an_invite_from_a_newer_shaman_says_to_update_the_app_read_or_confirmed(
     phone.shutdown();
     server.shutdown().await;
 }
+
+/// Staged v2 scan/paste/preview through `ThinClient::read_invite_v2` and
+/// `ThinClient::pairing_prompt_v2`: recognizes all three synthetic fixtures,
+/// reads full 64-hex pins and ways, distinguishes v1 ("update the other
+/// machine") from future/unknown-only-ways ("update the app") and malformed,
+/// and removes stale `--qr` scanner hints.
+#[test]
+fn v2_scan_and_paste_read_synthetic_fixtures_and_distinguish_v1_from_future() {
+    const LAN_RELAY: &str = "shaman-v2-TTLFK3N4MCTRBU3YUMAR2AOX5UKXS4CXIK6ODXE5VKWHTX7AA2YFUBFPWBZ5DMKU6RDSP4WOZJ3NOTTH5MMUBOVQTXMVBCAG52SGJGASN5TGM2LDMUWXO33SNNZXIYLUNFXW4AIGYCUACFA6MEBRC4TFNRQXSLTFPBQW24DMMUXGG33N";
+    const LAN_ONLY: &str = "shaman-v2-TTLFK3N4MCTRBU3YUMAR2AOX5UKXS4CXIK6ODXE5VKWHTX7AA2YFUBFPWBZ5DMKU6RDSP4WOZJ3NOTTH5MMUBOVQTXMVBCAG52SGJGAEMRSXG2YBA3AKQAIUDZQQ";
+    const MULTI: &str = "shaman-v2-TTLFK3N4MCTRBU3YUMAR2AOX5UKXS4CXIK6ODXE5VKWHTX7AA2YFUBFPWBZ5DMKU6RDSP4WOZJ3NOTTH5MMUBOVQTXMVBCAG52SGJGASN5TGM2LDMUWXO33SNNZXIYLUNFXW4AIGYCUACFA6MEAQMZDFMZTR4YIBAYFAAAAIDZQQEEX5PIIVZIPAAAAAAAAAAAJDIVTYDZQQGELSMVWGC6JOMV4GC3LQNRSS4Y3PNU";
+    const UNKNOWN_ONLY_V2: &str = "shaman-v2-GMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZUIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRALMZ2XI5LSMUWW63TMPEDAGAICAPEAO4LVNFRS25RS";
+
+    let phone = Phone::new();
+
+    // Prompt for post-cutover drops `--qr` while naming `/serve` and `shaman serve invite`.
+    let prompt_v2 = phone.core.pairing_prompt_v2();
+    assert!(prompt_v2.contains("/serve"), "{prompt_v2}");
+    assert!(prompt_v2.contains("shaman serve invite"), "{prompt_v2}");
+    assert!(!prompt_v2.contains("--qr"), "{prompt_v2}");
+
+    // All three synthetic fixtures are recognized by `is_invite` and decoded by `read_invite_v2`.
+    let expected_pin = shaman_pairing::invite_v2::parse_invite_v2(LAN_RELAY)
+        .unwrap()
+        .serving_pin
+        .to_hex();
+    assert_eq!(expected_pin.len(), 64);
+
+    for (fixture, expected_host, expected_way_count) in [
+        (LAN_RELAY, "office-workstation", 2),
+        (LAN_ONLY, "desk", 1),
+        (MULTI, "office-workstation", 5),
+    ] {
+        assert!(phone.core.is_invite(fixture.to_owned()), "{fixture}");
+        let read = readable(phone.core.read_invite_v2(format!("  {fixture}\n")));
+        assert_eq!(read.hostname, expected_host);
+        assert_eq!(read.remote_name, expected_host);
+        assert_eq!(read.fingerprint, expected_pin);
+        assert_eq!(read.ways.len(), expected_way_count);
+    }
+
+    // v1 invites stop the scanner and instruct updating the other machine.
+    assert!(phone.core.is_invite("shaman-v1-eyJ3IjpbXX0".to_owned()));
+    assert_eq!(
+        phone
+            .core
+            .read_invite_v2("shaman-v1-eyJ3IjpbXX0".to_owned()),
+        InviteReading::Unreadable {
+            message: "Update Shaman on the other machine and create a new invite.".to_owned(),
+        }
+    );
+
+    // Future prefixes and unknown-only-ways v2 invites instruct updating this app.
+    let update_app =
+        "That invite is from a newer Shaman than this app can pair with; update the app";
+    for future in ["shaman-v3-AAAA", UNKNOWN_ONLY_V2] {
+        assert!(phone.core.is_invite(future.to_owned()), "{future}");
+        assert_eq!(
+            phone.core.read_invite_v2(future.to_owned()),
+            InviteReading::Unreadable {
+                message: update_app.to_owned(),
+            }
+        );
+    }
+
+    // Malformed and oversize invites are never rewritten as update messages.
+    for (bad, expected) in [
+        ("shaman-v2-INVALID!", "Invite payload is malformed"),
+        (
+            "hello",
+            "Invite must start with `shaman-`; was all of it copied?",
+        ),
+    ] {
+        assert_eq!(
+            phone.core.read_invite_v2(bad.to_owned()),
+            InviteReading::Unreadable {
+                message: expected.to_owned(),
+            }
+        );
+    }
+    let InviteReading::Unreadable { message } = phone
+        .core
+        .read_invite_v2(format!("shaman-v2-{}", "A".repeat(40_000)))
+    else {
+        panic!("oversize invite must fail");
+    };
+    assert!(message.contains("32 KiB"), "{message}");
+
+    phone.shutdown();
+}

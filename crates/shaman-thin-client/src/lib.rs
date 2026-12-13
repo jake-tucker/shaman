@@ -511,6 +511,12 @@ impl ThinClient {
         pairing::PROMPT.to_owned()
     }
 
+    /// What the screen where pairing begins says once CLI `--qr` is removed at
+    /// cutover (#1146, ADR-0118).
+    pub fn pairing_prompt_v2(&self) -> String {
+        pairing::PROMPT_V2.to_owned()
+    }
+
     /// What the scanner's screen and the offer to scan say, of which the app
     /// shows whichever the camera calls for.
     pub fn scan_words(&self) -> ScanWords {
@@ -528,6 +534,13 @@ impl ThinClient {
     /// Reads `invite` for the confirmation screen, dialling nothing.
     pub fn read_invite(&self, invite: String) -> InviteReading {
         pairing::read(&self.inner, &invite)
+    }
+
+    /// Reads a version 2 `invite` for the confirmation screen, dialling
+    /// nothing, preserving older-machine vs update-app vs malformed guidance
+    /// (ADR-0118, staged for cutover #1146).
+    pub fn read_invite_v2(&self, invite: String) -> InviteReading {
+        pairing::read_invite_v2(&self.inner, &invite)
     }
 }
 

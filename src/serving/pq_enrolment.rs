@@ -34,7 +34,10 @@ use shaman_identity::{
 use shaman_pairing::{
     Behind, ByteStream, EnrollmentPhase, EnrollmentResponse, MULTIPLEXED, PAIRING_WITHDRAWAL_PATH,
     PairingFailure, PairingHealth, PairingProtocol,
-    invite_v2::{InviteToken, InviteV2, encode_invite_v2},
+    invite_v2::{
+        InviteDecodeError, InviteErrorKind, InviteToken, InviteV2, encode_invite_v2,
+        parse_user_invite_v2,
+    },
     pq::{
         AuthenticatedPeerConnection, ClientEligibility, ENROLL_PATH, EnrollmentRequestV2,
         PqClientVerifier, PqRemoteStore, pq_server_config,
@@ -48,7 +51,9 @@ use super::{
     ArrivedFrom, ConnectionRevocation, RevocableConnections, RevocableTlsStream, failure_response,
     peer_name,
 };
-use crate::protocol::{InviteText, PeerGrant, SessionErrorCode, SessionTimestamp, Way};
+use crate::protocol::{
+    InvitePreview, InviteText, PeerGrant, SessionErrorCode, SessionTimestamp, Way,
+};
 
 /// Default lifetime of an ordinary v2 Invite (10 minutes).
 pub(crate) const DEFAULT_INVITE_TTL: Duration = Duration::from_secs(10 * 60);
@@ -436,6 +441,20 @@ impl PqServingCore {
     }
 
     /// Discards every outstanding Invite.
+    /// Decodes and previews a user-supplied version 2 Invite without dialling
+    /// any way, computing `reaches_here` against enrolled full-pin peers and
+    /// preserving v1 vs future vs malformed error wording (ADR-0118, staged for
+    /// cutover #1146).
+    #[allow(dead_code)]
+    pub(crate) fn preview_invite_v2(
+        &self,
+        invite: &str,
+    ) -> std::result::Result<InvitePreview, PairingFailure> {
+        let parsed = parse_user_invite_v2(invite).map_err(invite_decode_error_to_failure)?;
+        let reaches_here = self.peer_by_pin(&parsed.serving_pin).is_some();
+        Ok(parsed.preview(reaches_here))
+    }
+
     pub(crate) fn discard_invites(&self) {
         self.invites
             .lock()
@@ -889,6 +908,19 @@ async fn pq_withdraw_handler(
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(failure) => failure_response(failure),
     }
+}
+
+/// Maps a version 2 Invite decode error into a [`PairingFailure`], preserving
+/// the exact old-machine vs local-update vs malformed message.
+#[allow(dead_code)]
+pub(crate) fn invite_decode_error_to_failure(error: InviteDecodeError) -> PairingFailure {
+    let code = match error.kind() {
+        InviteErrorKind::OlderVersion | InviteErrorKind::NewerVersion => {
+            SessionErrorCode::UnsupportedInviteVersion
+        }
+        InviteErrorKind::Malformed => SessionErrorCode::InvalidInvite,
+    };
+    PairingFailure::new(code, error.message())
 }
 
 #[cfg(test)]
@@ -2080,5 +2112,93 @@ mod tests {
         assert!(matches!(err, PqDialError::Transport(_)));
         assert!(err.auth_failure().is_none());
         budget_task.abort();
+    }
+
+    #[test]
+    fn preview_invite_v2_exposes_full_pin_sanitised_host_reaches_here_and_version_errors() {
+        use shaman_pairing::invite_v2::{
+            NEWER_INVITE_VERSION_MESSAGE, NEWER_INVITE_WAYS_MESSAGE, OLD_INVITE_MESSAGE,
+        };
+
+        let server_signer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [1; 32]);
+        let peer_signer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [2; 32]);
+        let server_core = PqServingCore::new(
+            server_signer.clone(),
+            "office-workstation",
+            PairingProtocol::CURRENT,
+        );
+        let peer_core = PqServingCore::new(peer_signer, "laptop", PairingProtocol::CURRENT);
+
+        // Issue an ordinary full invite independently of interactive pairing.
+        let ways = vec![
+            Way::Direct("192.168.1.20:7777".parse().unwrap()),
+            Way::Relay("https://relay.example.com".to_owned()),
+        ];
+        let (_invite, encoded) = ok_or_panic(server_core.issue_invite(
+            ways.clone(),
+            PeerGrantPreset::Operate.grant(),
+            DEFAULT_INVITE_TTL,
+        ));
+
+        // Surrounding whitespace is trimmed on user input; full 64-hex pin and
+        // ways come back verbatim before any peer is enrolled.
+        let preview = ok_or_panic(peer_core.preview_invite_v2(&format!("  {}\n", encoded.0)));
+        assert_eq!(preview.hostname, "office-workstation");
+        assert_eq!(preview.fingerprint, server_signer.fingerprint().to_hex());
+        assert_eq!(preview.fingerprint.len(), 64);
+        assert_eq!(preview.ways, ways);
+        assert!(!preview.reaches_here);
+
+        // Once the serving server's full pin is enrolled as a peer on `peer_core`,
+        // `reaches_here` reflects it.
+        let now = SessionTimestamp::now();
+        peer_core.peers.write().unwrap().push(PqStoredPeer {
+            fingerprint: server_signer.fingerprint(),
+            canonical_identity: server_signer.identity().as_bytes().to_vec(),
+            strategy: server_signer.identity().strategy(),
+            algorithm: server_signer.identity().algorithm(),
+            name: "office-workstation".to_owned(),
+            offer: None,
+            arrived_via_wsl: false,
+            grant: PeerGrantPreset::Operate.grant(),
+            paired_at: now,
+            last_seen_at: now,
+            grant_edits: 0,
+        });
+        let preview_again = ok_or_panic(peer_core.preview_invite_v2(&encoded.0));
+        assert!(preview_again.reaches_here);
+
+        // Old v1 invite asks to update the other machine.
+        let old = peer_core
+            .preview_invite_v2("shaman-v1-eyJ3IjpbXX0")
+            .expect_err("v1 invite must fail");
+        assert_eq!(old.code, SessionErrorCode::UnsupportedInviteVersion);
+        assert_eq!(old.message, OLD_INVITE_MESSAGE);
+
+        // Future version asks to update here.
+        let newer = peer_core
+            .preview_invite_v2("shaman-v3-AAAA")
+            .expect_err("v3 invite must fail");
+        assert_eq!(newer.code, SessionErrorCode::UnsupportedInviteVersion);
+        assert_eq!(newer.message, NEWER_INVITE_VERSION_MESSAGE);
+
+        // Unknown-only ways also ask to update here.
+        let unknown_only = "shaman-v2-GMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZUIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRALMZ2XI5LSMUWW63TMPEDAGAICAPEAO4LVNFRS25RS";
+        let unknown_err = peer_core
+            .preview_invite_v2(unknown_only)
+            .expect_err("unknown-only-ways v2 invite must fail");
+        assert_eq!(unknown_err.code, SessionErrorCode::UnsupportedInviteVersion);
+        assert_eq!(unknown_err.message, NEWER_INVITE_WAYS_MESSAGE);
+
+        // Malformed and oversize invites map to InvalidInvite.
+        let malformed = peer_core
+            .preview_invite_v2("shaman-v2-INVALID!")
+            .expect_err("malformed invite must fail");
+        assert_eq!(malformed.code, SessionErrorCode::InvalidInvite);
+        let oversize = peer_core
+            .preview_invite_v2(&format!("shaman-v2-{}", "A".repeat(40_000)))
+            .expect_err("oversize invite must fail");
+        assert_eq!(oversize.code, SessionErrorCode::InvalidInvite);
+        assert!(oversize.message.contains("32 KiB"), "{}", oversize.message);
     }
 }

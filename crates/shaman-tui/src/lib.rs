@@ -6,7 +6,7 @@ mod terminal;
 mod theme;
 mod tui;
 
-pub use invite_qr::InviteQrCode;
+pub use invite_qr::{InviteQrCode, QrCell};
 use shaman_client::relay_said;
 use shaman_managed_client as managed_client;
 use shaman_protocol as protocol;

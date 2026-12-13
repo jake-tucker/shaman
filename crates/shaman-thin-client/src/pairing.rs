@@ -137,6 +137,12 @@ impl ScanWords {
 pub(crate) const PROMPT: &str = "On the server, run /serve in Shaman and press q, or run `shaman serve invite --qr`, \
                                  then scan the code it draws or paste the invite here.";
 
+/// What the screen where pairing begins says once CLI `--qr` is removed at
+/// cutover (#1146, ADR-0118).
+pub(crate) const PROMPT_V2: &str = "On the server, run /serve in Shaman and press q to show a QR code, \
+                                    or run `shaman serve invite` to copy the invite, then scan the code or \
+                                    paste the invite here.";
+
 /// Reads `text` as an Invite for the confirmation screen, dialling nothing.
 pub(crate) fn read(inner: &Inner, text: &str) -> InviteReading {
     let invite = match shaman_pairing::parse_invite(text.trim()) {
@@ -448,7 +454,6 @@ pub(crate) fn unread_v2(error: &shaman_pairing::invite_v2::InviteDecodeError) ->
 /// Reads `text` as a version 2 Invite for the phone confirmation screen
 /// without dialling anything. Staged behind internal interfaces until cutover
 /// (#1146).
-#[allow(dead_code)]
 pub(crate) fn read_v2(inner: &Inner, text: &str) -> InviteReadingV2 {
     let invite = match shaman_pairing::invite_v2::parse_user_invite_v2(text) {
         Ok(invite) => invite,
@@ -470,6 +475,16 @@ pub(crate) fn read_v2(inner: &Inner, text: &str) -> InviteReadingV2 {
         shaman_pairing::invite_v2::shown_invite_hostname(&invite.hostname, &invite.serving_pin);
     InviteReadingV2::Readable {
         invite: build_read_invite(inner, fingerprint, hostname, &invite.ways, held),
+    }
+}
+
+/// Reads `text` as a version 2 Invite into the confirmation screen's
+/// [`InviteReading`], preserving distinct older-machine vs update-app vs
+/// malformed messages (ADR-0118, staged for cutover #1146).
+pub(crate) fn read_invite_v2(inner: &Inner, text: &str) -> InviteReading {
+    match read_v2(inner, text) {
+        InviteReadingV2::Readable { invite } => InviteReading::Readable { invite },
+        InviteReadingV2::Unreadable { message, .. } => InviteReading::Unreadable { message },
     }
 }
 
