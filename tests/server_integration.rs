@@ -176,7 +176,7 @@ impl rustls::client::danger::ServerCertVerifier for CaptureServerCertificate {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        shaman_tls::testing::ring_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -193,7 +193,7 @@ async fn dial_with_unknown_certificate(
         certificate: captured.clone(),
     };
     let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
+        shaman_tls::testing::ring_provider(),
     ))
     .with_safe_default_protocol_versions()
     .expect("choose test TLS protocol versions")
@@ -250,7 +250,7 @@ async fn tls12_handshake_succeeds(address: std::net::SocketAddr) -> bool {
     let rcgen::CertifiedKey { cert, signing_key } =
         rcgen::generate_simple_self_signed(vec!["tls12-test-client".to_owned()]).unwrap();
     let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
+        shaman_tls::testing::ring_provider(),
     ))
     .with_protocol_versions(&[&rustls::version::TLS12])
     .unwrap()
@@ -301,7 +301,7 @@ async fn open_paired_connection(
         .self_signed(&signing_key)
         .unwrap();
     let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
+        shaman_tls::testing::ring_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()
@@ -428,7 +428,7 @@ async fn open_invited_enrollment_connection(
         .push(rcgen::DnType::CommonName, format!("shaman-invite-{token}"));
     let certificate = certificate_params.self_signed(&signing_key).unwrap();
     let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
+        shaman_tls::testing::ring_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()
@@ -4888,7 +4888,7 @@ impl Tls12OnlyServer {
                 .expect("generate the TLS 1.2 Server's identity");
         let shown = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let tls = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
+            shaman_tls::testing::ring_provider(),
         ))
         .with_protocol_versions(&[&rustls::version::TLS12])
         .expect("speak TLS 1.2 alone")
@@ -4999,7 +4999,7 @@ impl rustls::server::danger::ClientCertVerifier for CaptureClientCertificates {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        shaman_tls::testing::ring_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }

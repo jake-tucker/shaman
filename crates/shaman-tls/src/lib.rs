@@ -5,23 +5,115 @@
 use std::sync::Arc;
 
 use rustls::{
-    SupportedCipherSuite,
-    crypto::{CryptoProvider, SupportedKxGroup, ring},
+    Error, SignatureScheme, SupportedCipherSuite,
+    crypto::{
+        CryptoProvider, KeyProvider, SecureRandom, SupportedKxGroup, WebPkiSupportedAlgorithms,
+        ring,
+    },
+    pki_types::PrivateKeyDer,
+    sign::SigningKey,
 };
+use webpki::ring as webpki_algs;
+use zeroize::Zeroizing;
 
 mod kx;
 
 use kx::X25519MLKEM768;
 
+/// Signature verification algorithms backed by `ring`, explicitly assembled so
+/// `shaman-tls` does not call the deprecated `rustls::crypto::ring::default_provider()`.
+const RING_SIG_ALGS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
+    all: &[
+        webpki_algs::ECDSA_P256_SHA256,
+        webpki_algs::ECDSA_P256_SHA384,
+        webpki_algs::ECDSA_P384_SHA256,
+        webpki_algs::ECDSA_P384_SHA384,
+        webpki_algs::ED25519,
+        webpki_algs::RSA_PSS_2048_8192_SHA256_LEGACY_KEY,
+        webpki_algs::RSA_PSS_2048_8192_SHA384_LEGACY_KEY,
+        webpki_algs::RSA_PSS_2048_8192_SHA512_LEGACY_KEY,
+        webpki_algs::RSA_PKCS1_2048_8192_SHA256,
+        webpki_algs::RSA_PKCS1_2048_8192_SHA384,
+        webpki_algs::RSA_PKCS1_2048_8192_SHA512,
+        webpki_algs::RSA_PKCS1_2048_8192_SHA256_ABSENT_PARAMS,
+        webpki_algs::RSA_PKCS1_2048_8192_SHA384_ABSENT_PARAMS,
+        webpki_algs::RSA_PKCS1_2048_8192_SHA512_ABSENT_PARAMS,
+    ],
+    mapping: &[
+        (
+            SignatureScheme::ECDSA_NISTP384_SHA384,
+            &[
+                webpki_algs::ECDSA_P384_SHA384,
+                webpki_algs::ECDSA_P256_SHA384,
+            ],
+        ),
+        (
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+            &[
+                webpki_algs::ECDSA_P256_SHA256,
+                webpki_algs::ECDSA_P384_SHA256,
+            ],
+        ),
+        (SignatureScheme::ED25519, &[webpki_algs::ED25519]),
+        (
+            SignatureScheme::RSA_PSS_SHA512,
+            &[webpki_algs::RSA_PSS_2048_8192_SHA512_LEGACY_KEY],
+        ),
+        (
+            SignatureScheme::RSA_PSS_SHA384,
+            &[webpki_algs::RSA_PSS_2048_8192_SHA384_LEGACY_KEY],
+        ),
+        (
+            SignatureScheme::RSA_PSS_SHA256,
+            &[webpki_algs::RSA_PSS_2048_8192_SHA256_LEGACY_KEY],
+        ),
+        (
+            SignatureScheme::RSA_PKCS1_SHA512,
+            &[webpki_algs::RSA_PKCS1_2048_8192_SHA512],
+        ),
+        (
+            SignatureScheme::RSA_PKCS1_SHA384,
+            &[webpki_algs::RSA_PKCS1_2048_8192_SHA384],
+        ),
+        (
+            SignatureScheme::RSA_PKCS1_SHA256,
+            &[webpki_algs::RSA_PKCS1_2048_8192_SHA256],
+        ),
+    ],
+};
+
+#[derive(Debug)]
+struct RingBackend;
+
+impl SecureRandom for RingBackend {
+    fn fill(&self, buf: &mut [u8]) -> Result<(), rustls::crypto::GetRandomFailed> {
+        use ::ring::rand::SecureRandom as _;
+
+        ::ring::rand::SystemRandom::new()
+            .fill(buf)
+            .map_err(|_| rustls::crypto::GetRandomFailed)
+    }
+}
+
+impl KeyProvider for RingBackend {
+    fn load_private_key(
+        &self,
+        key_der: PrivateKeyDer<'static>,
+    ) -> Result<Arc<dyn SigningKey>, Error> {
+        ring::sign::any_supported_type(&Zeroizing::new(key_der))
+    }
+}
+
 /// Key exchange groups shared by every Shaman TLS configuration: hybrid
-/// post-quantum `X25519MLKEM768` first, followed by classical groups so peers
-/// and servers that do not yet speak post-quantum TLS negotiate cleanly on the
-/// first round-trip.
+/// post-quantum `X25519MLKEM768` first, followed by classical groups in
+/// `rustls` 0.23.49's preference order (`secp384r1`, `X25519`, `secp256r1`) so
+/// peers and servers that do not yet speak post-quantum TLS negotiate cleanly
+/// on the first round-trip.
 const KX_GROUPS: &[&dyn SupportedKxGroup] = &[
     X25519MLKEM768,
+    ring::kx_group::SECP384R1,
     ring::kx_group::X25519,
     ring::kx_group::SECP256R1,
-    ring::kx_group::SECP384R1,
 ];
 
 /// 256-bit TLS 1.3 AEAD cipher suites alone, dropping AES-128-GCM.
@@ -57,10 +149,32 @@ pub fn https_provider() -> Arc<CryptoProvider> {
 }
 
 fn provider_with_suites(cipher_suites: &[SupportedCipherSuite]) -> Arc<CryptoProvider> {
-    let mut provider = ring::default_provider();
-    provider.kx_groups = KX_GROUPS.to_vec();
-    provider.cipher_suites = cipher_suites.to_vec();
-    Arc::new(provider)
+    Arc::new(CryptoProvider {
+        cipher_suites: cipher_suites.to_vec(),
+        kx_groups: KX_GROUPS.to_vec(),
+        signature_verification_algorithms: RING_SIG_ALGS,
+        secure_random: &RingBackend,
+        key_provider: &RingBackend,
+    })
+}
+
+/// Test-only classical `ring` providers for verifying fallback and cipher-suite
+/// rejection without calling the deprecated `rustls::crypto::ring::default_provider()`.
+#[cfg(any(test, feature = "test-support"))]
+pub mod testing {
+    use super::*;
+
+    /// Explicitly constructed classical `ring` `CryptoProvider` with all ring
+    /// cipher suites and classical key exchange groups.
+    pub fn ring_provider() -> CryptoProvider {
+        CryptoProvider {
+            cipher_suites: ring::ALL_CIPHER_SUITES.to_vec(),
+            kx_groups: ring::ALL_KX_GROUPS.to_vec(),
+            signature_verification_algorithms: RING_SIG_ALGS,
+            secure_random: &RingBackend,
+            key_provider: &RingBackend,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -179,7 +293,7 @@ mod tests {
     }
 
     fn provider_with_only_suite(suite: SupportedCipherSuite) -> Arc<CryptoProvider> {
-        let mut provider = ring::default_provider();
+        let mut provider = testing::ring_provider();
         provider.cipher_suites = vec![suite];
         Arc::new(provider)
     }
@@ -240,11 +354,11 @@ mod tests {
     }
 
     #[test]
-    fn pq_client_falls_back_to_x25519_against_classical_server_without_hello_retry() {
+    fn pq_client_falls_back_to_classical_against_classical_server_without_hello_retry() {
         let cert = make_cert();
         let client_cfg = client_config(tls13_provider(), &[&rustls::version::TLS13], &cert.cert);
         let classical_server = server_config(
-            Arc::new(ring::default_provider()),
+            Arc::new(testing::ring_provider()),
             &[&rustls::version::TLS13],
             &cert,
         );
@@ -253,7 +367,7 @@ mod tests {
 
         assert_eq!(
             outcome.server_flights, 1,
-            "hybrid_component should avoid a HelloRetryRequest round-trip"
+            "initial classical key share should avoid a HelloRetryRequest round-trip"
         );
         assert_eq!(
             outcome
@@ -261,7 +375,7 @@ mod tests {
                 .negotiated_key_exchange_group()
                 .unwrap()
                 .name(),
-            NamedGroup::X25519
+            NamedGroup::secp384r1
         );
         assert_eq!(
             outcome.client.negotiated_cipher_suite().unwrap().suite(),
@@ -270,10 +384,10 @@ mod tests {
     }
 
     #[test]
-    fn classical_client_connects_to_pq_server_falling_back_to_x25519() {
+    fn classical_client_connects_to_pq_server_falling_back_to_classical() {
         let cert = make_cert();
         let classical_client = client_config(
-            Arc::new(ring::default_provider()),
+            Arc::new(testing::ring_provider()),
             &[&rustls::version::TLS13],
             &cert.cert,
         );
@@ -287,7 +401,7 @@ mod tests {
                 .negotiated_key_exchange_group()
                 .unwrap()
                 .name(),
-            NamedGroup::X25519
+            NamedGroup::secp384r1
         );
         assert_eq!(
             outcome.server.negotiated_cipher_suite().unwrap().suite(),
@@ -364,7 +478,7 @@ mod tests {
                 .negotiated_key_exchange_group()
                 .unwrap()
                 .name(),
-            NamedGroup::X25519,
+            NamedGroup::secp384r1,
             "X25519MLKEM768 must never be selected for TLS 1.2"
         );
     }

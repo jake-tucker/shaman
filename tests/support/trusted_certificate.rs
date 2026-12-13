@@ -83,7 +83,7 @@ impl TrustedCertificate {
     #[allow(dead_code)]
     pub(crate) fn acceptor(&self) -> tokio_rustls::TlsAcceptor {
         let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            shaman_tls::testing::ring_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()

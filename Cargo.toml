@@ -61,6 +61,7 @@ members = [
     # `AGENTS.md` for how it is checked.
     "crates/shaman-desktop",
     "crates/shaman-icons",
+    "crates/shaman-identity",
     "crates/shaman-macos-enclave",
     "crates/shaman-managed-client",
     "crates/shaman-pairing",
@@ -88,6 +89,7 @@ default-members = [
     "crates/shaman-client-model",
     "crates/shaman-client-runtime",
     "crates/shaman-icons",
+    "crates/shaman-identity",
     "crates/shaman-macos-enclave",
     "crates/shaman-managed-client",
     "crates/shaman-pairing",
@@ -174,7 +176,7 @@ rmcp = { version = "3.4.1", default-features = false, features = ["server", "tra
 # `system-proxy` reads the operating system's HTTP proxy, which a Server honours on its way to a Relay;
 # loopback and direct Pairing dials opt out of every proxy.
 reqwest = { version = "0.12.23", default-features = false, features = ["json", "rustls-tls", "stream", "system-proxy"] }
-rustls = { version = "0.23.47", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 # Outbound HTTPS (the ACP Registry and models.dev pricing) is verified against the operating system's trust store,
 # so a company's TLS-inspecting proxy trusted there is trusted for it too. Already built for shaman-pairing.
 rustls-platform-verifier = "0.7.1"
@@ -249,6 +251,8 @@ shaman-client-runtime = { path = "crates/shaman-client-runtime", features = ["te
 shaman-managed-client = { path = "crates/shaman-managed-client", features = ["test-support"] }
 # The pairing fixtures, such as `IdentityMaterial::fresh`, which the Serving side's tests build a redeemer from.
 shaman-pairing = { path = "crates/shaman-pairing", features = ["test-support"] }
+# Test-only classical ring TLS provider for tests that verify fallback or bespoke server fixtures.
+shaman-tls = { path = "crates/shaman-tls", features = ["test-support"] }
 # The Pairing wire's schema, whose routes the Serving side's tests hold to what a Peer may ask.
 shaman-pairing-wire = { path = "crates/shaman-pairing-wire" }
 # Holds SPAKE2's randomness still, to show a short Invite's exchange differs by a code nowhere it should not.

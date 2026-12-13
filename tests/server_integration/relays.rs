@@ -1542,17 +1542,18 @@ async fn a_relay_whose_certificate_this_machine_does_not_trust_is_not_reached() 
     let certificate =
         rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned(), "localhost".to_owned()])
             .expect("mint a certificate no trust store holds");
-    let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(
-        vec![certificate.cert.der().clone()],
-        rustls::pki_types::PrivateKeyDer::Pkcs8(certificate.signing_key.serialize_der().into()),
-    )
-    .unwrap();
+    let tls =
+        rustls::ServerConfig::builder_with_provider(Arc::new(shaman_tls::testing::ring_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![certificate.cert.der().clone()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(
+                    certificate.signing_key.serialize_der().into(),
+                ),
+            )
+            .unwrap();
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await

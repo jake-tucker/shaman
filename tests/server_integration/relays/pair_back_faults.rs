@@ -244,19 +244,18 @@ async fn standing_in(identity: &KeyPair, app: Router) -> SocketAddr {
         .unwrap()
         .self_signed(identity)
         .unwrap();
-    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(
-        vec![certificate.der().clone()],
-        rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
-            identity.serialize_der(),
-        )),
-    )
-    .unwrap();
+    let mut tls =
+        rustls::ServerConfig::builder_with_provider(Arc::new(shaman_tls::testing::ring_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![certificate.der().clone()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(identity.serialize_der()),
+                ),
+            )
+            .unwrap();
     tls.alpn_protocols = vec![b"h2".to_vec()];
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))

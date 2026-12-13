@@ -27,6 +27,7 @@ shaman-client = { path = "../shaman-client" }
 shaman-client-model = { path = "../shaman-client-model" }
 # What turns an Icon's name into its glyph, so every row crosses with its glyph resolved.
 shaman-icons = { path = "../shaman-icons" }
+shaman-identity = { path = "../shaman-identity" }
 shaman-pairing = { path = "../shaman-pairing" }
 shaman-protocol = { path = "../shaman-protocol" }
 # What takes the escape sequences out of a command's output, which a phone draws plain.

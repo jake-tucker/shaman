@@ -66,7 +66,7 @@ impl rustls::client::danger::ServerCertVerifier for PinnedTestServerCertificate 
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        shaman_tls::testing::ring_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -96,22 +96,21 @@ pub fn pinned_tls_config(
     protocols: &[&[u8]],
 ) -> rustls::ClientConfig {
     let certificate = certificate.self_signed(key).unwrap();
-    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(versions)
-    .unwrap()
-    .dangerous()
-    .with_custom_certificate_verifier(Arc::new(PinnedTestServerCertificate {
-        expected_public_key: server,
-    }))
-    .with_client_auth_cert(
-        vec![certificate.der().clone()],
-        rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
-            key.serialize_der(),
-        )),
-    )
-    .unwrap();
+    let mut tls =
+        rustls::ClientConfig::builder_with_provider(Arc::new(shaman_tls::testing::ring_provider()))
+            .with_protocol_versions(versions)
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(PinnedTestServerCertificate {
+                expected_public_key: server,
+            }))
+            .with_client_auth_cert(
+                vec![certificate.der().clone()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()),
+                ),
+            )
+            .unwrap();
     tls.alpn_protocols = protocols.iter().map(|protocol| protocol.to_vec()).collect();
     tls
 }
