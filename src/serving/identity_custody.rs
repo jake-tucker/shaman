@@ -27,7 +27,9 @@ use anyhow::{Context, Result};
 use ring::rand::{SecureRandom, SystemRandom};
 use shaman_identity::{
     CanonicalIdentity, Fingerprint, IdentityAlgorithm, IdentityKind, IdentitySigner,
-    IdentityStrategy, ML_DSA_SEED_LEN, SelfCheckError, SignError, Signer, SoftwareMlDsa87Signer,
+    IdentityStrategy, InvalidationListener, ML_DSA_SEED_LEN, PendingSignature, ScheduledSigner,
+    SelfCheckError, SignContext, SignError, SignMetricsSnapshot, Signer, SigningSchedulerConfig,
+    SoftwareMlDsa87Signer, current_sign_context,
 };
 use tokio::sync::watch;
 use zeroize::Zeroizing;
@@ -857,11 +859,61 @@ struct HeldState {
 }
 
 /// Wraps an [`IdentitySigner`] so any permanent signing failure from any
-/// component immediately invalidates the entire loaded identity generation.
+/// component immediately invalidates the entire loaded identity generation,
+/// while preserving bounded scheduler context, async submission, and metrics.
 struct WatchedSigner {
     inner: IdentitySigner,
     generation: u64,
     custody: Weak<CustodyInner>,
+}
+
+impl WatchedSigner {
+    fn new(inner: IdentitySigner, generation: u64, custody: Weak<CustodyInner>) -> Self {
+        let custody_for_listener = custody.clone();
+        inner.register_invalidation_listener(Arc::new(move |detail| {
+            if let Some(custody_inner) = custody_for_listener.upgrade() {
+                custody_inner.invalidate_generation(
+                    generation,
+                    InvalidationReason {
+                        cause: PermanentLossCause::SigningComponentLost,
+                        detail: detail.to_owned(),
+                    },
+                );
+            }
+        }));
+        Self {
+            inner,
+            generation,
+            custody,
+        }
+    }
+
+    fn check_generation(&self) -> std::result::Result<Arc<CustodyInner>, SignError> {
+        let Some(inner) = self.custody.upgrade() else {
+            return Err(SignError::permanent("identity custody has been dropped"));
+        };
+        // Refuse new signatures immediately once this generation has been invalidated.
+        let held = inner.read_held();
+        if held.generation != self.generation || held.loaded.is_none() {
+            return Err(SignError::permanent(
+                "this server's loaded identity has been invalidated and can no longer sign",
+            ));
+        }
+        drop(held);
+        Ok(inner)
+    }
+
+    fn handle_error(&self, custody: &CustodyInner, err: &SignError) {
+        if let SignError::Permanent(detail) = err {
+            custody.invalidate_generation(
+                self.generation,
+                InvalidationReason {
+                    cause: PermanentLossCause::SigningComponentLost,
+                    detail: detail.clone(),
+                },
+            );
+        }
+    }
 }
 
 impl Signer for WatchedSigner {
@@ -870,29 +922,38 @@ impl Signer for WatchedSigner {
     }
 
     fn sign(&self, message: &[u8]) -> std::result::Result<Vec<u8>, SignError> {
-        let Some(inner) = self.custody.upgrade() else {
-            return Err(SignError::permanent("identity custody has been dropped"));
-        };
-        // Refuse new signatures immediately once this generation has been invalidated.
-        {
-            let held = inner.read_held();
-            if held.generation != self.generation || held.loaded.is_none() {
-                return Err(SignError::permanent(
-                    "this server's loaded identity has been invalidated and can no longer sign",
-                ));
-            }
-        }
-        self.inner.sign(message).inspect_err(|err| {
-            if let SignError::Permanent(detail) = err {
-                inner.invalidate_generation(
-                    self.generation,
-                    InvalidationReason {
-                        cause: PermanentLossCause::SigningComponentLost,
-                        detail: detail.clone(),
-                    },
-                );
-            }
-        })
+        let ctx = current_sign_context().unwrap_or_else(SignContext::local);
+        self.sign_with_context(message, &ctx)
+    }
+
+    fn sign_with_context(
+        &self,
+        message: &[u8],
+        context: &SignContext,
+    ) -> std::result::Result<Vec<u8>, SignError> {
+        let custody = self.check_generation()?;
+        self.inner
+            .sign_with_context(message, context)
+            .inspect_err(|err| self.handle_error(&custody, err))
+    }
+
+    fn submit_with_context(
+        &self,
+        message: Vec<u8>,
+        context: &SignContext,
+    ) -> std::result::Result<PendingSignature, SignError> {
+        let custody = self.check_generation()?;
+        self.inner
+            .submit_with_context(message, context)
+            .inspect_err(|err| self.handle_error(&custody, err))
+    }
+
+    fn signing_metrics(&self) -> Option<SignMetricsSnapshot> {
+        self.inner.signing_metrics()
+    }
+
+    fn register_invalidation_listener(&self, listener: InvalidationListener) {
+        self.inner.register_invalidation_listener(listener);
     }
 }
 
@@ -1287,7 +1348,10 @@ impl IdentityCustody {
                         "Try again.",
                     ))
                 })?;
-                let signer = IdentitySigner::new(software_signer);
+                let signer = IdentitySigner::new(ScheduledSigner::new_software(
+                    software_signer,
+                    SigningSchedulerConfig::default(),
+                ));
                 let file_name = format!("server-identity-{}.seed", ItemId::random());
                 let marker = IdentityMarker::new(
                     IdentityKind::SoftwareMlDsa87,
@@ -1604,11 +1668,11 @@ impl IdentityCustody {
         let (old_loaded, loaded) = {
             let mut held = inner.write_held();
             let generation = held.generation + 1;
-            let watched_signer = IdentitySigner::new(WatchedSigner {
-                inner: raw_signer,
+            let watched_signer = IdentitySigner::new(WatchedSigner::new(
+                raw_signer,
                 generation,
-                custody: Arc::downgrade(inner),
-            });
+                Arc::downgrade(inner),
+            ));
             let loaded = LoadedIdentity {
                 generation,
                 marker: validated.clone(),
@@ -1821,11 +1885,11 @@ impl IdentityCustody {
                     Err(CustodyFailure::Absent)
                 }
             } else {
-                let watched = IdentitySigner::new(WatchedSigner {
-                    inner: raw_signer.clone(),
+                let watched = IdentitySigner::new(WatchedSigner::new(
+                    raw_signer.clone(),
                     generation,
-                    custody: Arc::downgrade(inner),
-                });
+                    Arc::downgrade(inner),
+                ));
                 let loaded = LoadedIdentity {
                     generation,
                     marker: validated,
@@ -2145,7 +2209,10 @@ fn open_software_seed_file(path: &Path) -> std::result::Result<IdentitySigner, C
                 ),
             ))
         })?);
-    Ok(IdentitySigner::new(SoftwareMlDsa87Signer::from_seed(&seed)))
+    Ok(IdentitySigner::new(ScheduledSigner::new_software(
+        SoftwareMlDsa87Signer::from_seed(&seed),
+        SigningSchedulerConfig::default(),
+    )))
 }
 
 fn problem_from_self_check(err: SelfCheckError) -> CustodyProblem {

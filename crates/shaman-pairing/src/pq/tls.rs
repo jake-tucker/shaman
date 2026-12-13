@@ -15,10 +15,15 @@
 
 use std::{
     fmt,
+    future::Future,
+    io,
+    pin::Pin,
     sync::{
         Arc, Mutex as StdMutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    task::{Context as TaskContext, Poll, Wake, Waker},
+    time::Instant,
 };
 
 use anyhow::{Context, Result};
@@ -37,8 +42,13 @@ use rustls::{
     },
     sign::{CertifiedKey, SingleCertAndKey},
 };
-use shaman_identity::{CanonicalIdentity, DecodeError, Fingerprint, IdentitySigner, VerifyError};
+use shaman_identity::{
+    CancelRegistration, CanonicalIdentity, DecodeError, Fingerprint, IdentitySigner,
+    SignCancelToken, SignContext, SignOrigin, VerifyError, current_sign_context, with_sign_context,
+};
 use shaman_tls::{PQ_SIGNATURE_SCHEMES, pq_pairing_provider, rustls_signature_scheme};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use super::leaf::{LeafError, LeafRole, build_client_leaf, build_server_leaf, parse_unsigned_leaf};
 use crate::{MULTIPLEXED, invite_v2::InviteToken};
@@ -104,13 +114,27 @@ fn leaf_error_to_tls(err: LeafError) -> TlsError {
 
 /// Adapts a [`shaman_identity::IdentitySigner`] to `rustls::sign::SigningKey`
 /// and `rustls::sign::Signer`, signing exclusively with the single TLS 1.3
-/// signature scheme bound to the signer's canonical identity.
+/// signature scheme bound to the signer's canonical identity and threading the
+/// active [`SignContext`] (or role default [`SignOrigin`]) into the shared
+/// bounded signing scheduler.
 #[derive(Clone, Debug)]
-struct PqTlsSigningKey(IdentitySigner);
+struct PqTlsSigningKey {
+    signer: IdentitySigner,
+    default_origin: SignOrigin,
+}
+
+impl PqTlsSigningKey {
+    fn new(signer: IdentitySigner, default_origin: SignOrigin) -> Self {
+        Self {
+            signer,
+            default_origin,
+        }
+    }
+}
 
 impl rustls::sign::SigningKey for PqTlsSigningKey {
     fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn rustls::sign::Signer>> {
-        let scheme = rustls_signature_scheme(self.0.tls_scheme());
+        let scheme = rustls_signature_scheme(self.signer.tls_scheme());
         offered
             .contains(&scheme)
             .then(|| Box::new(self.clone()) as Box<dyn rustls::sign::Signer>)
@@ -121,35 +145,38 @@ impl rustls::sign::SigningKey for PqTlsSigningKey {
     }
 
     fn public_key(&self) -> Option<SubjectPublicKeyInfoDer<'_>> {
-        Some(SubjectPublicKeyInfoDer::from(self.0.identity().spki_der()))
+        Some(SubjectPublicKeyInfoDer::from(
+            self.signer.identity().spki_der(),
+        ))
     }
 }
 
 impl rustls::sign::Signer for PqTlsSigningKey {
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, TlsError> {
-        self.0
-            .sign(message)
+        let ctx = current_sign_context().unwrap_or_else(|| SignContext::new(self.default_origin));
+        self.signer
+            .sign_with_context(message, &ctx)
             .map_err(|err| TlsError::General(err.to_string()))
     }
 
     fn scheme(&self) -> SignatureScheme {
-        rustls_signature_scheme(self.0.tls_scheme())
+        rustls_signature_scheme(self.signer.tls_scheme())
     }
 }
 
 /// Builds a `rustls` [`CertifiedKey`] carrying a single RFC 9925 unsigned leaf
-/// for a Serving Server backed by `signer`.
+/// for a Serving Server backed by `signer` (defaults to [`SignOrigin::Inbound`]).
 pub fn certified_server_leaf(signer: &IdentitySigner) -> Arc<CertifiedKey> {
     let leaf = build_server_leaf(signer.identity());
     Arc::new(CertifiedKey::new(
         vec![leaf],
-        Arc::new(PqTlsSigningKey(signer.clone())),
+        Arc::new(PqTlsSigningKey::new(signer.clone(), SignOrigin::Inbound)),
     ))
 }
 
 /// Builds a `rustls` [`CertifiedKey`] carrying a single RFC 9925 unsigned leaf
 /// for a Peer client backed by `signer` (carrying `enrollment_token` in its
-/// CommonName only during enrolment).
+/// CommonName only during enrolment; defaults to [`SignOrigin::Local`]).
 pub fn certified_client_leaf(
     signer: &IdentitySigner,
     enrollment_token: Option<&InviteToken>,
@@ -157,7 +184,7 @@ pub fn certified_client_leaf(
     let leaf = build_client_leaf(signer.identity(), enrollment_token);
     Arc::new(CertifiedKey::new(
         vec![leaf],
-        Arc::new(PqTlsSigningKey(signer.clone())),
+        Arc::new(PqTlsSigningKey::new(signer.clone(), SignOrigin::Local)),
     ))
 }
 
@@ -170,8 +197,205 @@ pub fn certified_custom_leaf(
 ) -> Arc<CertifiedKey> {
     Arc::new(CertifiedKey::new(
         vec![leaf],
-        Arc::new(PqTlsSigningKey(signer.clone())),
+        Arc::new(PqTlsSigningKey::new(signer.clone(), SignOrigin::Local)),
     ))
+}
+
+/// Shared forwarding waker bridging an async task's [`Waker`] across
+/// `tokio::task::spawn_blocking` handshake polls without requiring a
+/// multithreaded Tokio runtime.
+struct HandshakeForwardWaker {
+    waker: StdMutex<Waker>,
+    woken: AtomicBool,
+}
+
+impl Wake for HandshakeForwardWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.woken.store(true, Ordering::Release);
+        self.waker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .wake_by_ref();
+    }
+}
+
+enum HandshakePollState<F, O> {
+    Idle(Option<F>),
+    Polling(tokio::task::JoinHandle<(F, Poll<io::Result<O>>)>),
+    Done,
+}
+
+/// Drives a synchronous-signing `tokio_rustls` handshake future (`Accept` or
+/// `Connect`) by polling each handshake step on Tokio's blocking pool with
+/// [`with_sign_context`] installed.
+///
+/// - Works identically on `current_thread` and `multi_thread` Tokio runtimes
+///   (zero `rt-multi-thread` requirement).
+/// - Keeps unrelated async I/O and timers completely responsive even while a
+///   hardware signing call blocks or stalls.
+/// - Cancels the handshake's [`SignCancelToken`] immediately on drop
+///   (disconnect, enclosing timeout, or shutdown), freeing waiting signing
+///   capacity and unblocking the synchronous `rustls` wait at once.
+struct PqTlsHandshake<F, O> {
+    state: HandshakePollState<F, O>,
+    context: SignContext,
+    cancel: SignCancelToken,
+    _parent_link: Option<CancelRegistration>,
+    forward_waker: Option<Arc<HandshakeForwardWaker>>,
+}
+
+impl<F, O> PqTlsHandshake<F, O> {
+    fn new(future: F, parent_context: SignContext) -> Self {
+        let (cancel, parent_link) = parent_context.cancel.linked_child();
+        let context = SignContext {
+            origin: parent_context.origin,
+            enclosing_deadline: parent_context.enclosing_deadline,
+            cancel: cancel.clone(),
+        };
+        Self {
+            state: HandshakePollState::Idle(Some(future)),
+            context,
+            cancel,
+            _parent_link: parent_link,
+            forward_waker: None,
+        }
+    }
+}
+
+impl<F, O> Drop for PqTlsHandshake<F, O> {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+impl<F, O> Future for PqTlsHandshake<F, O>
+where
+    F: Future<Output = io::Result<O>> + Unpin + Send + 'static,
+    O: Send + 'static,
+{
+    type Output = io::Result<O>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let forward = this
+            .forward_waker
+            .get_or_insert_with(|| {
+                Arc::new(HandshakeForwardWaker {
+                    waker: StdMutex::new(cx.waker().clone()),
+                    woken: AtomicBool::new(false),
+                })
+            })
+            .clone();
+        {
+            let mut slot = forward
+                .waker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !slot.will_wake(cx.waker()) {
+                *slot = cx.waker().clone();
+            }
+        }
+
+        loop {
+            match &mut this.state {
+                HandshakePollState::Idle(slot) => {
+                    if this.context.cancel.is_cancelled() {
+                        this.state = HandshakePollState::Done;
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "TLS handshake cancelled",
+                        )));
+                    }
+                    if let Some(deadline) = this.context.enclosing_deadline
+                        && Instant::now() >= deadline
+                    {
+                        this.cancel.cancel();
+                        this.state = HandshakePollState::Done;
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "TLS handshake deadline expired",
+                        )));
+                    }
+                    let Some(mut fut) = slot.take() else {
+                        this.state = HandshakePollState::Done;
+                        return Poll::Ready(Err(io::Error::other(
+                            "TLS handshake polled after completion",
+                        )));
+                    };
+                    forward.woken.store(false, Ordering::Release);
+                    let waker = Waker::from(Arc::clone(&forward));
+                    let ctx = this.context.clone();
+                    let handle = tokio::task::spawn_blocking(move || {
+                        let poll = with_sign_context(&ctx, || {
+                            let mut task_cx = TaskContext::from_waker(&waker);
+                            Pin::new(&mut fut).poll(&mut task_cx)
+                        });
+                        (fut, poll)
+                    });
+                    this.state = HandshakePollState::Polling(handle);
+                }
+                HandshakePollState::Polling(handle) => match Pin::new(handle).poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok((_fut, Poll::Ready(result)))) => {
+                        this.state = HandshakePollState::Done;
+                        return Poll::Ready(result);
+                    }
+                    Poll::Ready(Ok((fut, Poll::Pending))) => {
+                        this.state = HandshakePollState::Idle(Some(fut));
+                        if !forward.woken.swap(false, Ordering::AcqRel) {
+                            return Poll::Pending;
+                        }
+                    }
+                    Poll::Ready(Err(join_err)) => {
+                        this.state = HandshakePollState::Done;
+                        return Poll::Ready(Err(io::Error::other(format!(
+                            "TLS handshake worker aborted: {join_err}"
+                        ))));
+                    }
+                },
+                HandshakePollState::Done => {
+                    return Poll::Ready(Err(io::Error::other(
+                        "TLS handshake polled after completion",
+                    )));
+                }
+            }
+        }
+    }
+}
+
+/// Accepts a post-quantum mutual TLS 1.3 connection while threading `context`
+/// (origin, enclosing deadline, and drop-triggered cancellation) into
+/// synchronous `rustls::sign::Signer::sign` without blocking the Tokio event
+/// loop (works on both `current_thread` and `multi_thread` runtimes).
+pub async fn pq_tls_accept_with_context<IO>(
+    acceptor: &TlsAcceptor,
+    io: IO,
+    context: SignContext,
+) -> io::Result<tokio_rustls::server::TlsStream<IO>>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    PqTlsHandshake::new(acceptor.accept(io), context).await
+}
+
+/// Connects a post-quantum mutual TLS 1.3 client while threading `context`
+/// (origin, enclosing deadline, and drop-triggered cancellation) into
+/// synchronous `rustls::sign::Signer::sign` without blocking the Tokio event
+/// loop (works on both `current_thread` and `multi_thread` runtimes).
+pub async fn pq_tls_connect_with_context<IO>(
+    connector: &TlsConnector,
+    domain: ServerName<'static>,
+    io: IO,
+    context: SignContext,
+) -> io::Result<tokio_rustls::client::TlsStream<IO>>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    PqTlsHandshake::new(connector.connect(domain, io), context).await
 }
 
 /// Server certificate resolver that resolves a Serving identity only when the

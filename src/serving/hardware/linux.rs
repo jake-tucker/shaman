@@ -28,10 +28,10 @@ use std::{
 
 use anyhow::anyhow;
 use shaman_identity::{
-    COMPOSITE_LABEL, CallbackSigner, CanonicalIdentity, IdentityKind,
-    IdentitySigner as PqIdentitySigner, ML_DSA_SEED_LEN, P256PublicKey, SignError,
-    SoftwareMlDsa65Signer, SoftwareMlDsa87Signer, composite_message_representative,
-    generate_ml_dsa_seed,
+    AttemptGuard, COMPOSITE_LABEL, CanonicalIdentity, HardwareSigningJob, IdentityKind,
+    IdentitySigner as PqIdentitySigner, JobFailure, ML_DSA_SEED_LEN, P256PublicKey,
+    ScheduledSigner, SignError, SigningSchedulerConfig, SoftwareMlDsa65Signer,
+    SoftwareMlDsa87Signer, composite_message_representative, generate_ml_dsa_seed,
 };
 use subtle::ConstantTimeEq as _;
 use tpm2_protocol::{
@@ -71,7 +71,7 @@ use crate::{
         },
         p256_der::{ecdsa_der_from_rs, p256_spki_from_xy},
     },
-    signer::{IdentitySigner, Signer as _},
+    signer::IdentitySigner,
 };
 
 /// The TPM's device, through the kernel's resource manager, which flushes
@@ -1835,36 +1835,49 @@ struct LoadedHybridKey<T: TpmTransport> {
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
-impl<T: TpmTransport> SigningHandle for LoadedHybridKey<T> {
-    fn sign(&mut self, message: &[u8]) -> Result<Vec<u8>, HandleFailure> {
+impl<T: TpmTransport> HardwareSigningJob for LoadedHybridKey<T> {
+    fn sign_attempt(
+        &mut self,
+        message: &[u8],
+        guard: &AttemptGuard,
+    ) -> Result<Vec<u8>, JobFailure> {
+        guard.check()?;
         let m_prime = composite_message_representative(message);
         // Sign with the TPM P-256 key first so busy/handle-lost/permanent TPM
         // errors surface before running software ML-DSA-65 signing.
-        let ecdsa_der = self.p256.sign(&m_prime)?;
-        // Preserve SignError::Permanent vs SignError::Transient verbatim so
-        // sign_error_from_hardware_anyhow invalidates the whole loaded identity
-        // on permanent ML-DSA-65 failure (ADR-0116).
+        let ecdsa_der = self.p256.sign(&m_prime).map_err(|failure| match failure {
+            HandleFailure::Busy(why) => JobFailure::Busy(format!("{why:#}")),
+            HandleFailure::HandleLost(why) => JobFailure::HandleLost(format!("{why:#}")),
+            HandleFailure::Failed(HardwareError::PermanentRefusal(reason)) => {
+                JobFailure::Permanent(reason.told().to_owned())
+            }
+            HandleFailure::Failed(other) => JobFailure::Transient(other.to_string()),
+        })?;
+        guard.check()?;
         let mldsa_sig = self
             .ml_dsa_65
             .sign_with_context(&m_prime, COMPOSITE_LABEL)
-            .map_err(|err| {
-                HandleFailure::Failed(HardwareError::Transient(anyhow::Error::new(err)))
-            })?;
+            .map_err(JobFailure::from)?;
         let mut combined = Vec::with_capacity(mldsa_sig.len() + ecdsa_der.len());
         combined.extend_from_slice(&mldsa_sig);
         combined.extend_from_slice(&ecdsa_der);
         Ok(combined)
     }
 
-    fn reopen(&mut self) -> Result<(), HardwareError> {
+    fn reopen(&mut self) -> Result<(), JobFailure> {
         // Reload only the TPM P-256 signing key; the ML-DSA-65 seed was
         // unsealed once at load time and remains in memory until disposal.
-        self.p256.reopen()
+        self.p256.reopen().map_err(|err| match err {
+            HardwareError::PermanentRefusal(reason) => {
+                JobFailure::Permanent(reason.told().to_owned())
+            }
+            other => JobFailure::Transient(other.to_string()),
+        })
     }
 }
 
-/// Spawns the dedicated signing thread for a loaded Linux hybrid identity and
-/// wraps it as a canonical [`PqIdentitySigner`].
+/// Spawns the dedicated bounded signing scheduler thread for a loaded Linux
+/// hybrid identity and wraps it as a canonical [`PqIdentitySigner`].
 #[cfg_attr(not(test), allow(dead_code))]
 fn spawn_hybrid_signer<T: TpmTransport>(
     tpm: Tpm<T>,
@@ -1876,7 +1889,6 @@ fn spawn_hybrid_signer<T: TpmTransport>(
     in_wsl: bool,
 ) -> Result<PqIdentitySigner, BackendError> {
     let identity = CanonicalIdentity::hybrid(ml_dsa_65.public_key_bytes(), p256_public_key);
-    let canonical_bytes = identity.as_bytes().to_vec();
     let loaded = LoadedHybridKey {
         p256: LoadedKey {
             tpm,
@@ -1886,16 +1898,20 @@ fn spawn_hybrid_signer<T: TpmTransport>(
         },
         ml_dsa_65,
     };
-    let hw_signer = HardwareSigner::spawn(move || Ok((canonical_bytes, loaded)), signing)
-        .map_err(|err| hardware_error_to_backend(err, in_wsl))?;
-    Ok(PqIdentitySigner::new(CallbackSigner::new(
-        identity,
-        move |message| {
-            hw_signer
-                .sign(message)
-                .map_err(sign_error_from_hardware_anyhow)
+    let config = SigningSchedulerConfig::default()
+        .with_sign_timeout(signing.sign_timeout)
+        .with_busy_backoff(signing.busy_backoff);
+    let scheduled = ScheduledSigner::try_spawn_hardware(
+        move || Ok((identity, loaded)),
+        config,
+        |err| {
+            hardware_error_to_backend(
+                HardwareError::Transient(anyhow!(err).context("start the key's signing thread")),
+                in_wsl,
+            )
         },
-    )))
+    )?;
+    Ok(PqIdentitySigner::new(scheduled))
 }
 
 /// Linux post-quantum [`IdentityBackend`] implementation (#1136, Spec #1130):
@@ -2448,7 +2464,10 @@ impl<D: TpmDevice> LinuxIdentityBackend<D> {
             .map_err(|err| secret_service_error_to_backend(&err))?;
         Ok(BackendCreatedKey {
             storage: StorageReference::LinuxSecretService { item },
-            signer: PqIdentitySigner::new(software_signer),
+            signer: PqIdentitySigner::new(ScheduledSigner::new_software(
+                software_signer,
+                SigningSchedulerConfig::default(),
+            )),
         })
     }
 
@@ -2472,8 +2491,9 @@ impl<D: TpmDevice> LinuxIdentityBackend<D> {
                         ),
                     })?,
                 );
-                Ok(PqIdentitySigner::new(SoftwareMlDsa87Signer::from_seed(
-                    &seed,
+                Ok(PqIdentitySigner::new(ScheduledSigner::new_software(
+                    SoftwareMlDsa87Signer::from_seed(&seed),
+                    SigningSchedulerConfig::default(),
                 )))
             }
             Stored::NoSuchItem => Err(BackendError::Permanent {

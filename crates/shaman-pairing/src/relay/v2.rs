@@ -19,7 +19,7 @@
 
 use std::{
     sync::{Arc, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use futures_util::{SinkExt, StreamExt};
@@ -33,7 +33,7 @@ use shaman_relay_protocol::{
     MAX_MESSAGE_LEN, NONCE_LEN, Refusal, SERVER_FINGERPRINT_HEADER, Side,
     v2::{
         self, Fingerprint, IdentitySigner, ListedLogin, RelayMessage, SPOKEN, ServerMessage,
-        VERSION,
+        SignContext, SignOrigin, VERSION,
     },
 };
 use tokio_tungstenite::{
@@ -187,7 +187,9 @@ impl PqDialer {
     }
 
     /// Opens an `unstable-2` connection to `address` and proves `signer`'s
-    /// complete canonical identity over the exact signed transcript.
+    /// complete canonical identity over the exact signed transcript under
+    /// [`SignOrigin::Local`] (for maintaining own relay presence, logging in,
+    /// listing logins, or dialing a remote).
     ///
     /// Validates `canonical_relay(address)` before dialing, and validates exact
     /// `unstable-2` version, exact canonical relay address, and exact 32-byte
@@ -197,6 +199,21 @@ impl PqDialer {
         address: &str,
         signer: &IdentitySigner,
         answer_timeout: Duration,
+    ) -> Result<(PqConversation, Option<Account>), DialFailure> {
+        self.open_with_context(address, signer, answer_timeout, SignContext::local())
+            .await
+    }
+
+    /// Opens an `unstable-2` connection to `address` and proves `signer`'s
+    /// complete canonical identity while threading `sign_context` (origin,
+    /// enclosing deadline bounded by `answer_timeout`, and cancellation) into
+    /// the shared bounded signing scheduler without blocking the async runtime.
+    pub async fn open_with_context(
+        &self,
+        address: &str,
+        signer: &IdentitySigner,
+        answer_timeout: Duration,
+        sign_context: SignContext,
     ) -> Result<(PqConversation, Option<Account>), DialFailure> {
         if !canonical_relay(address) {
             return Err(DialFailure::Refused(format!(
@@ -279,7 +296,27 @@ impl PqDialer {
             Ok(None) | Err(_) => return Err(unanswered()),
         };
 
-        let signature = v2::sign_proof(signer, version, address, &nonce).map_err(|_| unusable())?;
+        let sign_deadline = Instant::now().checked_add(answer_timeout).map_or(
+            sign_context.enclosing_deadline,
+            |deadline| {
+                Some(match sign_context.enclosing_deadline {
+                    Some(existing) => existing.min(deadline),
+                    None => deadline,
+                })
+            },
+        );
+        let effective_ctx = SignContext {
+            origin: sign_context.origin,
+            enclosing_deadline: sign_deadline,
+            cancel: sign_context.cancel,
+        };
+        let pending =
+            v2::submit_proof_with_context(signer, version, address, &nonce, &effective_ctx)
+                .map_err(|_| unusable())?;
+        let signature = tokio::time::timeout(answer_timeout, pending)
+            .await
+            .map_err(|_| unanswered())?
+            .map_err(|_| unusable())?;
         conversation
             .say(&ServerMessage::Proof {
                 signature: Bytes(signature),
@@ -382,6 +419,10 @@ impl PqDialer {
     }
 
     /// Takes up a join named `join` on a fresh proven `unstable-2` connection.
+    ///
+    /// Answering a join requested through a relay ALWAYS classifies signing as
+    /// [`SignOrigin::Inbound`], even though this opens an outgoing WebSocket to
+    /// the relay (Spec #1130 "Capacity", #1124).
     pub async fn accept(
         &self,
         address: &str,
@@ -390,7 +431,36 @@ impl PqDialer {
         answer_timeout: Duration,
         stop: Arc<Stop>,
     ) -> Result<CarriedStream, DialFailure> {
-        let (mut conversation, _) = self.open(address, signer, answer_timeout).await?;
+        self.accept_with_context(
+            address,
+            signer,
+            join,
+            answer_timeout,
+            stop,
+            SignContext::inbound(),
+        )
+        .await
+    }
+
+    /// Takes up a join named `join` with an explicit enclosing deadline and/or
+    /// cancellation token, always enforcing [`SignOrigin::Inbound`] so a relay
+    /// can never claim local signing priority by requesting a join.
+    pub async fn accept_with_context(
+        &self,
+        address: &str,
+        signer: &IdentitySigner,
+        join: Vec<u8>,
+        answer_timeout: Duration,
+        stop: Arc<Stop>,
+        sign_context: SignContext,
+    ) -> Result<CarriedStream, DialFailure> {
+        let inbound_ctx = SignContext {
+            origin: SignOrigin::Inbound,
+            ..sign_context
+        };
+        let (mut conversation, _) = self
+            .open_with_context(address, signer, answer_timeout, inbound_ctx)
+            .await?;
         if conversation
             .say(&ServerMessage::Accept { join: Bytes(join) })
             .await
@@ -1393,5 +1463,221 @@ mod tests {
         let roundtrip: StoredRelayV2<serde_json::Map<String, serde_json::Value>> =
             serde_json::from_str(&json).unwrap();
         assert_eq!(roundtrip, stored);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn relay_v2_classifies_accept_as_inbound_open_as_local_and_frees_capacity_on_drop() {
+        use std::sync::{Mutex as StdMutex, mpsc};
+
+        use shaman_identity::{
+            AttemptGuard, CanonicalIdentity, HardwareSigningJob, JobFailure,
+            MAX_WAITING_SIGNATURES, ScheduledSigner, Signer, SigningSchedulerConfig,
+            SoftwareMlDsa87Signer,
+        };
+
+        type GateSlot = Arc<StdMutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>>;
+
+        struct GatedJob {
+            inner: SoftwareMlDsa87Signer,
+            gate: GateSlot,
+        }
+
+        impl HardwareSigningJob for GatedJob {
+            fn sign_attempt(
+                &mut self,
+                message: &[u8],
+                guard: &AttemptGuard,
+            ) -> Result<Vec<u8>, JobFailure> {
+                guard.check()?;
+                if let Some((entered, release)) = self.gate.lock().unwrap().take() {
+                    let _ = entered.send(());
+                    let _ = release.recv();
+                }
+                self.inner.sign(message).map_err(JobFailure::from)
+            }
+
+            fn reopen(&mut self) -> Result<(), JobFailure> {
+                Ok(())
+            }
+        }
+
+        let sw = SoftwareMlDsa87Signer::from_seed(&[0x31; 32]);
+        let hw_identity = CanonicalIdentity::hardware_ml_dsa_87(sw.public_key_bytes());
+        let gate = Arc::new(StdMutex::new(None));
+        let gate_clone = Arc::clone(&gate);
+        let signer = IdentitySigner::new(
+            ScheduledSigner::spawn_hardware(
+                move || {
+                    Ok((
+                        hw_identity,
+                        GatedJob {
+                            inner: sw,
+                            gate: gate_clone,
+                        },
+                    ))
+                },
+                SigningSchedulerConfig::default()
+                    .with_sign_timeout(Duration::from_secs(5))
+                    .with_shutdown_timeout(Duration::from_millis(200)),
+            )
+            .unwrap(),
+        );
+
+        // Minimal mock relay answering Hello -> Challenge -> Proof -> Proven / Accept -> Joined.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mock_addr = listener.local_addr().unwrap();
+        let mock_url = format!("http://{mock_addr}");
+        let mock_url_for_server = mock_url.clone();
+        let server_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let relay_addr = mock_url_for_server.clone();
+                tokio::spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    let Some(Ok(Message::Text(_))) = ws.next().await else {
+                        return;
+                    };
+                    let challenge = RelayMessage::Challenge {
+                        version: VERSION,
+                        nonce: Bytes(vec![0xAB; NONCE_LEN]),
+                        relay: relay_addr,
+                    };
+                    let _ = ws
+                        .send(Message::Text(
+                            serde_json::to_string(&challenge).unwrap().into(),
+                        ))
+                        .await;
+                    let Some(Ok(Message::Text(_))) = ws.next().await else {
+                        return;
+                    };
+                    let proven = RelayMessage::Proven { login: None };
+                    let _ = ws
+                        .send(Message::Text(
+                            serde_json::to_string(&proven).unwrap().into(),
+                        ))
+                        .await;
+                    if let Some(Ok(Message::Text(_))) = ws.next().await {
+                        let joined = RelayMessage::Joined;
+                        let _ = ws
+                            .send(Message::Text(
+                                serde_json::to_string(&joined).unwrap().into(),
+                            ))
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let dialer = PqDialer::new();
+
+        // 1. Hold the single hardware worker busy behind the gate.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *gate.lock().unwrap() = Some((entered_tx, release_rx));
+        let blocker = signer
+            .submit_with_context(b"active-blocker".to_vec(), &SignContext::inbound())
+            .unwrap();
+        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+            .await
+            .unwrap();
+
+        // 2. Fill 15 waiting slots with inbound work, then call PqDialer::accept (which opens an
+        //    OUTGOING WebSocket to the relay!) and verify it is classified as SignOrigin::Inbound!
+        let mut inbound_handles = Vec::new();
+        for i in 0..(MAX_WAITING_SIGNATURES - 1) {
+            inbound_handles.push(
+                signer
+                    .submit_with_context(format!("in-{i}").into_bytes(), &SignContext::inbound())
+                    .unwrap(),
+            );
+        }
+
+        let accept_dialer = dialer.clone();
+        let accept_url = mock_url.clone();
+        let accept_signer = signer.clone();
+        let accept_task = tokio::spawn(async move {
+            accept_dialer
+                .accept(
+                    &accept_url,
+                    &accept_signer,
+                    vec![1, 2, 3],
+                    Duration::from_secs(5),
+                    Arc::new(Stop::default()),
+                )
+                .await
+        });
+
+        // Wait until PqDialer::accept reaches the signing queue as the 16th INBOUND waiter.
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let snap = signer.signing_metrics().unwrap();
+            if snap.waiting_inbound == MAX_WAITING_SIGNATURES {
+                assert_eq!(
+                    snap.waiting_local, 0,
+                    "relay accept MUST classify as Inbound even on an outgoing WebSocket"
+                );
+                break;
+            }
+            assert!(tokio::time::Instant::now() < wait_deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // 3. Abort/drop the in-flight accept future -> frees its waiting slot immediately!
+        accept_task.abort();
+        let _ = accept_task.await;
+        let snap = signer.signing_metrics().unwrap();
+        assert_eq!(snap.waiting_inbound, MAX_WAITING_SIGNATURES - 1);
+        assert_eq!(snap.inbound.cancelled, 1);
+
+        // 4. Refill the 16th waiting inbound slot, then invoke PqDialer::open (own relay presence)
+        //    -> MUST classify as Local, evict newest waiting inbound borrower, and succeed!
+        inbound_handles.push(
+            signer
+                .submit_with_context(b"in-15".to_vec(), &SignContext::inbound())
+                .unwrap(),
+        );
+        assert_eq!(
+            signer.signing_metrics().unwrap().waiting_inbound,
+            MAX_WAITING_SIGNATURES
+        );
+
+        let open_dialer = dialer.clone();
+        let open_url = mock_url.clone();
+        let open_signer = signer.clone();
+        let open_task = tokio::spawn(async move {
+            open_dialer
+                .open(&open_url, &open_signer, Duration::from_secs(5))
+                .await
+        });
+
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let snap = signer.signing_metrics().unwrap();
+            if snap.waiting_local == 1 && snap.inbound.evicted_for_local == 1 {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < wait_deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Release active blocker -> local PqDialer::open completes cleanly!
+        release_tx.send(()).unwrap();
+        blocker.await.unwrap();
+        let (conv, _login) = open_task.await.unwrap().expect("local relay open succeeds");
+        conv.close().await;
+
+        let evicted = inbound_handles.pop().unwrap();
+        assert!(evicted.await.unwrap_err().is_transient());
+        for h in inbound_handles {
+            h.await.unwrap();
+        }
+
+        let final_snap = signer.signing_metrics().unwrap();
+        assert_eq!(final_snap.local.succeeded, 1);
+        assert_eq!(final_snap.inbound.evicted_for_local, 1);
+        assert_eq!(final_snap.spawned_workers, 1);
+
+        server_task.abort();
     }
 }

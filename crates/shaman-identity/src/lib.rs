@@ -19,12 +19,15 @@ pub mod apple_envelope;
 pub mod codec;
 pub mod fingerprint;
 pub mod p256;
+pub mod scheduler;
 pub mod signer;
 pub mod verify;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
 
+#[cfg(test)]
+mod scheduler_tests;
 #[cfg(test)]
 mod tests;
 
@@ -47,6 +50,17 @@ pub use fingerprint::{
 pub use p256::{
     P256_ECDSA_MAX_DER_LEN, P256_ECDSA_MIN_DER_LEN, P256_SPKI_LEN, P256_UNCOMPRESSED_POINT_LEN,
     P256PointError, P256PublicKey,
+};
+#[cfg(any(test, feature = "test-support"))]
+pub use scheduler::FakeSigningClock;
+pub use scheduler::{
+    AttemptGuard, CancelRegistration, ClassMetricsSnapshot, DEFAULT_BUSY_ATTEMPTS,
+    DEFAULT_BUSY_BACKOFF, DEFAULT_SIGN_TIMEOUT, HardwareSigningJob, InvalidationListener,
+    JobFailure, LOCAL_RESERVED_SLOTS, LOCAL_TO_INBOUND_SERVICE_RATIO, MAX_DEFAULT_SOFTWARE_WORKERS,
+    MAX_WAITING_SIGNATURES, PendingSignature, ScheduledSigner, SignCancelToken, SignContext,
+    SignMeasurement, SignMetricsSnapshot, SignObserver, SignOrigin, SignOutcome, SigningClock,
+    SigningSchedulerConfig, SoftwareSigningJob, SystemSigningClock, current_sign_context,
+    default_software_workers, with_sign_context,
 };
 pub use signer::{
     CallbackSigner, CompositeSigner, IdentitySigner, ML_DSA_SEED_LEN, SelfCheckError, SignError,

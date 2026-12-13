@@ -5,7 +5,7 @@
 //! hardware-backed key (Apple Secure Enclave, TPM, or a Swift UniFFI callback)
 //! and a software-backed key present the exact same opaque signing surface.
 
-use std::{fmt, sync::Arc};
+use std::{fmt, sync::Arc, time::Instant};
 
 use libcrux_ml_dsa::{
     KEY_GENERATION_RANDOMNESS_SIZE, SIGNING_RANDOMNESS_SIZE,
@@ -23,6 +23,10 @@ use crate::{
     },
     fingerprint::Fingerprint,
     p256::{P256PublicKey, validate_strict_der_ecdsa_p256_signature},
+    scheduler::{
+        AttemptGuard, DEFAULT_SIGN_TIMEOUT, InvalidationListener, PendingSignature, SignContext,
+        SignMetricsSnapshot,
+    },
     verify::{COMPOSITE_LABEL, VerifyError, composite_message_representative},
 };
 
@@ -127,6 +131,56 @@ pub trait Signer: Send + Sync {
 
     /// Signs `message` with the scheme bound to [`Self::identity`].
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SignError>;
+
+    /// Signs `message` under `context` (origin class, enclosing deadline, and
+    /// cooperative cancellation token).
+    ///
+    /// Default implementation checks cancellation and deadline before delegating
+    /// to [`Self::sign`]. Scheduled signers enforce the full bounded capacity,
+    /// reservation, fairness, deadline, and late-discard policy.
+    fn sign_with_context(
+        &self,
+        message: &[u8],
+        context: &SignContext,
+    ) -> Result<Vec<u8>, SignError> {
+        if context.cancel.is_cancelled() {
+            return Err(SignError::transient("signing cancelled"));
+        }
+        if let Some(deadline) = context.enclosing_deadline
+            && Instant::now() >= deadline
+        {
+            return Err(SignError::transient("signing deadline expired"));
+        }
+        self.sign(message)
+    }
+
+    /// Submits `message` under `context` and returns a [`PendingSignature`]
+    /// that can be awaited asynchronously (without Tokio) or waited on
+    /// synchronously.
+    fn submit_with_context(
+        &self,
+        message: Vec<u8>,
+        context: &SignContext,
+    ) -> Result<PendingSignature, SignError> {
+        let now = Instant::now();
+        let default_deadline = now.checked_add(DEFAULT_SIGN_TIMEOUT).unwrap_or(now);
+        let deadline = match context.enclosing_deadline {
+            Some(enclosing) => enclosing.min(default_deadline),
+            None => default_deadline,
+        };
+        let result = self.sign_with_context(&message, context);
+        Ok(PendingSignature::ready(result, deadline))
+    }
+
+    /// Returns a secret-free snapshot of queue delays, outcomes, and worker
+    /// occupancy when this signer is backed by a bounded signing scheduler.
+    fn signing_metrics(&self) -> Option<SignMetricsSnapshot> {
+        None
+    }
+
+    /// Registers a listener invoked immediately if a permanent signing failure
+    /// invalidates the underlying loaded identity.
+    fn register_invalidation_listener(&self, _listener: InvalidationListener) {}
 }
 
 /// An opaque, cheaply cloneable handle to any [`Signer`].
@@ -177,6 +231,39 @@ impl IdentitySigner {
     /// Signs `message` with this identity.
     pub fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SignError> {
         self.0.sign(message)
+    }
+
+    /// Signs `message` under explicit `context` (origin, enclosing deadline,
+    /// and cancellation token).
+    pub fn sign_with_context(
+        &self,
+        message: &[u8],
+        context: &SignContext,
+    ) -> Result<Vec<u8>, SignError> {
+        self.0.sign_with_context(message, context)
+    }
+
+    /// Submits `message` under `context` without blocking the calling thread,
+    /// returning a [`PendingSignature`] that implements [`std::future::Future`]
+    /// and synchronous [`PendingSignature::wait`].
+    pub fn submit_with_context(
+        &self,
+        message: Vec<u8>,
+        context: &SignContext,
+    ) -> Result<PendingSignature, SignError> {
+        self.0.submit_with_context(message, context)
+    }
+
+    /// Secret-free queue delay, outcome, and worker measurements when backed by
+    /// a [`crate::ScheduledSigner`].
+    pub fn signing_metrics(&self) -> Option<SignMetricsSnapshot> {
+        self.0.signing_metrics()
+    }
+
+    /// Registers a listener notified immediately upon permanent signing
+    /// invalidation.
+    pub fn register_invalidation_listener(&self, listener: InvalidationListener) {
+        self.0.register_invalidation_listener(listener);
     }
 
     /// Signs `challenge` and verifies the resulting signature against `self.identity()`.
@@ -420,6 +507,34 @@ impl CompositeSigner {
             p256_sign: Box::new(p256_sign),
             identity,
         }
+    }
+
+    /// Signs both halves of the RFC 10073 composite proof as one unit,
+    /// checking `guard` before the hardware P-256 call and again before the
+    /// software ML-DSA-65 half so cancelled or expired jobs stop immediately.
+    pub fn sign_with_guard(
+        &self,
+        message: &[u8],
+        guard: &AttemptGuard,
+    ) -> Result<Vec<u8>, SignError> {
+        guard.check()?;
+        let m_prime = composite_message_representative(message);
+        // Call hardware first so transient locks/refusals fail fast before software signing.
+        let ecdsa_der = (self.p256_sign)(&m_prime)?;
+        if !validate_strict_der_ecdsa_p256_signature(&ecdsa_der) {
+            return Err(SignError::permanent(
+                "hardware P-256 signer returned a non-canonical or malformed DER ECDSA signature",
+            ));
+        }
+        guard.check()?;
+        let mldsa_sig = self
+            .ml_dsa_65
+            .sign_with_context(&m_prime, COMPOSITE_LABEL)?;
+
+        let mut combined = Vec::with_capacity(ML_DSA_65_SIGNATURE_LEN + ecdsa_der.len());
+        combined.extend_from_slice(&mldsa_sig);
+        combined.extend_from_slice(&ecdsa_der);
+        Ok(combined)
     }
 }
 
