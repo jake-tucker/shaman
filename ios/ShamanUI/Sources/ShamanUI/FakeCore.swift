@@ -860,6 +860,11 @@
         + "draws or paste the invite here."
     }
 
+    public func pairingPromptV2() -> String {
+      "On the server, run /serve in Shaman and press q to show a QR code, or run `shaman serve invite` to copy the "
+        + "invite, then scan the code or paste the invite here."
+    }
+
     public func scanWords() -> ScanWords {
       ScanWords(
         looking: "Looking for a Shaman invite", passedOver: "That code is not a Shaman invite",
@@ -880,6 +885,32 @@
       guard invite.hasPrefix("shaman-v1-") else {
         return .unreadable(message: "Invite is malformed")
       }
+      return fakeReadInvite(invite)
+    }
+
+    public func readInviteV2(_ invite: String) -> InviteReading {
+      if invite.utf8.count > 32 * 1024 {
+        return .unreadable(message: "Invite exceeds the 32 KiB size limit")
+      }
+      let trimmed = invite.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard let rest = trimmed.split(separator: "-", maxSplits: 2).dropFirst().first,
+        trimmed.hasPrefix("shaman-")
+      else {
+        return .unreadable(message: "Invite must start with `shaman-`; was all of it copied?")
+      }
+      if rest == "v1" {
+        return .unreadable(message: "Update Shaman on the other machine and create a new invite.")
+      }
+      if rest == "v2" {
+        return fakeReadInvite(trimmed)
+      }
+      if rest.hasPrefix("v"), let number = Int(rest.dropFirst()), number > 2 {
+        return .unreadable(message: "That invite is from a newer Shaman than this app can pair with; update the app")
+      }
+      return .unreadable(message: "Invite is malformed")
+    }
+
+    private func fakeReadInvite(_ invite: String) -> InviteReading {
       let heldAs = held.withLock { $0.first { $0.fingerprint == Self.fingerprint }?.name }
       let loggedIn = relayStandings.withLock { $0[Self.relay] }.map { if case .loggedIn = $0 { true } else { false } }
       let relayWay = OfferedWay(
