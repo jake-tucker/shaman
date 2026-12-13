@@ -327,7 +327,16 @@ private func scratchDirectory() throws -> URL {
 
     let homelab = servers?.remotes.first { $0.name == "homelab" }
     #expect(homelab?.identityAlgorithm == "ML-DSA-87")
-    #expect(homelab?.identityStorageClaim == "This machine reports keeping its key in software (file).")
+    #expect(homelab?.identityStorageClaim == "This machine reports keeping its key in software.")
+
+    let empty = FakeCore(.emptyServer)
+    var emptyServersIterator = empty.servers().makeAsyncIterator()
+    let emptyServers = await emptyServersIterator.next()
+    let scratch = emptyServers?.remotes.first { $0.name == "scratch" }
+    #expect(scratch?.identityAlgorithm == "P-256 with ML-DSA-65")
+    #expect(
+      scratch?.identityStorageClaim
+        == "This machine reports splitting its key between hardware and software.")
 
     let pairAgainCore = FakeCore(.pairAgain)
     var pairAgainIterator = pairAgainCore.thisDevice().makeAsyncIterator()
