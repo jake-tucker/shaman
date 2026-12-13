@@ -901,8 +901,19 @@ impl RunLoop {
             }
             Transition::DismissIdentitySoftwareNotice { fingerprint } => {
                 asks.push(runtime(RuntimeRequest::DismissIdentitySoftwareNotice(
-                    crate::protocol::IdentityNoticeDismissal { fingerprint },
+                    crate::protocol::IdentityNoticeDismissal {
+                        fingerprint,
+                        best_available: None,
+                    },
                 )));
+            }
+            Transition::DismissIdentityUpgradeNotice(dismissal) => {
+                asks.push(runtime(RuntimeRequest::DismissIdentitySoftwareNotice(
+                    dismissal,
+                )));
+            }
+            Transition::PrepareFirstUseIdentity(_) | Transition::RetryFirstUseIdentityProbe => {
+                // Staged for post-cutover first-use identity probe/create routes (#1146).
             }
             own => asks.push(Ask::Own(TuiRequest::Transition(own))),
         }
@@ -2652,6 +2663,7 @@ mod tests {
                     icon: None,
                     capabilities: None,
                     posture_ceiling: None,
+                    identity: None,
                 }],
             })
             .expect("discover the remote");

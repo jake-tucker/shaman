@@ -29,6 +29,10 @@ pub enum OwnRequest {
     MarkOnboarded {
         request_id: u64,
     },
+    /// `POST /v1/server/identity/rotate`: replaces this machine's identity with a stronger one.
+    RotateIdentity {
+        request_id: u64,
+    },
 }
 
 /// What one of the window's own requests answered.
@@ -37,6 +41,10 @@ pub enum OwnAnswer {
     Providers(ProvidersAnswer),
     Peers(PeersAnswer),
     MarkedOnboarded {
+        request_id: u64,
+        result: Result<(), ProviderFailure>,
+    },
+    IdentityRotated {
         request_id: u64,
         result: Result<(), ProviderFailure>,
     },
@@ -211,6 +219,14 @@ pub(crate) fn carry_out(
             OwnRequest::MarkOnboarded { request_id } => {
                 let result = administration.mark_onboarded().await.map_err(failure);
                 let _ = answers.send(OwnAnswer::MarkedOnboarded { request_id, result });
+            }
+            OwnRequest::RotateIdentity { request_id } => {
+                let result = administration
+                    .rotate_identity()
+                    .await
+                    .map(drop)
+                    .map_err(failure);
+                let _ = answers.send(OwnAnswer::IdentityRotated { request_id, result });
             }
             OwnRequest::Peers(request) => {
                 let answer = match request {

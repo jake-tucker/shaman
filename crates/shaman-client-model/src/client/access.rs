@@ -504,6 +504,16 @@ const fn needed_by(id: SemanticCommandId) -> Option<PeerCapability> {
         | Id::ServeRelayAdd
         | Id::ServeMoveToHardware
         | Id::ServeDismissIdentityNotice
+        | Id::ServeToggleFingerprint
+        | Id::ServeCopyFingerprint
+        | Id::ServeTogglePeerDetails
+        | Id::ConnectToggleRemoteDetails
+        | Id::ConnectCopyFingerprint
+        | Id::IdentityStepPrevious
+        | Id::IdentityStepNext
+        | Id::IdentityStepConfirm
+        | Id::IdentityStepRetry
+        | Id::IdentityStepCancel
         | Id::ServeClose
         | Id::IdentityModalSwitch
         | Id::IdentityModalChoose

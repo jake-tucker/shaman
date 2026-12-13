@@ -45,7 +45,7 @@ public struct DeviceScreen: View {
       Form {
         if let device = model.device {
           if let pairAgain = device.pairAgain {
-            self.pairAgain(pairAgain)
+            self.pairAgain(pairAgain, warning: device.lingeringAuthorityWarning)
           }
           servers(model.servers?.remotes ?? [])
           relays(model.servers?.relays ?? [])
@@ -71,6 +71,8 @@ public struct DeviceScreen: View {
           } paired: {
             dismiss()
           }
+        case .serverDetails(let remote):
+          ServerDetailsScreen(remote: remote)
         }
       }
       .navigationTitle("Servers & device")
@@ -170,6 +172,10 @@ public struct DeviceScreen: View {
                 .accessibilityIdentifier("server.\(remote.name).way.\(index).login")
             }
           }
+          Button("Identity details") { path.append(.serverDetails(remote)) }
+            .buttonStyle(.borderless)
+            .font(.footnote)
+            .accessibilityIdentifier("server.\(remote.name).details")
         }
         .swipeActions {
           Button("Remove", role: .destructive) { model.removingRemote = remote }
@@ -222,12 +228,18 @@ public struct DeviceScreen: View {
   }
 
   /// Said once where this phone has a new key: until it is dismissed.
-  private func pairAgain(_ words: String) -> some View {
+  private func pairAgain(_ words: String, warning: String?) -> some View {
     Section {
       Label {
         Text(words).accessibilityIdentifier("pairAgain")
       } icon: {
         Image(systemName: "key.horizontal")
+      }
+      if let warning {
+        Text(warning)
+          .font(.footnote)
+          .foregroundStyle(.secondary)
+          .accessibilityIdentifier("pairAgain.warning")
       }
       Button("OK") { Task { await model.dismissPairAgain() } }
         .accessibilityIdentifier("pairAgain.dismiss")
@@ -258,22 +270,69 @@ public struct DeviceScreen: View {
           .foregroundStyle(.secondary)
           .accessibilityIdentifier("device.name.note")
       }
-      VStack(alignment: .leading, spacing: 4) {
-        Text("Fingerprint")
-        Fingerprint(device.fingerprint)
-      }
-      .accessibilityElement(children: .ignore)
-      .accessibilityLabel("Fingerprint")
-      .accessibilityValue(device.fingerprint)
-      .accessibilityIdentifier("device.fingerprint")
-      .contextMenu {
-        Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = device.fingerprint }
+      LabeledContent("Identity", value: device.identityStatus)
+        .accessibilityIdentifier("device.identity")
+      if !device.fingerprint.isEmpty {
+        VStack(alignment: .leading, spacing: 4) {
+          Text("Fingerprint")
+          Fingerprint(device.fingerprint)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Fingerprint")
+        .accessibilityValue(device.fingerprint)
+        .accessibilityIdentifier("device.fingerprint")
+        .contextMenu {
+          Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = device.fingerprint }
+        }
+        Button("Copy fingerprint", systemImage: "doc.on.doc") {
+          UIPasteboard.general.string = device.fingerprint
+        }
+        .accessibilityIdentifier("device.fingerprint.copy")
       }
       LabeledContent("Version", value: appVersion)
         .accessibilityIdentifier("device.version")
       LabeledContent("Protocol", value: String(device.protocolVersion))
         .accessibilityIdentifier("device.protocol")
     }
+  }
+}
+
+/// Saved identity details for a paired server, readable offline without storage ratings or warnings.
+struct ServerDetailsScreen: View {
+  let remote: ServerRow
+
+  var body: some View {
+    Form {
+      Section("Identity") {
+        VStack(alignment: .leading, spacing: 4) {
+          Text("Fingerprint")
+          Fingerprint(remote.fingerprint)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Fingerprint")
+        .accessibilityValue(remote.fingerprint)
+        .accessibilityIdentifier("server.details.fingerprint")
+        .contextMenu {
+          Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = remote.fingerprint }
+        }
+        Button("Copy fingerprint", systemImage: "doc.on.doc") {
+          UIPasteboard.general.string = remote.fingerprint
+        }
+        .accessibilityIdentifier("server.details.copyFingerprint")
+        if let algorithm = remote.identityAlgorithm, !remote.identityUnknown {
+          LabeledContent("Algorithm", value: algorithm)
+            .accessibilityIdentifier("server.details.algorithm")
+        }
+        if let claim = remote.identityStorageClaim {
+          Text(claim)
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .accessibilityIdentifier("server.details.storageClaim")
+        }
+      }
+    }
+    .navigationTitle(remote.name)
+    .navigationBarTitleDisplayMode(.inline)
   }
 }
 
@@ -285,6 +344,8 @@ private enum DeviceRoute: Hashable {
   case scan
   /// Confirming the Invite scanned or pasted.
   case confirm(String)
+  /// Viewing saved identity details of a paired server.
+  case serverDetails(ServerRow)
 }
 
 /// What the sheet of Servers, Relays and This device holds while it is up.

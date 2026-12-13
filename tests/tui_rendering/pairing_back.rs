@@ -375,6 +375,7 @@ fn accepting_refuses_a_name_taken_and_says_what_the_server_refused() {
             icon: None,
             capabilities: None,
             posture_ceiling: None,
+            identity: None,
         }],
     );
     press(&mut application, KeyCode::Down);
@@ -501,6 +502,7 @@ fn studio() -> Remote {
         icon: None,
         capabilities: None,
         posture_ceiling: None,
+        identity: None,
     }
 }
 

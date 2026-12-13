@@ -737,6 +737,7 @@ pub(crate) fn remote(
         icon: None,
         capabilities: None,
         posture_ceiling: None,
+        identity: None,
     }
 }
 
@@ -770,6 +771,7 @@ pub(crate) fn peer(
         paired_at: None,
         last_seen_at: None,
         grant: grant.into(),
+        identity: None,
     }
 }
 

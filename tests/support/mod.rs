@@ -400,6 +400,9 @@ pub fn no_identity_key_yet() -> shaman::protocol::IdentityStanding {
         blast_radius: shaman::protocol::IdentityBlastRadius::default(),
         startup_serving_blocked: None,
         runtime_permanent_failure: None,
+        record: None,
+        upgrade_offer: None,
+        software_consent: None,
     }
 }
 

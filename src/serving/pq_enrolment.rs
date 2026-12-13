@@ -249,6 +249,46 @@ pub(crate) struct PqStoredPeer {
     pub(crate) grant_edits: u64,
 }
 
+impl PqStoredPeer {
+    /// Converts this authenticated peer's declared strategy and algorithm into
+    /// protocol [`crate::protocol::SavedIdentityDetails`].
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) const fn saved_identity_details(&self) -> crate::protocol::SavedIdentityDetails {
+        crate::protocol::SavedIdentityDetails {
+            strategy: match self.strategy {
+                IdentityStrategy::Hardware => crate::protocol::IdentityStrategyTag::Hardware,
+                IdentityStrategy::Hybrid => crate::protocol::IdentityStrategyTag::Hybrid,
+                IdentityStrategy::Software => crate::protocol::IdentityStrategyTag::Software,
+            },
+            algorithm: match self.algorithm {
+                IdentityAlgorithm::MlDsa87 => crate::protocol::IdentityAlgorithmTag::MlDsa87,
+                IdentityAlgorithm::MlDsa65 => crate::protocol::IdentityAlgorithmTag::MlDsa65,
+                IdentityAlgorithm::MlDsa65EcdsaP256Sha512 => {
+                    crate::protocol::IdentityAlgorithmTag::MlDsa65EcdsaP256Sha512
+                }
+            },
+        }
+    }
+
+    /// Projects this authenticated peer into a client-facing [`crate::protocol::Peer`]
+    /// carrying its full 64-hex fingerprint and saved identity details for offline display.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn to_protocol_peer(&self, connected: bool) -> crate::protocol::Peer {
+        let hex = self.fingerprint.to_hex();
+        crate::protocol::Peer {
+            id: hex.clone(),
+            fingerprint: hex,
+            name: self.name.clone(),
+            behind: false,
+            connected,
+            paired_at: Some(self.paired_at),
+            last_seen_at: Some(self.last_seen_at),
+            grant: crate::protocol::StatedGrant::from(self.grant.clone()),
+            identity: Some(self.saved_identity_details()),
+        }
+    }
+}
+
 /// Record of an existing Peer's grant being replaced by a new Invite commit.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct GrantReplacement {

@@ -84,6 +84,9 @@ pub(crate) struct PeersView {
     pub(super) removal: Option<removal::RemovalDialog>,
     /// The Peer whose fingerprint was copied last.
     copied: Option<String>,
+    /// The Peer whose saved identity details (full 64-hex fingerprint, algorithm,
+    /// and attributed storage claim) are currently expanded.
+    expanded_details: Option<String>,
     next_request_id: u64,
 }
 
@@ -197,6 +200,17 @@ impl Window {
         };
         self.services.clipboard.copy(tx, peer.fingerprint.clone());
         self.settings.peers.copied = Some(id.to_owned());
+    }
+
+    /// Toggles the inline details panel (full 64-hex fingerprint and saved
+    /// attributed identity details) for the Peer `id`.
+    pub(crate) fn toggle_peer_details(&mut self, id: &str) {
+        let expanded = &mut self.settings.peers.expanded_details;
+        if expanded.as_deref() == Some(id) {
+            *expanded = None;
+        } else {
+            *expanded = Some(id.to_owned());
+        }
     }
 
     /// Takes that the Server has told its Peers anew: an edit goes on over what its Peer holds now, and what was open
@@ -368,10 +382,29 @@ fn card(window: &Window, peer: &Peer, stacked: bool, kit: &Kit) -> El {
         )
         .child(standing);
 
-    let (edited, removed) = (peer.id.clone(), peer.id.clone());
+    let (edited, detailed, removed) = (peer.id.clone(), peer.id.clone(), peer.id.clone());
+    let details_open = view.expanded_details.as_deref() == Some(peer.id.as_str());
     let actions = row()
         .gap(6.0)
         .center_y()
+        .child(
+            reached(
+                Button::new(if details_open {
+                    "Hide details"
+                } else {
+                    "Details"
+                })
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(move |window: &mut Window, _tx: &mut Tx| {
+                    window.toggle_peer_details(&detailed);
+                })
+                .build(kit)
+                .key(key("details")),
+            )
+            .label(format!("Identity details of {}", peer.name))
+            .expanded(details_open),
+        )
         .child(
             reached(
                 Button::new(EDIT_ACCESS)
@@ -463,6 +496,71 @@ fn card(window: &Window, peer: &Peer, stacked: bool, kit: &Kit) -> El {
                 .color(theme::role(kit, StatusRole::Warning))
                 .wrap(),
         );
+    }
+    if details_open {
+        let copied = window.settings.peers.copied.as_deref() == Some(peer.id.as_str());
+        let copy_id = peer.id.clone();
+        let mut panel = col()
+            .key(key("details-panel"))
+            .w_full()
+            .min_w(0.0)
+            .pt(8.0)
+            .gap(6.0)
+            .border_sides([1.0, 0.0, 0.0, 0.0], c.border_muted)
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        col().grow(1.0).min_w(0.0).child(
+                            text(peer.fingerprint.clone())
+                                .key(key("full-fingerprint"))
+                                .font(TextStyle {
+                                    size: 11.0,
+                                    line_height: 15.0,
+                                    ..kit.ty.mono
+                                })
+                                .color(c.text_muted)
+                                .wrap(),
+                        ),
+                    )
+                    .child(
+                        reached(
+                            Button::new(if copied { COPIED } else { "Copy" })
+                                .variant(ButtonVariant::Outline)
+                                .control_size(ControlSize::Small)
+                                .on_press(move |window: &mut Window, tx: &mut Tx| {
+                                    window.copy_peer_fingerprint(&copy_id, tx);
+                                })
+                                .build(kit)
+                                .key(key("copy-full")),
+                        )
+                        .label(format!("Copy full fingerprint of {}", peer.name)),
+                    ),
+            );
+        if let Some(identity) = said.identity {
+            if let Some(algorithm) = identity.algorithm
+                && !identity.unknown
+            {
+                panel = panel.child(
+                    text(format!("Algorithm: {algorithm}"))
+                        .key(key("identity-algorithm"))
+                        .font(kit.ty.small)
+                        .color(c.text_muted)
+                        .wrap(),
+                );
+            }
+            panel = panel.child(
+                text(identity.storage_claim)
+                    .key(key("identity-claim"))
+                    .font(kit.ty.small)
+                    .color(c.text_muted)
+                    .wrap(),
+            );
+        }
+        card = card.child(panel);
     }
     card.children(editing.map(|edit| editor(edit, stacked, kit)))
 }

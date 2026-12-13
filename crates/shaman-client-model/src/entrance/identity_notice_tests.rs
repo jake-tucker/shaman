@@ -6,8 +6,9 @@
 //! asking the Server to keep the dismissal.
 
 use shaman_protocol::{
-    IdentityBacking, IdentityBlastRadius, IdentityKeyProblem, IdentityNoticeDismissal,
-    IdentityProblemDisposition, IdentityStanding, SoftwareFallbackTier,
+    IdentityBacking, IdentityBlastRadius, IdentityKeyProblem, IdentityKindId,
+    IdentityNoticeDismissal, IdentityProblemDisposition, IdentityStanding, IdentityUpgradeOffer,
+    SoftwareFallbackTier,
 };
 
 use crate::{
@@ -35,6 +36,9 @@ fn standing(backing: IdentityBacking) -> IdentityStanding {
         blast_radius: IdentityBlastRadius::default(),
         startup_serving_blocked: None,
         runtime_permanent_failure: None,
+        record: None,
+        upgrade_offer: None,
+        software_consent: None,
     }
 }
 
@@ -210,7 +214,8 @@ fn dismissing_the_software_key_notice_asks_the_server_to_keep_it_dismissed_and_a
     assert_eq!(
         identity.persisted_dismissal(),
         Some(IdentityNoticeDismissal {
-            fingerprint: "sha256:soft".to_owned()
+            fingerprint: "sha256:soft".to_owned(),
+            best_available: None,
         })
     );
     assert!(model.notices_mut().dismiss(&identity));
@@ -233,5 +238,61 @@ fn dismissing_the_software_key_notice_asks_the_server_to_keep_it_dismissed_and_a
     assert_eq!(
         NoticeIdentity::IdentityStartupBlocked("cause".to_owned()).persisted_dismissal(),
         None
+    );
+}
+
+#[test]
+fn voluntary_upgrade_notice_is_keyed_per_fingerprint_and_best_available_upgrade() {
+    let mut model = model();
+    let fp = "ab".repeat(32);
+
+    let mut hybrid_offer = standing(IdentityBacking::None);
+    hybrid_offer.upgrade_offer = Some(IdentityUpgradeOffer {
+        current_fingerprint: fp.clone(),
+        best_available: IdentityKindId::HybridMlDsa65EcdsaP256Sha512,
+        target_label: "split between the TPM and Windows credential store (P-256 with ML-DSA-65)"
+            .to_owned(),
+        cli_command: "shaman server identity rotate --yes".to_owned(),
+        dismissed: false,
+    });
+    hear(&mut model, hybrid_offer.clone());
+    let notice = model
+        .notices()
+        .showing()
+        .expect("hybrid upgrade notice shown");
+    assert_eq!(
+        notice.identity.persisted_dismissal(),
+        Some(IdentityNoticeDismissal {
+            fingerprint: fp.clone(),
+            best_available: Some(IdentityKindId::HybridMlDsa65EcdsaP256Sha512),
+        })
+    );
+
+    // Dismissing hybrid keeps hybrid down...
+    let dismissed_id = notice.identity.clone();
+    assert!(model.notices_mut().dismiss(&dismissed_id));
+    hear(&mut model, hybrid_offer);
+    assert_eq!(kinds(&model), []);
+
+    // ...but a later stronger hardware ML-DSA-87 upgrade for the SAME fingerprint still appears!
+    let mut hw_offer = standing(IdentityBacking::None);
+    hw_offer.upgrade_offer = Some(IdentityUpgradeOffer {
+        current_fingerprint: fp.clone(),
+        best_available: IdentityKindId::HardwareMlDsa87,
+        target_label: "in the Secure Enclave (ML-DSA-87)".to_owned(),
+        cli_command: "shaman server identity rotate --yes".to_owned(),
+        dismissed: false,
+    });
+    hear(&mut model, hw_offer);
+    let notice = model
+        .notices()
+        .showing()
+        .expect("stronger hardware upgrade still offered");
+    assert_eq!(
+        notice.identity.persisted_dismissal(),
+        Some(IdentityNoticeDismissal {
+            fingerprint: fp,
+            best_available: Some(IdentityKindId::HardwareMlDsa87),
+        })
     );
 }

@@ -862,6 +862,7 @@ fn unreachable_remote_holds_questionnaire_keeping_draft_and_retakes_when_recover
             icon: None,
             capabilities: None,
             posture_ceiling: None,
+            identity: None,
         }])),
     );
     rt.update({

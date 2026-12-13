@@ -58,6 +58,7 @@ use super::{
     found_machines::{FoundMachine, FoundMachines, GroupState, MachineGroup, MachineState},
     icon_picker,
     identity_modal::{CANCEL, IdentityButtons},
+    identity_step::RequestingOverlay,
     keymap::binding_label,
     list_editor::ListEditorView,
     list_window::WindowEntry,
@@ -733,22 +734,12 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         main.width.saturating_sub(4).min(88),
         main.height.saturating_sub(2).min(18),
     );
-    if let Some(label) = overlay.loading_label() {
-        render_overlay_box(
-            frame,
-            state,
-            SelectionSurface::Connect,
-            area,
-            wrapped_lines(label, area.width.saturating_sub(2), theme.text.subdued),
-            " Connect ",
-            theme,
-        );
-        return;
-    }
-    if let Some((invite, error)) = overlay.invite_entry() {
-        let on_windows = state.platform == shaman_client_model::chord::Platform::Windows;
-        let (lines, wsl_shortcut_row) =
-            invite_entry_lines(overlay, invite, error, area, on_windows, theme);
+    if (state.identity_step.is_open_for(RequestingOverlay::Pair)
+        || state.identity_step.is_open_for(RequestingOverlay::Connect))
+        && let Some(lines) = state
+            .identity_step
+            .render_lines(area.width.saturating_sub(2), theme)
+    {
         render_overlay_box(
             frame,
             state,
@@ -758,7 +749,64 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
             " Connect ",
             theme,
         );
-        if let Some(row) = wsl_shortcut_row {
+        return;
+    }
+    let step_notice = state
+        .identity_step_notice
+        .as_ref()
+        .filter(|(owner, _, _)| {
+            matches!(owner, RequestingOverlay::Pair | RequestingOverlay::Connect)
+        })
+        .map(|(_, text, warning)| {
+            wrapped_lines(
+                text,
+                area.width.saturating_sub(2),
+                if *warning {
+                    theme.feedback.warning
+                } else {
+                    theme.feedback.success
+                },
+            )
+        })
+        .unwrap_or_default();
+    if let Some(label) = overlay.loading_label() {
+        let mut lines = step_notice;
+        lines.extend(wrapped_lines(
+            label,
+            area.width.saturating_sub(2),
+            theme.text.subdued,
+        ));
+        render_overlay_box(
+            frame,
+            state,
+            SelectionSurface::Connect,
+            area,
+            lines,
+            " Connect ",
+            theme,
+        );
+        return;
+    }
+    if let Some((invite, error)) = overlay.invite_entry() {
+        let on_windows = state.platform == shaman_client_model::chord::Platform::Windows;
+        let (mut lines, wsl_shortcut_row) =
+            invite_entry_lines(overlay, invite, error, area, on_windows, theme);
+        let notice_len = step_notice.len();
+        if notice_len > 0 {
+            let mut combined = step_notice;
+            combined.extend(lines);
+            lines = combined;
+        }
+        render_overlay_box(
+            frame,
+            state,
+            SelectionSurface::Connect,
+            area,
+            lines,
+            " Connect ",
+            theme,
+        );
+        if let Some(row) = wsl_shortcut_row.map(|row| row + notice_len) {
             let inner = Rect::new(
                 area.x.saturating_add(1),
                 area.y.saturating_add(1),
@@ -844,7 +892,7 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         // Nothing an Invite offers is left out before it is trusted: what
         // the box cannot hold scrolls, and says where more of it is.
         let keys = wrapped_lines(
-            "Enter trust · Esc cancel",
+            "Enter trust · y copy fingerprint · Esc cancel",
             content_width,
             theme.text.subdued,
         );
@@ -853,7 +901,7 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
             lines.extend(keys);
         } else {
             let keys = wrapped_lines(
-                "↑↓ scroll · Enter trust · Esc cancel",
+                "↑↓ scroll · Enter trust · y copy fingerprint · Esc cancel",
                 content_width,
                 theme.text.subdued,
             );
@@ -1158,8 +1206,53 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         .iter()
         .flat_map(|said| wrapped_lines(said, area.width.saturating_sub(2), theme.text.subdued))
         .collect::<Vec<_>>();
-    let remote_capacity = usize::from(area.height.saturating_sub(2))
-        .saturating_sub(2 + note_rows + detail.len() + through.len() + offer_detail.len());
+    let remote_identity_detail = if state.connect_remote_details_open
+        && let Some(PickerRow::Remote(remote)) = selected_row
+    {
+        let content_width = area.width.saturating_sub(2);
+        let mut details = vec![Line::styled(
+            format!("Remote details · {}", remote.name),
+            theme.text.primary.add_modifier(Modifier::BOLD),
+        )];
+        details.extend(wrapped_lines(
+            &format!("Fingerprint: {}", remote.fingerprint),
+            content_width,
+            theme.text.primary,
+        ));
+        if let Some(identity) = &remote.identity {
+            let shown = shaman_client_model::identity_copy::describe_saved_identity(identity);
+            if let Some(alg) = shown.algorithm
+                && !shown.unknown
+            {
+                details.extend(wrapped_lines(
+                    &format!("Algorithm: {alg}"),
+                    content_width,
+                    theme.text.subdued,
+                ));
+            }
+            details.extend(wrapped_lines(
+                shown.storage_claim,
+                content_width,
+                theme.text.subdued,
+            ));
+        }
+        details.extend(wrapped_lines(
+            "y copy fingerprint · v hide details",
+            content_width,
+            theme.text.subdued,
+        ));
+        details
+    } else {
+        Vec::new()
+    };
+    let remote_capacity = usize::from(area.height.saturating_sub(2)).saturating_sub(
+        2 + note_rows
+            + step_notice.len()
+            + detail.len()
+            + through.len()
+            + offer_detail.len()
+            + remote_identity_detail.len(),
+    );
     let mut remote_rows = vec![Line::styled(
         if overlay.selected() == 0 {
             "› Local"
@@ -1219,6 +1312,7 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
             )
         }));
     }
+    lines.extend(step_notice);
     lines.extend(overlay.remotes_window().show(
         remote_rows,
         remote_capacity,
@@ -1227,6 +1321,7 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
     lines.extend(detail);
     lines.extend(through);
     lines.extend(offer_detail);
+    lines.extend(remote_identity_detail);
     if let Some((note, failed)) = overlay.picker_note() {
         lines.push(Line::styled(
             note.to_owned(),
@@ -1707,9 +1802,34 @@ fn render_relay_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, the
         main.height.saturating_sub(2).min(18),
     );
     let content_width = area.width.saturating_sub(2);
+    if state.identity_step.is_open_for(RequestingOverlay::Relay)
+        && let Some(step_lines) = state.identity_step.render_lines(content_width, theme)
+    {
+        render_overlay_box(
+            frame,
+            state,
+            SelectionSurface::Relay,
+            area,
+            step_lines,
+            " Relays ",
+            theme,
+        );
+        return;
+    }
     let heading =
         |text: String| Line::styled(text, theme.text.primary.add_modifier(Modifier::BOLD));
     let mut lines = Vec::new();
+    if let Some((RequestingOverlay::Relay, text, warning)) = &state.identity_step_notice {
+        lines.extend(wrapped_lines(
+            text,
+            content_width,
+            if *warning {
+                theme.feedback.warning
+            } else {
+                theme.feedback.success
+            },
+        ));
+    }
     if let Some(label) = overlay.loading_label() {
         lines.push(Line::styled(label, theme.text.subdued));
     } else if let Some((address, error)) = overlay.address_entry() {
@@ -1939,7 +2059,7 @@ fn way_lines(
 }
 
 /// `keys` said one after another, each kept whole on a line where it fits on one.
-fn key_lines(keys: &[&str], width: u16, style: Style) -> Vec<Line<'static>> {
+pub(super) fn key_lines(keys: &[&str], width: u16, style: Style) -> Vec<Line<'static>> {
     const BETWEEN: &str = " · ";
     let mut lines = Vec::<String>::new();
     for key in keys {
@@ -1961,7 +2081,7 @@ fn key_lines(keys: &[&str], width: u16, style: Style) -> Vec<Line<'static>> {
 }
 
 /// `text` wrapped to `width`, each Row of it in `style`.
-fn wrapped_lines(text: &str, width: u16, style: Style) -> Vec<Line<'static>> {
+pub(super) fn wrapped_lines(text: &str, width: u16, style: Style) -> Vec<Line<'static>> {
     TextLayout::new(text, width)
         .rows()
         .map(|row| Line::styled(row.text.to_owned(), style))
@@ -2125,6 +2245,15 @@ fn render_serve_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, the
     };
     const VIEW: &str = " Serving and peers ";
     const INVITE: &str = " Serve ";
+    if state.identity_step.is_open_for(RequestingOverlay::Serve) {
+        let step_area = area(20);
+        if let Some(lines) = state
+            .identity_step
+            .render_lines(step_area.width.saturating_sub(2), theme)
+        {
+            return draw(step_area, INVITE, lines);
+        }
+    }
     if overlay.is_preparing() {
         let lines = vec![Line::styled("Preparing serving…", theme.text.subdued)];
         return draw(area(18), INVITE, lines);
@@ -2167,29 +2296,124 @@ const MOVE_TO_HARDWARE_KEY: &str = "h move to hardware";
 /// dismissed for good says, where that Notice stands.
 const DISMISS_IDENTITY_NOTICE_KEY: &str = "d don't remind me again";
 
-/// The Rows `/serve` says the Client's own Server's identity key is
-/// software-backed on, naming where it is kept, and the keys that move it
-/// to hardware, and keep the Notice saying it could be dismissed, where
-/// they are offered: nothing where it is hardware-backed, or the Server
-/// warns of nothing.
+/// The Rows `/serve` shows for this machine's local identity: quiet persistent
+/// actual storage + algorithm (absent / present / unreadable / unusable /
+/// unsupported), persistent protection warning ONLY for software alone, easy
+/// full 64-hex fingerprint reveal (`f`) and copy (`y`), and voluntary strongest
+/// upgrade offer (`h` / `d`).
 fn serve_identity_lines(state: &TuiState, width: u16, theme: &Theme) -> Vec<Line<'static>> {
-    let Some((tier, _)) = state.software_identity() else {
-        return Vec::new();
+    let mut lines = Vec::new();
+    if let Some((RequestingOverlay::Serve, text, warning)) = &state.identity_step_notice {
+        lines.extend(wrapped_lines(
+            text,
+            width,
+            if *warning {
+                theme.feedback.warning
+            } else {
+                theme.feedback.success
+            },
+        ));
+    }
+    let Some(standing) = state.model.identity_standing() else {
+        return lines;
     };
-    let kept_in = match tier {
-        crate::protocol::SoftwareFallbackTier::System => "platform credential store",
-        crate::protocol::SoftwareFallbackTier::File
-        | crate::protocol::SoftwareFallbackTier::Unknown => "owner-only file",
-    };
-    let mut said = format!("! Identity key is software-backed ({kept_in})");
     let keys = state.serve_identity_keys();
-    if keys.move_to_hardware {
-        said.push_str(&format!(" · {MOVE_TO_HARDWARE_KEY}"));
+    if let Some(record) = &standing.record {
+        let shown = shaman_client_model::identity_copy::describe_local_record(record);
+        let is_legacy_p256 = matches!(
+            record,
+            crate::protocol::LocalIdentityRecordState::Present { algorithm, .. }
+                if algorithm == "P-256"
+        );
+        if !is_legacy_p256 {
+            let (prefix, style) = match shown.state {
+                shaman_client_model::identity_copy::LocalIdentityDisplayState::Present
+                    if shown.software_warning.is_some() =>
+                {
+                    ("! Identity: ", theme.feedback.warning)
+                }
+                shaman_client_model::identity_copy::LocalIdentityDisplayState::Unreadable
+                | shaman_client_model::identity_copy::LocalIdentityDisplayState::Unusable => {
+                    ("! Identity: ", theme.feedback.error)
+                }
+                shaman_client_model::identity_copy::LocalIdentityDisplayState::Unsupported => {
+                    ("! Identity: ", theme.feedback.warning)
+                }
+                shaman_client_model::identity_copy::LocalIdentityDisplayState::Absent
+                | shaman_client_model::identity_copy::LocalIdentityDisplayState::Present => {
+                    ("Identity: ", theme.text.subdued)
+                }
+            };
+            let mut summary_line = format!("{prefix}{}", shown.summary);
+            if let Some(detail) = &shown.detail {
+                summary_line.push_str(&format!(" ({detail})"));
+            }
+            lines.extend(wrapped_lines(&summary_line, width, style));
+            if let Some(warning) = &shown.software_warning {
+                lines.extend(wrapped_lines(warning, width, theme.feedback.warning));
+            }
+            if let Some(offer) = &standing.upgrade_offer
+                && standing.release_build
+            {
+                let mut offer_line =
+                    shaman_client_model::identity_copy::upgrade_offer_summary(offer);
+                if keys.move_to_hardware {
+                    offer_line.push_str(" · h upgrade identity");
+                }
+                if keys.dismiss_notice {
+                    offer_line.push_str(&format!(" · {DISMISS_IDENTITY_NOTICE_KEY}"));
+                }
+                lines.extend(wrapped_lines(&offer_line, width, theme.text.primary));
+            }
+            if state.serve_fingerprint_revealed
+                && let Some(fp) = shown.fingerprint.as_deref()
+            {
+                lines.extend(wrapped_lines(
+                    &format!("Fingerprint: {fp}"),
+                    width,
+                    theme.text.primary,
+                ));
+                lines.extend(wrapped_lines(
+                    "y copy fingerprint · f hide fingerprint",
+                    width,
+                    theme.text.subdued,
+                ));
+            }
+            return lines;
+        }
     }
-    if keys.dismiss_notice {
-        said.push_str(&format!(" · {DISMISS_IDENTITY_NOTICE_KEY}"));
+
+    // Legacy pre-cutover fallback when `standing.record` is absent or legacy P-256.
+    if let Some((tier, _)) = state.software_identity() {
+        let kept_in = match tier {
+            crate::protocol::SoftwareFallbackTier::System => "platform credential store",
+            crate::protocol::SoftwareFallbackTier::File
+            | crate::protocol::SoftwareFallbackTier::Unknown => "owner-only file",
+        };
+        let mut said = format!("! Identity key is software-backed ({kept_in})");
+        if keys.move_to_hardware {
+            said.push_str(&format!(" · {MOVE_TO_HARDWARE_KEY}"));
+        }
+        if keys.dismiss_notice {
+            said.push_str(&format!(" · {DISMISS_IDENTITY_NOTICE_KEY}"));
+        }
+        lines.extend(wrapped_lines(&said, width, theme.feedback.warning));
     }
-    wrapped_lines(&said, width, theme.feedback.warning)
+    if state.serve_fingerprint_revealed
+        && let Some(fp) = state.local_identity_fingerprint()
+    {
+        lines.extend(wrapped_lines(
+            &format!("Fingerprint: {fp}"),
+            width,
+            theme.text.primary,
+        ));
+        lines.extend(wrapped_lines(
+            "y copy fingerprint · f hide fingerprint",
+            width,
+            theme.text.subdued,
+        ));
+    }
+    lines
 }
 
 /// The identity modal, centred over the main view and over every overlay:

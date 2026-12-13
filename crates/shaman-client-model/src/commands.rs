@@ -463,6 +463,26 @@ pub enum SemanticCommandId {
     /// Has the Server keep the Notice that hardware could keep the
     /// software-backed identity key dismissed for good, for that key.
     ServeDismissIdentityNotice,
+    /// Reveals or hides this machine's full 64-hex fingerprint in `/serve`.
+    ServeToggleFingerprint,
+    /// Copies the revealed full fingerprint (local or peer) in `/serve`.
+    ServeCopyFingerprint,
+    /// Reveals or hides the selected peer's saved identity details in `/serve`.
+    ServeTogglePeerDetails,
+    /// Reveals or hides the selected remote's saved identity details in `/connect`.
+    ConnectToggleRemoteDetails,
+    /// Copies the full fingerprint shown in `/connect` preview or remote details.
+    ConnectCopyFingerprint,
+    /// Moves backward in the inline first-use identity step.
+    IdentityStepPrevious,
+    /// Moves forward in the inline first-use identity step.
+    IdentityStepNext,
+    /// Confirms the highlighted choice in the inline first-use identity step.
+    IdentityStepConfirm,
+    /// Retries hardware capability probing in the inline first-use identity step.
+    IdentityStepRetry,
+    /// Cancels or steps back from the inline first-use identity step.
+    IdentityStepCancel,
     ServeClose,
     /// Moves the keys of the identity modal between its act and `Cancel`.
     IdentityModalSwitch,
@@ -1066,6 +1086,16 @@ impl SemanticCommandId {
             Self::ServeRelayAdd => "serve.relay.add",
             Self::ServeMoveToHardware => "serve.identity.move-to-hardware",
             Self::ServeDismissIdentityNotice => "serve.identity.dismiss-notice",
+            Self::ServeToggleFingerprint => "serve.identity.toggle-fingerprint",
+            Self::ServeCopyFingerprint => "serve.identity.copy-fingerprint",
+            Self::ServeTogglePeerDetails => "serve.peer.toggle-details",
+            Self::ConnectToggleRemoteDetails => "connect.remote.toggle-details",
+            Self::ConnectCopyFingerprint => "connect.fingerprint.copy",
+            Self::IdentityStepPrevious => "identity.step.previous",
+            Self::IdentityStepNext => "identity.step.next",
+            Self::IdentityStepConfirm => "identity.step.confirm",
+            Self::IdentityStepRetry => "identity.step.retry",
+            Self::IdentityStepCancel => "identity.step.cancel",
             Self::ServeClose => "serve.close",
             Self::IdentityModalSwitch => "identity.switch",
             Self::IdentityModalChoose => "identity.choose",

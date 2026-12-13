@@ -364,14 +364,27 @@ impl Administration {
         .await
     }
 
+    /// Dismisses, for good, the voluntary upgrade notice (or legacy software-backed
+    /// notice when `dismissal.best_available` is `None`).
+    pub async fn dismiss_identity_notice(
+        &self,
+        dismissal: crate::protocol::IdentityNoticeDismissal,
+    ) -> Result<()> {
+        self.post_answering_nothing(
+            &["server", "identity", "software-notice-dismiss"],
+            &dismissal,
+            "Identity software notice dismissal",
+        )
+        .await
+    }
+
     /// Dismisses, for good, the notice that hardware could keep the
     /// software-backed identity key whose fingerprint is `fingerprint`.
     pub async fn dismiss_identity_software_notice(&self, fingerprint: String) -> Result<()> {
-        self.post_answering_nothing(
-            &["server", "identity", "software-notice-dismiss"],
-            &crate::protocol::IdentityNoticeDismissal { fingerprint },
-            "Identity software notice dismissal",
-        )
+        self.dismiss_identity_notice(crate::protocol::IdentityNoticeDismissal {
+            fingerprint,
+            best_available: None,
+        })
         .await
     }
 

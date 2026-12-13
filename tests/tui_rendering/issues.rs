@@ -1329,6 +1329,7 @@ fn beside_a_remote() -> Desk {
             icon: None,
             capabilities: None,
             posture_ceiling: None,
+            identity: None,
         },
     ])))
     .expect("the Server says which Remotes it is paired with");

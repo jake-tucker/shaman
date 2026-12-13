@@ -106,8 +106,8 @@ mod hardware;
 mod identity;
 pub(crate) mod identity_custody;
 pub(crate) mod identity_marker;
-mod identity_policy;
-mod identity_selection;
+pub(crate) mod identity_policy;
+pub(crate) mod identity_selection;
 pub(crate) mod legacy_migration;
 // Windows and Linux read a TPM's raw coordinates and scalars; macOS's
 // Secure Enclave answers with DER already.
@@ -821,6 +821,10 @@ struct StoredPeer {
     /// [`PeerRecords::last_seen`] says when it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_seen_at: Option<SessionTimestamp>,
+    /// Declared strategy and algorithm saved from successful authentication at
+    /// pairing for offline details (ADR-0115, #1123).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity: Option<crate::protocol::SavedIdentityDetails>,
     /// How many times its Grant was edited since this Server started, so it is
     /// told each time, however soon after another that leaves it as it was.
     #[serde(skip)]
@@ -886,6 +890,7 @@ impl StoredPeer {
             paired_at: self.paired_at,
             last_seen_at: self.last_seen_at,
             grant: self.grant().into(),
+            identity: self.identity,
         }
     }
 
@@ -2546,6 +2551,7 @@ impl ServingController {
                 posture_ceiling: grant.posture_ceiling(),
                 paired_at: Some(now),
                 last_seen_at: Some(now),
+                identity: None,
                 grant_edits: held_before.as_ref().map_or(0, |peer| peer.grant_edits + 1),
             };
             let paired = enrolled.listed(false, self.peers.is_connected(&id));
@@ -4326,6 +4332,7 @@ mod tests {
             posture_ceiling: grant.posture_ceiling(),
             paired_at: None,
             last_seen_at: None,
+            identity: None,
             grant_edits: 0,
         }
     }

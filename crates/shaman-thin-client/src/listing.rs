@@ -2116,6 +2116,7 @@ impl Listings {
                     .as_ref()
                     .map(|grant| grant.capabilities().to_vec()),
                 posture_ceiling: answered.grant.as_ref().map(PeerGrant::posture_ceiling),
+                identity: None,
             },
             public_key: answered.fingerprint.as_bytes().to_vec(),
             answered: Vec::new(),

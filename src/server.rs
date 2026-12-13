@@ -7438,6 +7438,9 @@ mod tests {
             blast_radius: crate::protocol::IdentityBlastRadius::default(),
             startup_serving_blocked: None,
             runtime_permanent_failure: None,
+            record: None,
+            upgrade_offer: None,
+            software_consent: None,
         });
         let redeeming = tempfile::tempdir().expect("create the redeemer's directory");
         let identity = Arc::new(MadeLater(std::sync::Mutex::new(None)));
@@ -7559,6 +7562,9 @@ mod tests {
             blast_radius: crate::protocol::IdentityBlastRadius::default(),
             startup_serving_blocked: None,
             runtime_permanent_failure: None,
+            record: None,
+            upgrade_offer: None,
+            software_consent: None,
         });
         let redeeming = tempfile::tempdir().expect("create the redeemer's directory");
         let remotes = crate::pairing::Redeemer::new(

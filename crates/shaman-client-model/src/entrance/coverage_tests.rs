@@ -327,6 +327,7 @@ fn the_servers_listing_of_its_remotes_says_what_it_changed_whichever_outlook_is_
         icon: None,
         capabilities: None,
         posture_ceiling: None,
+        identity: None,
     };
     lifecycle_at(
         &mut model,
@@ -371,6 +372,7 @@ fn renaming_a_remote_rekeys_open_session_draft_and_inflight_prompt_in_place() {
         icon: None,
         capabilities: None,
         posture_ceiling: None,
+        identity: None,
     };
     lifecycle_at(
         &mut model,
@@ -531,6 +533,7 @@ fn renaming_a_remote_rekeys_open_session_draft_and_inflight_prompt_in_place() {
         icon: None,
         capabilities: None,
         posture_ceiling: None,
+        identity: None,
     };
     study_remote.icon = None;
     lifecycle_at(
@@ -566,6 +569,7 @@ fn coalesced_remote_rename_chains_and_swaps_rekey_atomically_without_clobbering(
         icon: None,
         capabilities: None,
         posture_ceiling: None,
+        identity: None,
     };
     let a = Outlook::Remote("a".to_owned());
     let b = Outlook::Remote("b".to_owned());
@@ -704,6 +708,7 @@ fn coalesced_remove_and_rename_onto_removed_name_preserves_the_surviving_remote(
         icon: None,
         capabilities: None,
         posture_ceiling: None,
+        identity: None,
     };
     let studio_origin = Outlook::Remote("studio".to_owned());
     let laptop_origin = Outlook::Remote("laptop".to_owned());
@@ -1376,6 +1381,7 @@ fn remote_failed_under_open_session_leaves_for_landing_moves_draft_and_keeps_inc
             icon: None,
             capabilities: None,
             posture_ceiling: None,
+            identity: None,
         };
         lifecycle_at(
             &mut model,
@@ -1476,6 +1482,7 @@ fn remote_failed_under_open_session_leaves_for_landing_moves_draft_and_keeps_inc
                 icon: None,
                 capabilities: None,
                 posture_ceiling: None,
+                identity: None,
             }]),
             moment(),
         );
@@ -1498,6 +1505,7 @@ fn remote_failed_while_outlook_is_elsewhere_drops_rows_silently_and_heals_on_upd
         icon: None,
         capabilities: None,
         posture_ceiling: None,
+        identity: None,
     };
     lifecycle_at(
         &mut model,

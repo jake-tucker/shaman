@@ -145,6 +145,12 @@ struct PairingStart: View {
           } icon: {
             Image(systemName: "key.horizontal")
           }
+          if let warning = device?.lingeringAuthorityWarning {
+            Text(warning)
+              .font(.footnote)
+              .foregroundStyle(.secondary)
+              .accessibilityIdentifier("pairAgain.warning")
+          }
           Button("OK") { Task { await dismissPairAgain() } }
             .accessibilityIdentifier("pairAgain.dismiss")
         }
@@ -289,6 +295,13 @@ struct ConfirmationScreen: View {
       .accessibilityLabel("Fingerprint")
       .accessibilityValue(invite.fingerprint)
       .accessibilityIdentifier("confirm.fingerprint")
+      .contextMenu {
+        Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = invite.fingerprint }
+      }
+      Button("Copy fingerprint", systemImage: "doc.on.doc") {
+        UIPasteboard.general.string = invite.fingerprint
+      }
+      .accessibilityIdentifier("confirm.copyFingerprint")
     }
     Section("Ways") {
       ForEach(Array(invite.ways.enumerated()), id: \.offset) { index, way in

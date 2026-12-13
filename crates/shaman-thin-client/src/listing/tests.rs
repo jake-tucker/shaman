@@ -2026,6 +2026,7 @@ fn a_pairing_ended_is_ended_for_its_own_generation_alone() {
                         icon: None,
                         capabilities: None,
                         posture_ceiling: None,
+                        identity: None,
                     },
                     public_key: b"desk-key".to_vec(),
                     answered: Vec::new(),

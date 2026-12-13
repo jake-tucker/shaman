@@ -25,6 +25,7 @@ fn laptop(grant: PeerGrant) -> Peer {
         paired_at: before(3 * DAY),
         last_seen_at: before(2 * HOUR),
         grant: grant.into(),
+        identity: None,
     }
 }
 

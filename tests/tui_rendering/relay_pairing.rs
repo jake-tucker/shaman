@@ -3735,6 +3735,7 @@ fn redeemed(application: &mut Application, request: ConnectRequest) {
                 icon: None,
                 capabilities: None,
                 posture_ceiling: None,
+                identity: None,
             },
         })
         .expect("take the remote redeemed");

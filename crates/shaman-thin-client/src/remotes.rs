@@ -20,7 +20,7 @@ use std::{
     time::Duration,
 };
 
-use shaman_client_model::remote_access::RemoteAccess;
+use shaman_client_model::{identity_copy::describe_saved_identity, remote_access::RemoteAccess};
 use shaman_pairing::{Redeemer, StoredRemote, WayStanding, canonical_relay, relay::undiallable};
 use shaman_protocol::{Remote, Way};
 use tokio::sync::watch;
@@ -57,6 +57,17 @@ pub struct ServerRow {
     pub ways: Vec<WayRow>,
     /// What removing it asks before it is done.
     pub removal: String,
+    /// Authenticated algorithm saved for this server (e.g. `"ML-DSA-87"`),
+    /// omitted when unknown or absent.
+    pub identity_algorithm: Option<String>,
+    /// Saved storage claim attributed to the server (e.g. `"This machine
+    /// reports keeping its key in hardware."`), or `"Update Shaman on this
+    /// machine to recognise this identity."` when unknown. Kept offline; never
+    /// updated by a failed attempt.
+    pub identity_storage_claim: Option<String>,
+    /// True when the saved identity uses an unrecognised format, strategy, or
+    /// algorithm.
+    pub identity_unknown: bool,
 }
 
 /// One way of a Remote, and how it stood when it was last asked.
@@ -960,6 +971,7 @@ fn row(remote: &Remote, standings: Option<&Standings>, relays: &Relays) -> Serve
             }
         })
         .collect();
+    let saved_identity = remote.identity.as_ref().map(describe_saved_identity);
     ServerRow {
         remote: remote.fingerprint.clone(),
         name: remote.name.clone(),
@@ -971,6 +983,14 @@ fn row(remote: &Remote, standings: Option<&Standings>, relays: &Relays) -> Serve
              remove this phone too. Seeing it again takes a new invite.",
             name = remote.name
         ),
+        identity_algorithm: saved_identity
+            .as_ref()
+            .and_then(|details| details.algorithm)
+            .map(str::to_owned),
+        identity_storage_claim: saved_identity
+            .as_ref()
+            .map(|details| details.storage_claim.to_owned()),
+        identity_unknown: saved_identity.is_some_and(|details| details.unknown),
     }
 }
 
@@ -1066,5 +1086,47 @@ mod tests {
             standing(WayStanding::NotAnswering)
         ));
         assert_eq!(shown(&held), Some(standing(WayStanding::NotAnswering)));
+    }
+
+    #[test]
+    fn server_row_preserves_saved_identity_details_offline_and_attributes_storage_claim() {
+        use shaman_protocol::{
+            IdentityAlgorithmTag, IdentityStrategyTag, Remote, RemoteStatus, SavedIdentityDetails,
+        };
+
+        let saved = Remote {
+            name: "workstation".to_owned(),
+            ways: vec![Way::Direct("192.168.1.20:7791".parse().unwrap())],
+            fingerprint: "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+                .to_owned(),
+            status: RemoteStatus::Available,
+            icon: None,
+            capabilities: None,
+            posture_ceiling: None,
+            identity: Some(SavedIdentityDetails {
+                strategy: IdentityStrategyTag::Hardware,
+                algorithm: IdentityAlgorithmTag::MlDsa87,
+            }),
+        };
+        let details = super::describe_saved_identity(saved.identity.as_ref().unwrap());
+        assert_eq!(details.algorithm, Some("ML-DSA-87"));
+        assert_eq!(
+            details.storage_claim,
+            "This machine reports keeping its key in hardware."
+        );
+        assert!(!details.unknown);
+
+        // Unknown identity reads the exact update message and omits algorithm.
+        let unknown = SavedIdentityDetails {
+            strategy: IdentityStrategyTag::Unknown,
+            algorithm: IdentityAlgorithmTag::Unknown,
+        };
+        let unknown_display = super::describe_saved_identity(&unknown);
+        assert_eq!(unknown_display.algorithm, None);
+        assert_eq!(
+            unknown_display.storage_claim,
+            "Update Shaman on this machine to recognise this identity."
+        );
+        assert!(unknown_display.unknown);
     }
 }

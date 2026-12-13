@@ -163,6 +163,7 @@ mod tests {
             icon: None,
             capabilities: None,
             posture_ceiling: None,
+            identity: None,
         }
     }
 

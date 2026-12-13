@@ -21,19 +21,25 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use shaman_identity::{Fingerprint, IdentityKind};
 use tokio::sync::watch;
 
 use crate::{
     protocol::{
         self, HardwareProbeOutcome, HardwareProbeStatus, IdentityBlastRadius, IdentityCleared,
-        IdentityKeyProblem, IdentityResetAnswer, IdentityRotateAnswer, IdentityStanding,
-        IdentityStatus, ServingSettings, SettingsSnapshot,
+        IdentityKeyProblem, IdentityKindId, IdentityNoticeDismissal, IdentityResetAnswer,
+        IdentityRotateAnswer, IdentityStanding, IdentityStatus, IdentityUpgradeOffer,
+        LocalIdentityRecordState, ServingSettings, SettingsSnapshot, SoftwareTierConsentStatus,
     },
     relays::RelayController,
     runtime::IdentityStoreChoice,
     serving::{
         HardwareProbe, IdentityBacking, IdentityKey, IdentityKeyUnavailable, IdentityPause,
         IdentityPolicy, ServingController, SoftwareFallbackTier,
+        identity_custody::IDENTITY_MARKER_FILE,
+        identity_marker::{IdentityMarker, MarkerReadError, UNKNOWN_IDENTITY_MESSAGE},
+        identity_policy::PqIdentityPolicy,
+        identity_selection::software_risk_explanation,
     },
 };
 
@@ -57,6 +63,7 @@ pub(crate) struct AdminRun {
 
 /// What the hardware answered of whether it could keep a key, asked while
 /// the software-backed key whose fingerprint this is was kept.
+#[derive(Clone)]
 struct HardwareFinding {
     fingerprint: String,
     probe: HardwareProbeStatus,
@@ -138,6 +145,9 @@ impl IdentityAdmin {
                 blast_radius: IdentityBlastRadius::default(),
                 startup_serving_blocked: None,
                 runtime_permanent_failure: None,
+                record: None,
+                upgrade_offer: None,
+                software_consent: None,
             }),
             hardware_found: StdMutex::default(),
             telling: StdMutex::default(),
@@ -328,10 +338,30 @@ impl IdentityAdmin {
         } else {
             None
         };
-        let inspected = inner.identity.inspect()?;
+        // Check for a PQ `server-identity.json` (present, unreadable, or unsupported)
+        // before asking legacy `IdentityKey::inspect()`, which expects pre-cutover `kept_in`.
+        let inspected = match inner.identity.inspect() {
+            Ok(inspected) => Some(inspected),
+            Err(error) => {
+                let marker_path = inner.data_dir.join(IDENTITY_MARKER_FILE);
+                if marker_path.exists() {
+                    None
+                } else {
+                    return Err(error);
+                }
+            }
+        };
+        let legacy_backing = inspected
+            .as_ref()
+            .map_or(IdentityBacking::None, |inspected| inspected.backing.clone());
+        let legacy_policy = inspected
+            .as_ref()
+            .map(|inspected| inspected.policy.clone())
+            .unwrap_or_else(|| IdentityPolicy::read(&inner.data_dir).unwrap_or_default());
         let strongest_software_tier = match &asked {
             Some((_, raw_probed))
-                if matches!(inspected.backing, IdentityBacking::None)
+                if matches!(legacy_backing, IdentityBacking::None)
+                    && inspected.is_some()
                     && inner.run.release_build
                     && IdentityKey::probe_fallback_eligible(raw_probed) =>
             {
@@ -343,7 +373,7 @@ impl IdentityAdmin {
         // which the hardware was asked of without changing anything.
         let hardware_probe = asked
             .map(|(status, _)| status)
-            .or_else(|| match &inspected.backing {
+            .or_else(|| match &legacy_backing {
                 IdentityBacking::Software { fingerprint, .. } => inner
                     .hardware_found()
                     .as_ref()
@@ -351,11 +381,13 @@ impl IdentityAdmin {
                     .map(|found| found.probe.clone()),
                 IdentityBacking::None | IdentityBacking::Hardware { .. } => None,
             });
+        let record = self.local_record_state(&legacy_backing);
+        let software_consent = self.software_consent_status();
+        let upgrade_offer = self.upgrade_offer_for(&record);
         Ok(IdentityStatus {
-            backing: self.backing(&inspected.backing, &inspected.policy),
-            allow_software: inspected.policy.allow_software.map(Into::into),
-            dismissed_software_notice_fingerprint: inspected
-                .policy
+            backing: self.backing(&legacy_backing, &legacy_policy),
+            allow_software: legacy_policy.allow_software.map(Into::into),
+            dismissed_software_notice_fingerprint: legacy_policy
                 .dismissed_software_notice_fingerprint,
             blast_radius: self.blast_radius(),
             shaman_identity_store_override: inner
@@ -365,6 +397,9 @@ impl IdentityAdmin {
             hardware_probe,
             release_build: inner.run.release_build,
             strongest_software_tier,
+            record: Some(record),
+            upgrade_offer,
+            software_consent,
         })
     }
 
@@ -391,11 +426,30 @@ impl IdentityAdmin {
         self.status(false).await
     }
 
-    /// Dismisses, for good, the notice that hardware could keep the
-    /// software-backed key whose fingerprint is `fingerprint` instead.
-    pub(crate) async fn dismiss_software_notice(&self, fingerprint: String) -> Result<()> {
+    /// Dismisses, for good, the voluntary upgrade notice (for `(fingerprint, best_available)`
+    /// via [`PqIdentityPolicy`]) or the legacy software-backed notice for `fingerprint` alone.
+    pub(crate) async fn dismiss_software_notice(
+        &self,
+        dismissal: IdentityNoticeDismissal,
+    ) -> Result<()> {
+        if let Some(best_available) = dismissal.best_available {
+            let kind = identity_kind_from_protocol(best_available)?;
+            let fingerprint = Fingerprint::from_hex(&dismissal.fingerprint)
+                .map_err(|err| anyhow::anyhow!("invalid identity fingerprint: {err}"))?;
+            let changing = self.0.changing.lock().await;
+            PqIdentityPolicy::change_with(
+                &self.0.data_dir,
+                crate::runtime::replace_private_file,
+                |policy| {
+                    policy.dismiss_upgrade(&fingerprint, kind);
+                },
+            )?;
+            drop(changing);
+            self.refresh();
+            return Ok(());
+        }
         self.change_policy(|policy| {
-            policy.dismissed_software_notice_fingerprint = Some(fingerprint);
+            policy.dismissed_software_notice_fingerprint = Some(dismissal.fingerprint);
         })
         .await
     }
@@ -654,6 +708,155 @@ impl IdentityAdmin {
         }
     }
 
+    /// Reads the saved local identity record state from disk without probing
+    /// hardware or prompting for credentials (Spec #1130, #1123).
+    ///
+    /// When a PQ `server-identity.json` marker exists, distinguishes present,
+    /// unreadable, unusable, and unsupported records; when absent, falls back
+    /// to pre-cutover `backing`.
+    fn local_record_state(&self, backing: &IdentityBacking) -> LocalIdentityRecordState {
+        let inner = &self.0;
+        let runtime_failure = inner.identity.refusals().borrow().clone();
+        let marker_path = inner.data_dir.join(IDENTITY_MARKER_FILE);
+        match IdentityMarker::read_file(&marker_path) {
+            Ok(Some(validated)) => {
+                let storage = validated.marker.storage.display_location().to_owned();
+                let algorithm = pq_algorithm_label(validated.kind).to_owned();
+                let fingerprint = validated.fingerprint.to_hex();
+                if let Some(problem) = runtime_failure {
+                    return LocalIdentityRecordState::Unusable {
+                        storage: Some(storage),
+                        algorithm: Some(algorithm),
+                        fingerprint: Some(fingerprint),
+                        detail: problem.cause,
+                    };
+                }
+                let software_warning = if inner.run.release_build {
+                    validated.marker.storage.software_tier().map(|tier| {
+                        software_risk_explanation(tier, validated.marker.storage.storage_name())
+                    })
+                } else {
+                    None
+                };
+                LocalIdentityRecordState::Present {
+                    kind: identity_kind_to_protocol(validated.kind),
+                    storage,
+                    algorithm,
+                    fingerprint,
+                    software_warning,
+                }
+            }
+            Err(MarkerReadError::Unsupported { .. }) => LocalIdentityRecordState::Unsupported {
+                fingerprint: None,
+                message: UNKNOWN_IDENTITY_MESSAGE.to_owned(),
+            },
+            Err(MarkerReadError::Corrupt { detail } | MarkerReadError::Io { detail }) => {
+                LocalIdentityRecordState::Unreadable { detail }
+            }
+            Ok(None) => {
+                if let Some(problem) = runtime_failure {
+                    let fp = match backing {
+                        IdentityBacking::None => None,
+                        IdentityBacking::Hardware { fingerprint, .. }
+                        | IdentityBacking::Software { fingerprint, .. } => {
+                            Some(fingerprint.clone())
+                        }
+                    };
+                    return LocalIdentityRecordState::Unusable {
+                        storage: None,
+                        algorithm: None,
+                        fingerprint: fp,
+                        detail: problem.cause,
+                    };
+                }
+                match backing {
+                    IdentityBacking::None => LocalIdentityRecordState::Absent,
+                    IdentityBacking::Hardware {
+                        backend,
+                        fingerprint,
+                    } => LocalIdentityRecordState::Present {
+                        kind: IdentityKindId::Unknown,
+                        storage: format!("In the {backend}"),
+                        algorithm: "P-256".to_owned(),
+                        fingerprint: fingerprint.clone(),
+                        software_warning: None,
+                    },
+                    IdentityBacking::Software { tier, fingerprint } => {
+                        let (storage, storage_name) = match tier {
+                            SoftwareFallbackTier::System => (
+                                "In the platform credential store alone",
+                                "the platform credential store",
+                            ),
+                            SoftwareFallbackTier::File => (
+                                "In an owner-only file alone",
+                                "an owner-only file in the data directory",
+                            ),
+                        };
+                        LocalIdentityRecordState::Present {
+                            kind: IdentityKindId::SoftwareMlDsa87,
+                            storage: storage.to_owned(),
+                            algorithm: "P-256".to_owned(),
+                            fingerprint: fingerprint.clone(),
+                            software_warning: inner
+                                .run
+                                .release_build
+                                .then(|| software_risk_explanation(*tier, storage_name)),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reads machine-local per-tier software consent without probing hardware.
+    fn software_consent_status(&self) -> Option<SoftwareTierConsentStatus> {
+        let policy = PqIdentityPolicy::read(&self.0.data_dir).ok()?;
+        Some(SoftwareTierConsentStatus {
+            system: policy.software_consent.system,
+            file: policy.software_consent.file,
+        })
+    }
+
+    /// Computes a voluntary strongest-upgrade offer when a PQ marker is present
+    /// and a stronger hardware option has already been discovered, respecting
+    /// persistent per-`(fingerprint, best_available)` dismissal.
+    fn upgrade_offer_for(&self, record: &LocalIdentityRecordState) -> Option<IdentityUpgradeOffer> {
+        let LocalIdentityRecordState::Present {
+            kind, fingerprint, ..
+        } = record
+        else {
+            return None;
+        };
+        if !self.0.run.release_build || !self.replaces_in_hardware() {
+            return None;
+        }
+        let found = self.0.hardware_found().clone()?;
+        if found.fingerprint != *fingerprint
+            || found.probe.outcome != HardwareProbeOutcome::Available
+        {
+            return None;
+        }
+        let best_available = IdentityKindId::HardwareMlDsa87;
+        if best_available.strength_rank() <= kind.strength_rank() {
+            return None;
+        }
+        let dismissed = Fingerprint::from_hex(fingerprint)
+            .ok()
+            .and_then(|fp| {
+                let policy = PqIdentityPolicy::read(&self.0.data_dir).ok()?;
+                let best_kind = identity_kind_from_protocol(best_available).ok()?;
+                Some(policy.is_upgrade_dismissed(&fp, best_kind))
+            })
+            .unwrap_or(false);
+        Some(IdentityUpgradeOffer {
+            current_fingerprint: fingerprint.clone(),
+            best_available,
+            target_label: format!("in the {} (ML-DSA-87)", found.probe.backend),
+            cli_command: "shaman server identity rotate --yes".to_owned(),
+            dismissed,
+        })
+    }
+
     /// Tells the Server's Clients how the identity stands, where that
     /// changed: worked out and told under one lock, so a reading made before
     /// another is never told after it.
@@ -663,16 +866,28 @@ impl IdentityAdmin {
             .telling
             .lock()
             .expect("identity standing lock is not poisoned");
-        let (backing, allow_software) = match inner.identity.inspect() {
-            Ok(inspected) => (
-                self.backing(&inspected.backing, &inspected.policy),
-                inspected.policy.allow_software.map(Into::into),
-            ),
+        let (backing, allow_software, record) = match inner.identity.inspect() {
+            Ok(inspected) => {
+                let record = self.local_record_state(&inspected.backing);
+                (
+                    self.backing(&inspected.backing, &inspected.policy),
+                    inspected.policy.allow_software.map(Into::into),
+                    record,
+                )
+            }
             Err(unread) => {
                 tracing::warn!("could not read how this server's identity key stands: {unread:#}");
-                (protocol::IdentityBacking::None, None)
+                (
+                    protocol::IdentityBacking::None,
+                    None,
+                    LocalIdentityRecordState::Unreadable {
+                        detail: format!("{unread:#}"),
+                    },
+                )
             }
         };
+        let upgrade_offer = self.upgrade_offer_for(&record);
+        let software_consent = self.software_consent_status();
         let standing = IdentityStanding {
             backing,
             allow_software,
@@ -680,6 +895,9 @@ impl IdentityAdmin {
             blast_radius: self.blast_radius(),
             startup_serving_blocked: inner.startup_blocked().clone(),
             runtime_permanent_failure: inner.identity.refusals().borrow().clone(),
+            record: Some(record),
+            upgrade_offer,
+            software_consent,
         };
         inner.standing.send_if_modified(|told| {
             let changed = *told != standing;
@@ -700,6 +918,37 @@ impl Inner {
         self.startup_blocked
             .lock()
             .expect("startup block lock is not poisoned")
+    }
+}
+
+fn identity_kind_to_protocol(kind: IdentityKind) -> IdentityKindId {
+    match kind {
+        IdentityKind::HardwareMlDsa87 => IdentityKindId::HardwareMlDsa87,
+        IdentityKind::HardwareMlDsa65 => IdentityKindId::HardwareMlDsa65,
+        IdentityKind::HybridMlDsa65EcdsaP256Sha512 => IdentityKindId::HybridMlDsa65EcdsaP256Sha512,
+        IdentityKind::SoftwareMlDsa87 => IdentityKindId::SoftwareMlDsa87,
+    }
+}
+
+fn identity_kind_from_protocol(kind: IdentityKindId) -> Result<IdentityKind> {
+    match kind {
+        IdentityKindId::HardwareMlDsa87 => Ok(IdentityKind::HardwareMlDsa87),
+        IdentityKindId::HardwareMlDsa65 => Ok(IdentityKind::HardwareMlDsa65),
+        IdentityKindId::HybridMlDsa65EcdsaP256Sha512 => {
+            Ok(IdentityKind::HybridMlDsa65EcdsaP256Sha512)
+        }
+        IdentityKindId::SoftwareMlDsa87 => Ok(IdentityKind::SoftwareMlDsa87),
+        IdentityKindId::Unknown => Err(anyhow::anyhow!(
+            "this Shaman knows no such identity upgrade kind"
+        )),
+    }
+}
+
+const fn pq_algorithm_label(kind: IdentityKind) -> &'static str {
+    match kind {
+        IdentityKind::HardwareMlDsa87 | IdentityKind::SoftwareMlDsa87 => "ML-DSA-87",
+        IdentityKind::HardwareMlDsa65 => "ML-DSA-65",
+        IdentityKind::HybridMlDsa65EcdsaP256Sha512 => "P-256 with ML-DSA-65",
     }
 }
 
@@ -858,6 +1107,7 @@ mod tests {
                     icon: None,
                     capabilities: None,
                     posture_ceiling: None,
+                    identity: None,
                 },
                 public_key: vec![3],
                 answered: Vec::new(),
@@ -1140,7 +1390,10 @@ mod tests {
         fixture.serve();
         let admin = fixture.admin(true, false);
         admin
-            .dismiss_software_notice(fingerprint(&old_key))
+            .dismiss_software_notice(IdentityNoticeDismissal {
+                fingerprint: fingerprint(&old_key),
+                best_available: None,
+            })
             .await
             .unwrap();
         admin
@@ -1515,7 +1768,10 @@ mod tests {
         let key = fixture.key_in_file().await;
         let admin = fixture.admin(true, true);
         admin
-            .dismiss_software_notice(fingerprint(&key))
+            .dismiss_software_notice(IdentityNoticeDismissal {
+                fingerprint: fingerprint(&key),
+                best_available: None,
+            })
             .await
             .unwrap();
         assert!(matches!(
@@ -1526,7 +1782,10 @@ mod tests {
             }
         ));
         admin
-            .dismiss_software_notice("sha256:another".to_owned())
+            .dismiss_software_notice(IdentityNoticeDismissal {
+                fingerprint: "sha256:another".to_owned(),
+                best_available: None,
+            })
             .await
             .unwrap();
         assert!(matches!(
@@ -1606,6 +1865,129 @@ mod tests {
         assert_eq!(
             admin.status(true).await.unwrap().strongest_software_tier,
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn status_reads_pq_marker_without_probing_hardware_and_distinguishes_record_states() {
+        use crate::serving::identity_marker::{IdentityMarker, StorageReference};
+
+        let fixture = Fixture::new();
+        let admin = fixture.admin(true, true);
+
+        // Absent: zero hardware probes on status(false).
+        fixture.hardware.set_probe(HardwareProbe::Transient(
+            "status(false) must never probe hardware".to_owned(),
+        ));
+        let absent = admin.status(false).await.unwrap();
+        assert_eq!(absent.record, Some(LocalIdentityRecordState::Absent));
+        assert_eq!(absent.hardware_probe, None);
+
+        // Hybrid present: actual storage + algorithm, NO software warning.
+        let fp = Fingerprint::from_hex(&"ab".repeat(32)).unwrap();
+        let hybrid_marker = IdentityMarker::new(
+            IdentityKind::HybridMlDsa65EcdsaP256Sha512,
+            fp,
+            StorageReference::MacosHybrid {
+                p256_enclave_item: crate::secret_store::ItemId::random(),
+                p256_envelope_checksum: "00".repeat(32),
+                ml_dsa_65_keychain_item: crate::secret_store::ItemId::random(),
+            },
+        )
+        .unwrap();
+        fs::write(
+            fixture.path().join(IDENTITY_MARKER_FILE),
+            hybrid_marker.to_json_bytes().unwrap(),
+        )
+        .unwrap();
+        let hybrid = admin.status(false).await.unwrap();
+        assert_eq!(hybrid.hardware_probe, None);
+        assert_eq!(
+            hybrid.record,
+            Some(LocalIdentityRecordState::Present {
+                kind: IdentityKindId::HybridMlDsa65EcdsaP256Sha512,
+                storage: "Split between the Secure Enclave and login keychain".to_owned(),
+                algorithm: "P-256 with ML-DSA-65".to_owned(),
+                fingerprint: fp.to_hex(),
+                software_warning: None,
+            })
+        );
+
+        // Software alone on release build: gets persistent software warning.
+        let sw_marker = IdentityMarker::new(
+            IdentityKind::SoftwareMlDsa87,
+            fp,
+            StorageReference::SoftwareFile {
+                file_name: "server-identity.seed".to_owned(),
+            },
+        )
+        .unwrap();
+        fs::write(
+            fixture.path().join(IDENTITY_MARKER_FILE),
+            sw_marker.to_json_bytes().unwrap(),
+        )
+        .unwrap();
+        let sw = admin.status(false).await.unwrap();
+        assert_eq!(sw.hardware_probe, None);
+        match sw.record.unwrap() {
+            LocalIdentityRecordState::Present {
+                storage,
+                algorithm,
+                software_warning,
+                ..
+            } => {
+                assert_eq!(storage, "In an owner-only file alone");
+                assert_eq!(algorithm, "ML-DSA-87");
+                let warning = software_warning.expect("software alone warns on release build");
+                assert!(warning.contains("backups"));
+            }
+            other => panic!("expected software Present, got {other:?}"),
+        }
+
+        // Unreadable marker: distinguished from absent.
+        fs::write(fixture.path().join(IDENTITY_MARKER_FILE), b"{corrupt json").unwrap();
+        let unreadable = admin.status(false).await.unwrap();
+        assert!(matches!(
+            unreadable.record,
+            Some(LocalIdentityRecordState::Unreadable { .. })
+        ));
+
+        // Unsupported future marker: exact unknown identity message.
+        fs::write(
+            fixture.path().join(IDENTITY_MARKER_FILE),
+            br#"{"format":99,"strategy":"future","algorithm":"future","fingerprint":""}"#,
+        )
+        .unwrap();
+        let unsupported = admin.status(false).await.unwrap();
+        assert_eq!(
+            unsupported.record,
+            Some(LocalIdentityRecordState::Unsupported {
+                fingerprint: None,
+                message: UNKNOWN_IDENTITY_MESSAGE.to_owned(),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn per_upgrade_dismissal_persists_across_restarts_and_allows_stronger_upgrades() {
+        let fixture = Fixture::new();
+        let fp = Fingerprint::from_hex(&"cd".repeat(32)).unwrap();
+        let admin = fixture.admin(true, true);
+
+        admin
+            .dismiss_software_notice(IdentityNoticeDismissal {
+                fingerprint: fp.to_hex(),
+                best_available: Some(IdentityKindId::HybridMlDsa65EcdsaP256Sha512),
+            })
+            .await
+            .unwrap();
+
+        // Simulate restart: read policy fresh from disk.
+        let policy = PqIdentityPolicy::read(fixture.path()).unwrap();
+        assert!(policy.is_upgrade_dismissed(&fp, IdentityKind::HybridMlDsa65EcdsaP256Sha512));
+        assert!(
+            !policy.is_upgrade_dismissed(&fp, IdentityKind::HardwareMlDsa87),
+            "dismissing hybrid must still allow a later stronger hardware ML-DSA-87 offer"
         );
     }
 }

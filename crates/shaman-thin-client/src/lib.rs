@@ -65,8 +65,8 @@ pub use blocks::AgentBlockKind;
 pub use conversation::{
     ConversationItem, ItemKind, Tone, TurnCard, TurnOutcome, agent_message_items,
 };
-pub use device::ThisDevice;
 use device::{DeviceRecord, Records};
+pub use device::{LocalPhoneIdentityState, ThisDevice};
 pub use drafts::{Draft, GivenBack};
 pub use frame::{
     Bar, BarKind, CeilingBanner, Composer, QueuedPrompt, Review, ReviewOpens, SessionFrame,
@@ -581,7 +581,7 @@ impl ThinClient {
         )
         .map_err(OpenError::from)?
         .with_wsl_transport(Arc::new(shaman_pairing::UnsupportedWslTransport));
-        let (device, _) = watch::channel(ThisDevice::of(&record, protocol));
+        let (device, _) = watch::channel(ThisDevice::of(&record, records.directory(), protocol));
         let relays = Relays::open(
             records.directory(),
             Arc::new(GivenIdentity(identity.clone())),
@@ -1250,8 +1250,11 @@ impl Inner {
             .and_then(|kept| kept.map_err(ActError::failed));
         drop(turn);
         if kept.is_ok() || shown_unkept {
-            self.device
-                .send_replace(ThisDevice::of(&changed, self.redeemer.protocol()));
+            self.device.send_replace(ThisDevice::of(
+                &changed,
+                self.records.directory(),
+                self.redeemer.protocol(),
+            ));
             self.remotes.show(&changed.turned, &changed.workspaces);
             self.agents.send_if_modified(|agents| {
                 let moved = *agents != changed.agents;
@@ -2061,6 +2064,7 @@ mod tests {
                     icon: None,
                     capabilities: None,
                     posture_ceiling: None,
+                    identity: None,
                 },
                 public_key: name.as_bytes().to_vec(),
                 answered: Vec::new(),

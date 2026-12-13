@@ -133,6 +133,182 @@ impl IdentityBacking {
     }
 }
 
+/// Canonical strategy tag stored beside a paired Peer's or Remote's fingerprint
+/// or reported for a local identity (ADR-0115, Spec #1130).
+///
+/// Unknown values from a newer Shaman deserialize as [`Self::Unknown`] so saved
+/// state is preserved while authentication fails closed.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-unknown-kinds" = "tolerated")))]
+#[serde(rename_all = "snake_case")]
+pub enum IdentityStrategyTag {
+    Hardware,
+    Hybrid,
+    Software,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Canonical signature algorithm tag stored beside a paired Peer's or Remote's
+/// fingerprint or reported for a local identity (ADR-0115, Spec #1130).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-unknown-kinds" = "tolerated")))]
+pub enum IdentityAlgorithmTag {
+    #[serde(rename = "ml_dsa_87")]
+    MlDsa87,
+    #[serde(rename = "ml_dsa_65")]
+    MlDsa65,
+    #[serde(rename = "id_mldsa65_ecdsa_p256_sha512")]
+    MlDsa65EcdsaP256Sha512,
+    #[serde(other)]
+    Unknown,
+}
+
+impl IdentityAlgorithmTag {
+    /// Human-readable algorithm name for local and remote identity details.
+    pub const fn display_name(self) -> Option<&'static str> {
+        match self {
+            Self::MlDsa87 => Some("ML-DSA-87"),
+            Self::MlDsa65 => Some("ML-DSA-65"),
+            Self::MlDsa65EcdsaP256Sha512 => Some("P-256 with ML-DSA-65"),
+            Self::Unknown => None,
+        }
+    }
+}
+
+/// Canonical post-quantum identity row used to key voluntary upgrade offers and
+/// per-`(fingerprint, best_available)` persistent dismissals (ADR-0116, #1116).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub enum IdentityKindId {
+    #[serde(rename = "hardware_ml_dsa_87")]
+    HardwareMlDsa87,
+    #[serde(rename = "hardware_ml_dsa_65")]
+    HardwareMlDsa65,
+    #[serde(rename = "hybrid_ml_dsa_65_ecdsa_p256_sha512")]
+    HybridMlDsa65EcdsaP256Sha512,
+    #[serde(rename = "software_ml_dsa_87")]
+    SoftwareMlDsa87,
+    #[serde(other)]
+    Unknown,
+}
+
+impl IdentityKindId {
+    /// Strength rank in first-use order: hardware ML-DSA-87 > hardware ML-DSA-65 >
+    /// hybrid > software ML-DSA-87.
+    pub const fn strength_rank(self) -> u8 {
+        match self {
+            Self::HardwareMlDsa87 => 4,
+            Self::HardwareMlDsa65 => 3,
+            Self::HybridMlDsa65EcdsaP256Sha512 => 2,
+            Self::SoftwareMlDsa87 => 1,
+            Self::Unknown => 0,
+        }
+    }
+}
+
+/// Authenticated identity metadata saved beside a paired Peer's or Remote's
+/// full fingerprint for offline details (ADR-0115, #1123).
+///
+/// Taken ONLY from successful authentication at pairing and kept for the life
+/// of the pairing. A failed authentication attempt never updates these fields.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SavedIdentityDetails {
+    pub strategy: IdentityStrategyTag,
+    pub algorithm: IdentityAlgorithmTag,
+}
+
+impl SavedIdentityDetails {
+    /// Whether either the strategy or algorithm is unrecognised by this build.
+    pub const fn is_unknown(self) -> bool {
+        matches!(self.strategy, IdentityStrategyTag::Unknown)
+            || matches!(self.algorithm, IdentityAlgorithmTag::Unknown)
+    }
+}
+
+/// Machine-local per-tier consent recorded for software-only ML-DSA-87 storage
+/// (ADR-0116, Spec #1130).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SoftwareTierConsentStatus {
+    #[serde(default)]
+    pub system: bool,
+    #[serde(default)]
+    pub file: bool,
+}
+
+/// Local identity record state read from disk without probing hardware or
+/// prompting for credentials (Spec #1130, #1123).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum LocalIdentityRecordState {
+    /// No identity record exists yet (`"No identity created yet"`).
+    Absent,
+    /// A valid saved identity record exists and is usable.
+    Present {
+        kind: IdentityKindId,
+        /// Actual storage location on this machine, leading the summary line.
+        storage: String,
+        /// Algorithm label shown in parentheses after `storage`.
+        algorithm: String,
+        /// Full 64-character lowercase hex fingerprint (or current pre-cutover fingerprint).
+        fingerprint: String,
+        /// Persistent protection warning populated ONLY for software alone on release builds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        software_warning: Option<String>,
+    },
+    /// The saved identity record exists but is corrupt or unreadable.
+    Unreadable { detail: String },
+    /// A saved identity exists, but cannot be used (e.g. permanent signing loss)
+    /// until explicit recovery.
+    Unusable {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        storage: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        algorithm: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fingerprint: Option<String>,
+        detail: String,
+    },
+    /// The saved identity uses a format, strategy, or algorithm this build does
+    /// not recognise.
+    Unsupported {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fingerprint: Option<String>,
+        message: String,
+    },
+}
+
+impl LocalIdentityRecordState {
+    /// Full fingerprint recorded on disk, when known.
+    pub fn fingerprint(&self) -> Option<&str> {
+        match self {
+            Self::Present { fingerprint, .. } => Some(fingerprint),
+            Self::Unusable { fingerprint, .. } | Self::Unsupported { fingerprint, .. } => {
+                fingerprint.as_deref()
+            }
+            Self::Absent | Self::Unreadable { .. } => None,
+        }
+    }
+}
+
+/// Voluntary strongest-upgrade offer computed for a working identity, keyed by
+/// `(current_fingerprint, best_available)` for persistent dismissal (ADR-0116,
+/// #1116, #1123).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct IdentityUpgradeOffer {
+    pub current_fingerprint: String,
+    pub best_available: IdentityKindId,
+    /// Human-readable description of the strongest newly available storage + algorithm.
+    pub target_label: String,
+    /// CLI command that performs the voluntary upgrade.
+    pub cli_command: String,
+    /// Whether this exact `(current_fingerprint, best_available)` offer has been dismissed.
+    #[serde(default)]
+    pub dismissed: bool,
+}
+
 /// How a Server's identity key stands, as its Clients are told on its own
 /// event stream.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -155,6 +331,17 @@ pub struct IdentityStanding {
     /// the identity is replaced or started again.
     #[serde(default)]
     pub runtime_permanent_failure: Option<IdentityKeyProblem>,
+    /// Saved local identity record state distinguishing absent, present,
+    /// unreadable, unusable, and unsupported without probing hardware.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<LocalIdentityRecordState>,
+    /// Strongest voluntary upgrade available for the current working identity,
+    /// with per-`(fingerprint, best_available)` persistent dismissal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade_offer: Option<IdentityUpgradeOffer>,
+    /// Machine-local per-tier software consent state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub software_consent: Option<SoftwareTierConsentStatus>,
 }
 
 /// How hardware answered whether it could keep a key now.
@@ -212,6 +399,16 @@ pub struct IdentityStatus {
     /// only — outside the held Pairing wire.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strongest_software_tier: Option<SoftwareFallbackTier>,
+    /// Saved local identity record state distinguishing absent, present,
+    /// unreadable, unusable, and unsupported without probing hardware.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<LocalIdentityRecordState>,
+    /// Strongest voluntary upgrade available for the current working identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade_offer: Option<IdentityUpgradeOffer>,
+    /// Machine-local per-tier software consent state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub software_consent: Option<SoftwareTierConsentStatus>,
 }
 
 /// What `GET /v1/server/identity` is asked.
@@ -230,11 +427,13 @@ pub struct IdentityFallbackRequest {
     pub tier: SoftwareFallbackTier,
 }
 
-/// Dismisses, for good, the notice that hardware could keep the
-/// software-backed key whose fingerprint this is instead.
+/// Dismisses, for good, the voluntary upgrade notice for `(fingerprint, best_available)`
+/// (or legacy software-backed notice for `fingerprint` alone when `best_available` is omitted).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct IdentityNoticeDismissal {
     pub fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_available: Option<IdentityKindId>,
 }
 
 /// What replacing or starting again without a Server's identity ended.
@@ -325,5 +524,32 @@ mod tests {
                 "remediation": "Turn it on.",
             })
         );
+    }
+
+    #[test]
+    fn saved_identity_details_preserve_unknown_future_tags() {
+        let parsed: SavedIdentityDetails = serde_json::from_value(serde_json::json!({
+            "strategy": "quantum_hsm_v2",
+            "algorithm": "slh_dsa_256f",
+        }))
+        .unwrap();
+        assert_eq!(parsed.strategy, IdentityStrategyTag::Unknown);
+        assert_eq!(parsed.algorithm, IdentityAlgorithmTag::Unknown);
+        assert!(parsed.is_unknown());
+    }
+
+    #[test]
+    fn dismissal_is_backward_compatible_and_preserves_best_available() {
+        let legacy: IdentityNoticeDismissal =
+            serde_json::from_value(serde_json::json!({ "fingerprint": "ab".repeat(32) })).unwrap();
+        assert_eq!(legacy.best_available, None);
+
+        let pq = IdentityNoticeDismissal {
+            fingerprint: "cd".repeat(32),
+            best_available: Some(IdentityKindId::HardwareMlDsa87),
+        };
+        let encoded = serde_json::to_value(&pq).unwrap();
+        let round_trip: IdentityNoticeDismissal = serde_json::from_value(encoded).unwrap();
+        assert_eq!(round_trip, pq);
     }
 }

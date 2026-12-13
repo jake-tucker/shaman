@@ -1378,10 +1378,7 @@ pub(crate) fn spawn_identity_notice_dismissal(
     dismissal: shaman_protocol::IdentityNoticeDismissal,
 ) {
     tokio::spawn(async move {
-        if let Err(error) = administration
-            .dismiss_identity_software_notice(dismissal.fingerprint)
-            .await
-        {
+        if let Err(error) = administration.dismiss_identity_notice(dismissal).await {
             tracing::warn!(
                 error = %format!("{error:#}"),
                 "could not keep the identity key notice dismissed"

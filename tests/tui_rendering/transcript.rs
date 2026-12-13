@@ -2455,6 +2455,7 @@ fn model_names_follow_the_open_sessions_origin_for_messages_and_working() {
             icon: None,
             capabilities: None,
             posture_ceiling: None,
+            identity: None,
         }]))
         .expect("list the remote");
     application
