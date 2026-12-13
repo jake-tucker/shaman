@@ -162,6 +162,8 @@ impl ChildContextTurns {
 #[derive(Default)]
 struct ThreadInFlight {
     active_agent_message: Option<ActiveNativeAgentMessage>,
+    /// Ignore late events even after the replacement stream has closed.
+    replaced_agent_messages: HashSet<String>,
     active_commands: HashMap<String, ActiveNativeCommand>,
     active_file_changes: HashMap<String, ActiveNativeFileChange>,
     active_tool_calls: HashMap<String, ActiveNativeToolCall>,
@@ -1971,7 +1973,12 @@ fn project_notification(
             thread_id,
             turn_id,
             item_id,
-        } => project_agent_message_started(correlation, &thread_id, &turn_id, item_id),
+        } => Ok(project_agent_message_started(
+            correlation,
+            &thread_id,
+            &turn_id,
+            item_id,
+        )),
         NativeNotification::AgentMessageDelta {
             thread_id,
             turn_id,
@@ -3215,30 +3222,41 @@ fn project_agent_message_started(
     thread_id: &str,
     turn_id: &str,
     item_id: String,
-) -> Result<Vec<AttributedProviderEvent>, ProviderError> {
+) -> Vec<AttributedProviderEvent> {
     let selected = correlation.selected_model(thread_id);
     let Some((thread, attribution)) = correlation.item_thread(thread_id, turn_id) else {
-        return Ok(Vec::new());
+        return Vec::new();
     };
-    if thread.active_agent_message.is_some() {
-        return Err(codex_error(
-            "Codex started a second Agent Message before completing the first",
-        ));
+    if thread.replaced_agent_messages.contains(&item_id)
+        || thread
+            .active_agent_message
+            .as_ref()
+            .is_some_and(|message| message.item_id == item_id)
+    {
+        return Vec::new();
     }
-    thread.active_agent_message = Some(ActiveNativeAgentMessage {
-        item_id,
-        streamed_text: String::new(),
-    });
-    let model = thread.reroutes.attribution(selected);
-    Ok(attributed(
-        &attribution,
-        std::iter::once(ProviderEvent::AgentMessageStarted)
-            .chain(model.map(|model| ProviderEvent::AgentMessageModelKnown {
-                message: None,
-                model,
-            }))
-            .collect(),
-    ))
+
+    // A stream retry can leave the previous item without a completion.
+    // Close the text already shown before opening a distinct message.
+    let mut events = Vec::new();
+    if let Some(previous) = thread
+        .active_agent_message
+        .replace(ActiveNativeAgentMessage {
+            item_id,
+            streamed_text: String::new(),
+        })
+    {
+        thread.replaced_agent_messages.insert(previous.item_id);
+        events.push(ProviderEvent::AgentMessageCompleted);
+    }
+    events.push(ProviderEvent::AgentMessageStarted);
+    if let Some(model) = thread.reroutes.attribution(selected) {
+        events.push(ProviderEvent::AgentMessageModelKnown {
+            message: None,
+            model,
+        });
+    }
+    attributed(&attribution, events)
 }
 
 /// Codex moving native turn `turn_id` of a followed thread off the Model it
@@ -3299,6 +3317,9 @@ fn project_agent_message_delta(
     let Some((thread, attribution)) = correlation.item_thread(thread_id, turn_id) else {
         return Ok(Vec::new());
     };
+    if thread.replaced_agent_messages.contains(item_id) {
+        return Ok(Vec::new());
+    }
     let Some(message) = thread.active_agent_message.as_mut() else {
         return Err(codex_error(
             "Codex sent Agent Message content before starting the Message",
@@ -3324,6 +3345,9 @@ fn project_agent_message_completed(
     let Some((thread, attribution)) = correlation.item_thread(thread_id, turn_id) else {
         return Ok(Vec::new());
     };
+    if thread.replaced_agent_messages.contains(item_id) {
+        return Ok(Vec::new());
+    }
     let Some(message) = thread.active_agent_message.as_ref() else {
         return Err(codex_error(
             "Codex completed an Agent Message before starting it",
@@ -3932,6 +3956,51 @@ mod tests {
                 attributed.event
             })
             .collect()
+    }
+
+    #[test]
+    fn restarted_agent_message_completes_the_previous_stream() {
+        let mut correlation = reasoning_turn();
+        let start = |id: &str| NativeNotification::AgentMessageStarted {
+            thread_id: THREAD.to_owned(),
+            turn_id: TURN.to_owned(),
+            item_id: id.to_owned(),
+        };
+        let delta = |id: &str, text: &str| NativeNotification::AgentMessageDelta {
+            thread_id: THREAD.to_owned(),
+            turn_id: TURN.to_owned(),
+            item_id: id.to_owned(),
+            delta: text.to_owned(),
+        };
+        let complete = |id: &str, text: &str| NativeNotification::AgentMessageCompleted {
+            thread_id: THREAD.to_owned(),
+            turn_id: TURN.to_owned(),
+            item_id: id.to_owned(),
+            text: text.to_owned(),
+        };
+
+        project(&mut correlation, start(ITEM));
+        project(&mut correlation, delta(ITEM, "partial"));
+        assert_eq!(
+            project(&mut correlation, start("retry")),
+            vec![
+                ProviderEvent::AgentMessageCompleted,
+                ProviderEvent::AgentMessageStarted
+            ]
+        );
+        assert!(project(&mut correlation, delta(ITEM, "late")).is_empty());
+        project(&mut correlation, delta("retry", "new"));
+        assert!(project(&mut correlation, start("retry")).is_empty());
+        assert_eq!(
+            project(&mut correlation, complete("retry", "new answer")),
+            vec![
+                ProviderEvent::AgentMessageDelta {
+                    content: " answer".to_owned()
+                },
+                ProviderEvent::AgentMessageCompleted
+            ]
+        );
+        assert!(project(&mut correlation, complete(ITEM, "partial text")).is_empty());
     }
 
     fn started() -> NativeNotification {
