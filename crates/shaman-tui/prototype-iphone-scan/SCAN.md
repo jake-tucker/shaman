@@ -26,3 +26,7 @@ Press **r** to cycle renderers. Keep the fixture and correction unchanged.
 - **Original** reproduces the white seams reported in the first screenshot.
 
 The report now also approximates the screenshot with 14 × 30 pixel cells and a 24 pixel high glyph, and repeats decoding after 4 × 4 pixel averaging. For all three fixtures at L2, Original failed both simulations, Compact passed only after averaging, and Large passed both. These are synthetic raster checks. The iPhone has not yet been tried on either replacement.
+
+## Physical result
+
+The tester reported consistent reads and exact matches for Compact on all three fixtures with an iPhone Duo and macOS Terminal. [Expected text confirmed by the tester](synthetic-scans.txt) is in fixture order, one line per case. This file was regenerated from the deterministic fixtures after confirmation. No clipboard contents were captured. Counts, timings, font, scaling and exact window size for each successful scan were not recorded. The original rendering showed horizontal gaps and failed. Large remains a software comparison only.
