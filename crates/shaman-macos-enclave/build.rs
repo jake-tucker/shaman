@@ -23,6 +23,8 @@ fn main() {
     let source = Path::new("swift/Enclave.swift");
     println!("cargo:rerun-if-changed={}", source.display());
     println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
+    println!("cargo:rerun-if-env-changed=SDKROOT");
+    println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
 
     let arch = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
         Ok("aarch64") => "arm64",
@@ -35,7 +37,11 @@ fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
     let library = out.join("libshaman_macos_enclave.a");
 
-    run(Command::new("xcrun")
+    let sdk_version = output(Command::new("xcrun").args(["--show-sdk-version"]));
+    let has_macos_26_sdk = parse_sdk_major(&sdk_version).is_some_and(|major| major >= 26);
+
+    let mut swiftc = Command::new("xcrun");
+    swiftc
         .args(["swiftc", "-emit-library", "-static", "-parse-as-library"])
         .args(["-target", &target, "-swift-version", "6", "-O"])
         .args(["-module-name", "ShamanMacosEnclave"])
@@ -44,10 +50,11 @@ fn main() {
         .args([
             "-Xfrontend",
             "-disable-implicit-string-processing-module-import",
-        ])
-        .arg("-o")
-        .arg(&library)
-        .arg(source));
+        ]);
+    if has_macos_26_sdk {
+        swiftc.args(["-D", "SHAMAN_MACOS_26_SDK"]);
+    }
+    run(swiftc.arg("-o").arg(&library).arg(source));
 
     // The library's objects ask the linker for the Swift runtime and its back-deployment shims by name; these are
     // where it finds them. `-L` paths are looked up under the SDK root, so `/usr/lib/swift` finds the SDK's stubs
@@ -62,6 +69,11 @@ fn main() {
     for framework in ["CryptoKit", "Security", "Foundation"] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }
+}
+
+/// Parses the leading major version number from `xcrun --show-sdk-version` (e.g. `"27.2\n"` -> `Some(27)`).
+fn parse_sdk_major(version: &str) -> Option<u32> {
+    version.trim().split('.').next()?.parse::<u32>().ok()
 }
 
 /// The macOS the library is built for: `MACOSX_DEPLOYMENT_TARGET` where it names one no older than Shaman's minimum,
