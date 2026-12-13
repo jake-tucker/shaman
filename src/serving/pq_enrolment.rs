@@ -30,6 +30,7 @@ use hyper_util::{
 };
 use shaman_identity::{
     CanonicalIdentity, Fingerprint, IdentityAlgorithm, IdentitySigner, IdentityStrategy,
+    SignContext,
 };
 use shaman_pairing::{
     Behind, ByteStream, EnrollmentPhase, EnrollmentResponse, MULTIPLEXED, PAIRING_WITHDRAWAL_PATH,
@@ -40,7 +41,7 @@ use shaman_pairing::{
     },
     pq::{
         AuthenticatedPeerConnection, ClientEligibility, ENROLL_PATH, EnrollmentRequestV2,
-        PqClientVerifier, PqRemoteStore, pq_server_config,
+        PqClientVerifier, PqRemoteStore, pq_server_config, pq_tls_accept_with_context,
     },
 };
 use tokio::{net::TcpListener, task::JoinHandle};
@@ -892,8 +893,12 @@ impl PqDirectServer {
                 let router = router.clone();
                 let core = serve_core.clone();
                 tokio::spawn(async move {
-                    let Ok(tls_stream) =
-                        acceptor.accept(Box::new(tcp) as Box<dyn ByteStream>).await
+                    let Ok(tls_stream) = pq_tls_accept_with_context(
+                        &acceptor,
+                        Box::new(tcp) as Box<dyn ByteStream>,
+                        SignContext::inbound().with_budget(Duration::from_secs(10)),
+                    )
+                    .await
                     else {
                         return;
                     };

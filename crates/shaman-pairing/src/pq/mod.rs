@@ -14,8 +14,8 @@ mod tests;
 pub use enrolment::{
     ENROLL_PATH, EnrollmentRequestV2, PqDialError, PqDirectTarget, PqHttpOutcome,
     PqRedemptionOutcome, PqRemoteStore, PqStoredRemote, dial_direct_pq_tls,
-    dial_enroll_commit_direct, dial_enroll_prepare_direct, dial_health_direct,
-    dial_withdrawal_direct, redeem_invite_v2_direct, send_fresh_direct_request,
+    dial_direct_pq_tls_with_context, dial_enroll_commit_direct, dial_enroll_prepare_direct,
+    dial_health_direct, dial_withdrawal_direct, redeem_invite_v2_direct, send_fresh_direct_request,
 };
 pub use leaf::{
     ID_ALG_UNSIGNED_OID_STR, ID_RDNA_UNSIGNED_OID_STR, LeafError, LeafRole,
@@ -27,4 +27,5 @@ pub use tls::{
     ConnectionAuthError, PeerAuthFailure, PqClientTls, PqClientVerifier, PqPinnedServerVerifier,
     PqServerTls, certified_client_leaf, certified_server_leaf, pq_client_config,
     pq_client_config_with_resolver, pq_server_config, pq_server_config_with_resolver,
+    pq_tls_accept_with_context, pq_tls_connect_with_context,
 };

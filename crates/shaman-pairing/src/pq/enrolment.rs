@@ -21,6 +21,7 @@ use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use shaman_identity::{
     CanonicalIdentity, Fingerprint, IdentityAlgorithm, IdentitySigner, IdentityStrategy,
+    SignContext,
 };
 use shaman_protocol::{PeerGrant, SessionError, SessionErrorCode, Way};
 use tokio::net::TcpStream;
@@ -29,7 +30,7 @@ use uuid::Uuid;
 
 use super::tls::{
     AuthenticatedServerConnection, ConnectionAuthError, PeerAuthFailure, PqClientTls,
-    pq_client_config,
+    pq_client_config, pq_tls_connect_with_context,
 };
 use crate::{
     EnrollmentPhase, EnrollmentResponse, MULTIPLEXED, PAIRING_ANSWER_BUDGET,
@@ -283,11 +284,40 @@ impl std::error::Error for PqDialError {
 /// Opens a fresh direct TCP + PQ mTLS 1.3 connection pinning `expected_pin`,
 /// verifying all post-handshake invariants before returning the stream and
 /// typed [`AuthenticatedServerConnection`].
+///
+/// Initiating pairing or connecting to a remote counts as [`shaman_identity::SignOrigin::Local`].
 pub async fn dial_direct_pq_tls(
     addr: SocketAddr,
     expected_pin: Fingerprint,
     signer: &IdentitySigner,
     enrollment_token: Option<&InviteToken>,
+) -> std::result::Result<
+    (
+        TlsStream<TcpStream>,
+        AuthenticatedServerConnection,
+        PqClientTls,
+    ),
+    PqDialError,
+> {
+    dial_direct_pq_tls_with_context(
+        addr,
+        expected_pin,
+        signer,
+        enrollment_token,
+        SignContext::local(),
+    )
+    .await
+}
+
+/// Opens a fresh direct TCP + PQ mTLS 1.3 connection pinning `expected_pin`
+/// while threading an explicit [`SignContext`] (origin, enclosing deadline, and
+/// cancellation token) through synchronous `rustls` signing.
+pub async fn dial_direct_pq_tls_with_context(
+    addr: SocketAddr,
+    expected_pin: Fingerprint,
+    signer: &IdentitySigner,
+    enrollment_token: Option<&InviteToken>,
+    sign_context: SignContext,
 ) -> std::result::Result<
     (
         TlsStream<TcpStream>,
@@ -310,7 +340,8 @@ pub async fn dial_direct_pq_tls(
     let server_name = ServerName::try_from(SERVING_IDENTITY_NAME)
         .expect("SERVING_IDENTITY_NAME is a valid TLS server name");
     let connector = TlsConnector::from(client_tls.config.clone());
-    let stream = match connector.connect(server_name, tcp).await {
+    let stream = match pq_tls_connect_with_context(&connector, server_name, tcp, sign_context).await
+    {
         Ok(stream) => stream,
         Err(err) => {
             let source = anyhow::Error::new(err).context("PQ mTLS 1.3 handshake failed");

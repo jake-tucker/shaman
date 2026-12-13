@@ -19,26 +19,18 @@
 
 #![cfg_attr(not(test), allow(dead_code))]
 
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc::{self, RecvTimeoutError, SyncSender, TrySendError},
-    },
-    thread,
-    time::{Duration, Instant},
-};
+use std::sync::Arc;
 
 use shaman_identity::{
-    AppleEnvelopeAlgorithm, AppleEnvelopeError, AppleKeyEnvelope, CanonicalIdentity,
-    CompositeSigner, IdentityKind, IdentitySigner, ML_DSA_65_PUBLIC_KEY_LEN,
-    ML_DSA_87_PUBLIC_KEY_LEN, ML_DSA_SEED_LEN, P256PublicKey, SignError, Signer,
-    SoftwareMlDsa65Signer, SoftwareMlDsa87Signer,
+    AppleEnvelopeAlgorithm, AppleEnvelopeError, AppleKeyEnvelope, AttemptGuard, CanonicalIdentity,
+    CompositeSigner, HardwareSigningJob, IdentityKind, IdentitySigner, JobFailure,
+    ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_87_PUBLIC_KEY_LEN, ML_DSA_SEED_LEN, P256PublicKey,
+    ScheduledSigner, SignError, Signer, SigningSchedulerConfig, SoftwareMlDsa65Signer,
+    SoftwareMlDsa87Signer,
 };
 use shaman_macos_enclave::{
     Created, Error as EnclaveError, ErrorKind as EnclaveErrorKind, KeyAlgorithm,
 };
-use tokio::runtime::RuntimeFlavor;
 use zeroize::Zeroizing;
 
 use super::{HardwareSigning, macos::KeychainUnlocked};
@@ -56,9 +48,6 @@ use crate::{
         },
     },
 };
-
-/// Bounded waiting queue depth for one dedicated hardware signing thread (ADR-0116).
-const QUEUED_SIGNATURES: usize = 16;
 
 /// Injectable Secure Enclave bridge seam for post-quantum macOS custody.
 ///
@@ -433,7 +422,10 @@ impl<E: PqEnclave> MacosIdentityBackend<E> {
     ) -> Result<IdentitySigner, BackendError> {
         let enclave = Arc::clone(&self.enclave);
         let signing = self.signing;
-        let worker = PqHardwareWorker::spawn(
+        let config = SigningSchedulerConfig::default()
+            .with_sign_timeout(signing.sign_timeout)
+            .with_busy_backoff(signing.busy_backoff);
+        let worker = ScheduledSigner::try_spawn_hardware(
             move || {
                 let key = enclave
                     .open(algorithm, &raw_blob)
@@ -462,7 +454,12 @@ impl<E: PqEnclave> MacosIdentityBackend<E> {
                 let identity = canonical_identity_for_ml_dsa(algorithm, &pub_bytes)?;
                 Ok((identity, SingleEnclaveJob(key)))
             },
-            signing,
+            config,
+            |err| BackendError::Blocked {
+                cause: CustodyBlockCause::Transient,
+                detail: format!("could not start the hardware signing thread: {err}"),
+                remediation: "Try again.".to_owned(),
+            },
         )?;
         Ok(IdentitySigner::new(worker))
     }
@@ -475,7 +472,10 @@ impl<E: PqEnclave> MacosIdentityBackend<E> {
     ) -> Result<IdentitySigner, BackendError> {
         let enclave = Arc::clone(&self.enclave);
         let signing = self.signing;
-        let worker = PqHardwareWorker::spawn(
+        let config = SigningSchedulerConfig::default()
+            .with_sign_timeout(signing.sign_timeout)
+            .with_busy_backoff(signing.busy_backoff);
+        let worker = ScheduledSigner::try_spawn_hardware(
             move || {
                 let p256_key = enclave
                     .open(KeyAlgorithm::P256, &raw_p256_blob)
@@ -508,7 +508,12 @@ impl<E: PqEnclave> MacosIdentityBackend<E> {
                 let identity = composite.identity().clone();
                 Ok((identity, HybridEnclaveJob(composite)))
             },
-            signing,
+            config,
+            |err| BackendError::Blocked {
+                cause: CustodyBlockCause::Transient,
+                detail: format!("could not start the hardware signing thread: {err}"),
+                remediation: "Try again.".to_owned(),
+            },
         )?;
         Ok(IdentitySigner::new(worker))
     }
@@ -693,7 +698,10 @@ impl<E: PqEnclave> IdentityBackend for MacosIdentityBackend<E> {
                 drop(seed);
                 Ok(BackendCreatedKey {
                     storage: StorageReference::MacosKeychain { item },
-                    signer: IdentitySigner::new(ml_dsa_87),
+                    signer: IdentitySigner::new(ScheduledSigner::new_software(
+                        ml_dsa_87,
+                        SigningSchedulerConfig::default(),
+                    )),
                 })
             }
         }
@@ -834,7 +842,10 @@ impl<E: PqEnclave> IdentityBackend for MacosIdentityBackend<E> {
                 drop(seed_bytes);
                 let signer = SoftwareMlDsa87Signer::from_seed(&seed);
                 drop(seed);
-                Ok(IdentitySigner::new(signer))
+                Ok(IdentitySigner::new(ScheduledSigner::new_software(
+                    signer,
+                    SigningSchedulerConfig::default(),
+                )))
             }
             other => Err(BackendError::Permanent {
                 cause: PermanentLossCause::PlatformMismatch,
@@ -894,18 +905,26 @@ impl<E: PqEnclave> IdentityBackend for MacosIdentityBackend<E> {
 }
 
 // ---------------------------------------------------------------------------
-// Dedicated single-thread hardware & hybrid signing worker (ADR-0097, ADR-0116)
+// Dedicated single-thread hardware & hybrid signing jobs (ADR-0097, ADR-0116)
 // ---------------------------------------------------------------------------
-
-trait PqSigningJob: Send + 'static {
-    fn sign(&mut self, message: &[u8]) -> Result<Vec<u8>, SignError>;
-}
 
 struct SingleEnclaveJob<K: PqEnclaveKey>(K);
 
-impl<K: PqEnclaveKey> PqSigningJob for SingleEnclaveJob<K> {
-    fn sign(&mut self, message: &[u8]) -> Result<Vec<u8>, SignError> {
-        self.0.sign(message).map_err(sign_error_from_enclave_error)
+impl<K: PqEnclaveKey> HardwareSigningJob for SingleEnclaveJob<K> {
+    fn sign_attempt(
+        &mut self,
+        message: &[u8],
+        guard: &AttemptGuard,
+    ) -> Result<Vec<u8>, JobFailure> {
+        guard.check()?;
+        self.0
+            .sign(message)
+            .map_err(sign_error_from_enclave_error)
+            .map_err(JobFailure::from)
+    }
+
+    fn reopen(&mut self) -> Result<(), JobFailure> {
+        Ok(())
     }
 }
 
@@ -915,177 +934,19 @@ impl<K: PqEnclaveKey> PqSigningJob for SingleEnclaveJob<K> {
 /// strict DER ECDSA validation.
 struct HybridEnclaveJob(CompositeSigner);
 
-impl PqSigningJob for HybridEnclaveJob {
-    fn sign(&mut self, message: &[u8]) -> Result<Vec<u8>, SignError> {
-        self.0.sign(message)
-    }
-}
-
-struct SignRequest {
-    message: Vec<u8>,
-    answer: SyncSender<Result<Vec<u8>, SignError>>,
-    deadline: Instant,
-}
-
-/// One dedicated thread per loaded hardware or hybrid identity with a bounded
-/// waiting queue (`QUEUED_SIGNATURES`) and single overall signing deadline.
-struct PqHardwareWorker {
-    identity: CanonicalIdentity,
-    requests: Option<SyncSender<SignRequest>>,
-    closing: Arc<AtomicBool>,
-    ended: std::sync::Mutex<mpsc::Receiver<()>>,
-    sign_timeout: Duration,
-}
-
-impl PqHardwareWorker {
-    fn spawn<J: PqSigningJob>(
-        open: impl FnOnce() -> Result<(CanonicalIdentity, J), BackendError> + Send + 'static,
-        signing: HardwareSigning,
-    ) -> Result<Self, BackendError> {
-        let (requests, waiting) = mpsc::sync_channel::<SignRequest>(QUEUED_SIGNATURES);
-        let (opened, opening) = mpsc::sync_channel(1);
-        let (end, ended) = mpsc::sync_channel::<()>(0);
-        let closing = Arc::new(AtomicBool::new(false));
-        let closed = Arc::clone(&closing);
-
-        thread::Builder::new()
-            .name("shaman-pq-hw-signer".to_owned())
-            .spawn(move || {
-                let _end = end;
-                let mut job = match open() {
-                    Ok((identity, job)) => {
-                        let _ = opened.send(Ok(identity));
-                        job
-                    }
-                    Err(err) => {
-                        let _ = opened.send(Err(err));
-                        return;
-                    }
-                };
-                while let Ok(request) = waiting.recv() {
-                    if closed.load(Ordering::Acquire) {
-                        continue;
-                    }
-                    if Instant::now() >= request.deadline {
-                        let _ = request.answer.send(Err(SignError::transient(format!(
-                            "the hardware key did not sign within {:?}",
-                            signing.sign_timeout
-                        ))));
-                        continue;
-                    }
-                    let result = job.sign(&request.message);
-                    // Discard late results if caller already timed out or dropped.
-                    if !closed.load(Ordering::Acquire) && Instant::now() < request.deadline {
-                        let _ = request.answer.send(result);
-                    }
-                }
-            })
-            .map_err(|err| BackendError::Blocked {
-                cause: CustodyBlockCause::Transient,
-                detail: format!("could not start the hardware signing thread: {err}"),
-                remediation: "Try again.".to_owned(),
-            })?;
-
-        let identity = opening.recv().unwrap_or_else(|_| {
-            Err(BackendError::Blocked {
-                cause: CustodyBlockCause::Transient,
-                detail: "the hardware signing thread ended before opening the key".to_owned(),
-                remediation: "Try again.".to_owned(),
-            })
-        })?;
-
-        Ok(Self {
-            identity,
-            requests: Some(requests),
-            closing,
-            ended: std::sync::Mutex::new(ended),
-            sign_timeout: signing.sign_timeout,
-        })
+impl HardwareSigningJob for HybridEnclaveJob {
+    fn sign_attempt(
+        &mut self,
+        message: &[u8],
+        guard: &AttemptGuard,
+    ) -> Result<Vec<u8>, JobFailure> {
+        self.0
+            .sign_with_guard(message, guard)
+            .map_err(JobFailure::from)
     }
 
-    fn sign_waiting(&self, message: &[u8]) -> Result<Vec<u8>, SignError> {
-        let (answer, answered) = mpsc::sync_channel(1);
-        let deadline = Instant::now() + self.sign_timeout;
-        let request = SignRequest {
-            message: message.to_vec(),
-            answer,
-            deadline,
-        };
-        let requests = self
-            .requests
-            .as_ref()
-            .expect("requests stay open until drop");
-        match requests.try_send(request) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) => {
-                return Err(SignError::transient(format!(
-                    "{QUEUED_SIGNATURES} signatures are already waiting on the hardware key"
-                )));
-            }
-            Err(TrySendError::Disconnected(_)) => {
-                return Err(SignError::transient(
-                    "the hardware signing thread has ended",
-                ));
-            }
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        match answered.recv_timeout(remaining) {
-            Ok(result) => result,
-            Err(RecvTimeoutError::Timeout) => Err(SignError::transient(format!(
-                "the hardware key did not sign within {:?}",
-                self.sign_timeout
-            ))),
-            Err(RecvTimeoutError::Disconnected) => {
-                if Instant::now() >= deadline {
-                    Err(SignError::transient(format!(
-                        "the hardware key did not sign within {:?}",
-                        self.sign_timeout
-                    )))
-                } else {
-                    Err(SignError::transient(
-                        "the hardware signing thread ended without answering",
-                    ))
-                }
-            }
-        }
-    }
-}
-
-impl Drop for PqHardwareWorker {
-    fn drop(&mut self) {
-        self.closing.store(true, Ordering::Release);
-        drop(self.requests.take());
-        let timeout = self.sign_timeout;
-        let ended = self
-            .ended
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Err(RecvTimeoutError::Timeout) = blocking(|| ended.recv_timeout(timeout)) {
-            tracing::warn!(
-                "a hardware signing thread did not close its handle within {:?}; leaving it to \
-                 finish in the background",
-                self.sign_timeout
-            );
-        }
-    }
-}
-
-impl Signer for PqHardwareWorker {
-    fn identity(&self) -> &CanonicalIdentity {
-        &self.identity
-    }
-
-    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SignError> {
-        blocking(|| self.sign_waiting(message))
-    }
-}
-
-fn blocking<T>(wait: impl FnOnce() -> T) -> T {
-    match tokio::runtime::Handle::try_current() {
-        Ok(runtime) if runtime.runtime_flavor() == RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(wait)
-        }
-        _ => wait(),
+    fn reopen(&mut self) -> Result<(), JobFailure> {
+        Ok(())
     }
 }
 
@@ -1310,7 +1171,15 @@ pub(crate) fn platform_macos_identity_backend(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::{
+        sync::{
+            Mutex,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        thread,
+        time::Duration,
+    };
 
     use super::*;
     use crate::{
@@ -2103,11 +1972,16 @@ mod tests {
         let err_b = second.join().unwrap().unwrap_err();
         release.send(()).unwrap();
         assert!(
-            err_a.message().contains("did not sign within"),
+            err_a.is_transient()
+                && (err_a.message().contains("timed out")
+                    || err_a.message().contains("deadline expired")),
             "first request error: {err_a:?}"
         );
         assert!(
-            err_b.message().contains("did not sign within"),
+            err_b.is_transient()
+                && (err_b.message().contains("timed out")
+                    || err_b.message().contains("deadline expired"))
+                && !err_b.message().contains("ended"),
             "expired queued request must report timeout, not thread exit: {err_b:?}"
         );
     }

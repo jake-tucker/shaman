@@ -1988,3 +1988,244 @@ fn wrong_tls_signature_scheme_fails_with_scheme_mismatch() {
         }))
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn pq_tls_threads_origin_deadline_keeps_unrelated_io_responsive_and_recovers() {
+    use std::{
+        sync::{Mutex as StdMutex, mpsc},
+        time::Duration,
+    };
+
+    use shaman_identity::{
+        AttemptGuard, CanonicalIdentity, HardwareSigningJob, JobFailure, MAX_WAITING_SIGNATURES,
+        ScheduledSigner, SignContext, Signer, SigningSchedulerConfig, SoftwareMlDsa87Signer,
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+    };
+    use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+    use super::tls::{pq_tls_accept_with_context, pq_tls_connect_with_context};
+
+    type GateSlot = Arc<StdMutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>>;
+
+    struct GatedJob {
+        inner: SoftwareMlDsa87Signer,
+        gate: GateSlot,
+    }
+
+    impl HardwareSigningJob for GatedJob {
+        fn sign_attempt(
+            &mut self,
+            message: &[u8],
+            guard: &AttemptGuard,
+        ) -> Result<Vec<u8>, JobFailure> {
+            guard.check()?;
+            if let Some((entered, release)) = self.gate.lock().unwrap().take() {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
+            self.inner.sign(message).map_err(JobFailure::from)
+        }
+
+        fn reopen(&mut self) -> Result<(), JobFailure> {
+            Ok(())
+        }
+    }
+
+    let sw = SoftwareMlDsa87Signer::from_seed(&[0x55; 32]);
+    let hw_identity = CanonicalIdentity::hardware_ml_dsa_87(sw.public_key_bytes());
+    let gate = Arc::new(StdMutex::new(None));
+    let gate_clone = Arc::clone(&gate);
+    let server_signer = IdentitySigner::new(
+        ScheduledSigner::spawn_hardware(
+            move || {
+                Ok((
+                    hw_identity,
+                    GatedJob {
+                        inner: sw,
+                        gate: gate_clone,
+                    },
+                ))
+            },
+            SigningSchedulerConfig::default()
+                .with_sign_timeout(Duration::from_secs(5))
+                .with_shutdown_timeout(Duration::from_millis(200)),
+        )
+        .unwrap(),
+    );
+    let client_signer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [0x66; 32]);
+
+    let server_tls = pq_server_config(
+        &server_signer,
+        Arc::new(AllowAll),
+        vec![MULTIPLEXED.to_vec()],
+        false,
+    )
+    .unwrap();
+    let client_tls = pq_client_config(
+        server_signer.fingerprint(),
+        &client_signer,
+        None,
+        vec![MULTIPLEXED.to_vec()],
+    )
+    .unwrap();
+    let acceptor = TlsAcceptor::from(server_tls.config);
+    let connector = TlsConnector::from(client_tls.config);
+
+    // 1. Block the single hardware signing thread inside a real rustls ServerConnection handshake
+    //    with a tight enclosing deadline (80ms < 5s) on a `current_thread` Tokio runtime.
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    *gate.lock().unwrap() = Some((entered_tx, release_rx));
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let acc1 = acceptor.clone();
+    let accept_task = tokio::spawn(async move {
+        pq_tls_accept_with_context(
+            &acc1,
+            server_io,
+            SignContext::inbound().with_budget(Duration::from_millis(80)),
+        )
+        .await
+    });
+    let conn1 = connector.clone();
+    let connect_task = tokio::spawn(async move {
+        let name = rustls::pki_types::ServerName::try_from(SERVING_IDENTITY_NAME).unwrap();
+        pq_tls_connect_with_context(&conn1, name, client_io, SignContext::local()).await
+    });
+
+    // Wait until the hardware signing thread is blocked inside rustls::sign::Signer::sign.
+    tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+        .await
+        .unwrap();
+
+    // 2. Prove unrelated async I/O on the SAME `current_thread` runtime stays completely responsive!
+    let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo_listener.local_addr().unwrap();
+    let echo_server = tokio::spawn(async move {
+        let (mut sock, _) = echo_listener.accept().await.unwrap();
+        let mut buf = [0u8; 5];
+        sock.read_exact(&mut buf).await.unwrap();
+        sock.write_all(&buf).await.unwrap();
+    });
+    let mut echo_client = TcpStream::connect(echo_addr).await.unwrap();
+    echo_client.write_all(b"hello").await.unwrap();
+    let mut reply = [0u8; 5];
+    tokio::time::timeout(
+        Duration::from_millis(500),
+        echo_client.read_exact(&mut reply),
+    )
+    .await
+    .expect("unrelated I/O must not stall while hardware signer is blocked")
+    .unwrap();
+    assert_eq!(&reply, b"hello");
+    echo_server.await.unwrap();
+
+    // 3. The 80ms enclosing deadline expires independently of the blocked native call.
+    let accept_res = tokio::time::timeout(Duration::from_secs(2), accept_task)
+        .await
+        .expect("enclosing deadline must bound synchronous rustls wait independently")
+        .unwrap();
+    assert!(accept_res.is_err());
+    let _ = connect_task.await;
+
+    // Confirm NO replacement worker was spawned.
+    let mid_metrics = server_signer.signing_metrics().unwrap();
+    assert_eq!(mid_metrics.spawned_workers, 1);
+    assert_eq!(mid_metrics.inbound.timed_out, 1);
+
+    // 4. Fill all 16 waiting slots with inbound work while the native call is still blocked,
+    //    then confirm a local client TLS dial reclaims a reserved slot and succeeds on recovery!
+    let mut queued_inbound = Vec::new();
+    for i in 0..MAX_WAITING_SIGNATURES {
+        queued_inbound.push(
+            server_signer
+                .submit_with_context(format!("burst-{i}").into_bytes(), &SignContext::inbound())
+                .unwrap(),
+        );
+    }
+    assert!(
+        server_signer
+            .submit_with_context(b"burst-overflow".to_vec(), &SignContext::inbound())
+            .is_err()
+    );
+
+    // Drop one queued inbound request -> capacity freed immediately -> refill to 16.
+    drop(queued_inbound.pop());
+    assert_eq!(
+        server_signer.signing_metrics().unwrap().waiting_inbound,
+        MAX_WAITING_SIGNATURES - 1
+    );
+    queued_inbound.push(
+        server_signer
+            .submit_with_context(b"burst-refill".to_vec(), &SignContext::inbound())
+            .unwrap(),
+    );
+
+    // Start a local client TLS dial using `server_signer` as the client identity against a peer
+    // server -> reclaims newest inbound borrower and completes once the stuck call unblocks!
+    let peer_server_tls = pq_server_config(
+        &client_signer,
+        Arc::new(AllowAll),
+        vec![MULTIPLEXED.to_vec()],
+        false,
+    )
+    .unwrap();
+    let local_client_tls = pq_client_config(
+        client_signer.fingerprint(),
+        &server_signer,
+        None,
+        vec![MULTIPLEXED.to_vec()],
+    )
+    .unwrap();
+    let (local_c_io, local_s_io) = tokio::io::duplex(64 * 1024);
+    let peer_acceptor = TlsAcceptor::from(peer_server_tls.config);
+    let local_connector = TlsConnector::from(local_client_tls.config);
+
+    let peer_task = tokio::spawn(async move {
+        pq_tls_accept_with_context(&peer_acceptor, local_s_io, SignContext::inbound()).await
+    });
+    let local_task = tokio::spawn(async move {
+        let name = rustls::pki_types::ServerName::try_from(SERVING_IDENTITY_NAME).unwrap();
+        pq_tls_connect_with_context(&local_connector, name, local_c_io, SignContext::local()).await
+    });
+
+    // Wait until the local TLS client has entered the queue and reclaimed a borrowed inbound slot.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if server_signer
+            .signing_metrics()
+            .unwrap()
+            .inbound
+            .evicted_for_local
+            >= 1
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "local TLS dial should reclaim a borrowed inbound waiting slot"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Release the stuck native call -> late result discarded -> local dial & remaining jobs recover!
+    release_tx.send(()).unwrap();
+    peer_task.await.unwrap().unwrap();
+    local_task.await.unwrap().unwrap();
+    // Drain the surviving 15 queued inbound jobs (the 16th was evicted for local).
+    let evicted = queued_inbound.pop().unwrap();
+    assert!(evicted.wait().unwrap_err().is_transient());
+    for h in queued_inbound {
+        h.await.unwrap();
+    }
+
+    let final_metrics = server_signer.signing_metrics().unwrap();
+    assert_eq!(final_metrics.spawned_workers, 1);
+    assert_eq!(final_metrics.late_results_discarded, 1);
+    assert_eq!(final_metrics.inbound.evicted_for_local, 1);
+    assert_eq!(final_metrics.local.succeeded, 1);
+    assert_eq!(final_metrics.inbound.succeeded, 15);
+}

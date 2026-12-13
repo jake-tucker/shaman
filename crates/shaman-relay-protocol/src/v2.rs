@@ -35,7 +35,9 @@ use std::fmt;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 pub use shaman_identity::{
     CanonicalIdentity, DecodeError, Fingerprint, IdentityAlgorithm, IdentityKind, IdentitySigner,
-    IdentityStrategy, MAX_CANONICAL_IDENTITY_LEN, ML_DSA_87_SIGNATURE_LEN, SignError, VerifyError,
+    IdentityStrategy, MAX_CANONICAL_IDENTITY_LEN, ML_DSA_87_SIGNATURE_LEN, PendingSignature,
+    SignCancelToken, SignContext, SignError, SignMeasurement, SignMetricsSnapshot, SignOrigin,
+    SignOutcome, VerifyError, current_sign_context, with_sign_context,
 };
 
 use crate::recognized_versions;
@@ -234,16 +236,49 @@ pub fn proof_message(
 }
 
 /// Validates version, canonical relay address, and 32-byte nonce length before
-/// signing the exact `unstable-2` transcript with `signer`.
+/// signing the exact `unstable-2` transcript with `signer`, inheriting any
+/// thread-local [`SignContext`] or defaulting to [`SignOrigin::Local`].
 pub fn sign_proof(
     signer: &IdentitySigner,
     version: Version,
     relay: &str,
     nonce: &[u8],
 ) -> Result<Vec<u8>, SignProofError> {
+    let context = current_sign_context().unwrap_or_else(SignContext::local);
+    sign_proof_with_context(signer, version, relay, nonce, &context)
+}
+
+/// Validates version, canonical relay address, and 32-byte nonce length before
+/// signing the exact `unstable-2` transcript synchronously under `context`.
+pub fn sign_proof_with_context(
+    signer: &IdentitySigner,
+    version: Version,
+    relay: &str,
+    nonce: &[u8],
+    context: &SignContext,
+) -> Result<Vec<u8>, SignProofError> {
     let message = proof_message(version, relay, nonce, signer.identity())
         .map_err(SignProofError::InvalidTranscript)?;
-    signer.sign(&message).map_err(SignProofError::Sign)
+    signer
+        .sign_with_context(&message, context)
+        .map_err(SignProofError::Sign)
+}
+
+/// Validates version, canonical relay address, and 32-byte nonce length before
+/// submitting the exact `unstable-2` transcript to `signer` under `context`,
+/// returning a runtime-independent [`PendingSignature`] future.
+pub fn submit_proof_with_context(
+    signer: &IdentitySigner,
+    version: Version,
+    relay: &str,
+    nonce: &[u8],
+    context: &SignContext,
+) -> Result<PendingSignature, SignProofError> {
+    let message = proof_message(version, relay, nonce, signer.identity())
+        .map_err(SignProofError::InvalidTranscript)?;
+    signer
+        .submit_with_context(message, context)
+        .map_err(SignProofError::Sign)
 }
 
 /// Verifies `signature` against a validated `Hello` [`CanonicalIdentity`] over

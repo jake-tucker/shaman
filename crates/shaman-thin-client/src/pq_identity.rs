@@ -29,10 +29,11 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use shaman_identity::{
-    AppleEnvelopeAlgorithm, AppleEnvelopeError, AppleKeyEnvelope, CallbackSigner,
-    CanonicalIdentity, FORMAT_V1, Fingerprint, IdentitySigner, ML_DSA_65_PUBLIC_KEY_LEN,
-    ML_DSA_87_PUBLIC_KEY_LEN, SelfCheckError, SignError as IdentitySignError, Signer,
-    generate_ml_dsa_seed,
+    AppleEnvelopeAlgorithm, AppleEnvelopeError, AppleKeyEnvelope, AttemptGuard, CanonicalIdentity,
+    FORMAT_V1, Fingerprint, HardwareSigningJob, IdentitySigner, InvalidationListener, JobFailure,
+    ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_87_PUBLIC_KEY_LEN, PendingSignature, ScheduledSigner,
+    SelfCheckError, SignContext, SignError as IdentitySignError, SignMetricsSnapshot, Signer,
+    SigningSchedulerConfig, current_sign_context, generate_ml_dsa_seed,
 };
 use shaman_pairing::relay::RELAYS_FILE;
 
@@ -383,8 +384,29 @@ struct PhoneSignerSlot {
 /// Wraps a loaded phone [`IdentitySigner`] so any permanent hardware signing
 /// failure immediately drops the held key handle and latches persistent
 /// invalidation for every subsequent caller (`LoadedPhoneIdentity::sign` and
-/// `LoadedPhoneIdentity::signer`) without invoking the hardware bridge again.
+/// `LoadedPhoneIdentity::signer`) without invoking the hardware bridge again,
+/// while preserving bounded scheduler context, async submission, and metrics.
 struct PhoneWatchedSigner(Arc<PhoneSignerSlot>);
+
+impl PhoneWatchedSigner {
+    fn latch_invalidated(slot: &PhoneSignerSlot, reason: String) {
+        let previous = {
+            let mut guard = slot.state.write().expect("phone signer state lock");
+            std::mem::replace(&mut *guard, PhoneSignerState::Invalidated(reason))
+        };
+        drop(previous);
+    }
+
+    fn active_signer(&self) -> Result<IdentitySigner, IdentitySignError> {
+        let guard = self.0.state.read().expect("phone signer state lock");
+        match &*guard {
+            PhoneSignerState::Active(signer) => Ok(signer.clone()),
+            PhoneSignerState::Invalidated(reason) => {
+                Err(IdentitySignError::permanent(reason.clone()))
+            }
+        }
+    }
+}
 
 impl Signer for PhoneWatchedSigner {
     fn identity(&self) -> &CanonicalIdentity {
@@ -392,29 +414,63 @@ impl Signer for PhoneWatchedSigner {
     }
 
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, IdentitySignError> {
-        let active = {
-            let guard = self.0.state.read().expect("phone signer state lock");
-            match &*guard {
-                PhoneSignerState::Active(signer) => signer.clone(),
-                PhoneSignerState::Invalidated(reason) => {
-                    return Err(IdentitySignError::permanent(reason.clone()));
-                }
-            }
-        };
-        match active.sign(message) {
+        let ctx = current_sign_context().unwrap_or_else(SignContext::local);
+        self.sign_with_context(message, &ctx)
+    }
+
+    fn sign_with_context(
+        &self,
+        message: &[u8],
+        context: &SignContext,
+    ) -> Result<Vec<u8>, IdentitySignError> {
+        let active = self.active_signer()?;
+        match active.sign_with_context(message, context) {
             Ok(signature) => Ok(signature),
             Err(IdentitySignError::Permanent(reason)) => {
-                // Drop the active handle outside the write lock so any hardware
-                // bridge Drop runs without holding the state lock.
-                let previous = {
-                    let mut guard = self.0.state.write().expect("phone signer state lock");
-                    std::mem::replace(&mut *guard, PhoneSignerState::Invalidated(reason.clone()))
-                };
-                drop(previous);
+                Self::latch_invalidated(&self.0, reason.clone());
                 drop(active);
                 Err(IdentitySignError::permanent(reason))
             }
             Err(transient @ IdentitySignError::Transient(_)) => Err(transient),
+        }
+    }
+
+    fn submit_with_context(
+        &self,
+        message: Vec<u8>,
+        context: &SignContext,
+    ) -> Result<PendingSignature, IdentitySignError> {
+        let active = self.active_signer()?;
+        match active.submit_with_context(message, context) {
+            Ok(pending) => Ok(pending),
+            Err(IdentitySignError::Permanent(reason)) => {
+                Self::latch_invalidated(&self.0, reason.clone());
+                drop(active);
+                Err(IdentitySignError::permanent(reason))
+            }
+            Err(transient @ IdentitySignError::Transient(_)) => Err(transient),
+        }
+    }
+
+    fn signing_metrics(&self) -> Option<SignMetricsSnapshot> {
+        self.active_signer()
+            .ok()
+            .and_then(|active| active.signing_metrics())
+    }
+
+    fn register_invalidation_listener(&self, listener: InvalidationListener) {
+        let guard = self.0.state.read().expect("phone signer state lock");
+        match &*guard {
+            PhoneSignerState::Active(signer) => {
+                let signer = signer.clone();
+                drop(guard);
+                signer.register_invalidation_listener(listener);
+            }
+            PhoneSignerState::Invalidated(reason) => {
+                let reason = reason.clone();
+                drop(guard);
+                listener(&reason);
+            }
         }
     }
 }
@@ -431,8 +487,14 @@ impl LoadedPhoneIdentity {
     fn new(record: PhoneIdentityRecord, inner: IdentitySigner) -> Arc<Self> {
         let slot = Arc::new(PhoneSignerSlot {
             identity: inner.identity().clone(),
-            state: RwLock::new(PhoneSignerState::Active(inner)),
+            state: RwLock::new(PhoneSignerState::Active(inner.clone())),
         });
+        let slot_weak = Arc::downgrade(&slot);
+        inner.register_invalidation_listener(Arc::new(move |reason| {
+            if let Some(slot) = slot_weak.upgrade() {
+                PhoneWatchedSigner::latch_invalidated(&slot, reason.to_owned());
+            }
+        }));
         let signer = IdentitySigner::new(PhoneWatchedSigner(Arc::clone(&slot)));
         Arc::new(Self {
             record,
@@ -1110,6 +1172,47 @@ fn held_relationship(path: &Path) -> bool {
         .is_none_or(|entries| !entries.is_empty())
 }
 
+struct PhoneEnclaveSigningJob {
+    identity: CanonicalIdentity,
+    key_handle: Arc<dyn PhoneEnclaveKey>,
+}
+
+impl HardwareSigningJob for PhoneEnclaveSigningJob {
+    fn sign_attempt(
+        &mut self,
+        message: &[u8],
+        guard: &AttemptGuard,
+    ) -> Result<Vec<u8>, JobFailure> {
+        guard.check()?;
+        let signature = self
+            .key_handle
+            .sign(message.to_vec())
+            .map_err(|err| match err {
+                PhoneEnclaveError::PermanentChipRefusal { message } => {
+                    JobFailure::Permanent(message)
+                }
+                PhoneEnclaveError::Unavailable { message }
+                | PhoneEnclaveError::AlgorithmUnsupported { message }
+                | PhoneEnclaveError::AuthOrLock { message }
+                | PhoneEnclaveError::Other { message } => JobFailure::Transient(message),
+            })?;
+        let (min_len, max_len) = self.identity.algorithm().signature_len_bounds();
+        if signature.len() < min_len || signature.len() > max_len {
+            return Err(JobFailure::Permanent(format!(
+                "phone Secure Enclave returned {} signature bytes, expected {}..={}",
+                signature.len(),
+                min_len,
+                max_len
+            )));
+        }
+        Ok(signature)
+    }
+
+    fn reopen(&mut self) -> Result<(), JobFailure> {
+        Ok(())
+    }
+}
+
 fn build_signer(
     algorithm: PhoneKeyAlgorithm,
     key_handle: Arc<dyn PhoneEnclaveKey>,
@@ -1118,18 +1221,18 @@ fn build_signer(
     let identity = algorithm
         .canonical_identity(&raw_pub)
         .map_err(|message| PhoneCustodyError::PermanentLoss { message })?;
-    let callback = CallbackSigner::new(identity, move |message| {
-        key_handle.sign(message.to_vec()).map_err(|err| match err {
-            PhoneEnclaveError::PermanentChipRefusal { message } => {
-                IdentitySignError::permanent(message)
-            }
-            PhoneEnclaveError::Unavailable { message }
-            | PhoneEnclaveError::AlgorithmUnsupported { message }
-            | PhoneEnclaveError::AuthOrLock { message }
-            | PhoneEnclaveError::Other { message } => IdentitySignError::transient(message),
-        })
-    });
-    Ok(IdentitySigner::new(callback))
+    let job = PhoneEnclaveSigningJob {
+        identity: identity.clone(),
+        key_handle,
+    };
+    let scheduled = ScheduledSigner::try_spawn_hardware(
+        move || Ok((identity, job)),
+        SigningSchedulerConfig::default(),
+        |err| PhoneCustodyError::Blocked {
+            message: format!("Could not start phone signing thread: {err}"),
+        },
+    )?;
+    Ok(IdentitySigner::new(scheduled))
 }
 
 fn fresh_challenge() -> Result<Vec<u8>, PhoneCustodyError> {
@@ -2034,5 +2137,41 @@ mod tests {
             !dir.path().join(PHONE_IDENTITY_FILE).exists(),
             "no PQ phone identity may be created before legacy retirement"
         );
+    }
+
+    #[test]
+    fn phone_loaded_identity_uses_bounded_hardware_scheduler_without_tokio() {
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = Arc::new(SpyPhoneBridge::default());
+        let store = Arc::new(MemoryPhoneStore::default());
+        let custody =
+            PhoneIdentityCustody::new(dir.path().to_string_lossy().into_owned(), bridge, store);
+
+        let loaded = custody.load_or_create().unwrap();
+        let sig = loaded.sign(b"phone-no-tokio".to_vec()).unwrap();
+        assert!(loaded.verify(b"phone-no-tokio".to_vec(), sig));
+
+        let metrics = loaded
+            .signer()
+            .signing_metrics()
+            .expect("phone hardware identity must use ScheduledSigner");
+        assert_eq!(metrics.max_workers, 1);
+        assert_eq!(metrics.spawned_workers, 1);
+        assert!(metrics.local.succeeded >= 2);
+
+        // Also proves signing works identically on a single-threaded `current_thread`
+        // Tokio runtime without requiring `rt-multi-thread`.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let pending = loaded
+                .signer()
+                .submit_with_context(b"phone-current-thread".to_vec(), &SignContext::local())
+                .unwrap();
+            let async_sig = pending.await.unwrap();
+            assert!(loaded.verify(b"phone-current-thread".to_vec(), async_sig));
+        });
     }
 }
