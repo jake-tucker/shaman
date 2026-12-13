@@ -87,6 +87,8 @@ mod remote_reports;
 pub(crate) use remote_reports::{Pairing, RemoteContribution, RemoteOwing, RemoteRaise};
 mod remote_sessions;
 mod remote_subagents;
+#[cfg(test)]
+pub(crate) use remote_subagents::Inherited;
 pub(crate) use remote_subagents::{
     Heard, Persist, RemoteDeletions, RemoteEnding, RemoteSpawned, RemoteSubagentReading,
     RemoteTarget,

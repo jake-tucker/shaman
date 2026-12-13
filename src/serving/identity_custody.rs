@@ -932,6 +932,11 @@ impl IdentityCustody {
         }))
     }
 
+    /// Returns the data directory holding `server-identity.json` and policy.
+    pub(crate) fn data_dir(&self) -> &Path {
+        &self.0.data_dir
+    }
+
     /// Reads current identity status strictly from local disk records and
     /// in-memory state. Never probes hardware or opens external key stores.
     pub(crate) fn status(&self) -> Result<IdentityCustodyStatus> {
@@ -1474,6 +1479,26 @@ impl IdentityCustody {
         let inner = &self.0;
         let _op = inner.lock_op();
 
+        if mode == InstallMode::FirstUse {
+            match super::legacy_migration::has_pending_server_legacy_migration(&inner.data_dir) {
+                Ok(true) => {
+                    self.discard_verified(verified);
+                    return Err(CustodyFailure::AlreadyExists {
+                        detail: "a legacy identity migration is still in progress; finish \
+                                 retiring legacy trust before creating a new identity"
+                            .to_owned(),
+                    });
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    self.discard_verified(verified);
+                    return Err(CustodyFailure::Persistence {
+                        detail: format!("{err:#}"),
+                    });
+                }
+            }
+        }
+
         let existing_marker = IdentityMarker::read_file(&inner.marker_path);
         if mode == InstallMode::FirstUse {
             match &existing_marker {
@@ -1661,6 +1686,21 @@ impl IdentityCustody {
         }
 
         let _op = inner.lock_op();
+        match super::legacy_migration::has_pending_server_legacy_migration(&inner.data_dir) {
+            Ok(true) => {
+                return Err(CustodyFailure::Persistence {
+                    detail: "a legacy identity migration is still in progress; finish retiring \
+                             legacy trust before loading an identity"
+                        .to_owned(),
+                });
+            }
+            Ok(false) => {}
+            Err(err) => {
+                return Err(CustodyFailure::Persistence {
+                    detail: format!("{err:#}"),
+                });
+            }
+        }
         let generation = {
             let held = inner.read_held();
             if let Some(cached) = held.loaded.clone() {
