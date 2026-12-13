@@ -30,6 +30,9 @@ mod windows;
 // And a Linux TPM's, over a stand-in for the TPM.
 #[cfg(any(target_os = "linux", test))]
 mod linux;
+#[cfg(target_os = "linux")]
+#[allow(unused_imports)] // Staged behind internal interfaces until cutover (#1146).
+pub(crate) use linux::platform_linux_identity_backend;
 
 #[cfg(test)]
 pub(crate) use signer::{HandleFailure, HardwareSigner, SigningHandle};
