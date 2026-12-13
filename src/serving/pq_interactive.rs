@@ -265,7 +265,7 @@ mod tests {
             .open_attempt(
                 UiOwnerId::fresh(),
                 WipedString::new((*inv2_text).to_owned()),
-                offered,
+                offered.clone(),
             )
             .expect("open attempt for inv2");
         let mut state_rx2 = handle2.subscribe_state();
@@ -282,6 +282,7 @@ mod tests {
             })
             .await
             .expect("state updated on disable");
+        drop(handle2);
 
         // Ordinary invite inv2 remains live in the ledger!
         assert!(
@@ -290,6 +291,75 @@ mod tests {
                 .is_some(),
             "disabling interactive_pairing must not disturb ordinary invites"
         );
+
+        // Re-enable interactive_pairing and verify actual Commit redemption on
+        // PqServingCore aborts a pending interactive attempt (while Prepare
+        // reserves nothing and leaves the attempt open).
+        gate_tx.send(true).expect("re-enable interactive_pairing");
+        let direct_server =
+            crate::serving::pq_enrolment::PqDirectServer::start_with_core(desktop_core.clone())
+                .await
+                .expect("start direct PQ server");
+        let redeemer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [0x99; 32]);
+
+        let handle3 = interactive
+            .open_attempt(
+                UiOwnerId::fresh(),
+                WipedString::new((*inv2_text).to_owned()),
+                offered.clone(),
+            )
+            .expect("reopen attempt for inv2");
+        let mut state_rx3 = handle3.subscribe_state();
+
+        ok_or_panic(
+            shaman_pairing::pq::dial_enroll_prepare_direct(
+                direct_server.addr(),
+                &_inv2,
+                &redeemer,
+                PairingProtocol::CURRENT,
+            )
+            .await,
+        );
+        assert!(
+            matches!(handle3.state(), DesktopUiState::AwaitingPeer { .. }),
+            "Prepare alone must not invalidate or abort the pending interactive attempt"
+        );
+
+        ok_or_panic(
+            shaman_pairing::pq::dial_enroll_commit_direct(
+                direct_server.addr(),
+                &_inv2,
+                &redeemer,
+                PairingProtocol::CURRENT,
+                Some("redeeming-laptop".to_owned()),
+                None,
+            )
+            .await,
+        );
+        state_rx3
+            .wait_for(|s| {
+                matches!(
+                    s,
+                    DesktopUiState::Closed {
+                        reason: DesktopCloseReason::InviteInvalidated
+                    }
+                )
+            })
+            .await
+            .expect("Commit redemption aborts pending interactive attempt");
+        drop(handle3);
+
+        assert_eq!(
+            interactive
+                .open_attempt(
+                    UiOwnerId::fresh(),
+                    WipedString::new((*inv2_text).to_owned()),
+                    offered,
+                )
+                .unwrap_err(),
+            OpenAttemptError::InviteNotLive
+        );
+        direct_server.shutdown();
     }
 
     #[tokio::test]

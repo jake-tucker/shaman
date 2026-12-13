@@ -519,14 +519,14 @@ pub fn derive_directional_codes(x: &[u8; SHARE_LEN], y: &[u8; SHARE_LEN]) -> Dir
     for i in 0..SHARE_LEN {
         xored.as_mut_bytes()[i] = x[i] ^ y[i];
     }
-    let first: [u8; 5] = xored.as_bytes()[..5]
+    let first: &[u8; 5] = xored.as_bytes()[..5]
         .try_into()
         .expect("first half is 5 bytes");
-    let second: [u8; 5] = xored.as_bytes()[5..]
+    let second: &[u8; 5] = xored.as_bytes()[5..]
         .try_into()
         .expect("second half is 5 bytes");
     DirectionalCodes {
-        d_to_l: VerificationCode::from_five_bytes(&first),
-        l_to_d: VerificationCode::from_five_bytes(&second),
+        d_to_l: VerificationCode::from_five_bytes(first),
+        l_to_d: VerificationCode::from_five_bytes(second),
     }
 }
