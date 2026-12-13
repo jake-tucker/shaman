@@ -1000,15 +1000,16 @@ impl NCrypt for WindowsNCrypt {
         value: &[u8],
         flags: u32,
     ) -> Result<(), SecurityStatus> {
+        let value_len = u32::try_from(value.len()).map_err(|_| NTE_INVALID_PARAMETER)?;
         // SAFETY: `object` is an open CNG handle, `property` is a
         // NUL-terminated UTF-16 string that outlives the call, and `value` is
-        // readable for `told_length(value.len())` bytes.
+        // readable for `value_len` bytes.
         answered(unsafe {
             windows_sys::Win32::Security::Cryptography::NCryptSetProperty(
                 object,
                 property.as_ptr(),
                 value.as_ptr(),
-                told_length(value.len()),
+                value_len,
                 flags,
             )
         })
@@ -1117,6 +1118,8 @@ impl NCrypt for WindowsNCrypt {
             psz_prehash_alg_id: *const u16,
         }
 
+        let msg_len = u32::try_from(message.len()).map_err(|_| NTE_INVALID_PARAMETER)?;
+        let sig_len = u32::try_from(signature.len()).map_err(|_| NTE_INVALID_PARAMETER)?;
         let mut written = 0;
         let padding = if context.is_empty() {
             None
@@ -1138,15 +1141,16 @@ impl NCrypt for WindowsNCrypt {
         // SAFETY: `key` is an open key handle, `padding_ptr` is either NULL
         // (pure ML-DSA with empty context) or points to a live
         // `BCRYPT_PQDSA_PADDING_INFO` whose `pb_ctx` outlives the call, and
-        // `message` / `signature` are valid for the exact lengths passed.
+        // `message` / `signature` are valid for the exact checked `u32` lengths
+        // passed.
         answered(unsafe {
             windows_sys::Win32::Security::Cryptography::NCryptSignHash(
                 key,
                 padding_ptr,
                 message.as_ptr(),
-                told_length(message.len()),
+                msg_len,
                 signature.as_mut_ptr(),
-                told_length(signature.len()),
+                sig_len,
                 &mut written,
                 effective_flags,
             )
@@ -2407,6 +2411,90 @@ fn try_create_ksp_mldsa<N: NCrypt>(
         }
     };
 
+    // Exercise the signing path with a fresh local challenge (matching
+    // `probe_ksp_ephemeral`: `COMPOSITE_LABEL` for hybrid ML-DSA-65, empty
+    // context for standalone ML-DSA-87) before accepting the key so a KSP
+    // that creates/exports ML-DSA keys but rejects `NCryptSignHash` cleanly
+    // deletes the unused key and descends to DPAPI.
+    let mut challenge = [0u8; 32];
+    if ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut challenge).is_err() {
+        if let Err(left) = key.delete() {
+            tracing::info!(
+                "a Software KSP ML-DSA key that could not be self-checked may be left, as {name}: \
+                 CNG answered {left}"
+            );
+        }
+        return Err(BackendError::Blocked {
+            cause: CustodyBlockCause::Transient,
+            detail: "operating system random source failed during Software KSP key creation"
+                .to_owned(),
+            remediation: "Check the operating system random source and try again.".to_owned(),
+        });
+    }
+    let sign_result = match param_set {
+        MlDsaParamSet::MlDsa65 => {
+            let m_prime = composite_message_representative(&challenge);
+            key.sign_mldsa(&m_prime, COMPOSITE_LABEL, MlDsaParamSet::MlDsa65)
+        }
+        MlDsaParamSet::MlDsa87 => key.sign_mldsa(&challenge, b"", MlDsaParamSet::MlDsa87),
+    };
+    let sig = match sign_result {
+        Ok(sig) => sig,
+        Err(status) => {
+            if let Err(left) = key.delete() {
+                tracing::info!(
+                    "a Software KSP ML-DSA key that could not sign may be left, as {name}: CNG \
+                     answered {left}"
+                );
+            }
+            if is_ksp_ml_dsa_unsupported(status, KspDoing::Sign) {
+                return Ok(KspCreateOutcome::ConfirmedUnsupported);
+            }
+            return Err(ksp_backend_error(status, KspDoing::Sign));
+        }
+    };
+    if sig.len() != param_set.signature_len() {
+        if let Err(left) = key.delete() {
+            tracing::info!(
+                "a Software KSP ML-DSA key with an unexpected signature length may be left, as \
+                 {name}: CNG answered {left}"
+            );
+        }
+        return Err(BackendError::Blocked {
+            cause: CustodyBlockCause::Transient,
+            detail: format!(
+                "the Windows Software Key Storage Provider gave an {} signature of {} bytes, \
+                 expected {}",
+                param_set.display_name(),
+                sig.len(),
+                param_set.signature_len()
+            ),
+            remediation: "Check Windows cryptographic services and try again.".to_owned(),
+        });
+    }
+    if param_set == MlDsaParamSet::MlDsa87 {
+        let pk87: [u8; ML_DSA_87_PUBLIC_KEY_LEN] = public_key
+            .as_slice()
+            .try_into()
+            .expect("validated 2592-byte ML-DSA-87 key");
+        if let Err(err) = CanonicalIdentity::software_ml_dsa_87(&pk87).verify(&challenge, &sig) {
+            if let Err(left) = key.delete() {
+                tracing::info!(
+                    "a Software KSP ML-DSA-87 key whose creation signature failed verification \
+                     may be left, as {name}: CNG answered {left}"
+                );
+            }
+            return Err(BackendError::Blocked {
+                cause: CustodyBlockCause::Transient,
+                detail: format!(
+                    "new Windows Software Key Storage Provider ML-DSA-87 key failed signing \
+                     self-check: {err}"
+                ),
+                remediation: "Check Windows cryptographic services and try again.".to_owned(),
+            });
+        }
+    }
+
     Ok(KspCreateOutcome::Created {
         opened: OpenedKey {
             key,
@@ -2665,7 +2753,8 @@ impl<N: NCrypt> HardwareSigningJob for WindowsHybridJob<N> {
                 })?;
             if ksp_pk.as_slice() != public_key.as_slice() {
                 return Err(JobFailure::Permanent(
-                    PermanentLossReason::FingerprintMismatch.told().to_owned(),
+                    "the key the Windows Software Key Storage Provider keeps is not this server's"
+                        .to_owned(),
                 ));
             }
             *opened = reopened_ksp;
@@ -2715,7 +2804,8 @@ impl<N: NCrypt> HardwareSigningJob for WindowsKspMlDsa87Job<N> {
             })?;
         if pk.as_slice() != self.public_key.as_slice() {
             return Err(JobFailure::Permanent(
-                PermanentLossReason::FingerprintMismatch.told().to_owned(),
+                "the key the Windows Software Key Storage Provider keeps is not this server's"
+                    .to_owned(),
             ));
         }
         self.opened = reopened;
@@ -6984,6 +7074,422 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn windows_ksp_sign_unsupported_descends_cleanly_to_dpapi_for_probe_and_create() {
+        use crate::serving::{
+            identity_custody::{InstallMode, PrepareRequest, ProbeCancellation, ProbeOutcome},
+            identity_policy::SoftwareFallbackTier,
+            identity_selection::{
+                IdentityBuildKind, IdentityControls, InteractionMode, SelectedTarget,
+            },
+        };
+
+        // Test both confirmed-unsupported statuses (`NTE_NOT_SUPPORTED` and `NTE_BAD_ALGID`)
+        // when Software KSP supports algorithm probing, key creation, and export, but rejects
+        // `NCryptSignHash`. Both probe and create must delete any unused KSP key and descend
+        // cleanly to DPAPI for hybrid ML-DSA-65 and standalone ML-DSA-87.
+        for unsupported in [NTE_NOT_SUPPORTED, NTE_BAD_ALGID] {
+            // 1. Hybrid ML-DSA-65: probe + create + verify + install + restart + sign.
+            let dir_h = tempfile::tempdir().unwrap();
+            let ncrypt_h = FakeNCrypt::leaked();
+            let dpapi_h = FakeDpapi::leaked();
+            let custody_h = test_windows_custody(dir_h.path(), ncrypt_h, dpapi_h);
+
+            // Fail SignPqdsa during both hybrid probe and software-system probe.
+            ncrypt_h.fail_next_on(ProviderKind::SoftwareKsp, Call::SignPqdsa, unsupported);
+            ncrypt_h.fail_next_on(ProviderKind::SoftwareKsp, Call::SignPqdsa, unsupported);
+            let controls = IdentityControls {
+                build: IdentityBuildKind::Release,
+                strategy: None,
+                software_store: None,
+                interaction: InteractionMode::Interactive,
+            };
+            let ProbeOutcome::Completed(report) =
+                custody_h.probe(&controls, &ProbeCancellation::new(), &mut |_| {})
+            else {
+                panic!("expected completed probe");
+            };
+            assert_eq!(
+                report.capabilities.hybrid,
+                Some(CapabilityProbeResult::Available {
+                    storage_label: WINDOWS_HYBRID_DPAPI_LABEL.to_owned(),
+                }),
+                "hybrid probe descends to DPAPI on {unsupported}"
+            );
+            assert_eq!(
+                report.capabilities.software_system,
+                Some(CapabilityProbeResult::Available {
+                    storage_label: WINDOWS_DPAPI_LABEL.to_owned(),
+                }),
+                "software-system probe descends to DPAPI on {unsupported}"
+            );
+            assert_eq!(ncrypt_h.total_kept(), 0);
+            assert_eq!(ncrypt_h.open_handles(), 0);
+
+            // Fail SignPqdsa during create_hybrid -> unused KSP key deleted, DPAPI chosen.
+            ncrypt_h.fail_next_on(ProviderKind::SoftwareKsp, Call::SignPqdsa, unsupported);
+            let prepared_h = custody_h
+                .prepare(PrepareRequest {
+                    target: SelectedTarget::Hybrid,
+                    grants_consent: None,
+                })
+                .unwrap();
+            assert!(matches!(
+                prepared_h.marker().storage,
+                StorageReference::WindowsHybrid {
+                    ml_dsa_65: WindowsSoftwareRef::DpapiSeed { .. },
+                    ..
+                }
+            ));
+            assert_eq!(
+                ncrypt_h.kept_in(ProviderKind::SoftwareKsp).len(),
+                0,
+                "unused KSP ML-DSA-65 key must be deleted when descending to DPAPI"
+            );
+            assert_eq!(ncrypt_h.kept_in(ProviderKind::Platform).len(), 1);
+            let verified_h = custody_h.verify(prepared_h).unwrap();
+            let installed_h = custody_h
+                .install(verified_h, InstallMode::FirstUse)
+                .unwrap();
+            let fp_h = installed_h.loaded.fingerprint();
+            drop(installed_h);
+            drop(custody_h);
+
+            let restarted_h = test_windows_custody(dir_h.path(), ncrypt_h, dpapi_h);
+            let reloaded_h = restarted_h.load().unwrap();
+            assert_eq!(reloaded_h.fingerprint(), fp_h);
+            let sig_h = reloaded_h
+                .signer
+                .sign(b"hybrid-after-ksp-sign-fallback")
+                .unwrap();
+            assert_eq!(
+                reloaded_h
+                    .identity()
+                    .verify(b"hybrid-after-ksp-sign-fallback", &sig_h),
+                Ok(())
+            );
+            drop(reloaded_h);
+            drop(restarted_h);
+            assert_eq!(ncrypt_h.open_handles(), 0);
+
+            // 2. Standalone Software ML-DSA-87: create + verify + install + restart + sign.
+            let dir_s = tempfile::tempdir().unwrap();
+            let ncrypt_s = FakeNCrypt::leaked();
+            let dpapi_s = FakeDpapi::leaked();
+            let custody_s = test_windows_custody(dir_s.path(), ncrypt_s, dpapi_s);
+            ncrypt_s.fail_next_on(ProviderKind::SoftwareKsp, Call::SignPqdsa, unsupported);
+            let prepared_s = custody_s
+                .prepare(PrepareRequest {
+                    target: SelectedTarget::Software(SoftwareFallbackTier::System),
+                    grants_consent: Some(SoftwareFallbackTier::System),
+                })
+                .unwrap();
+            assert!(matches!(
+                prepared_s.marker().storage,
+                StorageReference::WindowsDpapiSeed { .. }
+            ));
+            assert_eq!(
+                ncrypt_s.kept_in(ProviderKind::SoftwareKsp).len(),
+                0,
+                "unused KSP ML-DSA-87 key must be deleted when descending to DPAPI"
+            );
+            let verified_s = custody_s.verify(prepared_s).unwrap();
+            let installed_s = custody_s
+                .install(verified_s, InstallMode::FirstUse)
+                .unwrap();
+            let fp_s = installed_s.loaded.fingerprint();
+            drop(installed_s);
+            drop(custody_s);
+
+            let restarted_s = test_windows_custody(dir_s.path(), ncrypt_s, dpapi_s);
+            let reloaded_s = restarted_s.load().unwrap();
+            assert_eq!(reloaded_s.fingerprint(), fp_s);
+            let sig_s = reloaded_s
+                .signer
+                .sign(b"sw87-after-ksp-sign-fallback")
+                .unwrap();
+            assert_eq!(
+                reloaded_s
+                    .identity()
+                    .verify(b"sw87-after-ksp-sign-fallback", &sig_s),
+                Ok(())
+            );
+            drop(reloaded_s);
+            drop(restarted_s);
+            assert_eq!(ncrypt_s.open_handles(), 0);
+        }
+    }
+
+    #[test]
+    fn windows_open_separates_hybrid_tpm_loss_ksp_loss_and_ksp_key_swap() {
+        use crate::serving::{
+            identity_custody::{CustodyFailure, InstallMode, PrepareRequest, RecoveryDisposition},
+            identity_selection::SelectedTarget,
+        };
+
+        let make_installed_hybrid = |dir: &std::path::Path| {
+            let ncrypt = FakeNCrypt::leaked();
+            let dpapi = FakeDpapi::leaked();
+            let custody = test_windows_custody(dir, ncrypt, dpapi);
+            let p = custody
+                .prepare(PrepareRequest {
+                    target: SelectedTarget::Hybrid,
+                    grants_consent: None,
+                })
+                .unwrap();
+            let ksp_item = match p.marker().storage {
+                StorageReference::WindowsHybrid {
+                    ml_dsa_65: WindowsSoftwareRef::SoftwareKsp { item },
+                    ..
+                } => item,
+                _ => panic!("expected SoftwareKsp hybrid"),
+            };
+            let v = custody.verify(p).unwrap();
+            let installed = custody.install(v, InstallMode::FirstUse).unwrap();
+            drop(installed);
+            drop(custody);
+            (ncrypt, dpapi, ksp_item)
+        };
+
+        // 1. Lose TPM P-256 alone (KSP ML-DSA-65 stays intact) -> KeyErased.
+        let dir1 = tempfile::tempdir().unwrap();
+        let (ncrypt1, dpapi1, _) = make_installed_hybrid(dir1.path());
+        ncrypt1.clear_provider(ProviderKind::Platform);
+        assert_eq!(ncrypt1.kept_in(ProviderKind::SoftwareKsp).len(), 1);
+        let err1 = test_windows_custody(dir1.path(), ncrypt1, dpapi1)
+            .load()
+            .err()
+            .unwrap();
+        assert!(
+            matches!(
+                err1,
+                CustodyFailure::Problem(ref p)
+                    if p.disposition == RecoveryDisposition::ConfirmedPermanentLoss
+                        && p.permanent_cause == Some(PermanentLossCause::KeyErased)
+            ),
+            "expected KeyErased for missing TPM P-256 alone, got {err1:?}"
+        );
+
+        // 2. TPM P-256 refuses with TPM_20_E_INTEGRITY (KSP ML-DSA-65 stays intact) -> HardwareRefusal.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (ncrypt2, dpapi2, _) = make_installed_hybrid(dir2.path());
+        ncrypt2.fail_next_on(ProviderKind::Platform, Call::OpenKey, TPM_20_E_INTEGRITY);
+        let err2 = test_windows_custody(dir2.path(), ncrypt2, dpapi2)
+            .load()
+            .err()
+            .unwrap();
+        assert!(
+            matches!(
+                err2,
+                CustodyFailure::Problem(ref p)
+                    if p.disposition == RecoveryDisposition::ConfirmedPermanentLoss
+                        && p.permanent_cause == Some(PermanentLossCause::HardwareRefusal)
+            ),
+            "expected HardwareRefusal for TPM integrity refusal alone, got {err2:?}"
+        );
+
+        // 3. Lose Software KSP ML-DSA-65 alone (TPM P-256 stays intact) -> KeyErased.
+        let dir3 = tempfile::tempdir().unwrap();
+        let (ncrypt3, dpapi3, _) = make_installed_hybrid(dir3.path());
+        ncrypt3.clear_provider(ProviderKind::SoftwareKsp);
+        assert_eq!(ncrypt3.kept_in(ProviderKind::Platform).len(), 1);
+        let err3 = test_windows_custody(dir3.path(), ncrypt3, dpapi3)
+            .load()
+            .err()
+            .unwrap();
+        assert!(
+            matches!(
+                err3,
+                CustodyFailure::Problem(ref p)
+                    if p.disposition == RecoveryDisposition::ConfirmedPermanentLoss
+                        && p.permanent_cause == Some(PermanentLossCause::KeyErased)
+            ),
+            "expected KeyErased for missing KSP ML-DSA-65 alone, got {err3:?}"
+        );
+        assert_eq!(ncrypt3.open_handles(), 0);
+
+        // 4. Swap in a different ML-DSA-65 key in Software KSP (TPM P-256 stays intact) -> FingerprintMismatch.
+        let dir4 = tempfile::tempdir().unwrap();
+        let (ncrypt4, dpapi4, ksp_item4) = make_installed_hybrid(dir4.path());
+        ncrypt4.insert_key(
+            ProviderKind::SoftwareKsp,
+            &key_name(&ksp_item4),
+            FakeKeyMaterial::MlDsa65(*generate_ml_dsa_seed().unwrap()),
+        );
+        let err4 = test_windows_custody(dir4.path(), ncrypt4, dpapi4)
+            .load()
+            .err()
+            .unwrap();
+        assert!(
+            matches!(
+                err4,
+                CustodyFailure::Problem(ref p)
+                    if p.disposition == RecoveryDisposition::ConfirmedPermanentLoss
+                        && p.permanent_cause == Some(PermanentLossCause::FingerprintMismatch)
+            ),
+            "expected FingerprintMismatch for swapped KSP ML-DSA-65 key, got {err4:?}"
+        );
+        assert_eq!(ncrypt4.open_handles(), 0);
+    }
+
+    #[test]
+    fn windows_signing_invalidates_on_ksp_hybrid_loss_or_swap_and_reopens_standalone_ksp_87() {
+        use super::super::assert_lowercase_domain_terms;
+        use crate::serving::{
+            identity_custody::{
+                IdentityRecordState, InstallMode, PrepareRequest, RecoveryDisposition,
+            },
+            identity_policy::SoftwareFallbackTier,
+            identity_selection::SelectedTarget,
+        };
+
+        // 1. Hybrid signing: losing Software KSP ML-DSA-65 half (`NTE_BAD_KEYSET` during sign)
+        // immediately invalidates the entire loaded hybrid identity.
+        let dir1 = tempfile::tempdir().unwrap();
+        let ncrypt1 = FakeNCrypt::leaked();
+        let dpapi1 = FakeDpapi::leaked();
+        let custody1 = test_windows_custody(dir1.path(), ncrypt1, dpapi1);
+        let p1 = custody1
+            .prepare(PrepareRequest {
+                target: SelectedTarget::Hybrid,
+                grants_consent: None,
+            })
+            .unwrap();
+        let v1 = custody1.verify(p1).unwrap();
+        let loaded1 = custody1.install(v1, InstallMode::FirstUse).unwrap().loaded;
+
+        ncrypt1.clear_provider(ProviderKind::SoftwareKsp);
+        ncrypt1.fail_next_on(ProviderKind::SoftwareKsp, Call::SignPqdsa, NTE_BAD_KEYSET);
+        let err1 = loaded1.signer.sign(b"ksp-half-lost").unwrap_err();
+        assert!(
+            matches!(err1, shaman_identity::SignError::Permanent(_)),
+            "expected permanent error on KSP loss during signing, got {err1:?}"
+        );
+        let status1 = custody1.status().unwrap();
+        assert!(matches!(
+            status1.record,
+            IdentityRecordState::Unusable { ref problem, .. }
+                if problem.disposition == RecoveryDisposition::ConfirmedPermanentLoss
+        ));
+        assert!(status1.runtime_invalidation.is_some());
+        let calls_before = ncrypt1.total_calls();
+        assert!(matches!(
+            loaded1.signer.sign(b"refused-after-ksp-loss"),
+            Err(shaman_identity::SignError::Permanent(_))
+        ));
+        assert_eq!(ncrypt1.total_calls(), calls_before);
+        drop(loaded1);
+        drop(custody1);
+        assert_eq!(ncrypt1.open_handles(), 0);
+
+        // 2. Hybrid signing: swapping the Software KSP ML-DSA-65 key before stale-handle reopen
+        // fails permanently with accurate Windows Software KSP wording (not "hardware") and
+        // invalidates the entire loaded hybrid identity.
+        let dir2 = tempfile::tempdir().unwrap();
+        let ncrypt2 = FakeNCrypt::leaked();
+        let dpapi2 = FakeDpapi::leaked();
+        let custody2 = test_windows_custody(dir2.path(), ncrypt2, dpapi2);
+        let p2 = custody2
+            .prepare(PrepareRequest {
+                target: SelectedTarget::Hybrid,
+                grants_consent: None,
+            })
+            .unwrap();
+        let ksp_item2 = match p2.marker().storage {
+            StorageReference::WindowsHybrid {
+                ml_dsa_65: WindowsSoftwareRef::SoftwareKsp { item },
+                ..
+            } => item,
+            _ => panic!("expected SoftwareKsp hybrid"),
+        };
+        let v2 = custody2.verify(p2).unwrap();
+        let loaded2 = custody2.install(v2, InstallMode::FirstUse).unwrap().loaded;
+
+        ncrypt2.insert_key(
+            ProviderKind::SoftwareKsp,
+            &key_name(&ksp_item2),
+            FakeKeyMaterial::MlDsa65(*generate_ml_dsa_seed().unwrap()),
+        );
+        ncrypt2.invalidate_provider_handles(ProviderKind::SoftwareKsp);
+        let err2 = loaded2.signer.sign(b"ksp-half-swapped").unwrap_err();
+        let shaman_identity::SignError::Permanent(msg2) = err2 else {
+            panic!("expected permanent error on swapped KSP ML-DSA-65 key, got {err2:?}");
+        };
+        assert!(
+            msg2.contains("Windows Software Key Storage Provider"),
+            "copy should name Windows Software KSP: {msg2}"
+        );
+        assert!(
+            !msg2.contains("hardware"),
+            "Software KSP mismatch must not blame hardware: {msg2}"
+        );
+        assert_lowercase_domain_terms(&msg2);
+        assert!(custody2.status().unwrap().runtime_invalidation.is_some());
+        drop(loaded2);
+        drop(custody2);
+        assert_eq!(ncrypt2.open_handles(), 0);
+
+        // 3. Standalone Software KSP ML-DSA-87 (`WindowsKspMlDsa87Job`): stale handle reopens
+        // cleanly once, and a swapped ML-DSA-87 key on reopen permanently invalidates with
+        // accurate Windows Software KSP wording.
+        let dir3 = tempfile::tempdir().unwrap();
+        let ncrypt3 = FakeNCrypt::leaked();
+        let dpapi3 = FakeDpapi::leaked();
+        let custody3 = test_windows_custody(dir3.path(), ncrypt3, dpapi3);
+        let p3 = custody3
+            .prepare(PrepareRequest {
+                target: SelectedTarget::Software(SoftwareFallbackTier::System),
+                grants_consent: Some(SoftwareFallbackTier::System),
+            })
+            .unwrap();
+        let ksp_item3 = match p3.marker().storage {
+            StorageReference::WindowsSoftwareKsp { item } => item,
+            _ => panic!("expected WindowsSoftwareKsp"),
+        };
+        let v3 = custody3.verify(p3).unwrap();
+        let loaded3 = custody3.install(v3, InstallMode::FirstUse).unwrap().loaded;
+
+        ncrypt3.invalidate_provider_handles(ProviderKind::SoftwareKsp);
+        let sig3 = loaded3.signer.sign(b"standalone-ksp-reopened").unwrap();
+        assert_eq!(
+            loaded3.identity().verify(b"standalone-ksp-reopened", &sig3),
+            Ok(())
+        );
+
+        ncrypt3.insert_key(
+            ProviderKind::SoftwareKsp,
+            &key_name(&ksp_item3),
+            FakeKeyMaterial::MlDsa87(*generate_ml_dsa_seed().unwrap()),
+        );
+        ncrypt3.invalidate_provider_handles(ProviderKind::SoftwareKsp);
+        let err3 = loaded3.signer.sign(b"standalone-ksp-swapped").unwrap_err();
+        let shaman_identity::SignError::Permanent(msg3) = err3 else {
+            panic!(
+                "expected permanent error on swapped standalone KSP ML-DSA-87 key, got {err3:?}"
+            );
+        };
+        assert!(
+            msg3.contains("Windows Software Key Storage Provider"),
+            "copy should name Windows Software KSP: {msg3}"
+        );
+        assert!(
+            !msg3.contains("hardware"),
+            "Software KSP mismatch must not blame hardware: {msg3}"
+        );
+        assert_lowercase_domain_terms(&msg3);
+        let status3 = custody3.status().unwrap();
+        assert!(matches!(
+            status3.record,
+            IdentityRecordState::Unusable { ref problem, .. }
+                if problem.disposition == RecoveryDisposition::ConfirmedPermanentLoss
+        ));
+        assert!(status3.runtime_invalidation.is_some());
+        drop(loaded3);
+        drop(custody3);
+        assert_eq!(ncrypt3.open_handles(), 0);
+        assert_eq!(ncrypt3.bad_frees(), 0);
     }
 
     /// What runs on this PC's own CNG and DPAPI. CI runs the probe, DPAPI, and
