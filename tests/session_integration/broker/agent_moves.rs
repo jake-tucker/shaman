@@ -36,9 +36,10 @@ pub(super) fn canonical(path: &Path) -> PathBuf {
 /// A Repository at `root`, with a first commit, where a Move can make a Worktree
 /// from one.
 pub(super) fn repository(root: &Path) {
-    std::fs::create_dir_all(root).expect("create a Repository");
-    git(root, &["init", "-b", "main"]);
-    commit(root, "initial");
+    crate::support::git_fixture::materialize_cached("empty-committed-main-v1", root, |staging| {
+        git(staging, &["init", "-b", "main"]);
+        commit(staging, "initial");
+    });
 }
 
 pub(super) fn commit(root: &Path, message: &str) {

@@ -6,15 +6,20 @@ use shaman::{protocol::*, server::ServerConfig};
 use std::path::{Path, PathBuf};
 
 fn committed(root: &Path) {
-    std::fs::create_dir_all(root).unwrap();
-    git(root, &["init", "-b", "main"]);
-    // Git for Windows turns on autocrlf system-wide, which would check `tracked` out with CRLF.
-    git(root, &["config", "core.autocrlf", "false"]);
-    std::fs::write(root.join("tracked"), "committed\n").unwrap();
-    git(root, &["add", "."]);
-    git(
+    crate::support::git_fixture::materialize_cached(
+        "worktree-preparation-main-v1",
         root,
-        &["-c", "commit.gpgsign=false", "commit", "-m", "initial"],
+        |staging| {
+            git(staging, &["init", "-b", "main"]);
+            // Git for Windows turns on autocrlf system-wide, which would check `tracked` out with CRLF.
+            git(staging, &["config", "core.autocrlf", "false"]);
+            std::fs::write(staging.join("tracked"), "committed\n").unwrap();
+            git(staging, &["add", "."]);
+            git(
+                staging,
+                &["-c", "commit.gpgsign=false", "commit", "-m", "initial"],
+            );
+        },
     );
 }
 fn read_git(root: &Path, args: &[&str]) -> String {

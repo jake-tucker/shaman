@@ -257,12 +257,18 @@ impl Drop for DetachedServers {
 fn stop_launched_against(state_dir: &Path) -> Vec<Pid> {
     let directory = state_dir.as_os_str();
     let mut processes = Processes::new();
+    processes.refresh();
 
-    let clients =
-        processes.kill(|process| launched_against(process, directory) && is_shaman_client(process));
+    let clients = processes
+        .kill_cached(|process| launched_against(process, directory) && is_shaman_client(process));
 
+    // Only refresh again if we actually killed a client (which could have spawned a server
+    // right before exiting); otherwise reuse the snapshot we just took.
+    if !clients.is_empty() {
+        processes.refresh();
+    }
     let servers =
-        processes.pids(|process| launched_against(process, directory) && is_server(process));
+        processes.pids_cached(|process| launched_against(process, directory) && is_server(process));
     let registered = registered_servers(state_dir, &servers);
     if !registered.is_empty() {
         request_stop(&registered);
@@ -273,10 +279,17 @@ fn stop_launched_against(state_dir: &Path) -> Vec<Pid> {
         processes.wait_until_gone(&registered, GRACEFUL_STOP);
     }
 
-    let killed = processes.kill(|process| launched_against(process, directory));
+    let killed = if clients.is_empty() && servers.is_empty() {
+        processes.kill_cached(|process| launched_against(process, directory))
+    } else {
+        processes.kill(|process| launched_against(process, directory))
+    };
     let mut launched = [clients, servers, killed].concat();
     launched.sort_unstable();
     launched.dedup();
+    if launched.is_empty() {
+        return Vec::new();
+    }
     processes.wait_until_gone(&launched, PROGRESS_DEADLINE)
 }
 
@@ -473,9 +486,8 @@ impl Processes {
         );
     }
 
-    /// The running processes `matches` picks out, read afresh.
-    fn pids(&mut self, matches: impl Fn(&sysinfo::Process) -> bool) -> Vec<Pid> {
-        self.refresh();
+    /// The running processes `matches` picks out, from the most recent refresh.
+    fn pids_cached(&self, matches: impl Fn(&sysinfo::Process) -> bool) -> Vec<Pid> {
         self.system
             .processes()
             .values()
@@ -484,10 +496,16 @@ impl Processes {
             .collect()
     }
 
-    /// Kills every running process `matches` picks out, read afresh, and
-    /// answers which they were.
-    fn kill(&mut self, matches: impl Fn(&sysinfo::Process) -> bool) -> Vec<Pid> {
-        let pids = self.pids(matches);
+    /// The running processes `matches` picks out, read afresh.
+    fn pids(&mut self, matches: impl Fn(&sysinfo::Process) -> bool) -> Vec<Pid> {
+        self.refresh();
+        self.pids_cached(matches)
+    }
+
+    /// Kills every running process `matches` picks out from the most recent
+    /// refresh, and answers which they were.
+    fn kill_cached(&self, matches: impl Fn(&sysinfo::Process) -> bool) -> Vec<Pid> {
+        let pids = self.pids_cached(matches);
         for pid in &pids {
             if let Some(process) = self.system.process(*pid) {
                 process.kill();
@@ -496,10 +514,20 @@ impl Processes {
         pids
     }
 
+    /// Kills every running process `matches` picks out, read afresh, and
+    /// answers which they were.
+    fn kill(&mut self, matches: impl Fn(&sysinfo::Process) -> bool) -> Vec<Pid> {
+        self.refresh();
+        self.kill_cached(matches)
+    }
+
     /// Waits up to `limit` for every one of `pids` to have exited, and
     /// answers those still running. Collecting one that is this process's
     /// child is left to whatever launched it.
     fn wait_until_gone(&mut self, pids: &[Pid], limit: Duration) -> Vec<Pid> {
+        if pids.is_empty() {
+            return Vec::new();
+        }
         let deadline = Instant::now() + limit;
         loop {
             self.refresh();

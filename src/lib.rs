@@ -1,3 +1,11 @@
+/// The marker `src/main.rs` gives Shaman's binary, so a unit test starting a Server
+/// in process identifies the library test binary without hashing the whole of it.
+#[cfg(test)]
+#[used]
+#[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__shaman"))]
+#[cfg_attr(not(target_os = "macos"), unsafe(link_section = ".shaman"))]
+static BUILD_ID: [u8; 32] = shaman_build_id::generate!();
+
 mod attachments;
 mod broker;
 pub mod broker_stdio;

@@ -82,7 +82,8 @@ const SCRIPT_PREFIX: &str = r#"#!/bin/sh
 [ -n "$SHAMAN_FIXTURE_WARM_UP" ] && exit 0
 attempt=1
 if [ -e "$CLAUDE_FIXTURE_ATTEMPTS" ]; then
-  attempt=$(( $(cat "$CLAUDE_FIXTURE_ATTEMPTS") + 1 ))
+  IFS= read -r attempt < "$CLAUDE_FIXTURE_ATTEMPTS"
+  attempt=$(( attempt + 1 ))
 fi
 printf '%s\n' "$attempt" > "$CLAUDE_FIXTURE_ATTEMPTS"
 printf '%s\n' "$*" >> "$CLAUDE_FIXTURE_ARGV"
@@ -121,8 +122,27 @@ lifecycle() {
 /// line carrying two would leave `$uuid` holding both, which no lifecycle frame matches.
 const SCRIPT_LOOP: &str = r#"while IFS= read -r line; do
   append_line "$CLAUDE_FIXTURE_LOG" "$line"
-  request_id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
-  uuid=$(printf '%s' "$line" | grep -o '"uuid":"[^"]*"' | sed 's/^"uuid":"\(.*\)"$/\1/')
+  request_id=
+  case "$line" in
+    *'"request_id":"'*)
+      _r=${line##*'"request_id":"'}
+      request_id=${_r%%'"'*}
+      ;;
+  esac
+  uuid=
+  case "$line" in
+    *'"uuid":"'*)
+      _u=${line#*'"uuid":"'}
+      case "$_u" in
+        *'"uuid":"'*)
+          uuid=$(printf '%s' "$line" | grep -o '"uuid":"[^"]*"' | sed 's/^"uuid":"\(.*\)"$/\1/')
+          ;;
+        *)
+          uuid=${_u%%'"'*}
+          ;;
+      esac
+      ;;
+  esac
   case "$line" in
 "#;
 
@@ -799,13 +819,22 @@ pub async fn hosting(
     hosting_runtime(ClaudeRuntime::new(claude.executable()), name, state_dir).await
 }
 
+/// The default Server timings for Claude integration tests, with a 5ms shutdown grace
+/// instead of production's 100ms sleep.
+fn test_server_timings() -> server::ServerTimings {
+    server::ServerTimings {
+        shutdown_grace: Duration::from_millis(5),
+        ..server::ServerTimings::default()
+    }
+}
+
 /// The same server over a runtime the caller has already tuned, for a test injecting timings.
 pub async fn hosting_runtime(
     runtime: ClaudeRuntime,
     name: &'static str,
     state_dir: &std::path::Path,
 ) -> (RunningServer, ManagedClient) {
-    hosting_runtime_with_timings(runtime, name, state_dir, server::ServerTimings::default()).await
+    hosting_runtime_with_timings(runtime, name, state_dir, test_server_timings()).await
 }
 
 async fn hosting_runtime_with_timings(
@@ -1189,7 +1218,7 @@ impl DurableSession {
         selection: Option<AgentSelection>,
         channel: &'static str,
     ) -> Self {
-        Self::start_with(claude, selection, channel, server::ServerTimings::default()).await
+        Self::start_with(claude, selection, channel, test_server_timings()).await
     }
 
     /// [`Self::start`] on a server run to `timings`.

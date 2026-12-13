@@ -88,55 +88,98 @@ fn original() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_shaman"))
 }
 
+/// The build-scoped cache directory under Cargo's temporary directory holding patched binaries
+/// and pre-built release archives for the current `shaman` build.
+fn build_cache_dir() -> (PathBuf, [u8; 16]) {
+    let original = original();
+    let id = marker(&original);
+    let directory = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("apply-update")
+        .join(uuid::Uuid::from_bytes(id).simple().to_string());
+    (directory, id)
+}
+
+/// Runs `work` under an exclusive lock file inside `directory` so parallel test processes
+/// populate each cached binary or archive once instead of racing to write hundreds of megabytes.
+fn with_cache_lock<T>(directory: &Path, work: impl FnOnce() -> T) -> T {
+    forget_other_builds(directory.parent().unwrap(), directory);
+    std::fs::create_dir_all(directory).unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(directory.join(".cache.lock"))
+        .unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    let result = work();
+    let _ = fs2::FileExt::unlock(&lock);
+    result
+}
+
+/// Finds the byte offset of `needle` (`b"SHAMAN_BUILD_ID1" + id`) inside `bytes`.
+/// Checks 8-byte aligned positions first (static `[u8; 32]` markers are linker-aligned in
+/// practice), avoiding a slow byte-by-byte `.windows()` scan over a multi-hundred-MB debug
+/// binary while keeping an unaligned fallback.
+fn find_marker(bytes: &[u8], needle: &[u8]) -> usize {
+    let prefix = u64::from_ne_bytes(needle[..8].try_into().unwrap());
+    let limit = bytes.len().saturating_sub(needle.len());
+    let mut offset = 0;
+    while offset <= limit {
+        let word = u64::from_ne_bytes(bytes[offset..offset + 8].try_into().unwrap());
+        if word == prefix && &bytes[offset..offset + needle.len()] == needle {
+            return offset;
+        }
+        offset += 8;
+    }
+    bytes
+        .windows(needle.len())
+        .position(|window| window == needle)
+        .expect("the build marker is in the binary")
+}
+
 /// A copy of the tested `shaman` with another build marker, made once for every test of this build and kept beneath
 /// Cargo's temporary directory: `variant` tells the copies apart. Re-signed on macOS, where a patched binary's
 /// signature no longer holds.
 fn patched(variant: u8) -> PathBuf {
-    let original = original();
-    let mut id = marker(&original);
-    let directory = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("apply-update")
-        .join(uuid::Uuid::from_bytes(id).simple().to_string());
+    let (directory, mut id) = build_cache_dir();
     let path = directory.join(format!("{variant}{}", std::env::consts::EXE_SUFFIX));
     if path.is_file() {
         return path;
     }
-    // Each build makes its own copies, a few hundred megabytes each: those of earlier builds are let go, so the cache
-    // holds one build's alone.
-    forget_other_builds(directory.parent().unwrap(), &directory);
-    std::fs::create_dir_all(&directory).unwrap();
-    let mut bytes = std::fs::read(&original).unwrap();
-    let mut needle = b"SHAMAN_BUILD_ID1".to_vec();
-    needle.extend_from_slice(&id);
-    let at = bytes
-        .windows(needle.len())
-        .position(|window| window == needle)
-        .expect("the build marker is in the binary");
-    for byte in &mut id {
-        *byte ^= variant;
-    }
-    bytes[at + 16..at + 32].copy_from_slice(&id);
-    let partial = directory.join(format!(".{variant}.{}", std::process::id()));
-    std::fs::write(&partial, bytes).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&partial, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let signed = std::process::Command::new("codesign")
-            .args(["--force", "--sign", "-"])
-            .arg(&partial)
-            .output()
-            .unwrap();
-        assert!(signed.status.success(), "{signed:?}");
-    }
-    // Another test may have made it meanwhile; either is the same.
-    if std::fs::rename(&partial, &path).is_err() {
-        let _ = std::fs::remove_file(&partial);
-    }
-    path
+    with_cache_lock(&directory, || {
+        if path.is_file() {
+            return path.clone();
+        }
+        let mut bytes = std::fs::read(original()).unwrap();
+        let mut needle = b"SHAMAN_BUILD_ID1".to_vec();
+        needle.extend_from_slice(&id);
+        let at = find_marker(&bytes, &needle);
+        for byte in &mut id {
+            *byte ^= variant;
+        }
+        bytes[at + 16..at + 32].copy_from_slice(&id);
+        let partial = directory.join(format!(".{variant}.{}", std::process::id()));
+        std::fs::write(&partial, bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&partial, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let signed = std::process::Command::new("codesign")
+                .args(["--force", "--sign", "-"])
+                .arg(&partial)
+                .output()
+                .unwrap();
+            assert!(signed.status.success(), "{signed:?}");
+        }
+        if std::fs::rename(&partial, &path).is_err() {
+            let _ = std::fs::remove_file(&partial);
+        }
+        path
+    })
 }
 
 /// Removes from `cache` the copies made for every build but the one `current` holds.
@@ -211,16 +254,28 @@ fn exe(name: &str) -> String {
 
 // ── The release server ──────────────────────────────────────────────────────
 
+#[derive(Clone)]
+enum ServedAsset {
+    Bytes(Bytes),
+    File(PathBuf),
+}
+
+struct CachedArchive {
+    asset: ServedAsset,
+    sha256: Sha256,
+    size: u64,
+}
+
 struct Releases {
     base_url: String,
     latest: Arc<Mutex<Option<String>>>,
-    assets: Arc<Mutex<HashMap<String, Bytes>>>,
+    assets: Arc<Mutex<HashMap<String, ServedAsset>>>,
     _stop: tokio::sync::oneshot::Sender<()>,
 }
 
 type Served = (
     Arc<Mutex<Option<String>>>,
-    Arc<Mutex<HashMap<String, Bytes>>>,
+    Arc<Mutex<HashMap<String, ServedAsset>>>,
     String,
 );
 
@@ -254,7 +309,7 @@ impl Releases {
     }
 
     /// Publishes `version`, signed by `key`, carrying `archive` for this target as an install of `kind` takes it.
-    fn publish(&self, version: &str, key: &SigningKey, kind: InstallKind, archive: Bytes) {
+    fn publish(&self, version: &str, key: &SigningKey, kind: InstallKind, archive: CachedArchive) {
         let version: Version = version.parse().unwrap();
         let tag = version.tag();
         let (filename, archive_kind) = archive_name(kind, &tag);
@@ -276,7 +331,11 @@ impl Releases {
         };
         let mut artifacts = Artifacts::default();
         let artifact = Artifact {
-            file: pin(&filename, &archive),
+            file: FileRef {
+                filename: RelativeFilename::new(&filename).unwrap(),
+                sha256: archive.sha256,
+                size: archive.size,
+            },
             archive: archive_kind,
         };
         match kind {
@@ -300,13 +359,22 @@ impl Releases {
             signatures: vec![key.sign(&manifest)],
         });
         let mut assets = self.assets.lock().unwrap();
-        for (name, bytes) in [
-            ("manifest.json".to_owned(), Bytes::from(manifest)),
-            ("manifest.json.sig".to_owned(), Bytes::from(signatures)),
-            ("release-notes.json".to_owned(), Bytes::from(notes)),
-            (filename, archive),
+        for (name, asset) in [
+            (
+                "manifest.json".to_owned(),
+                ServedAsset::Bytes(Bytes::from(manifest)),
+            ),
+            (
+                "manifest.json.sig".to_owned(),
+                ServedAsset::Bytes(Bytes::from(signatures)),
+            ),
+            (
+                "release-notes.json".to_owned(),
+                ServedAsset::Bytes(Bytes::from(notes)),
+            ),
+            (filename, archive.asset),
         ] {
-            assets.insert(format!("{tag}/{name}"), bytes);
+            assets.insert(format!("{tag}/{name}"), asset);
         }
         *self.latest.lock().unwrap() = Some(tag);
     }
@@ -327,13 +395,36 @@ async fn asset(
     State((_, assets, _)): State<Served>,
     AxumPath((tag, file)): AxumPath<(String, String)>,
 ) -> Response {
-    match assets
+    let found = assets
         .lock()
         .unwrap()
         .get(&format!("{tag}/{file}"))
-        .cloned()
-    {
-        Some(bytes) => bytes.into_response(),
+        .cloned();
+    match found {
+        Some(ServedAsset::Bytes(bytes)) => bytes.into_response(),
+        Some(ServedAsset::File(path)) => match tokio::fs::File::open(&path).await {
+            Ok(file) => {
+                let len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+                let stream = futures_util::stream::unfold(file, |mut file| async move {
+                    use tokio::io::AsyncReadExt;
+                    let mut buf = vec![0u8; 256 * 1024];
+                    match file.read(&mut buf).await {
+                        Ok(0) => None,
+                        Ok(n) => {
+                            buf.truncate(n);
+                            Some((Ok::<_, std::io::Error>(Bytes::from(buf)), file))
+                        }
+                        Err(err) => Some((Err(err), file)),
+                    }
+                });
+                (
+                    [(header::CONTENT_LENGTH, len.to_string())],
+                    axum::body::Body::from_stream(stream),
+                )
+                    .into_response()
+            }
+            Err(_) => StatusCode::NOT_FOUND.into_response(),
+        },
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -417,6 +508,9 @@ struct Faults {
     apply_faults: &'static [&'static str],
     /// Whether the Server, and so its helper, knows no graphical session at all.
     headless: bool,
+    /// Publishes a tiny valid archive carrying placeholder payloads instead of full debug
+    /// binaries, for tests that stage or check a release without ever executing v2.
+    lightweight_v2: bool,
 }
 
 /// An install of v1 of `kind`, a release server publishing v2 for it, and the Channel's state directory.
@@ -466,16 +560,30 @@ impl Rig {
         let key = SigningKey::generate().unwrap().0;
         let releases = Releases::start().await;
         let config_file = root.path().join("update-config.json");
-        let binaries = json!({
-            identity_hex(&original()): { "version": V1 },
-            identity_hex(&v2()): { "version": V2, "fault_mode": faults.v2.unwrap_or("healthy") },
-            identity_hex(&standin_v1()): {
-                "version": V1,
-                "role": "standin_desktop",
-                "fault_mode": if faults.standin_refuses_close { "refuse_close" } else { "healthy" },
-            },
-            identity_hex(&standin_v2()): { "version": V2, "role": "standin_desktop" },
-        });
+        let mut binaries = serde_json::Map::new();
+        binaries.insert(identity_hex(&original()), json!({ "version": V1 }));
+        if !faults.lightweight_v2 {
+            binaries.insert(
+                identity_hex(&v2()),
+                json!({ "version": V2, "fault_mode": faults.v2.unwrap_or("healthy") }),
+            );
+        }
+        if kind == InstallKind::Desktop {
+            binaries.insert(
+                identity_hex(&standin_v1()),
+                json!({
+                    "version": V1,
+                    "role": "standin_desktop",
+                    "fault_mode": if faults.standin_refuses_close { "refuse_close" } else { "healthy" },
+                }),
+            );
+            if !faults.lightweight_v2 {
+                binaries.insert(
+                    identity_hex(&standin_v2()),
+                    json!({ "version": V2, "role": "standin_desktop" }),
+                );
+            }
+        }
         let config = json!({
             "base_url": releases.base_url,
             "trusted_keys_hex": [key.trusted_key().public_key_hex()],
@@ -497,7 +605,12 @@ impl Rig {
             "apply_faults": faults.apply_faults,
         });
         std::fs::write(&config_file, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
-        releases.publish(V2, &key, kind, release_archive(kind));
+        let published = if faults.lightweight_v2 {
+            lightweight_release_archive(kind)
+        } else {
+            cached_release_archive(kind)
+        };
+        releases.publish(V2, &key, kind, published);
         Self {
             servers,
             root,
@@ -858,14 +971,16 @@ fn write_desktop_extras(target: &Path) {
     }
 }
 
-/// The v2 release's archive for an install of `kind` on this platform, as CI packages it.
-fn release_archive(kind: InstallKind) -> Bytes {
+/// A tiny valid release archive for tests that check or stage v2 without ever executing it beyond
+/// the stager's `shaman --version` smoke check.
+#[cfg(unix)]
+fn lightweight_release_archive(kind: InstallKind) -> CachedArchive {
     let (_, archive_kind) = archive_name(kind, "v0.2.0");
-    let read = |path: &Path| std::fs::read(path).unwrap();
+    let smoke_shaman = format!("#!/bin/sh\nprintf 'shaman {V2}\\n'\n").into_bytes();
     let files = match kind {
         InstallKind::Bare => vec![(
             format!("shaman-v0.2.0/{}", exe("shaman")),
-            read(&v2()),
+            smoke_shaman,
             true,
         )],
         InstallKind::Desktop => {
@@ -874,9 +989,16 @@ fn release_archive(kind: InstallKind) -> Bytes {
             } else {
                 "shaman-desktop-v0.2.0".to_owned()
             };
-            let mut files: Vec<_> = desktop_layout(&v2(), &standin_v2())
+            let mut files: Vec<_> = desktop_layout(Path::new("shaman"), Path::new("desktop"))
                 .into_iter()
-                .map(|(name, binary)| (format!("{root}/{name}"), read(&binary), true))
+                .map(|(name, source)| {
+                    let payload = if source == Path::new("shaman") {
+                        smoke_shaman.clone()
+                    } else {
+                        b"placeholder-v2".to_vec()
+                    };
+                    (format!("{root}/{name}"), payload, true)
+                })
                 .collect();
             if cfg!(target_os = "macos") {
                 files.push((
@@ -884,18 +1006,185 @@ fn release_archive(kind: InstallKind) -> Bytes {
                     INFO_PLIST.into(),
                     false,
                 ));
+            }
+            files
+        }
+    };
+    let bytes = archive(archive_kind, &files);
+    let sha256 = Sha256::of(&bytes);
+    let size = bytes.len() as u64;
+    CachedArchive {
+        asset: ServedAsset::Bytes(bytes),
+        sha256,
+        size,
+    }
+}
+
+#[cfg(not(unix))]
+fn lightweight_release_archive(kind: InstallKind) -> CachedArchive {
+    cached_release_archive(kind)
+}
+
+/// Writes `entries` (each either a file path on disk or inline bytes) directly into an archive at
+/// `destination` without buffering multi-hundred-MB binaries in memory.
+enum ArchiveEntry {
+    File(PathBuf),
+    Inline(Vec<u8>),
+}
+
+fn write_archive_to_file(
+    destination: &Path,
+    kind: ArchiveKind,
+    files: &[(String, ArchiveEntry, bool)],
+) {
+    let out = std::fs::File::create(destination).unwrap();
+    match kind {
+        ArchiveKind::TarGz => {
+            let buffered = std::io::BufWriter::with_capacity(256 * 1024, out);
+            let encoder = flate2::write::GzEncoder::new(buffered, flate2::Compression::none());
+            let mut builder = tar::Builder::new(encoder);
+            for (name, entry, executable) in files {
+                let mut header = tar::Header::new_gnu();
+                header.set_mode(if *executable { 0o755 } else { 0o644 });
+                match entry {
+                    ArchiveEntry::File(path) => {
+                        let mut file = std::fs::File::open(path).unwrap();
+                        header.set_size(file.metadata().unwrap().len());
+                        header.set_cksum();
+                        builder.append_data(&mut header, name, &mut file).unwrap();
+                    }
+                    ArchiveEntry::Inline(bytes) => {
+                        header.set_size(bytes.len() as u64);
+                        header.set_cksum();
+                        builder
+                            .append_data(&mut header, name, bytes.as_slice())
+                            .unwrap();
+                    }
+                }
+            }
+            let buffered = builder.into_inner().unwrap().finish().unwrap();
+            buffered.into_inner().unwrap().flush().unwrap();
+        }
+        ArchiveKind::Zip => {
+            let mut writer =
+                zip::ZipWriter::new(std::io::BufWriter::with_capacity(256 * 1024, out));
+            for (name, entry, executable) in files {
+                let options = zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored)
+                    .unix_permissions(if *executable { 0o755 } else { 0o644 })
+                    .large_file(false);
+                writer.start_file(name.as_str(), options).unwrap();
+                match entry {
+                    ArchiveEntry::File(path) => {
+                        let mut file = std::fs::File::open(path).unwrap();
+                        std::io::copy(&mut file, &mut writer).unwrap();
+                    }
+                    ArchiveEntry::Inline(bytes) => {
+                        writer.write_all(bytes).unwrap();
+                    }
+                }
+            }
+            writer
+                .finish()
+                .unwrap()
+                .into_inner()
+                .unwrap()
+                .flush()
+                .unwrap();
+        }
+    }
+}
+
+/// The v2 release's archive for an install of `kind` on this platform, built and hashed once per
+/// build under Cargo's temporary directory and shared across tests.
+fn cached_release_archive(kind: InstallKind) -> CachedArchive {
+    let (directory, _) = build_cache_dir();
+    let (filename, archive_kind) = archive_name(kind, "v0.2.0");
+    let archive_path = directory.join(&filename);
+    let sha_path = directory.join(format!("{filename}.sha256"));
+    let try_load = || -> Option<CachedArchive> {
+        let hex = std::fs::read_to_string(&sha_path).ok()?;
+        let sha256 = Sha256::parse(hex.trim())?;
+        let size = std::fs::metadata(&archive_path).ok()?.len();
+        Some(CachedArchive {
+            asset: ServedAsset::File(archive_path.clone()),
+            sha256,
+            size,
+        })
+    };
+    if let Some(cached) = try_load() {
+        return cached;
+    }
+    // Prepare the patched binaries outside the archive build lock's critical work (patched()
+    // acquires the same cache lock, so invoke it before locking to avoid recursive lock deadlock).
+    let v2_path = v2();
+    let standin_v2_path = (kind == InstallKind::Desktop).then(standin_v2);
+    with_cache_lock(&directory, || {
+        if let Some(cached) = try_load() {
+            return cached;
+        }
+        let entries = release_archive_entries(kind, &v2_path, standin_v2_path.as_deref());
+        let partial_archive = directory.join(format!(".{filename}.{}", std::process::id()));
+        write_archive_to_file(&partial_archive, archive_kind, &entries);
+        let (sha256, size) = Sha256::of_file(&partial_archive).unwrap();
+        if std::fs::rename(&partial_archive, &archive_path).is_err() {
+            let _ = std::fs::remove_file(&partial_archive);
+        }
+        let partial_sha = directory.join(format!(".{filename}.sha256.{}", std::process::id()));
+        std::fs::write(&partial_sha, format!("{sha256}\n")).unwrap();
+        if std::fs::rename(&partial_sha, &sha_path).is_err() {
+            let _ = std::fs::remove_file(&partial_sha);
+        }
+        CachedArchive {
+            asset: ServedAsset::File(archive_path.clone()),
+            sha256,
+            size,
+        }
+    })
+}
+
+/// The entries of the v2 release's archive for an install of `kind` on this platform, as CI packages it.
+fn release_archive_entries(
+    kind: InstallKind,
+    v2_path: &Path,
+    standin_v2_path: Option<&Path>,
+) -> Vec<(String, ArchiveEntry, bool)> {
+    match kind {
+        InstallKind::Bare => vec![(
+            format!("shaman-v0.2.0/{}", exe("shaman")),
+            ArchiveEntry::File(v2_path.to_path_buf()),
+            true,
+        )],
+        InstallKind::Desktop => {
+            let root = if cfg!(target_os = "macos") {
+                "Shaman.app".to_owned()
+            } else {
+                "shaman-desktop-v0.2.0".to_owned()
+            };
+            let mut files: Vec<_> = desktop_layout(v2_path, standin_v2_path.unwrap())
+                .into_iter()
+                .map(|(name, binary)| (format!("{root}/{name}"), ArchiveEntry::File(binary), true))
+                .collect();
+            if cfg!(target_os = "macos") {
+                files.push((
+                    format!("{root}/Contents/Info.plist"),
+                    ArchiveEntry::Inline(INFO_PLIST.into()),
+                    false,
+                ));
             } else if cfg!(windows) {
                 files.push((
                     format!("{root}/app-icon-256.png"),
-                    b"new icon".to_vec(),
+                    ArchiveEntry::Inline(b"new icon".to_vec()),
                     false,
                 ));
             } else {
                 let share = format!("{root}/share");
                 files.push((
                     format!("{share}/applications/ai.shaman.desktop.desktop"),
-                    b"[Desktop Entry]\nType=Application\nName=Shaman\nExec=shaman-desktop\nIcon=ai.shaman.desktop\n"
-                        .to_vec(),
+                    ArchiveEntry::Inline(
+                        b"[Desktop Entry]\nType=Application\nName=Shaman\nExec=shaman-desktop\nIcon=ai.shaman.desktop\n"
+                            .to_vec(),
+                    ),
                     false,
                 ));
                 for icon in [
@@ -905,15 +1194,14 @@ fn release_archive(kind: InstallKind) -> Bytes {
                 ] {
                     files.push((
                         format!("{share}/icons/hicolor/{icon}"),
-                        b"icon".to_vec(),
+                        ArchiveEntry::Inline(b"icon".to_vec()),
                         false,
                     ));
                 }
             }
             files
         }
-    };
-    archive(archive_kind, &files)
+    }
 }
 
 /// The environment of the process `pid`, as `NAME=value`.
@@ -1301,6 +1589,7 @@ async fn a_database_copy_that_fails_stops_the_update_before_anything_is_replaced
         InstallKind::Bare,
         Faults {
             apply_faults: &["snapshot_copy"],
+            lightweight_v2: true,
             ..Faults::default()
         },
     )
@@ -1446,7 +1735,14 @@ async fn a_keeper_launches_nothing_while_the_update_holds_the_election() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn what_an_apply_that_never_finished_left_is_swept_as_the_server_starts() {
-    let rig = Rig::new(InstallKind::Bare, Faults::default()).await;
+    let rig = Rig::new(
+        InstallKind::Bare,
+        Faults {
+            lightweight_v2: true,
+            ..Faults::default()
+        },
+    )
+    .await;
     let directory = rig.install.parent().unwrap();
     let staged = directory.join(".shaman.new.dead");
     let backup = directory.join(".shaman.prev.dead");
@@ -1506,7 +1802,14 @@ async fn what_an_update_set_aside_on_windows_is_swept_as_the_server_starts() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn shaman_update_with_no_server_running_swaps_the_install_and_starts_none() {
-    let rig = Rig::new(InstallKind::Bare, Faults::default()).await;
+    let rig = Rig::new(
+        InstallKind::Bare,
+        Faults {
+            lightweight_v2: true,
+            ..Faults::default()
+        },
+    )
+    .await;
     let config = rig.config();
     let payload = rig
         .updates_dir()

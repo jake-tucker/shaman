@@ -2305,50 +2305,63 @@ mod tests {
     /// wherever a cap falls.
     #[test]
     fn reading_on_from_each_point_given_loses_and_repeats_nothing() {
-        let mut fixture = three_turns();
-        let fourth = fixture.turn(TurnStatus::Completed);
-        fixture.user(fourth, &"Tell me everything. ".repeat(60));
-        fixture.agent(
+        let mut short_fixture = three_turns();
+        let short_fourth = short_fixture.turn(TurnStatus::Completed);
+        short_fixture.user(short_fourth, "Tell me everything. ");
+        short_fixture.agent(
+            short_fourth,
+            &"Here is everything 🦀 — ünïcödé, 漢字. ".repeat(3),
+        );
+
+        let mut long_fixture = three_turns();
+        let fourth = long_fixture.turn(TurnStatus::Completed);
+        long_fixture.user(fourth, &"Tell me everything. ".repeat(60));
+        long_fixture.agent(
             fourth,
             &"Here is everything 🦀 — ünïcödé, 漢字. ".repeat(150),
         );
 
-        for detail in [Detail::Messages, Detail::Activities] {
-            let whole = fixture.window(Window {
-                turns: usize::MAX,
-                max_chars: usize::MAX,
-                detail,
-                ..Window::default()
-            });
-            assert_eq!(whole.before, None);
-            for max_chars in [1, 37, 777, DEFAULT_MAX_CHARS] {
-                for turns in [1, 2] {
-                    let mut pieces = Vec::new();
-                    let mut from = None;
-                    loop {
-                        let reading = fixture.window(Window {
-                            turns,
-                            max_chars,
-                            before: from,
-                            detail,
-                        });
-                        assert!(said(&reading.transcript) <= max_chars);
-                        assert_eq!(reading.before.is_some(), reading.earlier.is_some());
-                        assert!(
-                            reading.before.is_none() || reading.before != from,
-                            "every read moves on"
-                        );
-                        pieces.push(reading.transcript);
-                        match reading.before {
-                            Some(next) => from = Some(next),
-                            None => break,
+        for (fixture, caps) in [
+            (&short_fixture, &[1_usize][..]),
+            (&long_fixture, &[37_usize, 777, DEFAULT_MAX_CHARS][..]),
+        ] {
+            for detail in [Detail::Messages, Detail::Activities] {
+                let whole = fixture.window(Window {
+                    turns: usize::MAX,
+                    max_chars: usize::MAX,
+                    detail,
+                    ..Window::default()
+                });
+                assert_eq!(whole.before, None);
+                for &max_chars in caps {
+                    for turns in [1, 2] {
+                        let mut pieces = Vec::new();
+                        let mut from = None;
+                        loop {
+                            let reading = fixture.window(Window {
+                                turns,
+                                max_chars,
+                                before: from,
+                                detail,
+                            });
+                            assert!(said(&reading.transcript) <= max_chars);
+                            assert_eq!(reading.before.is_some(), reading.earlier.is_some());
+                            assert!(
+                                reading.before.is_none() || reading.before != from,
+                                "every read moves on"
+                            );
+                            pieces.push(reading.transcript);
+                            match reading.before {
+                                Some(next) => from = Some(next),
+                                None => break,
+                            }
                         }
+                        assert_eq!(
+                            stitched(&pieces),
+                            entry_text(&whole.transcript),
+                            "{detail:?}, {max_chars} characters, {turns} Turns at a time"
+                        );
                     }
-                    assert_eq!(
-                        stitched(&pieces),
-                        entry_text(&whole.transcript),
-                        "{detail:?}, {max_chars} characters, {turns} Turns at a time"
-                    );
                 }
             }
         }

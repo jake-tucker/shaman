@@ -52,6 +52,7 @@ on:
       - crates/shaman-release-manifest/**
       - crates/shaman-text/**
       - crates/shaman-tls/**
+      - crates/shaman-tui/**
       # The root package, which the Server-backed tests run a Server of: what it is built from.
       - src/**
       # The GitHub its issues test stands in.
@@ -192,8 +193,13 @@ jobs:
         run: cargo clippy --locked -p shaman-desktop --all-targets --target "$TARGET" -- -D warnings
 
       - name: Test
-        # Every failure in one run, rather than only the first.
-        run: cargo nextest run --locked --tests --no-fail-fast -p shaman-desktop --target "$TARGET"
+        # Run headless unit tests in a single process (avoids 1,000+ per-test font/dyld startups),
+        # run the real-server `served::` tests sequentially to avoid thread/git oversubscription,
+        # and run integration targets via nextest; report every failure in one run.
+        run: |
+          cargo test --locked --lib --no-fail-fast -p shaman-desktop --target "$TARGET" -- --skip served::
+          cargo test --locked --lib --no-fail-fast -p shaman-desktop --target "$TARGET" -- served:: --test-threads=1
+          cargo nextest run --locked --tests --no-fail-fast -p shaman-desktop --target "$TARGET" -E 'not kind(lib)'
 
       - name: Smoke
         if: ${{ !cancelled() }}

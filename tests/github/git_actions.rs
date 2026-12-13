@@ -62,7 +62,6 @@ impl UserClone {
         let temporary = tempfile::tempdir().unwrap();
         let root = shaman::paths::canonical(temporary.path()).unwrap();
         let config = root.join("gitconfig");
-        std::fs::write(&config, "").unwrap();
         let hooks = HookScenario::new();
         let this = Self {
             origin: root.join("origin.git"),
@@ -72,42 +71,85 @@ impl UserClone {
             hooks,
             root,
         };
-        let insteadof = format!("url.{}.insteadOf", spelled(&this.origin));
-        for (key, value) in [
-            ("user.name", "Shaman Test"),
-            ("user.email", "shaman@example.invalid"),
-            ("commit.gpgsign", "false"),
-            ("init.defaultBranch", "main"),
-            ("core.autocrlf", "false"),
-            (&insteadof, ORIGIN_URL),
-        ] {
-            let file = spelled(&this.config);
-            this.git(&this.root, &["config", "--file", &file, key, value]);
-        }
-        let seed = this.root.join("seed");
-        this.git(
+        crate::support::git_fixture::materialize_cached(
+            "git-actions-user-clone-v1",
             &this.root,
-            &["init", "--quiet", "-b", "main", &spelled(&seed)],
+            |staging| {
+                let staging_root = crate::support::git_fixture::canonical_dir(staging);
+                let staging_config = staging_root.join("gitconfig");
+                let staging_origin = staging_root.join("origin.git");
+                let staging_seed = staging_root.join("seed");
+                let staging_main = staging_root.join("main");
+                let cfg_body = format!(
+                    "[user]\n\tname = Shaman Test\n\temail = shaman@example.invalid\n\
+                 [commit]\n\tgpgsign = false\n\
+                 [init]\n\tdefaultBranch = main\n\
+                 [core]\n\tautocrlf = false\n\
+                 [url \"{}\"]\n\tinsteadOf = {ORIGIN_URL}\n",
+                    spelled(&staging_origin)
+                );
+                std::fs::write(&staging_config, cfg_body).unwrap();
+                let run_git = |dir: &Path, args: &[&str]| {
+                    let mut cmd = Command::new("git");
+                    cmd.arg("-C")
+                        .arg(dir)
+                        .args(["-c", "core.hooksPath=/shaman-no-hooks"])
+                        .args(args)
+                        .env("GIT_CONFIG_GLOBAL", &staging_config)
+                        .env("GIT_CONFIG_NOSYSTEM", "1")
+                        .env("GIT_TERMINAL_PROMPT", "0");
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt as _;
+                        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                        cmd.creation_flags(CREATE_NO_WINDOW);
+                    }
+                    let output = cmd.output().unwrap();
+                    assert!(
+                        output.status.success(),
+                        "git {args:?}: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                };
+                run_git(
+                    &staging_root,
+                    &["init", "--quiet", "-b", "main", &spelled(&staging_seed)],
+                );
+                std::fs::write(staging_seed.join("README.md"), "widget\n").unwrap();
+                run_git(&staging_seed, &["add", "README.md"]);
+                run_git(
+                    &staging_seed,
+                    &["commit", "--quiet", "-m", "begin the widget"],
+                );
+                run_git(
+                    &staging_root,
+                    &[
+                        "clone",
+                        "--quiet",
+                        "--bare",
+                        &spelled(&staging_seed),
+                        &spelled(&staging_origin),
+                    ],
+                );
+                run_git(
+                    &staging_root,
+                    &["clone", "--quiet", ORIGIN_URL, &spelled(&staging_main)],
+                );
+                // Remove template-only artifacts so only the relocatable repos are copied per test.
+                let _ = std::fs::remove_dir_all(&staging_seed);
+                let _ = std::fs::remove_file(&staging_config);
+            },
         );
-        std::fs::write(seed.join("README.md"), "widget\n").unwrap();
-        this.git(&seed, &["add", "README.md"]);
-        this.git(&seed, &["commit", "--quiet", "-m", "begin the widget"]);
-        let origin = spelled(&this.origin);
-        this.git(
-            &this.root,
-            &["clone", "--quiet", "--bare", &spelled(&seed), &origin],
+        let cfg_body = format!(
+            "[user]\n\tname = Shaman Test\n\temail = shaman@example.invalid\n\
+             [commit]\n\tgpgsign = false\n\
+             [init]\n\tdefaultBranch = main\n\
+             [core]\n\tautocrlf = false\n\thooksPath = {}\n\
+             [url \"{}\"]\n\tinsteadOf = {ORIGIN_URL}\n",
+            spelled(&this.hooks.hooks_path()),
+            spelled(&this.origin),
         );
-        this.git(
-            &this.root,
-            &["clone", "--quiet", ORIGIN_URL, &spelled(&this.main)],
-        );
-        // The hooks stand only from here, so nothing above runs them.
-        let file = spelled(&this.config);
-        let hooks = spelled(&this.hooks.hooks_path());
-        this.git(
-            &this.root,
-            &["config", "--file", &file, "core.hooksPath", &hooks],
-        );
+        std::fs::write(&this.config, cfg_body).unwrap();
         this
     }
 

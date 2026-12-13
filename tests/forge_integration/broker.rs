@@ -544,43 +544,77 @@ impl Widget {
             main: root.join("main"),
             _temporary: temporary,
         };
-        std::fs::write(&widget.config, "").unwrap();
-        for (key, value) in [
-            ("user.name", "Shaman Test"),
-            ("user.email", "shaman@example.invalid"),
-            ("commit.gpgsign", "false"),
-            ("init.defaultBranch", "main"),
-            (
-                format!("url.{}.insteadOf", spelled(&widget.origin)).as_str(),
-                "https://github.com/acme/widget.git",
-            ),
-        ] {
-            widget.configure(key, value);
-        }
-        widget.git(
+        crate::support::git_fixture::materialize_cached(
+            "forge-broker-widget-v1",
             &root,
-            &["init", "--quiet", "--bare", &spelled(&widget.origin)],
+            |staging| {
+                let staging_root = crate::support::git_fixture::canonical_dir(staging);
+                let staging_config = staging_root.join("gitconfig");
+                let staging_origin = staging_root.join("origin.git");
+                let staging_main = staging_root.join("main");
+                let cfg_body = format!(
+                    "[user]\n\tname = Shaman Test\n\temail = shaman@example.invalid\n\
+                 [commit]\n\tgpgsign = false\n\
+                 [init]\n\tdefaultBranch = main\n\
+                 [url \"{}\"]\n\tinsteadOf = https://github.com/acme/widget.git\n",
+                    spelled(&staging_origin)
+                );
+                std::fs::write(&staging_config, cfg_body).unwrap();
+                let run_git = |dir: &Path, args: &[&str]| {
+                    let output = Command::new("git")
+                        .arg("-C")
+                        .arg(dir)
+                        .args(args)
+                        .env("GIT_CONFIG_GLOBAL", &staging_config)
+                        .env("GIT_CONFIG_NOSYSTEM", "1")
+                        .env("GIT_TERMINAL_PROMPT", "0")
+                        .output()
+                        .unwrap();
+                    assert!(
+                        output.status.success(),
+                        "git {args:?}: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                };
+                run_git(
+                    &staging_root,
+                    &["init", "--quiet", "--bare", &spelled(&staging_origin)],
+                );
+                run_git(
+                    &staging_root,
+                    &["init", "--quiet", "-b", "main", &spelled(&staging_main)],
+                );
+                std::fs::write(staging_main.join("README.md"), "README.md\n").unwrap();
+                run_git(&staging_main, &["add", "README.md"]);
+                run_git(&staging_main, &["commit", "--quiet", "-m", "README.md"]);
+                run_git(
+                    &staging_main,
+                    &[
+                        "remote",
+                        "add",
+                        "origin",
+                        "https://github.com/acme/widget.git",
+                    ],
+                );
+                run_git(&staging_main, &["push", "--quiet", "-u", "origin", "main"]);
+                run_git(
+                    &staging_main,
+                    &["switch", "--quiet", "-c", "fix", "origin/main"],
+                );
+                std::fs::write(staging_main.join("fix.txt"), "fix.txt\n").unwrap();
+                run_git(&staging_main, &["add", "fix.txt"]);
+                run_git(&staging_main, &["commit", "--quiet", "-m", "fix.txt"]);
+                let _ = std::fs::remove_file(&staging_config);
+            },
         );
-        widget.git(
-            &root,
-            &["init", "--quiet", "-b", "main", &spelled(&widget.main)],
+        let cfg_body = format!(
+            "[user]\n\tname = Shaman Test\n\temail = shaman@example.invalid\n\
+             [commit]\n\tgpgsign = false\n\
+             [init]\n\tdefaultBranch = main\n\
+             [url \"{}\"]\n\tinsteadOf = https://github.com/acme/widget.git\n",
+            spelled(&widget.origin)
         );
-        widget.commit("README.md");
-        widget.git(
-            &widget.main,
-            &[
-                "remote",
-                "add",
-                "origin",
-                "https://github.com/acme/widget.git",
-            ],
-        );
-        widget.git(&widget.main, &["push", "--quiet", "-u", "origin", "main"]);
-        widget.git(
-            &widget.main,
-            &["switch", "--quiet", "-c", "fix", "origin/main"],
-        );
-        widget.commit("fix.txt");
+        std::fs::write(&widget.config, cfg_body).unwrap();
         widget
     }
 

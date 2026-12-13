@@ -57,6 +57,7 @@ fn timings() -> ServerTimings {
         remote_reach_timeout: std::time::Duration::from_secs(2),
         broker_wait_second: std::time::Duration::from_millis(20),
         broker_wait_progress_interval: std::time::Duration::from_millis(100),
+        shutdown_grace: std::time::Duration::from_millis(5),
         ..ServerTimings::default()
     }
 }

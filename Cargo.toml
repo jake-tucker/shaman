@@ -329,16 +329,27 @@ codegen-units = 1
 [profile.dev]
 debug = "line-tables-only"
 
-# A focused integration build uses heck only at build time. Match the full suite's debug
-# setting so switching targets can reuse the proc macros and Shaman itself.
-[profile.test.package.heck]
-debug = "line-tables-only"
+# Compile third-party dependencies with optimization and without debug info in dev/test builds.
+# Workspace crates stay unoptimized with line tables for fast incremental builds and full panic
+# locations, while hot dependencies (crypto, hashing, compression, SQLite, Rune layout/text
+# shaping) run at near-release speed and test binaries shrink dramatically.
+[profile.dev.package."*"]
+opt-level = 2
+debug = 0
+
+# A focused integration build uses heck only at build time, where build-override compiles at
+# opt-level = 0 and debug = 0. Match that setting so switching between focused and full builds
+# reuses proc macros and Shaman itself without recompilation.
+[profile.dev.package.heck]
+opt-level = 0
+debug = 0
 
 # An executable without an embedded build identity is identified by hashing all of it, as a test binary that does not
 # embed one and the build identity tests' fixtures are. Unoptimized, that costs seconds per Server start wherever
 # BLAKE3 has no assembly to fall back on (aarch64).
 [profile.dev.package.blake3]
 opt-level = 3
+debug = 0
 
 # Rune's pin (see `crates/shaman-desktop/AGENTS.md`). Rune builds against its own forks of these crates, and Cargo does
 # not inherit a dependency's patches, so the workspace that builds Rune carries them: exactly the list in Rune's root

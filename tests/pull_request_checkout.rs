@@ -210,96 +210,103 @@ fn fixture() -> Fixture {
     let temporary = tempfile::tempdir().unwrap();
     let root = shaman::paths::canonical(temporary.path()).unwrap();
     let config = root.join("gitconfig");
-    std::fs::write(&config, "").unwrap();
-    let set = |key: &str, value: &str| {
-        git_with(
-            &config,
-            &root,
-            &["config", "--file", &spelled(&config), key, value],
-        );
-    };
-    set("user.name", "Shaman Test");
-    set("user.email", "shaman@example.invalid");
-    set("commit.gpgsign", "false");
-    set("init.defaultBranch", "main");
-    set("protocol.file.allow", "always");
-    // Git for Windows converts line endings by its system configuration, which
-    // the Server's Git reads and the fixture's does not, so each would take the
-    // other's checkout for modified.
-    set("core.autocrlf", "false");
     let upstream = root.join("upstream.git");
     let origin = root.join("origin.git");
     let fork = root.join("fork.git");
-    for (path, url) in [
-        (&upstream, UPSTREAM_URL),
-        (&origin, ORIGIN_URL),
-        (&fork, FORK_URL),
-    ] {
-        git_with(
-            &config,
-            &root,
-            &[
-                "config",
-                "--file",
-                &spelled(&config),
-                "--add",
-                &format!("url.{}.insteadOf", spelled(path)),
-                url,
-            ],
-        );
-    }
     let seed = root.join("seed");
-    git_with(
-        &config,
-        &root,
-        &["init", "--quiet", "-b", "main", &spelled(&seed)],
-    );
-    std::fs::write(seed.join("README.md"), "widget\n").unwrap();
-    git_with(&config, &seed, &["add", "README.md"]);
-    git_with(&config, &seed, &["commit", "--quiet", "-m", "begin"]);
-    git_with(
-        &config,
-        &root,
-        &[
-            "init",
-            "--quiet",
-            "--bare",
-            "-b",
-            "main",
-            &spelled(&upstream),
-        ],
-    );
-    git_with(
-        &config,
-        &seed,
-        &[
-            "push",
-            "--quiet",
-            &spelled(&upstream),
-            "main:refs/heads/main",
-        ],
-    );
-    for copy in [&origin, &fork] {
+    let main = root.join("main");
+    crate::support::git_fixture::materialize_cached("pull-request-checkout-v1", &root, |staging| {
+        let staging_root = crate::support::git_fixture::canonical_dir(staging);
+        let staging_config = staging_root.join("gitconfig");
+        let staging_upstream = staging_root.join("upstream.git");
+        let staging_origin = staging_root.join("origin.git");
+        let staging_fork = staging_root.join("fork.git");
+        let staging_seed = staging_root.join("seed");
+        let staging_main = staging_root.join("main");
+        let cfg_body = format!(
+            "[user]\n\tname = Shaman Test\n\temail = shaman@example.invalid\n\
+             [commit]\n\tgpgsign = false\n\
+             [init]\n\tdefaultBranch = main\n\
+             [protocol \"file\"]\n\tallow = always\n\
+             [core]\n\tautocrlf = false\n\
+             [url \"{}\"]\n\tinsteadOf = {UPSTREAM_URL}\n\
+             [url \"{}\"]\n\tinsteadOf = {ORIGIN_URL}\n\
+             [url \"{}\"]\n\tinsteadOf = {FORK_URL}\n",
+            spelled(&staging_upstream),
+            spelled(&staging_origin),
+            spelled(&staging_fork),
+        );
+        std::fs::write(&staging_config, cfg_body).unwrap();
         git_with(
-            &config,
-            &root,
+            &staging_config,
+            &staging_root,
+            &["init", "--quiet", "-b", "main", &spelled(&staging_seed)],
+        );
+        std::fs::write(staging_seed.join("README.md"), "widget\n").unwrap();
+        git_with(&staging_config, &staging_seed, &["add", "README.md"]);
+        git_with(
+            &staging_config,
+            &staging_seed,
+            &["commit", "--quiet", "-m", "begin"],
+        );
+        git_with(
+            &staging_config,
+            &staging_root,
             &[
-                "clone",
+                "init",
                 "--quiet",
                 "--bare",
-                &spelled(&upstream),
-                &spelled(copy),
+                "-b",
+                "main",
+                &spelled(&staging_upstream),
             ],
         );
-    }
-    let main = root.join("main");
-    git_with(
-        &config,
-        &root,
-        &["clone", "--quiet", ORIGIN_URL, &spelled(&main)],
+        git_with(
+            &staging_config,
+            &staging_seed,
+            &[
+                "push",
+                "--quiet",
+                &spelled(&staging_upstream),
+                "main:refs/heads/main",
+            ],
+        );
+        crate::support::git_fixture::copy_dir_recursive(&staging_upstream, &staging_origin);
+        crate::support::git_fixture::copy_dir_recursive(&staging_upstream, &staging_fork);
+        git_with(
+            &staging_config,
+            &staging_root,
+            &["clone", "--quiet", ORIGIN_URL, &spelled(&staging_main)],
+        );
+        git_with(
+            &staging_config,
+            &staging_main,
+            &["remote", "add", "upstream", UPSTREAM_URL],
+        );
+        git_with(
+            &staging_config,
+            &staging_main,
+            &["fetch", "--quiet", "upstream"],
+        );
+        let _ = std::fs::remove_file(&staging_config);
+    });
+    // Git for Windows converts line endings by its system configuration, which
+    // the Server's Git reads and the fixture's does not, so each would take the
+    // other's checkout for modified.
+    let cfg_body = format!(
+        "[user]\n\tname = Shaman Test\n\temail = shaman@example.invalid\n\
+         [commit]\n\tgpgsign = false\n\
+         [init]\n\tdefaultBranch = main\n\
+         [protocol \"file\"]\n\tallow = always\n\
+         [core]\n\tautocrlf = false\n\
+         [url \"{}\"]\n\tinsteadOf = {UPSTREAM_URL}\n\
+         [url \"{}\"]\n\tinsteadOf = {ORIGIN_URL}\n\
+         [url \"{}\"]\n\tinsteadOf = {FORK_URL}\n",
+        spelled(&upstream),
+        spelled(&origin),
+        spelled(&fork),
     );
-    git_with(&config, &main, &["remote", "add", "upstream", UPSTREAM_URL]);
-    git_with(&config, &main, &["fetch", "--quiet", "upstream"]);
+    std::fs::write(&config, cfg_body).unwrap();
     let adapter = GitSourceControl::default().with_configuration_file(&config);
     Fixture {
         _temporary: temporary,

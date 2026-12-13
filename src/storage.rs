@@ -1694,6 +1694,12 @@ fn in_transaction<T>(
 }
 
 fn initialize_database(database_path: &Path) -> Result<(), StorageError> {
+    if try_seed_from_test_template(database_path)? {
+        return protect_current_user_file(database_path).map_err(|error| StorageError::Open {
+            path: database_path.to_owned(),
+            message: error.to_string(),
+        });
+    }
     let mut connection = connect(database_path)?;
     refuse_newer_schema(&mut connection)?;
     connection
@@ -1705,8 +1711,105 @@ fn initialize_database(database_path: &Path) -> Result<(), StorageError> {
     })
 }
 
+/// In test runs (`sqlite_synchronous_mode() == "OFF"`), seeds a brand-new SQLite database by
+/// copying a once-migrated empty schema template instead of running all 41 Diesel DDL migrations
+/// from scratch on every test Server startup. Returns `Ok(true)` when seeded from the template,
+/// or `Ok(false)` to fall back to ordinary creation and migration (existing DBs, `:memory:`, or
+/// unwritable parent directories whose error path must behave identically).
+fn try_seed_from_test_template(database_path: &Path) -> Result<bool, StorageError> {
+    if sqlite_synchronous_mode() != "OFF" {
+        return Ok(false);
+    }
+    if database_path.exists() || database_path.to_str() == Some(":memory:") {
+        return Ok(false);
+    }
+    if !database_path
+        .parent()
+        .is_some_and(|parent| !parent.as_os_str().is_empty() && parent.is_dir())
+    {
+        return Ok(false);
+    }
+    let Some(template) = test_schema_template_path() else {
+        return Ok(false);
+    };
+    if !template.is_file() {
+        static PARTIAL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = PARTIAL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let partial = template.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+        let built = (|| -> Result<(), StorageError> {
+            let mut connection = connect(&partial)?;
+            connection
+                .run_pending_migrations(MIGRATIONS)
+                .map_err(|error| StorageError::Migration(error.to_string()))?;
+            // Dropping the sole connection cleanly checkpoints the WAL into the main DB file.
+            drop(connection);
+            Ok(())
+        })();
+        if built.is_err() {
+            let _ = std::fs::remove_file(&partial);
+            let _ = std::fs::remove_file(format!("{}-wal", partial.display()));
+            let _ = std::fs::remove_file(format!("{}-shm", partial.display()));
+            return Ok(false);
+        }
+        if std::fs::rename(&partial, &template).is_err() {
+            let _ = std::fs::remove_file(&partial);
+        }
+        let _ = std::fs::remove_file(format!("{}-wal", partial.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", partial.display()));
+    }
+    if !template.is_file() {
+        return Ok(false);
+    }
+    Ok(std::fs::copy(&template, database_path).is_ok())
+}
+
+fn test_schema_template_path() -> Option<PathBuf> {
+    static PATH: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        // Key by schema version and current executable metadata (size + mtime) so any rebuild or
+        // migration edit invalidates the cached template without reading or hashing the binary.
+        let exe = std::env::current_exe().ok()?;
+        let metadata = std::fs::metadata(&exe).ok()?;
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |duration| duration.as_nanos());
+        let key = format!(
+            "{CURRENT_SCHEMA_VERSION}:{}:{}:{modified}",
+            exe.display(),
+            metadata.len()
+        );
+        let hash = blake3::hash(key.as_bytes());
+        let short = &hash.to_hex()[..16];
+        Some(std::env::temp_dir().join(format!(
+            "shaman-test-schema-{CURRENT_SCHEMA_VERSION}-{short}.db"
+        )))
+    })
+    .clone()
+}
+
 fn connect(database_path: &Path) -> Result<SqliteConnection, StorageError> {
     connect_with_busy_timeout(database_path, std::time::Duration::from_secs(5))
+}
+
+fn sqlite_synchronous_mode() -> &'static str {
+    if cfg!(test) {
+        return "OFF";
+    }
+    #[cfg(not(shaman_release_build))]
+    {
+        static FAST_TEST_SYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *FAST_TEST_SYNC.get_or_init(|| {
+            std::env::var_os("NEXTEST").is_some()
+                || std::env::var_os("SHAMAN_TEST_SQLITE_SYNCHRONOUS_OFF").is_some()
+        }) {
+            return "OFF";
+        }
+    }
+    // In WAL mode, NORMAL is SQLite's recommended setting: durable across process crashes and
+    // corruption-safe on power loss without an fsync on every transaction commit.
+    "NORMAL"
 }
 
 fn connect_with_busy_timeout(
@@ -1733,8 +1836,9 @@ fn connect_with_busy_timeout(
     // the busy handler before any operation that needs a database lock.
     connection
         .batch_execute(&format!(
-            "PRAGMA busy_timeout = {}; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;",
-            busy_timeout.as_millis()
+            "PRAGMA busy_timeout = {}; PRAGMA journal_mode = WAL; PRAGMA synchronous = {}; PRAGMA foreign_keys = ON;",
+            busy_timeout.as_millis(),
+            sqlite_synchronous_mode()
         ))
         .map_err(|error| StorageError::Open {
             path: database_path.to_owned(),

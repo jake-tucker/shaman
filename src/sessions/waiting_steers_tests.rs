@@ -782,7 +782,17 @@ async fn steers_a_turn_begun_ahead_leaves_wait_behind_those_carried_before() {
 async fn no_order_of_events_strands_a_waiting_steer() {
     let directory = tempfile::tempdir().unwrap();
     let workspace = crate::paths::canonical(directory.path()).unwrap();
-    let (writer, store, sidekick, _) = working(&workspace).await;
+    // This 400-seed state-machine walk asserts only in-memory `SessionStore`
+    // invariants and never reads SQLite back; discarding saves avoids 12,000+
+    // synchronous disk commits while still encoding every `SessionSave`.
+    let (writer, sink) = StorageWriter::discard();
+    let store = SessionStore::new(
+        RestoredSessions::default(),
+        sink,
+        Vec::new(),
+        Default::default(),
+    );
+    let (sidekick, _) = begun(&store, &workspace);
     for seed in 0..400_u64 {
         let (session_id, _) = begun(&store, &workspace);
         let mut walk = Walk {

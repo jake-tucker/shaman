@@ -89,89 +89,109 @@ impl Repositories {
         let temporary = tempfile::tempdir().unwrap();
         let root = shaman::paths::canonical(temporary.path()).unwrap();
         let config = root.join("gitconfig");
-        std::fs::write(&config, "").unwrap();
-        let file = spelled(&config);
-        for (key, value) in [
-            ("user.name", "Shaman Test"),
-            ("user.email", "shaman@example.invalid"),
-            ("commit.gpgsign", "false"),
-            ("init.defaultBranch", "main"),
-        ] {
-            git(&config, &root, &["config", "--file", &file, key, value]);
-        }
         let upstream = root.join("upstream.git");
         let origin = root.join("origin.git");
-        for (path, url) in [(&upstream, UPSTREAM_URL), (&origin, ORIGIN_URL)] {
-            git(
-                &config,
-                &root,
-                &[
-                    "config",
-                    "--file",
-                    &file,
-                    "--add",
-                    &format!("url.{}.insteadOf", spelled(path)),
-                    url,
-                ],
-            );
-        }
         let seed = root.join("seed");
-        git(
-            &config,
-            &root,
-            &["init", "--quiet", "-b", "main", &spelled(&seed)],
-        );
-        std::fs::write(seed.join("README.md"), "widget\n").unwrap();
-        git(&config, &seed, &["add", "README.md"]);
-        git(&config, &seed, &["commit", "--quiet", "-m", "begin"]);
-        git(
-            &config,
-            &root,
-            &["init", "--quiet", "--bare", &spelled(&upstream)],
-        );
-        git(
-            &config,
-            &seed,
-            &["push", "--quiet", &spelled(&upstream), "main"],
-        );
-        git(
-            &config,
-            &root,
-            &[
-                "clone",
-                "--quiet",
-                "--bare",
-                &spelled(&upstream),
-                &spelled(&origin),
-            ],
-        );
-        git(&config, &seed, &["switch", "--quiet", "-c", "fix"]);
-        std::fs::write(seed.join("fix.txt"), "fixed\n").unwrap();
-        git(&config, &seed, &["add", "fix.txt"]);
-        git(&config, &seed, &["commit", "--quiet", "-m", "fix it"]);
-        git(
-            &config,
-            &seed,
-            &["push", "--quiet", &spelled(&upstream), "fix"],
-        );
-        git(
-            &config,
-            &seed,
-            &[
-                "push",
-                "--quiet",
-                &spelled(&upstream),
-                "fix:refs/pull/7/head",
-            ],
-        );
-        let head = git(&config, &seed, &["rev-parse", "HEAD"]);
         let main = root.join("main");
-        git(
-            &config,
+        crate::support::git_fixture::materialize_cached(
+            "forge-pull-requests-repo-v1",
             &root,
-            &["clone", "--quiet", ORIGIN_URL, &spelled(&main)],
+            |staging| {
+                let staging_root = crate::support::git_fixture::canonical_dir(staging);
+                let staging_config = staging_root.join("gitconfig");
+                let staging_upstream = staging_root.join("upstream.git");
+                let staging_origin = staging_root.join("origin.git");
+                let staging_seed = staging_root.join("seed");
+                let staging_main = staging_root.join("main");
+                let cfg_body = format!(
+                    "[user]\n\tname = Shaman Test\n\temail = shaman@example.invalid\n\
+                 [commit]\n\tgpgsign = false\n\
+                 [init]\n\tdefaultBranch = main\n\
+                 [url \"{}\"]\n\tinsteadOf = {UPSTREAM_URL}\n\
+                 [url \"{}\"]\n\tinsteadOf = {ORIGIN_URL}\n",
+                    spelled(&staging_upstream),
+                    spelled(&staging_origin),
+                );
+                std::fs::write(&staging_config, cfg_body).unwrap();
+                git(
+                    &staging_config,
+                    &staging_root,
+                    &["init", "--quiet", "-b", "main", &spelled(&staging_seed)],
+                );
+                std::fs::write(staging_seed.join("README.md"), "widget\n").unwrap();
+                git(&staging_config, &staging_seed, &["add", "README.md"]);
+                git(
+                    &staging_config,
+                    &staging_seed,
+                    &["commit", "--quiet", "-m", "begin"],
+                );
+                git(
+                    &staging_config,
+                    &staging_root,
+                    &["init", "--quiet", "--bare", &spelled(&staging_upstream)],
+                );
+                git(
+                    &staging_config,
+                    &staging_seed,
+                    &["push", "--quiet", &spelled(&staging_upstream), "main"],
+                );
+                crate::support::git_fixture::copy_dir_recursive(&staging_upstream, &staging_origin);
+                git(
+                    &staging_config,
+                    &staging_seed,
+                    &["switch", "--quiet", "-c", "fix"],
+                );
+                std::fs::write(staging_seed.join("fix.txt"), "fixed\n").unwrap();
+                git(&staging_config, &staging_seed, &["add", "fix.txt"]);
+                git(
+                    &staging_config,
+                    &staging_seed,
+                    &["commit", "--quiet", "-m", "fix it"],
+                );
+                git(
+                    &staging_config,
+                    &staging_seed,
+                    &["push", "--quiet", &spelled(&staging_upstream), "fix"],
+                );
+                git(
+                    &staging_config,
+                    &staging_seed,
+                    &[
+                        "push",
+                        "--quiet",
+                        &spelled(&staging_upstream),
+                        "fix:refs/pull/7/head",
+                    ],
+                );
+                let head = git(&staging_config, &staging_seed, &["rev-parse", "HEAD"]);
+                std::fs::write(staging_root.join("head.txt"), format!("{head}\n")).unwrap();
+                git(
+                    &staging_config,
+                    &staging_root,
+                    &["clone", "--quiet", ORIGIN_URL, &spelled(&staging_main)],
+                );
+                git(
+                    &staging_config,
+                    &staging_main,
+                    &["remote", "add", "upstream", UPSTREAM_URL],
+                );
+                let _ = std::fs::remove_file(&staging_config);
+            },
         );
-        git(&config, &main, &["remote", "add", "upstream", UPSTREAM_URL]);
+        let cfg_body = format!(
+            "[user]\n\tname = Shaman Test\n\temail = shaman@example.invalid\n\
+             [commit]\n\tgpgsign = false\n\
+             [init]\n\tdefaultBranch = main\n\
+             [url \"{}\"]\n\tinsteadOf = {UPSTREAM_URL}\n\
+             [url \"{}\"]\n\tinsteadOf = {ORIGIN_URL}\n",
+            spelled(&upstream),
+            spelled(&origin),
+        );
+        std::fs::write(&config, cfg_body).unwrap();
+        let head = std::fs::read_to_string(root.join("head.txt"))
+            .unwrap()
+            .trim()
+            .to_owned();
         Self {
             _temporary: temporary,
             config,

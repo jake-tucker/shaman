@@ -25,12 +25,17 @@ impl Layout {
         let root = shaman::paths::canonical(temp.path()).unwrap();
         let main = root.join("main");
         let linked = root.join("external worktree");
-        std::fs::create_dir(&main).unwrap();
-        git(&main, &["init", "-b", "main"]);
-        std::fs::create_dir(main.join("nested")).unwrap();
-        std::fs::write(main.join("nested/tracked"), "original").unwrap();
-        git(&main, &["add", "."]);
-        commit(&main, "initial");
+        crate::support::git_fixture::materialize_cached(
+            "worktree-recovery-main-v1",
+            &main,
+            |staging| {
+                git(staging, &["init", "-b", "main"]);
+                std::fs::create_dir(staging.join("nested")).unwrap();
+                std::fs::write(staging.join("nested/tracked"), "original").unwrap();
+                git(staging, &["add", "."]);
+                commit(staging, "initial");
+            },
+        );
         git(
             &main,
             &["worktree", "add", "-b", "topic", linked.to_str().unwrap()],

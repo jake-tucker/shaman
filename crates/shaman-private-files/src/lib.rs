@@ -9,6 +9,36 @@ use std::{fs, io, path::Path, time::Duration};
 
 use anyhow::{Context, Result};
 
+/// Whether test runs skip hardware durability flushes (`sync_all` / `MOVEFILE_WRITE_THROUGH`).
+///
+/// Atomic temp-file write + rename + owner-only permissions still run identically; only the
+/// power-loss storage barrier (which on macOS APFS triggers `F_FULLFSYNC` and globally serializes
+/// parallel test processes) is skipped in debug/test runs under nextest or `SHAMAN_TEST_NO_FSYNC`.
+/// Release builds always flush to disk.
+#[inline]
+pub fn durability_sync_skipped() -> bool {
+    if cfg!(test) {
+        return true;
+    }
+    if cfg!(debug_assertions) {
+        static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        return *SKIP.get_or_init(|| {
+            std::env::var_os("NEXTEST").is_some()
+                || std::env::var_os("SHAMAN_TEST_NO_FSYNC").is_some()
+        });
+    }
+    false
+}
+
+/// Flushes `file` to disk unless running under [`durability_sync_skipped`].
+#[inline]
+pub fn sync_file(file: &fs::File) -> io::Result<()> {
+    if durability_sync_skipped() {
+        return Ok(());
+    }
+    file.sync_all()
+}
+
 /// Replaces the file at `path` with `contents`, whole or not at all, and for
 /// good: written beside it, protected to the current user before anything is
 /// written, flushed to the disk, then renamed over it, the rename itself on
@@ -46,9 +76,7 @@ fn replaced_within(patience: Duration, path: &Path, contents: &[u8]) -> Result<(
         .as_file_mut()
         .write_all(contents)
         .with_context(|| format!("write a replacement for {path:?}"))?;
-    replacement
-        .as_file()
-        .sync_all()
+    sync_file(replacement.as_file())
         .with_context(|| format!("flush a replacement for {path:?}"))?;
     rename_for_good(replacement, path, directory, patience)?;
     protect_current_user_file(path)
@@ -72,6 +100,9 @@ fn rename_for_good(
         .persist(path)
         .map_err(|error| error.error)
         .with_context(|| format!("replace {path:?}"))?;
+    if durability_sync_skipped() {
+        return Ok(());
+    }
     let flushed = fs::File::open(directory).and_then(|directory| directory.sync_all());
     match flushed {
         Err(error)
@@ -130,15 +161,14 @@ fn rename_for_good(
     let (from, to) = (wide(&kept), wide(path));
     let until = Instant::now() + patience;
     let mut pause = Duration::from_millis(1);
+    let flags = if durability_sync_skipped() {
+        MOVEFILE_REPLACE_EXISTING
+    } else {
+        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+    };
     loop {
         // SAFETY: both paths are NUL-terminated and outlive the call.
-        let moved = unsafe {
-            MoveFileExW(
-                from.as_ptr(),
-                to.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
+        let moved = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) };
         if moved != 0 {
             return Ok(());
         }

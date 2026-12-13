@@ -6,16 +6,23 @@
 
 pub use shaman::server::*;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use shaman::{provider::ProviderRuntime, source_control::SourceControl};
+
+fn test_default_timings() -> ServerTimings {
+    ServerTimings {
+        shutdown_grace: Duration::from_millis(5),
+        ..ServerTimings::default()
+    }
+}
 
 pub fn spawn_with_provider(
     config: ServerConfig,
     runtime: Arc<dyn ProviderRuntime>,
 ) -> impl ServerLaunch {
     let config = crate::support::seed_enabled_providers(config, std::slice::from_ref(&runtime));
-    shaman::server::spawn_with_provider(config, runtime)
+    shaman::server::spawn_with_provider_and_timings(config, runtime, test_default_timings())
 }
 
 pub fn spawn_with_providers(
@@ -23,7 +30,7 @@ pub fn spawn_with_providers(
     runtimes: Vec<Arc<dyn ProviderRuntime>>,
 ) -> impl ServerLaunch {
     let config = crate::support::seed_enabled_providers(config, &runtimes);
-    shaman::server::spawn_with_providers(config, runtimes)
+    shaman::server::spawn_with_providers_and_timings(config, runtimes, test_default_timings())
 }
 
 pub fn spawn_with_provider_and_timings(

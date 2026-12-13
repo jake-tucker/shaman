@@ -100,7 +100,7 @@ impl PreparationStore {
             crate::paths::create_dir_beneath(&self.data, INTENTS)?;
             let mut file = tempfile::NamedTempFile::new_in(&self.root)?;
             file.write_all(&serde_json::to_vec(preparation)?)?;
-            file.as_file().sync_all()?;
+            shaman_private_files::sync_file(file.as_file())?;
             file.persist(self.intent_path(preparation.id))?;
             Ok(())
         })()
@@ -117,7 +117,7 @@ impl PreparationStore {
         (|| -> anyhow::Result<()> {
             let mut marker = tempfile::NamedTempFile::new_in(&self.retired)?;
             marker.write_all(id.0.to_string().as_bytes())?;
-            marker.as_file().sync_all()?;
+            shaman_private_files::sync_file(marker.as_file())?;
             marker.persist(path)?;
             Ok(())
         })()

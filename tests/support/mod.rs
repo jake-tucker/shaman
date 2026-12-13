@@ -13,6 +13,7 @@ pub mod drawn;
 pub mod enabled_server;
 pub mod failing_provider;
 pub mod fake_github;
+pub mod git_fixture;
 pub mod log;
 #[cfg(unix)]
 pub mod managed_worktree;

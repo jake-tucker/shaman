@@ -41,12 +41,17 @@ impl ReclaimLayout {
         let managed = main.join(".worktrees").join(name);
         let external = root.join("external");
         let config = root.join("config");
-        std::fs::create_dir(&main).unwrap();
         std::fs::create_dir(&config).unwrap();
-        git(&main, &["init", "-b", "main"]);
-        std::fs::write(main.join("tracked"), "initial").unwrap();
-        git(&main, &["add", "."]);
-        commit(&main, "initial");
+        crate::support::git_fixture::materialize_cached(
+            "worktree-reclaim-main-v1",
+            &main,
+            |staging| {
+                git(staging, &["init", "-b", "main"]);
+                std::fs::write(staging.join("tracked"), "initial").unwrap();
+                git(staging, &["add", "."]);
+                commit(staging, "initial");
+            },
+        );
         git(
             &main,
             &[

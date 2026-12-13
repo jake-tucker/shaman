@@ -316,7 +316,14 @@ async fn a_build_that_follows_no_release_asks_nothing_of_the_network_and_cannot_
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_check_with_no_server_running_says_what_it_found_and_installs_nothing() {
-    let rig = Rig::new(InstallKind::Bare, Faults::default()).await;
+    let rig = Rig::new(
+        InstallKind::Bare,
+        Faults {
+            lightweight_v2: true,
+            ..Faults::default()
+        },
+    )
+    .await;
     let before = installed_identity(&rig);
     let checked = shaman_update(&rig, &["--check", "--json"]).await;
     assert_eq!(checked.status.code(), Some(0), "{checked:?}");
@@ -487,7 +494,14 @@ async fn a_rolled_back_update_fails_says_where_the_log_is_and_claims_the_notice(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_update_already_in_progress_fails_an_update_and_is_reported_by_a_check() {
-    let rig = Rig::new(InstallKind::Bare, Faults::default()).await;
+    let rig = Rig::new(
+        InstallKind::Bare,
+        Faults {
+            lightweight_v2: true,
+            ..Faults::default()
+        },
+    )
+    .await;
     rig.start_and_stage().await;
     apply_as_the_desktop_app(&rig).await;
     let updated = shaman_update(&rig, &["--yes"]).await;
@@ -506,7 +520,14 @@ async fn an_update_already_in_progress_fails_an_update_and_is_reported_by_a_chec
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_apply_begun_while_it_asked_is_refused_by_the_server_and_fails_fast() {
-    let rig = Rig::new(InstallKind::Bare, Faults::default()).await;
+    let rig = Rig::new(
+        InstallKind::Bare,
+        Faults {
+            lightweight_v2: true,
+            ..Faults::default()
+        },
+    )
+    .await;
     let old = rig.start_and_stage().await;
     let mut terminal = Terminal::open(&rig, &[]);
     terminal.until_shown("[y/N]").await;
@@ -568,7 +589,14 @@ async fn with_the_desktop_app_open_and_no_server_an_update_asks_then_opens_the_n
 #[tokio::test(flavor = "multi_thread")]
 async fn on_a_terminal_it_asks_before_downloading_and_a_no_downloads_nothing() {
     // The desktop app open, and no server: nothing staged the release, and only the reader's yes would download it.
-    let rig = Rig::new(InstallKind::Desktop, Faults::default()).await;
+    let rig = Rig::new(
+        InstallKind::Desktop,
+        Faults {
+            lightweight_v2: true,
+            ..Faults::default()
+        },
+    )
+    .await;
     let opened = rig.open_desktop();
     rig.until_desktops("the app started", |rig| {
         rig.desktops_started()
@@ -620,7 +648,14 @@ async fn on_a_terminal_it_asks_before_downloading_and_a_no_downloads_nothing() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn on_a_terminal_it_tells_what_restarts_and_a_no_leaves_the_server_running() {
-    let rig = Rig::new(InstallKind::Bare, Faults::default()).await;
+    let rig = Rig::new(
+        InstallKind::Bare,
+        Faults {
+            lightweight_v2: true,
+            ..Faults::default()
+        },
+    )
+    .await;
     let old = rig.start_and_stage().await;
     let mut terminal = Terminal::open(&rig, &[]);
     terminal.until_shown("[y/N]").await;
@@ -654,7 +689,14 @@ async fn on_a_terminal_it_tells_what_restarts_and_a_no_leaves_the_server_running
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn ctrl_c_while_it_asks_exits_130_having_done_nothing() {
-    let rig = Rig::new(InstallKind::Bare, Faults::default()).await;
+    let rig = Rig::new(
+        InstallKind::Bare,
+        Faults {
+            lightweight_v2: true,
+            ..Faults::default()
+        },
+    )
+    .await;
     let old = rig.start_and_stage().await;
     let mut terminal = Terminal::open(&rig, &[]);
     terminal.until_shown("[y/N]").await;

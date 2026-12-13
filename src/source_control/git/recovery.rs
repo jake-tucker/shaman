@@ -212,7 +212,7 @@ impl GitSourceControl {
             marker
                 .write_all(token.as_bytes())
                 .map_err(|e| e.to_string())?;
-            marker.as_file().sync_all().map_err(|e| e.to_string())?;
+            shaman_private_files::sync_file(marker.as_file()).map_err(|e| e.to_string())?;
             marker
                 .persist(metadata.join("shaman-recovery"))
                 .map_err(|e| e.to_string())?;

@@ -19,7 +19,8 @@ use tokio::time::{Duration, timeout};
 const MULTIPROCESS_SCRIPT_PREFIX: &str = r#"#!/bin/sh
 attempt=1
 if [ -e "$CODEX_FIXTURE_ATTEMPTS" ]; then
-  attempt=$(( $(cat "$CODEX_FIXTURE_ATTEMPTS") + 1 ))
+  IFS= read -r attempt < "$CODEX_FIXTURE_ATTEMPTS"
+  attempt=$(( attempt + 1 ))
 fi
 printf '%s\n' "$attempt" > "$CODEX_FIXTURE_ATTEMPTS"
 
@@ -104,7 +105,10 @@ pub async fn opened_session_on(
         runtime,
         channel,
         prompt,
-        server::ServerTimings::default(),
+        server::ServerTimings {
+            shutdown_grace: Duration::from_millis(5),
+            ..server::ServerTimings::default()
+        },
         None,
     )
     .await

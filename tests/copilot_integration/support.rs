@@ -44,7 +44,8 @@ pub const COPILOT_MODELS: &str = concat!(
 const SCRIPT_PREFIX: &str = r#"#!/bin/sh
 attempt=1
 if [ -e "$COPILOT_FIXTURE_ATTEMPTS" ]; then
-  attempt=$(( $(cat "$COPILOT_FIXTURE_ATTEMPTS") + 1 ))
+  IFS= read -r attempt < "$COPILOT_FIXTURE_ATTEMPTS"
+  attempt=$(( attempt + 1 ))
 fi
 printf '%s\n' "$attempt" > "$COPILOT_FIXTURE_ATTEMPTS"
 printf '%s\n' "$*" > "$COPILOT_FIXTURE_ARGV"
@@ -82,7 +83,13 @@ event() {
       ;;
     session.error)
       fixture_completion=$1
-      fixture_error=$(printf '%s' "$3" | sed -n 's/.*"message":"\([^"]*\)".*/\1/p')
+      fixture_error=
+      case "$3" in
+        *'"message":"'*)
+          _m=${3##*'"message":"'}
+          fixture_error=${_m%%'"'*}
+          ;;
+      esac
       ;;
   esac
 }
@@ -104,11 +111,19 @@ while IFS= read -r header; do
     Content-Length:*) ;;
     *) continue ;;
   esac
-  length=$(printf '%s' "$header" | tr -dc '0-9')
+  length=${header#Content-Length:}
+  length=${length#"${length%%[! 	]*}"}
+  length=${length%"${length##*[0-9]}"}
   IFS= read -r blank
   body=$(dd bs=1 count="$length" 2>/dev/null)
   append_line "$COPILOT_FIXTURE_LOG" "$body"
-  id=$(printf '%s' "$body" | sed -n 's/^{"jsonrpc":"2.0","id":\([0-9]*\).*/\1/p')
+  id=
+  case "$body" in
+    '{"jsonrpc":"2.0","id":'*)
+      _i=${body#'{"jsonrpc":"2.0","id":'}
+      id=${_i%%[!0-9]*}
+      ;;
+  esac
   case "$body" in
 "#;
 
@@ -708,6 +723,13 @@ pub fn resumable_conversation_fixture(timeline: &str) -> ScriptedCopilot {
     ))
 }
 
+fn test_server_timings() -> server::ServerTimings {
+    server::ServerTimings {
+        shutdown_grace: Duration::from_millis(5),
+        ..server::ServerTimings::default()
+    }
+}
+
 /// A Copilot Session whose first Turn is running, which is what a steer or an interrupt needs
 /// something to act on. Holds everything the Turn runs on for as long as the test does — the state
 /// directory and Workspace included, which are only alive while this is.
@@ -726,7 +748,7 @@ impl LiveTurn {
     /// Opens a Session on `runtime` under `name`, delivers `prompt`, and comes back once the Turn
     /// it began is running. `name` is the client channel, so each test needs its own.
     pub async fn start(runtime: CopilotRuntime, name: &'static str, prompt: &str) -> Self {
-        Self::start_with_config(runtime, name, prompt, None, Default::default()).await
+        Self::start_with_config(runtime, name, prompt, None, test_server_timings()).await
     }
 
     /// As [`Self::start`], on a server whose Broker waits `within` to be told whose a call is.
@@ -736,7 +758,7 @@ impl LiveTurn {
         prompt: &str,
         within: Duration,
     ) -> Self {
-        let timings = server::ServerTimings::default().with_broker_call_placed_within(within);
+        let timings = test_server_timings().with_broker_call_placed_within(within);
         Self::start_with_config(runtime, name, prompt, None, timings).await
     }
 
@@ -746,7 +768,7 @@ impl LiveTurn {
         prompt: &str,
         document: &str,
     ) -> Self {
-        Self::start_with_config(runtime, name, prompt, Some(document), Default::default()).await
+        Self::start_with_config(runtime, name, prompt, Some(document), test_server_timings()).await
     }
 
     async fn start_with_config(

@@ -27,19 +27,20 @@ const ERRAND_MODEL: &str = "controlled-errand";
 const NEVER: Duration = Duration::from_secs(60 * 60);
 
 fn committed(root: &Path) {
-    std::fs::create_dir_all(root).unwrap();
-    git(root, &["init", "-b", "main"]);
-    git(
-        root,
-        &[
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "--allow-empty",
-            "-m",
-            "initial",
-        ],
-    );
+    crate::support::git_fixture::materialize_cached("empty-committed-main-v1", root, |staging| {
+        git(staging, &["init", "-b", "main"]);
+        git(
+            staging,
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "initial",
+            ],
+        );
+    });
 }
 
 fn read_git(root: &Path, args: &[&str]) -> Option<String> {
@@ -99,7 +100,10 @@ struct Fixture {
 }
 
 fn timings() -> ServerTimings {
-    ServerTimings::default().with_checkout_observation_interval(Duration::from_millis(10))
+    ServerTimings {
+        shutdown_grace: Duration::from_millis(5),
+        ..ServerTimings::default().with_checkout_observation_interval(Duration::from_millis(10))
+    }
 }
 
 fn controlled_provider() -> (Arc<ControlledProviderRuntime>, ControlledProvider) {

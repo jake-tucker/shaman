@@ -208,10 +208,11 @@ async fn server_shutdown_interrupts_active_codex_and_allows_cooperative_exit() {
     let fixture = ScriptedCodex::new(COOPERATIVE_SHUTDOWN);
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = crate::support::enabled_server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
         ServerConfig::new(state_dir.path(), "codex-cooperative-shutdown")
             .expect("configure server"),
         Arc::new(CodexRuntime::new(fixture.executable())),
+        shaman::server::ServerTimings::default(),
     )
     .await
     .expect("spawn server");

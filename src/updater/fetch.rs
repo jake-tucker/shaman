@@ -271,7 +271,9 @@ pub(crate) async fn download(
             progress(received, pinned.size);
         }
         file.flush().await.map_err(disk)?;
-        file.sync_all().await.map_err(disk)?;
+        if !shaman_private_files::durability_sync_skipped() {
+            file.sync_all().await.map_err(disk)?;
+        }
         drop(file);
         let mut sha256 = [0u8; 32];
         sha256.copy_from_slice(context.finish().as_ref());

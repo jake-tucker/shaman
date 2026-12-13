@@ -594,14 +594,11 @@ pub fn publish_runtime_file(path: &Path, what: &str, contents: &[u8]) -> Result<
         .as_file_mut()
         .write_all(contents)
         .with_context(|| format!("write {what}"))?;
-    temporary
-        .as_file()
-        .sync_all()
+    shaman_private_files::sync_file(temporary.as_file())
         .with_context(|| format!("flush {what}"))?;
     let published = persist_runtime_file(temporary, path, what)?;
     protect_current_user_file(path)?;
-    published
-        .sync_all()
+    shaman_private_files::sync_file(&published)
         .with_context(|| format!("flush published {what}"))?;
     sync_runtime_directory(runtime_dir)?;
     Ok(())
@@ -647,6 +644,9 @@ fn persist_runtime_file(
 
 #[cfg(unix)]
 fn sync_runtime_directory(path: &Path) -> Result<()> {
+    if shaman_private_files::durability_sync_skipped() {
+        return Ok(());
+    }
     File::open(path)
         .with_context(|| format!("open runtime directory {path:?}"))?
         .sync_all()

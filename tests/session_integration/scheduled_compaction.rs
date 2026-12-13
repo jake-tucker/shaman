@@ -202,11 +202,14 @@ async fn idle_built(
 /// The timings every Server here runs at: on `clock`, with the injected
 /// lead and margin.
 fn scheduled_timings(clock: &ServerClock) -> ServerTimings {
-    ServerTimings::default()
-        .with_clock(clock.clone())
-        .with_scheduled_compaction_lead(LEAD)
-        .with_scheduled_compaction_margin(MARGIN)
-        .with_scheduled_compaction_wake_ahead(WAKE_AHEAD)
+    ServerTimings {
+        shutdown_grace: std::time::Duration::from_millis(5),
+        ..ServerTimings::default()
+    }
+    .with_clock(clock.clone())
+    .with_scheduled_compaction_lead(LEAD)
+    .with_scheduled_compaction_margin(MARGIN)
+    .with_scheduled_compaction_wake_ahead(WAKE_AHEAD)
 }
 
 impl Idle {

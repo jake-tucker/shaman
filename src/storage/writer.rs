@@ -98,6 +98,11 @@ pub(crate) struct StorageSink {
     /// Set once the writer begins to stop, after which nothing more a commit
     /// notes would ever be saved.
     stopping: Arc<AtomicBool>,
+    /// When set in tests that assert only in-memory `SessionStore` invariants
+    /// across thousands of mutations, accepts `save` immediately without
+    /// hitting SQLite.
+    #[cfg(test)]
+    discard: bool,
 }
 
 pub(crate) struct StorageWriter {
@@ -284,6 +289,10 @@ struct Writer {
     /// once, and a quiet tick after it sweeps only once the sweep interval
     /// has passed.
     worked: bool,
+    /// Persistent SQLite connection reused across consecutive saves in a burst, avoiding
+    /// per-save schema parsing and WAL close/reopen overhead. Dropped on write refusal,
+    /// when going idle, and when the writer stops.
+    connection: Option<diesel::SqliteConnection>,
 }
 
 impl StorageWriter {
@@ -302,6 +311,7 @@ impl StorageWriter {
             pending: VecDeque::new(),
             rewrite: HashSet::new(),
             worked: false,
+            connection: None,
         };
         let task = thread::spawn(move || {
             loop {
@@ -324,7 +334,39 @@ impl StorageWriter {
                 commands: commands.clone(),
                 task,
             },
-            StorageSink { commands, stopping },
+            StorageSink {
+                commands,
+                stopping,
+                #[cfg(test)]
+                discard: false,
+            },
+        )
+    }
+
+    /// A no-op writer for tests that exercise thousands of in-memory
+    /// `SessionStore` transitions without reading SQLite back.
+    #[cfg(test)]
+    pub(crate) fn discard() -> (Self, StorageSink) {
+        let (commands, receiver) = std_mpsc::channel();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let task = thread::spawn(move || {
+            while let Ok(command) = receiver.recv() {
+                if matches!(command, WriterCommand::Shutdown) {
+                    break;
+                }
+            }
+            Ok(())
+        });
+        (
+            Self {
+                commands: commands.clone(),
+                task,
+            },
+            StorageSink {
+                commands,
+                stopping,
+                discard: true,
+            },
         )
     }
 
@@ -604,9 +646,12 @@ impl Writer {
     }
 
     fn land_pending(&mut self) -> Result<(), StorageError> {
-        let mut connection = self.repository.save_connection()?;
+        let connection = match self.connection.as_mut() {
+            Some(connection) => connection,
+            None => self.connection.insert(self.repository.save_connection()?),
+        };
         while let Some(save) = self.pending.front() {
-            match self.repository.land_save(&mut connection, save) {
+            match self.repository.land_save(connection, save) {
                 Landing::Landed => {
                     self.pending.pop_front().expect("a save was landed");
                     self.worked = true;
@@ -621,7 +666,10 @@ impl Writer {
                     self.rewrite.insert(session_id);
                     self.pending.retain(|save| save.session_id() != session_id);
                 }
-                Landing::Refused(error) => return Err(error),
+                Landing::Refused(error) => {
+                    self.connection = None;
+                    return Err(error);
+                }
             }
         }
         Ok(())
@@ -683,6 +731,9 @@ impl Writer {
                 super::attachment_table::sweep_orphaned_attachments(&self.repository)
         {
             tracing::warn!("could not sweep orphaned Attachments: {error}");
+        }
+        if self.pending.is_empty() {
+            self.connection = None;
         }
     }
 
@@ -762,6 +813,10 @@ impl StorageSink {
     /// storage has been tried with them: whether it has now taken everything
     /// the writer was handed. One storage refuses waits and is tried again.
     pub(crate) fn save(&self, saves: Vec<SessionSave>) -> Result<bool, StorageError> {
+        #[cfg(test)]
+        if self.discard {
+            return Ok(true);
+        }
         let (landed, receipt) = std_mpsc::sync_channel(0);
         self.commands
             .send(WriterCommand::Save { saves, landed })

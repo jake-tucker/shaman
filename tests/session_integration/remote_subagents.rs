@@ -47,6 +47,7 @@ fn timings() -> ServerTimings {
     ServerTimings {
         sse_keepalive_interval: std::time::Duration::from_millis(50),
         orphaned_subagent_retry: std::time::Duration::from_millis(50),
+        shutdown_grace: std::time::Duration::from_millis(5),
         ..ServerTimings::default()
     }
 }

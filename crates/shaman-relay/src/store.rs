@@ -994,6 +994,22 @@ fn note_removed(
         .collect()
 }
 
+fn sqlite_synchronous_mode() -> &'static str {
+    if cfg!(test) {
+        return "OFF";
+    }
+    if cfg!(debug_assertions) {
+        static FAST_TEST_SYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *FAST_TEST_SYNC.get_or_init(|| {
+            std::env::var_os("NEXTEST").is_some()
+                || std::env::var_os("SHAMAN_TEST_SQLITE_SYNCHRONOUS_OFF").is_some()
+        }) {
+            return "OFF";
+        }
+    }
+    "NORMAL"
+}
+
 /// Configures a connection to the Relay's records at `path` as the Relay
 /// keeps them, refusing those a newer Relay has carried further forward than
 /// this one knows how to read.
@@ -1006,7 +1022,8 @@ fn connect(path: &Path) -> Result<SqliteConnection> {
     connection
         .batch_execute(&format!(
             "PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}; PRAGMA journal_mode = WAL; \
-             PRAGMA foreign_keys = ON;"
+             PRAGMA synchronous = {}; PRAGMA foreign_keys = ON;",
+            sqlite_synchronous_mode()
         ))
         .context("configure the Relay's database")?;
     if let Some(unknown) = unknown_migration(&mut connection)? {

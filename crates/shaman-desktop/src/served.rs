@@ -809,6 +809,7 @@ impl Served {
 
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
         .enable_all()
         .build()
         .expect("a runtime")
@@ -1243,6 +1244,7 @@ fn a_session_not_begun_as_the_run_ended_is_begun_by_the_next_run() {
         rt.state.model.open().snapshot().map(|_| ())
     });
     assert!(served.rt.state.model.provisional().is_none());
+    served.until("the Provider starts", |_| server.script());
     assert_eq!(server.provider.scripts.lock().unwrap().len(), 1);
     served.close();
     drop(server);

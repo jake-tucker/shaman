@@ -1523,97 +1523,106 @@ mod tests {
     /// concluded; however the index is kept.
     #[tokio::test]
     async fn a_change_only_the_indexs_own_date_gives_away_is_committed() {
-        let written = [("a.txt", "A\n"), ("both.txt", "BOTH\n")];
-        for split in [false, true] {
-            for (named, merging) in [(true, false), (false, false), (false, true)] {
-                let case = format!("named {named}, merging {merging}, split {split}");
-                let repository = Repository::new().await;
-                repository.tells_by_time().await;
-                let git = async |args: &[&str]| {
-                    repository.git.mutate(&repository.main, args).await.unwrap();
-                };
-                if split {
-                    git(&["config", "--local", "core.splitIndex", "true"]).await;
-                    git(&["update-index", "--split-index"]).await;
-                }
-                let mut expected = held(&written);
-                if merging {
-                    git(&["switch", "--quiet", "-c", "other"]).await;
-                    repository.write("other.txt", "other\n");
-                    repository.commit_all("other").await;
-                    git(&["switch", "--quiet", "main"]).await;
-                    git(&["merge", "--quiet", "--no-commit", "--no-ff", "other"]).await;
-                    expected.push(("other.txt".to_owned(), "other".to_owned()));
-                }
-                repository.write_unnoticed(&written).await;
-                let shared = || {
-                    let files = std::fs::read_dir(repository.main.join(".git")).unwrap();
-                    files
-                        .filter(|file| {
-                            let name = file.as_ref().unwrap().file_name();
-                            name.to_string_lossy().starts_with("sharedindex.")
-                        })
-                        .count()
-                };
-                let before = shared();
-
-                // Shown nothing, so that what is staged is all Git's doing.
-                let files = ["a.txt", "both.txt"];
-                let staged = repository
-                    .stage_shown(named.then_some(&files[..]), &[])
-                    .await
-                    .unwrap();
-                assert_eq!(shared(), before, "nothing is written beside it, {case}");
-                let made = repository.commit(&staged).await.unwrap();
-                assert_eq!(shared(), before, "nor as it is committed, {case}");
-
-                assert_eq!(repository.tree(&made.sha).await, expected, "{case}");
+        let cases = [false, true].into_iter().flat_map(|split| {
+            [(true, false), (false, false), (false, true)]
+                .into_iter()
+                .map(move |(named, merging)| (split, named, merging))
+        });
+        futures_util::future::join_all(cases.map(|(split, named, merging)| async move {
+            let written = [("a.txt", "A\n"), ("both.txt", "BOTH\n")];
+            let case = format!("named {named}, merging {merging}, split {split}");
+            let repository = Repository::new().await;
+            repository.tells_by_time().await;
+            let git = async |args: &[&str]| {
+                repository.git.mutate(&repository.main, args).await.unwrap();
+            };
+            if split {
+                git(&["config", "--local", "core.splitIndex", "true"]).await;
+                git(&["update-index", "--split-index"]).await;
             }
-        }
+            let mut expected = held(&written);
+            if merging {
+                git(&["switch", "--quiet", "-c", "other"]).await;
+                repository.write("other.txt", "other\n");
+                repository.commit_all("other").await;
+                git(&["switch", "--quiet", "main"]).await;
+                git(&["merge", "--quiet", "--no-commit", "--no-ff", "other"]).await;
+                expected.push(("other.txt".to_owned(), "other".to_owned()));
+            }
+            repository.write_unnoticed(&written).await;
+            let shared = || {
+                let files = std::fs::read_dir(repository.main.join(".git")).unwrap();
+                files
+                    .filter(|file| {
+                        let name = file.as_ref().unwrap().file_name();
+                        name.to_string_lossy().starts_with("sharedindex.")
+                    })
+                    .count()
+            };
+            let before = shared();
+
+            // Shown nothing, so that what is staged is all Git's doing.
+            let files = ["a.txt", "both.txt"];
+            let staged = repository
+                .stage_shown(named.then_some(&files[..]), &[])
+                .await
+                .unwrap();
+            assert_eq!(shared(), before, "nothing is written beside it, {case}");
+            let made = repository.commit(&staged).await.unwrap();
+            assert_eq!(shared(), before, "nor as it is committed, {case}");
+
+            assert_eq!(repository.tree(&made.sha).await, expected, "{case}");
+        }))
+        .await;
     }
 
     /// What is written of a change, and what a plan says is to be committed,
     /// miss none of it either.
     #[tokio::test]
     async fn a_change_only_the_indexs_own_date_gives_away_is_read_and_listed() {
-        for named in [None, Some(vec!["a.txt".to_owned(), "both.txt".to_owned()])] {
-            let repository = Repository::new().await;
-            repository.tells_by_time().await;
-            repository
-                .write_unnoticed(&[("a.txt", "A\n"), ("both.txt", "BOTH\n")])
-                .await;
-            let (git, main) = (&repository.git, &repository.main);
-            let listed = git.local_status(main).await.unwrap();
-            let names = |files: &[WorkingTreeFile]| {
-                files
-                    .iter()
-                    .map(|file| file.path.clone())
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(names(&listed.unstaged), ["a.txt", "both.txt"]);
-            let budget = ChangeBudget {
-                summary: 10_000,
-                patch: 10_000,
-                log: 10_000,
-            };
-            let read = git
-                .changes_to_commit(main, named.as_deref(), budget)
-                .await
-                .unwrap();
-            assert_eq!(names(&read.files), ["a.txt", "both.txt"]);
-            assert!(
-                read.patch.contains("+A\n") && read.patch.contains("+BOTH\n"),
-                "{}",
-                read.patch
-            );
-        }
+        futures_util::future::join_all(
+            [None, Some(vec!["a.txt".to_owned(), "both.txt".to_owned()])]
+                .into_iter()
+                .map(|named| async move {
+                    let repository = Repository::new().await;
+                    repository.tells_by_time().await;
+                    repository
+                        .write_unnoticed(&[("a.txt", "A\n"), ("both.txt", "BOTH\n")])
+                        .await;
+                    let (git, main) = (&repository.git, &repository.main);
+                    let listed = git.local_status(main).await.unwrap();
+                    let names = |files: &[WorkingTreeFile]| {
+                        files
+                            .iter()
+                            .map(|file| file.path.clone())
+                            .collect::<Vec<_>>()
+                    };
+                    assert_eq!(names(&listed.unstaged), ["a.txt", "both.txt"]);
+                    let budget = ChangeBudget {
+                        summary: 10_000,
+                        patch: 10_000,
+                        log: 10_000,
+                    };
+                    let read = git
+                        .changes_to_commit(main, named.as_deref(), budget)
+                        .await
+                        .unwrap();
+                    assert_eq!(names(&read.files), ["a.txt", "both.txt"]);
+                    assert!(
+                        read.patch.contains("+A\n") && read.patch.contains("+BOTH\n"),
+                        "{}",
+                        read.patch
+                    );
+                }),
+        )
+        .await;
     }
 
     /// Whatever it is that keeps Git from seeing a change — here, having been
     /// told not to look — a commit holds no less than was shown to be in it.
     #[tokio::test]
     async fn a_commit_that_would_leave_out_what_was_shown_to_be_in_it_is_not_made() {
-        for named in [false, true] {
+        futures_util::future::join_all([false, true].into_iter().map(|named| async move {
             let repository = Repository::new().await;
             let blind = ["update-index", "--assume-unchanged", "both.txt"];
             repository
@@ -1652,7 +1661,8 @@ mod tests {
                 repository.tree(&made.sha).await,
                 held(&[("a.txt", "ours"), ("both.txt", "both")])
             );
-        }
+        }))
+        .await;
     }
 
     /// A file is the one it is whatever it was shown as, and is found staged
@@ -1787,6 +1797,7 @@ mod tests {
     /// looked at here, which running the commit alone stands in for.
     #[tokio::test]
     async fn a_commit_made_on_a_branch_that_had_just_moved_is_taken_back() {
+        let mut cases = Vec::new();
         for rewritten in [false, true] {
             for (says, theirs) in [
                 ("theirs", &[("b.txt", "theirs\n")][..]),
@@ -1804,45 +1815,50 @@ mod tests {
                     ],
                 ),
             ] {
-                let repository = Repository::new().await;
-                repository.write("a.txt", "ours\n");
-                repository.write("both.txt", "ours\n");
-                let staged = repository.stage(&["a.txt", "both.txt"]).await;
-                assert_eq!(
-                    staged.files,
-                    Some(vec![b"a.txt".to_vec(), b"both.txt".to_vec()])
-                );
-                let tree = staged.tree.clone().unwrap();
-                assert_eq!(
-                    repository.tree(&tree).await,
-                    held(&[("a.txt", "ours"), ("both.txt", "ours")])
-                );
-                repository.write("a.txt", "a\n");
-                repository.write("both.txt", "both\n");
-                for (file, text) in theirs {
-                    repository.write(file, text);
-                }
-                let moved = repository.commit_all(says).await;
-                if rewritten {
-                    repository.rewrites();
-                }
+                cases.push(async move {
+                    let repository = Repository::new().await;
+                    repository.write("a.txt", "ours\n");
+                    repository.write("both.txt", "ours\n");
+                    let staged = repository.stage(&["a.txt", "both.txt"]).await;
+                    assert_eq!(
+                        staged.files,
+                        Some(vec![b"a.txt".to_vec(), b"both.txt".to_vec()])
+                    );
+                    let tree = staged.tree.clone().unwrap();
+                    assert_eq!(
+                        repository.tree(&tree).await,
+                        held(&[("a.txt", "ours"), ("both.txt", "ours")])
+                    );
+                    repository.write("a.txt", "a\n");
+                    repository.write("both.txt", "both\n");
+                    for (file, text) in theirs {
+                        repository.write(file, text);
+                    }
+                    let moved = repository.commit_all(says).await;
+                    if rewritten {
+                        repository.rewrites();
+                    }
 
-                let refused = repository.commit(&staged).await;
+                    let refused = repository.commit(&staged).await;
 
-                let case = format!("{says} {theirs:?}, rewritten: {rewritten}");
-                assert_eq!(
-                    refused.expect_err(&case).kind,
-                    GitActionErrorKind::WorktreeMoved,
-                    "{case}"
-                );
-                assert_eq!(repository.head().await, moved, "{case}");
-                let mut holds =
-                    std::collections::BTreeMap::from([("a.txt", "a\n"), ("both.txt", "both\n")]);
-                holds.extend(theirs.iter().copied());
-                let holds = holds.into_iter().collect::<Vec<_>>();
-                assert_eq!(repository.tree("HEAD").await, held(&holds), "{case}");
+                    let case = format!("{says} {theirs:?}, rewritten: {rewritten}");
+                    assert_eq!(
+                        refused.expect_err(&case).kind,
+                        GitActionErrorKind::WorktreeMoved,
+                        "{case}"
+                    );
+                    assert_eq!(repository.head().await, moved, "{case}");
+                    let mut holds = std::collections::BTreeMap::from([
+                        ("a.txt", "a\n"),
+                        ("both.txt", "both\n"),
+                    ]);
+                    holds.extend(theirs.iter().copied());
+                    let holds = holds.into_iter().collect::<Vec<_>>();
+                    assert_eq!(repository.tree("HEAD").await, held(&holds), "{case}");
+                });
             }
         }
+        futures_util::future::join_all(cases).await;
     }
 
     /// Seen to have moved, the branch is not committed to at all.
@@ -1875,6 +1891,7 @@ mod tests {
     /// the first is the one made.
     #[tokio::test]
     async fn a_commit_a_hook_makes_after_is_never_taken_for_ours() {
+        let mut cases = Vec::new();
         for rewritten in [false, true] {
             for then in [
                 "echo note > note.txt; git add note.txt",
@@ -1882,41 +1899,44 @@ mod tests {
                 // What the hook before it made, put away again.
                 "git rm --quiet --force --ignore-unmatch made.txt",
             ] {
-                let repository = Repository::new().await;
-                if rewritten {
-                    repository.rewrites();
-                }
-                repository.hook(
-                    "post-commit",
-                    &format!(
-                        "[ -e .git/noted ] && exit 0\ntouch .git/noted\n{then}\n\
-                         git commit --quiet --allow-empty -m note"
-                    ),
-                );
-                repository.write("a.txt", "ours\n");
-                repository.write("both.txt", "ours\n");
-                let staged = repository.stage(&["a.txt", "both.txt"]).await;
+                cases.push(async move {
+                    let repository = Repository::new().await;
+                    if rewritten {
+                        repository.rewrites();
+                    }
+                    repository.hook(
+                        "post-commit",
+                        &format!(
+                            "[ -e .git/noted ] && exit 0\ntouch .git/noted\n{then}\n\
+                             git commit --quiet --allow-empty -m note"
+                        ),
+                    );
+                    repository.write("a.txt", "ours\n");
+                    repository.write("both.txt", "ours\n");
+                    let staged = repository.stage(&["a.txt", "both.txt"]).await;
 
-                let made = repository.commit(&staged).await;
+                    let made = repository.commit(&staged).await;
 
-                let case = format!("{then}, rewritten: {rewritten}");
-                let made = made.expect(&case);
-                let ours = if rewritten { "ABC-1 rewritten" } else { "ours" };
-                assert_eq!(made.subject, ours, "{case}");
-                assert_eq!(repository.log().await, format!("note\n{ours}\nbegin"));
-                let before = repository
-                    .git
-                    .commit_of(&repository.main, "HEAD~1")
-                    .await
-                    .unwrap();
-                assert_eq!(before.as_ref(), Some(&made.sha), "{case}");
-                let mut holds = held(&[("a.txt", "ours"), ("both.txt", "ours")]);
-                if rewritten {
-                    holds[0].1 = "ours\ntidy".to_owned();
-                    holds.push(("made.txt".to_owned(), "made".to_owned()));
-                }
-                assert_eq!(repository.tree(&made.sha).await, holds, "{case}");
+                    let case = format!("{then}, rewritten: {rewritten}");
+                    let made = made.expect(&case);
+                    let ours = if rewritten { "ABC-1 rewritten" } else { "ours" };
+                    assert_eq!(made.subject, ours, "{case}");
+                    assert_eq!(repository.log().await, format!("note\n{ours}\nbegin"));
+                    let before = repository
+                        .git
+                        .commit_of(&repository.main, "HEAD~1")
+                        .await
+                        .unwrap();
+                    assert_eq!(before.as_ref(), Some(&made.sha), "{case}");
+                    let mut holds = held(&[("a.txt", "ours"), ("both.txt", "ours")]);
+                    if rewritten {
+                        holds[0].1 = "ours\ntidy".to_owned();
+                        holds.push(("made.txt".to_owned(), "made".to_owned()));
+                    }
+                    assert_eq!(repository.tree(&made.sha).await, holds, "{case}");
+                });
             }
         }
+        futures_util::future::join_all(cases).await;
     }
 }

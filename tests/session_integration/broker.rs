@@ -290,9 +290,12 @@ async fn host_providers_timed(
         state_dir,
         channel,
         config_dir,
-        ServerTimings::default()
-            .with_broker_wait_second(wait_second)
-            .with_broker_wait_progress_interval(WAIT_PROGRESS_EVERY),
+        ServerTimings {
+            shutdown_grace: Duration::from_millis(5),
+            ..ServerTimings::default()
+        }
+        .with_broker_wait_second(wait_second)
+        .with_broker_wait_progress_interval(WAIT_PROGRESS_EVERY),
     )
     .await
 }

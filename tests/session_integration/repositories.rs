@@ -36,19 +36,20 @@ pub(super) fn git(directory: &Path, args: &[&str]) {
     );
 }
 fn init(root: &Path) {
-    std::fs::create_dir_all(root).unwrap();
-    git(root, &["init", "-b", "main"]);
-    git(
-        root,
-        &[
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "--allow-empty",
-            "-m",
-            "initial",
-        ],
-    );
+    crate::support::git_fixture::materialize_cached("empty-committed-main-v1", root, |staging| {
+        git(staging, &["init", "-b", "main"]);
+        git(
+            staging,
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "initial",
+            ],
+        );
+    });
 }
 fn request(
     descriptor: &RuntimeDescriptor,
