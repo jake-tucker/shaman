@@ -440,7 +440,6 @@ impl PqServingCore {
             )
     }
 
-    /// Discards every outstanding Invite.
     /// Decodes and previews a user-supplied version 2 Invite without dialling
     /// any way, computing `reaches_here` against enrolled full-pin peers and
     /// preserving v1 vs future vs malformed error wording (ADR-0118, staged for
@@ -455,6 +454,7 @@ impl PqServingCore {
         Ok(parsed.preview(reaches_here))
     }
 
+    /// Discards every outstanding Invite.
     pub(crate) fn discard_invites(&self) {
         self.invites
             .lock()

@@ -2547,10 +2547,10 @@ fn coalesced_remove_and_rename_onto_the_removed_name_keeps_the_surviving_remote_
     }
 }
 
-/// Pasting a v2 invite (including wrapped lines) into `/pair` submits the
-/// exact string for preview, displays the complete 64-hex pin and ways from
-/// `shaman_pairing::invite_v2`, rejects >32 KiB input without truncating, and
-/// surfaces v1 vs future update guidance cleanly.
+/// Pasting a v2 invite (with surrounding whitespace only) into `/pair` submits
+/// the exact string for preview, displays the complete 64-hex pin and ways from
+/// `shaman_pairing::invite_v2`, rejects interior whitespace and >32 KiB pastes
+/// without silent truncation, and surfaces v1 vs future update guidance cleanly.
 #[test]
 fn pair_paste_and_preview_show_full_v2_pin_and_update_guidance() {
     use crate::support::qr_code::SYNTHETIC_V2_LAN_RELAY;
@@ -2562,14 +2562,11 @@ fn pair_paste_and_preview_show_full_v2_pin_and_update_guidance() {
     type_terminal_text(&mut application, "/pair");
     press(&mut application, KeyCode::Enter);
 
-    // Paste with embedded wrap whitespace as copied from a narrow terminal.
-    let wrapped = format!(
-        "  {}\n{}\r\n  ",
-        &SYNTHETIC_V2_LAN_RELAY[..80],
-        &SYNTHETIC_V2_LAN_RELAY[80..]
-    );
+    // Surrounding whitespace is trimmed on user input; interior whitespace is
+    // preserved so corrupted v2 pastes are rejected by the codec.
+    let pasted = format!("  {SYNTHETIC_V2_LAN_RELAY}\r\n  ");
     application
-        .handle_terminal_event(InputEvent::Paste(wrapped))
+        .handle_terminal_event(InputEvent::Paste(pasted))
         .expect("paste v2 invite");
     let ApplicationTransition::PreviewInvite { request, invite } =
         press(&mut application, KeyCode::Enter)
@@ -2577,6 +2574,27 @@ fn pair_paste_and_preview_show_full_v2_pin_and_update_guidance() {
         panic!("Enter submits pasted v2 invite for preview");
     };
     assert_eq!(invite.0, SYNTHETIC_V2_LAN_RELAY);
+
+    // Verify interior whitespace in a v2 paste is NOT silently stripped.
+    let mut interior_ws_app = Application::default();
+    type_terminal_text(&mut interior_ws_app, "/pair");
+    press(&mut interior_ws_app, KeyCode::Enter);
+    let with_interior_space = format!(
+        "{} {}",
+        &SYNTHETIC_V2_LAN_RELAY[..80],
+        &SYNTHETIC_V2_LAN_RELAY[80..]
+    );
+    interior_ws_app
+        .handle_terminal_event(InputEvent::Paste(with_interior_space.clone()))
+        .expect("paste v2 invite with interior space");
+    let ApplicationTransition::PreviewInvite {
+        invite: submitted, ..
+    } = press(&mut interior_ws_app, KeyCode::Enter)
+    else {
+        panic!("Enter submits invite for preview");
+    };
+    assert_eq!(submitted.0, with_interior_space);
+    assert!(preview_invite_v2(&submitted.0, false).is_err());
 
     let preview = preview_invite_v2(&invite.0, false).expect("valid v2 synthetic invite");
     assert_eq!(preview.fingerprint.len(), 64);
