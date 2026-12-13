@@ -93,6 +93,7 @@ pub mod keys {
     pub const COMPACTION_SCHEDULED_MINIMUM_PENALTY: &str = "compaction.scheduled.minimumPenalty";
     pub const COMPACTION_SCHEDULED_SESSIONS: &str = "compaction.scheduled.sessions";
     pub const UPDATES_MODE: &str = "updates.mode";
+    pub const INTERACTIVE_PAIRING: &str = "interactive_pairing";
     pub const FORGE_HOSTS: &str = "forge.hosts";
     /// The group every Provider's Settings are keyed under, an ACP
     /// Provider's as `provider.<id>.<name>`.
@@ -1328,6 +1329,9 @@ fn in_force(mutation: &SettingMutation, settings: &EffectiveSettings) -> Setting
         }
         SettingMutation::UpdatesMode { .. } => SettingMutation::UpdatesMode {
             value: Some(settings.updates.mode),
+        },
+        SettingMutation::InteractivePairing { .. } => SettingMutation::InteractivePairing {
+            value: Some(settings.interactive_pairing),
         },
     }
 }
@@ -2776,6 +2780,29 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         reset: SettingMutation::CompactionScheduledSessions { value: None },
     },
     SettingDescriptor {
+        key: INTERACTIVE_PAIRING,
+        label: "Interactive pairing",
+        description: "Whether this server may participate in experimental interactive pairing over a shared relay; off by default while the protocol awaits independent cryptographic review",
+        group: SettingGroup::Experimental,
+        scope: SettingScope::Server,
+        sidekick: SidekickAccess::ReadOnly {
+            why: "interactive pairing is experimental and awaits independent cryptographic review, so only the user may turn it on or off",
+        },
+        values: SettingValues::Fixed(&[
+            SettingChoice {
+                value: "false",
+                plain: None,
+                build_mutation: || SettingMutation::InteractivePairing { value: Some(false) },
+            },
+            SettingChoice {
+                value: "true",
+                plain: None,
+                build_mutation: || SettingMutation::InteractivePairing { value: Some(true) },
+            },
+        ]),
+        reset: SettingMutation::InteractivePairing { value: None },
+    },
+    SettingDescriptor {
         key: UPDATES_MODE,
         label: "Software updates",
         description: "Whether Shaman downloads and stages updates in the background, only checks for them, or does neither until asked",
@@ -3264,6 +3291,7 @@ mod tests {
                 keys::COMPACTION_SCHEDULED_ENABLED,
                 keys::COMPACTION_SCHEDULED_MINIMUM_PENALTY,
                 keys::COMPACTION_SCHEDULED_SESSIONS,
+                keys::INTERACTIVE_PAIRING,
             ]
         );
     }
@@ -4005,6 +4033,51 @@ mod tests {
             _ => panic!("serving.port is Numeric"),
         };
         assert_eq!(port.parse("65536"), Err("a port from 0 to 65535"));
+    }
+
+    #[test]
+    fn interactive_pairing_is_an_experimental_read_only_server_setting_off_by_default() {
+        let descriptor = setting(keys::INTERACTIVE_PAIRING);
+        assert_eq!(descriptor.key, "interactive_pairing");
+        assert_eq!(descriptor.label, "Interactive pairing");
+        assert_eq!(descriptor.group, SettingGroup::Experimental);
+        assert_eq!(descriptor.scope, SettingScope::Server);
+        assert!(
+            descriptor
+                .description
+                .to_ascii_lowercase()
+                .contains("independent cryptographic review"),
+            "description must explain outstanding independent review: {}",
+            descriptor.description
+        );
+        match descriptor.sidekick {
+            SidekickAccess::ReadOnly { why } => {
+                assert!(
+                    why.to_ascii_lowercase()
+                        .contains("independent cryptographic review"),
+                    "read-only reason should mention independent review: {why}"
+                );
+            }
+            other => panic!("expected ReadOnly sidekick access, got {other:?}"),
+        }
+        assert!(!EffectiveSettings::default().interactive_pairing);
+        assert_eq!(descriptor.default_spelling().as_deref(), Some("false"));
+        assert_eq!(
+            descriptor
+                .values
+                .named()
+                .iter()
+                .map(|choice| choice.mutation())
+                .collect::<Vec<_>>(),
+            [
+                SettingMutation::InteractivePairing { value: Some(false) },
+                SettingMutation::InteractivePairing { value: Some(true) },
+            ]
+        );
+        assert_eq!(
+            descriptor.reset,
+            SettingMutation::InteractivePairing { value: None }
+        );
     }
 
     fn setting(key: &str) -> &'static SettingDescriptor {

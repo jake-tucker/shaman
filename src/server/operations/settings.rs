@@ -99,6 +99,8 @@ impl SettingsAdoption {
         self.relays.adopt_pins(pinned_relays, pinned_in);
         self.serving
             .set_description(snapshot.settings.server.description.clone());
+        self.serving
+            .set_interactive_pairing(snapshot.settings.interactive_pairing);
         let serving = self.serving.adopt(snapshot.settings.serving.clone()).await;
         self.snapshot.send_replace(snapshot.clone());
         serving
