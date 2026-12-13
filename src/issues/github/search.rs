@@ -341,18 +341,20 @@ impl GitHubIssues {
                 |_| ttl::LISTS,
                 move || async move {
                     let variables = json!({ "query": query, "first": first, "after": after });
-                    let fields = format!(
-                        "{} parent {{ {} }} issueDependenciesSummary {{ blockedBy }}",
-                        parse::SUMMARY_FIELDS,
-                        relationships::RELATED
-                    );
-                    let enriched = this
-                        .graphql(
-                            &asking,
-                            &SEARCH_QUERY.replace("SUMMARY", &fields),
-                            variables.clone(),
-                        )
-                        .await;
+                    let document = |dependencies: bool| {
+                        let count = if dependencies {
+                            "issueDependenciesSummary { blockedBy }"
+                        } else {
+                            ""
+                        };
+                        let fields = format!(
+                            "{} parent {{ {} }} {count}",
+                            parse::SUMMARY_FIELDS,
+                            relationships::BRIEF
+                        );
+                        SEARCH_QUERY.replace("SUMMARY", &fields)
+                    };
+                    let enriched = this.relationship_query(&asking, document, &variables).await;
                     // Older Enterprise installations reject the entire document
                     // if even one field is absent from their schema.
                     let data = match enriched {

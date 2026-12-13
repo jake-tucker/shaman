@@ -25,10 +25,10 @@ use crate::{
     issues::{AgentScopes, IssueTrackers},
     protocol::{
         CommentOnIssueRequest, CreateIssueRequest, ISSUE_COMMENTS_LIST_PATH, ISSUE_DETAIL_PATH,
-        ISSUE_LIST_PATH, ISSUE_RESOLVE_URL_PATH, ISSUE_SCOPES_PATH, IssueComment, IssueCommentPage,
-        IssueCommentsRequest, IssueDetail, IssueDetailRequest, IssueErrorKind, IssueFilter,
-        IssueListRequest, IssueListState, IssueListing, IssueRef, IssueScopeRef, IssueScopes,
-        IssueSummary, IssueTrackerKind, IssueUrlRequest, Outlook, RelatedIssue, ResolvedIssueUrl,
+        ISSUE_LIST_PATH, ISSUE_RESOLVE_URL_PATH, ISSUE_SCOPES_PATH, IssueBrief, IssueComment,
+        IssueCommentPage, IssueCommentsRequest, IssueDetail, IssueDetailRequest, IssueErrorKind,
+        IssueFilter, IssueListRequest, IssueListState, IssueListing, IssueRef, IssueScopeRef,
+        IssueScopes, IssueSummary, IssueTrackerKind, IssueUrlRequest, Outlook, ResolvedIssueUrl,
         SetIssueStateRequest, UpdateIssueRequest, WorkspaceId,
     },
     server::operations::Origins,
@@ -135,34 +135,62 @@ fn told_comments(
     ))
 }
 
-fn told_related(relative: &RelatedIssue) -> Value {
+fn issue_identity(
+    issue: &IssueRef,
+    display_key: &str,
+    url: &str,
+    title: &str,
+    state: &str,
+) -> Value {
     let mut told = json!({
-        "tracker": relative.issue.tracker.as_str(),
-        "host": telling::name(&relative.issue.host),
-        "scope": telling::name(&relative.issue.scope),
-        "key": telling::name(&relative.issue.key),
-        "display_key": telling::name(&relative.display_key),
-        "url": telling::link(&relative.url),
-        "title": telling::title(ISSUE, &relative.title),
-        "state": telling::name(&relative.state.name),
-        "state_category": telling::word(&relative.state.category),
+        "tracker": issue.tracker.as_str(),
+        "host": telling::name(&issue.host),
+        "scope": telling::name(&issue.scope),
+        "key": telling::name(&issue.key),
+        "display_key": telling::name(display_key),
+        "url": telling::link(url),
+        "title": telling::title(ISSUE, title),
+        "state": telling::name(state),
     });
-    if !relative.issue.site.is_empty() {
-        told["site"] = json!(telling::name(&relative.issue.site));
+    if !issue.site.is_empty() {
+        told["site"] = json!(telling::name(&issue.site));
     }
     told
 }
 
+fn told_brief(brief: &IssueBrief) -> Value {
+    let mut told = issue_identity(
+        &brief.issue,
+        &brief.display_key,
+        &brief.url,
+        &brief.title,
+        &brief.state.name,
+    );
+    told["state_category"] = telling::word(&brief.state.category);
+    told
+}
+
 fn told_child(item: &crate::protocol::ChildIssue) -> Value {
-    let mut child = told_related(&item.child);
+    let mut child = told_brief(&item.child);
     let names = |values: &[String]| {
         values
             .iter()
+            .take(MOST_LISTED)
             .map(|s| telling::their_name(ISSUE, s))
             .collect::<Vec<_>>()
     };
     child["labels"] = json!(names(&item.labels));
     child["assignees"] = json!(names(&item.assignees));
+    telling::marked(
+        &mut child,
+        "labels_truncated",
+        item.labels_truncated || item.labels.len() > MOST_LISTED,
+    );
+    telling::marked(
+        &mut child,
+        "assignees_truncated",
+        item.assignees_truncated || item.assignees.len() > MOST_LISTED,
+    );
     child["open_blocker_count"] = json!(item.open_blocker_count);
     child
 }
@@ -174,7 +202,8 @@ fn tell_relationships(
 ) {
     let unavailable = Default::default();
     let rel = summary.relationships.as_deref().unwrap_or(&unavailable);
-    told["parent"] = json!(rel.parent.as_ref().map(told_related));
+    told["parent_known"] = json!(rel.parent_known);
+    told["parent"] = json!(rel.parent.as_ref().map(told_brief));
     told["open_blocker_count"] = json!(rel.open_blocker_count);
     let mut incomplete = !rel.parent_known || rel.open_blocker_count.is_none();
     if let Some(cursors) = cursors {
@@ -198,7 +227,7 @@ fn tell_relationships(
             told[field] = json!(
                 items
                     .as_ref()
-                    .map(|items| items.iter().map(told_related).collect::<Vec<_>>())
+                    .map(|items| items.iter().map(told_brief).collect::<Vec<_>>())
             );
             incomplete |= items.is_none();
         }
@@ -206,42 +235,59 @@ fn tell_relationships(
             told["relationship_cursors"] = json!(rel.next_cursors);
         }
     }
-    if incomplete {
+    if let Some(kind) = rel.error.as_deref() {
+        told["relationship_error"] = json!(
+            telling::issue_refusal(&crate::issues::IssueError::new(
+                kind.clone(),
+                format!(
+                    "The tracker could not return all relationships because {}.",
+                    kind.words()
+                )
+            ))
+            .to_string()
+        );
+    } else if summary.relationships.is_none() {
         told["relationship_error"] =
-            json!("Some relationships could not be read. A missing blocker count is unknown.");
+            json!("Update Shaman on the remote server to read issue relationships.");
+    } else if incomplete {
+        told["relationship_error"] =
+            json!("The tracker omitted some relationships. A null blocker count is unknown.");
     }
 }
 
 fn told_summary(summary: &IssueSummary) -> Value {
-    let mut told = json!({
-        "tracker": summary.issue.tracker.as_str(),
-        "host": telling::name(&summary.issue.host),
-        "scope": telling::name(&summary.issue.scope),
-        "key": telling::name(&summary.issue.key),
-        "display_key": telling::name(&summary.display_key),
-        "url": telling::link(&summary.url),
-        "title": telling::title(ISSUE, &summary.title),
-        "state": telling::name(&summary.state.name),
-        "author": summary.author.as_ref().map(|author| telling::their_name(ISSUE, &author.login)),
-        "labels": summary
+    let mut told = issue_identity(
+        &summary.issue,
+        &summary.display_key,
+        &summary.url,
+        &summary.title,
+        &summary.state.name,
+    );
+    told["author"] = json!(
+        summary
+            .author
+            .as_ref()
+            .map(|author| telling::their_name(ISSUE, &author.login))
+    );
+    told["labels"] = json!(
+        summary
             .labels
             .iter()
             .take(MOST_LISTED)
             .map(|label| telling::their_name(ISSUE, &label.name))
-            .collect::<Vec<_>>(),
-        "assignees": summary
+            .collect::<Vec<_>>()
+    );
+    told["assignees"] = json!(
+        summary
             .assignees
             .iter()
             .take(MOST_LISTED)
             .map(|assignee| telling::their_name(ISSUE, &assignee.login))
-            .collect::<Vec<_>>(),
-        "comment_count": summary.comment_count,
-        "updated_at": telling::moment(summary.updated_at),
-        "writable": summary.writable,
-    });
-    if !summary.issue.site.is_empty() {
-        told["site"] = json!(telling::name(&summary.issue.site));
-    }
+            .collect::<Vec<_>>()
+    );
+    told["comment_count"] = json!(summary.comment_count);
+    told["updated_at"] = json!(telling::moment(summary.updated_at));
+    told["writable"] = json!(summary.writable);
     told
 }
 
@@ -270,7 +316,6 @@ fn told_detail(
     cursor: Option<String>,
 ) -> Value {
     let mut told = told_summary(&detail.summary);
-
     let (body, cut) = telling::quoted(ISSUE, &detail.body, BODY_BYTES);
     told["note"] = json!(telling::note(ISSUE, "on its tracker"));
     told["body"] = json!(body);
@@ -618,6 +663,12 @@ impl BrokerTools {
         let stand = self.own_stand(asked)?;
         let trackers = self.own_trackers(services, stand.as_ref()).await;
         if let Some(cursor) = cursor {
+            if !given.mapped("relationship_cursors", 3)?.is_empty() {
+                return Err(given.refused(
+                    "relationship_cursors",
+                    "a separate request without comments_cursor",
+                ));
+            }
             let page: IssueCommentPage = match &origin {
                 Outlook::Local => trackers
                     .comments(&issue, cursor.page.as_deref(), AGENT)
@@ -660,7 +711,7 @@ impl BrokerTools {
                 "the relationship cursors an earlier read gave",
             ));
         }
-        let mut request = IssueDetailRequest {
+        let request = IssueDetailRequest {
             issue,
             include_timeline: timeline,
             relationship_cursors: Some(cursors),
@@ -671,17 +722,25 @@ impl BrokerTools {
                 .await
                 .map_err(|error| telling::issue_refusal(&error))?,
             Outlook::Remote(remote) => {
-                let mut read = self.detail_at(remote, &request).await;
+                let mut read = self
+                    .detail_at(remote, &request)
+                    .await
+                    .map_err(telling::remote_refusal)?;
                 // A Remote from before it said when tells it by the timeline.
-                if !timeline
-                    && read
-                        .as_ref()
-                        .is_ok_and(|detail| is_closed(detail) && detail.closed_at.is_none())
-                {
-                    request.include_timeline = true;
-                    read = self.detail_at(remote, &request).await;
+                if !timeline && is_closed(&read) && read.closed_at.is_none() {
+                    let timeline_request = IssueDetailRequest {
+                        issue: request.issue.clone(),
+                        include_timeline: true,
+                        relationship_cursors: None,
+                    };
+                    let mut whole = self
+                        .detail_at(remote, &timeline_request)
+                        .await
+                        .map_err(telling::remote_refusal)?;
+                    whole.summary.relationships = read.summary.relationships;
+                    read = whole;
                 }
-                read.map_err(telling::remote_refusal)?
+                read
             }
         };
         let (comments, next) = told_comments(

@@ -43,8 +43,8 @@ fn planning_query() -> String {
     )
 }
 
-/// Until when each `(host, token fingerprint)` is not asked for planning
-/// statuses again.
+/// Until when each `(host, token fingerprint)` is not asked for a set of
+/// optional GraphQL fields again.
 pub(super) struct Rejections {
     ttl: Duration,
     until: Mutex<HashMap<(String, String), SessionTimestamp>>,
@@ -64,11 +64,11 @@ impl Rejections {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn rejected(&self, key: &(String, String), now: SessionTimestamp) -> bool {
+    pub(super) fn rejected(&self, key: &(String, String), now: SessionTimestamp) -> bool {
         self.lock().get(key).is_some_and(|until| *until > now)
     }
 
-    fn reject(&self, key: (String, String), now: SessionTimestamp) {
+    pub(super) fn reject(&self, key: (String, String), now: SessionTimestamp) {
         let ttl = u64::try_from(self.ttl.as_millis()).unwrap_or(u64::MAX);
         let mut until = self.lock();
         until.retain(|_, until| *until > now);

@@ -3614,7 +3614,15 @@
       "type": "object",
       "properties": {
         "child": {
-          "$ref": "#/$defs/RelatedIssue"
+          "$ref": "#/$defs/IssueBrief"
+        },
+        "labels_truncated": {
+          "type": "boolean",
+          "default": false
+        },
+        "assignees_truncated": {
+          "type": "boolean",
+          "default": false
         },
         "labels": {
           "type": "array",
@@ -3645,6 +3653,8 @@
       ],
       "x-always-written": [
         "child",
+        "labels_truncated",
+        "assignees_truncated",
         "labels",
         "assignees",
         "open_blocker_count"
@@ -6491,6 +6501,33 @@
     "InviteText": {
       "type": "string"
     },
+    "IssueBrief": {
+      "type": "object",
+      "properties": {
+        "issue": {
+          "$ref": "#/$defs/IssueRef"
+        },
+        "display_key": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/IssueState"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "issue",
+        "display_key",
+        "title",
+        "state",
+        "url"
+      ]
+    },
     "IssueCandidates": {
       "type": "object",
       "properties": {
@@ -7690,6 +7727,16 @@
     "IssueRelationships": {
       "type": "object",
       "properties": {
+        "error": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IssueErrorKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "parent_known": {
           "type": "boolean",
           "default": false
@@ -7697,7 +7744,7 @@
         "parent": {
           "anyOf": [
             {
-              "$ref": "#/$defs/RelatedIssue"
+              "$ref": "#/$defs/IssueBrief"
             },
             {
               "type": "null"
@@ -7729,7 +7776,7 @@
             "null"
           ],
           "items": {
-            "$ref": "#/$defs/RelatedIssue"
+            "$ref": "#/$defs/IssueBrief"
           }
         },
         "blocking": {
@@ -7738,7 +7785,7 @@
             "null"
           ],
           "items": {
-            "$ref": "#/$defs/RelatedIssue"
+            "$ref": "#/$defs/IssueBrief"
           }
         },
         "next_cursors": {
@@ -12081,33 +12128,6 @@
     "ReclaimOperationId": {
       "type": "string",
       "format": "uuid"
-    },
-    "RelatedIssue": {
-      "type": "object",
-      "properties": {
-        "issue": {
-          "$ref": "#/$defs/IssueRef"
-        },
-        "display_key": {
-          "type": "string"
-        },
-        "title": {
-          "type": "string"
-        },
-        "state": {
-          "$ref": "#/$defs/IssueState"
-        },
-        "url": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "issue",
-        "display_key",
-        "title",
-        "state",
-        "url"
-      ]
     },
     "RelayAccount": {
       "type": "object",

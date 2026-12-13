@@ -110,6 +110,8 @@ pub(super) struct World {
     /// say, and when, in RFC 3339.
     pub(super) remarks: Vec<(&'static str, &'static str, String)>,
     relationships_unavailable: bool,
+    dependencies_unavailable: bool,
+    reordered: bool,
     paged_blockers: bool,
     /// What issue 12 says.
     pub(super) issue_body: String,
@@ -140,6 +142,8 @@ impl Default for World {
             comments: vec![("C_1".into(), "Looks good.".into())],
             remarks: Vec::new(),
             relationships_unavailable: false,
+            dependencies_unavailable: false,
+            reordered: false,
             paged_blockers: false,
             issue_body: "Spin it.".into(),
             branch_has_one: false,
@@ -302,7 +306,9 @@ impl World {
                 variables["name"].as_str().unwrap_or_default()
             )
         };
-        if self.relationships_unavailable && request.query.contains("issueDependenciesSummary") {
+        if (self.relationships_unavailable && request.query.contains("parent {"))
+            || (self.dependencies_unavailable && request.query.contains("issueDependenciesSummary"))
+        {
             return Some(FakeResponse::json(json!({"errors":[{
                 "message":"Field does not exist", "extensions":{"code":"undefinedField"}
             }]})));
@@ -329,14 +335,32 @@ impl World {
                 blockers = page(vec![child(number, "CLOSED", false, 0)]);
                 blockers["pageInfo"] = json!({"hasNextPage":next.is_some(), "endCursor":next});
             }
-            json!({"repository":{"issue":{
-                "parent":null,
-                "subIssues":page(vec![child(8,"CLOSED",false,0), child(3,"OPEN",true,0),
-                    child(9,"OPEN",false,1),child(7,"OPEN",false,0),child(2,"OPEN",false,0)]),
-                "blockedBy":blockers,
-                "blocking":page(vec![]),
-                "issueDependenciesSummary":{"blockedBy":0}
-            }}})
+            let mut children = vec![
+                child(8, "CLOSED", false, 0),
+                child(3, "OPEN", true, 0),
+                child(9, "OPEN", false, 1),
+                child(7, "OPEN", false, 0),
+                child(2, "OPEN", false, 0),
+            ];
+            if self.reordered {
+                children.reverse();
+            }
+            let mut issue = json!({"parent":null});
+            if request.query.contains("issueDependenciesSummary") {
+                issue["blockedBy"] = blockers;
+                issue["blocking"] = page(vec![]);
+                issue["issueDependenciesSummary"] = json!({"blockedBy":0});
+            } else {
+                for item in &mut children {
+                    item.as_object_mut()
+                        .unwrap()
+                        .remove("issueDependenciesSummary");
+                }
+            }
+            if variables["readChildren"] == true {
+                issue["subIssues"] = page(children);
+            }
+            json!({"repository":{"issue":issue}})
         } else if is("query IssueDetail") {
             json!({ "repository": { "viewerPermission": "WRITE",
                                     "issue": self.issue(&repository()) } })
@@ -2302,6 +2326,9 @@ async fn issue_children_in_tracker_order_allow_selecting_work_in_one_read() {
     assert_eq!(read["blocked_by"][0]["state_category"], "closed");
     assert_eq!(read["open_blocker_count"], 0);
     assert_eq!(read["blocking"], json!([]));
+    shaman.hub.stands(|world| world.reordered = true);
+    let reordered = agent.answer("read_issue", json!({"key":"12"})).await;
+    assert_eq!(reordered["children"][0]["key"], "2");
     shaman.stop().await;
 }
 
@@ -2348,5 +2375,41 @@ async fn issue_children_are_not_repeated_when_continuing_dependencies() {
     assert!(rest.get("children").is_none());
     assert!(rest.get("relationship_error").is_none());
     assert!(rest.get("relationship_cursors").is_none());
+    shaman.stop().await;
+}
+
+#[tokio::test]
+async fn issue_children_survive_a_tracker_without_dependencies() {
+    let mut shaman = Shaman::start("forge-no-dependencies").await;
+    shaman
+        .hub
+        .stands(|world| world.dependencies_unavailable = true);
+    let mut agent = shaman.agent().await;
+    let read = agent.answer("read_issue", json!({"key":"12"})).await;
+    assert_eq!(read["children"][0]["key"], "8");
+    assert_eq!(
+        read["children"][0].get("open_blocker_count"),
+        Some(&Value::Null)
+    );
+    assert_eq!(read["parent_known"], true);
+    assert_eq!(read["parent"], Value::Null);
+    assert_eq!(read.get("blocked_by"), Some(&Value::Null));
+    assert!(read["relationship_error"].is_string());
+    let listed = agent.answer("list_issues", json!({})).await;
+    assert_eq!(listed["issues"][0]["parent"]["key"], "71");
+    assert_eq!(
+        listed["issues"][0].get("open_blocker_count"),
+        Some(&Value::Null)
+    );
+    assert_eq!(
+        shaman
+            .hub
+            .fake
+            .graphql_requests()
+            .iter()
+            .filter(|q| q.query.contains("issueDependenciesSummary"))
+            .count(),
+        1
+    );
     shaman.stop().await;
 }

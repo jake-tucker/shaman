@@ -213,7 +213,7 @@ pub trait IssueTrackerService: Send + Sync {
         issue: &IssueRef,
         cursors: &BTreeMap<String, String>,
         priority: Priority,
-    ) -> Option<IssueRelationships>;
+    ) -> Result<IssueRelationships, IssueError>;
 
     /// `issue` as its tracker says now and never as it was lately read, for
     /// a change made of what it holds.
@@ -677,10 +677,14 @@ impl IssueTrackers {
             .await?;
         if let Some(cursors) = &request.relationship_cursors {
             let (tracker, issue) = self.asked(&request.issue)?;
-            detail.summary.relationships = tracker
+            let relationships = tracker
                 .relationships(&issue, cursors, priority)
                 .await
-                .map(Box::new);
+                .unwrap_or_else(|error| IssueRelationships {
+                    error: Some(Box::new(error.kind)),
+                    ..Default::default()
+                });
+            detail.summary.relationships = Some(Box::new(relationships));
         }
         Ok(detail)
     }

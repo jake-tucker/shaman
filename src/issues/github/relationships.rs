@@ -5,52 +5,72 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
-use super::{Asking, Coordinates, GitHubIssues, parse, parse::related};
+use super::{Asking, Coordinates, GitHubIssues, parse, parse::brief};
 use crate::{
     forge::ForgeHost,
-    protocol::{ChildIssue, IssueRelationships},
+    issues::IssueError,
+    protocol::{ChildIssue, IssueErrorKind, IssueRelationships},
 };
 
-pub(super) const RELATED: &str = "number title state stateReason url repository { nameWithOwner }";
+pub(super) const BRIEF: &str = "number title state stateReason url repository { nameWithOwner }";
 const QUERY: &str = r#"query IssueRelationships($owner:String!, $name:String!, $number:Int!,
-    $children:String, $blocked_by:String, $blocking:String,
-    $readChildren:Boolean!, $readBlockedBy:Boolean!, $readBlocking:Boolean!) {
+    $children:String, $readChildren:Boolean! DEPENDENCY_ARGS) {
     repository(owner:$owner,name:$name) {
         issue(number:$number) {
-            parent { RELATED }
-            issueDependenciesSummary { blockedBy }
+            parent { BRIEF }
+            COUNT
             subIssues(first:100,after:$children) @include(if:$readChildren) {
                 pageInfo { hasNextPage endCursor }
                 nodes {
-                    RELATED
-                    labels(first:100) { nodes { name } }
-                    assignees(first:100) { nodes { login } }
-                    issueDependenciesSummary { blockedBy }
+                    BRIEF
+                    labels(first:100) { pageInfo { hasNextPage } nodes { name } }
+                    assignees(first:100) { pageInfo { hasNextPage } nodes { login } }
+                    COUNT
                 }
             }
-            blockedBy(first:100,after:$blocked_by) @include(if:$readBlockedBy) {
-                pageInfo { hasNextPage endCursor }
-                nodes { RELATED }
-            }
-            blocking(first:100,after:$blocking) @include(if:$readBlocking) {
-                pageInfo { hasNextPage endCursor }
-                nodes { RELATED }
-            }
+            DEPENDENCIES
         }
     }
 }"#;
+const DEPENDENCIES: &str = r#"
+            blockedBy(first:100,after:$blocked_by) @include(if:$readBlockedBy) {
+                pageInfo { hasNextPage endCursor }
+                nodes { BRIEF }
+            }
+            blocking(first:100,after:$blocking) @include(if:$readBlocking) {
+                pageInfo { hasNextPage endCursor }
+                nodes { BRIEF }
+            }
+"#;
 
-fn count(node: &Value) -> Option<u64> {
+fn query(dependencies: bool) -> String {
+    let args =
+        "$blocked_by:String, $blocking:String, $readBlockedBy:Boolean!, $readBlocking:Boolean!";
+    QUERY
+        .replace("DEPENDENCY_ARGS", if dependencies { args } else { "" })
+        .replace("DEPENDENCIES", if dependencies { DEPENDENCIES } else { "" })
+        .replace(
+            "COUNT",
+            if dependencies {
+                "issueDependenciesSummary { blockedBy }"
+            } else {
+                ""
+            },
+        )
+        .replace("BRIEF", BRIEF)
+}
+
+fn open_blocker_count(node: &Value) -> Option<u64> {
     // totalBlockedBy also includes closed issues.
     node["issueDependenciesSummary"]["blockedBy"].as_u64()
 }
 
 pub(super) fn overview(node: &Value, host: &ForgeHost) -> IssueRelationships {
-    let parent = related(&node["parent"], host);
+    let parent = brief(&node["parent"], host);
     IssueRelationships {
         parent_known: parent.is_some() || node.get("parent").is_some_and(Value::is_null),
         parent,
-        open_blocker_count: count(node),
+        open_blocker_count: open_blocker_count(node),
         ..Default::default()
     }
 }
@@ -64,23 +84,30 @@ fn child(node: &Value, host: &ForgeHost) -> Option<ChildIssue> {
             .collect::<Option<Vec<_>>>()
     };
     Some(ChildIssue {
-        child: related(node, host)?,
+        child: brief(node, host)?,
+        labels_truncated: node["labels"]["pageInfo"]["hasNextPage"] == true,
+        assignees_truncated: node["assignees"]["pageInfo"]["hasNextPage"] == true,
         labels: names("labels", "name")?,
         assignees: names("assignees", "login")?,
-        open_blocker_count: count(node),
+        open_blocker_count: open_blocker_count(node),
     })
 }
 
-/// Never present a missing page or an unreadable node as an empty collection.
+/// Keep visible nodes in order. An absent page or one with only hidden nodes
+/// cannot establish an empty collection.
 fn append<T>(
     items: &mut Option<Vec<T>>,
     page: &Value,
     parse: impl Fn(&Value) -> Option<T>,
 ) -> Option<String> {
     let read = || {
-        let nodes = page["nodes"]
-            .as_array()?
+        let nodes = page["nodes"].as_array()?;
+        if !nodes.is_empty() && nodes.iter().all(Value::is_null) {
+            return None;
+        }
+        let nodes = nodes
             .iter()
+            .filter(|node| !node.is_null())
             .map(parse)
             .collect::<Option<Vec<_>>>()?;
         let info = &page["pageInfo"];
@@ -100,13 +127,47 @@ fn append<T>(
 }
 
 impl GitHubIssues {
+    /// Sub-issues predate dependencies. Try just the hierarchy on older
+    /// hosts and remember schema refusals across reads and search pages.
+    pub(super) async fn relationship_query(
+        &self,
+        asking: &Asking,
+        document: impl Fn(bool) -> String,
+        variables: &Value,
+    ) -> Result<Value, IssueError> {
+        let key = (
+            asking.host.as_str().to_owned(),
+            asking.credential.fingerprint().to_owned(),
+        );
+        for (dependencies, rejections) in [
+            (true, &self.inner.dependencies),
+            (false, &self.inner.hierarchy),
+        ] {
+            if rejections.rejected(&key, self.inner.clock.now()) {
+                continue;
+            }
+            match self
+                .graphql(asking, &document(dependencies), variables.clone())
+                .await
+            {
+                Err(error) if error.kind == IssueErrorKind::UnsupportedFeature => {
+                    rejections.reject(key.clone(), self.inner.clock.now());
+                }
+                answer => return answer,
+            }
+        }
+        Err(IssueError::new(
+            IssueErrorKind::UnsupportedFeature,
+            "The tracker does not support issue relationships.",
+        ))
+    }
+
     pub(super) async fn read_relationships(
         &self,
         asking: &Asking,
         at: &Coordinates,
         cursors: &BTreeMap<String, String>,
-    ) -> Option<IssueRelationships> {
-        let query = QUERY.replace("RELATED", RELATED);
+    ) -> Result<IssueRelationships, IssueError> {
         let mut result = IssueRelationships::default();
         let mut pending = cursors.clone();
         // Two pages of 100 per collection per tool call. Ask only for
@@ -121,14 +182,24 @@ impl GitHubIssues {
                 variables[flag] = json!(pending.is_empty() || pending.contains_key(key));
                 variables[key] = json!(pending.get(key));
             }
-            let data = match self.graphql(asking, &query, variables.clone()).await {
+            let data = match self.relationship_query(asking, query, &variables).await {
                 Ok(data) => data,
-                Err(_) if page == 0 => return None,
-                Err(_) => break,
+                Err(error) if page == 0 => return Err(error),
+                Err(error) => {
+                    result.error = Some(Box::new(error.kind));
+                    break;
+                }
             };
             let node = &data["repository"]["issue"];
             if page == 0 {
                 result = overview(node, &asking.host);
+            }
+            if ["subIssues", "blockedBy", "blocking"].iter().any(|field| {
+                node[field]["nodes"]
+                    .as_array()
+                    .is_some_and(|nodes| nodes.iter().any(Value::is_null))
+            }) {
+                result.error = Some(Box::new(IssueErrorKind::Forbidden));
             }
             pending.clear();
             if variables["readChildren"] == true
@@ -148,7 +219,7 @@ impl GitHubIssues {
                 ("blocking", "readBlocking", "blocking", &mut result.blocking),
             ] {
                 if variables[flag] == true
-                    && let Some(cursor) = append(items, &node[field], |n| related(n, &asking.host))
+                    && let Some(cursor) = append(items, &node[field], |n| brief(n, &asking.host))
                 {
                     pending.insert(key.into(), cursor);
                 }
@@ -158,6 +229,6 @@ impl GitHubIssues {
             }
         }
         result.next_cursors = pending;
-        Some(result)
+        Ok(result)
     }
 }

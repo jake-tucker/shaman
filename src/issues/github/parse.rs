@@ -6,9 +6,9 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use crate::{
     forge::ForgeHost,
     protocol::{
-        IssueComment, IssueDetail, IssueLabel, IssueReactionGroup, IssueReactionKind, IssueRef,
-        IssueState, IssueStateCategory, IssueStateOption, IssueSummary, IssueTrackerKind,
-        IssueUser, IssueViewerPermissions, RelatedIssue, SessionTimestamp,
+        IssueBrief, IssueComment, IssueDetail, IssueLabel, IssueReactionGroup, IssueReactionKind,
+        IssueRef, IssueState, IssueStateCategory, IssueStateOption, IssueSummary, IssueTrackerKind,
+        IssueUser, IssueViewerPermissions, SessionTimestamp,
     },
 };
 
@@ -136,12 +136,12 @@ pub(super) fn standard_states(current: &IssueState) -> Vec<IssueStateOption> {
 }
 
 /// The identity and state shared by listings and direct relationships.
-pub(super) fn related(node: &Value, host: &ForgeHost) -> Option<RelatedIssue> {
+pub(super) fn brief(node: &Value, host: &ForgeHost) -> Option<IssueBrief> {
     let number = node["number"].as_u64()?;
     let scope = node["repository"]["nameWithOwner"]
         .as_str()?
         .to_ascii_lowercase();
-    Some(RelatedIssue {
+    Some(IssueBrief {
         issue: IssueRef {
             tracker: IssueTrackerKind::GitHub,
             host: host.as_str().to_owned(),
@@ -164,7 +164,7 @@ pub(super) fn related(node: &Value, host: &ForgeHost) -> Option<RelatedIssue> {
 
 /// An issue on `host`, as a listing shows it.
 pub(super) fn summary(node: &Value, host: &ForgeHost) -> Option<IssueSummary> {
-    let related = related(node, host)?;
+    let related = brief(node, host)?;
     Some(IssueSummary {
         relationships: None,
         issue: related.issue,

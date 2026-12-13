@@ -74,6 +74,8 @@ struct Inner {
     details: ReadCache<detail::DetailKey, ReadIssue>,
     pages: ReadCache<search::PageKey, search::SearchPage>,
     planning: planning::Rejections,
+    dependencies: planning::Rejections,
+    hierarchy: planning::Rejections,
 }
 
 impl GitHubIssues {
@@ -83,6 +85,8 @@ impl GitHubIssues {
                 details: ReadCache::new(clock.clone(), DETAILS_KEPT, ttl::LAST_GOOD),
                 pages: ReadCache::new(clock.clone(), PAGES_KEPT, ttl::LAST_GOOD),
                 planning: planning::Rejections::new(planning::REJECTION_TTL),
+                dependencies: planning::Rejections::new(planning::REJECTION_TTL),
+                hierarchy: planning::Rejections::new(planning::REJECTION_TTL),
                 forge,
                 clock,
             }),
@@ -433,9 +437,9 @@ impl IssueTrackerService for GitHubIssues {
         issue: &IssueRef,
         cursors: &std::collections::BTreeMap<String, String>,
         priority: Priority,
-    ) -> Option<crate::protocol::IssueRelationships> {
-        let at = Coordinates::of(issue).ok()?;
-        let asking = self.asking(&at.host, priority).await.ok()?;
+    ) -> Result<crate::protocol::IssueRelationships, IssueError> {
+        let at = Coordinates::of(issue)?;
+        let asking = self.asking(&at.host, priority).await?;
         self.read_relationships(&asking, &at, cursors).await
     }
 

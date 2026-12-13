@@ -336,7 +336,7 @@ pub struct IssueViewerPermissions {
 /// A direct relative, without recursively expanding its relationships.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct RelatedIssue {
+pub struct IssueBrief {
     pub issue: IssueRef,
     pub display_key: String,
     pub title: String,
@@ -348,7 +348,11 @@ pub struct RelatedIssue {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ChildIssue {
-    pub child: RelatedIssue,
+    pub child: IssueBrief,
+    #[serde(default)]
+    pub labels_truncated: bool,
+    #[serde(default)]
+    pub assignees_truncated: bool,
     pub labels: Vec<String>,
     pub assignees: Vec<String>,
     #[serde(default)]
@@ -360,18 +364,24 @@ pub struct ChildIssue {
 #[derive(Clone, Default, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct IssueRelationships {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "readable_issue_error"
+    )]
+    pub error: Option<Box<IssueErrorKind>>,
     #[serde(default)]
     pub parent_known: bool,
     #[serde(default)]
-    pub parent: Option<RelatedIssue>,
+    pub parent: Option<IssueBrief>,
     #[serde(default)]
     pub open_blocker_count: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub children: Option<Vec<ChildIssue>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub blocked_by: Option<Vec<RelatedIssue>>,
+    pub blocked_by: Option<Vec<IssueBrief>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub blocking: Option<Vec<RelatedIssue>>,
+    pub blocking: Option<Vec<IssueBrief>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub next_cursors: BTreeMap<String, String>,
 }

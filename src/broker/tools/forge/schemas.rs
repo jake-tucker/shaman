@@ -736,7 +736,7 @@ pub(super) fn description(tool: ForgeTool, profile: BrokerProfile) -> String {
             "List the issues of {}, those most lately changed first, as {{\"issues\": [...], \
              \"next_cursors\", \"errors\"}}; \"errors\" names any repository that could not be \
              read, the rest standing. Each issue includes its parent and open_blocker_count. \
-             A null count is unknown.{}",
+             A null count is unknown. Check parent_known when parent is null.{}",
             if sidekick {
                 "every workspace, or of one"
             } else {
@@ -752,7 +752,8 @@ pub(super) fn description(tool: ForgeTool, profile: BrokerProfile) -> String {
             "Read one issue: its title, state, labels, assignees, description, the pull requests \
              it names, the states it may be moved to, its parent, children in tracker order with \
              assignees and open_blocker_count, blocked_by and blocking (including closed issues), \
-             and its latest comments, oldest first. A null count is unknown. Pass \
+             and its latest comments, oldest first. A null count is unknown. Check parent_known \
+             when parent is null. Pass \
              relationship_cursors back for more relationships. Pass \
              \"comments_cursor\" back for the comments before them."
                 .to_owned()
