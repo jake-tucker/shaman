@@ -27,6 +27,9 @@ mod signer;
 // So is a TPM's, over a stand-in for CNG.
 #[cfg(any(windows, test))]
 mod windows;
+#[cfg(windows)]
+#[allow(unused_imports)] // Staged behind internal interfaces until cutover (#1146).
+pub(crate) use windows::platform_windows_identity_backend;
 // And a Linux TPM's, over a stand-in for the TPM.
 #[cfg(any(target_os = "linux", test))]
 mod linux;
