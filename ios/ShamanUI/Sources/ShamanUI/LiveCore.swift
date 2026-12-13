@@ -80,6 +80,10 @@ public final class LiveCore: DeviceCore {
     client.pairingPrompt()
   }
 
+  public func pairingPromptV2() -> String {
+    client.pairingPromptV2()
+  }
+
   public func scanWords() -> ScanWords {
     client.scanWords()
   }
@@ -90,6 +94,10 @@ public final class LiveCore: DeviceCore {
 
   public func readInvite(_ invite: String) -> InviteReading {
     client.readInvite(invite: invite)
+  }
+
+  public func readInviteV2(_ invite: String) -> InviteReading {
+    client.readInviteV2(invite: invite)
   }
 
   public func logIn(at relay: String) -> AsyncStream<DeviceLogin> {
