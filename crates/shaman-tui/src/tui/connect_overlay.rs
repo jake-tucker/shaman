@@ -353,6 +353,20 @@ pub(super) enum ConnectInputMode {
     Login,
 }
 
+/// Result of choosing the highlighted machine row at Invite entry when
+/// `interactive_pairing` is enabled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum InteractiveMachineChoice {
+    /// No machine was highlighted or the overlay is not at Invite entry.
+    Nothing,
+    /// A non-serving or already-paired machine was highlighted and its status
+    /// note is now shown; do not fall through to Invite preview.
+    Told,
+    /// A `Serving` peer was chosen; `Some(req)` starts immediately on a single
+    /// shared relay, while `None` waits for the user to pick among relays.
+    Started(Option<StartInteractiveLaptopRequest>),
+}
+
 impl ConnectOverlay {
     pub(super) fn open(&mut self) {
         self.leave_login();
@@ -437,22 +451,22 @@ impl ConnectOverlay {
     /// `interactive_pairing` is enabled: begins experimental two-code
     /// interactive pairing through the selected peer's shared relay(s).
     ///
-    /// Returns `Some(maybe_start)` when a `Serving` peer was chosen;
-    /// `maybe_start` is `Some(req)` when a single shared relay is immediately
-    /// locked, or `None` when the user must pick among multiple shared relays.
-    pub(super) fn choose_machine_interactive(
-        &mut self,
-    ) -> Option<Option<StartInteractiveLaptopRequest>> {
+    /// Returns [`InteractiveMachineChoice::Started`] when a `Serving` peer was
+    /// chosen, [`InteractiveMachineChoice::Told`] when a non-serving or
+    /// already-paired peer reported its status note, and
+    /// [`InteractiveMachineChoice::Nothing`] when no machine was chosen.
+    pub(super) fn choose_machine_interactive(&mut self) -> InteractiveMachineChoice {
         let ConnectOverlayState::InviteEntry {
             invite, oversize, ..
         } = &self.state
         else {
-            return None;
+            return InteractiveMachineChoice::Nothing;
         };
         let invite = invite.clone();
         let invite_oversize = *oversize;
         match self.machines.choose() {
-            MachineChoice::Nothing | MachineChoice::Told => None,
+            MachineChoice::Nothing => InteractiveMachineChoice::Nothing,
+            MachineChoice::Told => InteractiveMachineChoice::Told,
             MachineChoice::AsksForItsCode(machine) => {
                 let owner_id = Uuid::new_v4();
                 let (session, start_req) = LaptopInteractiveSession::begin(
@@ -465,7 +479,7 @@ impl ConnectOverlay {
                     invite,
                     invite_oversize,
                 });
-                Some(start_req)
+                InteractiveMachineChoice::Started(start_req)
             }
         }
     }
