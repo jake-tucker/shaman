@@ -1092,6 +1092,40 @@ fn thirty_two_kib_boundaries_on_encode_and_decode() {
         Err(InviteEncodeError::TooLarge { .. })
     ));
 
+    // Impossible way counts (> max ways that can fit in 32 KiB even at 3 bytes
+    // per record) fail immediately with TooLarge before allocating per-way sets.
+    let impossible_ways = vec![Way::Direct("192.0.2.1:7777".parse().unwrap()); 10_000];
+    let Err(InviteEncodeError::TooLarge {
+        encoded_bytes,
+        max_bytes,
+    }) = encode_invite_v2(&sample_invite(impossible_ways))
+    else {
+        panic!("expected TooLarge for impossible way count");
+    };
+    assert_eq!(max_bytes, MAX_INVITE_ENCODED_BYTES);
+    assert!(encoded_bytes > MAX_INVITE_ENCODED_BYTES);
+
+    // A single canonical relay URL longer than u16::MAX reports the accurate
+    // full encoded size (including header and framing), without overflowing.
+    let huge_rest = format!("relay.example.com/{}", "z".repeat(70_000));
+    let huge_invite = InviteV2 {
+        serving_pin: sample_pin(),
+        token: sample_token(),
+        hostname: "a".to_owned(),
+        ways: vec![Way::Relay(format!("https://{huge_rest}"))],
+    };
+    let expected_huge_binary = header_len + 4 + huge_rest.len();
+    assert_eq!(
+        encode_invite_v2(&huge_invite),
+        Err(InviteEncodeError::TooLarge {
+            encoded_bytes: INVITE_V2_PREFIX.len() + base32_encoded_len(expected_huge_binary),
+            max_bytes: MAX_INVITE_ENCODED_BYTES,
+        })
+    );
+
+    // `base32_encoded_len` saturates cleanly on overflow.
+    assert_eq!(base32_encoded_len(usize::MAX), usize::MAX);
+
     // Binary decode rejects 20,474 bytes; text decode rejects 32,769 bytes on
     // v2, v1 and v3 alike.
     let mut over_binary = exact_binary.clone();
@@ -1196,9 +1230,12 @@ fn os_token_generation_and_equivalent_raw_and_cn_encodings() {
         "tokens must come directly from OS CSPRNG, not UUID v4"
     );
 
-    // Injectable RNG failure propagates cleanly.
+    // Injectable RNG failure propagates cleanly (even after partial writes).
     assert_eq!(
-        InviteToken::generate_with(|_| Err("rng unavailable")),
+        InviteToken::generate_with(|bytes| {
+            bytes[0] = 0xAA;
+            Err("rng unavailable")
+        }),
         Err("rng unavailable")
     );
 
@@ -1213,19 +1250,18 @@ fn os_token_generation_and_equivalent_raw_and_cn_encodings() {
         InviteToken::from_bytes(seq),
         tokens[0].clone(),
     ] {
-        let b64 = token.to_base64url();
-        assert_eq!(b64.len(), ENROLLMENT_TOKEN_BASE64URL_LEN);
-        assert!(!b64.contains('='));
-        assert!(!b64.contains('+'));
-        assert!(!b64.contains('/'));
-        assert_eq!(InviteToken::from_base64url(&b64).unwrap(), token);
-
         let cn = token.enrollment_common_name();
         assert!(cn.starts_with(ENROLLMENT_CN_PREFIX));
         assert_eq!(
             cn.len(),
             ENROLLMENT_CN_PREFIX.len() + ENROLLMENT_TOKEN_BASE64URL_LEN
         );
+        let b64 = cn.strip_prefix(ENROLLMENT_CN_PREFIX).unwrap();
+        assert_eq!(b64.len(), ENROLLMENT_TOKEN_BASE64URL_LEN);
+        assert!(!b64.contains('='));
+        assert!(!b64.contains('+'));
+        assert!(!b64.contains('/'));
+        assert_eq!(InviteToken::from_base64url(b64).unwrap(), token);
         assert_eq!(
             InviteToken::from_enrollment_common_name(cn.as_str()).unwrap(),
             token
@@ -1252,13 +1288,14 @@ fn os_token_generation_and_equivalent_raw_and_cn_encodings() {
 
     // Malformed CNs are rejected.
     let valid_cn = tokens[0].enrollment_common_name();
+    let valid_b64 = valid_cn.strip_prefix(ENROLLMENT_CN_PREFIX).unwrap();
     for bad_cn in [
         format!(" {valid_cn}", valid_cn = valid_cn.as_str()),
         format!("{valid_cn}\n", valid_cn = valid_cn.as_str()),
         format!("{}=", valid_cn.as_str()),
         valid_cn.as_str()[..valid_cn.len() - 1].to_owned(),
-        format!("SHAMAN-INVITE-{}", tokens[0].to_base64url()),
-        tokens[0].to_base64url(),
+        format!("SHAMAN-INVITE-{valid_b64}"),
+        valid_b64.to_owned(),
         format!("{ENROLLMENT_CN_PREFIX}{}", "A".repeat(42)),
         format!("{ENROLLMENT_CN_PREFIX}{}", "+".repeat(43)),
     ] {
@@ -1278,9 +1315,9 @@ fn token_and_invite_secrets_are_redacted_in_debug_and_errors() {
     ];
     let token = InviteToken::from_bytes(raw_token);
     let token_hex = encode_hex(&raw_token);
-    let token_b64 = token.to_base64url();
     let token_b32 = test_base32_encode(&raw_token);
     let cn = token.enrollment_common_name();
+    let token_b64 = cn.strip_prefix(ENROLLMENT_CN_PREFIX).unwrap().to_owned();
 
     let invite = InviteV2 {
         serving_pin: sample_pin(),

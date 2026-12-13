@@ -249,7 +249,10 @@ impl InviteToken {
         fill: impl FnOnce(&mut [u8; Self::LEN]) -> Result<(), E>,
     ) -> Result<Self, E> {
         let mut bytes = [0_u8; Self::LEN];
-        fill(&mut bytes)?;
+        if let Err(err) = fill(&mut bytes) {
+            wipe_bytes(&mut bytes);
+            return Err(err);
+        }
         Ok(Self(bytes))
     }
 
@@ -263,11 +266,6 @@ impl InviteToken {
         &self.0
     }
 
-    /// Encodes the raw token as 43 unpadded base64url characters.
-    pub fn to_base64url(&self) -> String {
-        URL_SAFE_NO_PAD.encode(self.0)
-    }
-
     /// Decodes a canonical 43-character unpadded base64url token, rejecting
     /// padding, wrong lengths, invalid characters and non-canonical trailing
     /// bits.
@@ -275,10 +273,20 @@ impl InviteToken {
         if encoded.len() != ENROLLMENT_TOKEN_BASE64URL_LEN {
             return Err(TokenEncodingError);
         }
-        let decoded = URL_SAFE_NO_PAD
-            .decode(encoded.as_bytes())
-            .map_err(|_| TokenEncodingError)?;
-        let bytes: [u8; Self::LEN] = decoded.try_into().map_err(|_| TokenEncodingError)?;
+        // `decode_slice` requires conservative decoded capacity (>= 33 bytes
+        // for 43 base64url characters); decode directly on the stack and wipe
+        // the temporary buffer on both success and failure.
+        let mut buf = [0_u8; Self::LEN + 3];
+        let written = match URL_SAFE_NO_PAD.decode_slice(encoded.as_bytes(), &mut buf) {
+            Ok(written) if written == Self::LEN => written,
+            _ => {
+                wipe_bytes(&mut buf);
+                return Err(TokenEncodingError);
+            }
+        };
+        let mut bytes = [0_u8; Self::LEN];
+        bytes.copy_from_slice(&buf[..written]);
+        wipe_bytes(&mut buf);
         Ok(Self(bytes))
     }
 
@@ -398,6 +406,17 @@ fn wipe_bytes(bytes: &mut [u8]) {
         }
     }
     compiler_fence(Ordering::SeqCst);
+}
+
+/// Guard for temporary byte buffers carrying secret token material; wipes its
+/// contents before release on every exit path.
+struct WipedBytes(Vec<u8>);
+
+impl Drop for WipedBytes {
+    fn drop(&mut self) {
+        wipe_bytes(&mut self.0);
+        self.0.clear();
+    }
 }
 
 /// Error returned when the OS cryptographic random source cannot produce a
@@ -575,13 +594,24 @@ impl std::error::Error for InviteEncodeError {}
 /// size ceiling before allocating the output payload. Never drops or truncates
 /// ways to fit.
 pub fn encode_invite_v2(invite: &InviteV2) -> Result<InviteText, InviteEncodeError> {
-    let binary = encode_invite_v2_binary(invite)?;
-    let base32_len = base32_encoded_len(binary.len());
+    let binary = WipedBytes(encode_invite_v2_binary(invite)?);
+    let base32_len = base32_encoded_len(binary.0.len());
     let mut text = String::with_capacity(INVITE_V2_PREFIX.len() + base32_len);
     text.push_str(INVITE_V2_PREFIX);
-    encode_base32_into(&binary, &mut text);
+    encode_base32_into(&binary.0, &mut text);
     debug_assert!(text.len() <= MAX_INVITE_ENCODED_BYTES);
     Ok(InviteText(text))
+}
+
+/// Shortest possible valid encoded way record in bytes (`type` + `len` + at
+/// least one value byte; IPv4 is 8, IPv6 is 20, WSL is 6, and every canonical
+/// relay address has at least one byte after its scheme).
+const MIN_WAY_RECORD_BYTES: usize = 3;
+
+const fn total_encoded_bytes(binary_len: usize) -> usize {
+    INVITE_V2_PREFIX
+        .len()
+        .saturating_add(base32_encoded_len(binary_len))
 }
 
 /// Encodes `invite` into its compact binary v2 payload.
@@ -596,31 +626,33 @@ pub fn encode_invite_v2_binary(invite: &InviteV2) -> Result<Vec<u8>, InviteEncod
         return Err(InviteEncodeError::EmptyWays);
     }
 
+    let base_len = IdentityPin::LEN + InviteToken::LEN + 1 + invite.hostname.len();
+    let max_possible_ways = (MAX_INVITE_BINARY_BYTES - base_len) / MIN_WAY_RECORD_BYTES;
+    if invite.ways.len() > max_possible_ways {
+        let min_binary_len =
+            base_len.saturating_add(invite.ways.len().saturating_mul(MIN_WAY_RECORD_BYTES));
+        return Err(InviteEncodeError::TooLarge {
+            encoded_bytes: total_encoded_bytes(min_binary_len),
+            max_bytes: MAX_INVITE_ENCODED_BYTES,
+        });
+    }
+
     let mut seen = HashSet::with_capacity(invite.ways.len());
     let mut encoded_ways = Vec::with_capacity(invite.ways.len());
-    let mut total_binary_len = IdentityPin::LEN + InviteToken::LEN + 1 + invite.hostname.len();
+    let mut total_binary_len = base_len;
 
     for way in &invite.ways {
         let (canonical, record) = prepare_way(way)?;
         if !seen.insert(canonical) {
             return Err(InviteEncodeError::DuplicateWay);
         }
-        total_binary_len =
-            total_binary_len
-                .checked_add(record.wire_len())
-                .ok_or(InviteEncodeError::TooLarge {
-                    encoded_bytes: usize::MAX,
-                    max_bytes: MAX_INVITE_ENCODED_BYTES,
-                })?;
+        total_binary_len = total_binary_len.saturating_add(record.wire_len());
         encoded_ways.push(record);
     }
 
     if total_binary_len > MAX_INVITE_BINARY_BYTES {
-        let encoded_bytes = INVITE_V2_PREFIX
-            .len()
-            .saturating_add(base32_encoded_len(total_binary_len));
         return Err(InviteEncodeError::TooLarge {
-            encoded_bytes,
+            encoded_bytes: total_encoded_bytes(total_binary_len),
             max_bytes: MAX_INVITE_ENCODED_BYTES,
         });
     }
@@ -726,10 +758,10 @@ fn parse_trimmed_invite_v2(invite: &str) -> Result<InviteV2, InviteDecodeError> 
             "Invite payload is malformed",
         ));
     }
-    let binary = decode_base32(encoded).map_err(|_| {
+    let binary = WipedBytes(decode_base32(encoded).map_err(|_| {
         InviteDecodeError::new(InviteErrorKind::Malformed, "Invite payload is malformed")
-    })?;
-    decode_invite_v2_binary(&binary)
+    })?);
+    decode_invite_v2_binary(&binary.0)
 }
 
 /// Decodes a compact binary version 2 Invite payload.
@@ -929,7 +961,7 @@ impl PreparedWay<'_> {
         } else {
             3
         };
-        1 + len_field + len
+        1_usize.saturating_add(len_field).saturating_add(len)
     }
 
     fn write_into(&self, out: &mut Vec<u8>) {
@@ -947,7 +979,15 @@ impl PreparedWay<'_> {
     }
 }
 
-fn prepare_way(way: &Way) -> Result<(Way, PreparedWay<'_>), InviteEncodeError> {
+#[derive(Eq, Hash, PartialEq)]
+enum CanonicalWay<'a> {
+    Ipv4(SocketAddrV4),
+    Ipv6(Ipv6Addr, u16),
+    Relay(&'a str),
+    Wsl(u32),
+}
+
+fn prepare_way(way: &Way) -> Result<(CanonicalWay<'_>, PreparedWay<'_>), InviteEncodeError> {
     match way {
         Way::Direct(SocketAddr::V4(v4)) => {
             if v4.port() == 0 {
@@ -958,7 +998,7 @@ fn prepare_way(way: &Way) -> Result<(Way, PreparedWay<'_>), InviteEncodeError> {
             let mut value = [0_u8; 6];
             value[..4].copy_from_slice(&v4.ip().octets());
             value[4..].copy_from_slice(&v4.port().to_be_bytes());
-            Ok((Way::Direct(SocketAddr::V4(*v4)), PreparedWay::Ipv4(value)))
+            Ok((CanonicalWay::Ipv4(*v4), PreparedWay::Ipv4(value)))
         }
         Way::Direct(SocketAddr::V6(v6)) => {
             if v6.port() == 0 {
@@ -969,13 +1009,14 @@ fn prepare_way(way: &Way) -> Result<(Way, PreparedWay<'_>), InviteEncodeError> {
             let mut value = [0_u8; 18];
             value[..16].copy_from_slice(&v6.ip().octets());
             value[16..].copy_from_slice(&v6.port().to_be_bytes());
-            let canonical =
-                Way::Direct(SocketAddr::V6(SocketAddrV6::new(*v6.ip(), v6.port(), 0, 0)));
-            Ok((canonical, PreparedWay::Ipv6(value)))
+            Ok((
+                CanonicalWay::Ipv6(*v6.ip(), v6.port()),
+                PreparedWay::Ipv6(value),
+            ))
         }
         Way::Relay(relay) => {
             let record = prepare_relay_way(relay)?;
-            Ok((Way::Relay(relay.clone()), record))
+            Ok((CanonicalWay::Relay(relay.as_str()), record))
         }
         Way::Wsl { port } => {
             if *port == 0 {
@@ -984,12 +1025,12 @@ fn prepare_way(way: &Way) -> Result<(Way, PreparedWay<'_>), InviteEncodeError> {
                 ));
             }
             Ok((
-                Way::Wsl { port: *port },
+                CanonicalWay::Wsl(*port),
                 PreparedWay::Wsl(port.to_be_bytes()),
             ))
         }
         Way::Unknown => Err(InviteEncodeError::InvalidWay(
-            "a way of a kind this build does not know cannot be encoded".to_owned(),
+            "A way of a kind this build does not know cannot be encoded".to_owned(),
         )),
     }
 }
@@ -1029,12 +1070,6 @@ fn prepare_relay_way(relay: &str) -> Result<PreparedWay<'_>, InviteEncodeError> 
         return Err(InviteEncodeError::InvalidWay(
             "Invite relay port must be nonzero".to_owned(),
         ));
-    }
-    if rest.len() > usize::from(u16::MAX) {
-        return Err(InviteEncodeError::TooLarge {
-            encoded_bytes: INVITE_V2_PREFIX.len() + base32_encoded_len(rest.len()),
-            max_bytes: MAX_INVITE_ENCODED_BYTES,
-        });
     }
 
     if is_https {
@@ -1149,10 +1184,13 @@ fn authority_has_port_zero(after_scheme: &str) -> bool {
     authority.ends_with(":0")
 }
 
-/// Exact character count of `byte_len` bytes in unpadded RFC 4648 Base32.
+/// Exact character count of `byte_len` bytes in unpadded RFC 4648 Base32,
+/// saturating at `usize::MAX` on overflow.
 pub const fn base32_encoded_len(byte_len: usize) -> usize {
     const REM_CHARS: [usize; 5] = [0, 2, 4, 5, 7];
-    (byte_len / 5) * 8 + REM_CHARS[byte_len % 5]
+    (byte_len / 5)
+        .saturating_mul(8)
+        .saturating_add(REM_CHARS[byte_len % 5])
 }
 
 const BASE32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
@@ -1228,7 +1266,7 @@ fn decode_base32(input: &str) -> Result<Vec<u8>, Base32Error> {
         7 => 4,
         _ => return Err(Base32Error::InvalidLength),
     };
-    let mut out = Vec::with_capacity((raw.len() / 8) * 5 + rem_bytes);
+    let mut out = WipedBytes(Vec::with_capacity((raw.len() / 8) * 5 + rem_bytes));
     let (chunks, rem) = raw.as_chunks::<8>();
 
     for &[r0, r1, r2, r3, r4, r5, r6, r7] in chunks {
@@ -1241,11 +1279,11 @@ fn decode_base32(input: &str) -> Result<Vec<u8>, Base32Error> {
         let c6 = decode_base32_symbol(r6)?;
         let c7 = decode_base32_symbol(r7)?;
 
-        out.push((c0 << 3) | (c1 >> 2));
-        out.push((c1 << 6) | (c2 << 1) | (c3 >> 4));
-        out.push((c3 << 4) | (c4 >> 1));
-        out.push((c4 << 7) | (c5 << 2) | (c6 >> 3));
-        out.push((c6 << 5) | c7);
+        out.0.push((c0 << 3) | (c1 >> 2));
+        out.0.push((c1 << 6) | (c2 << 1) | (c3 >> 4));
+        out.0.push((c3 << 4) | (c4 >> 1));
+        out.0.push((c4 << 7) | (c5 << 2) | (c6 >> 3));
+        out.0.push((c6 << 5) | c7);
     }
 
     match rem {
@@ -1256,7 +1294,7 @@ fn decode_base32(input: &str) -> Result<Vec<u8>, Base32Error> {
             if c1 & 0b00011 != 0 {
                 return Err(Base32Error::NonCanonicalTrailingBits);
             }
-            out.push((c0 << 3) | (c1 >> 2));
+            out.0.push((c0 << 3) | (c1 >> 2));
         }
         [r0, r1, r2, r3] => {
             let c0 = decode_base32_symbol(*r0)?;
@@ -1266,8 +1304,8 @@ fn decode_base32(input: &str) -> Result<Vec<u8>, Base32Error> {
             if c3 & 0b01111 != 0 {
                 return Err(Base32Error::NonCanonicalTrailingBits);
             }
-            out.push((c0 << 3) | (c1 >> 2));
-            out.push((c1 << 6) | (c2 << 1) | (c3 >> 4));
+            out.0.push((c0 << 3) | (c1 >> 2));
+            out.0.push((c1 << 6) | (c2 << 1) | (c3 >> 4));
         }
         [r0, r1, r2, r3, r4] => {
             let c0 = decode_base32_symbol(*r0)?;
@@ -1278,9 +1316,9 @@ fn decode_base32(input: &str) -> Result<Vec<u8>, Base32Error> {
             if c4 & 0b00001 != 0 {
                 return Err(Base32Error::NonCanonicalTrailingBits);
             }
-            out.push((c0 << 3) | (c1 >> 2));
-            out.push((c1 << 6) | (c2 << 1) | (c3 >> 4));
-            out.push((c3 << 4) | (c4 >> 1));
+            out.0.push((c0 << 3) | (c1 >> 2));
+            out.0.push((c1 << 6) | (c2 << 1) | (c3 >> 4));
+            out.0.push((c3 << 4) | (c4 >> 1));
         }
         [r0, r1, r2, r3, r4, r5, r6] => {
             let c0 = decode_base32_symbol(*r0)?;
@@ -1293,15 +1331,15 @@ fn decode_base32(input: &str) -> Result<Vec<u8>, Base32Error> {
             if c6 & 0b00111 != 0 {
                 return Err(Base32Error::NonCanonicalTrailingBits);
             }
-            out.push((c0 << 3) | (c1 >> 2));
-            out.push((c1 << 6) | (c2 << 1) | (c3 >> 4));
-            out.push((c3 << 4) | (c4 >> 1));
-            out.push((c4 << 7) | (c5 << 2) | (c6 >> 3));
+            out.0.push((c0 << 3) | (c1 >> 2));
+            out.0.push((c1 << 6) | (c2 << 1) | (c3 >> 4));
+            out.0.push((c3 << 4) | (c4 >> 1));
+            out.0.push((c4 << 7) | (c5 << 2) | (c6 >> 3));
         }
         _ => unreachable!("remainder length already checked"),
     }
 
-    Ok(out)
+    Ok(std::mem::take(&mut out.0))
 }
 
 #[cfg(test)]
