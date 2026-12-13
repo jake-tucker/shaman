@@ -23,9 +23,9 @@ use crate::{
     admission::{self, Verdict, Verdicts},
     caps::{IdlePlace, LoginPlace, VerificationBusy},
     connection::{
-        Accepted, Channel, Ended, Handover, Relay, Reserved, STOPPED_STANDING, carry, cut,
+        Accepted, Channel, Ended, Handover, Relay, Reserved, STOPPED_STANDING_V2, carry, cut,
         fresh_nonce, joins_capped_v2, label, login_needed_v2, login_refused_v2, logins_capped_v2,
-        mismatch, not_admitted_v2, refused_v2,
+        mismatch_v2, not_admitted_v2, refused_v2,
     },
     joiner::{Asking, NotAsked, Waiting},
     listing::{self, LOGINS_READ_AT_ONCE},
@@ -72,7 +72,7 @@ async fn hand_over_v2(
         let _ = channel
             .send_v2(&refused_v2(
                 Refusal::Unexpected,
-                "the Server that asked for this join has gone",
+                "the server that asked for this join has gone",
             ))
             .await;
         channel.close(None).await;
@@ -88,7 +88,7 @@ async fn serve(
         ServerMessage::Hello { versions, identity } => (versions, identity.0),
         _ => {
             return channel
-                .refuse_v2(Refusal::Unexpected, "a Server begins by saying hello")
+                .refuse_v2(Refusal::Unexpected, "a server begins by saying hello")
                 .await;
         }
     };
@@ -96,7 +96,7 @@ async fn serve(
         Ok(version) if version == v2::VERSION => version,
         Ok(_) => {
             let behind = protocol::Side::Server;
-            let message = mismatch(&offered, &relay.versions, behind);
+            let message = mismatch_v2(&offered, &relay.versions, behind);
             return channel
                 .refuse_v2(
                     Refusal::VersionNotSupported {
@@ -108,7 +108,7 @@ async fn serve(
                 .await;
         }
         Err(behind) => {
-            let message = mismatch(&offered, &relay.versions, behind);
+            let message = mismatch_v2(&offered, &relay.versions, behind);
             return channel
                 .refuse_v2(
                     Refusal::VersionNotSupported {
@@ -124,9 +124,9 @@ async fn serve(
         Ok(identity) => identity,
         Err(err) => {
             let message = if err.is_unsupported() {
-                "the Server's identity is of a kind this Relay does not support"
+                "the server's identity is of a kind this relay does not support"
             } else {
-                "the Server's identity is malformed"
+                "the server's identity is malformed"
             };
             return channel.refuse_v2(Refusal::UnsupportedKey, message).await;
         }
@@ -140,8 +140,8 @@ async fn serve(
             return channel
                 .refuse_v2(
                     Refusal::Unexpected,
-                    "this Server did not name its identity's fingerprint as it opened the \
-                     connection, as this Relay needs every Server to: update Shaman on this \
+                    "this server did not name its identity's fingerprint as it opened the \
+                     connection, as this relay needs every server to: update Shaman on this \
                      machine",
                 )
                 .await;
@@ -151,7 +151,7 @@ async fn serve(
                 return channel
                     .refuse_v2(
                         Refusal::Unexpected,
-                        "the fingerprint this Server named as it opened the connection is not \
+                        "the fingerprint this server named as it opened the connection is not \
                          a valid full identity fingerprint",
                     )
                     .await;
@@ -160,7 +160,7 @@ async fn serve(
                 return channel
                     .refuse_v2(
                         Refusal::Unexpected,
-                        "the fingerprint this Server named as it opened the connection is not \
+                        "the fingerprint this server named as it opened the connection is not \
                          that of the identity it said hello with",
                     )
                     .await;
@@ -181,15 +181,15 @@ async fn serve(
             return channel
                 .refuse_v2(
                     Refusal::Unexpected,
-                    "a Server proves its identity before asking anything",
+                    "a server proves its identity before asking anything",
                 )
                 .await;
         }
     };
     if v2::check_signature_bounds(&identity, &signature).is_err() {
         let message = format!(
-            "the proof is not a valid signature by the identity the Server named over this \
-             challenge for this Relay, known as {}",
+            "the proof is not a valid signature by the identity the server named over this \
+             challenge for this relay, known as {}",
             relay.public_address
         );
         return channel.refuse_v2(Refusal::WrongProof, message).await;
@@ -212,8 +212,8 @@ async fn serve(
         Ok(Ok(())) => {}
         Ok(Err(_)) => {
             let message = format!(
-                "the proof is not a signature by the identity the Server named over this \
-                 challenge for this Relay, known as {}",
+                "the proof is not a signature by the identity the server named over this \
+                 challenge for this relay, known as {}",
                 relay.public_address
             );
             return channel.refuse_v2(Refusal::WrongProof, message).await;
@@ -222,7 +222,7 @@ async fn serve(
             return channel
                 .refuse_v2(
                     Refusal::Unavailable,
-                    "this Relay is verifying as many identity proofs as it can right now; try \
+                    "this relay is verifying as many identity proofs as it can right now; try \
                      again shortly",
                 )
                 .await;
@@ -241,8 +241,8 @@ async fn serve(
                 return channel
                     .refuse_v2(
                         Refusal::Unavailable,
-                        "this Relay could not tell, as it started, whether its rules still admit \
-                         the Account this Server is logged in under, and refuses it until it can; \
+                        "this relay could not tell, as it started, whether its rules still admit \
+                         the account this server is logged in under, and refuses it until it can; \
                          try again shortly",
                     )
                     .await;
@@ -333,7 +333,7 @@ async fn serve(
                     channel
                         .send_v2(&refused_v2(
                             Refusal::Unexpected,
-                            "no join by that name awaits this Server",
+                            "no join by that name awaits this server",
                         ))
                         .await?;
                 }
@@ -348,7 +348,7 @@ async fn serve(
                 channel
                     .send_v2(&refused_v2(
                         Refusal::Unexpected,
-                        "the Server has already proven its identity",
+                        "the server has already proven its identity",
                     ))
                     .await?;
             }
@@ -356,7 +356,7 @@ async fn serve(
                 channel
                     .send_v2(&refused_v2(
                         Refusal::Unexpected,
-                        "the Relay does not recognize what the Server asked",
+                        "the relay does not recognize what the server asked",
                     ))
                     .await?;
             }
@@ -397,13 +397,13 @@ async fn idle_place_v2(
             let limit = relay.idle.limit(stands);
             let message = if stands {
                 format!(
-                    "this Server holds {limit} idle connections at this Relay, as many as it may; \
+                    "this server holds {limit} idle connections at this relay, as many as it may; \
                      it is let have another once one ends or is put to use"
                 )
             } else {
                 format!(
-                    "this Server holds {limit} idle connections at this Relay, as many as a \
-                     Server holding no Login there may; it is let have another once one ends or \
+                    "this server holds {limit} idle connections at this relay, as many as a \
+                     server holding no login there may; it is let have another once one ends or \
                      is put to use"
                 )
             };
@@ -460,7 +460,7 @@ async fn wait_v2(
                 channel
                     .send_v2(&refused_v2(
                         Refusal::Unexpected,
-                        "a waiting Server asks nothing on the connection it waits on",
+                        "a waiting server asks nothing on the connection it waits on",
                     ))
                     .await?;
             }
@@ -494,7 +494,7 @@ async fn join_v2(
             spoken?;
             drop(reserved);
             return channel
-                .refuse_v2(Refusal::Unexpected, "a Server waits for its join to be made")
+                .refuse_v2(Refusal::Unexpected, "a server waits for its join to be made")
                 .await;
         }
     };
@@ -513,7 +513,7 @@ async fn join_v2(
             };
             let refusal = match refusal {
                 Ok(Err(refusal)) => refusal,
-                Ok(Ok(_)) => not_waiting("the Server named did not take the join up"),
+                Ok(Ok(_)) => not_waiting("the server named did not take the join up"),
                 Err(error) => return unreadable_v2(channel, error).await,
             };
             return channel.send_v2(&refusal).await.map(|()| false);
@@ -522,7 +522,7 @@ async fn join_v2(
             drop(reserved);
             return channel
                 .send_v2(&not_waiting(
-                    "the Server named did not take the join up in time",
+                    "the server named did not take the join up in time",
                 ))
                 .await
                 .map(|()| false);
@@ -531,7 +531,7 @@ async fn join_v2(
     if serving.send_v2(&RelayMessage::Joined).await.is_err() {
         drop(reserved);
         return channel
-            .send_v2(&not_waiting("the Server named went as it took the join up"))
+            .send_v2(&not_waiting("the server named went as it took the join up"))
             .await
             .map(|()| false);
     }
@@ -562,7 +562,7 @@ fn ask_v2(
     let Some(room) = relay.connection_log.room() else {
         return Err(refused_v2(
             Refusal::Unavailable,
-            "this Relay cannot record another joined connection just now, so it joins none; ask \
+            "this relay cannot record another joined connection just now, so it joins none; ask \
              again later",
         ));
     };
@@ -571,10 +571,10 @@ fn ask_v2(
         .ask(server_fp.as_bytes(), caller_fp.as_bytes(), account)
         .map_err(|not_asked| match not_asked {
             NotAsked::NotWaiting => {
-                not_waiting("the Server named is not waiting to be reached at this Relay")
+                not_waiting("the server named is not waiting to be reached at this relay")
             }
             NotAsked::Busy => {
-                not_waiting("the Server named has as many joins asked of it as it may; ask again")
+                not_waiting("the server named has as many joins asked of it as it may; ask again")
             }
         })?;
     Ok((asking, Reserved { place, room }))
@@ -605,12 +605,12 @@ async fn one_account_v2(
         {
             None => Err(refused_v2(
                 Refusal::UnknownServer,
-                "this Relay knows no Server by the identity fingerprint named",
+                "this relay knows no server by the identity fingerprint named",
             )),
             Some(serving) if serving != joining => Err(refused_v2(
                 Refusal::DifferentAccounts,
-                "the Server named is logged in under another Account, and this Relay joins only \
-                 Servers logged in under the same one",
+                "the server named is logged in under another account, and this relay joins only \
+                 servers logged in under the same one",
             )),
             Some(account) => Ok(account),
         },
@@ -659,7 +659,7 @@ async fn log_in_v2(
         return channel
             .send_v2(&refused_v2(
                 Refusal::LoginUnavailable,
-                "this Relay has as many logins under way at once as it takes; log in again in a \
+                "this relay has as many logins under way at once as it takes; log in again in a \
                  minute",
             ))
             .await;
@@ -721,7 +721,7 @@ async fn log_in_v2(
             return channel
                 .send_v2(&refused_v2(
                     Refusal::LoginUnavailable,
-                    "the Relay could not tell just now whether it admits you; log in again later",
+                    "the relay could not tell just now whether it admits you; log in again later",
                 ))
                 .await;
         }
@@ -797,15 +797,15 @@ async fn attending_v2<T>(
         spoken = channel.receive_v2() => {
             spoken?;
             channel
-                .refuse_v2(Refusal::Unexpected, "a Server waits for its login to end")
+                .refuse_v2(Refusal::Unexpected, "a server waits for its login to end")
                 .await
         }
         () = place.given_up() => {
             channel
                 .refuse_v2(
                     Refusal::LoginUnavailable,
-                    "this login was given up for a later login this Server began, since a \
-                     Server logs in on one connection at a time",
+                    "this login was given up for a later login this server began, since a \
+                     server logs in on one connection at a time",
                 )
                 .await
         }
@@ -813,11 +813,11 @@ async fn attending_v2<T>(
 }
 
 async fn unreadable_v2<T>(channel: &mut Channel, error: anyhow::Error) -> Result<T, Ended> {
-    tracing::error!("the Relay's records could not be used: {error:#}");
+    tracing::error!("the relay's records could not be used: {error:#}");
     channel
         .refuse_v2(
             Refusal::LoginUnavailable,
-            "the Relay could not use its records; its operator can see why in its log",
+            "the relay could not use its records; its operator can see why in its log",
         )
         .await
 }
@@ -832,7 +832,7 @@ async fn cut_off_v2(channel: &mut Channel, why: Cut) -> Result<Option<Handover>,
     match why {
         Cut::Refused => {
             channel
-                .refuse_v2(Refusal::LoginNeeded, STOPPED_STANDING)
+                .refuse_v2(Refusal::LoginNeeded, STOPPED_STANDING_V2)
                 .await
         }
         Cut::Moved => Ok(None),
