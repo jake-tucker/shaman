@@ -219,10 +219,41 @@ impl AsideContextState {
         }
     }
 
-    fn cache_update_outcome(&mut self, session: &SessionReference, outcome: &BreakdownOutcome) {
+    fn sync_cached_outcome(&mut self) {
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        let outcome = cacheable_outcome(&self.outcome);
         if let Some((_, entry)) = self.cache.iter_mut().rev().find(|(key, _)| key == session) {
-            entry.outcome = cacheable_outcome(outcome);
+            entry.outcome = outcome;
         }
+    }
+
+    fn record_live(&mut self, telemetry: SessionTelemetry, is_subagent: bool) -> bool {
+        let mut changed = false;
+        let cached_telemetry = if telemetry.is_empty() {
+            changed |= self.clear_held();
+            None
+        } else {
+            self.held = Some(HeldContext {
+                telemetry: telemetry.clone(),
+                summary: self.outcome.summary().cloned(),
+                is_subagent,
+            });
+            Some(telemetry)
+        };
+        if let Some(route) = self.session.clone() {
+            let outcome = cacheable_outcome(&self.outcome);
+            self.cache_upsert(
+                route,
+                CachedSessionContext {
+                    telemetry: cached_telemetry,
+                    outcome,
+                    is_subagent,
+                },
+            );
+        }
+        changed
     }
 
     /// Poses a pre-loaded breakdown for debug/test scenes with no Server behind them.
@@ -246,11 +277,8 @@ impl AsideContextState {
         };
     }
 
-    fn reset_for_session(&mut self, session: Option<SessionReference>) {
-        if let Some(prev) = self.session.clone() {
-            let outcome = self.outcome.clone();
-            self.cache_update_outcome(&prev, &outcome);
-        }
+    fn switch_session(&mut self, session: Option<SessionReference>) {
+        self.sync_cached_outcome();
         self.session = session;
         self.detail_open = false;
         self.expanded_source = None;
@@ -321,18 +349,26 @@ impl AsideContextState {
         if let Some(held) = &mut self.held {
             held.summary = self.outcome.summary().cloned();
         }
-        if let Some(session) = self.session.clone() {
-            let outcome = self.outcome.clone();
-            self.cache_update_outcome(&session, &outcome);
-        }
+        self.sync_cached_outcome();
         true
     }
 }
 
 impl Window {
+    /// Whether the open route cannot show context telemetry because opening failed or its Remote
+    /// is unreachable (whether already hydrated or still waiting for the Remote to answer).
+    fn aside_context_blocked(&self) -> bool {
+        self.model.open().opening_error().is_some()
+            || self.model.open().waiting_for_remote().is_some()
+            || self.model.open_session_is_unreachable()
+    }
+
     /// Toggles the Aside Context section's inline Details breakdown, asking the Provider once
     /// when opened if no fresh breakdown is already cached or in flight.
     pub(crate) fn toggle_aside_context_details(&mut self) {
+        if self.model.open().snapshot().is_none() || self.aside_context_blocked() {
+            return;
+        }
         let _ = self.sync_aside_context();
         self.aside_state.context.detail_open = !self.aside_state.context.detail_open;
         if self.aside_state.context.detail_open {
@@ -353,7 +389,7 @@ impl Window {
         if !self.panes.aside.is_open() {
             return false;
         }
-        if self.model.open().opening_error().is_some() || self.model.open_session_is_unreachable() {
+        if self.aside_context_blocked() {
             return false;
         }
         let capabilities = self.model.open_session_capabilities();
@@ -381,10 +417,10 @@ impl Window {
         let mut changed = false;
         let open_route = self.model.open().route().cloned();
         if open_route != self.aside_state.context.session {
-            self.aside_state.context.reset_for_session(open_route);
+            self.aside_state.context.switch_session(open_route);
             changed = true;
         }
-        if self.model.open().opening_error().is_some() || self.model.open_session_is_unreachable() {
+        if self.aside_context_blocked() {
             changed |= self.aside_state.context.clear_held();
             return changed;
         }
@@ -428,29 +464,10 @@ impl Window {
         }
 
         let telemetry = SessionTelemetry::of(snapshot, self.session_clock.now());
-        let is_subagent = snapshot.session.is_subagent();
-        let cached_telemetry = if telemetry.is_empty() {
-            changed |= self.aside_state.context.clear_held();
-            None
-        } else {
-            self.aside_state.context.held = Some(HeldContext {
-                telemetry: telemetry.clone(),
-                summary: self.aside_state.context.outcome.summary().cloned(),
-                is_subagent,
-            });
-            Some(telemetry)
-        };
-        if let Some(route) = self.aside_state.context.session.clone() {
-            let outcome = cacheable_outcome(&self.aside_state.context.outcome);
-            self.aside_state.context.cache_upsert(
-                route,
-                CachedSessionContext {
-                    telemetry: cached_telemetry,
-                    outcome,
-                    is_subagent,
-                },
-            );
-        }
+        changed |= self
+            .aside_state
+            .context
+            .record_live(telemetry, snapshot.session.is_subagent());
 
         if !self.aside_context_wants_breakdown(snapshot) {
             return changed;
@@ -527,7 +544,7 @@ struct ResolvedContext<'a> {
 /// - `None` on the Landing, on opening error / unreachable remote, or once hydrated with no telemetry.
 fn resolved_context(window: &Window) -> Option<ResolvedContext<'_>> {
     let route = window.model.open().route()?;
-    if window.model.open().opening_error().is_some() || window.model.open_session_is_unreachable() {
+    if window.aside_context_blocked() {
         return None;
     }
     let state = &window.aside_state.context;

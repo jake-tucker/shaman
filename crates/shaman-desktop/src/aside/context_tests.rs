@@ -1131,6 +1131,12 @@ fn clearing_context_fill_drops_stale_breakdown_from_previous_model() {
     );
 }
 
+fn switch_to(rt: &mut Runtime<Window>, reference: &SessionReference) {
+    let reference = reference.clone();
+    rt.update(move |window, _| window.open_session(reference));
+    rt.frame(0.0);
+}
+
 #[test]
 fn switching_to_unvisited_session_holds_previous_context_and_position_while_loading() {
     let now = Rc::new(Cell::new(NOW));
@@ -1174,11 +1180,7 @@ fn switching_to_unvisited_session_holds_previous_context_and_position_while_load
     // Switch to an unvisited session without delivering its snapshot yet.
     let next_session = fixtures::session();
     let next_ref = SessionReference::new(Outlook::Local, next_session.id);
-    rt.update({
-        let next_ref = next_ref.clone();
-        move |window, _| window.open_session(next_ref)
-    });
-    rt.frame(0.0);
+    switch_to(&mut rt, &next_ref);
     rt.frame(1.0 / 60.0);
 
     assert!(
@@ -1200,7 +1202,12 @@ fn switching_to_unvisited_session_holds_previous_context_and_position_while_load
         "subagents section must not jump while switching sessions (before={subagents_y_before}, loading={subagents_y_loading})"
     );
 
-    // Once the new session hydrates, Context updates in place.
+    // Pressing Details while the next session is still loading must not arm expansion for it.
+    press(&mut rt, ASIDE_CONTEXT_TOGGLE_KEY);
+    rt.frame(0.0);
+    assert!(find(&rt, ASIDE_CONTEXT_DETAILS_KEY).is_none());
+
+    // Once the new session hydrates, Context updates in place and Details stays collapsed.
     let mut next_snap = fixtures::snapshot(&next_session, "Second session");
     next_snap.session.agent_selection = Some(selection("codex", "gpt-5.4"));
     next_snap.session.context_fill = Some(ContextFill {
@@ -1223,15 +1230,15 @@ fn switching_to_unvisited_session_holds_previous_context_and_position_while_load
 
     assert_eq!(text_of(&rt, ASIDE_CONTEXT_FILL_KEY), "60%");
     assert_eq!(text_of(&rt, ASIDE_CONTEXT_COST_KEY), "Cost\n$0.12");
+    assert!(
+        find(&rt, ASIDE_CONTEXT_DETAILS_KEY).is_none(),
+        "pressing Details while loading does not pop Details open once hydrated"
+    );
 
     // Switching to a session that hydrates with empty telemetry hides Context once it lands.
     let empty_session = fixtures::session();
     let empty_ref = SessionReference::new(Outlook::Local, empty_session.id);
-    rt.update({
-        let empty_ref = empty_ref.clone();
-        move |window, _| window.open_session(empty_ref)
-    });
-    rt.frame(0.0);
+    switch_to(&mut rt, &empty_ref);
     assert!(find(&rt, ASIDE_CONTEXT_KEY).is_some());
 
     let empty_snap = fixtures::snapshot(&empty_session, "Empty session");
@@ -1304,11 +1311,7 @@ fn switching_back_to_visited_session_restores_cached_telemetry_and_breakdown_imm
     // Visit session B and load its breakdown.
     let session_b = fixtures::session();
     let ref_b = SessionReference::new(Outlook::Local, session_b.id);
-    rt.update({
-        let ref_b = ref_b.clone();
-        move |window, _| window.open_session(ref_b)
-    });
-    rt.frame(0.0);
+    switch_to(&mut rt, &ref_b);
     let mut snap_b = fixtures::snapshot(&session_b, "Subagent B");
     snap_b.session.agent_selection = Some(selection("claude", "claude-sonnet-4-6"));
     snap_b.session.context_fill = Some(ContextFill {
@@ -1353,11 +1356,7 @@ fn switching_back_to_visited_session_restores_cached_telemetry_and_breakdown_imm
     let subagents_y_before = element(&rt, "aside-subagents").rect[1];
 
     // Switch back to A — before SessionAttached(A) arrives, A's cached telemetry & segmented bar appear immediately.
-    rt.update({
-        let ref_a = ref_a.clone();
-        move |window, _| window.open_session(ref_a)
-    });
-    rt.frame(0.0);
+    switch_to(&mut rt, &ref_a);
 
     assert!(find(&rt, ASIDE_CONTEXT_KEY).is_some());
     assert_eq!(
@@ -1435,11 +1434,7 @@ fn landing_and_attach_error_clear_held_context_while_band_pill_and_dividers_stay
 
     let next_session = fixtures::session();
     let next_ref = SessionReference::new(Outlook::Local, next_session.id);
-    rt.update({
-        let next_ref = next_ref.clone();
-        move |window, _| window.open_session(next_ref)
-    });
-    rt.frame(0.0);
+    switch_to(&mut rt, &next_ref);
     assert!(
         find(&rt, BAND_CONTEXT_PILL_KEY).is_some(),
         "band fallback pill stays mounted while the next session is loading"
@@ -1456,7 +1451,8 @@ fn landing_and_attach_error_clear_held_context_while_band_pill_and_dividers_stay
     settle(&mut rt);
     assert!(find(&rt, BAND_CONTEXT_PILL_KEY).is_none());
 
-    // Reopen Aside, hydrate a session with telemetry, then leave to Landing: context hides at once.
+    // Reopen Aside, hydrate a session with telemetry, then fail attaching to an unreachable Remote:
+    // waiting_for_remote clears held context immediately rather than keeping stale numbers on screen.
     rt.update(|w, _| w.panes.aside.set_open(true));
     let third = fixtures::session();
     let third_ref = SessionReference::new(Outlook::Local, third.id);
@@ -1465,10 +1461,37 @@ fn landing_and_attach_error_clear_held_context_while_band_pill_and_dividers_stay
         occupied_tokens: 40_000,
         capacity_tokens: Some(200_000),
     });
-    rt.update({
-        let third_ref = third_ref.clone();
-        move |window, _| window.open_session(third_ref)
-    });
+    switch_to(&mut rt, &third_ref);
+    hand(
+        &mut rt,
+        RuntimeEvent::SessionAttached {
+            reference: third_ref.clone(),
+            snapshot: Box::new(third_snap.clone()),
+        },
+    );
+    settle(&mut rt);
+    assert!(find(&rt, ASIDE_CONTEXT_KEY).is_some());
+
+    let remote_session = fixtures::session();
+    let remote_ref = SessionReference::new(Outlook::Remote("studio".to_owned()), remote_session.id);
+    switch_to(&mut rt, &remote_ref);
+    hand(
+        &mut rt,
+        RuntimeEvent::SessionAttachFailed {
+            reference: remote_ref,
+            failure: shaman_client_model::session::AttachFailure::remote_unreachable(
+                "studio did not answer",
+            ),
+        },
+    );
+    settle(&mut rt);
+    assert!(
+        find(&rt, ASIDE_CONTEXT_KEY).is_none(),
+        "waiting for an unreachable remote clears held context"
+    );
+
+    // Reopen a hydrated session and leave to Landing: context hides at once.
+    switch_to(&mut rt, &third_ref);
     hand(
         &mut rt,
         RuntimeEvent::SessionAttached {
