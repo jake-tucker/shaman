@@ -6,6 +6,7 @@
 //! client flow behind internal interfaces.
 
 use std::{
+    fmt,
     net::SocketAddr,
     sync::{Arc, RwLock},
 };
@@ -13,7 +14,7 @@ use std::{
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use http::{Method, Request, StatusCode, header};
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::client::conn::http2;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls::pki_types::ServerName;
@@ -26,10 +27,13 @@ use tokio::net::TcpStream;
 use tokio_rustls::{TlsConnector, client::TlsStream};
 use uuid::Uuid;
 
-use super::tls::{AuthenticatedServerConnection, PqClientTls, pq_client_config};
+use super::tls::{
+    AuthenticatedServerConnection, ConnectionAuthError, PeerAuthFailure, PqClientTls,
+    pq_client_config,
+};
 use crate::{
-    EnrollmentPhase, EnrollmentResponse, MULTIPLEXED, PAIRING_WITHDRAWAL_PATH, PairingFailure,
-    PairingHealth, PairingProtocol, SERVING_IDENTITY_NAME,
+    EnrollmentPhase, EnrollmentResponse, MULTIPLEXED, PAIRING_ANSWER_BUDGET,
+    PAIRING_WITHDRAWAL_PATH, PairingFailure, PairingHealth, PairingProtocol, SERVING_IDENTITY_NAME,
     invite_v2::{InviteToken, InviteV2},
     small_answer,
 };
@@ -177,6 +181,51 @@ pub struct PqRedemptionOutcome {
     pub server_identity: CanonicalIdentity,
 }
 
+/// Structured failure from opening a fresh direct PQ mTLS 1.3 connection or
+/// exchanging an HTTP/2 request over it.
+///
+/// Preserves [`PeerAuthFailure`] recorded by [`super::tls::PqPinnedServerVerifier`]
+/// instead of collapsing handshake rejections into an undifferentiated
+/// transport error (ADR-0115).
+#[derive(Debug)]
+pub enum PqDialError {
+    /// Server identity leaf, pin, eligibility, or cryptographic proof failed.
+    Auth {
+        failure: PeerAuthFailure,
+        source: anyhow::Error,
+    },
+    /// TCP, TLS transport, HTTP/2 framing, or response body budget error.
+    Transport(anyhow::Error),
+}
+
+impl PqDialError {
+    /// Returns the structured peer authentication failure when the connection
+    /// was rejected during peer authentication.
+    pub fn auth_failure(&self) -> Option<&PeerAuthFailure> {
+        match self {
+            Self::Auth { failure, .. } => Some(failure),
+            Self::Transport(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for PqDialError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auth { failure, .. } => write!(f, "peer authentication failed: {failure}"),
+            Self::Transport(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for PqDialError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Auth { source, .. } | Self::Transport(source) => Some(source.as_ref()),
+        }
+    }
+}
+
 /// Opens a fresh direct TCP + PQ mTLS 1.3 connection pinning `expected_pin`,
 /// verifying all post-handshake invariants before returning the stream and
 /// typed [`AuthenticatedServerConnection`].
@@ -185,30 +234,60 @@ pub async fn dial_direct_pq_tls(
     expected_pin: Fingerprint,
     signer: &IdentitySigner,
     enrollment_token: Option<&InviteToken>,
-) -> Result<(
-    TlsStream<TcpStream>,
-    AuthenticatedServerConnection,
-    PqClientTls,
-)> {
+) -> std::result::Result<
+    (
+        TlsStream<TcpStream>,
+        AuthenticatedServerConnection,
+        PqClientTls,
+    ),
+    PqDialError,
+> {
     let client_tls = pq_client_config(
         expected_pin,
         signer,
         enrollment_token,
         vec![MULTIPLEXED.to_vec()],
-    )?;
+    )
+    .map_err(PqDialError::Transport)?;
     let tcp = TcpStream::connect(addr)
         .await
-        .with_context(|| format!("connect TCP to {addr}"))?;
+        .with_context(|| format!("connect TCP to {addr}"))
+        .map_err(PqDialError::Transport)?;
     let server_name = ServerName::try_from(SERVING_IDENTITY_NAME)
         .expect("SERVING_IDENTITY_NAME is a valid TLS server name");
     let connector = TlsConnector::from(client_tls.config.clone());
-    let stream = connector
-        .connect(server_name, tcp)
-        .await
-        .context("PQ mTLS 1.3 handshake failed")?;
+    let stream = match connector.connect(server_name, tcp).await {
+        Ok(stream) => stream,
+        Err(err) => {
+            let source = anyhow::Error::new(err).context("PQ mTLS 1.3 handshake failed");
+            return Err(match client_tls.verifier.last_failure() {
+                Some(failure) => PqDialError::Auth { failure, source },
+                None => PqDialError::Transport(source),
+            });
+        }
+    };
     let authenticated =
         AuthenticatedServerConnection::from_client_connection(stream.get_ref().1, &expected_pin)
-            .context("verify post-handshake PQ server connection invariants")?;
+            .map_err(|err| {
+                let auth = client_tls.verifier.last_failure().or(match &err {
+                    ConnectionAuthError::InvalidPeerLeaf(leaf_err) => {
+                        Some(PeerAuthFailure::from(*leaf_err))
+                    }
+                    ConnectionAuthError::WrongServerPin { expected, actual } => {
+                        Some(PeerAuthFailure::WrongPin {
+                            expected: *expected,
+                            actual: *actual,
+                        })
+                    }
+                    _ => None,
+                });
+                let source = anyhow::Error::new(err)
+                    .context("verify post-handshake PQ server connection invariants");
+                match auth {
+                    Some(failure) => PqDialError::Auth { failure, source },
+                    None => PqDialError::Transport(source),
+                }
+            })?;
     Ok((stream, authenticated, client_tls))
 }
 
@@ -222,14 +301,15 @@ pub struct PqDirectTarget<'a> {
 }
 
 /// Sends a single HTTP/2 request over a brand-new direct PQ mTLS 1.3
-/// connection, then closes the connection.
+/// connection, bounding the response body to [`PAIRING_ANSWER_BUDGET`] before
+/// buffering, then closes the connection.
 pub async fn send_fresh_direct_request(
     target: PqDirectTarget<'_>,
     protocol: PairingProtocol,
     method: Method,
     path: &str,
     body: Bytes,
-) -> Result<PqHttpOutcome> {
+) -> std::result::Result<PqHttpOutcome, PqDialError> {
     let (stream, server, _tls) = dial_direct_pq_tls(
         target.addr,
         target.expected_pin,
@@ -239,7 +319,8 @@ pub async fn send_fresh_direct_request(
     .await?;
     let (mut sender, connection) = http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
         .await
-        .context("HTTP/2 handshake over PQ mTLS")?;
+        .context("HTTP/2 handshake over PQ mTLS")
+        .map_err(PqDialError::Transport)?;
     let driver = tokio::spawn(async move {
         let _ = connection.await;
     });
@@ -254,17 +335,23 @@ pub async fn send_fresh_direct_request(
     }
     let request = builder
         .body(Full::new(body))
-        .context("build PQ pairing HTTP/2 request")?;
+        .context("build PQ pairing HTTP/2 request")
+        .map_err(PqDialError::Transport)?;
     let response = sender
         .send_request(request)
         .await
-        .context("send PQ pairing HTTP/2 request")?;
+        .context("send PQ pairing HTTP/2 request")
+        .map_err(PqDialError::Transport)?;
     let status = response.status();
-    let collected = response
-        .into_body()
+    let collected = Limited::new(response.into_body(), PAIRING_ANSWER_BUDGET)
         .collect()
         .await
-        .context("read PQ pairing HTTP/2 response body")?
+        .map_err(|err| {
+            driver.abort();
+            PqDialError::Transport(anyhow::anyhow!(
+                "read PQ pairing HTTP/2 response body within {PAIRING_ANSWER_BUDGET}-byte budget: {err}"
+            ))
+        })?
         .to_bytes();
     driver.abort();
     Ok(PqHttpOutcome {
@@ -337,11 +424,14 @@ pub async fn dial_health_direct(
     expected_pin: Fingerprint,
     signer: &IdentitySigner,
     protocol: PairingProtocol,
-) -> Result<(
-    StatusCode,
-    Option<PairingHealth>,
-    AuthenticatedServerConnection,
-)> {
+) -> std::result::Result<
+    (
+        StatusCode,
+        Option<PairingHealth>,
+        AuthenticatedServerConnection,
+    ),
+    PqDialError,
+> {
     let outcome = send_fresh_direct_request(
         PqDirectTarget {
             addr,
@@ -370,7 +460,7 @@ pub async fn dial_withdrawal_direct(
     expected_pin: Fingerprint,
     signer: &IdentitySigner,
     protocol: PairingProtocol,
-) -> Result<(StatusCode, AuthenticatedServerConnection)> {
+) -> std::result::Result<(StatusCode, AuthenticatedServerConnection), PqDialError> {
     let outcome = send_fresh_direct_request(
         PqDirectTarget {
             addr,
@@ -408,11 +498,33 @@ async fn send_enrollment_phase_direct(
         body,
     )
     .await
-    .map_err(|_| {
-        PairingFailure::new(
+    .map_err(|err| match err {
+        PqDialError::Auth { failure, .. } => match failure {
+            PeerAuthFailure::Unsupported(_) => PairingFailure::new(
+                SessionErrorCode::PairingPeerBehind,
+                "Update Shaman on this machine to recognise this identity.",
+            ),
+            PeerAuthFailure::WrongPin { .. } => PairingFailure::new(
+                SessionErrorCode::PairingAuthenticationFailed,
+                "Serving server identity pin did not match the invite",
+            ),
+            PeerAuthFailure::FailedProof(_) => PairingFailure::new(
+                SessionErrorCode::PairingAuthenticationFailed,
+                "Serving server identity proof failed",
+            ),
+            PeerAuthFailure::Damaged(_) => PairingFailure::new(
+                SessionErrorCode::PairingAuthenticationFailed,
+                "Serving server presented a damaged identity leaf",
+            ),
+            PeerAuthFailure::NotEligible => PairingFailure::new(
+                SessionErrorCode::PairingAuthenticationFailed,
+                "Peer identity is not eligible for enrolment",
+            ),
+        },
+        PqDialError::Transport(_) => PairingFailure::new(
             SessionErrorCode::PairingConnectionFailed,
-            "could not complete PQ enrolment request",
-        )
+            "Could not complete post-quantum enrolment request",
+        ),
     })?;
 
     if outcome.status.is_success() {
@@ -425,7 +537,7 @@ async fn send_enrollment_phase_direct(
             .ok_or_else(|| {
                 PairingFailure::new(
                     SessionErrorCode::PairingConnectionFailed,
-                    "Serving Server returned an invalid enrollment response",
+                    "Serving server returned an invalid enrollment response",
                 )
             })?;
         Ok((enrolled, outcome.server))
@@ -439,7 +551,7 @@ async fn send_enrollment_phase_direct(
             Some(err) => PairingFailure::said_by_the_other(err.code, err.message),
             None => PairingFailure::said_by_the_other(
                 SessionErrorCode::PairingConnectionFailed,
-                format!("Serving Server refused enrollment with HTTP {status}"),
+                format!("Serving server refused enrollment with HTTP {status}"),
             ),
         };
         Err(failure)

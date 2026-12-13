@@ -12,15 +12,15 @@ pub mod tls;
 mod tests;
 
 pub use enrolment::{
-    ENROLL_PATH, EnrollmentRequestV2, PqDirectTarget, PqHttpOutcome, PqRedemptionOutcome,
-    PqRemoteStore, PqStoredRemote, dial_direct_pq_tls, dial_enroll_commit_direct,
-    dial_enroll_prepare_direct, dial_health_direct, dial_withdrawal_direct,
-    redeem_invite_v2_direct, send_fresh_direct_request,
+    ENROLL_PATH, EnrollmentRequestV2, PqDialError, PqDirectTarget, PqHttpOutcome,
+    PqRedemptionOutcome, PqRemoteStore, PqStoredRemote, dial_direct_pq_tls,
+    dial_enroll_commit_direct, dial_enroll_prepare_direct, dial_health_direct,
+    dial_withdrawal_direct, redeem_invite_v2_direct, send_fresh_direct_request,
 };
 pub use leaf::{
-    ID_ALG_UNSIGNED_OID_STR, LeafError, LeafRole, MAX_UNSIGNED_LEAF_DER_LEN, ParsedUnsignedLeaf,
-    SHAMAN_IDENTITY_EXT_OID_BYTES, SHAMAN_IDENTITY_EXT_OID_STR, build_client_leaf,
-    build_server_leaf, parse_unsigned_leaf,
+    ID_ALG_UNSIGNED_OID_STR, ID_RDNA_UNSIGNED_OID_STR, LeafError, LeafRole,
+    MAX_UNSIGNED_LEAF_DER_LEN, ParsedUnsignedLeaf, SHAMAN_IDENTITY_EXT_OID_BYTES,
+    SHAMAN_IDENTITY_EXT_OID_STR, build_client_leaf, build_server_leaf, parse_unsigned_leaf,
 };
 pub use tls::{
     AuthenticatedPeerConnection, AuthenticatedServerConnection, ClientEligibility,
