@@ -1270,6 +1270,9 @@ fn refused(refusal: Refusal, message: impl Into<String>) -> RelayMessage {
     }
 }
 
+pub(crate) const STOPPED_STANDING_V2: &str =
+    "this server's login at this relay no longer stands; log in to it again";
+
 pub(crate) fn refused_v2(
     refusal: Refusal,
     message: impl Into<String>,
@@ -1281,21 +1284,27 @@ pub(crate) fn refused_v2(
 }
 
 pub(crate) fn login_refused_v2(refusal: LoginRefusal) -> protocol::v2::RelayMessage {
-    match login_refused(refusal) {
-        RelayMessage::Refused { refusal, message } => {
-            protocol::v2::RelayMessage::Refused { refusal, message }
+    match refusal {
+        LoginRefusal::Denied => refused_v2(Refusal::LoginDenied, "the login was refused"),
+        LoginRefusal::Expired => refused_v2(
+            Refusal::LoginExpired,
+            "nobody finished the login before it expired",
+        ),
+        LoginRefusal::Unavailable(reason) => {
+            tracing::warn!("a login could not be made through the identity provider: {reason}");
+            refused_v2(
+                Refusal::LoginUnavailable,
+                format!("the relay cannot log anyone in just now: {reason}"),
+            )
         }
-        _ => unreachable!(),
     }
 }
 
 pub(crate) fn login_needed_v2() -> protocol::v2::RelayMessage {
-    match login_needed() {
-        RelayMessage::Refused { refusal, message } => {
-            protocol::v2::RelayMessage::Refused { refusal, message }
-        }
-        _ => unreachable!(),
-    }
+    refused_v2(
+        Refusal::LoginNeeded,
+        "this server holds no login at this relay that stands; log in to it",
+    )
 }
 
 pub(crate) fn logins_capped_v2(
@@ -1303,29 +1312,60 @@ pub(crate) fn logins_capped_v2(
     username: &str,
     cap: NonZeroU32,
 ) -> protocol::v2::RelayMessage {
-    match logins_capped(provider, username, cap) {
-        RelayMessage::Refused { refusal, message } => {
-            protocol::v2::RelayMessage::Refused { refusal, message }
-        }
-        _ => unreachable!(),
-    }
+    refused_v2(
+        Refusal::CapReached {
+            cap: Cap::Logins,
+            limit: u64::from(cap.get()),
+        },
+        format!(
+            "this relay allows {cap} logins under each account, and {username} ({provider}) \
+             holds them all; a server of theirs must forget its login, or this relay's \
+             operator remove one or raise the cap, before another logs in"
+        ),
+    )
 }
 
 pub(crate) fn joins_capped_v2(cap: NonZeroU32) -> protocol::v2::RelayMessage {
-    match joins_capped(cap) {
-        RelayMessage::Refused { refusal, message } => {
-            protocol::v2::RelayMessage::Refused { refusal, message }
-        }
-        _ => unreachable!(),
-    }
+    refused_v2(
+        Refusal::CapReached {
+            cap: Cap::JoinedConnections,
+            limit: u64::from(cap.get()),
+        },
+        format!(
+            "this relay joins up to {cap} connections at once for each account, and this \
+             server's has that many; ask again once one ends, or ask this relay's operator to \
+             raise the cap"
+        ),
+    )
 }
 
 pub(crate) fn not_admitted_v2(provider: &str, username: &str) -> protocol::v2::RelayMessage {
-    match not_admitted(provider, username) {
-        RelayMessage::Refused { refusal, message } => {
-            protocol::v2::RelayMessage::Refused { refusal, message }
-        }
-        _ => unreachable!(),
+    refused_v2(
+        Refusal::NotAdmitted,
+        format!(
+            "this relay's rules do not admit {username} ({provider}); only its operator can \
+             change that"
+        ),
+    )
+}
+
+pub(crate) fn mismatch_v2(offered: &[Version], spoken: &[Version], behind: Side) -> String {
+    let named = |versions: &[Version]| {
+        versions
+            .iter()
+            .max()
+            .map_or_else(|| "none".to_owned(), Version::to_string)
+    };
+    let (offered, spoken) = (named(offered), named(spoken));
+    match behind {
+        Side::Server => format!(
+            "this relay speaks relay protocol {spoken} and the server {offered}: the server is \
+             behind, so upgrade Shaman on it"
+        ),
+        Side::Relay => format!(
+            "this relay speaks relay protocol {spoken} and the server {offered}: the relay is \
+             behind, so its operator must upgrade it"
+        ),
     }
 }
 

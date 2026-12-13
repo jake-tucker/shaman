@@ -368,7 +368,7 @@ async fn altered_hints_changed_declaration_mutated_fields_replay_legacy_and_prot
         ));
     }
 
-    // 3. Each changed signed field (wrong relay address, wrong nonce, wrong identity) fails.
+    // 3. Each changed signed field (wrong relay address, mutated version field, corrupted hybrid halves) fails.
     {
         let mut ws = connect_ws(addr, Some(&hw87.fingerprint().to_hex())).await;
         send_v2(
@@ -399,6 +399,94 @@ async fn altered_hints_changed_declaration_mutated_fields_replay_legacy_and_prot
                 ..
             }
         ));
+
+        // Signed over a transcript with mutated protocol version ("unstable-1")
+        let mut ws = connect_ws(addr, Some(&hw87.fingerprint().to_hex())).await;
+        send_v2(
+            &mut ws,
+            &ServerMessage::Hello {
+                versions: v2::SPOKEN.to_vec(),
+                identity: Bytes(hw87.identity().as_bytes().to_vec()),
+            },
+        )
+        .await;
+        let RelayMessage::Challenge {
+            nonce,
+            relay: challenged_relay,
+            ..
+        } = recv_v2(&mut ws).await
+        else {
+            panic!("expected Challenge");
+        };
+        let mut bad_ver_transcript = Vec::new();
+        bad_ver_transcript.extend_from_slice(v2::PROOF_CONTEXT);
+        for part in [
+            b"unstable-1".as_slice(),
+            challenged_relay.as_bytes(),
+            nonce.0.as_slice(),
+            hw87.identity().as_bytes(),
+        ] {
+            bad_ver_transcript.extend_from_slice(&u32::try_from(part.len()).unwrap().to_be_bytes());
+            bad_ver_transcript.extend_from_slice(part);
+        }
+        let bad_ver_sig = hw87.sign(&bad_ver_transcript).unwrap();
+        send_v2(
+            &mut ws,
+            &ServerMessage::Proof {
+                signature: Bytes(bad_ver_sig),
+            },
+        )
+        .await;
+        assert!(matches!(
+            recv_v2(&mut ws).await,
+            RelayMessage::Refused {
+                refusal: Refusal::WrongProof,
+                ..
+            }
+        ));
+
+        // Corrupting either half (ML-DSA-65 or P-256) of a hybrid proof fails on the live relay.
+        let hybrid = fresh_signer(IdentityKind::HybridMlDsa65EcdsaP256Sha512);
+        for corrupt_p256 in [false, true] {
+            let mut ws = connect_ws(addr, Some(&hybrid.fingerprint().to_hex())).await;
+            send_v2(
+                &mut ws,
+                &ServerMessage::Hello {
+                    versions: v2::SPOKEN.to_vec(),
+                    identity: Bytes(hybrid.identity().as_bytes().to_vec()),
+                },
+            )
+            .await;
+            let RelayMessage::Challenge {
+                version,
+                nonce,
+                relay: challenged_relay,
+            } = recv_v2(&mut ws).await
+            else {
+                panic!("expected Challenge");
+            };
+            let mut sig = v2::sign_proof(&hybrid, version, &challenged_relay, &nonce.0).unwrap();
+            if corrupt_p256 {
+                let last = sig.len() - 1;
+                sig[last] ^= 0x01;
+            } else {
+                sig[0] ^= 0x01;
+            }
+            send_v2(
+                &mut ws,
+                &ServerMessage::Proof {
+                    signature: Bytes(sig),
+                },
+            )
+            .await;
+            assert!(matches!(
+                recv_v2(&mut ws).await,
+                RelayMessage::Refused {
+                    refusal: Refusal::WrongProof,
+                    ..
+                }
+            ));
+        }
     }
 
     // 4. Replay across connections fails because every connection issues a fresh 32-byte nonce.

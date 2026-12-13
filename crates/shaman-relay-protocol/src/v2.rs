@@ -588,7 +588,80 @@ mod tests {
                     VerifyError::SignatureVerificationFailed
                 ))
             ));
+
+            // Signature made over a transcript with mutated version ("unstable-1" instead of "unstable-2")
+            let mut mutated_version_transcript = Vec::new();
+            mutated_version_transcript.extend_from_slice(PROOF_CONTEXT);
+            for part in [
+                b"unstable-1".as_slice(),
+                RELAY.as_bytes(),
+                &NONCE,
+                signer.identity().as_bytes(),
+            ] {
+                mutated_version_transcript
+                    .extend_from_slice(&u32::try_from(part.len()).unwrap().to_be_bytes());
+                mutated_version_transcript.extend_from_slice(part);
+            }
+            let mutated_version_sig = signer
+                .sign(&mutated_version_transcript)
+                .expect("sign mutated-version transcript");
+            assert!(matches!(
+                verify_proof(
+                    VERSION,
+                    RELAY,
+                    signer.identity().as_bytes(),
+                    &NONCE,
+                    &mutated_version_sig
+                ),
+                Err(ProofError::WrongProof(
+                    VerifyError::SignatureVerificationFailed
+                ))
+            ));
         }
+    }
+
+    #[test]
+    fn corrupting_either_half_of_hybrid_relay_proof_invalidates_verification() {
+        let hybrid = all_deterministic_signers([0x9a; 32])
+            .into_iter()
+            .find(|s| s.identity().kind() == IdentityKind::HybridMlDsa65EcdsaP256Sha512)
+            .unwrap();
+        let valid_sig = sign_proof(&hybrid, VERSION, RELAY, &NONCE).expect("sign hybrid");
+
+        // 1. Corrupt the ML-DSA-65 half while keeping the P-256 ECDSA half intact.
+        let mut bad_mldsa = valid_sig.clone();
+        bad_mldsa[0] ^= 0x01;
+        assert!(matches!(
+            verify_proof(
+                VERSION,
+                RELAY,
+                hybrid.identity().as_bytes(),
+                &NONCE,
+                &bad_mldsa
+            ),
+            Err(ProofError::WrongProof(
+                VerifyError::SignatureVerificationFailed
+            ))
+        ));
+
+        // 2. Corrupt the P-256 ECDSA half while keeping the ML-DSA-65 half intact
+        //    (flip a bit in the final byte of the DER s-integer so DER stays structurally valid).
+        let mut bad_p256 = valid_sig.clone();
+        let last = bad_p256.len() - 1;
+        assert!(last >= ML_DSA_65_SIGNATURE_LEN + 8);
+        bad_p256[last] ^= 0x01;
+        assert!(matches!(
+            verify_proof(
+                VERSION,
+                RELAY,
+                hybrid.identity().as_bytes(),
+                &NONCE,
+                &bad_p256
+            ),
+            Err(ProofError::WrongProof(
+                VerifyError::SignatureVerificationFailed | VerifyError::MalformedSignature
+            ))
+        ));
     }
 
     #[test]

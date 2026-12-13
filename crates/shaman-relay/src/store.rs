@@ -881,12 +881,13 @@ impl Store {
         .await
     }
 
-    /// Idempotently removes legacy pre-`unstable-2` logins and removal records
-    /// from the database — freeing account login capacity even for absent
-    /// machines — while preserving accounts, identity-provider associations
-    /// (`identities`), admission name pins (`named_users`,
-    /// `named_organizations`), and any valid `unstable-2` logins and removal
-    /// records (ADR-0117, Spec #1130).
+    /// Idempotently removes positively identified legacy pre-`unstable-2`
+    /// logins and removal records from the database — freeing account login
+    /// capacity even for absent machines — while preserving accounts,
+    /// identity-provider associations (`identities`), admission name pins
+    /// (`named_users`, `named_organizations`), current `unstable-2` records,
+    /// and any unknown-format, unknown-strategy, or damaged records (ADR-0117,
+    /// Spec #1130).
     pub async fn purge_legacy_logins(&self) -> Result<LegacyPurgeReport> {
         self.run(|connection| {
             connection
@@ -896,10 +897,9 @@ impl Store {
                         .load::<(Vec<u8>, String)>(connection)?;
                     let mut logins_removed = 0usize;
                     for (server_key, fingerprint) in login_rows {
-                        let is_current = shaman_relay_protocol::v2::decode_identity(&server_key)
-                            .ok()
-                            .is_some_and(|id| id.fingerprint().to_hex() == fingerprint);
-                        if !is_current {
+                        let is_legacy = shaman_relay_protocol::supports_key(&server_key)
+                            && shaman_relay_protocol::fingerprint(&server_key) == fingerprint;
+                        if is_legacy {
                             logins_removed += diesel::delete(logins::table.find(&server_key))
                                 .execute(connection)?;
                         }
@@ -910,9 +910,8 @@ impl Store {
                         .load::<(i64, Vec<u8>)>(connection)?;
                     let mut removal_records_removed = 0usize;
                     for (id, server_key) in removed_rows {
-                        let is_current =
-                            shaman_relay_protocol::v2::decode_identity(&server_key).is_ok();
-                        if !is_current {
+                        let is_legacy = shaman_relay_protocol::supports_key(&server_key);
+                        if is_legacy {
                             removal_records_removed +=
                                 diesel::delete(removed_logins::table.find(id))
                                     .execute(connection)?;
@@ -2051,5 +2050,108 @@ mod tests {
         let pending_removals = store.removed_after(0, 10).await.unwrap();
         assert_eq!(pending_removals.len(), 1);
         assert_eq!(pending_removals[0].1, current_removed.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn purging_legacy_logins_preserves_unknown_format_unknown_strategy_and_damaged_v1_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("relay.db")).unwrap();
+
+        let legacy_p256 = rcgen::PublicKeyData::subject_public_key_info(
+            &rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap(),
+        );
+        let rec = store
+            .record(
+                "github",
+                identity("42", "octocat"),
+                &legacy_p256,
+                "legacy-p256".to_owned(),
+                UNIX_EPOCH + Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+
+        // Future format (0x02), unknown strategy (0x01 0x04), and damaged current (0x01 0x03 truncated).
+        let future_format_key = vec![0x02, 0x01, 0x30, 0x05, 0x01, 0x02, 0x03];
+        let unknown_strategy_key = vec![0x01, 0x04, 0x30, 0x05, 0x04, 0x05, 0x06];
+        let damaged_current_key = vec![0x01, 0x03, 0xde, 0xad, 0xbe, 0xef];
+
+        let legacy_removed_key = rcgen::PublicKeyData::subject_public_key_info(
+            &rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap(),
+        );
+        let account_id = rec.id;
+        let ff_clone = future_format_key.clone();
+        let us_clone = unknown_strategy_key.clone();
+        let dc_clone = damaged_current_key.clone();
+        let lr_clone = legacy_removed_key.clone();
+        store
+            .run(move |connection| {
+                for (key, fp, host) in [
+                    (&ff_clone, "a".repeat(64), "future-format"),
+                    (&us_clone, "b".repeat(64), "unknown-strategy"),
+                    (&dc_clone, "c".repeat(64), "damaged-current"),
+                ] {
+                    diesel::insert_into(logins::table)
+                        .values((
+                            logins::server_key.eq(key),
+                            logins::fingerprint.eq(&fp),
+                            logins::account_id.eq(account_id),
+                            logins::hostname.eq(host),
+                            logins::formed_at.eq(20i64),
+                        ))
+                        .execute(connection)?;
+                }
+                for key in [&lr_clone, &ff_clone, &us_clone, &dc_clone] {
+                    diesel::insert_into(removed_logins::table)
+                        .values((
+                            removed_logins::server_key.eq(key),
+                            removed_logins::removed_at.eq(30i64),
+                        ))
+                        .execute(connection)?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let report = store.purge_legacy_logins().await.unwrap();
+        assert_eq!(
+            report,
+            LegacyPurgeReport {
+                logins_removed: 1,
+                removal_records_removed: 1,
+            },
+            "only positively identified legacy unstable-1 rows are removed"
+        );
+
+        // Second run is idempotent.
+        assert_eq!(
+            store.purge_legacy_logins().await.unwrap(),
+            LegacyPurgeReport::default()
+        );
+
+        let surviving_logins: Vec<String> = store
+            .logins()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|l| l.hostname)
+            .collect();
+        assert_eq!(
+            surviving_logins,
+            vec!["future-format", "unknown-strategy", "damaged-current"]
+        );
+
+        let surviving_removals: Vec<Vec<u8>> = store
+            .removed_after(0, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(_, key)| key)
+            .collect();
+        assert_eq!(
+            surviving_removals,
+            vec![future_format_key, unknown_strategy_key, damaged_current_key]
+        );
     }
 }

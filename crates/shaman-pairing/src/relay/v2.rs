@@ -25,6 +25,7 @@ use std::{
 use futures_util::{SinkExt, StreamExt};
 use http::StatusCode;
 use reqwest::header;
+#[cfg(any(test, feature = "test-support"))]
 use rustls::pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
 use shaman_relay_protocol::{
@@ -88,14 +89,17 @@ impl<X> StoredRelayV2<X> {
     }
 }
 
-/// Opens `unstable-2` WebSocket connections to Relays over PQ-only outer HTTPS
+/// Opens `unstable-2` WebSocket connections to relays over PQ-only outer HTTPS
 /// (TLS 1.3 + `X25519MLKEM768` alone, normal public WebPKI) or loopback HTTP.
 #[derive(Clone, Default)]
 pub struct PqDialer {
     proxied: Arc<OnceLock<reqwest::Client>>,
     direct: Arc<OnceLock<reqwest::Client>>,
+    #[cfg(any(test, feature = "test-support"))]
     extra_roots: Arc<Vec<CertificateDer<'static>>>,
+    #[cfg(any(test, feature = "test-support"))]
     proxy_override: Option<reqwest::Proxy>,
+    #[cfg(any(test, feature = "test-support"))]
     resolve_override: Option<(String, std::net::SocketAddr)>,
 }
 
@@ -116,14 +120,15 @@ pub enum JoinFailureV2 {
 }
 
 impl PqDialer {
-    /// Creates a production PQ Relay dialler using the OS trust store and
+    /// Creates a production PQ relay dialler using the OS trust store and
     /// system proxy settings.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Configures extra trusted root CAs (for tests without modifying the OS
-    /// trust store).
+    /// Configures extra trusted root CAs for tests without modifying the OS
+    /// trust store.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_extra_roots(mut self, roots: Vec<CertificateDer<'static>>) -> Self {
         self.extra_roots = Arc::new(roots);
         self.proxied = Arc::new(OnceLock::new());
@@ -131,15 +136,17 @@ impl PqDialer {
         self
     }
 
-    /// Configures an explicit HTTP proxy (for testing proxy behavior without
-    /// classical downgrade).
+    /// Configures an explicit HTTP proxy for testing proxy behavior without
+    /// classical downgrade.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_proxy(mut self, proxy: reqwest::Proxy) -> Self {
         self.proxy_override = Some(proxy);
         self.proxied = Arc::new(OnceLock::new());
         self
     }
 
-    /// Overrides DNS resolution for `domain` to `addr` (for local HTTPS tests).
+    /// Overrides DNS resolution for `domain` to `addr` for local HTTPS tests.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_resolve(mut self, domain: impl Into<String>, addr: std::net::SocketAddr) -> Self {
         self.resolve_override = Some((domain.into(), addr));
         self.proxied = Arc::new(OnceLock::new());
@@ -147,10 +154,20 @@ impl PqDialer {
         self
     }
 
+    #[cfg(not(any(test, feature = "test-support")))]
+    fn http(&self, address: &str) -> &reqwest::Client {
+        if relay_protocol::on_loopback(address) {
+            self.direct.get_or_init(|| pq_relay_http_client(false))
+        } else {
+            self.proxied.get_or_init(|| pq_relay_http_client(true))
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     fn http(&self, address: &str) -> &reqwest::Client {
         if relay_protocol::on_loopback(address) && self.proxy_override.is_none() {
             self.direct.get_or_init(|| {
-                pq_relay_http_client(
+                pq_relay_http_client_with_overrides(
                     false,
                     &self.extra_roots,
                     None,
@@ -159,7 +176,7 @@ impl PqDialer {
             })
         } else {
             self.proxied.get_or_init(|| {
-                pq_relay_http_client(
+                pq_relay_http_client_with_overrides(
                     true,
                     &self.extra_roots,
                     self.proxy_override.as_ref(),
@@ -187,9 +204,9 @@ impl PqDialer {
                 undiallable(address)
             )));
         }
-        let unanswered = || DialFailure::Unreachable("the Relay did not answer in time".to_owned());
+        let unanswered = || DialFailure::Unreachable("the relay did not answer in time".to_owned());
         let unusable =
-            || DialFailure::Refused("the Server could not use its identity key".to_owned());
+            || DialFailure::Refused("the server could not use its identity key".to_owned());
 
         let fingerprint = signer.fingerprint();
         let canonical_identity = signer.identity().as_bytes().to_vec();
@@ -226,17 +243,17 @@ impl PqDialer {
                         message: mismatch_v2(&[version], behind),
                     });
                 }
-                if relay_protocol::canonical_address(&relay).as_deref() != Some(address) {
+                if relay != address {
                     let relay = shown(&relay, intake::MAX_REASON_CHARS);
                     return Err(DialFailure::Refused(format!(
-                        "the Relay at {address} names itself {relay}, so this Server proves \
-                         nothing to it; add the Relay by the address it names"
+                        "the relay at {address} names itself {relay}, so this server proves \
+                         nothing to it; add the relay by the address it names"
                     )));
                 }
                 if nonce.0.len() != NONCE_LEN {
                     return Err(DialFailure::Refused(format!(
-                        "the Relay sent a challenge nonce of {} bytes rather than {NONCE_LEN}, so \
-                         this Server proves nothing to it",
+                        "the relay sent a challenge nonce of {} bytes rather than {NONCE_LEN}, so \
+                         this server proves nothing to it",
                         nonce.0.len()
                     )));
                 }
@@ -256,7 +273,7 @@ impl PqDialer {
             }
             Ok(Some(_)) => {
                 return Err(DialFailure::Refused(
-                    "the Relay did not challenge the Server to prove its identity".to_owned(),
+                    "the relay did not challenge the server to prove its identity".to_owned(),
                 ));
             }
             Ok(None) | Err(_) => return Err(unanswered()),
@@ -274,14 +291,14 @@ impl PqDialer {
             Ok(Some(RelayMessage::Proven { login })) => Ok((conversation, login)),
             Ok(Some(RelayMessage::Refused { message, .. })) => Err(DialFailure::Refused(message)),
             Ok(Some(_)) => Err(DialFailure::Refused(
-                "the Relay answered the Server's proof with something else".to_owned(),
+                "the relay answered the server's proof with something else".to_owned(),
             )),
             Ok(None) | Err(_) => Err(unanswered()),
         }
     }
 
-    /// Asks the Relay at `address` for the other Logins under this Server's
-    /// Account, returning full 32-byte pins and untrusted hints only.
+    /// Asks the relay at `address` for the other logins under this server's
+    /// account, returning full 32-byte pins and untrusted hints only.
     pub async fn list_logins(
         &self,
         address: &str,
@@ -292,12 +309,12 @@ impl PqDialer {
         if login.is_none() {
             conversation.close().await;
             return Err(DialFailure::Refused(
-                "this Server holds no standing Login at this Relay".to_owned(),
+                "this server holds no standing login at this relay".to_owned(),
             ));
         }
         if conversation.say(&ServerMessage::ListLogins).await.is_err() {
             return Err(DialFailure::Unreachable(
-                "the Relay did not answer in time".to_owned(),
+                "the relay did not answer in time".to_owned(),
             ));
         }
         let reply = tokio::time::timeout(answer_timeout, conversation.hear()).await;
@@ -308,15 +325,15 @@ impl PqDialer {
             }
             Ok(Some(RelayMessage::Refused { message, .. })) => Err(DialFailure::Refused(message)),
             Ok(Some(_)) => Err(DialFailure::Refused(
-                "the Relay answered a login listing with something else".to_owned(),
+                "the relay answered a login listing with something else".to_owned(),
             )),
             Ok(None) | Err(_) => Err(DialFailure::Unreachable(
-                "the Relay did not answer in time".to_owned(),
+                "the relay did not answer in time".to_owned(),
             )),
         }
     }
 
-    /// Joins `signer` to the waiting Server identified by its full 32-byte
+    /// Joins `signer` to the waiting server identified by its full 32-byte
     /// fingerprint `server` at `address`, returning the carried stream.
     pub async fn join(
         &self,
@@ -334,7 +351,7 @@ impl PqDialer {
             conversation.close().await;
             return Err(JoinFailureV2::Refused {
                 refusal: Refusal::LoginNeeded,
-                message: "this Server holds no standing Login at this Relay".to_owned(),
+                message: "this server holds no standing login at this relay".to_owned(),
             });
         }
         if conversation
@@ -343,7 +360,7 @@ impl PqDialer {
             .is_err()
         {
             return Err(JoinFailureV2::Unreachable(
-                "the Relay did not answer in time".to_owned(),
+                "the relay did not answer in time".to_owned(),
             ));
         }
         match tokio::time::timeout(answer_timeout, conversation.hear()).await {
@@ -355,11 +372,11 @@ impl PqDialer {
             Ok(Some(_)) => {
                 conversation.close().await;
                 Err(JoinFailureV2::Unreachable(
-                    "the Relay answered a join with something else".to_owned(),
+                    "the relay answered a join with something else".to_owned(),
                 ))
             }
             Ok(None) | Err(_) => Err(JoinFailureV2::Unreachable(
-                "the Relay did not answer in time".to_owned(),
+                "the relay did not answer in time".to_owned(),
             )),
         }
     }
@@ -380,7 +397,7 @@ impl PqDialer {
             .is_err()
         {
             return Err(DialFailure::Unreachable(
-                "the Relay did not answer in time".to_owned(),
+                "the relay did not answer in time".to_owned(),
             ));
         }
         match tokio::time::timeout(answer_timeout, conversation.hear()).await {
@@ -392,16 +409,16 @@ impl PqDialer {
             Ok(Some(_)) => {
                 conversation.close().await;
                 Err(DialFailure::Refused(
-                    "the Relay answered Accept with something else".to_owned(),
+                    "the relay answered accept with something else".to_owned(),
                 ))
             }
             Ok(None) | Err(_) => Err(DialFailure::Unreachable(
-                "the Relay did not answer in time".to_owned(),
+                "the relay did not answer in time".to_owned(),
             )),
         }
     }
 
-    /// Asks the Relay at `address` to forget `signer`'s Login.
+    /// Asks the relay at `address` to forget `signer`'s login.
     pub async fn forget(
         &self,
         address: &str,
@@ -411,7 +428,7 @@ impl PqDialer {
         let (mut conversation, _) = self.open(address, signer, answer_timeout).await?;
         if conversation.say(&ServerMessage::Forget).await.is_err() {
             return Err(DialFailure::Unreachable(
-                "the Relay did not answer in time".to_owned(),
+                "the relay did not answer in time".to_owned(),
             ));
         }
         let reply = tokio::time::timeout(answer_timeout, conversation.hear()).await;
@@ -420,10 +437,10 @@ impl PqDialer {
             Ok(Some(RelayMessage::Forgotten)) => Ok(()),
             Ok(Some(RelayMessage::Refused { message, .. })) => Err(DialFailure::Refused(message)),
             Ok(Some(_)) => Err(DialFailure::Refused(
-                "the Relay answered Forget with something else".to_owned(),
+                "the relay answered forget with something else".to_owned(),
             )),
             Ok(None) | Err(_) => Err(DialFailure::Unreachable(
-                "the Relay did not answer in time".to_owned(),
+                "the relay did not answer in time".to_owned(),
             )),
         }
     }
@@ -448,7 +465,7 @@ impl PqDialer {
             .map_err(|error| DialFailure::Unreachable(unreachable_reason(&error)))?;
         if response.status() != StatusCode::SWITCHING_PROTOCOLS {
             return Err(DialFailure::Unreachable(format!(
-                "the Relay's address answered HTTP {} rather than opening a connection",
+                "the relay's address answered HTTP {} rather than opening a connection",
                 response.status()
             )));
         }
@@ -461,11 +478,11 @@ impl PqDialer {
             });
         if !accepted {
             return Err(DialFailure::Unreachable(
-                "the Relay's address did not open a WebSocket".to_owned(),
+                "the relay's address did not open a WebSocket".to_owned(),
             ));
         }
         let upgraded = response.upgrade().await.map_err(|_| {
-            DialFailure::Unreachable("the Relay's connection ended as it opened".to_owned())
+            DialFailure::Unreachable("the relay's connection ended as it opened".to_owned())
         })?;
         let limits = WebSocketConfig::default()
             .write_buffer_size(0)
@@ -479,13 +496,50 @@ impl PqDialer {
     }
 }
 
-/// Builds the PQ-only outer HTTPS client for `unstable-2` Relays:
+/// Builds the production PQ-only outer HTTPS client for `unstable-2` relays:
 /// - TLS 1.3 only
 /// - `X25519MLKEM768` key exchange only (via [`shaman_tls::pq_relay_https_provider()`])
-/// - Normal public WebPKI verification via the OS trust store (plus any test CA roots)
+/// - Normal public WebPKI verification via the OS trust store
 /// - No classical fallback or retry
-/// - System proxy when `proxied` (or explicit `proxy_override`), `.no_proxy()` on loopback.
-pub(crate) fn pq_relay_http_client(
+/// - System proxy when `proxied`, `.no_proxy()` on loopback.
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
+pub(crate) fn pq_relay_http_client(proxied: bool) -> reqwest::Client {
+    use rustls_platform_verifier::Verifier;
+
+    let provider = shaman_tls::pq_relay_https_provider();
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("shaman-tls pq_relay_https_provider speaks TLS 1.3");
+    let mut tls = match Verifier::new(provider) {
+        Ok(verifier) => builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_no_client_auth(),
+        Err(error) => {
+            tracing::warn!("no HTTPS relay is trusted: the trust store is unreadable: {error}");
+            builder
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth()
+        }
+    };
+    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+
+    let client = reqwest::Client::builder()
+        .use_preconfigured_tls(tls)
+        .redirect(reqwest::redirect::Policy::none())
+        .http1_only()
+        .tcp_keepalive(SOCKET_KEEPALIVE)
+        .tcp_keepalive_interval(SOCKET_KEEPALIVE)
+        .tcp_keepalive_retries(SOCKET_KEEPALIVE_PROBES);
+    #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+    let client = client.tcp_user_timeout(SOCKET_USER_TIMEOUT);
+    if proxied { client } else { client.no_proxy() }
+        .build()
+        .expect("a PQ relay HTTP client over rustls needs nothing that can fail")
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn pq_relay_http_client_with_overrides(
     proxied: bool,
     extra_roots: &[CertificateDer<'static>],
     proxy_override: Option<&reqwest::Proxy>,
@@ -508,7 +562,7 @@ pub(crate) fn pq_relay_http_client(
             .with_custom_certificate_verifier(Arc::new(verifier))
             .with_no_client_auth(),
         Err(error) => {
-            tracing::warn!("no HTTPS Relay is trusted: the trust store is unreadable: {error}");
+            tracing::warn!("no HTTPS relay is trusted: the trust store is unreadable: {error}");
             builder
                 .with_root_certificates(rustls::RootCertStore::empty())
                 .with_no_client_auth()
@@ -537,14 +591,14 @@ pub(crate) fn pq_relay_http_client(
     }
     client
         .build()
-        .expect("a PQ Relay HTTP client over rustls needs nothing that can fail")
+        .expect("a PQ relay HTTP client over rustls needs nothing that can fail")
 }
 
 fn unreachable_reason(error: &reqwest::Error) -> String {
     if untrusted_certificate(error) {
-        "the Relay's certificate is not one this machine's trust store trusts".to_owned()
+        "the relay's certificate is not one this machine's trust store trusts".to_owned()
     } else {
-        "could not reach the Relay".to_owned()
+        "could not reach the relay".to_owned()
     }
 }
 
@@ -571,11 +625,11 @@ fn mismatch_v2(relay_versions: &[relay_protocol::Version], behind: Side) -> Stri
         .map_or_else(|| "none".to_owned(), ToString::to_string);
     match behind {
         Side::Server => format!(
-            "this Server speaks Relay protocol {ours} and the Relay {theirs}: this Server is \
+            "this server speaks relay protocol {ours} and the relay {theirs}: this server is \
              behind, so upgrade Shaman"
         ),
         Side::Relay => format!(
-            "this Server speaks Relay protocol {ours} and the Relay {theirs}: the Relay is \
+            "this server speaks relay protocol {ours} and the relay {theirs}: the relay is \
              behind, so its operator must upgrade it"
         ),
     }
@@ -707,7 +761,7 @@ fn taken_in_v2(message: RelayMessage) -> RelayMessage {
                 },
                 _ => RelayMessage::Refused {
                     refusal: Refusal::LoginUnavailable,
-                    message: "the Relay offered a login this Server will not show: it must name \
+                    message: "the relay offered a login this server will not show: it must name \
                               an https address to visit and a code to enter there"
                         .to_owned(),
                 },
@@ -727,7 +781,7 @@ fn taken_in_v2(message: RelayMessage) -> RelayMessage {
             refusal,
             message: named_or(
                 shown(&message, intake::MAX_REASON_CHARS),
-                "the Relay did not say why",
+                "the relay did not say why",
             ),
         },
         message @ (RelayMessage::Challenge { .. }
@@ -938,19 +992,33 @@ mod tests {
         (addr, ca_der, attempts, handle)
     }
 
+    /// Transparent TCP forwarder keeping a bound loopback port open so tests
+    /// never drop and rebind an ephemeral port (avoiding TOCTOU races).
+    fn spawn_tcp_forwarder(
+        listener: TcpListener,
+        target: SocketAddr,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    if let Ok(mut upstream) = tokio::net::TcpStream::connect(target).await {
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                    }
+                });
+            }
+        })
+    }
+
     #[tokio::test]
     async fn pq_dialer_exercises_all_four_strategies_over_loopback_http_exception() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("relay.db");
         let provider = Arc::new(ScriptedProvider::new().standing_in_for("github"));
-        // Pick an ephemeral port, then bind the relay there with matching loopback HTTP public address.
-        let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let addr = probe.local_addr().unwrap();
-        drop(probe);
-        let public_address = format!("http://{addr}");
+        let route = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let public_address = format!("http://{}", route.local_addr().unwrap());
 
         let relay = start(
-            RelayConfig::new(addr, &db, &public_address)
+            RelayConfig::new((Ipv4Addr::LOCALHOST, 0).into(), &db, &public_address)
                 .with_unstable_2()
                 .with_connection_log(std::io::sink())
                 .with_admission(Admission::by([provider.clone() as Arc<dyn AdmissionRule>])),
@@ -958,6 +1026,7 @@ mod tests {
         )
         .await
         .unwrap();
+        let forwarder = spawn_tcp_forwarder(route, relay.address());
 
         let dialer = PqDialer::new();
         let timeout = Duration::from_secs(5);
@@ -1055,6 +1124,7 @@ mod tests {
         assert!(login.is_none());
         conv.close().await;
 
+        forwarder.abort();
         relay.shutdown().await.unwrap();
     }
 
@@ -1062,17 +1132,21 @@ mod tests {
     async fn pq_dialer_enforces_webpki_pq_https_and_proxy_without_classical_downgrade() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("relay.db");
-        let (_probe_ca_der, files) = mint_ca_and_leaf(dir.path(), "relay.test");
+        let (ca_der, files) = mint_ca_and_leaf(dir.path(), "relay.test");
         let provider = Arc::new(ScriptedProvider::new().standing_in_for("github"));
         let signer = fresh_signer(IdentityKind::SoftwareMlDsa87);
         let timeout = Duration::from_secs(5);
 
-        // Start a PQ HTTPS unstable-2 relay.
+        let route = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let route_addr = route.local_addr().unwrap();
+        let public_address = format!("https://relay.test:{}", route_addr.port());
+
+        // Start a PQ HTTPS unstable-2 relay on an ephemeral port without rebinding.
         let relay = start(
             RelayConfig::new(
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
                 &db,
-                "https://relay.test:44300",
+                &public_address,
             )
             .with_unstable_2()
             .with_connection_log(std::io::sink())
@@ -1083,27 +1157,12 @@ mod tests {
         .await
         .unwrap();
         let relay_addr = relay.address();
-        let public_address = format!("https://relay.test:{}", relay_addr.port());
-        // Restart relay with exact canonical public_address matching its bound port.
-        relay.shutdown().await.unwrap();
-
-        let (ca_der, files) = mint_ca_and_leaf(dir.path(), "relay.test");
-        let provider = Arc::new(ScriptedProvider::new().standing_in_for("github"));
-        let relay = start(
-            RelayConfig::new(relay_addr, &db, &public_address)
-                .with_unstable_2()
-                .with_connection_log(std::io::sink())
-                .with_admission(Admission::by([provider.clone() as Arc<dyn AdmissionRule>]))
-                .with_tls(files),
-            provider,
-        )
-        .await
-        .unwrap();
+        let forwarder = spawn_tcp_forwarder(route, relay_addr);
 
         // 1. Trusted CA + PQ TLS 1.3 succeeds directly.
         let trusted_dialer = PqDialer::new()
             .with_extra_roots(vec![ca_der.clone()])
-            .with_resolve("relay.test", relay_addr);
+            .with_resolve("relay.test", route_addr);
         let (conv, _) = trusted_dialer
             .open(&public_address, &signer, timeout)
             .await
@@ -1111,7 +1170,7 @@ mod tests {
         conv.close().await;
 
         // 2. Normal WebPKI: untrusted CA fails with certificate diagnostic.
-        let untrusted_dialer = PqDialer::new().with_resolve("relay.test", relay_addr);
+        let untrusted_dialer = PqDialer::new().with_resolve("relay.test", route_addr);
         let Err(DialFailure::Unreachable(reason)) = untrusted_dialer
             .open(&public_address, &signer, timeout)
             .await
@@ -1148,6 +1207,7 @@ mod tests {
         assert_eq!(bad_proxy_hits.load(Ordering::SeqCst), 1);
         bad_proxy_task.abort();
 
+        forwarder.abort();
         relay.shutdown().await.unwrap();
 
         // 5. Classical-only TLS 1.3 terminator behind CONNECT proxy fails with NO classical retry.
@@ -1214,20 +1274,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("relay.db");
         let provider = Arc::new(ScriptedProvider::new().standing_in_for("github"));
-        let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let addr = probe.local_addr().unwrap();
-        drop(probe);
-        let public_address = format!("http://{addr}");
+        let route = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let public_address = format!("http://{}", route.local_addr().unwrap());
 
         // 1. Against an unstable-1 relay, PqDialer reports Side::Relay behind without signing.
         let v1_relay = start(
-            RelayConfig::new(addr, &db, &public_address)
+            RelayConfig::new((Ipv4Addr::LOCALHOST, 0).into(), &db, &public_address)
                 .with_connection_log(std::io::sink())
                 .with_admission(Admission::by([provider.clone() as Arc<dyn AdmissionRule>])),
             provider,
         )
         .await
         .unwrap();
+        let forwarder = spawn_tcp_forwarder(route, v1_relay.address());
 
         let inner = fresh_signer(IdentityKind::SoftwareMlDsa87);
         let sign_calls = Arc::new(AtomicUsize::new(0));
@@ -1251,50 +1310,47 @@ mod tests {
             })
         ));
         assert_eq!(sign_calls.load(Ordering::SeqCst), 0);
+        forwarder.abort();
         v1_relay.shutdown().await.unwrap();
 
-        // 2. Against a hostile relay returning bad Challenge (wrong version, wrong address, bad nonce length),
+        // 2. Against a hostile relay returning bad Challenge (wrong version, wrong address,
+        //    non-canonical address such as trailing slash or uppercase scheme, or bad nonce length),
         //    PqDialer refuses BEFORE signing (0 calls to signer).
-        for bad_challenge in [
-            RelayMessage::Challenge {
-                version: relay_protocol::Version::Unstable(1),
-                nonce: Bytes(vec![7; NONCE_LEN]),
-                relay: "PLACEHOLDER".to_owned(),
-            },
-            RelayMessage::Challenge {
-                version: VERSION,
-                nonce: Bytes(vec![7; NONCE_LEN]),
-                relay: "https://other-relay.example.com".to_owned(),
-            },
-            RelayMessage::Challenge {
-                version: VERSION,
-                nonce: Bytes(vec![7; NONCE_LEN - 1]),
-                relay: "PLACEHOLDER".to_owned(),
-            },
-            RelayMessage::Challenge {
-                version: VERSION,
-                nonce: Bytes(vec![7; NONCE_LEN + 1]),
-                relay: "PLACEHOLDER".to_owned(),
-            },
+        enum ChallengeRelay {
+            Exact,
+            TrailingSlash,
+            UppercaseScheme,
+            Other(&'static str),
+        }
+        for (version, nonce_len, relay_kind) in [
+            (
+                relay_protocol::Version::Unstable(1),
+                NONCE_LEN,
+                ChallengeRelay::Exact,
+            ),
+            (
+                VERSION,
+                NONCE_LEN,
+                ChallengeRelay::Other("https://other-relay.example.com"),
+            ),
+            (VERSION, NONCE_LEN, ChallengeRelay::TrailingSlash),
+            (VERSION, NONCE_LEN, ChallengeRelay::UppercaseScheme),
+            (VERSION, NONCE_LEN - 1, ChallengeRelay::Exact),
+            (VERSION, NONCE_LEN + 1, ChallengeRelay::Exact),
         ] {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
             let mock_addr = listener.local_addr().unwrap();
             let mock_url = format!("http://{mock_addr}");
-            let challenge = match bad_challenge {
-                RelayMessage::Challenge {
-                    version,
-                    nonce,
-                    relay,
-                } => RelayMessage::Challenge {
-                    version,
-                    nonce,
-                    relay: if relay == "PLACEHOLDER" {
-                        mock_url.clone()
-                    } else {
-                        relay
-                    },
-                },
-                other => other,
+            let challenged_relay = match relay_kind {
+                ChallengeRelay::Exact => mock_url.clone(),
+                ChallengeRelay::TrailingSlash => format!("{mock_url}/"),
+                ChallengeRelay::UppercaseScheme => format!("HTTP://{mock_addr}"),
+                ChallengeRelay::Other(other) => other.to_owned(),
+            };
+            let challenge = RelayMessage::Challenge {
+                version,
+                nonce: Bytes(vec![7; nonce_len]),
+                relay: challenged_relay,
             };
             let task = tokio::spawn(async move {
                 let (stream, _) = listener.accept().await.unwrap();
