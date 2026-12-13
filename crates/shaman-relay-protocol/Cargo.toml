@@ -11,6 +11,7 @@ blake3 = "1.8.2"
 ring = "0.17.14"
 serde = { version = "1.0.219", features = ["derive"] }
 # The one way a Relay's address is written, which this protocol names a Relay by.
+shaman-identity = { path = "../shaman-identity" }
 shaman-relay-address = { path = "../shaman-relay-address" }
 x509-parser = "0.18.1"
 

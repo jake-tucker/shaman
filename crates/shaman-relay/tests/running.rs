@@ -167,7 +167,7 @@ impl Minted {
 
     /// A TLS client that trusts this authority alone.
     fn trusted_by(&self) -> TlsConnector {
-        self.trusted_by_with(Arc::new(rustls::crypto::ring::default_provider()))
+        self.trusted_by_with(Arc::new(shaman_tls::testing::ring_provider()))
     }
 }
 
@@ -1165,7 +1165,7 @@ async fn an_https_relay_negotiates_x25519_mlkem768_and_refuses_aes128_gcm() {
     drop(tls);
 
     // An AES-128-GCM-only TLS 1.3 client is refused.
-    let mut aes128 = rustls::crypto::ring::default_provider();
+    let mut aes128 = shaman_tls::testing::ring_provider();
     aes128.cipher_suites = vec![rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256];
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.authority.clone()).unwrap();

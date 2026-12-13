@@ -9,11 +9,17 @@ publish = false
 # verified libcrux-ml-kem) and 256-bit AEAD cipher suites alone. Shared by pairing, the relay, outbound HTTPS, and the
 # iOS thin client core, with no native C dependencies beyond ring.
 
+[features]
+# Test-only classical ring provider for verifying fallback and cipher-suite rejection.
+test-support = []
+
 [dependencies]
-# Formally verified pure-Rust ML-KEM-768 (FIPS 203), with automatic SIMD dispatch and only ML-KEM-768 enabled.
-libcrux-ml-kem = { version = "0.0.12", default-features = false, features = ["mlkem768"] }
+# Formally verified pure-Rust ML-KEM-768 (FIPS 203), pinned to the same release as
+# `libcrux-ml-dsa` in `shaman-identity` so both share one `libcrux-sha3` implementation.
+libcrux-ml-kem = { version = "=0.0.13", default-features = false, features = ["mlkem768"] }
 ring = "0.17.14"
-rustls = { version = "0.23.47", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-webpki = { version = "0.103.16", default-features = false, features = ["ring"] }
 zeroize = "1.9.1"
 
 [dev-dependencies]
