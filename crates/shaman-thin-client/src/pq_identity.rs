@@ -585,6 +585,13 @@ impl PhoneIdentityCustody {
     pub fn load_or_create(&self) -> Result<Arc<LoadedPhoneIdentity>, PhoneCustodyError> {
         let _guard = self.op_lock.lock().expect("phone custody lock");
         self.ensure_no_pending_legacy_migration()?;
+        if crate::pq_migration::has_unretired_phone_legacy_key(&self.directory)? {
+            return Err(PhoneCustodyError::Persistence {
+                message: "An unretired legacy phone identity key is present in thin-client.json; \
+                          retire legacy trust before creating a post-quantum phone identity."
+                    .to_owned(),
+            });
+        }
         match self.read_record()? {
             Some((record, expected_fp)) => self.open_and_verify_record(record, expected_fp),
             None => {
@@ -1057,8 +1064,9 @@ impl PhoneIdentityCustody {
 
         on_step(PhoneRecoveryStep::UpdateDeviceRecord)?;
         let preserved_name = existing_record.name.clone();
+        let had_relationships = existing_record.pair_again || had_relationships;
         let updated = DeviceRecord {
-            pair_again: existing_record.pair_again || had_relationships,
+            pair_again: had_relationships,
             ..DeviceRecord::named(existing_record.name)
         };
         records
@@ -1949,6 +1957,10 @@ mod tests {
             assert_eq!(summary.old_fingerprint, Some(initial.fingerprint()));
             assert_ne!(summary.loaded.fingerprint(), initial.fingerprint());
             assert_eq!(summary.preserved_device_name, "Pocket iPhone");
+            assert!(
+                summary.had_relationships,
+                "retry after crash at {target_step:?} must still report had_relationships"
+            );
             assert_eq!(
                 summary.lingering_authority_warning,
                 PHONE_LINGERING_AUTHORITY_WARNING
@@ -1990,5 +2002,37 @@ mod tests {
             custody.commit_replacement(prepared),
             Err(PhoneCustodyError::Persistence { .. })
         ));
+    }
+
+    #[test]
+    fn phone_load_or_create_refuses_while_unretired_legacy_key_is_present_in_device_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_device = serde_json::json!({
+            "name": "Legacy iPhone",
+            "key": {
+                "fingerprint": Fingerprint::from_bytes([0x42; 32]).to_hex(),
+                "certificate": "AQID"
+            }
+        });
+        fs::write(
+            dir.path().join(RECORD_FILE),
+            serde_json::to_vec_pretty(&legacy_device).unwrap(),
+        )
+        .unwrap();
+
+        let custody = PhoneIdentityCustody::new(
+            dir.path().to_string_lossy().into_owned(),
+            Arc::new(SpyPhoneBridge::default()),
+            Arc::new(MemoryPhoneStore::default()),
+        );
+        let err = custody
+            .load_or_create()
+            .err()
+            .expect("load_or_create must refuse over unretired legacy key");
+        assert!(matches!(err, PhoneCustodyError::Persistence { .. }));
+        assert!(
+            !dir.path().join(PHONE_IDENTITY_FILE).exists(),
+            "no PQ phone identity may be created before legacy retirement"
+        );
     }
 }

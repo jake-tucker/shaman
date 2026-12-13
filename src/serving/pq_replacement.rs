@@ -37,18 +37,19 @@ use std::{
 
 use anyhow::Result;
 use futures_util::future::BoxFuture;
-use shaman_identity::Fingerprint;
+use shaman_identity::{Fingerprint, IdentityKind};
 
 use super::{
     identity_custody::{
-        AtomicFileWriter, CustodyFailure, IdentityCustody, InstallMode, LoadedIdentity,
-        PrepareRequest,
+        AtomicFileWriter, CustodyFailure, IdentityCustody, IdentityRecordState, InstallMode,
+        LoadedIdentity, PrepareRequest, ProbeCancellation, ProbeOutcome, ProbeProgress,
     },
+    identity_selection::SelectedTarget,
     legacy_migration::{
         ServerTrustTeardown, clear_peers_file, clear_relay_logins_file, clear_remotes_file,
-        clear_revocations_file, clear_wsl_distros_file, has_pending_server_legacy_migration,
-        read_committed_remotes_from_disk, read_logged_in_relays_from_disk, read_peer_ids_from_disk,
-        read_remote_fingerprints_from_disk,
+        clear_revocations_file, clear_wsl_distros_file, read_committed_remotes_from_disk,
+        read_logged_in_relays_from_disk, read_peer_ids_from_disk,
+        read_remote_fingerprints_from_disk, unretired_legacy_guard_reason,
     },
 };
 use crate::runtime::replace_private_file;
@@ -229,9 +230,12 @@ pub(crate) struct ResetIdentityOutcome {
 /// Structured failure returned by [`PqIdentityCoordinator`] operations.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CoordinationError {
-    /// An interrupted legacy migration journal is still present and must finish
-    /// before replacing or resetting the identity.
+    /// An interrupted legacy migration journal or unretired legacy key is still
+    /// present and must finish retiring before replacing or resetting the identity.
     PendingLegacyMigration { detail: String },
+    /// No stronger upgrade is available (or the probe was cancelled / current
+    /// identity is absent or unusable); NOTHING changed.
+    UpgradeUnavailable { detail: String },
     /// Creating or verifying the candidate replacement failed; NOTHING changed.
     PreparationFailed(CustodyFailure),
     /// Pausing serving failed before any trust was touched.
@@ -253,7 +257,9 @@ pub(crate) enum CoordinationError {
 impl fmt::Display for CoordinationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::PendingLegacyMigration { detail } => f.write_str(detail),
+            Self::PendingLegacyMigration { detail } | Self::UpgradeUnavailable { detail } => {
+                f.write_str(detail)
+            }
             Self::PreparationFailed(err) => {
                 write!(f, "could not prepare replacement identity: {err}")
             }
@@ -339,8 +345,90 @@ impl PqIdentityCoordinator {
         mode: CoordinationMode,
         request: PrepareRequest,
     ) -> std::result::Result<ReplaceIdentityOutcome, CoordinationError> {
-        self.replace_inner(mode, request, mode == CoordinationMode::Live)
+        let _changing = self.changing.lock().await;
+        self.replace_inner_locked(mode, request, mode == CoordinationMode::Live)
             .await
+    }
+
+    /// Probes for capabilities strictly stronger than the current working
+    /// identity via [`IdentityCustody::probe_for_upgrade`] and upgrades straight
+    /// to the strongest available choice (ADR-0116, #1116).
+    ///
+    /// Leaves everything completely untouched when no stronger upgrade is
+    /// available, the probe is cancelled, or preparation/verification fails.
+    pub(crate) async fn upgrade_to_strongest(
+        &self,
+        mode: CoordinationMode,
+        cancel: &ProbeCancellation,
+        on_progress: &mut dyn FnMut(ProbeProgress),
+    ) -> std::result::Result<ReplaceIdentityOutcome, CoordinationError> {
+        let _changing = self.changing.lock().await;
+        self.ensure_no_pending_legacy_migration()?;
+
+        let status =
+            self.custody
+                .status()
+                .map_err(|err| CoordinationError::UpgradeUnavailable {
+                    detail: format!("could not read current identity status: {err:#}"),
+                })?;
+        let current_kind = match &status.record {
+            IdentityRecordState::Present(summary) => summary.kind,
+            IdentityRecordState::Absent => {
+                return Err(CoordinationError::UpgradeUnavailable {
+                    detail: "no identity exists yet to upgrade".to_owned(),
+                });
+            }
+            IdentityRecordState::Unusable { .. } | IdentityRecordState::Unreadable { .. } => {
+                return Err(CoordinationError::UpgradeUnavailable {
+                    detail: "current identity is unusable; use explicit recovery or reset instead"
+                        .to_owned(),
+                });
+            }
+            IdentityRecordState::Unsupported { message, .. } => {
+                return Err(CoordinationError::UpgradeUnavailable {
+                    detail: (*message).to_owned(),
+                });
+            }
+        };
+
+        let report = match self
+            .custody
+            .probe_for_upgrade(current_kind, cancel, on_progress)
+        {
+            ProbeOutcome::Completed(report) => report,
+            ProbeOutcome::Cancelled { explanation, .. } => {
+                return Err(CoordinationError::UpgradeUnavailable {
+                    detail: explanation.to_owned(),
+                });
+            }
+        };
+
+        let Some(offer) = status.upgrade_offer(&report) else {
+            return Err(CoordinationError::UpgradeUnavailable {
+                detail: report.folded_summary,
+            });
+        };
+
+        let target = match offer.best_available {
+            IdentityKind::HardwareMlDsa87 => SelectedTarget::HardwareMlDsa87,
+            IdentityKind::HardwareMlDsa65 => SelectedTarget::HardwareMlDsa65,
+            IdentityKind::HybridMlDsa65EcdsaP256Sha512 => SelectedTarget::Hybrid,
+            IdentityKind::SoftwareMlDsa87 => {
+                return Err(CoordinationError::UpgradeUnavailable {
+                    detail: "no stronger hardware or hybrid upgrade is available".to_owned(),
+                });
+            }
+        };
+
+        self.replace_inner_locked(
+            mode,
+            PrepareRequest {
+                target,
+                grants_consent: None,
+            },
+            mode == CoordinationMode::Live,
+        )
+        .await
     }
 
     /// Guarded explicit recovery from permanent loss, refusal, or corrupt state:
@@ -352,16 +440,16 @@ impl PqIdentityCoordinator {
         mode: CoordinationMode,
         request: PrepareRequest,
     ) -> std::result::Result<ReplaceIdentityOutcome, CoordinationError> {
-        self.replace_inner(mode, request, false).await
+        let _changing = self.changing.lock().await;
+        self.replace_inner_locked(mode, request, false).await
     }
 
-    async fn replace_inner(
+    async fn replace_inner_locked(
         &self,
         mode: CoordinationMode,
         request: PrepareRequest,
         attempt_live_cleanup: bool,
     ) -> std::result::Result<ReplaceIdentityOutcome, CoordinationError> {
-        let _changing = self.changing.lock().await;
         self.ensure_no_pending_legacy_migration()?;
 
         // Phase 1: Create & verify replacement FIRST. On failure, NOTHING changes!
@@ -505,13 +593,11 @@ impl PqIdentityCoordinator {
     }
 
     fn ensure_no_pending_legacy_migration(&self) -> std::result::Result<(), CoordinationError> {
-        match has_pending_server_legacy_migration(self.custody.data_dir()) {
-            Ok(true) => Err(CoordinationError::PendingLegacyMigration {
-                detail: "a legacy identity migration is still in progress; resume and finish \
-                         legacy retirement before replacing or resetting the identity"
-                    .to_owned(),
+        match unretired_legacy_guard_reason(self.custody.data_dir()) {
+            Ok(Some(reason)) => Err(CoordinationError::PendingLegacyMigration {
+                detail: reason.to_owned(),
             }),
-            Ok(false) => Ok(()),
+            Ok(None) => Ok(()),
             Err(err) => Err(CoordinationError::PendingLegacyMigration {
                 detail: format!("could not check legacy migration state: {err:#}"),
             }),
@@ -685,8 +771,15 @@ mod tests {
         },
     };
 
+    use ring::{
+        rand::SystemRandom,
+        signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _},
+    };
     use serde_json::{Value, json};
-    use shaman_identity::{IdentityKind, IdentitySigner, SoftwareMlDsa87Signer};
+    use shaman_identity::{
+        CallbackSigner, CanonicalIdentity, CompositeSigner, IdentityKind, IdentitySigner,
+        P256PublicKey, SignError, SoftwareMlDsa65Signer, SoftwareMlDsa87Signer,
+    };
 
     use super::*;
     use crate::{
@@ -710,10 +803,11 @@ mod tests {
             identity_policy::{PqIdentityPolicy, SoftwareFallbackTier},
             identity_selection::{
                 CapabilityProbeResult, CustodyBlockCause, PlatformStorageNames, ProbeTarget,
-                SelectedTarget,
+                SelectedTarget, UnsupportedReason,
             },
             legacy_migration::{
-                LEGACY_MIGRATION_JOURNAL_FILE, OfflineTrustTeardown, SessionStoreTrustTeardown,
+                LEGACY_KEY_FILE, LEGACY_MIGRATION_JOURNAL_FILE, OfflineTrustTeardown,
+                SessionStoreTrustTeardown,
             },
             pq_enrolment::PqServingCore,
             wsl::{WslServingState, read_wsl_serving_state, write_wsl_serving_state},
@@ -729,6 +823,7 @@ mod tests {
     struct TestBackend {
         keys: Mutex<HashMap<ItemId, IdentitySigner>>,
         deleted: Mutex<Vec<StorageReference>>,
+        probe_results: Mutex<HashMap<ProbeTarget, CapabilityProbeResult>>,
         fail_create: AtomicBool,
         fail_open_permanent: AtomicBool,
     }
@@ -738,8 +833,57 @@ mod tests {
             Self {
                 keys: Mutex::default(),
                 deleted: Mutex::default(),
+                probe_results: Mutex::default(),
                 fail_create: AtomicBool::new(false),
                 fail_open_permanent: AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl TestBackend {
+        fn set_probe(&self, target: ProbeTarget, result: CapabilityProbeResult) {
+            self.probe_results.lock().unwrap().insert(target, result);
+        }
+    }
+
+    fn test_signer_for(target: BackendCreateTarget) -> IdentitySigner {
+        match target {
+            BackendCreateTarget::HardwareMlDsa87 => {
+                let (sw, _) = SoftwareMlDsa87Signer::generate().unwrap();
+                let id = CanonicalIdentity::hardware_ml_dsa_87(sw.public_key_bytes());
+                let sw = Arc::new(sw);
+                IdentitySigner::new(CallbackSigner::new(id, move |m| {
+                    sw.sign_pure(m).map(|s| s.to_vec())
+                }))
+            }
+            BackendCreateTarget::HardwareMlDsa65 => {
+                let (sw, _) = SoftwareMlDsa65Signer::generate().unwrap();
+                let id = CanonicalIdentity::hardware_ml_dsa_65(sw.public_key_bytes());
+                let sw = Arc::new(sw);
+                IdentitySigner::new(CallbackSigner::new(id, move |m| {
+                    sw.sign_pure(m).map(|s| s.to_vec())
+                }))
+            }
+            BackendCreateTarget::Hybrid => {
+                let (mldsa65, _) = SoftwareMlDsa65Signer::generate().unwrap();
+                let rng = SystemRandom::new();
+                let pkcs8 =
+                    EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+                let p256 = Arc::new(
+                    EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
+                        .unwrap(),
+                );
+                let pub_key = P256PublicKey::from_uncompressed(p256.public_key().as_ref()).unwrap();
+                IdentitySigner::new(CompositeSigner::new(mldsa65, pub_key, move |m_prime| {
+                    let rng = SystemRandom::new();
+                    p256.sign(&rng, m_prime)
+                        .map(|sig| sig.as_ref().to_vec())
+                        .map_err(|_| SignError::permanent("fake p256 failed"))
+                }))
+            }
+            BackendCreateTarget::SoftwareSystem => {
+                let (raw, _) = SoftwareMlDsa87Signer::generate().unwrap();
+                IdentitySigner::new(raw)
             }
         }
     }
@@ -760,12 +904,17 @@ mod tests {
 
         fn probe_capability(
             &self,
-            _target: ProbeTarget,
+            target: ProbeTarget,
             _ctx: &mut ProbeStepContext<'_>,
         ) -> CapabilityProbeResult {
-            CapabilityProbeResult::Available {
-                storage_label: "test store".to_owned(),
-            }
+            self.probe_results
+                .lock()
+                .unwrap()
+                .get(&target)
+                .cloned()
+                .unwrap_or(CapabilityProbeResult::Available {
+                    storage_label: "test store".to_owned(),
+                })
         }
 
         fn create(
@@ -781,19 +930,20 @@ mod tests {
                 });
             }
             let item = ItemId::random();
-            let (raw, _) = SoftwareMlDsa87Signer::generate().unwrap();
-            let signer = IdentitySigner::new(raw);
+            let signer = test_signer_for(target);
             let storage = match target {
                 BackendCreateTarget::SoftwareSystem => StorageReference::MacosKeychain { item },
-                BackendCreateTarget::HardwareMlDsa87 => StorageReference::MacosSecureEnclave {
-                    item,
-                    envelope_checksum: Fingerprint::from_bytes([0xab; 32]).to_hex(),
-                },
-                _ => {
-                    return Err(BackendError::Unsupported {
-                        detail: "unsupported in unit fake".to_owned(),
-                    });
+                BackendCreateTarget::HardwareMlDsa87 | BackendCreateTarget::HardwareMlDsa65 => {
+                    StorageReference::MacosSecureEnclave {
+                        item,
+                        envelope_checksum: Fingerprint::from_bytes([0xab; 32]).to_hex(),
+                    }
                 }
+                BackendCreateTarget::Hybrid => StorageReference::MacosHybrid {
+                    p256_enclave_item: item,
+                    p256_envelope_checksum: Fingerprint::from_bytes([0xcd; 32]).to_hex(),
+                    ml_dsa_65_keychain_item: ItemId::random(),
+                },
             };
             self.keys.lock().unwrap().insert(item, signer.clone());
             Ok(BackendCreatedKey { storage, signer })
@@ -812,7 +962,11 @@ mod tests {
             }
             let item = match storage {
                 StorageReference::MacosKeychain { item }
-                | StorageReference::MacosSecureEnclave { item, .. } => *item,
+                | StorageReference::MacosSecureEnclave { item, .. }
+                | StorageReference::MacosHybrid {
+                    p256_enclave_item: item,
+                    ..
+                } => *item,
                 _ => {
                     return Err(BackendError::Permanent {
                         cause: PermanentLossCause::KeyErased,
@@ -837,7 +991,11 @@ mod tests {
         ) -> std::result::Result<(), BackendError> {
             self.deleted.lock().unwrap().push(storage.clone());
             if let StorageReference::MacosKeychain { item }
-            | StorageReference::MacosSecureEnclave { item, .. } = storage
+            | StorageReference::MacosSecureEnclave { item, .. }
+            | StorageReference::MacosHybrid {
+                p256_enclave_item: item,
+                ..
+            } = storage
             {
                 self.keys.lock().unwrap().remove(item);
             }
@@ -1135,6 +1293,38 @@ mod tests {
                 }
             ]),
         );
+        // Settings & configuration pins (`shaman.json` / `shaman.jsonc` with `serving.relays`).
+        write_json(
+            &dir.join("shaman.json"),
+            &json!({
+                "serving": {
+                    "enabled": true,
+                    "relays": ["https://fast-relay.example.com"]
+                }
+            }),
+        );
+        fs::write(
+            dir.join("shaman.jsonc"),
+            b"// pinned relay config\n{\"serving\":{\"enabled\":true,\"relays\":[\"https://fast-relay.example.com\"]}}\n",
+        )
+        .unwrap();
+    }
+
+    fn assert_settings_and_pins_preserved(dir: &Path) {
+        assert_eq!(
+            read_json(&dir.join("shaman.json")),
+            json!({
+                "serving": {
+                    "enabled": true,
+                    "relays": ["https://fast-relay.example.com"]
+                }
+            })
+        );
+        assert!(
+            fs::read_to_string(dir.join("shaman.jsonc"))
+                .unwrap()
+                .contains("https://fast-relay.example.com")
+        );
     }
 
     #[test]
@@ -1326,6 +1516,7 @@ mod tests {
                 port: Some(0x5349_0010),
             }
         );
+        assert_settings_and_pins_preserved(dir.path());
 
         // Dismissed upgrades cleared; per-tier software consent preserved!
         let policy = PqIdentityPolicy::read(dir.path()).unwrap();
@@ -1459,6 +1650,7 @@ mod tests {
                 json!(true)
             );
             assert!(read_wsl_serving_state(dir.path()).unwrap().enabled);
+            assert_settings_and_pins_preserved(dir.path());
             // Software consent preserved across reset!
             assert!(
                 PqIdentityPolicy::read(dir.path())
@@ -1574,7 +1766,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pending_legacy_migration_journal_blocks_first_use_load_and_replacement() {
+    async fn pending_legacy_migration_journal_and_unretired_pk8_block_custody_and_coordinator() {
+        // 1. Interrupted legacy migration journal blocks install (FirstUse & Replace),
+        //    load, abandon_for_reset, and coordinator operations.
         let dir = tempfile::tempdir().unwrap();
         fs::write(
             dir.path().join(LEGACY_MIGRATION_JOURNAL_FILE),
@@ -1585,24 +1779,28 @@ mod tests {
         let backend = Arc::new(TestBackend::default());
         let custody = make_custody(dir.path(), backend);
 
-        // FirstUse install must refuse while legacy migration is still pending!
-        let prepared = custody
-            .prepare(PrepareRequest {
-                target: SelectedTarget::Software(SoftwareFallbackTier::File),
-                grants_consent: None,
-            })
-            .unwrap();
-        let verified = custody.verify(prepared).unwrap();
-        assert!(matches!(
-            custody.install(verified, InstallMode::FirstUse),
-            Err(CustodyFailure::AlreadyExists { .. })
-        ));
+        for mode in [InstallMode::FirstUse, InstallMode::Replace] {
+            let prepared = custody
+                .prepare(PrepareRequest {
+                    target: SelectedTarget::Software(SoftwareFallbackTier::File),
+                    grants_consent: None,
+                })
+                .unwrap();
+            let verified = custody.verify(prepared).unwrap();
+            assert!(
+                custody.install(verified, mode).is_err(),
+                "install({mode:?}) must refuse while legacy migration journal is pending"
+            );
+        }
         assert!(matches!(
             custody.load(),
             Err(CustodyFailure::Persistence { .. })
         ));
+        assert!(matches!(
+            custody.abandon_for_reset(),
+            Err(CustodyFailure::Persistence { .. })
+        ));
 
-        // Coordinator replace/reset must also refuse!
         let coord = PqIdentityCoordinator::new(
             custody,
             Arc::new(NoopServingControl),
@@ -1613,6 +1811,280 @@ mod tests {
             coord.reset(CoordinationMode::Offline).await,
             Err(CoordinationError::PendingLegacyMigration { .. })
         ));
+
+        // 2. Unretired unmarked `server-identity.pk8` ALSO blocks install (FirstUse & Replace),
+        //    load, abandon_for_reset, and coordinator operations!
+        let dir2 = tempfile::tempdir().unwrap();
+        let legacy_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        fs::write(
+            dir2.path().join(LEGACY_KEY_FILE),
+            legacy_key.serialize_der(),
+        )
+        .unwrap();
+
+        let custody2 = make_custody(dir2.path(), Arc::new(TestBackend::default()));
+        for mode in [InstallMode::FirstUse, InstallMode::Replace] {
+            let prepared = custody2
+                .prepare(PrepareRequest {
+                    target: SelectedTarget::Software(SoftwareFallbackTier::File),
+                    grants_consent: None,
+                })
+                .unwrap();
+            let verified = custody2.verify(prepared).unwrap();
+            assert!(
+                custody2.install(verified, mode).is_err(),
+                "install({mode:?}) must refuse while unretired server-identity.pk8 exists"
+            );
+        }
+        assert!(matches!(
+            custody2.load(),
+            Err(CustodyFailure::Persistence { .. })
+        ));
+        assert!(matches!(
+            custody2.abandon_for_reset(),
+            Err(CustodyFailure::Persistence { .. })
+        ));
+        let coord2 = PqIdentityCoordinator::new(
+            custody2,
+            Arc::new(NoopServingControl),
+            Arc::new(OfflineTrustTeardown),
+            Arc::new(NoopCleanupTransport),
+        );
+        assert!(matches!(
+            coord2.reset(CoordinationMode::Offline).await,
+            Err(CoordinationError::PendingLegacyMigration { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn upgrade_to_strongest_selects_strongest_available_and_aborts_cleanly_when_unavailable_or_cancelled()
+     {
+        // 1. Hardware ML-DSA-87 available alongside Hybrid -> goes straight to HardwareMlDsa87!
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(TestBackend::default());
+        let custody = make_custody(dir.path(), backend.clone());
+        let old = install_initial_identity(&custody);
+        seed_pq_trust(dir.path(), old.fingerprint());
+
+        let coord = PqIdentityCoordinator::new(
+            custody.clone(),
+            Arc::new(NoopServingControl),
+            Arc::new(OfflineTrustTeardown),
+            Arc::new(NoopCleanupTransport),
+        );
+        let cancel = ProbeCancellation::new();
+        let upgraded = coord
+            .upgrade_to_strongest(CoordinationMode::Offline, &cancel, &mut |_| {})
+            .await
+            .unwrap();
+        assert_eq!(upgraded.new_identity.kind(), IdentityKind::HardwareMlDsa87);
+        assert_eq!(read_json(&dir.path().join("peers.json")), json!([]));
+        assert_settings_and_pins_preserved(dir.path());
+
+        // Already at strongest (HardwareMlDsa87) -> UpgradeUnavailable, nothing changed!
+        let err = coord
+            .upgrade_to_strongest(CoordinationMode::Offline, &cancel, &mut |_| {})
+            .await
+            .err()
+            .expect("already at strongest must return UpgradeUnavailable");
+        assert!(matches!(err, CoordinationError::UpgradeUnavailable { .. }));
+        assert_eq!(
+            custody.load().unwrap().fingerprint(),
+            upgraded.new_identity.fingerprint()
+        );
+
+        // 2. Hardware 87 & 65 confirmed unsupported, Hybrid available -> upgrades straight to Hybrid!
+        let dir2 = tempfile::tempdir().unwrap();
+        let backend2 = Arc::new(TestBackend::default());
+        backend2.set_probe(
+            ProbeTarget::HardwareMlDsa87,
+            CapabilityProbeResult::ConfirmedUnsupported {
+                reason: UnsupportedReason::AlgorithmUnsupported,
+                detail: "no 87".to_owned(),
+                remedy: None,
+            },
+        );
+        backend2.set_probe(
+            ProbeTarget::HardwareMlDsa65,
+            CapabilityProbeResult::ConfirmedUnsupported {
+                reason: UnsupportedReason::AlgorithmUnsupported,
+                detail: "no 65".to_owned(),
+                remedy: None,
+            },
+        );
+        let custody2 = make_custody(dir2.path(), backend2);
+        let old2 = install_initial_identity(&custody2);
+        seed_pq_trust(dir2.path(), old2.fingerprint());
+        let coord2 = PqIdentityCoordinator::new(
+            custody2.clone(),
+            Arc::new(NoopServingControl),
+            Arc::new(OfflineTrustTeardown),
+            Arc::new(NoopCleanupTransport),
+        );
+
+        // Cancelled probe leaves everything untouched!
+        let cancelled = ProbeCancellation::new();
+        cancelled.cancel();
+        let cancel_err = coord2
+            .upgrade_to_strongest(CoordinationMode::Offline, &cancelled, &mut |_| {})
+            .await
+            .err()
+            .expect("cancelled probe must abort upgrade");
+        assert!(matches!(
+            cancel_err,
+            CoordinationError::UpgradeUnavailable { .. }
+        ));
+        assert_eq!(
+            read_json(&dir2.path().join("peers.json"))
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Uncancelled probe upgrades to Hybrid!
+        let hybrid_outcome = coord2
+            .upgrade_to_strongest(
+                CoordinationMode::Offline,
+                &ProbeCancellation::new(),
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            hybrid_outcome.new_identity.kind(),
+            IdentityKind::HybridMlDsa65EcdsaP256Sha512
+        );
+        assert_eq!(read_json(&dir2.path().join("peers.json")), json!([]));
+    }
+
+    #[tokio::test]
+    async fn resuming_interrupted_offline_and_live_replacement_and_reset_completes_cleanly() {
+        let all_steps = [
+            TrustClearStep::ClearLivePending,
+            TrustClearStep::ClearPeers,
+            TrustClearStep::ClearRevocations,
+            TrustClearStep::ClearRemotes,
+            TrustClearStep::ClearWslDistros,
+            TrustClearStep::ClearRelayLogins,
+            TrustClearStep::CommitMarkerChange,
+        ];
+
+        for mode in [CoordinationMode::Offline, CoordinationMode::Live] {
+            for &step in &all_steps {
+                // --- Part A: Interrupt replacement at `step`, then resume to completion ---
+                let dir = tempfile::tempdir().unwrap();
+                let backend = Arc::new(TestBackend::default());
+                let custody = make_custody(dir.path(), backend);
+                let old = install_initial_identity(&custody);
+                seed_pq_trust(dir.path(), old.fingerprint());
+
+                let serving = Arc::new(SpyServingControl::default());
+                let failing_coord = PqIdentityCoordinator::new(
+                    custody.clone(),
+                    serving.clone(),
+                    Arc::new(OfflineTrustTeardown),
+                    Arc::new(NoopCleanupTransport),
+                )
+                .with_step_hook(Arc::new(FailAtClearStep(step)));
+
+                let _ = failing_coord
+                    .upgrade_or_rotate(
+                        mode,
+                        PrepareRequest {
+                            target: SelectedTarget::Software(SoftwareFallbackTier::System),
+                            grants_consent: None,
+                        },
+                    )
+                    .await
+                    .err()
+                    .expect("expected injected failure");
+                // Old identity MUST still stand!
+                assert_eq!(custody.load().unwrap().fingerprint(), old.fingerprint());
+                if mode == CoordinationMode::Live {
+                    assert_eq!(serving.pauses.load(Ordering::SeqCst), 1);
+                    assert_eq!(serving.resumes.load(Ordering::SeqCst), 1);
+                }
+
+                // Resume without fault -> completes cleanly!
+                let clean_coord = PqIdentityCoordinator::new(
+                    custody.clone(),
+                    serving.clone(),
+                    Arc::new(OfflineTrustTeardown),
+                    Arc::new(NoopCleanupTransport),
+                );
+                let outcome = clean_coord
+                    .upgrade_or_rotate(
+                        mode,
+                        PrepareRequest {
+                            target: SelectedTarget::Software(SoftwareFallbackTier::System),
+                            grants_consent: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert_ne!(outcome.new_identity.fingerprint(), old.fingerprint());
+                assert_eq!(read_json(&dir.path().join("peers.json")), json!([]));
+                assert_eq!(read_json(&dir.path().join(REMOTES_FILE)), json!([]));
+                assert_eq!(read_json(&dir.path().join(WSL_DISTROS_FILE)), json!([]));
+                assert_settings_and_pins_preserved(dir.path());
+                if mode == CoordinationMode::Live {
+                    assert_eq!(serving.pauses.load(Ordering::SeqCst), 2);
+                    assert_eq!(serving.resumes.load(Ordering::SeqCst), 2);
+                } else {
+                    assert_eq!(serving.pauses.load(Ordering::SeqCst), 0);
+                    assert_eq!(serving.resumes.load(Ordering::SeqCst), 0);
+                }
+
+                // --- Part B: Interrupt reset at `step`, then resume to completion ---
+                let dir_r = tempfile::tempdir().unwrap();
+                let backend_r = Arc::new(TestBackend::default());
+                let custody_r = make_custody(dir_r.path(), backend_r);
+                let old_r = install_initial_identity(&custody_r);
+                seed_pq_trust(dir_r.path(), old_r.fingerprint());
+
+                let serving_r = Arc::new(SpyServingControl::default());
+                let failing_reset = PqIdentityCoordinator::new(
+                    custody_r.clone(),
+                    serving_r.clone(),
+                    Arc::new(OfflineTrustTeardown),
+                    Arc::new(NoopCleanupTransport),
+                )
+                .with_step_hook(Arc::new(FailAtClearStep(step)));
+
+                let _ = failing_reset
+                    .reset(mode)
+                    .await
+                    .expect_err("expected injected reset failure");
+                assert!(dir_r.path().join(IDENTITY_MARKER_FILE).exists());
+                if mode == CoordinationMode::Live {
+                    assert_eq!(serving_r.pauses.load(Ordering::SeqCst), 1);
+                    if step == TrustClearStep::CommitMarkerChange {
+                        assert_eq!(serving_r.unstarted.load(Ordering::SeqCst), 1);
+                    } else {
+                        assert_eq!(serving_r.resumes.load(Ordering::SeqCst), 1);
+                    }
+                }
+
+                let clean_reset = PqIdentityCoordinator::new(
+                    custody_r.clone(),
+                    serving_r.clone(),
+                    Arc::new(OfflineTrustTeardown),
+                    Arc::new(NoopCleanupTransport),
+                );
+                let reset_outcome = clean_reset.reset(mode).await.unwrap();
+                assert_eq!(reset_outcome.old_fingerprint, Some(old_r.fingerprint()));
+                assert_eq!(
+                    custody_r.status().unwrap().record,
+                    IdentityRecordState::Absent
+                );
+                assert_eq!(read_json(&dir_r.path().join("peers.json")), json!([]));
+                assert_settings_and_pins_preserved(dir_r.path());
+                if mode == CoordinationMode::Live {
+                    assert!(serving_r.unstarted.load(Ordering::SeqCst) >= 1);
+                }
+            }
+        }
     }
 
     struct DynamicPeerCeilings(Mutex<HashMap<String, PostureCeiling>>);
@@ -1640,12 +2112,16 @@ mod tests {
         let remote_fp = fp_hex(0x51);
         seed_pq_trust(dir.path(), old.fingerprint());
 
-        // Set up a live `PqServingCore` with an active Invite so we verify invites are cleared.
+        // Set up a live `PqServingCore` with an active Invite AND a connection registered
+        // between `connections.register()` and `bind_connection_revocation()` so we verify
+        // both invites and in-flight/unregistered-peer connections are revoked!
         let pq_core = PqServingCore::new(
             old.signer.clone(),
             "server-a",
             crate::pairing::PairingProtocol::CURRENT,
         );
+        let active_conn = pq_core.register_connection_for_test();
+        assert!(active_conn.is_live());
         let _ = pq_core
             .issue_invite(
                 vec![Way::Direct("127.0.0.1:7777".parse().unwrap())],
@@ -1803,10 +2279,24 @@ mod tests {
             .unwrap();
 
         let core_for_teardown = pq_core.clone();
-        let teardown = Arc::new(SessionStoreTrustTeardown::new(store.clone(), move || {
-            core_for_teardown.clear_all_trust();
-            Ok(())
-        }));
+        let settled_actor_owners: Arc<Mutex<Vec<SessionId>>> = Arc::default();
+        let settled_ended_remotes: Arc<Mutex<Vec<SessionId>>> = Arc::default();
+        let actors_capture = Arc::clone(&settled_actor_owners);
+        let remotes_capture = Arc::clone(&settled_ended_remotes);
+        let teardown = Arc::new(
+            SessionStoreTrustTeardown::new(store.clone(), move || {
+                core_for_teardown.clear_all_trust();
+                Ok(())
+            })
+            .with_deleted_session_settler(move |deleted| {
+                actors_capture.lock().unwrap().extend(deleted.actor_owners);
+                Ok(())
+            })
+            .with_ended_remote_delegation_settler(move |ended| {
+                remotes_capture.lock().unwrap().extend_from_slice(ended);
+                Ok(())
+            }),
+        );
         let coord = PqIdentityCoordinator::new(
             custody,
             Arc::new(NoopServingControl),
@@ -1826,8 +2316,17 @@ mod tests {
             .unwrap();
         ceilings.0.lock().unwrap().clear();
 
+        assert!(
+            !active_conn.is_live(),
+            "clear_all_trust must revoke active connections registered on self.connections"
+        );
         assert_eq!(outcome.cleared.peer_owned_trees_deleted, 1);
         assert_eq!(outcome.cleared.remote_delegations_failed, 1);
+        assert_eq!(*settled_actor_owners.lock().unwrap(), vec![peer_subagent]);
+        assert_eq!(
+            *settled_ended_remotes.lock().unwrap(),
+            vec![remote_subagent]
+        );
         assert!(pq_core.list_peers().is_empty());
         assert!(pq_core.remotes().list().is_empty());
         assert!(store.snapshot(peer_subagent).is_none());

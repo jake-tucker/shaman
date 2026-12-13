@@ -202,6 +202,39 @@ pub fn has_pending_phone_legacy_migration(directory: &Path) -> Result<bool, Phon
     }
 }
 
+/// Returns `true` if `phone-identity.json` is absent and `thin-client.json`
+/// still carries an unretired legacy P-256 `key` record.
+pub(crate) fn has_unretired_phone_legacy_key(directory: &Path) -> Result<bool, PhoneCustodyError> {
+    let pq_path = directory.join(PHONE_IDENTITY_FILE);
+    match fs::metadata(&pq_path) {
+        Ok(_) => return Ok(false),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(PhoneCustodyError::Persistence {
+                message: format!("Could not check {}: {err}", pq_path.display()),
+            });
+        }
+    }
+    let device_path = directory.join(RECORD_FILE);
+    let bytes = match fs::read(&device_path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(PhoneCustodyError::Persistence {
+                message: format!("Could not read {}: {err}", device_path.display()),
+            });
+        }
+    };
+    let value: serde_json::Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(_) => return Ok(false),
+    };
+    Ok(value
+        .as_object()
+        .and_then(|obj| obj.get("key"))
+        .is_some_and(|key| !key.is_null()))
+}
+
 /// Inspects `directory` strictly from disk without touching Keychain, Secure
 /// Enclave, or network.
 pub fn inspect_phone_legacy_state(

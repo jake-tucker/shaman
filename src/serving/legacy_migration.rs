@@ -48,9 +48,10 @@ use super::{
 };
 use crate::{
     pairing::{REMOTES_FILE, fingerprint as legacy_fingerprint, relay::RELAYS_FILE},
+    protocol::SessionId,
     runtime::{protect_current_user_file, replace_private_file},
     secret_store::ItemId,
-    sessions::{DeleteSessionError, RemoteEnding, SessionStore},
+    sessions::{DeleteSessionError, DeletedSession, RemoteEnding, SessionStore},
     wsl::WSL_DISTROS_FILE,
 };
 
@@ -332,6 +333,38 @@ pub(crate) fn has_pending_server_legacy_migration(data_dir: &Path) -> Result<boo
     }
 }
 
+/// Returns `true` if `data_dir` contains an unretired pre-break unmarked
+/// `server-identity.pk8` key file (when `server-identity.json` is absent or
+/// still present beside it; PQ software keys use UUID-named `.seed` files).
+pub(crate) fn has_unretired_legacy_pk8(data_dir: &Path) -> Result<bool> {
+    let path = data_dir.join(LEGACY_KEY_FILE);
+    match fs::metadata(&path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err).with_context(|| format!("check {}", path.display())),
+    }
+}
+
+/// Checks whether `data_dir` still holds unretired legacy state (either an
+/// interrupted `legacy-identity-migration.json` journal or an unretired
+/// `server-identity.pk8` key file) that must be retired before custody
+/// creates, loads, replaces, or resets a PQ identity.
+pub(crate) fn unretired_legacy_guard_reason(data_dir: &Path) -> Result<Option<&'static str>> {
+    if has_pending_server_legacy_migration(data_dir)? {
+        return Ok(Some(
+            "a legacy identity migration is still in progress; finish retiring legacy trust \
+             before changing or using a post-quantum identity",
+        ));
+    }
+    if has_unretired_legacy_pk8(data_dir)? {
+        return Ok(Some(
+            "an unretired legacy server-identity.pk8 key is present; run legacy retirement \
+             before creating, loading, replacing, or resetting a post-quantum identity",
+        ));
+    }
+    Ok(None)
+}
+
 /// Inspects `data_dir` strictly from disk without touching hardware, network,
 /// or any trust store.
 pub(crate) fn inspect_server_legacy_state(data_dir: &Path) -> Result<ServerLegacyInspection> {
@@ -526,13 +559,25 @@ impl ServerTrustTeardown for OfflineTrustTeardown {
     }
 }
 
+type LiveClearHook = Arc<dyn Fn() -> Result<()> + Send + Sync>;
+type DeletedSessionSettler = Arc<dyn Fn(DeletedSession) -> Result<()> + Send + Sync>;
+type EndedRemoteDelegationsSettler = Arc<dyn Fn(&[SessionId]) -> Result<()> + Send + Sync>;
+
 /// Production-faithful [`ServerTrustTeardown`] backed by a real [`SessionStore`],
 /// removing every peer-owned subagent tree (active or idle) and failing every
 /// outstanding remote delegation while preserving ordinary sessions, historical
 /// attribution, and ADR-0107 `heard_peers` restrictions.
+///
+/// Callers wire live settlement hooks via [`Self::with_deleted_session_settler`]
+/// (to close active `actor_owners`, clear abandoned move destinations, reclaim
+/// orphan worktree repositories, and propagate nested remote subagent deletions)
+/// and [`Self::with_ended_remote_delegation_settler`] (to stop remote followers
+/// and persist SQLite removal of ended remote delegation links).
 pub(crate) struct SessionStoreTrustTeardown {
     sessions: SessionStore,
-    on_clear_live: Arc<dyn Fn() -> Result<()> + Send + Sync>,
+    on_clear_live: LiveClearHook,
+    on_peer_tree_deleted: DeletedSessionSettler,
+    on_remote_delegations_ended: EndedRemoteDelegationsSettler,
 }
 
 impl SessionStoreTrustTeardown {
@@ -543,7 +588,32 @@ impl SessionStoreTrustTeardown {
         Self {
             sessions,
             on_clear_live: Arc::new(on_clear_live),
+            on_peer_tree_deleted: Arc::new(|_| Ok(())),
+            on_remote_delegations_ended: Arc::new(|_| Ok(())),
         }
+    }
+
+    /// Registers a settler invoked for every [`DeletedSession`] produced when
+    /// deleting a peer-owned subagent tree (closing active `actor_owners`,
+    /// settling abandoned destinations, orphan worktrees, and nested remote
+    /// subagents).
+    pub(crate) fn with_deleted_session_settler(
+        mut self,
+        settler: impl Fn(DeletedSession) -> Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.on_peer_tree_deleted = Arc::new(settler);
+        self
+    }
+
+    /// Registers a settler invoked with the ended remote delegation
+    /// [`SessionId`]s returned by `SessionStore::end_remote_subagents` (so live
+    /// servers stop remote followers and persist SQLite removal).
+    pub(crate) fn with_ended_remote_delegation_settler(
+        mut self,
+        settler: impl Fn(&[SessionId]) -> Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.on_remote_delegations_ended = Arc::new(settler);
+        self
     }
 }
 
@@ -561,7 +631,10 @@ impl ServerTrustTeardown for SessionStoreTrustTeardown {
         let mut deleted_trees = 0usize;
         for (session_id, owner) in doomed {
             match self.sessions.delete_owned_by_peer(session_id, &owner) {
-                Ok(_deleted) => deleted_trees += 1,
+                Ok(deleted) => {
+                    (self.on_peer_tree_deleted)(deleted)?;
+                    deleted_trees += 1;
+                }
                 Err(DeleteSessionError::SessionNotFound) => {}
                 Err(err) => {
                     return Err(anyhow!(
@@ -588,6 +661,9 @@ impl ServerTrustTeardown for SessionStoreTrustTeardown {
         let ended = self
             .sessions
             .end_remote_subagents(&targets, RemoteEnding::PairingEnded);
+        if !ended.is_empty() {
+            (self.on_remote_delegations_ended)(&ended)?;
+        }
         Ok(ended.len())
     }
 }
@@ -765,10 +841,17 @@ impl ServerLegacyMigration {
             self.hook.after_step(MigrationStep::WriteJournal)?;
         }
 
-        // Step 2: Pause live serving, cut peer connections, discard invites/codes/offers.
-        self.run_step(MigrationStep::ClearLivePending, &mut journal, || {
-            self.teardown.clear_live_and_pending()
-        })?;
+        // Step 2: ALWAYS run in-memory live teardown on every run and every
+        // journal resume (never gate on `journal.is_completed`), so in-memory
+        // peer connections, invites, short codes, and pending offers in a
+        // restarted process are cleared unconditionally.
+        self.hook.before_step(MigrationStep::ClearLivePending)?;
+        self.teardown.clear_live_and_pending()?;
+        if !journal.is_completed(MigrationStep::ClearLivePending) {
+            journal.mark_completed(MigrationStep::ClearLivePending);
+            journal.write_with(&journal_path, &self.write_file)?;
+        }
+        self.hook.after_step(MigrationStep::ClearLivePending)?;
 
         // Step 3: Clear `peers.json` (peers, grants, pending held offers) and delete
         // peer-owned subagent trees (preserving ordinary sessions, history, and ADR-0107).
@@ -1318,6 +1401,13 @@ mod tests {
                 "future_policy_key": 99
             }),
         );
+        // Settings & configuration pins (`shaman.json` / `shaman.jsonc` with `serving.relays`).
+        let settings_json =
+            br#"{"serving":{"enabled":true,"relays":["https://relay.example.com"]}}"#;
+        let settings_jsonc =
+            br#"// user config\n{"serving":{"enabled":true,"relays":["https://relay.example.com"]}}"#;
+        fs::write(dir.join("shaman.json"), settings_json).unwrap();
+        fs::write(dir.join("shaman.jsonc"), settings_jsonc).unwrap();
     }
 
     #[test]
@@ -1597,6 +1687,17 @@ mod tests {
                 enabled: true,
                 port: Some(0x5349_0042),
             }
+        );
+
+        // Settings (`shaman.json` / `shaman.jsonc`) and `serving.relays` config pins preserved!
+        assert_eq!(
+            read_json(&dir.path().join("shaman.json")),
+            json!({"serving": {"enabled": true, "relays": ["https://relay.example.com"]}})
+        );
+        assert!(
+            fs::read_to_string(dir.path().join("shaman.jsonc"))
+                .unwrap()
+                .contains("https://relay.example.com")
         );
 
         // Pre-break software consent cleared; unknown future policy field preserved!
@@ -2056,8 +2157,23 @@ mod tests {
         assert_eq!(store.remote_targets().len(), 1);
         assert_eq!(store.peer_owned().len(), 1);
 
-        // Run automatic legacy retirement with live `SessionStoreTrustTeardown`!
-        let teardown = Arc::new(SessionStoreTrustTeardown::new(store.clone(), || Ok(())));
+        // Run automatic legacy retirement with live `SessionStoreTrustTeardown` and
+        // explicit settlement hooks for DeletedSession and ended remote delegations!
+        let settled_actor_owners: Arc<Mutex<Vec<SessionId>>> = Arc::default();
+        let settled_ended_remotes: Arc<Mutex<Vec<SessionId>>> = Arc::default();
+        let actors_capture = Arc::clone(&settled_actor_owners);
+        let remotes_capture = Arc::clone(&settled_ended_remotes);
+        let teardown = Arc::new(
+            SessionStoreTrustTeardown::new(store.clone(), || Ok(()))
+                .with_deleted_session_settler(move |deleted| {
+                    actors_capture.lock().unwrap().extend(deleted.actor_owners);
+                    Ok(())
+                })
+                .with_ended_remote_delegation_settler(move |ended| {
+                    remotes_capture.lock().unwrap().extend_from_slice(ended);
+                    Ok(())
+                }),
+        );
         let outcome = ServerLegacyMigration::new(
             dir.path().to_path_buf(),
             teardown,
@@ -2079,6 +2195,23 @@ mod tests {
         };
         assert_eq!(report.peer_owned_trees_deleted, 1);
         assert_eq!(report.remote_delegations_failed, 1);
+
+        // DeletedSession settler received the peer-owned head AND its B-local descendant!
+        let settled_actors = settled_actor_owners.lock().unwrap().clone();
+        assert!(
+            settled_actors.contains(&peer_subagent_id),
+            "peer-owned head must be handed to DeletedSession settler"
+        );
+        assert!(
+            settled_actors.contains(&peer_child),
+            "B-local descendant must be handed to DeletedSession settler"
+        );
+
+        // Ended remote delegation settler received the failed remote subagent ID!
+        assert_eq!(
+            *settled_ended_remotes.lock().unwrap(),
+            vec![remote_subagent_id]
+        );
 
         // Entire peer-owned tree (head AND B-local child!) is GONE!
         assert!(store.peer_owned().is_empty());
@@ -2128,6 +2261,65 @@ mod tests {
                     None,
                 )
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn resume_from_journal_always_runs_in_memory_live_teardown_unconditionally() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingTeardown(AtomicUsize);
+        impl ServerTrustTeardown for CountingTeardown {
+            fn clear_live_and_pending(&self) -> Result<()> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn remove_peer_owned_trees(&self, _peer_ids: &[String]) -> Result<usize> {
+                Ok(0)
+            }
+            fn fail_remote_delegations(&self, _remote_fingerprints: &[String]) -> Result<usize> {
+                Ok(0)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        seed_full_legacy_dir(
+            dir.path(),
+            Some(json!({ "kept_in": "file", "fingerprint": legacy_fp(0x88) })),
+            true,
+        );
+
+        let teardown = Arc::new(CountingTeardown(AtomicUsize::new(0)));
+        // Crash at ClearPeers — AFTER ClearLivePending was already completed & journaled.
+        let _ = ServerLegacyMigration::new(
+            dir.path().to_path_buf(),
+            teardown.clone(),
+            Arc::new(NoopLegacyExternalKeyDeleter),
+        )
+        .with_step_hook(InterruptAtStep::before(MigrationStep::ClearPeers))
+        .run()
+        .expect_err("expected crash before ClearPeers");
+        assert_eq!(teardown.0.load(Ordering::SeqCst), 1);
+
+        // Resume from journal: ClearLivePending MUST run again unconditionally!
+        let resumed = ServerLegacyMigration::new(
+            dir.path().to_path_buf(),
+            teardown.clone(),
+            Arc::new(NoopLegacyExternalKeyDeleter),
+        )
+        .run()
+        .unwrap();
+        assert!(matches!(
+            resumed,
+            ServerMigrationOutcome::Retired(ServerMigrationReport {
+                resumed_from_journal: true,
+                ..
+            })
+        ));
+        assert_eq!(
+            teardown.0.load(Ordering::SeqCst),
+            2,
+            "in-memory live teardown must run unconditionally on resume"
         );
     }
 }

@@ -463,8 +463,10 @@ impl PqServingCore {
     }
 
     /// Clears all in-memory pairing trust on this Serving core (invites,
-    /// enrolled peers, revocation tombstones, awaiting connections, and remote
-    /// records) in strict lock order, revoking any active peer connections.
+    /// enrolled peers, revocation tombstones, awaiting connections, every
+    /// registered live connection, and remote records) in strict lock order,
+    /// revoking any active peer connections — including connections registered
+    /// between `connections.register()` and `bind_connection_revocation()`.
     pub(crate) fn clear_all_trust(&self) {
         let mut invites = self
             .invites
@@ -494,7 +496,13 @@ impl PqServingCore {
         drop(revocations);
         drop(peers);
         drop(invites);
+        self.connections.revoke_all();
         self.remotes.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn register_connection_for_test(&self) -> Arc<ConnectionRevocation> {
+        self.connections.register()
     }
 
     /// Looks up an enrolled Peer from a freshly authenticated connection
