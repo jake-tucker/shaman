@@ -275,11 +275,23 @@ pub(crate) struct PqIdentityPolicy {
     pub(crate) later: serde_json::Map<String, serde_json::Value>,
 }
 
+/// Pre-break ADR-0096 policy keys that must be stripped when writing
+/// [`PqIdentityPolicy`] so legacy P-256 fallback consent is never re-emitted.
+const LEGACY_POLICY_KEYS: [&str; 2] = ["allow_software", "dismissed_software_notice_fingerprint"];
+
 #[cfg_attr(not(test), allow(dead_code))]
 impl PqIdentityPolicy {
     /// Where the policy for `data_dir` lives.
     pub(crate) fn path(data_dir: &Path) -> PathBuf {
         data_dir.join(POLICY_FILE)
+    }
+
+    /// Removes pre-break ADR-0096 legacy keys from `later` while preserving
+    /// genuinely unknown future fields.
+    pub(crate) fn strip_legacy_fields(&mut self) {
+        for key in LEGACY_POLICY_KEYS {
+            self.later.remove(key);
+        }
     }
 
     /// Reads the machine-local policy from `data_dir`.
@@ -292,8 +304,9 @@ impl PqIdentityPolicy {
         match fs::read(&path) {
             Ok(bytes) => {
                 protect_current_user_file(&path)?;
-                let policy: Self = serde_json::from_slice(&bytes)
+                let mut policy: Self = serde_json::from_slice(&bytes)
                     .with_context(|| format!("read server identity policy {path:?}"))?;
+                policy.strip_legacy_fields();
                 policy.validate(&path)?;
                 Ok(policy)
             }
@@ -322,15 +335,17 @@ impl PqIdentityPolicy {
     }
 
     /// Writes this policy atomically, owner-only, using an injectable writer
-    /// (for disk failure tests).
+    /// (for disk failure tests). Strips any pre-break legacy keys before writing.
     pub(crate) fn write_with(
         &self,
         data_dir: &Path,
         write_file: impl FnOnce(&Path, &[u8]) -> Result<()>,
     ) -> Result<()> {
         let path = Self::path(data_dir);
+        let mut cleaned = self.clone();
+        cleaned.strip_legacy_fields();
         let mut encoded =
-            serde_json::to_vec_pretty(self).context("encode server identity policy")?;
+            serde_json::to_vec_pretty(&cleaned).context("encode server identity policy")?;
         encoded.push(b'\n');
         write_file(&path, &encoded)
             .with_context(|| format!("write server identity policy {path:?}"))
@@ -543,18 +558,38 @@ mod tests {
     }
 
     #[test]
-    fn pq_policy_ignores_pre_break_legacy_allow_software_consent() {
+    fn pq_policy_ignores_and_strips_pre_break_legacy_fields() {
         let dir = tempfile::tempdir().unwrap();
         let path = PqIdentityPolicy::path(dir.path());
         fs::write(
             &path,
-            r#"{ "allow_software": "file", "dismissed_software_notice_fingerprint": "sha256:old" }"#,
+            r#"{ "allow_software": "file", "dismissed_software_notice_fingerprint": "sha256:old", "future_field": 42 }"#,
         )
         .unwrap();
 
-        let policy = PqIdentityPolicy::read(dir.path()).unwrap();
+        let mut policy = PqIdentityPolicy::read(dir.path()).unwrap();
         assert!(!policy.allows_software(SoftwareFallbackTier::System));
         assert!(!policy.allows_software(SoftwareFallbackTier::File));
+        assert!(!policy.later.contains_key("allow_software"));
+        assert!(
+            !policy
+                .later
+                .contains_key("dismissed_software_notice_fingerprint")
+        );
+        assert_eq!(policy.later.get("future_field"), Some(&json!(42)));
+
+        // Re-inserting legacy keys manually into `later` must still be stripped on write.
+        policy
+            .later
+            .insert("allow_software".to_owned(), json!("file"));
+        policy.grant_consent(SoftwareFallbackTier::System);
+        policy.write(dir.path()).unwrap();
+
+        let written: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let obj = written.as_object().unwrap();
+        assert!(!obj.contains_key("allow_software"));
+        assert!(!obj.contains_key("dismissed_software_notice_fingerprint"));
+        assert_eq!(obj.get("future_field"), Some(&json!(42)));
     }
 
     #[test]

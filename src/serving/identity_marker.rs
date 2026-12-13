@@ -218,6 +218,31 @@ impl StorageReference {
         }
     }
 
+    /// Bare human-readable storage noun phrase without leading prepositions or
+    /// trailing qualifiers, suitable for interpolation in sentences such as
+    /// `"Keys kept in {storage_name} alone..."` or
+    /// `"identity marker expects {storage_name} from another platform"`.
+    pub(crate) const fn storage_name(&self) -> &'static str {
+        match self {
+            Self::MacosSecureEnclave { .. } => "the Secure Enclave",
+            Self::MacosHybrid { .. } => "the Secure Enclave and login keychain",
+            Self::WindowsHybrid {
+                ml_dsa_65: WindowsSoftwareRef::SoftwareKsp { .. },
+                ..
+            } => "the TPM and Windows Software Key Storage Provider",
+            Self::WindowsHybrid {
+                ml_dsa_65: WindowsSoftwareRef::DpapiSeed { .. },
+                ..
+            } => "the TPM and Windows DPAPI storage",
+            Self::LinuxHybrid { .. } => "the TPM and TPM-sealed storage",
+            Self::MacosKeychain { .. } => "the login keychain",
+            Self::WindowsSoftwareKsp { .. } => "the Windows Software Key Storage Provider",
+            Self::WindowsDpapiSeed { .. } => "Windows DPAPI storage",
+            Self::LinuxSecretService { .. } => "the Secret Service keyring",
+            Self::SoftwareFile { .. } => "an owner-only file in the data directory",
+        }
+    }
+
     /// Human-readable storage description leading local status lines (Spec #1130, #1123).
     pub(crate) const fn display_location(&self) -> &'static str {
         match self {
@@ -420,6 +445,44 @@ impl IdentityMarker {
                     "unsupported strategy/algorithm combination ({strategy}, {algorithm})"
                 ),
             });
+        }
+
+        // Check `storage.kind` (and nested Windows hybrid store tag) before strict
+        // deserialization so a newer storage backend (such as future native TPM ML-DSA)
+        // classifies as Unsupported rather than Corrupt.
+        if let Some(storage_obj) = obj.get("storage").and_then(serde_json::Value::as_object)
+            && let Some(kind_str) = storage_obj.get("kind").and_then(serde_json::Value::as_str)
+        {
+            match kind_str {
+                "macos_secure_enclave"
+                | "macos_hybrid"
+                | "linux_hybrid"
+                | "macos_keychain"
+                | "windows_software_ksp"
+                | "windows_dpapi_seed"
+                | "linux_secret_service"
+                | "software_file" => {}
+                "windows_hybrid" => {
+                    if let Some(store_str) = storage_obj
+                        .get("ml_dsa_65")
+                        .and_then(serde_json::Value::as_object)
+                        .and_then(|sw| sw.get("store"))
+                        .and_then(serde_json::Value::as_str)
+                        && !matches!(store_str, "software_ksp" | "dpapi_seed")
+                    {
+                        return Err(MarkerReadError::Unsupported {
+                            detail: format!(
+                                "unsupported Windows hybrid software store {store_str:?}"
+                            ),
+                        });
+                    }
+                }
+                other => {
+                    return Err(MarkerReadError::Unsupported {
+                        detail: format!("unsupported marker storage kind {other:?}"),
+                    });
+                }
+            }
         }
 
         let marker: Self =
@@ -919,6 +982,31 @@ mod tests {
         let bad_combo = br#"{ "format": 1, "strategy": "software", "algorithm": "ml_dsa_65", "fingerprint": "00", "storage": {} }"#;
         let err = IdentityMarker::from_json_bytes(bad_combo).unwrap_err();
         assert!(matches!(err, MarkerReadError::Unsupported { .. }));
+
+        // Unknown future storage.kind under format 1 (e.g., future native TPM ML-DSA)
+        // must classify as Unsupported rather than Corrupt so saved state is preserved.
+        let future_storage_kind = format!(
+            r#"{{ "format": 1, "strategy": "hardware", "algorithm": "ml_dsa_87", "fingerprint": "{}", "storage": {{ "kind": "linux_tpm_ml_dsa", "handle": "0x81000001" }} }}"#,
+            sample_fp(0x77)
+        );
+        let err = IdentityMarker::from_json_bytes(future_storage_kind.as_bytes()).unwrap_err();
+        assert!(
+            matches!(err, MarkerReadError::Unsupported { .. }),
+            "{err:?}"
+        );
+        assert_eq!(err.user_message(), UNKNOWN_IDENTITY_MESSAGE);
+
+        let future_win_store = format!(
+            r#"{{ "format": 1, "strategy": "hybrid", "algorithm": "id_mldsa65_ecdsa_p256_sha512", "fingerprint": "{}", "storage": {{ "kind": "windows_hybrid", "p256_tpm_item": "{}", "ml_dsa_65": {{ "store": "future_vsm_ksp" }} }} }}"#,
+            sample_fp(0x78),
+            ItemId::random()
+        );
+        let err = IdentityMarker::from_json_bytes(future_win_store.as_bytes()).unwrap_err();
+        assert!(
+            matches!(err, MarkerReadError::Unsupported { .. }),
+            "{err:?}"
+        );
+        assert_eq!(err.user_message(), UNKNOWN_IDENTITY_MESSAGE);
 
         let invalid_json = b"{ not json";
         let err = IdentityMarker::from_json_bytes(invalid_json).unwrap_err();

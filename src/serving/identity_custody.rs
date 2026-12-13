@@ -326,6 +326,79 @@ impl fmt::Display for BackendError {
 
 impl std::error::Error for BackendError {}
 
+/// Status returned by [`ProbeStepContext::tick`] during an in-flight probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProbeStepTick {
+    /// Probe may continue with `remaining` budget left in the 10-second total budget.
+    Continue { remaining: Duration },
+    /// Cooperative cancellation was requested; abort the probe immediately.
+    Cancelled,
+    /// The 10-second total probe budget has been reached; abort the probe immediately.
+    TimedOut,
+}
+
+/// In-flight probe context passed to [`IdentityBackend::probe_capability`].
+///
+/// Allows a single slow platform call to observe cooperative cancellation,
+/// enforce the shared 10-second total budget, and emit 2-second (`SlowWait`)
+/// and 8-second (`ExtendedWait`) progress milestones while still running.
+pub(crate) struct ProbeStepContext<'a> {
+    challenge: &'a [u8],
+    start: Duration,
+    clock: &'a dyn Clock,
+    cancel: &'a ProbeCancellation,
+    checklist: &'a [ProbeCheckItem],
+    last_stage: &'a mut ProbeWaitStage,
+    on_progress: &'a mut dyn FnMut(ProbeProgress),
+}
+
+impl<'a> ProbeStepContext<'a> {
+    /// Fresh local challenge bytes that must be signed and verified during the probe.
+    pub(crate) fn challenge(&self) -> &'a [u8] {
+        self.challenge
+    }
+
+    /// Remaining duration within the shared 10-second total probe budget.
+    pub(crate) fn remaining_budget(&self) -> Duration {
+        let elapsed = self.clock.now().saturating_sub(self.start);
+        PROBE_TOTAL_BUDGET.saturating_sub(elapsed)
+    }
+
+    /// Returns whether cooperative cancellation has been requested.
+    #[allow(dead_code)]
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    /// Polls cancellation, updates elapsed wait milestones (emitting progress at
+    /// 2s and 8s in-flight), and enforces the 10-second total budget.
+    pub(crate) fn tick(&mut self) -> ProbeStepTick {
+        if self.cancel.is_cancelled() {
+            return ProbeStepTick::Cancelled;
+        }
+        let elapsed = self.clock.now().saturating_sub(self.start);
+        let stage = ProbeWaitStage::for_elapsed(elapsed);
+        if stage != *self.last_stage {
+            *self.last_stage = stage;
+            (self.on_progress)(ProbeProgress {
+                elapsed,
+                wait_stage: stage,
+                wait_notice: stage.notice(),
+                checklist: self.checklist.to_vec(),
+                finished: false,
+                folded_summary: None,
+            });
+        }
+        if elapsed >= PROBE_TOTAL_BUDGET {
+            ProbeStepTick::TimedOut
+        } else {
+            ProbeStepTick::Continue {
+                remaining: PROBE_TOTAL_BUDGET.saturating_sub(elapsed),
+            }
+        }
+    }
+}
+
 /// Injectable platform custody seam implemented by native slices (#1134 Apple,
 /// #1135 Windows, #1136 Linux) and deterministic test fakes.
 ///
@@ -341,17 +414,17 @@ pub(crate) trait IdentityBackend: Send + Sync {
         storage.is_native_platform()
     }
 
-    /// Probes one capability within `remaining_budget`.
+    /// Probes one capability using `ctx` (fresh local challenge, remaining
+    /// budget, in-flight cancellation, and 2s/8s progress ticks).
     ///
     /// Implementations should use temporary keys where possible, verify the
-    /// fresh local `challenge` (including both hybrid halves), delete any
+    /// fresh local challenge (including both hybrid halves), delete any
     /// temporary key before returning, and return `ConfirmedUnsupported` ONLY
     /// on confirmed lack of support.
     fn probe_capability(
         &self,
         target: ProbeTarget,
-        challenge: &[u8],
-        remaining_budget: Duration,
+        ctx: &mut ProbeStepContext<'_>,
     ) -> CapabilityProbeResult;
 
     /// Creates a new key for `target` without touching `server-identity.json`.
@@ -505,12 +578,13 @@ pub(crate) struct StoredIdentitySummary {
 impl StoredIdentitySummary {
     fn from_validated(validated: &ValidatedMarker, warns_of_software: bool) -> Self {
         let storage_location = validated.marker.storage.display_location();
+        let storage_name = validated.marker.storage.storage_name();
         let software_warning = if warns_of_software {
             validated
                 .marker
                 .storage
                 .software_tier()
-                .map(|tier| software_risk_explanation(tier, storage_location))
+                .map(|tier| software_risk_explanation(tier, storage_name))
         } else {
             None
         };
@@ -919,8 +993,32 @@ impl IdentityCustody {
         cancel: &ProbeCancellation,
         on_progress: &mut dyn FnMut(ProbeProgress),
     ) -> ProbeOutcome {
+        if current_kind == IdentityKind::HardwareMlDsa87 {
+            let folded_summary =
+                "Already using the strongest identity protection (hardware ML-DSA-87)".to_owned();
+            on_progress(ProbeProgress {
+                elapsed: Duration::ZERO,
+                wait_stage: ProbeWaitStage::Normal,
+                wait_notice: None,
+                checklist: Vec::new(),
+                finished: true,
+                folded_summary: Some(folded_summary.clone()),
+            });
+            return ProbeOutcome::Completed(ProbeReport {
+                capabilities: ProbedCapabilities {
+                    platform: self.0.backend.platform_names(),
+                    ..ProbedCapabilities::default()
+                },
+                elapsed: Duration::ZERO,
+                wait_stage: ProbeWaitStage::Normal,
+                timed_out: false,
+                cancelled: false,
+                checklist: Vec::new(),
+                folded_summary,
+            });
+        }
         let targets: Vec<ProbeTarget> = match current_kind {
-            IdentityKind::HardwareMlDsa87 => Vec::new(),
+            IdentityKind::HardwareMlDsa87 => unreachable!(),
             IdentityKind::HardwareMlDsa65 => vec![ProbeTarget::HardwareMlDsa87],
             IdentityKind::HybridMlDsa65EcdsaP256Sha512 => {
                 vec![ProbeTarget::HardwareMlDsa87, ProbeTarget::HardwareMlDsa65]
@@ -1031,13 +1129,12 @@ impl IdentityCustody {
                 break;
             }
 
-            let remaining = PROBE_TOTAL_BUDGET.saturating_sub(elapsed);
             checklist[idx].status = ProbeCheckStatus::InProgress;
-            let stage = ProbeWaitStage::for_elapsed(elapsed);
+            let mut last_stage = ProbeWaitStage::for_elapsed(elapsed);
             on_progress(ProbeProgress {
                 elapsed,
-                wait_stage: stage,
-                wait_notice: stage.notice(),
+                wait_stage: last_stage,
+                wait_notice: last_stage.notice(),
                 checklist: checklist.clone(),
                 finished: false,
                 folded_summary: None,
@@ -1062,9 +1159,18 @@ impl IdentityCustody {
                 }
             };
 
-            let raw_result = inner
-                .backend
-                .probe_capability(target, &challenge, remaining);
+            let raw_result = {
+                let mut ctx = ProbeStepContext {
+                    challenge: &challenge,
+                    start,
+                    clock: inner.clock.as_ref(),
+                    cancel,
+                    checklist: &checklist,
+                    last_stage: &mut last_stage,
+                    on_progress,
+                };
+                inner.backend.probe_capability(target, &mut ctx)
+            };
 
             if cancel.is_cancelled() {
                 cancelled = true;
@@ -1412,6 +1518,7 @@ impl IdentityCustody {
             if let Err(err) = (inner.write_file)(&seed_path, seed.as_slice())
                 .with_context(|| format!("write server identity seed {seed_path:?}"))
             {
+                best_effort_remove_file(&seed_path);
                 drop(signer);
                 return Err(CustodyFailure::Persistence {
                     detail: format!("{err:#}"),
@@ -1442,6 +1549,14 @@ impl IdentityCustody {
                 // Marker is in place on disk, so do NOT delete backing keys; retry once for
                 // durability before ever caching or using the identity.
                 if let Err(err) = inner.write_marker_once(&validated.marker) {
+                    // The marker on disk now names the replacement, so clear any stale cached
+                    // identity to avoid split-brain between memory and disk on Replace.
+                    let stale = {
+                        let mut held = inner.write_held();
+                        held.generation += 1;
+                        held.loaded.take()
+                    };
+                    drop(stale);
                     return Err(CustodyFailure::Persistence {
                         detail: format!("{err:#}"),
                     });
@@ -1456,24 +1571,9 @@ impl IdentityCustody {
 
         let raw_signer = signer.expect("durable marker keeps signer alive");
 
-        // Step 3: Persist newly granted tier consent and clear stale upgrade dismissals on replace.
-        if grants_consent.is_some() || mode == InstallMode::Replace {
-            let _ = PqIdentityPolicy::change_with(
-                &inner.data_dir,
-                |path, bytes| (inner.write_file)(path, bytes),
-                |policy| {
-                    if let Some(tier) = grants_consent {
-                        policy.grant_consent(tier);
-                    }
-                    if mode == InstallMode::Replace {
-                        policy.clear_dismissed_upgrades();
-                    }
-                },
-            );
-        }
-
-        // Step 4: Activate the new generation and drop the old handle outside the lock.
-        let (generation, old_loaded) = {
+        // Step 3: Activate the new generation, broadcast clear-invalidation under `write_held`,
+        // and drop the old handle outside the lock.
+        let (old_loaded, loaded) = {
             let mut held = inner.write_held();
             let generation = held.generation + 1;
             let watched_signer = IdentitySigner::new(WatchedSigner {
@@ -1490,16 +1590,16 @@ impl IdentityCustody {
                 &mut *held,
                 HeldState {
                     generation,
-                    loaded: Some(loaded),
+                    loaded: Some(loaded.clone()),
                     invalidation: None,
                 },
             );
-            (generation, old.loaded)
+            inner.invalidation_tx.send_replace(None);
+            (old.loaded, loaded)
         };
         drop(old_loaded);
-        inner.invalidation_tx.send_replace(None);
 
-        // Step 5: Best-effort cleanup of replaced identity's old seed file and external items.
+        // Step 4: Best-effort cleanup of replaced identity's old seed file and external items.
         let replaced_fingerprint = match existing_marker {
             Ok(Some(old)) if old.marker != validated.marker => {
                 if let Some(old_file) = old.marker.storage.file_name() {
@@ -1515,12 +1615,32 @@ impl IdentityCustody {
             Ok(None) | Err(_) => None,
         };
 
-        let loaded = inner
-            .read_held()
-            .loaded
-            .clone()
-            .expect("newly installed identity is cached");
-        debug_assert_eq!(loaded.generation, generation);
+        // Step 5: Persist newly granted tier consent (propagating write failures) and clear
+        // stale upgrade dismissals on replace.
+        if grants_consent.is_some() || mode == InstallMode::Replace {
+            let policy_result = PqIdentityPolicy::change_with(
+                &inner.data_dir,
+                |path, bytes| (inner.write_file)(path, bytes),
+                |policy| {
+                    if let Some(tier) = grants_consent {
+                        policy.grant_consent(tier);
+                    }
+                    if mode == InstallMode::Replace {
+                        policy.clear_dismissed_upgrades();
+                    }
+                },
+            );
+            if let Err(err) = policy_result {
+                if grants_consent.is_some() {
+                    return Err(CustodyFailure::Persistence {
+                        detail: format!("{err:#}"),
+                    });
+                }
+                tracing::warn!(
+                    "could not clear dismissed upgrade notices after identity replacement: {err:#}"
+                );
+            }
+        }
 
         Ok(InstalledIdentity {
             loaded,
@@ -1532,7 +1652,8 @@ impl IdentityCustody {
     /// ensures marker durability, and caches the saved identity.
     ///
     /// Never creates an identity when absent, and never caches an identity that
-    /// fails validation or its local challenge check.
+    /// fails validation or its local challenge check. Permanent failures on a
+    /// readable marker are recorded so [`Self::status`] reports `Unusable`.
     pub(crate) fn load(&self) -> std::result::Result<LoadedIdentity, CustodyFailure> {
         let inner = &self.0;
         if let Some(cached) = inner.read_held().loaded.clone() {
@@ -1569,15 +1690,22 @@ impl IdentityCustody {
             }
         };
 
+        let fail_load_problem = |problem: CustodyProblem| -> CustodyFailure {
+            if problem.disposition == RecoveryDisposition::ConfirmedPermanentLoss {
+                inner.record_load_permanent_failure(validated.fingerprint, problem.clone());
+            }
+            CustodyFailure::Problem(problem)
+        };
+
         if !inner
             .backend
             .is_supported_storage_platform(&validated.marker.storage)
         {
-            return Err(CustodyFailure::Problem(CustodyProblem::permanent(
+            return Err(fail_load_problem(CustodyProblem::permanent(
                 PermanentLossCause::PlatformMismatch,
                 format!(
-                    "identity marker expects {} storage from another platform",
-                    validated.marker.storage.display_location()
+                    "identity marker expects {} from another platform",
+                    validated.marker.storage.storage_name()
                 ),
             )));
         }
@@ -1585,17 +1713,23 @@ impl IdentityCustody {
         let raw_signer = match &validated.marker.storage {
             StorageReference::SoftwareFile { file_name } => {
                 let seed_path = inner.data_dir.join(file_name);
-                open_software_seed_file(&seed_path)?
+                match open_software_seed_file(&seed_path) {
+                    Ok(signer) => signer,
+                    Err(CustodyFailure::Problem(problem)) => {
+                        return Err(fail_load_problem(problem));
+                    }
+                    Err(other) => return Err(other),
+                }
             }
             storage => inner
                 .backend
                 .open(validated.kind, storage)
-                .map_err(|err| CustodyFailure::Problem(CustodyProblem::from_backend(err)))?,
+                .map_err(|err| fail_load_problem(CustodyProblem::from_backend(err)))?,
         };
 
         // Check algorithm / strategy match and whole 32-byte pin BEFORE signing.
         if raw_signer.kind() != validated.kind {
-            return Err(CustodyFailure::Problem(CustodyProblem::permanent(
+            return Err(fail_load_problem(CustodyProblem::permanent(
                 PermanentLossCause::AlgorithmMismatch,
                 format!(
                     "opened {:?}, expected {:?}",
@@ -1605,7 +1739,7 @@ impl IdentityCustody {
             )));
         }
         if raw_signer.fingerprint() != validated.fingerprint {
-            return Err(CustodyFailure::Problem(CustodyProblem::permanent(
+            return Err(fail_load_problem(CustodyProblem::permanent(
                 PermanentLossCause::FingerprintMismatch,
                 format!(
                     "expected {}, opened {}",
@@ -1624,7 +1758,7 @@ impl IdentityCustody {
             ))
         })?;
         if let Err(err) = raw_signer.self_check(&challenge) {
-            return Err(CustodyFailure::Problem(problem_from_self_check(err)));
+            return Err(fail_load_problem(problem_from_self_check(err)));
         }
 
         // Re-persist the marker durably before using the identity (covers post-rename
@@ -1635,27 +1769,35 @@ impl IdentityCustody {
                 detail: format!("{err:#}"),
             })?;
 
-        let mut held = inner.write_held();
-        let active_generation = if held.generation == generation {
-            generation
-        } else {
-            held.generation
+        let result = {
+            let mut held = inner.write_held();
+            if held.generation != generation {
+                if let Some(invalidation) = &held.invalidation {
+                    Err(CustodyFailure::Problem(invalidation.problem.clone()))
+                } else if let Some(existing) = held.loaded.clone() {
+                    Ok(existing)
+                } else {
+                    Err(CustodyFailure::Absent)
+                }
+            } else {
+                let watched = IdentitySigner::new(WatchedSigner {
+                    inner: raw_signer.clone(),
+                    generation,
+                    custody: Arc::downgrade(inner),
+                });
+                let loaded = LoadedIdentity {
+                    generation,
+                    marker: validated,
+                    signer: watched,
+                };
+                held.loaded = Some(loaded.clone());
+                held.invalidation = None;
+                inner.invalidation_tx.send_replace(None);
+                Ok(loaded)
+            }
         };
-        let watched = IdentitySigner::new(WatchedSigner {
-            inner: raw_signer,
-            generation: active_generation,
-            custody: Arc::downgrade(inner),
-        });
-        let loaded = LoadedIdentity {
-            generation: active_generation,
-            marker: validated,
-            signer: watched,
-        };
-        held.loaded = Some(loaded.clone());
-        held.invalidation = None;
-        drop(held);
-        inner.invalidation_tx.send_replace(None);
-        Ok(loaded)
+        drop(raw_signer);
+        result
     }
 
     /// Immediately invalidates the currently loaded identity (discarding both
@@ -1693,7 +1835,8 @@ impl IdentityCustody {
             detail: format!("{err:#}"),
         })?;
 
-        // Drop cached signer outside the lock before deleting external items.
+        // Broadcast under `write_held` and drop cached signer outside the lock before deleting
+        // external items.
         let old_loaded = {
             let mut held = inner.write_held();
             let next_gen = held.generation + 1;
@@ -1705,10 +1848,10 @@ impl IdentityCustody {
                     invalidation: None,
                 },
             );
+            inner.invalidation_tx.send_replace(None);
             old.loaded
         };
         drop(old_loaded);
-        inner.invalidation_tx.send_replace(None);
 
         let old_fingerprint = match old_marker {
             Ok(Some(old)) => {
@@ -1719,11 +1862,13 @@ impl IdentityCustody {
         };
 
         // Clear upgrade dismissals while preserving per-tier software consent across resets.
-        let _ = PqIdentityPolicy::change_with(
+        if let Err(err) = PqIdentityPolicy::change_with(
             &inner.data_dir,
             |path, bytes| (inner.write_file)(path, bytes),
             PqIdentityPolicy::clear_dismissed_upgrades,
-        );
+        ) {
+            tracing::warn!("could not clear dismissed upgrade notices during reset: {err:#}");
+        }
 
         Ok(old_fingerprint)
     }
@@ -1733,6 +1878,7 @@ impl IdentityCustody {
         &self,
         tier: SoftwareFallbackTier,
     ) -> Result<PqIdentityPolicy> {
+        let _op = self.0.lock_op();
         PqIdentityPolicy::change_with(
             &self.0.data_dir,
             |path, bytes| (self.0.write_file)(path, bytes),
@@ -1746,6 +1892,7 @@ impl IdentityCustody {
         &self,
         tier: SoftwareFallbackTier,
     ) -> Result<PqIdentityPolicy> {
+        let _op = self.0.lock_op();
         PqIdentityPolicy::change_with(
             &self.0.data_dir,
             |path, bytes| (self.0.write_file)(path, bytes),
@@ -1760,6 +1907,7 @@ impl IdentityCustody {
         current_fingerprint: &Fingerprint,
         best_available: IdentityKind,
     ) -> Result<PqIdentityPolicy> {
+        let _op = self.0.lock_op();
         PqIdentityPolicy::change_with(
             &self.0.data_dir,
             |path, bytes| (self.0.write_file)(path, bytes),
@@ -1798,7 +1946,7 @@ impl CustodyInner {
     }
 
     fn invalidate_generation(&self, generation: u64, reason: InvalidationReason) -> u64 {
-        let (next_gen, old_loaded, invalidation) = {
+        let (next_gen, old_loaded) = {
             let mut held = self.write_held();
             if held.generation != generation {
                 return held.generation;
@@ -1820,12 +1968,37 @@ impl CustodyInner {
                     invalidation: Some(invalidation.clone()),
                 },
             );
-            (next_gen, old.loaded, invalidation)
+            self.invalidation_tx.send_replace(Some(invalidation));
+            (next_gen, old.loaded)
         };
         // Drop signer outside the lock to close hardware handles and zeroize software keys.
         drop(old_loaded);
-        self.invalidation_tx.send_replace(Some(invalidation));
         next_gen
+    }
+
+    fn record_load_permanent_failure(&self, fingerprint: Fingerprint, problem: CustodyProblem) {
+        let old_loaded = {
+            let mut held = self.write_held();
+            let next_gen = held.generation + 1;
+            let invalidation = RuntimeInvalidation {
+                generation: next_gen,
+                fingerprint: Some(fingerprint),
+                problem,
+                preserves_relationships: true,
+                allows_existing_connections_to_finish: true,
+            };
+            let old = std::mem::replace(
+                &mut *held,
+                HeldState {
+                    generation: next_gen,
+                    loaded: None,
+                    invalidation: Some(invalidation.clone()),
+                },
+            );
+            self.invalidation_tx.send_replace(Some(invalidation));
+            old.loaded
+        };
+        drop(old_loaded);
     }
 
     fn write_marker_once(&self, marker: &IdentityMarker) -> Result<()> {
@@ -1859,7 +2032,7 @@ impl CustodyInner {
         if let Err(err) = self.backend.delete_external(storage) {
             tracing::warn!(
                 "could not clean up external identity storage ({why}, {}): {err}",
-                storage.display_location()
+                storage.storage_name()
             );
         }
     }
@@ -1876,6 +2049,8 @@ fn check_marker_left(path: &Path, expected: &IdentityMarker) -> MarkerLeftAfterE
 fn open_software_seed_file(path: &Path) -> std::result::Result<IdentitySigner, CustodyFailure> {
     let bytes = match fs::read(path) {
         Ok(bytes) => {
+            // Wrap immediately in Zeroizing so even a permission-check error wipes the seed bytes.
+            let bytes = Zeroizing::new(bytes);
             protect_current_user_file(path).map_err(|err| {
                 CustodyFailure::Problem(CustodyProblem::blocked(
                     CustodyBlockCause::PermissionDenied,
@@ -1884,7 +2059,7 @@ fn open_software_seed_file(path: &Path) -> std::result::Result<IdentitySigner, C
                      again.",
                 ))
             })?;
-            Zeroizing::new(bytes)
+            bytes
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             return Err(CustodyFailure::Problem(CustodyProblem::blocked(
@@ -2016,6 +2191,22 @@ fn should_stop_probing(
 fn fold_probe_summary(checklist: &[ProbeCheckItem], cancelled: bool, timed_out: bool) -> String {
     if cancelled {
         return "Identity check cancelled".to_owned();
+    }
+    // Check primary hardware/hybrid capabilities before reporting a partial timeout on a
+    // secondary interactive software-store probe.
+    if let Some(supported) = checklist.iter().find(|item| {
+        item.status == ProbeCheckStatus::Supported && item.target != ProbeTarget::SoftwareSystem
+    }) {
+        return match &supported.detail {
+            Some(place) => format!(
+                "Checked machine capabilities: {} available in {place}",
+                supported.label
+            ),
+            None => format!(
+                "Checked machine capabilities: {} available",
+                supported.label
+            ),
+        };
     }
     if timed_out {
         return "Identity check timed out after 10 seconds".to_owned();
@@ -2183,7 +2374,12 @@ mod tests {
     struct FakeBackendState {
         probe_results: HashMap<ProbeTarget, CapabilityProbeResult>,
         probe_delays: HashMap<ProbeTarget, Duration>,
+        /// Optional multi-tick progression during a single slow probe (advances clock & calls
+        /// `ctx.tick()` after each increment).
+        probe_step_ticks: HashMap<ProbeTarget, Vec<Duration>>,
         probe_cancel_on: Option<(ProbeTarget, ProbeCancellation)>,
+        /// Cancel after the Nth tick during a single slow probe (0-indexed).
+        probe_cancel_at_tick: Option<(ProbeTarget, usize, ProbeCancellation)>,
         probe_calls: Vec<(ProbeTarget, Vec<u8>, Duration)>,
         create_calls: usize,
         open_calls: usize,
@@ -2191,6 +2387,8 @@ mod tests {
         deleted_while_open: usize,
         fail_create: Option<BackendError>,
         fail_open: Option<BackendError>,
+        /// Optional hook invoked during `open()` (e.g. to simulate concurrent invalidation).
+        on_open_hook: Option<Arc<dyn Fn() + Send + Sync>>,
         create_wrong_kind: Option<IdentityKind>,
         create_initial_fault: SigningFault,
         supported_platform_override: Option<bool>,
@@ -2202,7 +2400,9 @@ mod tests {
             Self {
                 probe_results: HashMap::new(),
                 probe_delays: HashMap::new(),
+                probe_step_ticks: HashMap::new(),
                 probe_cancel_on: None,
+                probe_cancel_at_tick: None,
                 probe_calls: Vec::new(),
                 create_calls: 0,
                 open_calls: 0,
@@ -2210,6 +2410,7 @@ mod tests {
                 deleted_while_open: 0,
                 fail_create: None,
                 fail_open: None,
+                on_open_hook: None,
                 create_wrong_kind: None,
                 create_initial_fault: SigningFault::None,
                 supported_platform_override: Some(true),
@@ -2388,19 +2589,26 @@ mod tests {
         fn probe_capability(
             &self,
             target: ProbeTarget,
-            challenge: &[u8],
-            remaining_budget: Duration,
+            ctx: &mut ProbeStepContext<'_>,
         ) -> CapabilityProbeResult {
-            let (delay, cancel_trigger, result) = {
+            let challenge = ctx.challenge().to_vec();
+            let remaining_budget = ctx.remaining_budget();
+            let (delay, step_ticks, cancel_trigger, cancel_at_tick, result) = {
                 let mut s = self.state();
                 s.probe_calls
-                    .push((target, challenge.to_vec(), remaining_budget));
+                    .push((target, challenge.clone(), remaining_budget));
                 let delay = s.probe_delays.get(&target).copied().unwrap_or_default();
+                let step_ticks = s.probe_step_ticks.get(&target).cloned().unwrap_or_default();
                 let cancel_trigger = s
                     .probe_cancel_on
                     .as_ref()
                     .filter(|(t, _)| *t == target)
                     .map(|(_, c)| c.clone());
+                let cancel_at_tick = s
+                    .probe_cancel_at_tick
+                    .as_ref()
+                    .filter(|(t, _, _)| *t == target)
+                    .map(|(_, idx, c)| (*idx, c.clone()));
                 let result = s.probe_results.get(&target).cloned().unwrap_or_else(|| {
                     CapabilityProbeResult::ConfirmedUnsupported {
                         reason: UnsupportedReason::NoHardware,
@@ -2408,11 +2616,36 @@ mod tests {
                         remedy: None,
                     }
                 });
-                (delay, cancel_trigger, result)
+                (delay, step_ticks, cancel_trigger, cancel_at_tick, result)
             };
 
-            if !delay.is_zero() {
+            if !step_ticks.is_empty() {
+                for (tick_idx, delta) in step_ticks.into_iter().enumerate() {
+                    self.clock.advance(delta);
+                    if let Some((target_tick, cancel)) = &cancel_at_tick
+                        && tick_idx == *target_tick
+                    {
+                        cancel.cancel();
+                    }
+                    match ctx.tick() {
+                        ProbeStepTick::Continue { .. } => {}
+                        ProbeStepTick::Cancelled => {
+                            return CapabilityProbeResult::Blocked {
+                                cause: CustodyBlockCause::Transient,
+                                detail: "cancelled in-flight".to_owned(),
+                                remediation: "Retry probe.".to_owned(),
+                            };
+                        }
+                        ProbeStepTick::TimedOut => {
+                            return CapabilityProbeResult::TimedOut {
+                                detail: "single probe exceeded 10s budget in-flight".to_owned(),
+                            };
+                        }
+                    }
+                }
+            } else if !delay.is_zero() {
                 self.clock.advance(delay);
+                let _ = ctx.tick();
             }
             if let Some(cancel) = cancel_trigger {
                 cancel.cancel();
@@ -2429,7 +2662,7 @@ mod tests {
                 };
                 let temp_signer = fresh_real_signer(temp_kind);
                 temp_signer
-                    .self_check(challenge)
+                    .self_check(&challenge)
                     .expect("temporary probe key must pass fresh local challenge");
                 drop(temp_signer);
             }
@@ -2487,8 +2720,15 @@ mod tests {
             _kind: IdentityKind,
             storage: &StorageReference,
         ) -> std::result::Result<IdentitySigner, BackendError> {
-            let mut s = self.state();
-            s.open_calls += 1;
+            let hook = {
+                let mut s = self.state();
+                s.open_calls += 1;
+                s.on_open_hook.clone()
+            };
+            if let Some(hook) = hook {
+                hook();
+            }
+            let s = self.state();
             if let Some(err) = s.fail_open.clone() {
                 return Err(err);
             }
@@ -3918,5 +4158,428 @@ mod tests {
             }
             other => panic!("expected ConfirmedPermanentLoss(KeyErased), got {other:?}"),
         }
+    }
+
+    #[test]
+    fn single_slow_probe_emits_2s_and_8s_milestones_and_honours_in_flight_cancel() {
+        // 1. Single slow probe advances through 2s -> 8s -> 10s timeout in-flight.
+        let h = Harness::new(true);
+        h.backend.set_probe(
+            ProbeTarget::HardwareMlDsa87,
+            available("the Secure Enclave"),
+        );
+        h.backend.state().probe_step_ticks.insert(
+            ProbeTarget::HardwareMlDsa87,
+            vec![
+                Duration::from_secs(2),
+                Duration::from_secs(6),
+                Duration::from_secs(2),
+            ],
+        );
+
+        let controls = IdentityControls {
+            build: IdentityBuildKind::Release,
+            strategy: None,
+            software_store: None,
+            interaction: InteractionMode::Interactive,
+        };
+        let mut updates = Vec::new();
+        let outcome = h
+            .custody
+            .probe(&controls, &ProbeCancellation::new(), &mut |p| {
+                updates.push(p)
+            });
+        let ProbeOutcome::Completed(report) = outcome else {
+            panic!("expected Completed(TimedOut)");
+        };
+        assert!(report.timed_out);
+        assert!(
+            updates
+                .iter()
+                .any(|p| p.wait_stage == ProbeWaitStage::SlowWait)
+        );
+        assert!(
+            updates
+                .iter()
+                .any(|p| p.wait_stage == ProbeWaitStage::ExtendedWait)
+        );
+        assert_eq!(
+            h.backend.state().probe_calls.len(),
+            1,
+            "single slow probe must time out without descending to weaker targets"
+        );
+
+        // 2. Single slow probe cancelled in-flight right after 8s ExtendedWait.
+        let h2 = Harness::new(true);
+        let cancel = ProbeCancellation::new();
+        h2.backend.set_probe(
+            ProbeTarget::HardwareMlDsa87,
+            available("the Secure Enclave"),
+        );
+        h2.backend.state().probe_step_ticks.insert(
+            ProbeTarget::HardwareMlDsa87,
+            vec![
+                Duration::from_secs(2),
+                Duration::from_secs(6),
+                Duration::from_secs(1),
+            ],
+        );
+        h2.backend.state().probe_cancel_at_tick =
+            Some((ProbeTarget::HardwareMlDsa87, 2, cancel.clone()));
+
+        let mut cancel_updates = Vec::new();
+        let outcome = h2
+            .custody
+            .probe(&controls, &cancel, &mut |p| cancel_updates.push(p));
+        match outcome {
+            ProbeOutcome::Cancelled { report, .. } => {
+                assert!(report.cancelled);
+                assert!(
+                    cancel_updates
+                        .iter()
+                        .any(|p| p.wait_stage == ProbeWaitStage::SlowWait)
+                );
+                assert!(
+                    cancel_updates
+                        .iter()
+                        .any(|p| p.wait_stage == ProbeWaitStage::ExtendedWait)
+                );
+            }
+            other => panic!("expected Cancelled in-flight, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cold_load_permanent_failure_marks_status_unusable_and_broadcasts_invalidation() {
+        let h = Harness::new(true);
+        let prep = h
+            .custody
+            .prepare(PrepareRequest {
+                target: SelectedTarget::HardwareMlDsa87,
+                grants_consent: None,
+            })
+            .unwrap();
+        let ver = h.custody.verify(prep).unwrap();
+        let installed = h.custody.install(ver, InstallMode::FirstUse).unwrap();
+        let storage = installed.loaded.marker.marker.storage.clone();
+
+        // Simulate restart with a fresh IdentityCustody instance and erased key.
+        h.backend.delete_external(&storage).unwrap();
+        let fresh = IdentityCustody::new(IdentityCustodyConfig {
+            data_dir: h.dir.path().to_owned(),
+            channel: "test".to_owned(),
+            warns_of_software: true,
+            backend: h.backend.clone(),
+            clock: Arc::new(h.clock.clone()),
+            challenges: Arc::new(h.challenges.clone()),
+            write_file: Arc::new(replace_private_file),
+        });
+        let mut rx = fresh.invalidations();
+
+        assert!(matches!(
+            fresh.load(),
+            Err(CustodyFailure::Problem(CustodyProblem {
+                disposition: RecoveryDisposition::ConfirmedPermanentLoss,
+                permanent_cause: Some(PermanentLossCause::KeyErased),
+                ..
+            }))
+        ));
+        let inv = rx
+            .borrow_and_update()
+            .clone()
+            .expect("cold permanent load failure must broadcast invalidation");
+        assert_eq!(inv.fingerprint, Some(installed.loaded.fingerprint()));
+        assert!(matches!(
+            fresh.status().unwrap().record,
+            IdentityRecordState::Unusable { .. }
+        ));
+    }
+
+    #[test]
+    fn concurrent_invalidation_during_load_is_preserved_and_not_clobbered() {
+        let h = Harness::new(true);
+        let prep = h
+            .custody
+            .prepare(PrepareRequest {
+                target: SelectedTarget::HardwareMlDsa87,
+                grants_consent: None,
+            })
+            .unwrap();
+        let ver = h.custody.verify(prep).unwrap();
+        let _ = h.custody.install(ver, InstallMode::FirstUse).unwrap();
+
+        // Fresh custody instance; during `backend.open()`, simulate an external `invalidate()`.
+        let fresh = IdentityCustody::new(IdentityCustodyConfig {
+            data_dir: h.dir.path().to_owned(),
+            channel: "test".to_owned(),
+            warns_of_software: true,
+            backend: h.backend.clone(),
+            clock: Arc::new(h.clock.clone()),
+            challenges: Arc::new(h.challenges.clone()),
+            write_file: Arc::new(replace_private_file),
+        });
+        let fresh_for_hook = fresh.clone();
+        h.backend.state().on_open_hook = Some(Arc::new(move || {
+            fresh_for_hook.invalidate(InvalidationReason {
+                cause: PermanentLossCause::HardwareRefusal,
+                detail: "concurrent invalidation during load".to_owned(),
+            });
+        }));
+
+        match fresh
+            .load()
+            .err()
+            .expect("load must preserve concurrent invalidation")
+        {
+            CustodyFailure::Problem(p) => {
+                assert_eq!(p.disposition, RecoveryDisposition::ConfirmedPermanentLoss);
+                assert_eq!(p.permanent_cause, Some(PermanentLossCause::HardwareRefusal));
+            }
+            other => panic!("expected HardwareRefusal, got {other:?}"),
+        }
+        assert!(matches!(
+            fresh.status().unwrap().record,
+            IdentityRecordState::Unusable { .. }
+        ));
+    }
+
+    #[test]
+    fn replace_post_rename_durability_failure_clears_stale_cache_and_consent_write_failure_propagates()
+     {
+        // 1. Split-brain prevention on Replace when post-rename durability retry fails.
+        let fail_after_rename = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&fail_after_rename);
+        let writer: AtomicFileWriter = Arc::new(move |path, bytes| {
+            replace_private_file(path, bytes)?;
+            if path.file_name().and_then(|n| n.to_str()) == Some(IDENTITY_MARKER_FILE)
+                && flag.load(Ordering::SeqCst)
+            {
+                anyhow::bail!("simulated post-rename fsync failure on replace");
+            }
+            Ok(())
+        });
+        let h = Harness::with_writer(true, writer);
+        let p1 = h
+            .custody
+            .prepare(PrepareRequest {
+                target: SelectedTarget::HardwareMlDsa87,
+                grants_consent: None,
+            })
+            .unwrap();
+        let v1 = h.custody.verify(p1).unwrap();
+        let first = h.custody.install(v1, InstallMode::FirstUse).unwrap();
+        let first_fp = first.loaded.fingerprint();
+
+        let p2 = h
+            .custody
+            .prepare(PrepareRequest {
+                target: SelectedTarget::HardwareMlDsa87,
+                grants_consent: None,
+            })
+            .unwrap();
+        let v2 = h.custody.verify(p2).unwrap();
+        let second_fp = v2.fingerprint();
+        fail_after_rename.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            h.custody.install(v2, InstallMode::Replace),
+            Err(CustodyFailure::Persistence { .. })
+        ));
+        fail_after_rename.store(false, Ordering::SeqCst);
+
+        // Stale first identity must NOT be served from cache; next load picks up second_fp!
+        assert!(first.loaded.signer.sign(b"stale").is_err());
+        let reloaded = h.custody.load().unwrap();
+        assert_eq!(reloaded.fingerprint(), second_fp);
+        assert_ne!(reloaded.fingerprint(), first_fp);
+
+        // 2. Failing policy write when `grants_consent` is Some must propagate Persistence error.
+        let fail_policy: AtomicFileWriter = Arc::new(|path, bytes| {
+            if path.file_name().and_then(|n| n.to_str()) == Some("server-identity-policy.json") {
+                anyhow::bail!("simulated policy disk failure");
+            }
+            replace_private_file(path, bytes)
+        });
+        let h2 = Harness::with_writer(true, fail_policy);
+        let prep = h2
+            .custody
+            .prepare(PrepareRequest {
+                target: SelectedTarget::Software(SoftwareFallbackTier::File),
+                grants_consent: Some(SoftwareFallbackTier::File),
+            })
+            .unwrap();
+        let ver = h2.custody.verify(prep).unwrap();
+        assert!(matches!(
+            h2.custody.install(ver, InstallMode::FirstUse),
+            Err(CustodyFailure::Persistence { .. })
+        ));
+    }
+
+    #[test]
+    fn probe_summaries_override_warnings_and_user_strings_are_well_formed() {
+        let h = Harness::new(true);
+
+        // 1. `probe_for_upgrade(HardwareMlDsa87)` does not emit the owner-only file message.
+        let ProbeOutcome::Completed(report) = h.custody.probe_for_upgrade(
+            IdentityKind::HardwareMlDsa87,
+            &ProbeCancellation::new(),
+            &mut |_| {},
+        ) else {
+            panic!("expected Completed");
+        };
+        assert!(
+            report
+                .folded_summary
+                .contains("strongest identity protection"),
+            "{}",
+            report.folded_summary
+        );
+        assert!(!report.folded_summary.contains("owner-only file"));
+
+        // 2. Partial timeout on secondary SoftwareSystem probe keeps Hybrid in folded_summary.
+        h.backend.set_probe(
+            ProbeTarget::HardwareMlDsa87,
+            unsupported(UnsupportedReason::AlgorithmUnsupported, "no 87"),
+        );
+        h.backend.set_probe(
+            ProbeTarget::HardwareMlDsa65,
+            unsupported(UnsupportedReason::AlgorithmUnsupported, "no 65"),
+        );
+        h.backend.set_probe(
+            ProbeTarget::Hybrid,
+            available("the Secure Enclave and login keychain"),
+        );
+        h.backend.set_probe(
+            ProbeTarget::SoftwareSystem,
+            CapabilityProbeResult::TimedOut {
+                detail: "keychain probe timed out".to_owned(),
+            },
+        );
+        let interactive = IdentityControls {
+            build: IdentityBuildKind::Release,
+            strategy: None,
+            software_store: None,
+            interaction: InteractionMode::Interactive,
+        };
+        let ProbeOutcome::Completed(partial) =
+            h.custody
+                .probe(&interactive, &ProbeCancellation::new(), &mut |_| {})
+        else {
+            panic!("expected Completed");
+        };
+        assert!(
+            partial.folded_summary.contains("Hybrid"),
+            "folded summary should report available primary Hybrid: {}",
+            partial.folded_summary
+        );
+
+        // 3. Explicit `--identity hybrid` and `--identity software` via `probe()` -> `evaluate()`
+        // both emit non-None override warnings on release builds.
+        let explicit_hybrid = IdentityControls {
+            build: IdentityBuildKind::Release,
+            strategy: Some(StrategyControl::Hybrid),
+            software_store: None,
+            interaction: InteractionMode::Unattended,
+        };
+        let ProbeOutcome::Completed(hyb_report) =
+            h.custody
+                .probe(&explicit_hybrid, &ProbeCancellation::new(), &mut |_| {})
+        else {
+            panic!("expected Completed");
+        };
+        match hyb_report.evaluate(&explicit_hybrid, &PqIdentityPolicy::default()) {
+            SelectionDecision::Ready {
+                target: SelectedTarget::Hybrid,
+                warning,
+                ..
+            } => {
+                let w = warning.expect("explicit --identity hybrid must warn");
+                assert!(w.contains("--identity hybrid"), "{w}");
+            }
+            other => panic!("expected Ready(Hybrid) with warning, got {other:?}"),
+        }
+
+        let explicit_sw = IdentityControls {
+            build: IdentityBuildKind::Release,
+            strategy: Some(StrategyControl::Software),
+            software_store: Some(SoftwareStoreControl::File),
+            interaction: InteractionMode::Unattended,
+        };
+        let ProbeOutcome::Completed(sw_report) =
+            h.custody
+                .probe(&explicit_sw, &ProbeCancellation::new(), &mut |_| {})
+        else {
+            panic!("expected Completed");
+        };
+        match sw_report.evaluate(&explicit_sw, &PqIdentityPolicy::default()) {
+            SelectionDecision::Ready {
+                target: SelectedTarget::Software(SoftwareFallbackTier::File),
+                warning,
+                ..
+            } => {
+                let w = warning.expect("explicit --identity software must warn");
+                assert!(w.contains("--identity software"), "{w}");
+                assert!(!w.contains("in In "), "{w}");
+                assert!(!w.contains("alone alone"), "{w}");
+            }
+            other => panic!("expected Ready(Software(File)) with warning, got {other:?}"),
+        }
+
+        // 4. Software status warning and platform mismatch strings contain no garbled grammar.
+        let prep = h
+            .custody
+            .prepare(PrepareRequest {
+                target: SelectedTarget::Software(SoftwareFallbackTier::System),
+                grants_consent: Some(SoftwareFallbackTier::System),
+            })
+            .unwrap();
+        let ver = h.custody.verify(prep).unwrap();
+        let _ = h.custody.install(ver, InstallMode::FirstUse).unwrap();
+        match h.custody.status().unwrap().record {
+            IdentityRecordState::Present(summary) => {
+                let warn = summary.software_warning.expect("software warning");
+                assert!(!warn.contains("in In "), "{warn}");
+                assert!(!warn.contains("alone alone"), "{warn}");
+                assert!(
+                    warn.contains("Keys kept in the login keychain alone"),
+                    "{warn}"
+                );
+            }
+            other => panic!("expected Present, got {other:?}"),
+        }
+
+        // 5. Future storage.kind on disk reports Unsupported (preserving saved state) on both
+        // status() and load().
+        let future_marker = format!(
+            r#"{{ "format": 1, "strategy": "hardware", "algorithm": "ml_dsa_87", "fingerprint": "{}", "storage": {{ "kind": "linux_tpm_ml_dsa", "handle": "0x81000001" }} }}"#,
+            Fingerprint::from_bytes([0x55; 32])
+        );
+        fs::write(h.dir.path().join(IDENTITY_MARKER_FILE), &future_marker).unwrap();
+        let fresh = IdentityCustody::new(IdentityCustodyConfig {
+            data_dir: h.dir.path().to_owned(),
+            channel: "test".to_owned(),
+            warns_of_software: true,
+            backend: h.backend.clone(),
+            clock: Arc::new(h.clock.clone()),
+            challenges: Arc::new(h.challenges.clone()),
+            write_file: Arc::new(replace_private_file),
+        });
+        assert!(matches!(
+            fresh.status().unwrap().record,
+            IdentityRecordState::Unsupported {
+                message: UNKNOWN_IDENTITY_MESSAGE,
+                ..
+            }
+        ));
+        assert!(matches!(
+            fresh.load(),
+            Err(CustodyFailure::Problem(CustodyProblem {
+                disposition: RecoveryDisposition::UnsupportedIdentity,
+                ..
+            }))
+        ));
+        assert_eq!(
+            fs::read_to_string(h.dir.path().join(IDENTITY_MARKER_FILE)).unwrap(),
+            future_marker
+        );
     }
 }

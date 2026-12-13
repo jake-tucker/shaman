@@ -471,14 +471,6 @@ pub(crate) enum ProbeTarget {
 
 #[allow(dead_code)]
 impl ProbeTarget {
-    /// All four probeable targets in strict strongest-to-weakest table order.
-    pub(crate) const ALL_IN_ORDER: [Self; 4] = [
-        Self::HardwareMlDsa87,
-        Self::HardwareMlDsa65,
-        Self::Hybrid,
-        Self::SoftwareSystem,
-    ];
-
     /// Short human-readable label for progress checklists.
     pub(crate) const fn checklist_label(self) -> &'static str {
         match self {
@@ -680,13 +672,15 @@ impl ProbedCapabilities {
         }
     }
 
-    /// Brief explanation of why stronger hardware/hybrid choices are not offered.
+    /// Brief explanation of why stronger hardware, hybrid, or platform-store
+    /// choices are not offered.
     pub(crate) fn unavailable_explanation(&self) -> Option<String> {
         let mut parts = Vec::new();
         for result in [
             self.hardware_87.as_ref(),
             self.hardware_65.as_ref(),
             self.hybrid.as_ref(),
+            self.software_system.as_ref(),
         ]
         .into_iter()
         .flatten()
@@ -1068,10 +1062,24 @@ fn evaluate_explicit_strategy(
                         .hardware_65
                         .as_ref()
                         .is_some_and(CapabilityProbeResult::is_available);
+                let stronger_hardware_confirmed_unsupported = probed
+                    .hardware_87
+                    .as_ref()
+                    .is_some_and(CapabilityProbeResult::is_confirmed_unsupported)
+                    && probed
+                        .hardware_65
+                        .as_ref()
+                        .is_some_and(CapabilityProbeResult::is_confirmed_unsupported);
                 let warning = if stronger_hardware_available {
                     Some(
                         "`--identity hybrid` explicitly selected a weaker hybrid identity even \
                          though hardware ML-DSA is available on this machine."
+                            .to_owned(),
+                    )
+                } else if !stronger_hardware_confirmed_unsupported && controls.build.is_release() {
+                    Some(
+                        "`--identity hybrid` explicitly selected hybrid storage; omit \
+                         `--identity` to prefer hardware ML-DSA where supported."
                             .to_owned(),
                     )
                 } else {
@@ -1103,7 +1111,7 @@ fn evaluate_explicit_strategy(
             ),
         },
         StrategyControl::Software => {
-            let stronger_note = if probed
+            let stronger_available = probed
                 .hardware_87
                 .as_ref()
                 .is_some_and(CapabilityProbeResult::is_available)
@@ -1114,11 +1122,29 @@ fn evaluate_explicit_strategy(
                 || probed
                     .hybrid
                     .as_ref()
-                    .is_some_and(CapabilityProbeResult::is_available)
-            {
+                    .is_some_and(CapabilityProbeResult::is_available);
+            let stronger_confirmed_unsupported = probed
+                .hardware_87
+                .as_ref()
+                .is_some_and(CapabilityProbeResult::is_confirmed_unsupported)
+                && probed
+                    .hardware_65
+                    .as_ref()
+                    .is_some_and(CapabilityProbeResult::is_confirmed_unsupported)
+                && probed
+                    .hybrid
+                    .as_ref()
+                    .is_some_and(CapabilityProbeResult::is_confirmed_unsupported);
+            let stronger_note = if stronger_available {
                 Some(
                     "`--identity software` explicitly chose software alone even though stronger \
                      hardware-backed protection is available on this machine."
+                        .to_owned(),
+                )
+            } else if !stronger_confirmed_unsupported && controls.build.is_release() {
+                Some(
+                    "`--identity software` explicitly chose software alone without using \
+                     hardware-backed protection."
                         .to_owned(),
                 )
             } else {
@@ -1846,5 +1872,136 @@ mod tests {
                 other => panic!("expected quiet debug default, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn explicit_strategy_and_store_overrides_never_cascade_and_include_software_system_unavailable()
+    {
+        let mut policy = PqIdentityPolicy::default();
+        policy.grant_consent(SoftwareFallbackTier::System);
+        policy.grant_consent(SoftwareFallbackTier::File);
+
+        // 1. `--identity hardware`: descends 87 -> 65 on ConfirmedUnsupported, fails without
+        // cascading to hybrid/software when both 87 and 65 are unsupported.
+        let hw65_only = ProbedCapabilities {
+            hardware_87: Some(unsupported(
+                UnsupportedReason::AlgorithmUnsupported,
+                "no ML-DSA-87",
+            )),
+            hardware_65: Some(available("the Secure Enclave")),
+            hybrid: Some(available("the Secure Enclave and login keychain")),
+            ..ProbedCapabilities::default()
+        };
+        match evaluate_selection(
+            &release_controls(
+                Some(StrategyControl::Hardware),
+                None,
+                InteractionMode::Unattended,
+            ),
+            &hw65_only,
+            &policy,
+        ) {
+            SelectionDecision::Ready { target, .. } => {
+                assert_eq!(target, SelectedTarget::HardwareMlDsa65);
+            }
+            other => panic!("expected Ready(HardwareMlDsa65), got {other:?}"),
+        }
+
+        let hybrid_only = ProbedCapabilities {
+            hardware_87: Some(unsupported(
+                UnsupportedReason::DeferredPlatformSupport,
+                "no TPM ML-DSA-87",
+            )),
+            hardware_65: Some(unsupported(
+                UnsupportedReason::DeferredPlatformSupport,
+                "no TPM ML-DSA-65",
+            )),
+            hybrid: Some(available("the TPM and Windows credential store")),
+            software_system: Some(available("Windows credential store")),
+            ..ProbedCapabilities::default()
+        };
+        match evaluate_selection(
+            &release_controls(
+                Some(StrategyControl::Hardware),
+                None,
+                InteractionMode::Unattended,
+            ),
+            &hybrid_only,
+            &policy,
+        ) {
+            SelectionDecision::Remediation(rem) => {
+                assert_eq!(rem.cause, CustodyBlockCause::ExplicitChoiceUnsupported);
+                assert!(!rem.retryable);
+            }
+            other => panic!("expected Remediation (no cascade to hybrid), got {other:?}"),
+        }
+
+        // 2. `--identity hybrid`: fails without cascading to software when hybrid is unavailable.
+        let software_only = ProbedCapabilities {
+            hardware_87: Some(unsupported(UnsupportedReason::NoHardware, "no hardware")),
+            hardware_65: Some(unsupported(UnsupportedReason::NoHardware, "no hardware")),
+            hybrid: Some(unsupported(UnsupportedReason::NoHardware, "no TPM")),
+            software_system: Some(unsupported(
+                UnsupportedReason::NoPlatformStore,
+                "no Secret Service daemon running",
+            )),
+            ..ProbedCapabilities::default()
+        };
+        match evaluate_selection(
+            &release_controls(
+                Some(StrategyControl::Hybrid),
+                None,
+                InteractionMode::Unattended,
+            ),
+            &software_only,
+            &policy,
+        ) {
+            SelectionDecision::Remediation(rem) => {
+                assert_eq!(rem.cause, CustodyBlockCause::ExplicitChoiceUnsupported);
+            }
+            other => panic!("expected Remediation (no cascade to software), got {other:?}"),
+        }
+
+        // 3. `SHAMAN_IDENTITY_STORE=system`: never cascades to file (release default,
+        // `--identity software`, or debug build).
+        for controls in [
+            release_controls(
+                None,
+                Some(SoftwareStoreControl::System),
+                InteractionMode::Unattended,
+            ),
+            release_controls(
+                Some(StrategyControl::Software),
+                Some(SoftwareStoreControl::System),
+                InteractionMode::Unattended,
+            ),
+            IdentityControls {
+                build: IdentityBuildKind::Debug,
+                strategy: None,
+                software_store: Some(SoftwareStoreControl::System),
+                interaction: InteractionMode::Unattended,
+            },
+        ] {
+            match evaluate_selection(&controls, &software_only, &policy) {
+                SelectionDecision::Remediation(rem) => {
+                    assert_eq!(rem.target, ProbeTarget::SoftwareSystem);
+                }
+                other => {
+                    panic!(
+                        "expected Remediation (SHAMAN_IDENTITY_STORE=system must never cascade to \
+                         file) for {controls:?}, got {other:?}"
+                    )
+                }
+            }
+        }
+
+        // 4. `unavailable_explanation` includes `software_system` when ConfirmedUnsupported.
+        let explanation = software_only
+            .unavailable_explanation()
+            .expect("unavailable explanation");
+        assert!(
+            explanation.contains("no Secret Service daemon running"),
+            "{explanation}"
+        );
     }
 }
