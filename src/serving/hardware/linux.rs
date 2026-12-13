@@ -38,12 +38,11 @@ use tpm2_protocol::{
     TpmMarshal, TpmSized, TpmUnmarshal, TpmWriter,
     basic::{TpmBuffer, TpmHandle, TpmUint16},
     data::{
-        Tpm2bPrivate, Tpm2bPublic, Tpm2bSensitiveCreate, TpmAlgId, TpmCc, TpmEccCurve, TpmRc,
-        TpmRcBase, TpmRh, TpmSt, TpmaObject, TpmsAuthCommand, TpmsEccParms, TpmsEccPoint,
-        TpmsKeyedhashParms, TpmsSchemeHash, TpmsSensitiveCreate, TpmtEccScheme, TpmtKdfScheme,
-        TpmtKeyedhashScheme, TpmtPublic, TpmtSigScheme, TpmtSymDef, TpmtTkHashcheck,
-        TpmuAsymScheme, TpmuKeyedhashScheme, TpmuPublicId, TpmuPublicParms, TpmuSigScheme,
-        TpmuSignature, TpmuSymKeyBits, TpmuSymMode,
+        Tpm2bPrivate, Tpm2bPublic, TpmAlgId, TpmCc, TpmEccCurve, TpmRc, TpmRcBase, TpmRh, TpmSt,
+        TpmaObject, TpmsAuthCommand, TpmsEccParms, TpmsEccPoint, TpmsKeyedhashParms,
+        TpmsSchemeHash, TpmtEccScheme, TpmtKdfScheme, TpmtKeyedhashScheme, TpmtPublic,
+        TpmtSigScheme, TpmtSymDef, TpmtTkHashcheck, TpmuAsymScheme, TpmuKeyedhashScheme,
+        TpmuPublicId, TpmuPublicParms, TpmuSigScheme, TpmuSignature, TpmuSymKeyBits, TpmuSymMode,
     },
     frame::{
         TpmCreateCommand, TpmCreatePrimaryCommand, TpmFlushContextCommand, TpmFrame,
@@ -109,8 +108,12 @@ const HEADER: usize = 10;
 /// comes in: the kernel answers a frame in one, a socket in as many as it
 /// likes. A frame is as long as its header says, and never longer than a
 /// TPM's buffer.
+///
+/// The scratch buffer is wrapped in [`Zeroizing`] and keeps its full
+/// `FRAME_CAPACITY` length until drop so every byte read (including any tail
+/// bytes past `size` or partial reads on error) is wiped before freeing.
 fn read_frame(reader: &mut impl Read) -> io::Result<Vec<u8>> {
-    let mut frame = vec![0; FRAME_CAPACITY];
+    let mut frame = Zeroizing::new(vec![0; FRAME_CAPACITY]);
     let mut read = 0;
     loop {
         let more = reader.read(&mut frame[read..])?;
@@ -135,8 +138,9 @@ fn read_frame(reader: &mut impl Read) -> io::Result<Vec<u8>> {
             ));
         }
         if read >= size {
-            frame.truncate(size);
-            return Ok(frame);
+            // Copy only the exact frame bytes so `frame` keeps its full
+            // `FRAME_CAPACITY` length and wipes every byte on drop.
+            return Ok(frame[..size].to_vec());
         }
     }
 }
@@ -621,31 +625,64 @@ impl<T: TpmTransport> Tpm<T> {
         Self { transport }
     }
 
-    /// Sends `command` (with the password session where `authorized`) and
-    /// returns the raw validated success response frame in a zeroizing buffer.
-    ///
-    /// Both the outgoing command frame and the incoming response frame are
-    /// bounds-checked against `HEADER..=FRAME_CAPACITY` and wiped on drop so
-    /// sealed/unsealed ML-DSA seeds never linger in heap buffers.
-    fn ask_raw(
-        &mut self,
-        command: &impl TpmFrame,
-        authorized: bool,
-    ) -> Result<Zeroizing<Vec<u8>>, TpmFailure> {
-        let unreadable = |what: &str, error: tpm2_protocol::TpmError| {
-            TpmFailure::Unreadable(anyhow!("{what}: {error}"))
-        };
-        let mut frame = Zeroizing::new(vec![0; FRAME_CAPACITY]);
+    /// Marshals a `TPM2_Create` command that seals `seed` under `parent`
+    /// directly into a [`Zeroizing<Vec<u8>>`] frame without ever placing the
+    /// plaintext seed into a non-zeroizing `TpmBuffer` on the stack.
+    fn marshal_seal_seed_frame(
+        parent: u32,
+        seed: &[u8; ML_DSA_SEED_LEN],
+    ) -> Result<(Zeroizing<Vec<u8>>, usize), TpmFailure> {
+        let mut frame = Zeroizing::new(vec![0u8; FRAME_CAPACITY]);
         let length = {
             let mut writer = TpmWriter::new(&mut frame);
-            let session = [password()];
-            let (tag, sessions): (_, &[TpmsAuthCommand]) = if authorized {
-                (TpmSt::Sessions, &session)
-            } else {
-                (TpmSt::NoSessions, &[])
+            let write_err = |error: tpm2_protocol::TpmError| {
+                TpmFailure::Unreadable(anyhow!(
+                    "the TPM2_Create seal command could not be written: {error}"
+                ))
             };
-            tpm_marshal_command(command, tag, sessions, &mut writer)
-                .map_err(|error| unreadable("the command could not be written", error))?;
+            // Command header: tag (Sessions), placeholder size, commandCode (Create).
+            TpmSt::Sessions.marshal(&mut writer).map_err(write_err)?;
+            writer.write_bytes(&0u32.to_be_bytes()).map_err(write_err)?;
+            TpmCc::Create.marshal(&mut writer).map_err(write_err)?;
+            // Handle area: parentHandle.
+            TpmHandle::new(parent)
+                .marshal(&mut writer)
+                .map_err(write_err)?;
+            // Authorization area: 4-byte size + password session.
+            let auth = password();
+            let auth_size = u32::try_from(auth.len())
+                .map_err(|_| TpmFailure::Unreadable(anyhow!("authorization area size overflow")))?;
+            writer
+                .write_bytes(&auth_size.to_be_bytes())
+                .map_err(write_err)?;
+            auth.marshal(&mut writer).map_err(write_err)?;
+            // Parameter 1: inSensitive (TPM2B_SENSITIVE_CREATE) written directly
+            // from `seed` without an intermediate TpmBuffer.
+            let seed_len_u16 = u16::try_from(seed.len())
+                .map_err(|_| TpmFailure::Unreadable(anyhow!("sealed seed length overflow")))?;
+            let sensitive_inner_len = 2u16
+                .checked_add(2)
+                .and_then(|n| n.checked_add(seed_len_u16))
+                .ok_or_else(|| {
+                    TpmFailure::Unreadable(anyhow!("TPM2B_SENSITIVE_CREATE length overflow"))
+                })?;
+            writer
+                .write_bytes(&sensitive_inner_len.to_be_bytes())
+                .map_err(write_err)?;
+            writer.write_bytes(&0u16.to_be_bytes()).map_err(write_err)?; // empty userAuth
+            writer
+                .write_bytes(&seed_len_u16.to_be_bytes())
+                .map_err(write_err)?;
+            writer.write_bytes(seed).map_err(write_err)?;
+            // Parameter 2: inPublic (TPM2B_PUBLIC with sealed_data_template).
+            let in_public = Tpm2bPublic {
+                inner: sealed_data_template(),
+            };
+            in_public.marshal(&mut writer).map_err(write_err)?;
+            // Parameter 3: outsideInfo (empty TPM2B_DATA).
+            writer.write_bytes(&0u16.to_be_bytes()).map_err(write_err)?;
+            // Parameter 4: creationPCR (empty TPML_PCR_SELECTION).
+            writer.write_bytes(&0u32.to_be_bytes()).map_err(write_err)?;
             writer.len()
         };
         if !(HEADER..=FRAME_CAPACITY).contains(&length) {
@@ -653,9 +690,25 @@ impl<T: TpmTransport> Tpm<T> {
                 "the TPM command length {length} falls outside {HEADER}..={FRAME_CAPACITY} bytes"
             )));
         }
+        let size_u32 = u32::try_from(length)
+            .map_err(|_| TpmFailure::Unreadable(anyhow!("the TPM command length overflowed")))?;
+        frame[2..6].copy_from_slice(&size_u32.to_be_bytes());
+        Ok((frame, length))
+    }
+
+    /// Transceives a pre-marshalled command frame, enforcing strict
+    /// `HEADER..=FRAME_CAPACITY` bounds on both command and response and
+    /// wrapping the response in [`Zeroizing`].
+    fn transceive_raw(&mut self, command_frame: &[u8]) -> Result<Zeroizing<Vec<u8>>, TpmFailure> {
+        if !(HEADER..=FRAME_CAPACITY).contains(&command_frame.len()) {
+            return Err(TpmFailure::Unreadable(anyhow!(
+                "the TPM command length {} falls outside {HEADER}..={FRAME_CAPACITY} bytes",
+                command_frame.len()
+            )));
+        }
         let response = Zeroizing::new(
             self.transport
-                .transceive(&frame[..length])
+                .transceive(command_frame)
                 .map_err(TpmFailure::Io)?,
         );
         if response.len() < HEADER {
@@ -691,6 +744,36 @@ impl<T: TpmTransport> Tpm<T> {
             return Err(TpmFailure::Answered(ResponseCode(code)));
         }
         Ok(response)
+    }
+
+    /// Sends `command` (with the password session where `authorized`) and
+    /// returns the raw validated success response frame in a zeroizing buffer.
+    ///
+    /// Both the outgoing command frame and the incoming response frame are
+    /// bounds-checked against `HEADER..=FRAME_CAPACITY` and wiped on drop so
+    /// sealed/unsealed ML-DSA seeds never linger in heap buffers.
+    fn ask_raw(
+        &mut self,
+        command: &impl TpmFrame,
+        authorized: bool,
+    ) -> Result<Zeroizing<Vec<u8>>, TpmFailure> {
+        let unreadable = |what: &str, error: tpm2_protocol::TpmError| {
+            TpmFailure::Unreadable(anyhow!("{what}: {error}"))
+        };
+        let mut frame = Zeroizing::new(vec![0; FRAME_CAPACITY]);
+        let length = {
+            let mut writer = TpmWriter::new(&mut frame);
+            let session = [password()];
+            let (tag, sessions): (_, &[TpmsAuthCommand]) = if authorized {
+                (TpmSt::Sessions, &session)
+            } else {
+                (TpmSt::NoSessions, &[])
+            };
+            tpm_marshal_command(command, tag, sessions, &mut writer)
+                .map_err(|error| unreadable("the command could not be written", error))?;
+            writer.len()
+        };
+        self.transceive_raw(&frame[..length])
     }
 
     /// The TPM's answer to `command`, sent with the password session where
@@ -755,31 +838,24 @@ impl<T: TpmTransport> Tpm<T> {
 
     /// Seals `seed` (a 32-byte ML-DSA-65 seed) under `parent`, returning its
     /// wrapped `TPM2B_PRIVATE` and `TPM2B_PUBLIC` blobs.
+    ///
+    /// Marshals directly into a [`Zeroizing<Vec<u8>>`] frame so the plaintext
+    /// seed is never copied into a non-zeroizing `TpmBuffer` on the stack.
     fn seal_seed(
         &mut self,
         parent: u32,
         seed: &[u8; ML_DSA_SEED_LEN],
     ) -> Result<(Tpm2bPrivate, Tpm2bPublic), TpmFailure> {
-        let data = TpmBuffer::try_from(seed.as_slice())
-            .map_err(|error| TpmFailure::Unreadable(anyhow!("sealed seed buffer: {error}")))?;
-        let response: tpm2_protocol::frame::TpmCreateResponse = self.ask(
-            &TpmCreateCommand {
-                handles: [TpmHandle::new(parent)],
-                in_sensitive: Tpm2bSensitiveCreate {
-                    inner: TpmsSensitiveCreate {
-                        user_auth: TpmBuffer::new(),
-                        data,
-                    },
-                },
-                in_public: Tpm2bPublic {
-                    inner: sealed_data_template(),
-                },
-                outside_info: TpmBuffer::new(),
-                creation_pcr: Default::default(),
-            },
-            true,
-        )?;
-        Ok((response.out_private, response.out_public))
+        let (frame, length) = Self::marshal_seal_seed_frame(parent, seed)?;
+        let response = self.transceive_raw(&frame[..length])?;
+        let parsed: tpm2_protocol::frame::TpmCreateResponse = TpmResponse::cast(&response)
+            .and_then(TpmResponse::unmarshal)
+            .map_err(|error| {
+                TpmFailure::Unreadable(anyhow!(
+                    "the TPM's seal response could not be read: {error}"
+                ))
+            })?;
+        Ok((parsed.out_private, parsed.out_public))
     }
 
     /// Unseals the sensitive data object loaded at `handle`, copying the
@@ -814,7 +890,12 @@ impl<T: TpmTransport> Tpm<T> {
                     body[..4].try_into().expect("four bytes"),
                 ))
                 .unwrap_or(usize::MAX);
-                body.get(4..4 + param_len).ok_or_else(|| {
+                let params_end = param_len.checked_add(4).ok_or_else(|| {
+                    TpmFailure::Unreadable(anyhow!(
+                        "the TPM's unseal parameter size ({param_len}) overflows response bounds"
+                    ))
+                })?;
+                body.get(4..params_end).ok_or_else(|| {
                     TpmFailure::Unreadable(anyhow!(
                         "the TPM's unseal parameter size ({param_len}) exceeds the response body"
                     ))
@@ -833,7 +914,12 @@ impl<T: TpmTransport> Tpm<T> {
             )));
         }
         let data_len = usize::from(u16::from_be_bytes([params[0], params[1]]));
-        if params.len() != 2 + data_len {
+        let expected_len = data_len.checked_add(2).ok_or_else(|| {
+            TpmFailure::Unreadable(anyhow!(
+                "the TPM's unseal data length ({data_len}) overflows parameter bounds"
+            ))
+        })?;
+        if params.len() != expected_len {
             return Err(TpmFailure::Unreadable(anyhow!(
                 "the TPM's unseal data length ({data_len}) does not match parameter length ({})",
                 params.len() - 2
@@ -1540,9 +1626,9 @@ fn hardware_error_to_probe(error: HardwareError, in_wsl: bool) -> CapabilityProb
 /// Converts a hardware signing thread `anyhow::Error` into a [`SignError`].
 ///
 /// Permanent TPM refusals (`TPM_RC_INTEGRITY`, `TPM_RC_VALUE`, missing or
-/// replaced persistent SRK) become [`SignError::Permanent`] so
-/// `IdentityCustody`'s `WatchedSigner` immediately invalidates the entire
-/// loaded hybrid identity.
+/// replaced persistent SRK) and permanent software-component [`SignError`]s
+/// become [`SignError::Permanent`] so `IdentityCustody`'s `WatchedSigner`
+/// immediately invalidates the entire loaded hybrid identity (ADR-0116).
 #[cfg_attr(not(test), allow(dead_code))]
 fn sign_error_from_hardware_anyhow(error: anyhow::Error) -> SignError {
     if let Some(hw) = error
@@ -1551,13 +1637,44 @@ fn sign_error_from_hardware_anyhow(error: anyhow::Error) -> SignError {
     {
         match hw {
             HardwareError::PermanentRefusal(reason) => SignError::permanent(reason.told()),
-            HardwareError::Unavailable(_)
-            | HardwareError::FixableBlock(_)
-            | HardwareError::Transient(_) => SignError::transient(hw.to_string()),
+            HardwareError::Transient(inner) => {
+                if let Some(sign_err) = inner
+                    .chain()
+                    .find_map(|cause| cause.downcast_ref::<SignError>())
+                {
+                    sign_err.clone()
+                } else {
+                    SignError::transient(hw.to_string())
+                }
+            }
+            HardwareError::Unavailable(_) | HardwareError::FixableBlock(_) => {
+                SignError::transient(hw.to_string())
+            }
         }
+    } else if let Some(sign_err) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<SignError>())
+    {
+        sign_err.clone()
     } else {
         SignError::transient(format!("{error:#}"))
     }
+}
+
+/// Formats the full error chain of a [`StoreUnavailable`] (preserving inner
+/// causes wrapped by `anyhow::Context`, such as `SecretServiceStore::unopened`).
+#[cfg_attr(not(test), allow(dead_code))]
+fn store_unavailable_chain(error: &StoreUnavailable) -> String {
+    let mut parts = vec![format!("{error:#}")];
+    let mut current = std::error::Error::source(error);
+    while let Some(source) = current {
+        let text = source.to_string();
+        if !parts.iter().any(|existing| existing.contains(&text)) {
+            parts.push(text);
+        }
+        current = source.source();
+    }
+    parts.join(": ")
 }
 
 /// Returns whether a Secret Service error message indicates a locked keyring
@@ -1589,7 +1706,7 @@ fn is_secret_service_absent(message: &str) -> bool {
 
 #[cfg_attr(not(test), allow(dead_code))]
 fn secret_service_error_to_backend(error: &StoreUnavailable) -> BackendError {
-    let message = error.to_string();
+    let message = store_unavailable_chain(error);
     if is_secret_service_locked(&message) {
         BackendError::Blocked {
             cause: CustodyBlockCause::StoreLocked,
@@ -1617,7 +1734,7 @@ fn secret_service_error_to_backend(error: &StoreUnavailable) -> BackendError {
 
 #[cfg_attr(not(test), allow(dead_code))]
 fn secret_service_error_to_probe(error: &StoreUnavailable) -> CapabilityProbeResult {
-    let message = error.to_string();
+    let message = store_unavailable_chain(error);
     if is_secret_service_locked(&message) {
         CapabilityProbeResult::Blocked {
             cause: CustodyBlockCause::StoreLocked,
@@ -1663,6 +1780,15 @@ fn check_probe_tick(ctx: &mut ProbeStepContext<'_>) -> Result<(), CapabilityProb
     }
 }
 
+/// Why unsealing the ML-DSA-65 seed under its TPM parent failed.
+#[cfg_attr(not(test), allow(dead_code))]
+enum UnsealSeedError {
+    /// A TPM load or unseal command failed.
+    Hardware(HardwareError),
+    /// The TPM unsealed a payload whose byte length was not [`ML_DSA_SEED_LEN`].
+    InvalidLength(String),
+}
+
 /// Loads `(sealed_private, sealed_public)` under `parent_handle`, calls
 /// `TPM2_Unseal` once, flushes the transient sealed object handle immediately,
 /// and validates the unsealed seed length (32 bytes).
@@ -1675,18 +1801,19 @@ fn unseal_seed_under_parent(
     backoff: Duration,
     load_doing: Doing,
     unseal_doing: Doing,
-) -> Result<Zeroizing<[u8; ML_DSA_SEED_LEN]>, Result<HardwareError, String>> {
+) -> Result<Zeroizing<[u8; ML_DSA_SEED_LEN]>, UnsealSeedError> {
     let sealed_handle = patiently(backoff, || {
         tpm.load(parent_handle, sealed_private, sealed_public.clone())
     })
-    .map_err(|failure| Ok(hardware_error(failure, load_doing)))?;
+    .map_err(|failure| UnsealSeedError::Hardware(hardware_error(failure, load_doing)))?;
 
     let unsealed = patiently(backoff, || tpm.unseal(sealed_handle));
     tpm.let_go(sealed_handle, "the sealed ML-DSA-65 seed");
 
-    let unsealed = unsealed.map_err(|failure| Ok(hardware_error(failure, unseal_doing)))?;
+    let unsealed = unsealed
+        .map_err(|failure| UnsealSeedError::Hardware(hardware_error(failure, unseal_doing)))?;
     let seed: [u8; ML_DSA_SEED_LEN] = unsealed.as_slice().try_into().map_err(|_| {
-        Err(format!(
+        UnsealSeedError::InvalidLength(format!(
             "TPM unsealed {} bytes for the ML-DSA-65 seed, expected {ML_DSA_SEED_LEN}",
             unsealed.len()
         ))
@@ -1714,13 +1841,14 @@ impl<T: TpmTransport> SigningHandle for LoadedHybridKey<T> {
         // Sign with the TPM P-256 key first so busy/handle-lost/permanent TPM
         // errors surface before running software ML-DSA-65 signing.
         let ecdsa_der = self.p256.sign(&m_prime)?;
+        // Preserve SignError::Permanent vs SignError::Transient verbatim so
+        // sign_error_from_hardware_anyhow invalidates the whole loaded identity
+        // on permanent ML-DSA-65 failure (ADR-0116).
         let mldsa_sig = self
             .ml_dsa_65
             .sign_with_context(&m_prime, COMPOSITE_LABEL)
             .map_err(|err| {
-                HandleFailure::Failed(HardwareError::Transient(anyhow!(
-                    "ML-DSA-65 hybrid component signing failed: {err}"
-                )))
+                HandleFailure::Failed(HardwareError::Transient(anyhow::Error::new(err)))
             })?;
         let mut combined = Vec::with_capacity(mldsa_sig.len() + ecdsa_der.len());
         combined.extend_from_slice(&mldsa_sig);
@@ -1898,11 +2026,11 @@ impl<D: TpmDevice> LinuxIdentityBackend<D> {
             Doing::UnsealNewSeed,
         ) {
             Ok(unsealed) => unsealed,
-            Err(Ok(hw_err)) => {
+            Err(UnsealSeedError::Hardware(hw_err)) => {
                 parent.let_go(&mut tpm);
                 return hardware_error_to_probe(hw_err, self.in_wsl);
             }
-            Err(Err(detail)) => {
+            Err(UnsealSeedError::InvalidLength(detail)) => {
                 parent.let_go(&mut tpm);
                 return CapabilityProbeResult::Blocked {
                     cause: CustodyBlockCause::UnknownSupport,
@@ -2141,11 +2269,11 @@ impl<D: TpmDevice> LinuxIdentityBackend<D> {
             Doing::UnsealNewSeed,
         ) {
             Ok(unsealed) => unsealed,
-            Err(Ok(hw_err)) => {
+            Err(UnsealSeedError::Hardware(hw_err)) => {
                 parent.let_go(&mut tpm);
                 return Err(hardware_error_to_backend(hw_err, self.in_wsl));
             }
-            Err(Err(detail)) => {
+            Err(UnsealSeedError::InvalidLength(detail)) => {
                 parent.let_go(&mut tpm);
                 return Err(BackendError::Blocked {
                     cause: CustodyBlockCause::Transient,
@@ -2268,11 +2396,11 @@ impl<D: TpmDevice> LinuxIdentityBackend<D> {
             Doing::UnsealSeed,
         ) {
             Ok(seed) => seed,
-            Err(Ok(hw_err)) => {
+            Err(UnsealSeedError::Hardware(hw_err)) => {
                 parent.let_go(&mut tpm);
                 return Err(hardware_error_to_backend(hw_err, self.in_wsl));
             }
-            Err(Err(detail)) => {
+            Err(UnsealSeedError::InvalidLength(detail)) => {
                 parent.let_go(&mut tpm);
                 return Err(BackendError::Permanent {
                     cause: PermanentLossCause::CorruptMaterial,
@@ -2508,8 +2636,8 @@ mod tests {
 
     use tpm2_protocol::{
         data::{
-            TpmCc, TpmsAuthResponse, TpmsRsaParms, TpmsSignatureEcc, TpmtRsaScheme, TpmtSignature,
-            TpmtTkCreation,
+            Tpm2bSensitiveCreate, TpmCc, TpmsAuthResponse, TpmsRsaParms, TpmsSensitiveCreate,
+            TpmsSignatureEcc, TpmtRsaScheme, TpmtSignature, TpmtTkCreation,
         },
         frame::{
             TpmCommand, TpmCreatePrimaryResponse, TpmCreateResponse, TpmFlushContextResponse,
@@ -4263,19 +4391,32 @@ mod tests {
         }
     }
 
-    struct ErrorSecretStore(String);
+    struct ErrorSecretStore(Box<dyn Fn() -> anyhow::Error + Send + Sync>);
+
+    impl ErrorSecretStore {
+        fn plain(message: impl Into<String>) -> Self {
+            let message = message.into();
+            Self(Box::new(move || anyhow!("{message}")))
+        }
+
+        fn nested(outer: impl Into<String>, inner: impl Into<String>) -> Self {
+            let outer = outer.into();
+            let inner = inner.into();
+            Self(Box::new(move || anyhow!("{inner}").context(outer.clone())))
+        }
+    }
 
     impl SecretStore for ErrorSecretStore {
         fn put(&self, _item: &ItemId, _label: &str, _bytes: &[u8]) -> Result<(), StoreUnavailable> {
-            Err(anyhow!("{}", self.0).into())
+            Err((self.0)().into())
         }
 
         fn get(&self, _item: &ItemId) -> Result<Stored, StoreUnavailable> {
-            Err(anyhow!("{}", self.0).into())
+            Err((self.0)().into())
         }
 
         fn delete(&self, _item: &ItemId) -> Result<(), StoreUnavailable> {
-            Err(anyhow!("{}", self.0).into())
+            Err((self.0)().into())
         }
     }
 
@@ -4375,6 +4516,34 @@ mod tests {
             hex(&marshalled(&sealed_data_template())),
             concat!("0008", "000b", "00000452", "0000", "0010", "0000")
         );
+
+        // Direct Zeroizing marshaller for TPM2_Create sealing must match
+        // `tpm_marshal_command(&TpmCreateCommand { ... })` byte for byte.
+        let sample_seed = [0xA5u8; ML_DSA_SEED_LEN];
+        let (direct_frame, direct_len) =
+            Tpm::<FakeTpmTransport>::marshal_seal_seed_frame(PERSISTENT_SRK, &sample_seed).unwrap();
+        let mut expected_frame = vec![0u8; FRAME_CAPACITY];
+        let expected_len = {
+            let mut writer = TpmWriter::new(&mut expected_frame);
+            let reference_cmd = TpmCreateCommand {
+                handles: [TpmHandle::new(PERSISTENT_SRK)],
+                in_sensitive: Tpm2bSensitiveCreate {
+                    inner: TpmsSensitiveCreate {
+                        user_auth: TpmBuffer::new(),
+                        data: TpmBuffer::try_from(sample_seed.as_slice()).unwrap(),
+                    },
+                },
+                in_public: Tpm2bPublic {
+                    inner: sealed_data_template(),
+                },
+                outside_info: TpmBuffer::new(),
+                creation_pcr: Default::default(),
+            };
+            tpm_marshal_command(&reference_cmd, TpmSt::Sessions, &[password()], &mut writer)
+                .unwrap();
+            writer.len()
+        };
+        assert_eq!(&direct_frame[..direct_len], &expected_frame[..expected_len]);
 
         let tpm = FakeTpm::new();
         let backend = linux_backend(&tpm, Arc::new(NoSecretStore), false);
@@ -5489,8 +5658,8 @@ mod tests {
         // Locked Secret Service -> Blocked(StoreLocked), forbidding descent to file.
         let locked_backend = linux_backend(
             &tpm,
-            Arc::new(ErrorSecretStore(
-                "its default collection is locked, and Shaman does not ask to unlock it".to_owned(),
+            Arc::new(ErrorSecretStore::plain(
+                "its default collection is locked, and Shaman does not ask to unlock it",
             )),
             false,
         );
@@ -5518,13 +5687,71 @@ mod tests {
             })
         ));
 
+        // Nested anyhow::Error chains (as SecretServiceStore::unopened produces when a
+        // D-Bus session bus exists on headless systemd without a Secret Service daemon,
+        // or when opening a session fails because the keyring is locked) must preserve
+        // the inner cause when classifying both probe and open/create errors.
+        let nested_headless_backend = linux_backend(
+            &tpm,
+            Arc::new(ErrorSecretStore::nested(
+                "could not open a session with it on the D-Bus session bus",
+                "no Secret Service is running on the D-Bus session bus",
+            )),
+            false,
+        );
+        let nested_headless_custody = linux_custody(dir.path(), nested_headless_backend);
+        let ProbeOutcome::Completed(report) =
+            nested_headless_custody.probe(&controls, &ProbeCancellation::new(), &mut |_| {})
+        else {
+            panic!("probe cancelled");
+        };
+        assert!(matches!(
+            report.capabilities.software_system,
+            Some(CapabilityProbeResult::ConfirmedUnsupported {
+                reason: UnsupportedReason::NoPlatformStore,
+                ..
+            })
+        ));
+
+        let nested_locked_backend = linux_backend(
+            &tpm,
+            Arc::new(ErrorSecretStore::nested(
+                "could not open a session with it on the D-Bus session bus",
+                "what was asked of it is locked, and Shaman does not ask to unlock it",
+            )),
+            false,
+        );
+        let nested_locked_custody = linux_custody(dir.path(), nested_locked_backend.clone());
+        let ProbeOutcome::Completed(report) =
+            nested_locked_custody.probe(&controls, &ProbeCancellation::new(), &mut |_| {})
+        else {
+            panic!("probe cancelled");
+        };
+        assert!(matches!(
+            report.capabilities.software_system,
+            Some(CapabilityProbeResult::Blocked {
+                cause: CustodyBlockCause::StoreLocked,
+                ..
+            })
+        ));
+        assert!(matches!(
+            nested_locked_backend.open(
+                IdentityKind::SoftwareMlDsa87,
+                &StorageReference::LinuxSecretService { item },
+            ),
+            Err(BackendError::Blocked {
+                cause: CustodyBlockCause::StoreLocked,
+                ..
+            })
+        ));
+
         // Headless Linux without TPM or D-Bus Secret Service -> NoPlatformStore ->
         // consented owner-only file works cleanly via IdentityCustody.
         let headless_dir = tempfile::tempdir().unwrap();
         let headless_backend = linux_backend(
             &tpm,
-            Arc::new(ErrorSecretStore(
-                "no D-Bus session bus, or no Secret Service on it, was found".to_owned(),
+            Arc::new(ErrorSecretStore::plain(
+                "no D-Bus session bus, or no Secret Service on it, was found",
             )),
             false,
         );
@@ -5587,6 +5814,34 @@ mod tests {
             .identity()
             .verify(b"file-msg", &sig)
             .unwrap();
+    }
+
+    /// Permanent ML-DSA-65 component [`SignError`]s wrapped through
+    /// `LoadedHybridKey::sign` / `HardwareError::Transient` are preserved as
+    /// [`SignError::Permanent`] so `IdentityCustody` invalidates the entire
+    /// loaded hybrid identity (ADR-0116), while transient errors stay transient.
+    #[test]
+    fn hybrid_signing_preserves_permanent_ml_dsa_sign_error() {
+        let perm = anyhow::Error::new(HardwareError::Transient(anyhow::Error::new(
+            SignError::permanent("ML-DSA-65 signing failed permanently"),
+        )));
+        assert_eq!(
+            sign_error_from_hardware_anyhow(perm),
+            SignError::permanent("ML-DSA-65 signing failed permanently")
+        );
+
+        let trans = anyhow::Error::new(HardwareError::Transient(anyhow::Error::new(
+            SignError::transient("OS cryptographic random source failed"),
+        )));
+        assert_eq!(
+            sign_error_from_hardware_anyhow(trans),
+            SignError::transient("OS cryptographic random source failed")
+        );
+
+        let hw_refusal = anyhow::Error::new(HardwareError::PermanentRefusal(
+            PermanentLossReason::LinuxTpmIntegrity,
+        ));
+        assert!(sign_error_from_hardware_anyhow(hw_refusal).is_permanent());
     }
 
     /// The hardware a Server on Linux is given makes a key in this
@@ -5834,6 +6089,23 @@ mod tests {
                 )
                 .unwrap();
             tpm.flush(primary.handles[0].value()).unwrap();
+        }
+
+        /// Evicts the persistent object at `0x81000001` in `swtpm`.
+        fn unpersist(swtpm: &Swtpm) {
+            let mut tpm = Tpm::new(swtpm.device().open().unwrap());
+            let _: TpmEvictControlResponse = tpm
+                .ask(
+                    &TpmEvictControlCommand {
+                        handles: [
+                            TpmHandle::new(TpmRh::Owner.value()),
+                            TpmHandle::new(PERSISTENT_SRK),
+                        ],
+                        persistent_handle: TpmHandle::new(PERSISTENT_SRK),
+                    },
+                    true,
+                )
+                .unwrap();
         }
 
         /// Asserts that `signature` is `public_key`'s ECDSA P-256 SHA-256
@@ -6417,14 +6689,17 @@ mod tests {
         }
 
         /// Isolated `swtpm` refuses wrong-parent blobs, mixed-parent blobs,
-        /// bit-flipped private blobs, and wiped TPM state permanently with
-        /// `ConfirmedPermanentLoss`, leaves zero leaked handles, and recovers
-        /// cleanly after `abandon_for_reset`.
+        /// missing/non-storage persistent SRK, bit-flipped private blobs, and
+        /// wiped TPM state permanently with `ConfirmedPermanentLoss`, leaves
+        /// zero leaked handles, and recovers cleanly after `abandon_for_reset`.
         #[test]
         #[ignore = "requires swtpm on PATH"]
         fn swtpm_hybrid_wrong_parent_corrupt_blobs_and_wipe_recovery() {
             let mut swtpm = Swtpm::start();
-            persist(&swtpm, srk_template());
+            // Persist an RSA-2048 SRK at 0x81000001 so Persistent0x81000001 and
+            // TransientOwnerEccP256 are cryptographically distinct parents on
+            // the same live TPM.
+            persist(&swtpm, persistent_rsa_srk(2048));
             let backend = swtpm_backend(&swtpm);
             let dir = tempfile::tempdir().unwrap();
             let custody = linux_custody(dir.path(), backend.clone());
@@ -6441,7 +6716,6 @@ mod tests {
             drop(installed);
             drop(custody);
 
-            // Bit-flipped sealed private blob -> real swtpm returns TPM_RC_INTEGRITY -> HardwareRefusal.
             let StorageReference::LinuxHybrid {
                 parent_srk,
                 p256_private_blob,
@@ -6452,6 +6726,135 @@ mod tests {
             else {
                 unreachable!();
             };
+            assert_eq!(parent_srk, LinuxTpmParentSrk::Persistent0x81000001);
+
+            // 1. Live wrong-parent test BEFORE wipe: flipping parent_srk to
+            // TransientOwnerEccP256 while the blobs are valid under the RSA-2048
+            // persistent SRK must fail with TPM_RC_INTEGRITY -> HardwareRefusal.
+            let wrong_parent = StorageReference::LinuxHybrid {
+                parent_srk: LinuxTpmParentSrk::TransientOwnerEccP256,
+                p256_private_blob: p256_private_blob.clone(),
+                p256_public_blob: p256_public_blob.clone(),
+                ml_dsa_65_sealed_private_blob: ml_dsa_65_sealed_private_blob.clone(),
+                ml_dsa_65_sealed_public_blob: ml_dsa_65_sealed_public_blob.clone(),
+            };
+            assert!(matches!(
+                backend.open(IdentityKind::HybridMlDsa65EcdsaP256Sha512, &wrong_parent),
+                Err(BackendError::Permanent {
+                    cause: PermanentLossCause::HardwareRefusal,
+                    ..
+                })
+            ));
+            assert_eq!(loaded(&swtpm), 0);
+
+            // 2. Live mixed-parent test BEFORE wipe: evict 0x81000001 to create
+            // a valid transient-SRK hybrid identity, confirm persistent_storage
+            // fails when 0x81000001 is gone or replaced by a non-storage key,
+            // then restore the deterministic RSA-2048 SRK at 0x81000001 and
+            // confirm all four mixed-parent combinations fail closed while both
+            // original identities still open cleanly.
+            unpersist(&swtpm);
+            assert!(matches!(
+                backend.open(
+                    IdentityKind::HybridMlDsa65EcdsaP256Sha512,
+                    &persistent_storage,
+                ),
+                Err(BackendError::Permanent {
+                    cause: PermanentLossCause::HardwareRefusal,
+                    ..
+                })
+            ));
+            persist(&swtpm, key_template());
+            assert!(matches!(
+                backend.open(
+                    IdentityKind::HybridMlDsa65EcdsaP256Sha512,
+                    &persistent_storage,
+                ),
+                Err(BackendError::Permanent {
+                    cause: PermanentLossCause::HardwareRefusal,
+                    ..
+                })
+            ));
+            let transient_created = backend
+                .create(BackendCreateTarget::Hybrid, "transient")
+                .unwrap();
+            drop(transient_created.signer);
+            let StorageReference::LinuxHybrid {
+                parent_srk: t_parent,
+                p256_private_blob: t_p256_priv,
+                p256_public_blob: t_p256_pub,
+                ml_dsa_65_sealed_private_blob: t_seal_priv,
+                ml_dsa_65_sealed_public_blob: t_seal_pub,
+            } = transient_created.storage.clone()
+            else {
+                unreachable!();
+            };
+            assert_eq!(t_parent, LinuxTpmParentSrk::TransientOwnerEccP256);
+
+            // Restore the deterministic RSA-2048 SRK at 0x81000001 so both
+            // persistent_storage and transient_created.storage are simultaneously
+            // valid on this live TPM.
+            unpersist(&swtpm);
+            persist(&swtpm, persistent_rsa_srk(2048));
+            drop(
+                backend
+                    .open(
+                        IdentityKind::HybridMlDsa65EcdsaP256Sha512,
+                        &persistent_storage,
+                    )
+                    .expect("persistent RSA-2048 hybrid still opens under restored SRK"),
+            );
+            drop(
+                backend
+                    .open(
+                        IdentityKind::HybridMlDsa65EcdsaP256Sha512,
+                        &transient_created.storage,
+                    )
+                    .expect("transient ECC hybrid opens under derived SRK"),
+            );
+
+            for mixed in [
+                StorageReference::LinuxHybrid {
+                    parent_srk: LinuxTpmParentSrk::TransientOwnerEccP256,
+                    p256_private_blob: t_p256_priv.clone(),
+                    p256_public_blob: t_p256_pub.clone(),
+                    ml_dsa_65_sealed_private_blob: ml_dsa_65_sealed_private_blob.clone(),
+                    ml_dsa_65_sealed_public_blob: ml_dsa_65_sealed_public_blob.clone(),
+                },
+                StorageReference::LinuxHybrid {
+                    parent_srk: LinuxTpmParentSrk::TransientOwnerEccP256,
+                    p256_private_blob: p256_private_blob.clone(),
+                    p256_public_blob: p256_public_blob.clone(),
+                    ml_dsa_65_sealed_private_blob: t_seal_priv.clone(),
+                    ml_dsa_65_sealed_public_blob: t_seal_pub.clone(),
+                },
+                StorageReference::LinuxHybrid {
+                    parent_srk: LinuxTpmParentSrk::Persistent0x81000001,
+                    p256_private_blob: p256_private_blob.clone(),
+                    p256_public_blob: p256_public_blob.clone(),
+                    ml_dsa_65_sealed_private_blob: t_seal_priv,
+                    ml_dsa_65_sealed_public_blob: t_seal_pub,
+                },
+                StorageReference::LinuxHybrid {
+                    parent_srk: LinuxTpmParentSrk::Persistent0x81000001,
+                    p256_private_blob: t_p256_priv,
+                    p256_public_blob: t_p256_pub,
+                    ml_dsa_65_sealed_private_blob: ml_dsa_65_sealed_private_blob.clone(),
+                    ml_dsa_65_sealed_public_blob: ml_dsa_65_sealed_public_blob.clone(),
+                },
+            ] {
+                assert!(matches!(
+                    backend.open(IdentityKind::HybridMlDsa65EcdsaP256Sha512, &mixed),
+                    Err(BackendError::Permanent {
+                        cause: PermanentLossCause::HardwareRefusal,
+                        ..
+                    })
+                ));
+                assert_eq!(loaded(&swtpm), 0);
+            }
+
+            // 3. Corrupt blobs on live TPM: bit-flipped sealed & P-256 private blobs
+            // -> real swtpm returns TPM_RC_INTEGRITY -> HardwareRefusal.
             let mut bad_sealed = ml_dsa_65_sealed_private_blob.clone();
             let idx = bad_sealed.len() - 1;
             bad_sealed[idx] ^= 0xFF;
@@ -6473,8 +6876,7 @@ mod tests {
             ));
             assert_eq!(loaded(&swtpm), 0);
 
-            // Bit-flipped P-256 private blob -> real swtpm returns TPM_RC_INTEGRITY -> HardwareRefusal.
-            let mut bad_p256 = p256_private_blob.clone();
+            let mut bad_p256 = p256_private_blob;
             let idx = bad_p256.len() - 1;
             bad_p256[idx] ^= 0xFF;
             assert!(matches!(
@@ -6483,9 +6885,9 @@ mod tests {
                     &StorageReference::LinuxHybrid {
                         parent_srk,
                         p256_private_blob: bad_p256,
-                        p256_public_blob: p256_public_blob.clone(),
-                        ml_dsa_65_sealed_private_blob: ml_dsa_65_sealed_private_blob.clone(),
-                        ml_dsa_65_sealed_public_blob: ml_dsa_65_sealed_public_blob.clone(),
+                        p256_public_blob,
+                        ml_dsa_65_sealed_private_blob,
+                        ml_dsa_65_sealed_public_blob,
                     },
                 ),
                 Err(BackendError::Permanent {
@@ -6495,8 +6897,9 @@ mod tests {
             ));
             assert_eq!(loaded(&swtpm), 0);
 
-            // Wipe TPM state -> persistent SRK is gone -> ConfirmedPermanentLoss on load,
-            // then explicit reset + fresh hybrid identity recovers cleanly.
+            // 4. Wipe TPM state -> both persistent SRK and transient owner seed
+            // are gone -> ConfirmedPermanentLoss on load, then explicit reset +
+            // fresh hybrid identity recovers cleanly.
             swtpm.wipe();
             let custody2 = linux_custody(dir.path(), backend.clone());
             let Err(CustodyFailure::Problem(problem)) = custody2.load() else {
@@ -6506,20 +6909,11 @@ mod tests {
                 problem.disposition,
                 RecoveryDisposition::ConfirmedPermanentLoss
             );
-            assert_eq!(loaded(&swtpm), 0);
-
-            // Also test wrong-parent mismatch under a wiped TPM with a freshly derived SRK:
-            // flipping parent_srk to TransientOwnerEccP256 on the old blobs must fail with
-            // TPM_RC_INTEGRITY -> HardwareRefusal.
-            let wrong_parent = StorageReference::LinuxHybrid {
-                parent_srk: LinuxTpmParentSrk::TransientOwnerEccP256,
-                p256_private_blob,
-                p256_public_blob,
-                ml_dsa_65_sealed_private_blob,
-                ml_dsa_65_sealed_public_blob,
-            };
             assert!(matches!(
-                backend.open(IdentityKind::HybridMlDsa65EcdsaP256Sha512, &wrong_parent),
+                backend.open(
+                    IdentityKind::HybridMlDsa65EcdsaP256Sha512,
+                    &transient_created.storage,
+                ),
                 Err(BackendError::Permanent {
                     cause: PermanentLossCause::HardwareRefusal,
                     ..
