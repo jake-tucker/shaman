@@ -2254,7 +2254,9 @@ mod tests {
     use super::*;
     use crate::serving::{
         hardware::assert_lowercase_domain_terms,
-        identity_marker::{AppleEnvelopeAlgorithm, AppleKeyEnvelope},
+        identity_marker::{
+            AppleEnvelopeAlgorithm, AppleKeyEnvelope, expected_apple_envelope_algorithm,
+        },
         identity_selection::{
             IDENTITY_CONSENT_REQUIRED_EXIT_CODE, IdentityBuildKind, SoftwareDefaultAction,
             UnsupportedReason,
@@ -4007,7 +4009,7 @@ mod tests {
         let ver2 = h.custody.verify(prep2).unwrap();
         assert_eq!(ver2.kind(), IdentityKind::HybridMlDsa65EcdsaP256Sha512);
         assert_eq!(
-            AppleEnvelopeAlgorithm::expected_for_marker(ver2.kind(), &ver2.marker().storage),
+            expected_apple_envelope_algorithm(ver2.kind(), &ver2.marker().storage),
             Some(AppleEnvelopeAlgorithm::P256)
         );
         let installed = h.custody.install(ver2, InstallMode::FirstUse).unwrap();

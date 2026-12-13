@@ -54,7 +54,9 @@ pub(crate) trait EnclaveKey: Send + 'static {
 /// The hardware error the Secure Enclave's `error` is.
 fn hardware_error(error: EnclaveError) -> HardwareError {
     match error.kind() {
-        EnclaveErrorKind::Unavailable => HardwareError::Unavailable(no_enclave()),
+        EnclaveErrorKind::Unavailable | EnclaveErrorKind::AlgorithmUnsupported => {
+            HardwareError::Unavailable(no_enclave())
+        }
         EnclaveErrorKind::PermanentChipRefusal => {
             tracing::warn!("the Secure Enclave refuses the key for good: {error}");
             HardwareError::PermanentRefusal(PermanentLossReason::MacosChipRefusal)
