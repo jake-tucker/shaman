@@ -1000,8 +1000,7 @@ fn bounded_software_pool_enforces_parallelism_limit_fairness_eviction_and_invali
 #[test]
 fn observer_and_metrics_record_queue_delay_and_outcomes_without_secrets() {
     let clock = FakeSigningClock::new();
-    let observed = Arc::new(Mutex::new(Vec::<SignMeasurement>::new()));
-    let observed_clone = Arc::clone(&observed);
+    let (obs_tx, obs_rx) = mpsc::channel::<SignMeasurement>();
 
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
@@ -1012,7 +1011,7 @@ fn observer_and_metrics_record_queue_delay_and_outcomes_without_secrets() {
             after: Box::new(Step::Sign),
         }],
         test_config(Arc::clone(&clock)).with_observer(Arc::new(move |m| {
-            observed_clone.lock().unwrap().push(m);
+            let _ = obs_tx.send(m);
         })),
     );
 
@@ -1031,8 +1030,10 @@ fn observer_and_metrics_record_queue_delay_and_outcomes_without_secrets() {
     active.wait().unwrap();
     queued.wait().unwrap();
 
-    let measurements = observed.lock().unwrap().clone();
-    assert_eq!(measurements.len(), 2);
+    let measurements = vec![
+        obs_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        obs_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+    ];
     let local_m = measurements
         .iter()
         .find(|m| m.origin == SignOrigin::Local)
@@ -1226,4 +1227,192 @@ fn async_pending_signature_wakes_on_system_clock_deadline_without_tokio() {
         .sign_with_context(b"recover-after-async-timeout", &SignContext::local())
         .unwrap();
     assert_eq!(signer.signing_metrics().unwrap().late_results_discarded, 1);
+}
+
+#[test]
+fn invalidation_listener_dropping_last_signer_does_not_deadlock_or_corrupt_queued_outcomes() {
+    let clock = FakeSigningClock::new();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let (obs_tx, obs_rx) = mpsc::channel::<SignMeasurement>();
+
+    // Use a real 5s shutdown_timeout so any self-deadlock on the worker thread
+    // would visibly stall for 5s.
+    let config = SigningSchedulerConfig::default()
+        .with_clock(clock)
+        .with_shutdown_timeout(Duration::from_secs(5))
+        .with_observer(Arc::new(move |m| {
+            let _ = obs_tx.send(m);
+        }));
+    let (signer, _spy, _steps) = spawn_scripted(
+        vec![Step::Gate {
+            entered: entered_tx,
+            release: release_rx,
+            after: Box::new(Step::Permanent("TPM_RC_INTEGRITY: key wiped")),
+        }],
+        config,
+    );
+
+    // Move the ONLY `IdentitySigner` into a slot that the InvalidationListener
+    // drops synchronously on the hardware worker thread!
+    let held_signer: Arc<Mutex<Option<IdentitySigner>>> = Arc::new(Mutex::new(Some(signer)));
+    let held_for_listener = Arc::clone(&held_signer);
+    held_signer
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .register_invalidation_listener(Arc::new(move |_reason| {
+            // Drops the last Arc<ScheduledSigner> ON the signing worker thread.
+            let dropped = held_for_listener.lock().unwrap().take();
+            drop(dropped);
+        }));
+
+    let active = held_signer
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .submit_with_context(b"perm-active".to_vec(), &SignContext::inbound())
+        .unwrap();
+    entered_rx.recv().unwrap();
+
+    let queued_local = held_signer
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .submit_with_context(b"perm-queued-local".to_vec(), &SignContext::local())
+        .unwrap();
+    let queued_inbound = held_signer
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .submit_with_context(b"perm-queued-inbound".to_vec(), &SignContext::inbound())
+        .unwrap();
+
+    let started = std::time::Instant::now();
+    release_tx.send(()).unwrap();
+
+    // Active AND both queued jobs MUST fail immediately with Permanent (not Shutdown/Transient)
+    // and MUST NOT stall for the 5s shutdown_timeout.
+    let active_err = active.wait().unwrap_err();
+    let local_err = queued_local.wait().unwrap_err();
+    let inbound_err = queued_inbound.wait().unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "dropping last ScheduledSigner from InvalidationListener must not self-deadlock (took {:?})",
+        started.elapsed()
+    );
+    assert!(active_err.is_permanent(), "{active_err:?}");
+    assert!(local_err.is_permanent(), "{local_err:?}");
+    assert!(inbound_err.is_permanent(), "{inbound_err:?}");
+    assert!(held_signer.lock().unwrap().is_none());
+
+    let measurements: Vec<SignMeasurement> = (0..3)
+        .map(|_| obs_rx.recv_timeout(Duration::from_secs(1)).unwrap())
+        .collect();
+    assert_eq!(
+        measurements
+            .iter()
+            .filter(|m| m.outcome == SignOutcome::PermanentFailure)
+            .count(),
+        1
+    );
+    assert_eq!(
+        measurements
+            .iter()
+            .filter(|m| m.outcome == SignOutcome::Invalidated)
+            .count(),
+        2
+    );
+    assert_eq!(
+        measurements
+            .iter()
+            .filter(|m| m.outcome == SignOutcome::Shutdown)
+            .count(),
+        0,
+        "queued jobs must be Invalidated, never Shutdown: {measurements:?}"
+    );
+}
+
+#[test]
+fn pending_signature_deduplicates_system_timer_and_releases_waker_on_complete_or_drop() {
+    struct CountingWake(AtomicUsize);
+    impl Wake for CountingWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let (signer, _spy, _steps) = spawn_scripted(
+        vec![Step::Gate {
+            entered: entered_tx,
+            release: release_rx,
+            after: Box::new(Step::Sign),
+        }],
+        SigningSchedulerConfig::default()
+            .with_sign_timeout(Duration::from_secs(5))
+            .with_shutdown_timeout(Duration::from_millis(200)),
+    );
+
+    let active = signer
+        .submit_with_context(b"gate".to_vec(), &SignContext::inbound())
+        .unwrap();
+    entered_rx.recv().unwrap();
+
+    let baseline = crate::scheduler::system_timer_active_count();
+    let mut queued = signer
+        .submit_with_context(b"repeated-polls".to_vec(), &SignContext::local())
+        .unwrap();
+
+    // Poll 50 times with distinct Waker instances: timer must deduplicate in place
+    // rather than retaining 50 separate entries for 5 seconds.
+    for _ in 0..50 {
+        let waker = Waker::from(Arc::new(CountingWake(AtomicUsize::new(0))));
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(
+            std::pin::Pin::new(&mut queued).poll(&mut cx),
+            Poll::Pending
+        ));
+    }
+    let after_polls = crate::scheduler::system_timer_active_count();
+    assert!(
+        after_polls <= baseline + 1,
+        "repeated polls must deduplicate timer entry (baseline={baseline}, after_polls={after_polls})"
+    );
+
+    // Dropping the pending future immediately removes its timer entry and waker.
+    drop(queued);
+    assert!(
+        crate::scheduler::system_timer_active_count() <= baseline,
+        "dropping PendingSignature must remove its timer entry immediately"
+    );
+
+    // Poll a second pending future, then complete it -> Poll::Ready removes timer entry too.
+    let mut completing = signer
+        .submit_with_context(b"complete-cleans-timer".to_vec(), &SignContext::local())
+        .unwrap();
+    let waker = Waker::from(Arc::new(CountingWake(AtomicUsize::new(0))));
+    let mut cx = Context::from_waker(&waker);
+    assert!(matches!(
+        std::pin::Pin::new(&mut completing).poll(&mut cx),
+        Poll::Pending
+    ));
+    release_tx.send(()).unwrap();
+    active.wait().unwrap();
+    loop {
+        if let Poll::Ready(res) = std::pin::Pin::new(&mut completing).poll(&mut cx) {
+            res.unwrap();
+            break;
+        }
+        thread::yield_now();
+    }
+    assert!(
+        crate::scheduler::system_timer_active_count() <= baseline,
+        "Poll::Ready must remove its timer entry immediately"
+    );
 }

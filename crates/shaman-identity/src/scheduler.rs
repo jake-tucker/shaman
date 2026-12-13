@@ -31,9 +31,9 @@
 //!   of a multithreaded Tokio runtime.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     cmp::Reverse,
-    collections::{BinaryHeap, VecDeque},
+    collections::{BinaryHeap, HashMap, VecDeque},
     fmt,
     future::Future,
     num::NonZeroUsize,
@@ -271,6 +271,28 @@ impl Default for SignContext {
 
 thread_local! {
     static ACTIVE_SIGN_CONTEXT: RefCell<Option<SignContext>> = const { RefCell::new(None) };
+    /// Pointer address of the [`SchedulerInner`] currently executing on this
+    /// worker thread (`0` on non-worker threads). Prevents
+    /// [`SchedulerInner::wait_workers_exit`] from self-deadlocking if an
+    /// invalidation listener drops the last `Arc<ScheduledSigner>` on the
+    /// worker thread itself.
+    static ACTIVE_WORKER_SCHEDULER: Cell<usize> = const { Cell::new(0) };
+}
+
+struct ActiveWorkerGuard(usize);
+
+impl ActiveWorkerGuard {
+    fn enter(inner: &SchedulerInner) -> Self {
+        let ptr = std::ptr::from_ref(inner) as usize;
+        let prev = ACTIVE_WORKER_SCHEDULER.with(|cell| cell.replace(ptr));
+        Self(prev)
+    }
+}
+
+impl Drop for ActiveWorkerGuard {
+    fn drop(&mut self) {
+        ACTIVE_WORKER_SCHEDULER.with(|cell| cell.set(self.0));
+    }
 }
 
 /// Executes `f` with `context` installed as the thread-local [`SignContext`]
@@ -298,6 +320,32 @@ pub fn current_sign_context() -> Option<SignContext> {
     ACTIVE_SIGN_CONTEXT.with(|cell| cell.borrow().clone())
 }
 
+/// RAII handle for a deadline timer registration on [`SigningClock`].
+///
+/// Dropping this handle cancels the registration immediately and releases its
+/// cloned [`Waker`] without waiting for the deadline to expire.
+pub struct DeadlineRegistration {
+    cancel: Option<Box<dyn FnOnce() + Send>>,
+    deadline: Instant,
+    id: u64,
+}
+
+impl fmt::Debug for DeadlineRegistration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeadlineRegistration")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for DeadlineRegistration {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            cancel();
+        }
+    }
+}
+
 /// Injectable monotonic clock so deadlines, retries, and queue delays can be
 /// tested deterministically without production-scale sleeps.
 pub trait SigningClock: Send + Sync {
@@ -318,15 +366,21 @@ pub trait SigningClock: Send + Sync {
     /// Registers a `Condvar` notified whenever a controllable clock advances.
     fn register_condvar(&self, _cv: &Arc<Condvar>) {}
 
-    /// Registers a `Waker` woken at or before `deadline` (for async
-    /// `PendingSignature` futures that must time out independently even when a
-    /// native signing worker is stalled).
-    fn register_deadline_waker(&self, _deadline: Instant, _waker: &Waker) {}
+    /// Registers or updates a deduplicated [`Waker`] woken at or before
+    /// `deadline`, storing the RAII cancellation guard in `slot` so repeated
+    /// polls update in place and completion/drop frees the waker immediately.
+    fn register_deadline_waker(
+        &self,
+        _slot: &mut Option<DeadlineRegistration>,
+        _deadline: Instant,
+        _waker: &Waker,
+    ) {
+    }
 }
 
 /// Pure-`std` lazy deadline timer shared by [`SystemSigningClock`] so async
-/// [`PendingSignature`] futures wake reliably at their effective deadline even
-/// without a Tokio runtime or outer `tokio::time::timeout`.
+/// [`PendingSignature`] and TLS handshake futures wake reliably at their
+/// effective deadline without a Tokio timer or retaining completed wakers.
 struct SystemDeadlineTimer {
     state: Mutex<SystemTimerState>,
     cv: Condvar,
@@ -334,36 +388,9 @@ struct SystemDeadlineTimer {
 
 #[derive(Default)]
 struct SystemTimerState {
-    next_seq: u64,
-    heap: BinaryHeap<Reverse<TimerEntry>>,
-}
-
-struct TimerEntry {
-    deadline: Instant,
-    seq: u64,
-    waker: Waker,
-}
-
-impl PartialEq for TimerEntry {
-    fn eq(&self, other: &Self) -> bool {
-        self.deadline == other.deadline && self.seq == other.seq
-    }
-}
-
-impl Eq for TimerEntry {}
-
-impl PartialOrd for TimerEntry {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for TimerEntry {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.deadline
-            .cmp(&other.deadline)
-            .then_with(|| self.seq.cmp(&other.seq))
-    }
+    next_id: u64,
+    active: HashMap<u64, Waker>,
+    heap: BinaryHeap<Reverse<(Instant, u64)>>,
 }
 
 impl SystemDeadlineTimer {
@@ -382,9 +409,15 @@ impl SystemDeadlineTimer {
         })
     }
 
-    fn schedule(&self, deadline: Instant, waker: &Waker) {
+    fn register_or_update(
+        &'static self,
+        slot: &mut Option<DeadlineRegistration>,
+        deadline: Instant,
+        waker: &Waker,
+    ) {
         let now = Instant::now();
         if now >= deadline {
+            *slot = None;
             waker.wake_by_ref();
             return;
         }
@@ -392,17 +425,83 @@ impl SystemDeadlineTimer {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let earliest_before = state.heap.peek().map(|entry| entry.0.deadline);
-        let seq = state.next_seq;
-        state.next_seq = state.next_seq.wrapping_add(1);
-        state.heap.push(Reverse(TimerEntry {
-            deadline,
-            seq,
-            waker: waker.clone(),
-        }));
+
+        // Reuse existing registration in place when the deadline is unchanged
+        // and the entry is still active, avoiding unbounded heap/waker growth
+        // across repeated polls.
+        if let Some(existing) = slot.as_ref()
+            && existing.deadline == deadline
+            && let Some(stored) = state.active.get_mut(&existing.id)
+        {
+            if !stored.will_wake(waker) {
+                *stored = waker.clone();
+            }
+            return;
+        }
+
+        // Release any previous registration cleanly before inserting a new one.
+        if let Some(mut old) = slot.take() {
+            // Remove directly under our lock and disarm its Drop closure so we
+            // don't re-lock `self.state`.
+            old.cancel = None;
+            state.active.remove(&old.id);
+        }
+
+        let earliest_before = Self::peek_live_deadline(&mut state);
+        let id = state.next_id;
+        state.next_id = state.next_id.wrapping_add(1);
+        state.active.insert(id, waker.clone());
+        state.heap.push(Reverse((deadline, id)));
         if earliest_before.is_none_or(|prev| deadline < prev) {
             self.cv.notify_one();
         }
+        drop(state);
+
+        *slot = Some(DeadlineRegistration {
+            cancel: Some(Box::new(move || self.cancel(id))),
+            deadline,
+            id,
+        });
+    }
+
+    fn cancel(&self, id: u64) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.active.remove(&id);
+        // Compact stale heap entries when dead slots exceed live ones so
+        // rapid reconnect churn cannot accumulate unbounded heap memory.
+        let threshold = state.active.len().saturating_mul(2).max(64);
+        if state.heap.len() > threshold {
+            let state = &mut *state;
+            let active = &state.active;
+            let live_entries: Vec<_> = state
+                .heap
+                .drain()
+                .filter(|Reverse((_, entry_id))| active.contains_key(entry_id))
+                .collect();
+            state.heap = BinaryHeap::from(live_entries);
+        }
+    }
+
+    fn peek_live_deadline(state: &mut SystemTimerState) -> Option<Instant> {
+        while let Some(&Reverse((deadline, id))) = state.heap.peek() {
+            if state.active.contains_key(&id) {
+                return Some(deadline);
+            }
+            state.heap.pop();
+        }
+        None
+    }
+
+    #[cfg(test)]
+    fn active_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active
+            .len()
     }
 
     fn run_loop(timer: &'static Self) {
@@ -413,10 +512,15 @@ impl SystemDeadlineTimer {
         loop {
             let now = Instant::now();
             let mut ready = Vec::new();
-            while let Some(peek) = state.heap.peek() {
-                if peek.0.deadline <= now {
-                    if let Some(Reverse(entry)) = state.heap.pop() {
-                        ready.push(entry.waker);
+            while let Some(&Reverse((deadline, id))) = state.heap.peek() {
+                if !state.active.contains_key(&id) {
+                    state.heap.pop();
+                    continue;
+                }
+                if deadline <= now {
+                    state.heap.pop();
+                    if let Some(waker) = state.active.remove(&id) {
+                        ready.push(waker);
                     }
                 } else {
                     break;
@@ -433,9 +537,9 @@ impl SystemDeadlineTimer {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 continue;
             }
-            state = match state.heap.peek() {
-                Some(next) => {
-                    let wait = next.0.deadline.saturating_duration_since(now);
+            state = match Self::peek_live_deadline(&mut state) {
+                Some(next_deadline) => {
+                    let wait = next_deadline.saturating_duration_since(now);
                     let (guard, _) = timer
                         .cv
                         .wait_timeout(state, wait)
@@ -449,6 +553,11 @@ impl SystemDeadlineTimer {
             };
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn system_timer_active_count() -> usize {
+    SystemDeadlineTimer::global().active_count()
 }
 
 /// Waits on `cv` while holding `guard` for one step toward `deadline` under `clock`.
@@ -476,8 +585,13 @@ impl SigningClock for SystemSigningClock {
         Instant::now()
     }
 
-    fn register_deadline_waker(&self, deadline: Instant, waker: &Waker) {
-        SystemDeadlineTimer::global().schedule(deadline, waker);
+    fn register_deadline_waker(
+        &self,
+        slot: &mut Option<DeadlineRegistration>,
+        deadline: Instant,
+        waker: &Waker,
+    ) {
+        SystemDeadlineTimer::global().register_or_update(slot, deadline, waker);
     }
 }
 
@@ -593,7 +707,12 @@ impl SigningClock for FakeSigningClock {
         }
     }
 
-    fn register_deadline_waker(&self, _deadline: Instant, waker: &Waker) {
+    fn register_deadline_waker(
+        &self,
+        _slot: &mut Option<DeadlineRegistration>,
+        _deadline: Instant,
+        waker: &Waker,
+    ) {
         let mut inner = self
             .inner
             .lock()
@@ -1316,6 +1435,11 @@ impl SchedulerInner {
                 .slot_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slot.phase == JobPhase::Finished {
+                // Worker already committed a terminal result & measurement; do not
+                // overwrite `slot.result` or double-record metrics.
+                return;
+            }
             slot.caller_gone = true;
             let waker = slot.waker.take();
             if slot.result.is_none() {
@@ -1335,22 +1459,26 @@ impl SchedulerInner {
             (waker, measurement)
         };
 
-        // Wake the caller and any worker sleeping in retry backoff.
+        // Emit measurement before waking the caller and any worker sleeping in backoff.
+        self.emit_one(measurement);
         if let Some(waker) = waker {
             waker.wake();
         }
         self.state_cv.notify_all();
-        self.emit_one(measurement);
     }
 
     /// Triggers immediate permanent invalidation of the entire loaded identity,
     /// failing all waiting jobs, clearing software keys, and notifying listeners.
     ///
-    /// Order guarantees that by the time any caller observes `Err(Permanent)`:
-    /// 1. The hardware handle (dropped by caller) and software key are already dropped.
-    /// 2. `state.invalidated` is already latched (blocking all new submissions).
-    /// 3. All `InvalidationListener` callbacks have already run outside locks.
-    /// 4. All `SignObserver` measurements have already been delivered outside locks.
+    /// Order guarantees:
+    /// 1. The hardware handle (dropped by caller) and software key are dropped,
+    ///    `state.invalidated` is latched, and all queued/dispatched jobs are
+    ///    claimed under the lock BEFORE listeners run — so a listener dropping
+    ///    the last `Arc<ScheduledSigner>` (calling `initiate_shutdown`) cannot
+    ///    corrupt queued jobs into `SignOutcome::Shutdown` / `Transient`.
+    /// 2. All `InvalidationListener` callbacks run outside locks BEFORE callers
+    ///    are woken with `Err(Permanent)`, and `wait_workers_exit` never
+    ///    self-deadlocks when dropped on this worker thread.
     fn trigger_permanent_invalidation(
         &self,
         failing_job: &Arc<JobSlot>,
@@ -1361,26 +1489,35 @@ impl SchedulerInner {
     ) {
         self.stopped.store(true, Ordering::Release);
 
-        // Phase 1: latch invalidation, drop software key, and snapshot listeners
-        // without releasing callers yet.
-        let (listeners, dropped_software_job) = {
+        // Phase 1: atomically latch invalidation, take software keys, snapshot
+        // listeners, and claim all queued/dispatched jobs before invoking
+        // listeners (so any re-entrant `initiate_shutdown` cannot drain them as
+        // `Shutdown` / `Transient`).
+        let (listeners, dropped_software_job, pending) = {
             let mut state = self.lock_state();
             if state.invalidated.is_none() {
                 state.invalidated = Some(reason.clone());
             }
             let dropped_software_job = state.software_job.take();
             let listeners = state.invalidation_listeners.clone();
-            (listeners, dropped_software_job)
+            let drained_dispatched = state.dispatched.len();
+            state.active_jobs = state.active_jobs.saturating_sub(drained_dispatched);
+            let mut pending = Vec::new();
+            pending.extend(state.dispatched.drain(..));
+            pending.extend(state.local_queue.drain(..));
+            pending.extend(state.inbound_queue.drain(..));
+            state.update_gauges();
+            (listeners, dropped_software_job, pending)
         };
 
         // Drop software keys and invoke invalidation listeners strictly outside locks
-        // BEFORE releasing waiting callers.
+        // BEFORE publishing terminal results and releasing waiting callers.
         drop(dropped_software_job);
         for listener in listeners {
             listener(&reason);
         }
 
-        // Phase 2: record metrics & fail the active job and every queued/dispatched job.
+        // Phase 2: record metrics & fail the active job and every claimed queued/dispatched job.
         let (wakers, measurements) = {
             let mut state = self.lock_state();
             let mut wakers = Vec::new();
@@ -1415,13 +1552,6 @@ impl SchedulerInner {
                 }
             }
 
-            // Fail every queued and dispatched job immediately.
-            let drained_dispatched = state.dispatched.len();
-            state.active_jobs = state.active_jobs.saturating_sub(drained_dispatched);
-            let mut pending = Vec::new();
-            pending.extend(state.dispatched.drain(..));
-            pending.extend(state.local_queue.drain(..));
-            pending.extend(state.inbound_queue.drain(..));
             for job in pending {
                 let (w, m) = self.fail_queued_job_locked(
                     &mut state,
@@ -1460,6 +1590,7 @@ impl SchedulerInner {
             }
             state.shutdown = true;
             let dropped_software_job = state.software_job.take();
+            let invalidated_reason = state.invalidated.clone();
             let mut wakers = Vec::new();
             let mut measurements = Vec::new();
             let drained_dispatched = state.dispatched.len();
@@ -1469,13 +1600,17 @@ impl SchedulerInner {
             pending.extend(state.local_queue.drain(..));
             pending.extend(state.inbound_queue.drain(..));
             for job in pending {
-                let (w, m) = self.fail_queued_job_locked(
-                    &mut state,
-                    &job,
-                    SignOutcome::Shutdown,
-                    SignError::transient("identity signer shut down"),
-                    now,
-                );
+                let (outcome, err) = match &invalidated_reason {
+                    Some(reason) => (
+                        SignOutcome::Invalidated,
+                        SignError::permanent(reason.clone()),
+                    ),
+                    None => (
+                        SignOutcome::Shutdown,
+                        SignError::transient("identity signer shut down"),
+                    ),
+                };
+                let (w, m) = self.fail_queued_job_locked(&mut state, &job, outcome, err, now);
                 if let Some(w) = w {
                     wakers.push(w);
                 }
@@ -1487,19 +1622,24 @@ impl SchedulerInner {
             (wakers, measurements, dropped_software_job)
         };
         drop(dropped_software_job);
+        self.emit_measurements(measurements);
         for waker in wakers {
             waker.wake();
         }
         self.state_cv.notify_all();
-        self.emit_measurements(measurements);
     }
 
     /// Waits up to `self.shutdown_timeout` (wall clock) for all spawned workers
-    /// to close handles and exit cleanly without hanging on a stuck native call.
+    /// to close handles and exit cleanly without hanging on a stuck native call
+    /// or self-deadlocking if dropped on one of this scheduler's own workers.
     fn wait_workers_exit(&self) {
+        let self_ptr = std::ptr::from_ref(self) as usize;
+        let on_own_worker = ACTIVE_WORKER_SCHEDULER.with(|cell| cell.get() == self_ptr);
+        let target_live = usize::from(on_own_worker);
+
         let deadline = Instant::now() + self.shutdown_timeout;
         let mut state = self.lock_state();
-        while state.live_workers > 0 {
+        while state.live_workers > target_live {
             let now = Instant::now();
             if now >= deadline {
                 break;
@@ -1743,6 +1883,7 @@ impl SchedulerInner {
                 inner: Arc::clone(self),
                 job,
                 _cancel_registration: cancel_registration,
+                timer_registration: None,
             },
             deadline,
         })
@@ -1759,6 +1900,7 @@ impl SchedulerInner {
     }
 
     fn run_hardware_worker<J: HardwareSigningJob>(self: &Arc<Self>, handle: J) {
+        let _worker_guard = ActiveWorkerGuard::enter(self);
         let mut handle = Some(handle);
         let mut holding_active = false;
         loop {
@@ -2036,6 +2178,7 @@ impl SchedulerInner {
     }
 
     fn run_software_worker(self: &Arc<Self>) {
+        let _worker_guard = ActiveWorkerGuard::enter(self);
         let mut holding_active = false;
         loop {
             let (job, sw_job, wakers, measurements) = {
@@ -2267,8 +2410,10 @@ impl SchedulerInner {
         true
     }
 
-    /// Completes a running job with `outcome_result`, discarding late results
-    /// if the caller already departed, cancelled, expired, or shut down.
+    /// Completes a running job with `outcome_result`, atomically committing
+    /// `slot.result`, `slot.phase`, and metrics under the lock so
+    /// [`Self::caller_depart_job`] cannot race into `slot.result` after
+    /// `SignOutcome::Succeeded` is recorded.
     fn complete_running_job(
         &self,
         job: &Arc<JobSlot>,
@@ -2277,7 +2422,7 @@ impl SchedulerInner {
         reopened: bool,
     ) {
         let now = self.clock.now();
-        let (final_result, measurement) = {
+        let (waker, measurement) = {
             let mut state = self.lock_state();
             let mut slot = job
                 .slot_state
@@ -2285,6 +2430,7 @@ impl SchedulerInner {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             slot.busy_retries = busy_retries;
             slot.reopened = reopened;
+            slot.phase = JobPhase::Finished;
 
             let expired = now >= job.deadline;
             let late_or_aborted = slot.caller_gone
@@ -2318,6 +2464,10 @@ impl SchedulerInner {
                         SignError::transient("signing deadline expired"),
                     )
                 };
+                if slot.result.is_none() {
+                    slot.result = Some(Err(err));
+                }
+                let waker = slot.waker.take();
                 let measurement = if !slot.measured {
                     slot.measured = true;
                     let m = self.job_measurement(job, &slot, outcome, now, discarded_signature);
@@ -2332,13 +2482,18 @@ impl SchedulerInner {
                     state.update_gauges();
                     None
                 };
-                (Err(err), measurement)
+                (waker, measurement)
             } else {
                 let outcome = match &outcome_result {
                     Ok(_) => SignOutcome::Succeeded,
                     Err(SignError::Transient(_)) => SignOutcome::TransientFailure,
                     Err(SignError::Permanent(_)) => SignOutcome::PermanentFailure,
                 };
+                // Commit `slot.result` atomically under the same lock as
+                // `record_measurement` so no racing cancel/timeout can flip
+                // a recorded `Succeeded` into `Cancelled` or `TimedOut`.
+                slot.result = Some(outcome_result);
+                let waker = slot.waker.take();
                 let measurement = if !slot.measured {
                     slot.measured = true;
                     let m = self.job_measurement(job, &slot, outcome, now, false);
@@ -2347,27 +2502,11 @@ impl SchedulerInner {
                 } else {
                     None
                 };
-                (outcome_result, measurement)
+                (waker, measurement)
             }
         };
 
-        // Emit measurement BEFORE publishing `slot.result` and waking caller so
-        // observers always see the measurement before the caller resumes.
         self.emit_one(measurement);
-
-        let waker = {
-            let _state = self.lock_state();
-            let mut slot = job
-                .slot_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            slot.phase = JobPhase::Finished;
-            if slot.result.is_none() {
-                slot.result = Some(final_result);
-            }
-            slot.waker.take()
-        };
-
         if let Some(w) = waker {
             w.wake();
         }
@@ -2394,6 +2533,7 @@ enum PendingState {
         inner: Arc<SchedulerInner>,
         job: Arc<JobSlot>,
         _cancel_registration: Option<CancelRegistration>,
+        timer_registration: Option<DeadlineRegistration>,
     },
 }
 
@@ -2475,7 +2615,12 @@ impl Future for PendingSignature {
                 res.take()
                     .unwrap_or_else(|| Err(SignError::transient("signature already consumed"))),
             ),
-            PendingState::Scheduled { inner, job, .. } => {
+            PendingState::Scheduled {
+                inner,
+                job,
+                timer_registration,
+                ..
+            } => {
                 let inner = Arc::clone(inner);
                 let job = Arc::clone(job);
                 {
@@ -2485,17 +2630,22 @@ impl Future for PendingSignature {
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if let Some(result) = slot.result.take() {
                         slot.phase = JobPhase::Finished;
+                        drop(slot);
+                        *timer_registration = None;
                         return Poll::Ready(result);
                     }
                     if inner.clock.now() < job.deadline {
                         slot.waker = Some(cx.waker().clone());
                         drop(slot);
-                        inner
-                            .clock
-                            .register_deadline_waker(job.deadline, cx.waker());
+                        inner.clock.register_deadline_waker(
+                            timer_registration,
+                            job.deadline,
+                            cx.waker(),
+                        );
                         return Poll::Pending;
                     }
                 }
+                *timer_registration = None;
                 inner.caller_depart_job(&job, SignOutcome::TimedOut, "signing timed out");
                 let mut slot = job
                     .slot_state

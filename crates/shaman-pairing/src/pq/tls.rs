@@ -43,8 +43,9 @@ use rustls::{
     sign::{CertifiedKey, SingleCertAndKey},
 };
 use shaman_identity::{
-    CancelRegistration, CanonicalIdentity, DecodeError, Fingerprint, IdentitySigner,
-    SignCancelToken, SignContext, SignOrigin, VerifyError, current_sign_context, with_sign_context,
+    CancelRegistration, CanonicalIdentity, DeadlineRegistration, DecodeError, Fingerprint,
+    IdentitySigner, SignCancelToken, SignContext, SignOrigin, SigningClock, SystemSigningClock,
+    VerifyError, current_sign_context, with_sign_context,
 };
 use shaman_tls::{PQ_SIGNATURE_SCHEMES, pq_pairing_provider, rustls_signature_scheme};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -245,6 +246,8 @@ struct PqTlsHandshake<F, O> {
     context: SignContext,
     cancel: SignCancelToken,
     _parent_link: Option<CancelRegistration>,
+    cancel_wake_reg: Option<CancelRegistration>,
+    deadline_reg: Option<DeadlineRegistration>,
     forward_waker: Option<Arc<HandshakeForwardWaker>>,
 }
 
@@ -261,13 +264,21 @@ impl<F, O> PqTlsHandshake<F, O> {
             context,
             cancel,
             _parent_link: parent_link,
+            cancel_wake_reg: None,
+            deadline_reg: None,
             forward_waker: None,
         }
+    }
+
+    fn disarm_wakeups(&mut self) {
+        self.cancel_wake_reg = None;
+        self.deadline_reg = None;
     }
 }
 
 impl<F, O> Drop for PqTlsHandshake<F, O> {
     fn drop(&mut self) {
+        self.disarm_wakeups();
         self.cancel.cancel();
     }
 }
@@ -300,10 +311,31 @@ where
             }
         }
 
+        // Arm cancellation and deadline wakeups across socket I/O waits (not only
+        // after `Signer::sign` starts) so a silent peer never stalls past
+        // `cancel` or `enclosing_deadline`.
+        if this.cancel_wake_reg.is_none() && !this.cancel.is_cancelled() {
+            let forward_for_cancel = Arc::clone(&forward);
+            this.cancel_wake_reg = this
+                .cancel
+                .register(move || forward_for_cancel.wake_by_ref());
+        }
+        if let Some(deadline) = this.context.enclosing_deadline
+            && Instant::now() < deadline
+        {
+            let timer_waker = Waker::from(Arc::clone(&forward));
+            SystemSigningClock.register_deadline_waker(
+                &mut this.deadline_reg,
+                deadline,
+                &timer_waker,
+            );
+        }
+
         loop {
             match &mut this.state {
                 HandshakePollState::Idle(slot) => {
                     if this.context.cancel.is_cancelled() {
+                        this.disarm_wakeups();
                         this.state = HandshakePollState::Done;
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::Interrupted,
@@ -313,6 +345,7 @@ where
                     if let Some(deadline) = this.context.enclosing_deadline
                         && Instant::now() >= deadline
                     {
+                        this.disarm_wakeups();
                         this.cancel.cancel();
                         this.state = HandshakePollState::Done;
                         return Poll::Ready(Err(io::Error::new(
@@ -321,6 +354,7 @@ where
                         )));
                     }
                     let Some(mut fut) = slot.take() else {
+                        this.disarm_wakeups();
                         this.state = HandshakePollState::Done;
                         return Poll::Ready(Err(io::Error::other(
                             "TLS handshake polled after completion",
@@ -341,16 +375,37 @@ where
                 HandshakePollState::Polling(handle) => match Pin::new(handle).poll(cx) {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(Ok((_fut, Poll::Ready(result)))) => {
+                        this.disarm_wakeups();
                         this.state = HandshakePollState::Done;
                         return Poll::Ready(result);
                     }
                     Poll::Ready(Ok((fut, Poll::Pending))) => {
                         this.state = HandshakePollState::Idle(Some(fut));
+                        if this.context.cancel.is_cancelled() {
+                            this.disarm_wakeups();
+                            this.state = HandshakePollState::Done;
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "TLS handshake cancelled",
+                            )));
+                        }
+                        if let Some(deadline) = this.context.enclosing_deadline
+                            && Instant::now() >= deadline
+                        {
+                            this.disarm_wakeups();
+                            this.cancel.cancel();
+                            this.state = HandshakePollState::Done;
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "TLS handshake deadline expired",
+                            )));
+                        }
                         if !forward.woken.swap(false, Ordering::AcqRel) {
                             return Poll::Pending;
                         }
                     }
                     Poll::Ready(Err(join_err)) => {
+                        this.disarm_wakeups();
                         this.state = HandshakePollState::Done;
                         return Poll::Ready(Err(io::Error::other(format!(
                             "TLS handshake worker aborted: {join_err}"
@@ -358,6 +413,7 @@ where
                     }
                 },
                 HandshakePollState::Done => {
+                    this.disarm_wakeups();
                     return Poll::Ready(Err(io::Error::other(
                         "TLS handshake polled after completion",
                     )));

@@ -55,12 +55,12 @@ pub use p256::{
 pub use scheduler::FakeSigningClock;
 pub use scheduler::{
     AttemptGuard, CancelRegistration, ClassMetricsSnapshot, DEFAULT_BUSY_ATTEMPTS,
-    DEFAULT_BUSY_BACKOFF, DEFAULT_SIGN_TIMEOUT, HardwareSigningJob, InvalidationListener,
-    JobFailure, LOCAL_RESERVED_SLOTS, LOCAL_TO_INBOUND_SERVICE_RATIO, MAX_DEFAULT_SOFTWARE_WORKERS,
-    MAX_WAITING_SIGNATURES, PendingSignature, ScheduledSigner, SignCancelToken, SignContext,
-    SignMeasurement, SignMetricsSnapshot, SignObserver, SignOrigin, SignOutcome, SigningClock,
-    SigningSchedulerConfig, SoftwareSigningJob, SystemSigningClock, current_sign_context,
-    default_software_workers, with_sign_context,
+    DEFAULT_BUSY_BACKOFF, DEFAULT_SIGN_TIMEOUT, DeadlineRegistration, HardwareSigningJob,
+    InvalidationListener, JobFailure, LOCAL_RESERVED_SLOTS, LOCAL_TO_INBOUND_SERVICE_RATIO,
+    MAX_DEFAULT_SOFTWARE_WORKERS, MAX_WAITING_SIGNATURES, PendingSignature, ScheduledSigner,
+    SignCancelToken, SignContext, SignMeasurement, SignMetricsSnapshot, SignObserver, SignOrigin,
+    SignOutcome, SigningClock, SigningSchedulerConfig, SoftwareSigningJob, SystemSigningClock,
+    current_sign_context, default_software_workers, with_sign_context,
 };
 pub use signer::{
     CallbackSigner, CompositeSigner, IdentitySigner, ML_DSA_SEED_LEN, SelfCheckError, SignError,
