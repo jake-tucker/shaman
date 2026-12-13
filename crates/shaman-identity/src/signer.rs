@@ -493,6 +493,13 @@ impl Signer for CallbackSigner {
                 max_len
             )));
         }
+        if self.identity.kind() == IdentityKind::HybridMlDsa65EcdsaP256Sha512
+            && !validate_strict_der_ecdsa_p256_signature(&signature[ML_DSA_65_SIGNATURE_LEN..])
+        {
+            return Err(SignError::permanent(
+                "callback signer returned a non-canonical or malformed DER ECDSA tail",
+            ));
+        }
         Ok(signature)
     }
 }

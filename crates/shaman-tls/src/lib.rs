@@ -105,15 +105,15 @@ impl KeyProvider for RingBackend {
 }
 
 /// Key exchange groups shared by every Shaman TLS configuration: hybrid
-/// post-quantum `X25519MLKEM768` first, followed by classical groups in
-/// `rustls` 0.23.49's preference order (`secp384r1`, `X25519`, `secp256r1`) so
-/// peers and servers that do not yet speak post-quantum TLS negotiate cleanly
-/// on the first round-trip.
+/// post-quantum `X25519MLKEM768` first, followed by classical groups with
+/// `X25519` first so `ActiveX25519MlKem768::hybrid_component()` reuses the
+/// X25519 share without an extra classical key generation on the initial
+/// `ClientHello`.
 const KX_GROUPS: &[&dyn SupportedKxGroup] = &[
     X25519MLKEM768,
-    ring::kx_group::SECP384R1,
     ring::kx_group::X25519,
     ring::kx_group::SECP256R1,
+    ring::kx_group::SECP384R1,
 ];
 
 /// 256-bit TLS 1.3 AEAD cipher suites alone, dropping AES-128-GCM.
@@ -354,11 +354,16 @@ mod tests {
     }
 
     #[test]
-    fn pq_client_falls_back_to_classical_against_classical_server_without_hello_retry() {
+    fn pq_client_falls_back_to_x25519_against_classical_server_without_hello_retry() {
         let cert = make_cert();
         let client_cfg = client_config(tls13_provider(), &[&rustls::version::TLS13], &cert.cert);
+        // A classical server preferring X25519 (without P-384, which rustls 0.23.49
+        // ranks above X25519) accepts the X25519 share already sent via
+        // `ActiveX25519MlKem768::hybrid_component()` in one round-trip.
+        let mut classical_provider = testing::ring_provider();
+        classical_provider.kx_groups = vec![ring::kx_group::X25519, ring::kx_group::SECP256R1];
         let classical_server = server_config(
-            Arc::new(testing::ring_provider()),
+            Arc::new(classical_provider),
             &[&rustls::version::TLS13],
             &cert,
         );
@@ -367,7 +372,7 @@ mod tests {
 
         assert_eq!(
             outcome.server_flights, 1,
-            "initial classical key share should avoid a HelloRetryRequest round-trip"
+            "hybrid_component should avoid a HelloRetryRequest round-trip"
         );
         assert_eq!(
             outcome
@@ -375,7 +380,7 @@ mod tests {
                 .negotiated_key_exchange_group()
                 .unwrap()
                 .name(),
-            NamedGroup::secp384r1
+            NamedGroup::X25519
         );
         assert_eq!(
             outcome.client.negotiated_cipher_suite().unwrap().suite(),

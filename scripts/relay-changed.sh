@@ -24,8 +24,9 @@ previous=$1
 current=${2:-HEAD}
 changed=()
 
-if ! git diff --quiet "$previous" "$current" -- crates/shaman-relay crates/shaman-relay-address \
-  crates/shaman-relay-protocol ':(exclude)crates/shaman-relay/tests' ':(exclude)crates/shaman-relay-address/tests' \
+if ! git diff --quiet "$previous" "$current" -- crates/shaman-identity crates/shaman-relay \
+  crates/shaman-relay-address crates/shaman-relay-protocol ':(exclude)crates/shaman-identity/tests' \
+  ':(exclude)crates/shaman-relay/tests' ':(exclude)crates/shaman-relay-address/tests' \
   ':(exclude)crates/shaman-relay-protocol/tests'; then
   changed+=("the Relay's crates")
 fi
