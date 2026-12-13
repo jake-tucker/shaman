@@ -823,6 +823,19 @@ struct PrintedInvite<'a> {
     posture_ceiling: &'static str,
 }
 
+/// An Invite as post-cutover `shaman serve invite --json` prints it: full
+/// `shaman-v2-` invite, offered ways, capabilities and posture ceiling, with no
+/// `short_code` field and no CLI `--qr` output (ADR-0118, staged for cutover
+/// #1146).
+#[allow(dead_code)]
+#[derive(Debug, Serialize)]
+struct PrintedInviteV2<'a> {
+    invite: &'a str,
+    ways: Vec<PrintedWay>,
+    capabilities: Vec<&'static str>,
+    posture_ceiling: &'static str,
+}
+
 #[derive(Debug, Serialize)]
 struct PrintedWay {
     kind: &'static str,
@@ -990,6 +1003,73 @@ fn print_invite(
     }
     if qr {
         draw_qr_code(&issued.invite.0, standard_error, err);
+    }
+    SUCCESS
+}
+
+/// Prints a post-cutover version 2 Invite for scriptable `shaman serve invite`
+/// (ADR-0118, staged for cutover #1146).
+///
+/// Prints only the bare full Invite (or JSON without `short_code`) to standard
+/// output and non-secret metadata to standard error, with no CLI `--qr` output
+/// and no short code. Full Invites remain available independently of
+/// interactive pairing.
+#[allow(dead_code)]
+fn print_invite_v2(
+    offered: &OfferedInvite,
+    json: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> u8 {
+    if let Some(serving) = offered.serving {
+        say(err, serving_change_said(serving));
+    }
+    for way in &offered.left_out {
+        say(err, &way_left_out_said(way));
+    }
+    for relay in &offered.not_answering {
+        say(
+            err,
+            &format!(
+                "The relay at {} is offered but not answering now: {}",
+                relay.address,
+                relay_said::relay_standing(relay)
+            ),
+        );
+    }
+    let issued = &offered.issued;
+    for way in &issued.ways {
+        say(err, &format!("It offers {way}"));
+    }
+    say(
+        err,
+        &format!("Access for whoever redeems it: {}", offered.grant.summary()),
+    );
+    say(
+        err,
+        &format!(
+            "It can be redeemed once, within {} minutes, and replaces any invite issued before it",
+            offered.expires_in_seconds / 60
+        ),
+    );
+    let mut printed = if json {
+        let printed = PrintedInviteV2 {
+            invite: &issued.invite,
+            ways: issued.ways.iter().map(printed_way).collect(),
+            capabilities: peers::capability_names(&offered.grant),
+            posture_ceiling: offered.grant.posture_ceiling().wire_name(),
+        };
+        serde_json::to_string(&printed).expect("what is printed always serializes")
+    } else {
+        issued.invite.0.clone()
+    };
+    printed.push('\n');
+    if let Err(error) = out.write_all(printed.as_bytes()).and_then(|()| out.flush()) {
+        say(
+            err,
+            &format!("Error: could not print the invite on standard output: {error}"),
+        );
+        return FAILED;
     }
     SUCCESS
 }
@@ -1479,6 +1559,75 @@ mod tests {
         );
         assert!(!said(&err).contains("QR"), "{}", said(&err));
         assert!(!said(&err).contains('\x1b'));
+    }
+
+    #[test]
+    fn v2_scriptable_invite_prints_bare_string_or_json_without_short_code_or_qr() {
+        let mut offered_v2 = offered(Some(a_short_code()));
+        offered_v2.issued.invite = qr_code::SYNTHETIC_V2_LAN_RELAY.into();
+        offered_v2.issued.ways = vec![
+            Way::Direct("192.168.1.20:7777".parse().unwrap()),
+            Way::Relay("https://relay.example.com".to_owned()),
+        ];
+
+        // Plain scriptable output: exact full invite on stdout, no secrets /
+        // no short code / no QR ANSI escapes on stderr.
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(
+            print_invite_v2(&offered_v2, false, &mut out, &mut err),
+            SUCCESS
+        );
+        assert_eq!(said(&out), format!("{}\n", qr_code::SYNTHETIC_V2_LAN_RELAY));
+        let stderr_text = said(&err);
+        assert!(!stderr_text.contains(qr_code::SYNTHETIC_V2_LAN_RELAY));
+        assert!(!stderr_text.contains("K7QF-2MXP"));
+        assert!(!stderr_text.contains("short code"));
+        assert!(!stderr_text.contains("QR"));
+        assert!(!stderr_text.contains('\x1b'));
+
+        // JSON output: carries invite, ways, capabilities, posture_ceiling,
+        // and explicitly omits `short_code`.
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(
+            print_invite_v2(&offered_v2, true, &mut out, &mut err),
+            SUCCESS
+        );
+        let parsed = serde_json::from_slice::<serde_json::Value>(&out).unwrap();
+        assert!(
+            !parsed.as_object().unwrap().contains_key("short_code"),
+            "v2 JSON must not carry short_code: {parsed}"
+        );
+        assert_eq!(
+            parsed,
+            json!({
+                "invite": qr_code::SYNTHETIC_V2_LAN_RELAY,
+                "ways": [
+                    { "kind": "direct", "address": "192.168.1.20:7777" },
+                    { "kind": "relay", "address": "https://relay.example.com" },
+                ],
+                "capabilities": [
+                    "sessions:read",
+                    "sessions:operate",
+                    "filesystem:read",
+                    "usage:read",
+                    "forge:read",
+                    "forge:write",
+                ],
+                "posture_ceiling": "routine",
+            })
+        );
+        assert!(said(&out).ends_with('\n'));
+        assert!(!said(&err).contains(qr_code::SYNTHETIC_V2_LAN_RELAY));
+        assert!(!said(&err).contains('\x1b'));
+
+        // Broken stdout fails cleanly without leaking the v2 invite to stderr.
+        let mut err = Vec::new();
+        assert_eq!(
+            print_invite_v2(&offered_v2, false, &mut Closed, &mut err),
+            FAILED
+        );
+        assert!(said(&err).contains("could not print the invite"));
+        assert!(!said(&err).contains(qr_code::SYNTHETIC_V2_LAN_RELAY));
     }
 
     #[test]

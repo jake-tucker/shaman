@@ -53,6 +53,9 @@ use super::{
 /// so a long paste says it is too long, and bounded so that it stays small.
 const MOST_TYPED: usize = 64;
 
+/// Maximum complete encoded Invite length in bytes (32 KiB, ADR-0118).
+const MAX_INVITE_ENCODED_BYTES: usize = 32 * 1024;
+
 /// One request the Connect overlay sent the Client's own Server — an
 /// Invite's preview, or its redemption — told apart from every other so its
 /// answer reaches only what asked for it.
@@ -702,9 +705,18 @@ impl ConnectOverlay {
             ConnectOverlayState::InviteEntry { invite, error } => {
                 // An Invite holds no whitespace, and one copied from where it
                 // was displayed wrapped has line breaks wherever it wrapped.
-                invite
-                    .0
-                    .extend(text.chars().filter(|character| !character.is_whitespace()));
+                // Cap buffered input at 32 KiB + 1 byte so huge pastes cannot
+                // allocate unboundedly while still exceeding the 32 KiB ceiling
+                // instead of silently truncating.
+                for character in text.chars().filter(|character| !character.is_whitespace()) {
+                    if invite.0.len() + character.len_utf8() > MAX_INVITE_ENCODED_BYTES + 1 {
+                        if invite.0.len() <= MAX_INVITE_ENCODED_BYTES {
+                            invite.0.push('!');
+                        }
+                        break;
+                    }
+                    invite.0.push(character);
+                }
                 *error = None;
                 self.machines.focus_invite();
             }
@@ -779,6 +791,10 @@ impl ConnectOverlay {
         let invite = invite.trim().to_owned();
         if invite.is_empty() {
             *error = Some("Paste an invite first".to_owned());
+            return None;
+        }
+        if invite.len() > MAX_INVITE_ENCODED_BYTES {
+            *error = Some("Invite exceeds the 32 KiB size limit".to_owned());
             return None;
         }
         // A code goes to a machine, and this field would only call it malformed.

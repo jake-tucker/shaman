@@ -2546,3 +2546,101 @@ fn coalesced_remove_and_rename_onto_the_removed_name_keeps_the_surviving_remote_
         );
     }
 }
+
+/// Pasting a v2 invite (including wrapped lines) into `/pair` submits the
+/// exact string for preview, displays the complete 64-hex pin and ways from
+/// `shaman_pairing::invite_v2`, rejects >32 KiB input without truncating, and
+/// surfaces v1 vs future update guidance cleanly.
+#[test]
+fn pair_paste_and_preview_show_full_v2_pin_and_update_guidance() {
+    use crate::support::qr_code::SYNTHETIC_V2_LAN_RELAY;
+    use shaman_pairing::invite_v2::{
+        NEWER_INVITE_VERSION_MESSAGE, OLD_INVITE_MESSAGE, preview_invite_v2,
+    };
+
+    let mut application = Application::default();
+    type_terminal_text(&mut application, "/pair");
+    press(&mut application, KeyCode::Enter);
+
+    // Paste with embedded wrap whitespace as copied from a narrow terminal.
+    let wrapped = format!(
+        "  {}\n{}\r\n  ",
+        &SYNTHETIC_V2_LAN_RELAY[..80],
+        &SYNTHETIC_V2_LAN_RELAY[80..]
+    );
+    application
+        .handle_terminal_event(InputEvent::Paste(wrapped))
+        .expect("paste v2 invite");
+    let ApplicationTransition::PreviewInvite { request, invite } =
+        press(&mut application, KeyCode::Enter)
+    else {
+        panic!("Enter submits pasted v2 invite for preview");
+    };
+    assert_eq!(invite.0, SYNTHETIC_V2_LAN_RELAY);
+
+    let preview = preview_invite_v2(&invite.0, false).expect("valid v2 synthetic invite");
+    assert_eq!(preview.fingerprint.len(), 64);
+    application
+        .handle_event(ApplicationEvent::InvitePreviewed {
+            request,
+            invite,
+            preview: preview.clone(),
+        })
+        .expect("display v2 preview");
+
+    let rendered = rendered_application_rows_at(&application, 80, 24).join("\n");
+    assert!(rendered.contains(&preview.fingerprint), "{rendered}");
+    assert!(rendered.contains("192.168.1.20:7777"), "{rendered}");
+    assert!(rendered.contains("https://relay.example.com"), "{rendered}");
+
+    // Oversize paste (>32 KiB) is rejected locally without silent truncation.
+    let mut oversize_app = Application::default();
+    type_terminal_text(&mut oversize_app, "/pair");
+    press(&mut oversize_app, KeyCode::Enter);
+    oversize_app
+        .handle_terminal_event(InputEvent::Paste(format!(
+            "shaman-v2-{}",
+            "A".repeat(40_000)
+        )))
+        .expect("paste oversize invite");
+    assert_eq!(
+        press(&mut oversize_app, KeyCode::Enter),
+        ApplicationTransition::Continue
+    );
+    let err_rendered = rendered_application_rows_at(&oversize_app, 80, 24).join(" ");
+    assert!(
+        err_rendered.contains("32 KiB"),
+        "oversize paste must report the 32 KiB ceiling: {err_rendered}"
+    );
+
+    // v1 and future errors returned by the v2 codec render verbatim.
+    for (sample, expected) in [
+        ("shaman-v1-eyJ3IjpbXX0", OLD_INVITE_MESSAGE),
+        ("shaman-v3-AAAA", NEWER_INVITE_VERSION_MESSAGE),
+    ] {
+        let mut app = Application::default();
+        type_terminal_text(&mut app, "/pair");
+        press(&mut app, KeyCode::Enter);
+        app.handle_terminal_event(InputEvent::Paste(sample.to_owned()))
+            .expect("paste invite");
+        let ApplicationTransition::PreviewInvite { request, invite } =
+            press(&mut app, KeyCode::Enter)
+        else {
+            panic!("Enter previews {sample}");
+        };
+        let err = preview_invite_v2(&invite.0, false).unwrap_err();
+        assert_eq!(err.message(), expected);
+        app.handle_event(ApplicationEvent::InvitePreviewFailed {
+            request,
+            invite,
+            error: err.message().to_owned(),
+        })
+        .expect("show preview error");
+        let prose = rendered_application_rows_at(&app, 80, 24)
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(prose.contains(expected), "{sample}: {prose}");
+    }
+}

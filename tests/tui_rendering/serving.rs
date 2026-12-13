@@ -2,7 +2,10 @@
 
 use std::net::{Ipv4Addr, SocketAddr};
 
-use crate::support::qr_code::{LONG_INVITE, read_back};
+use crate::support::qr_code::{
+    LONG_INVITE, SYNTHETIC_V2_LAN_ONLY, SYNTHETIC_V2_LAN_RELAY, SYNTHETIC_V2_MULTI_ADDRESS,
+    read_back_compact,
+};
 use crate::tui_rendering::support::{
     begin_invite, buffer_rows, deliver_listener, deliver_peers, deliver_settings, offering,
     open_at, ready_health, rendered_application_buffer, rendered_application_rows,
@@ -937,12 +940,20 @@ fn a_peer_refused_as_too_old_is_listed_as_the_side_to_update() {
 }
 
 /// The ink and ground a QR code is drawn in, the colour cube's black and white.
-const DARK: Color = Color::Indexed(16);
-const LIGHT: Color = Color::Indexed(231);
+const DARK_INDEX: u8 = 16;
+const LIGHT_INDEX: u8 = 231;
+const DARK: Color = Color::Indexed(DARK_INDEX);
+const LIGHT: Color = Color::Indexed(LIGHT_INDEX);
 
 /// `/serve` showing [`LONG_INVITE`], issued as serial 7, in the theme `theme`
 /// asks for, where it asks for one.
 fn showing_a_long_invite(theme: Option<(&str, AppearanceMode)>) -> Application {
+    showing_an_invite(LONG_INVITE, theme)
+}
+
+/// `/serve` showing `invite_text`, issued as serial 7, in the theme `theme`
+/// asks for, where it asks for one.
+fn showing_an_invite(invite_text: &str, theme: Option<(&str, AppearanceMode)>) -> Application {
     let mut application = Application::default();
     let mut settings = EffectiveSettings::default();
     settings.serving.enabled = true;
@@ -975,7 +986,7 @@ fn showing_a_long_invite(theme: Option<(&str, AppearanceMode)>) -> Application {
         .handle_event(ApplicationEvent::InviteIssued {
             request,
             invite: IssuedInvite {
-                invite: LONG_INVITE.into(),
+                invite: invite_text.into(),
                 serial: 7,
                 ways: vec![way],
                 short_code: None,
@@ -999,20 +1010,37 @@ fn peer(name: &str) -> Peer {
     }
 }
 
-/// The QR code a frame drew, as the half-blocks of each row: every cell drawn
-/// on the code's light ground, each of which must be in its dark ink.
-fn drawn_code(buffer: &Buffer) -> Vec<String> {
+/// The Compact QR code a frame drew, as `(fg, bg, glyph)` cells per row:
+/// every cell must use fixed black/white cube indices (`DARK`/`LIGHT`) and
+/// only `' '` or `'▄'`.
+fn drawn_code(buffer: &Buffer) -> Vec<Vec<(u8, u8, char)>> {
     let area = buffer.area;
     (0..area.height)
         .map(|row| {
             (0..area.width)
                 .map(|column| &buffer[(column, row)])
-                .filter(|cell| cell.bg == LIGHT)
-                .map(|cell| {
-                    assert_eq!(cell.fg, DARK, "drawn dark on light");
-                    cell.symbol().to_owned()
+                .filter(|cell| {
+                    (cell.bg == LIGHT && cell.fg == DARK) || (cell.bg == DARK && cell.fg == LIGHT)
                 })
-                .collect::<String>()
+                .map(|cell| {
+                    let fg = match cell.fg {
+                        Color::Indexed(index) => index,
+                        other => panic!("expected indexed QR fg, got {other:?}"),
+                    };
+                    let bg = match cell.bg {
+                        Color::Indexed(index) => index,
+                        other => panic!("expected indexed QR bg, got {other:?}"),
+                    };
+                    let mut chars = cell.symbol().chars();
+                    let glyph = chars.next().expect("non-empty cell symbol");
+                    assert!(chars.next().is_none(), "single glyph per QR cell");
+                    assert!(
+                        matches!(glyph, ' ' | '▄'),
+                        "Compact QR must draw only space or lower half block, got {glyph:?}"
+                    );
+                    (fg, bg, glyph)
+                })
+                .collect::<Vec<_>>()
         })
         .filter(|row| !row.is_empty())
         .collect()
@@ -1061,18 +1089,23 @@ fn q_draws_the_invite_as_a_qr_code_in_place_of_the_overlay_whatever_the_theme() 
         let code = drawn_code(&frame);
         let (columns, rows) = code_size();
         assert_eq!(code.len(), usize::from(rows - 1), "{theme:?}");
-        assert!(
-            code.iter()
-                .all(|row| row.chars().count() == usize::from(columns))
+        assert!(code.iter().all(|row| row.len() == usize::from(columns)));
+        // Two modules of margin: a whole light row above, two light columns
+        // either side, and light bottom padding.
+        let light_blank = (DARK_INDEX, LIGHT_INDEX, ' ');
+        assert!(code[0].iter().all(|&cell| cell == light_blank));
+        assert!(code.last().unwrap().iter().all(|&cell| cell == light_blank));
+        assert!(code.iter().all(|row| {
+            row[0] == light_blank
+                && row[1] == light_blank
+                && row[row.len() - 2] == light_blank
+                && row[row.len() - 1] == light_blank
+        }));
+        assert_eq!(
+            read_back_compact(&code).as_deref(),
+            Some(LONG_INVITE),
+            "{theme:?}"
         );
-        // Two modules of margin: a whole light row above, and two light columns
-        // either side.
-        assert!(code[0].trim().is_empty(), "{:?}", code[0]);
-        assert!(
-            code.iter()
-                .all(|row| row.starts_with("  ") && row.ends_with("  "))
-        );
-        assert_eq!(read_back(&code).as_deref(), Some(LONG_INVITE), "{theme:?}");
     }
 }
 
@@ -1129,7 +1162,7 @@ fn a_terminal_too_small_for_the_code_says_what_size_it_needs() {
     }
     let frame = rendered_application_buffer(&application, columns, rows);
     assert_eq!(
-        read_back(&drawn_code(&frame)).as_deref(),
+        read_back_compact(&drawn_code(&frame)).as_deref(),
         Some(LONG_INVITE),
         "just fits"
     );
@@ -1301,4 +1334,213 @@ fn q_with_a_removal_armed_only_cancels_the_removal() {
     assert!(text.contains("Fresh invite"), "{text}");
     press(&mut application, KeyCode::Char('q'));
     assert!(!drawn_code(&rendered_application_buffer(&application, 120, 60)).is_empty());
+}
+
+/// All three synthetic v2 Invite fixtures render in Compact form with exact
+/// dimensions (`LAN + relay` 45 × 24, `LAN only` 41 × 22, `multi-address` 53 × 28),
+/// fixed black/white cells independent of theme, two light modules per edge,
+/// one caption row, and decode back to the exact invite string.
+#[test]
+fn v2_synthetic_fixtures_render_compact_with_exact_dimensions_caption_and_decode() {
+    let light_blank = (DARK_INDEX, LIGHT_INDEX, ' ');
+    let cases = [
+        ("LAN + relay", SYNTHETIC_V2_LAN_RELAY, (45_u16, 24_u16)),
+        ("LAN only", SYNTHETIC_V2_LAN_ONLY, (41_u16, 22_u16)),
+        (
+            "Multi-address",
+            SYNTHETIC_V2_MULTI_ADDRESS,
+            (53_u16, 28_u16),
+        ),
+    ];
+
+    for (name, invite, (cols, rows_with_caption)) in cases {
+        for theme in [
+            None,
+            Some(("github", AppearanceMode::Light)),
+            Some(("github", AppearanceMode::Dark)),
+        ] {
+            let mut application = showing_an_invite(invite, theme);
+            assert_eq!(
+                press(&mut application, KeyCode::Char('q')),
+                ApplicationTransition::Continue
+            );
+
+            // Exact minimum terminal dimensions must fit the code + 1 caption row.
+            let frame = rendered_application_buffer(&application, cols, rows_with_caption);
+            let code = drawn_code(&frame);
+            assert_eq!(
+                code.len(),
+                usize::from(rows_with_caption - 1),
+                "{name} {theme:?}: QR row count"
+            );
+            assert!(
+                code.iter().all(|row| row.len() == usize::from(cols)),
+                "{name} {theme:?}: QR column count"
+            );
+            assert!(
+                code[0].iter().all(|&cell| cell == light_blank),
+                "{name} {theme:?}: top 2-module light margin"
+            );
+            assert!(
+                code.last().unwrap().iter().all(|&cell| cell == light_blank),
+                "{name} {theme:?}: bottom light margin and odd-row light padding"
+            );
+            assert!(
+                code.iter().all(|row| {
+                    row[0] == light_blank
+                        && row[1] == light_blank
+                        && row[row.len() - 2] == light_blank
+                        && row[row.len() - 1] == light_blank
+                }),
+                "{name} {theme:?}: side 2-module light margins"
+            );
+            assert_eq!(
+                read_back_compact(&code).as_deref(),
+                Some(invite),
+                "{name} {theme:?}: round-trip decode"
+            );
+
+            // Exactly one caption row sits beneath the code.
+            let text_rows = buffer_rows(&frame);
+            assert_eq!(
+                text_rows.len(),
+                usize::from(rows_with_caption),
+                "{name}: total height"
+            );
+            let caption_row = text_rows.last().unwrap();
+            assert!(
+                caption_row.contains("Scan it with Shaman"),
+                "{name}: caption row present: {caption_row:?}"
+            );
+
+            // Pressing c or Ctrl+C while viewing the QR code copies the complete invite.
+            assert_eq!(
+                press(&mut application, KeyCode::Char('c')),
+                ApplicationTransition::CopyToClipboard(invite.into()),
+                "{name}: c copies complete invite from QR view"
+            );
+            assert_eq!(
+                press_with(&mut application, KeyCode::Char('c'), KeyModifiers::CONTROL),
+                ApplicationTransition::CopyToClipboard(invite.into()),
+                "{name}: Ctrl+C copies complete invite from QR view"
+            );
+        }
+    }
+}
+
+/// In an 80 × 24 terminal, `LAN + relay` (45 × 24) and `LAN only` (41 × 22)
+/// draw and decode whole with the complete caption, while `multi-address`
+/// (53 × 28) shows required dimensions + copy fallback; resizing up to 80 × 28
+/// draws and decodes it, and shrinking back to 80 × 24 restores the fallback.
+#[test]
+fn eighty_by_twenty_four_layout_and_resize_between_code_and_copy_fallback() {
+    for (name, invite) in [
+        ("LAN + relay", SYNTHETIC_V2_LAN_RELAY),
+        ("LAN only", SYNTHETIC_V2_LAN_ONLY),
+    ] {
+        let mut application = showing_an_invite(invite, None);
+        press(&mut application, KeyCode::Char('q'));
+        let frame = rendered_application_buffer(&application, 80, 24);
+        let code = drawn_code(&frame);
+        assert_eq!(
+            read_back_compact(&code).as_deref(),
+            Some(invite),
+            "{name} fits and decodes in 80 × 24"
+        );
+        let text = buffer_rows(&frame).join("\n");
+        assert!(
+            text.contains("Scan it with Shaman on your phone · c copy invite · q or Esc back"),
+            "{name} full caption fits in 80 × 24: {text}"
+        );
+    }
+
+    // Multi-address (53 × 28) is too tall for 80 × 24: must show required size
+    // and offer copy fallback, then draw cleanly when resized to 80 × 28.
+    let mut multi = showing_an_invite(SYNTHETIC_V2_MULTI_ADDRESS, None);
+    press(&mut multi, KeyCode::Char('q'));
+
+    let too_small = rendered_application_buffer(&multi, 80, 24);
+    assert!(
+        drawn_code(&too_small).is_empty(),
+        "must not draw partial QR in 80 × 24"
+    );
+    let fallback_text = buffer_rows(&too_small)
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        fallback_text.contains("needs 53 columns by 28 rows"),
+        "{fallback_text}"
+    );
+    assert!(fallback_text.contains("it is 80 by 24"), "{fallback_text}");
+    assert!(fallback_text.contains("c copy invite"), "{fallback_text}");
+    assert_eq!(
+        press(&mut multi, KeyCode::Char('c')),
+        ApplicationTransition::CopyToClipboard(SYNTHETIC_V2_MULTI_ADDRESS.into()),
+        "copy fallback copies complete multi-address invite"
+    );
+    assert_eq!(
+        press_with(&mut multi, KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ApplicationTransition::CopyToClipboard(SYNTHETIC_V2_MULTI_ADDRESS.into())
+    );
+
+    // Enlarging the terminal to 80 × 28 renders and decodes the exact code.
+    let enlarged = rendered_application_buffer(&multi, 80, 28);
+    assert_eq!(
+        read_back_compact(&drawn_code(&enlarged)).as_deref(),
+        Some(SYNTHETIC_V2_MULTI_ADDRESS),
+        "resizing to 80 × 28 draws and decodes multi-address invite"
+    );
+
+    // Shrinking back to 80 × 24 hides the code again and keeps copy working.
+    let shrunk = rendered_application_buffer(&multi, 80, 24);
+    assert!(drawn_code(&shrunk).is_empty());
+    assert_eq!(
+        press(&mut multi, KeyCode::Char('c')),
+        ApplicationTransition::CopyToClipboard(SYNTHETIC_V2_MULTI_ADDRESS.into())
+    );
+}
+
+/// Above QR 40-L capacity, `/serve` QR view explains no QR is drawn and still
+/// copies the complete invite string via `c` and `Ctrl+C`, and refuses to copy
+/// once the invite has ended.
+#[test]
+fn invite_above_qr_capacity_offers_copy_fallback_and_ended_invite_refuses_copy() {
+    let overflow_invite = format!("shaman-v2-{}", "A".repeat(5548));
+    assert_eq!(overflow_invite.len(), 5558);
+
+    let mut application = showing_an_invite(&overflow_invite, None);
+    press(&mut application, KeyCode::Char('q'));
+
+    let frame = rendered_application_buffer(&application, 80, 24);
+    assert!(drawn_code(&frame).is_empty());
+    let text = buffer_rows(&frame)
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(text.contains("No QR code is drawn"), "{text}");
+    assert!(text.contains("c copy invite"), "{text}");
+    assert_eq!(
+        press(&mut application, KeyCode::Char('c')),
+        ApplicationTransition::CopyToClipboard(overflow_invite.clone().into()),
+        "c copies complete 5,558-character invite above QR capacity"
+    );
+    assert_eq!(
+        press_with(&mut application, KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ApplicationTransition::CopyToClipboard(overflow_invite.into()),
+        "Ctrl+C copies complete 5,558-character invite above QR capacity"
+    );
+
+    // Once the invite expires, QR view must neither offer copy nor copy it.
+    told_invite(&mut application, 7, InviteState::Expired);
+    let ended_frame = rendered_application_buffer(&application, 80, 24);
+    let ended_text = buffer_rows(&ended_frame).join("\n");
+    assert!(!ended_text.contains("c copy invite"), "{ended_text}");
+    assert_eq!(
+        press(&mut application, KeyCode::Char('c')),
+        ApplicationTransition::Continue,
+        "expired invite must not be copied"
+    );
 }

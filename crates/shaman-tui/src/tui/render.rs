@@ -30,7 +30,6 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::{
-    invite_qr,
     protocol::{
         Author, CostTotal, LandingPage, LapsePenalty, ListenerState, MAX_TITLE_CHARS,
         MAX_WORKSPACE_DESCRIPTION_CHARS, ModelAvailability, ModelId, PeerGrant, RelayState,
@@ -2265,9 +2264,11 @@ fn render_identity_modal(frame: &mut Frame<'_>, state: &TuiState, main: Rect, th
 }
 
 /// The Invite shown as a QR code, in place of `/serve`'s overlay and over the
-/// whole frame so it fits as many terminals as it can. The code is drawn dark on
-/// light in colours no theme moves; where the frame cannot hold it, or it has been
-/// taken down, that is said in its place.
+/// whole frame so it fits as many terminals as it can. Compact rendering paints
+/// the upper module as the cell background and draws `▄` in the lower module's
+/// colour only where the two halves differ, in fixed black and white no theme
+/// moves; where the frame cannot hold it, or the Invite exceeds QR capacity,
+/// copy stays available; where the Invite has ended, it is taken down.
 fn render_invite_qr_code(
     frame: &mut Frame<'_>,
     state: &TuiState,
@@ -2281,7 +2282,8 @@ fn render_invite_qr_code(
         area,
     );
     const BACK: &str = "q or Esc back";
-    let said = |frame: &mut Frame<'_>, heading: Option<&str>, text: &str| {
+    const COPY_AND_BACK: &str = "c copy invite · q or Esc back";
+    let said = |frame: &mut Frame<'_>, heading: Option<&str>, text: &str, keys: &str| {
         let width = area.width.saturating_sub(4).min(72);
         let mut lines = heading
             .map(|heading| {
@@ -2293,20 +2295,26 @@ fn render_invite_qr_code(
             .into_iter()
             .collect::<Vec<_>>();
         lines.extend(wrapped_lines(text, width, theme.text.primary));
-        lines.extend(wrapped_lines(BACK, width, theme.text.subdued));
+        lines.extend(wrapped_lines(keys, width, theme.text.subdued));
         let height = u16::try_from(lines.len()).unwrap_or(u16::MAX);
         frame.render_widget(Paragraph::new(lines), centered_rect(area, width, height));
     };
     let code = match view {
         QrCodeView::Code(code) => code,
         QrCodeView::Undrawable(why) => {
-            return said(frame, None, &format!("No QR code is drawn, as {why}"));
+            return said(
+                frame,
+                None,
+                &format!("No QR code is drawn, as {why}. Copy the invite instead"),
+                COPY_AND_BACK,
+            );
         }
         QrCodeView::Ended(ended) => {
             return said(
                 frame,
                 Some("This invite no longer works"),
                 &format!("{}. The QR code is taken down", ended.why()),
+                BACK,
             );
         }
     };
@@ -2322,19 +2330,42 @@ fn render_invite_qr_code(
             None,
             &format!(
                 "This terminal is too small for the invite's QR code, which needs {columns} \
-                 columns by {rows} rows; it is {} by {}. Enlarge it to scan the code",
+                 columns by {rows} rows; it is {} by {}. Enlarge it to scan the code, or copy \
+                 the invite instead",
                 area.width, area.height
             ),
+            COPY_AND_BACK,
         );
     };
     let drawn = centered_rect(area, width, height);
-    let ink = Style::new()
-        .fg(Color::Indexed(invite_qr::DARK))
-        .bg(Color::Indexed(invite_qr::LIGHT));
     let code_lines = code
-        .lines()
+        .compact_rows()
         .into_iter()
-        .map(|line| Line::styled(line, ink))
+        .map(|row| {
+            let mut spans = Vec::new();
+            let mut current_colors: Option<(u8, u8)> = None;
+            let mut run = String::new();
+            for cell in row {
+                let colors = (cell.fg, cell.bg);
+                if current_colors != Some(colors) {
+                    if let Some((fg, bg)) = current_colors.take() {
+                        spans.push(Span::styled(
+                            std::mem::take(&mut run),
+                            Style::new().fg(Color::Indexed(fg)).bg(Color::Indexed(bg)),
+                        ));
+                    }
+                    current_colors = Some(colors);
+                }
+                run.push(cell.glyph);
+            }
+            if let Some((fg, bg)) = current_colors {
+                spans.push(Span::styled(
+                    run,
+                    Style::new().fg(Color::Indexed(fg)).bg(Color::Indexed(bg)),
+                ));
+            }
+            Line::from(spans)
+        })
         .collect::<Vec<_>>();
     frame.render_widget(
         Paragraph::new(code_lines),
@@ -2343,7 +2374,7 @@ fn render_invite_qr_code(
             ..drawn
         },
     );
-    let caption = format!("Scan it with Shaman on your phone · {BACK}");
+    let caption = format!("Scan it with Shaman on your phone · {COPY_AND_BACK}");
     frame.render_widget(
         Paragraph::new(
             Line::styled(
