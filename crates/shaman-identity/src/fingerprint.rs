@@ -56,6 +56,9 @@ impl std::error::Error for FingerprintError {}
 pub struct Fingerprint([u8; FINGERPRINT_LEN]);
 
 impl Fingerprint {
+    /// Length of a full identity fingerprint in bytes.
+    pub const LEN: usize = FINGERPRINT_LEN;
+
     /// Computes the fingerprint of canonical identity bytes (`01 || strategy || DER SPKI`).
     pub fn compute(canonical_identity_bytes: &[u8]) -> Self {
         Self(blake3::derive_key(
@@ -86,11 +89,27 @@ impl Fingerprint {
         &self.0
     }
 
+    /// Consumes this fingerprint and returns its 32 raw bytes.
+    pub const fn into_bytes(self) -> [u8; FINGERPRINT_LEN] {
+        self.0
+    }
+
     /// Formats this fingerprint as 64 lowercase hexadecimal characters.
     pub fn to_hex(&self) -> String {
         const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut out = String::with_capacity(FINGERPRINT_HEX_LEN);
         for &byte in &self.0 {
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+        out
+    }
+
+    /// The short 8-character lowercase hex prefix used for display recognition.
+    pub fn short_hex(&self) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(8);
+        for &byte in &self.0[..4] {
             out.push(HEX[(byte >> 4) as usize] as char);
             out.push(HEX[(byte & 0x0f) as usize] as char);
         }
@@ -156,6 +175,20 @@ impl PartialOrd for Fingerprint {
 impl Ord for Fingerprint {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.0.cmp(&other.0)
+    }
+}
+
+impl From<[u8; FINGERPRINT_LEN]> for Fingerprint {
+    fn from(bytes: [u8; FINGERPRINT_LEN]) -> Self {
+        Self(bytes)
+    }
+}
+
+impl TryFrom<&[u8]> for Fingerprint {
+    type Error = FingerprintError;
+
+    fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
+        Self::from_slice(bytes)
     }
 }
 
