@@ -203,6 +203,9 @@ async fn a_sidekick_reads_and_links_at_a_remote_with_that_servers_own_sign_in() 
     )
     .await;
     assert_eq!(issue["display_key"], "#12");
+    assert_eq!(issue["children"][0]["display_key"], "#8");
+    assert_eq!(issue["blocked_by"][0]["scope"], "other/repo");
+    assert_eq!(issue["open_blocker_count"], 0);
 
     // Everywhere, each part of the listing goes on under its Origin's name.
     let everywhere = answer(
@@ -212,6 +215,9 @@ async fn a_sidekick_reads_and_links_at_a_remote_with_that_servers_own_sign_in() 
     )
     .await;
     assert_eq!(everywhere["issues"][0]["origin"], REMOTE, "{everywhere}");
+    assert_eq!(everywhere["issues"][0]["open_blocker_count"], 1);
+    assert_eq!(everywhere["issues"][0]["parent"]["scope"], "other/maps");
+    assert_eq!(everywhere["issues"][0]["parent"]["key"], "71");
     assert!(everywhere.get("unanswered").is_none());
     let cursors = everywhere["next_cursors"].as_object().unwrap().clone();
     assert_eq!(cursors.len(), 1);

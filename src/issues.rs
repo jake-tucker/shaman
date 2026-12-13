@@ -29,12 +29,12 @@ use crate::{
     forge::{Cached, ForgeError, Priority, ReadCache},
     protocol::{
         CommentOnIssueRequest, CreateIssueRequest, ForgeErrorKind, IssueCandidates, IssueComment,
-        IssueCommentAudience, IssueCommentPage, IssueDetail, IssueErrorKind, IssueFilter,
-        IssueLinkRequest, IssueLinkSource, IssueListError, IssueListRequest, IssueListing,
-        IssueReactionRequest, IssueReactions, IssueRef, IssueScopeEntry, IssueScopeRef,
-        IssueScopes, IssueStatus, IssueTemplates, IssueTrackerKind, IssueUrlPattern,
-        IssueViewerPermissions, ResolvedIssueUrl, SessionIssueLink, SessionTimestamp,
-        SetIssueStateRequest, UpdateIssueRequest, WorkspaceId,
+        IssueCommentAudience, IssueCommentPage, IssueDetail, IssueDetailRequest, IssueErrorKind,
+        IssueFilter, IssueLinkRequest, IssueLinkSource, IssueListError, IssueListRequest,
+        IssueListing, IssueReactionRequest, IssueReactions, IssueRef, IssueRelationships,
+        IssueScopeEntry, IssueScopeRef, IssueScopes, IssueStatus, IssueTemplates, IssueTrackerKind,
+        IssueUrlPattern, IssueViewerPermissions, ResolvedIssueUrl, SessionIssueLink,
+        SessionTimestamp, SetIssueStateRequest, UpdateIssueRequest, WorkspaceId,
     },
 };
 
@@ -205,6 +205,15 @@ pub trait IssueTrackerService: Send + Sync {
         include_timeline: bool,
         priority: Priority,
     ) -> Result<IssueDetail, IssueError>;
+
+    /// Relationships are read independently of cached detail so changes
+    /// to a child are visible even if its parent has not changed.
+    async fn relationships(
+        &self,
+        issue: &IssueRef,
+        cursors: &BTreeMap<String, String>,
+        priority: Priority,
+    ) -> Option<IssueRelationships>;
 
     /// `issue` as its tracker says now and never as it was lately read, for
     /// a change made of what it holds.
@@ -654,6 +663,25 @@ impl IssueTrackers {
         let (tracker, issue) = self.asked(issue)?;
         let mut detail = tracker.detail(&issue, include_timeline, priority).await?;
         self.stand(&mut detail, priority).await;
+        Ok(detail)
+    }
+
+    /// A detail request can include fresh relationships alongside cached detail.
+    pub async fn read_detail(
+        &self,
+        request: &IssueDetailRequest,
+        priority: Priority,
+    ) -> Result<IssueDetail, IssueError> {
+        let mut detail = self
+            .detail(&request.issue, request.include_timeline, priority)
+            .await?;
+        if let Some(cursors) = &request.relationship_cursors {
+            let (tracker, issue) = self.asked(&request.issue)?;
+            detail.summary.relationships = tracker
+                .relationships(&issue, cursors, priority)
+                .await
+                .map(Box::new);
+        }
         Ok(detail)
     }
 

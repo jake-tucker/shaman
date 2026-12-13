@@ -8,7 +8,7 @@ use crate::{
     protocol::{
         IssueComment, IssueDetail, IssueLabel, IssueReactionGroup, IssueReactionKind, IssueRef,
         IssueState, IssueStateCategory, IssueStateOption, IssueSummary, IssueTrackerKind,
-        IssueUser, IssueViewerPermissions, SessionTimestamp,
+        IssueUser, IssueViewerPermissions, RelatedIssue, SessionTimestamp,
     },
 };
 
@@ -135,14 +135,13 @@ pub(super) fn standard_states(current: &IssueState) -> Vec<IssueStateOption> {
     .collect()
 }
 
-/// An issue on `host`, as a listing shows it; none for a node that is not
-/// one.
-pub(super) fn summary(node: &Value, host: &ForgeHost) -> Option<IssueSummary> {
+/// The identity and state shared by listings and direct relationships.
+pub(super) fn related(node: &Value, host: &ForgeHost) -> Option<RelatedIssue> {
     let number = node["number"].as_u64()?;
     let scope = node["repository"]["nameWithOwner"]
         .as_str()?
         .to_ascii_lowercase();
-    Some(IssueSummary {
+    Some(RelatedIssue {
         issue: IssueRef {
             tracker: IssueTrackerKind::GitHub,
             host: host.as_str().to_owned(),
@@ -160,6 +159,19 @@ pub(super) fn summary(node: &Value, host: &ForgeHost) -> Option<IssueSummary> {
             )
         }),
         url: text(&node["url"]),
+    })
+}
+
+/// An issue on `host`, as a listing shows it.
+pub(super) fn summary(node: &Value, host: &ForgeHost) -> Option<IssueSummary> {
+    let related = related(node, host)?;
+    Some(IssueSummary {
+        relationships: None,
+        issue: related.issue,
+        display_key: related.display_key,
+        title: related.title,
+        state: related.state,
+        url: related.url,
         author: user(&node["author"]),
         labels: nodes(&node["labels"]).iter().filter_map(label).collect(),
         assignees: nodes(&node["assignees"]).iter().filter_map(user).collect(),
@@ -257,6 +269,7 @@ pub(super) fn rest_detail(value: &Value, issue: IssueRef) -> IssueDetail {
     IssueDetail {
         states: standard_states(&state),
         summary: IssueSummary {
+            relationships: None,
             display_key: format!("#{}", issue.key),
             issue,
             title: text(&value["title"]),

@@ -203,12 +203,7 @@ async fn issue_detail(State(state): State<AppState>, request: Request) -> Respon
             Ok(request) => request,
             Err(response) => return response,
         };
-    answered(
-        &state,
-        issues
-            .detail(&request.issue, request.include_timeline, asked)
-            .await,
-    )
+    answered(&state, issues.read_detail(&request, asked).await)
 }
 
 async fn issue_statuses(State(state): State<AppState>, request: Request) -> Response {

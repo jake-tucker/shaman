@@ -1,5 +1,5 @@
 {
-  "protocol_version": 145,
+  "protocol_version": 146,
   "protocol_floor": 144,
   "headers": {
     "accept-encoding": {
@@ -3610,6 +3610,46 @@
         "hidden"
       ]
     },
+    "ChildIssue": {
+      "type": "object",
+      "properties": {
+        "child": {
+          "$ref": "#/$defs/RelatedIssue"
+        },
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "assignees": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "open_blocker_count": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "default": null
+        }
+      },
+      "required": [
+        "child",
+        "labels",
+        "assignees"
+      ],
+      "x-always-written": [
+        "child",
+        "labels",
+        "assignees",
+        "open_blocker_count"
+      ]
+    },
     "ClaudePermissionMode": {
       "oneOf": [
         {
@@ -6650,6 +6690,16 @@
     "IssueDetail": {
       "type": "object",
       "properties": {
+        "relationships": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IssueRelationships"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "issue": {
           "$ref": "#/$defs/IssueRef"
         },
@@ -6799,6 +6849,15 @@
     "IssueDetailRequest": {
       "type": "object",
       "properties": {
+        "relationship_cursors": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
         "issue": {
           "$ref": "#/$defs/IssueRef"
         },
@@ -7628,6 +7687,73 @@
         "key"
       ]
     },
+    "IssueRelationships": {
+      "type": "object",
+      "properties": {
+        "parent_known": {
+          "type": "boolean",
+          "default": false
+        },
+        "parent": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RelatedIssue"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "open_blocker_count": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "default": null
+        },
+        "children": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/ChildIssue"
+          }
+        },
+        "blocked_by": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/RelatedIssue"
+          }
+        },
+        "blocking": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/RelatedIssue"
+          }
+        },
+        "next_cursors": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      },
+      "x-always-written": [
+        "parent_known",
+        "parent",
+        "open_blocker_count"
+      ]
+    },
     "IssueSavedView": {
       "type": "object",
       "properties": {
@@ -7928,6 +8054,16 @@
     "IssueSummary": {
       "type": "object",
       "properties": {
+        "relationships": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IssueRelationships"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "issue": {
           "$ref": "#/$defs/IssueRef"
         },
@@ -11945,6 +12081,33 @@
     "ReclaimOperationId": {
       "type": "string",
       "format": "uuid"
+    },
+    "RelatedIssue": {
+      "type": "object",
+      "properties": {
+        "issue": {
+          "$ref": "#/$defs/IssueRef"
+        },
+        "display_key": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/IssueState"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "issue",
+        "display_key",
+        "title",
+        "state",
+        "url"
+      ]
     },
     "RelayAccount": {
       "type": "object",

@@ -167,6 +167,14 @@ _Avoid_: Account, integration, tracker login
 A tenant hostname or organization slug on a standalone Issue Tracker — such as a Jira site or Linear organization — identifying where an Issue Scope lives without colliding with a Shaman Workspace.
 _Avoid_: Workspace (Shaman's working context), tenant, org
 
+**Child Issue**:
+An issue the **Issue Tracker** places directly under a parent issue. Child order is the order the tracker keeps for that parent's children, including closed ones.
+_Avoid_: Descendant (includes deeper levels), linked issue (ambiguous with **Issue Link**)
+
+**Issue Blocker**:
+An issue the **Issue Tracker** records as a direct prerequisite of another issue. Closing a blocker preserves the dependency, and the other issue is blocked while any of its blockers remain open.
+_Avoid_: Blocking comment, related issue
+
 **Issue Link**:
 A persisted association between a top-level Session and an issue in an Issue Tracker — recorded when the user starts a Session from an issue or links one, or when an Agent creates or links one through the Broker. Like a Pull Request Link, it belongs only to a top-level Session, survives Moves, and stays independent of which Workspace the Session currently sits in.
 _Avoid_: Issue attachment, ticket link, bound issue

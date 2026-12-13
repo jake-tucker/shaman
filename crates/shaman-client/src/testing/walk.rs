@@ -289,6 +289,7 @@ pub async fn walk_every_command(judge: impl Fn(&'static str, Vec<(Method, http::
             .resolve_issue_url("https://github.com/o/r/issues/1")
             .await,
         "issue_detail" => commands.issue_detail(&IssueDetailRequest {
+            relationship_cursors: None,
             issue: issue.clone(),
             include_timeline: true,
         }).await,

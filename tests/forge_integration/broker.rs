@@ -109,6 +109,8 @@ pub(super) struct World {
     /// Review threads begun since, an unresolved one each: by whom, what they
     /// say, and when, in RFC 3339.
     pub(super) remarks: Vec<(&'static str, &'static str, String)>,
+    relationships_unavailable: bool,
+    paged_blockers: bool,
     /// What issue 12 says.
     pub(super) issue_body: String,
     /// Whether the branch checked out has an open pull request.
@@ -137,6 +139,8 @@ impl Default for World {
             threads: vec![("T_1".into(), false, "Wrong here.".into())],
             comments: vec![("C_1".into(), "Looks good.".into())],
             remarks: Vec::new(),
+            relationships_unavailable: false,
+            paged_blockers: false,
             issue_body: "Spin it.".into(),
             branch_has_one: false,
             renamed: None,
@@ -298,7 +302,42 @@ impl World {
                 variables["name"].as_str().unwrap_or_default()
             )
         };
-        let data = if is("query IssueDetail") {
+        if self.relationships_unavailable && request.query.contains("issueDependenciesSummary") {
+            return Some(FakeResponse::json(json!({"errors":[{
+                "message":"Field does not exist", "extensions":{"code":"undefinedField"}
+            }]})));
+        }
+        let data = if is("query IssueRelationships") {
+            let child = |number: u32, state: &str, assigned: bool, count: u32| {
+                json!({
+                    "number": number, "title": "A child", "state": state,
+                    "url": format!("https://github.com/other/repo/issues/{number}"),
+                    "repository": {"nameWithOwner":"other/repo"},
+                    "assignees":page(if assigned { vec![json!({"login":"octo"})] } else {vec![]}),
+                    "labels":page(vec![json!({"name":"task"})]),
+                    "issueDependenciesSummary":{"blockedBy": count}
+                })
+            };
+            let mut blockers = page(vec![child(5, "CLOSED", false, 0)]);
+            if self.paged_blockers {
+                let (number, next) = match variables["blocked_by"].as_str() {
+                    None => (5, Some("second")),
+                    Some("second") => (6, Some("third")),
+                    Some("third") => (7, None),
+                    _ => unreachable!(),
+                };
+                blockers = page(vec![child(number, "CLOSED", false, 0)]);
+                blockers["pageInfo"] = json!({"hasNextPage":next.is_some(), "endCursor":next});
+            }
+            json!({"repository":{"issue":{
+                "parent":null,
+                "subIssues":page(vec![child(8,"CLOSED",false,0), child(3,"OPEN",true,0),
+                    child(9,"OPEN",false,1),child(7,"OPEN",false,0),child(2,"OPEN",false,0)]),
+                "blockedBy":blockers,
+                "blocking":page(vec![]),
+                "issueDependenciesSummary":{"blockedBy":0}
+            }}})
+        } else if is("query IssueDetail") {
             json!({ "repository": { "viewerPermission": "WRITE",
                                     "issue": self.issue(&repository()) } })
         } else if is("query IssueNodeKind") {
@@ -306,9 +345,16 @@ impl World {
                 "__typename": "Issue", "id": "I_12",
                 "repository": { "nameWithOwner": repository() } } } })
         } else if is("query IssueSearch") {
+            let mut issue = self.issue("acme/widget");
+            if request.query.contains("issueDependenciesSummary") {
+                issue["issueDependenciesSummary"] = json!({"blockedBy":1,"totalBlockedBy":3});
+            }
+            if request.query.contains("parent {") {
+                issue["parent"] = json!({"number":71,"state":"OPEN","title":"The map","repository":{"nameWithOwner":"other/maps"},"url":"https://github.com/other/maps/issues/71"});
+            }
             json!({ "viewer": { "login": "me" }, "search": {
                 "pageInfo": { "hasNextPage": true, "endCursor": "more" },
-                "nodes": [self.issue("acme/widget")] } })
+                "nodes": [issue] } })
         } else if is("query PullRequestSearch") {
             json!({ "search": { "pageInfo": { "hasNextPage": true, "endCursor": "more" },
                                 "nodes": [{ "__typename": "PullRequest" }] } })
@@ -2226,5 +2272,81 @@ async fn each_tool_is_annotated_as_what_it_does() {
             .status(),
         StatusCode::BAD_REQUEST
     );
+    shaman.stop().await;
+}
+
+#[tokio::test]
+async fn issue_children_in_tracker_order_allow_selecting_work_in_one_read() {
+    let mut shaman = Shaman::start("forge-children").await;
+    let mut agent = shaman.agent().await;
+    let read = agent.answer("read_issue", json!({"key":"12"})).await;
+    let children = read["children"].as_array().expect("ordered children");
+    assert_eq!(
+        children
+            .iter()
+            .map(|c| c["key"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["8", "3", "9", "7", "2"]
+    );
+    let next = children
+        .iter()
+        .find(|c| {
+            c["state_category"] == "open"
+                && c["assignees"] == json!([])
+                && c["open_blocker_count"] == 0
+        })
+        .unwrap();
+    assert_eq!(next["key"], "7");
+    assert_eq!(next["scope"], "other/repo");
+    assert_eq!(unquoted(&next["labels"][0]), "task");
+    assert_eq!(read["blocked_by"][0]["state_category"], "closed");
+    assert_eq!(read["open_blocker_count"], 0);
+    assert_eq!(read["blocking"], json!([]));
+    shaman.stop().await;
+}
+
+#[tokio::test]
+async fn issue_children_are_fresh_and_missing_relationships_are_unknown() {
+    let mut shaman = Shaman::start("forge-missing-relationships").await;
+    let mut agent = shaman.agent().await;
+    let read = agent.answer("read_issue", json!({"key":"12"})).await;
+    assert!(read["children"].is_array());
+    shaman
+        .hub
+        .stands(|world| world.relationships_unavailable = true);
+    let read = agent.answer("read_issue", json!({"key":"12"})).await;
+    assert_eq!(read["display_key"], "#12");
+    for field in ["open_blocker_count", "children", "blocked_by", "blocking"] {
+        assert_eq!(read.get(field), Some(&Value::Null));
+    }
+    assert!(read["relationship_error"].is_string());
+    let listed = agent.answer("list_issues", json!({})).await;
+    assert_eq!(listed["issues"][0]["display_key"], "#12");
+    assert_eq!(
+        listed["issues"][0].get("open_blocker_count"),
+        Some(&Value::Null)
+    );
+    assert!(listed["issues"][0]["relationship_error"].is_string());
+    shaman.stop().await;
+}
+
+#[tokio::test]
+async fn issue_children_are_not_repeated_when_continuing_dependencies() {
+    let mut shaman = Shaman::start("forge-paged-relationships").await;
+    shaman.hub.stands(|world| world.paged_blockers = true);
+    let mut agent = shaman.agent().await;
+    let read = agent.answer("read_issue", json!({"key":"12"})).await;
+    assert_eq!(read["blocked_by"][0]["key"], "5");
+    assert_eq!(read["blocked_by"][1]["key"], "6");
+    let rest = agent
+        .answer(
+            "read_issue",
+            json!({"key":"12","relationship_cursors":read["relationship_cursors"]}),
+        )
+        .await;
+    assert_eq!(rest["blocked_by"][0]["key"], "7");
+    assert!(rest.get("children").is_none());
+    assert!(rest.get("relationship_error").is_none());
+    assert!(rest.get("relationship_cursors").is_none());
     shaman.stop().await;
 }

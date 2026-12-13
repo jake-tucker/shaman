@@ -333,10 +333,55 @@ pub struct IssueViewerPermissions {
     pub can_react: bool,
 }
 
+/// A direct relative, without recursively expanding its relationships.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RelatedIssue {
+    pub issue: IssueRef,
+    pub display_key: String,
+    pub title: String,
+    pub state: IssueState,
+    pub url: String,
+}
+
+/// One direct child, in the order its parent keeps.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ChildIssue {
+    pub child: RelatedIssue,
+    pub labels: Vec<String>,
+    pub assignees: Vec<String>,
+    #[serde(default)]
+    pub open_blocker_count: Option<u64>,
+}
+
+/// Native relationships. Missing collections and counts are unknown.
+/// Lists carry only the parent and count. Details can carry all three collections.
+#[derive(Clone, Default, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct IssueRelationships {
+    #[serde(default)]
+    pub parent_known: bool,
+    #[serde(default)]
+    pub parent: Option<RelatedIssue>,
+    #[serde(default)]
+    pub open_blocker_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub children: Option<Vec<ChildIssue>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_by: Option<Vec<RelatedIssue>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocking: Option<Vec<RelatedIssue>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub next_cursors: BTreeMap<String, String>,
+}
+
 /// One issue as a listing shows it.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct IssueSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relationships: Option<Box<IssueRelationships>>,
     pub issue: IssueRef,
     /// The key as its tracker shows it: `#123`, `ENG-123`.
     pub display_key: String,
@@ -835,6 +880,10 @@ pub struct ResolvedIssueUrl {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct IssueDetailRequest {
+    /// Omit to skip relationships, send an empty map to start, then the
+    /// returned cursors for any remaining pages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relationship_cursors: Option<BTreeMap<String, String>>,
     pub issue: IssueRef,
     /// Whether its timeline is read too.
     #[serde(default = "yes")]

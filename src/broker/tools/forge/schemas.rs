@@ -512,6 +512,13 @@ pub(super) fn input_schema(tool: ForgeTool, profile: BrokerProfile) -> Value {
                     flag("Whether to read what else happened to it too; false unless given."),
                 ),
                 (
+                    "relationship_cursors",
+                    json!({
+                        "type": "object", "additionalProperties": { "type": "string" },
+                        "description": "Pass `relationship_cursors` back whole for the remaining relationships of this issue.",
+                    }),
+                ),
+                (
                     "comments_cursor",
                     string(
                         "The `comments_cursor` an earlier answer gave, to read the comments \
@@ -728,7 +735,8 @@ pub(super) fn description(tool: ForgeTool, profile: BrokerProfile) -> String {
         ForgeTool::ListIssues => format!(
             "List the issues of {}, those most lately changed first, as {{\"issues\": [...], \
              \"next_cursors\", \"errors\"}}; \"errors\" names any repository that could not be \
-             read, the rest standing.{}",
+             read, the rest standing. Each issue includes its parent and open_blocker_count. \
+             A null count is unknown.{}",
             if sidekick {
                 "every workspace, or of one"
             } else {
@@ -742,7 +750,10 @@ pub(super) fn description(tool: ForgeTool, profile: BrokerProfile) -> String {
         ),
         ForgeTool::ReadIssue => {
             "Read one issue: its title, state, labels, assignees, description, the pull requests \
-             it names, the states it may be moved to, and its latest comments, oldest first. Pass \
+             it names, the states it may be moved to, its parent, children in tracker order with \
+             assignees and open_blocker_count, blocked_by and blocking (including closed issues), \
+             and its latest comments, oldest first. A null count is unknown. Pass \
+             relationship_cursors back for more relationships. Pass \
              \"comments_cursor\" back for the comments before them."
                 .to_owned()
         }

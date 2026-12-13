@@ -28,7 +28,7 @@ use crate::{
         ISSUE_LIST_PATH, ISSUE_RESOLVE_URL_PATH, ISSUE_SCOPES_PATH, IssueComment, IssueCommentPage,
         IssueCommentsRequest, IssueDetail, IssueDetailRequest, IssueErrorKind, IssueFilter,
         IssueListRequest, IssueListState, IssueListing, IssueRef, IssueScopeRef, IssueScopes,
-        IssueSummary, IssueTrackerKind, IssueUrlRequest, Outlook, ResolvedIssueUrl,
+        IssueSummary, IssueTrackerKind, IssueUrlRequest, Outlook, RelatedIssue, ResolvedIssueUrl,
         SetIssueStateRequest, UpdateIssueRequest, WorkspaceId,
     },
     server::operations::Origins,
@@ -135,6 +135,83 @@ fn told_comments(
     ))
 }
 
+fn told_related(relative: &RelatedIssue) -> Value {
+    let mut told = json!({
+        "tracker": relative.issue.tracker.as_str(),
+        "host": telling::name(&relative.issue.host),
+        "scope": telling::name(&relative.issue.scope),
+        "key": telling::name(&relative.issue.key),
+        "display_key": telling::name(&relative.display_key),
+        "url": telling::link(&relative.url),
+        "title": telling::title(ISSUE, &relative.title),
+        "state": telling::name(&relative.state.name),
+        "state_category": telling::word(&relative.state.category),
+    });
+    if !relative.issue.site.is_empty() {
+        told["site"] = json!(telling::name(&relative.issue.site));
+    }
+    told
+}
+
+fn told_child(item: &crate::protocol::ChildIssue) -> Value {
+    let mut child = told_related(&item.child);
+    let names = |values: &[String]| {
+        values
+            .iter()
+            .map(|s| telling::their_name(ISSUE, s))
+            .collect::<Vec<_>>()
+    };
+    child["labels"] = json!(names(&item.labels));
+    child["assignees"] = json!(names(&item.assignees));
+    child["open_blocker_count"] = json!(item.open_blocker_count);
+    child
+}
+
+fn tell_relationships(
+    told: &mut Value,
+    summary: &IssueSummary,
+    cursors: Option<&BTreeMap<String, String>>,
+) {
+    let unavailable = Default::default();
+    let rel = summary.relationships.as_deref().unwrap_or(&unavailable);
+    told["parent"] = json!(rel.parent.as_ref().map(told_related));
+    told["open_blocker_count"] = json!(rel.open_blocker_count);
+    let mut incomplete = !rel.parent_known || rel.open_blocker_count.is_none();
+    if let Some(cursors) = cursors {
+        let requested = |field: &str| cursors.is_empty() || cursors.contains_key(field);
+        if requested("children") {
+            told["children"] = json!(
+                rel.children
+                    .as_ref()
+                    .map(|children| children.iter().map(told_child).collect::<Vec<_>>())
+            );
+            incomplete |= rel.children.as_ref().is_none_or(|children| {
+                children
+                    .iter()
+                    .any(|child| child.open_blocker_count.is_none())
+            });
+        }
+        for (field, items) in [("blocked_by", &rel.blocked_by), ("blocking", &rel.blocking)] {
+            if !requested(field) {
+                continue;
+            }
+            told[field] = json!(
+                items
+                    .as_ref()
+                    .map(|items| items.iter().map(told_related).collect::<Vec<_>>())
+            );
+            incomplete |= items.is_none();
+        }
+        if !rel.next_cursors.is_empty() {
+            told["relationship_cursors"] = json!(rel.next_cursors);
+        }
+    }
+    if incomplete {
+        told["relationship_error"] =
+            json!("Some relationships could not be read. A missing blocker count is unknown.");
+    }
+}
+
 fn told_summary(summary: &IssueSummary) -> Value {
     let mut told = json!({
         "tracker": summary.issue.tracker.as_str(),
@@ -193,6 +270,7 @@ fn told_detail(
     cursor: Option<String>,
 ) -> Value {
     let mut told = told_summary(&detail.summary);
+
     let (body, cut) = telling::quoted(ISSUE, &detail.body, BODY_BYTES);
     told["note"] = json!(telling::note(ISSUE, "on its tracker"));
     told["body"] = json!(body);
@@ -404,7 +482,14 @@ impl BrokerTools {
                             )
                         }),
                     Outlook::Remote(remote) => self
-                        .detail_at(remote, &issue, false)
+                        .detail_at(
+                            remote,
+                            &IssueDetailRequest {
+                                issue: issue.clone(),
+                                include_timeline: false,
+                                relationship_cursors: None,
+                            },
+                        )
                         .await
                         .map(drop)
                         .map_err(|refusal| (true, telling::remote_refusal(refusal))),
@@ -505,18 +590,10 @@ impl BrokerTools {
     async fn detail_at(
         &self,
         remote: &str,
-        issue: &IssueRef,
-        include_timeline: bool,
+        request: &IssueDetailRequest,
     ) -> Result<IssueDetail, crate::server::operations::RemoteActRefusal> {
         self.operations
-            .ask_forge_at(
-                remote,
-                ISSUE_DETAIL_PATH,
-                &IssueDetailRequest {
-                    issue: issue.clone(),
-                    include_timeline,
-                },
-            )
+            .ask_forge_at(remote, ISSUE_DETAIL_PATH, request)
             .await
     }
 
@@ -570,20 +647,39 @@ impl BrokerTools {
             telling::with(&mut told, "comments_cursor", next);
             return Ok(told);
         }
+        let cursors: BTreeMap<_, _> = given
+            .mapped("relationship_cursors", 3)?
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        if cursors.iter().any(|(key, value)| {
+            !matches!(key.as_str(), "children" | "blocked_by" | "blocking") || value.is_empty()
+        }) {
+            return Err(given.refused(
+                "relationship_cursors",
+                "the relationship cursors an earlier read gave",
+            ));
+        }
+        let mut request = IssueDetailRequest {
+            issue,
+            include_timeline: timeline,
+            relationship_cursors: Some(cursors),
+        };
         let detail = match &origin {
             Outlook::Local => trackers
-                .detail(&issue, timeline, AGENT)
+                .read_detail(&request, AGENT)
                 .await
                 .map_err(|error| telling::issue_refusal(&error))?,
             Outlook::Remote(remote) => {
-                let mut read = self.detail_at(remote, &issue, timeline).await;
+                let mut read = self.detail_at(remote, &request).await;
                 // A Remote from before it said when tells it by the timeline.
                 if !timeline
                     && read
                         .as_ref()
                         .is_ok_and(|detail| is_closed(detail) && detail.closed_at.is_none())
                 {
-                    read = self.detail_at(remote, &issue, true).await;
+                    request.include_timeline = true;
+                    read = self.detail_at(remote, &request).await;
                 }
                 read.map_err(telling::remote_refusal)?
             }
@@ -596,7 +692,13 @@ impl BrokerTools {
             None,
             None,
         )?;
-        Ok(told_detail(&detail, timeline, comments, next))
+        let mut told = told_detail(&detail, timeline, comments, next);
+        tell_relationships(
+            &mut told,
+            &detail.summary,
+            request.relationship_cursors.as_ref(),
+        );
+        Ok(told)
     }
 
     pub(super) async fn list_issues(
@@ -723,6 +825,7 @@ impl BrokerTools {
             };
             issues.extend(listing.entries.iter().take(MOST_LISTED).map(|entry| {
                 let mut told = told_summary(entry);
+                tell_relationships(&mut told, entry, None);
                 telling::with(&mut told, "origin", named.clone());
                 (entry.updated_at, told)
             }));

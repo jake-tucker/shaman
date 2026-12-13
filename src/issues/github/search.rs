@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use futures_util::future::join_all;
 use serde_json::json;
 
-use super::{GitHubIssues, capabilities, forge_error, parse};
+use super::{GitHubIssues, capabilities, forge_error, parse, relationships};
 use crate::{
     forge::{Cached, ForgeHost, Priority, cache::ttl},
     issues::{IssueError, IssueTrackers, ListGrouping, ListQuery},
@@ -340,21 +340,48 @@ impl GitHubIssues {
                 key,
                 |_| ttl::LISTS,
                 move || async move {
-                    let data = this
+                    let variables = json!({ "query": query, "first": first, "after": after });
+                    let fields = format!(
+                        "{} parent {{ {} }} issueDependenciesSummary {{ blockedBy }}",
+                        parse::SUMMARY_FIELDS,
+                        relationships::RELATED
+                    );
+                    let enriched = this
                         .graphql(
                             &asking,
-                            &SEARCH_QUERY.replace("SUMMARY", parse::SUMMARY_FIELDS),
-                            json!({ "query": query, "first": first, "after": after }),
+                            &SEARCH_QUERY.replace("SUMMARY", &fields),
+                            variables.clone(),
                         )
-                        .await
-                        .map_err(forge_error)?;
+                        .await;
+                    // Older Enterprise installations reject the entire document
+                    // if even one field is absent from their schema.
+                    let data = match enriched {
+                        Err(error)
+                            if error.kind
+                                == crate::protocol::IssueErrorKind::UnsupportedFeature =>
+                        {
+                            this.graphql(
+                                &asking,
+                                &SEARCH_QUERY.replace("SUMMARY", parse::SUMMARY_FIELDS),
+                                variables,
+                            )
+                            .await
+                        }
+                        other => other,
+                    }
+                    .map_err(forge_error)?;
                     let search = &data["search"];
                     let mut issues = parse::nodes(search);
                     issues.retain(|node| node["__typename"] == "Issue");
                     this.plan_listed(&asking, &mut issues).await;
                     let entries = issues
                         .iter()
-                        .filter_map(|node| parse::summary(node, &asking.host))
+                        .filter_map(|node| {
+                            let mut summary = parse::summary(node, &asking.host)?;
+                            summary.relationships =
+                                Some(Box::new(relationships::overview(node, &asking.host)));
+                            Some(summary)
+                        })
                         .collect();
                     let info = &search["pageInfo"];
                     let next = (info["hasNextPage"].as_bool() == Some(true))

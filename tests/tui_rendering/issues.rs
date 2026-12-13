@@ -70,6 +70,7 @@ fn user(login: &str) -> IssueUser {
 /// Issue `key` of `repository`, changed `minutes` ago.
 fn summary(repository: &str, key: &str, title: &str, minutes: u64) -> IssueSummary {
     IssueSummary {
+        relationships: None,
         issue: scope(repository).issue(key),
         display_key: format!("#{key}"),
         title: title.to_owned(),

@@ -305,6 +305,7 @@ impl IssuesBrowser {
         if held.reading.is_none() && held.stale && under_way < DETAILS_AT_ONCE {
             held.stale = false;
             let request = IssueDetailRequest {
+                relationship_cursors: None,
                 issue: at.issue.clone(),
                 include_timeline: true,
             };

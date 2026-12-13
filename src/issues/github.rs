@@ -44,6 +44,7 @@ use crate::{
 mod detail;
 mod parse;
 mod planning;
+mod relationships;
 mod scopes;
 mod search;
 mod templates;
@@ -425,6 +426,17 @@ impl IssueTrackerService for GitHubIssues {
             .read_issue(issue, include_timeline, priority)
             .await?
             .detail)
+    }
+
+    async fn relationships(
+        &self,
+        issue: &IssueRef,
+        cursors: &std::collections::BTreeMap<String, String>,
+        priority: Priority,
+    ) -> Option<crate::protocol::IssueRelationships> {
+        let at = Coordinates::of(issue).ok()?;
+        let asking = self.asking(&at.host, priority).await.ok()?;
+        self.read_relationships(&asking, &at, cursors).await
     }
 
     async fn detail_to_change(

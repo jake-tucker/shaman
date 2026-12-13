@@ -55,6 +55,7 @@ fn label(name: &str) -> IssueLabel {
 /// Issue `key` of `repository`, last changed `updated` after the beginning.
 fn summary(repository: &str, key: &str, updated: u64) -> IssueSummary {
     IssueSummary {
+        relationships: None,
         issue: scope(repository).issue(key),
         display_key: format!("#{key}"),
         title: format!("Issue {key}"),

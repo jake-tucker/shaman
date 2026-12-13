@@ -94,6 +94,7 @@ pub(crate) fn state(name: &str, category: IssueStateCategory) -> IssueState {
 /// Issue `key` of `repository`, opened by `author` and last changed at `updated`.
 pub(crate) fn summary(repository: &str, key: &str, title: &str, updated: u64) -> IssueSummary {
     IssueSummary {
+        relationships: None,
         issue: scope(repository).issue(key),
         display_key: format!("#{key}"),
         title: title.to_owned(),
