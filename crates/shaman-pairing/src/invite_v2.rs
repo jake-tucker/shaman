@@ -31,8 +31,9 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use shaman_identity::{Fingerprint, FingerprintError};
 use shaman_protocol::{InvitePreview, InviteText, RelayAddressError, Way};
-use shaman_text::shown_text::{short_fingerprint, shown};
+use shaman_text::shown_text::shown;
 use subtle::ConstantTimeEq;
 
 use crate::MAX_PEER_NAME_CHARS;
@@ -108,117 +109,15 @@ pub const NEWER_INVITE_VERSION_MESSAGE: &str =
 pub const NEWER_INVITE_WAYS_MESSAGE: &str =
     "That invite offers only ways a newer Shaman knows; update Shaman here";
 
-/// Typed 32-byte serving identity fingerprint pinned by a v2 Invite.
+/// Typed 32-byte serving identity fingerprint pinned by a v2 Invite, unified
+/// directly with [`shaman_identity::Fingerprint`] (#1131, ADR-0115).
 ///
 /// Binary references use the raw 32 bytes; text references use 64 lowercase hex
-/// digits. Kept as a minimal `[u8; 32]` newtype so it unifies cleanly with the
-/// shared canonical identity fingerprint type (#1131).
-#[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct IdentityPin([u8; Self::LEN]);
-
-impl IdentityPin {
-    /// Length of a full identity pin in bytes.
-    pub const LEN: usize = 32;
-
-    /// Wraps 32 raw pin bytes.
-    pub const fn from_bytes(bytes: [u8; Self::LEN]) -> Self {
-        Self(bytes)
-    }
-
-    /// The raw 32 pin bytes.
-    pub const fn as_bytes(&self) -> &[u8; Self::LEN] {
-        &self.0
-    }
-
-    /// Consumes the pin and returns its 32 raw bytes.
-    pub const fn into_bytes(self) -> [u8; Self::LEN] {
-        self.0
-    }
-
-    /// Encodes the pin as 64 lowercase hexadecimal characters.
-    pub fn to_hex(&self) -> String {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut out = String::with_capacity(Self::LEN * 2);
-        for byte in self.0 {
-            out.push(HEX[(byte >> 4) as usize] as char);
-            out.push(HEX[(byte & 0x0F) as usize] as char);
-        }
-        out
-    }
-
-    /// Parses a strictly 64-character lowercase hexadecimal pin string.
-    pub fn from_hex(hex: &str) -> Result<Self, InvalidPinHex> {
-        let raw = hex.as_bytes();
-        if raw.len() != Self::LEN * 2 {
-            return Err(InvalidPinHex);
-        }
-        let mut bytes = [0_u8; Self::LEN];
-        let (pairs, _) = raw.as_chunks::<2>();
-        for (slot, &[hi, lo]) in bytes.iter_mut().zip(pairs) {
-            let high = lower_hex_nibble(hi).ok_or(InvalidPinHex)?;
-            let low = lower_hex_nibble(lo).ok_or(InvalidPinHex)?;
-            *slot = (high << 4) | low;
-        }
-        Ok(Self(bytes))
-    }
-
-    /// The short 8-character lowercase hex prefix used for display recognition.
-    pub fn short_hex(&self) -> String {
-        short_fingerprint(&self.to_hex()).to_owned()
-    }
-}
-
-impl From<[u8; Self::LEN]> for IdentityPin {
-    fn from(bytes: [u8; Self::LEN]) -> Self {
-        Self(bytes)
-    }
-}
-
-impl TryFrom<&[u8]> for IdentityPin {
-    type Error = std::array::TryFromSliceError;
-
-    fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
-        <[u8; Self::LEN]>::try_from(bytes).map(Self)
-    }
-}
-
-impl AsRef<[u8]> for IdentityPin {
-    fn as_ref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-impl fmt::Display for IdentityPin {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.to_hex())
-    }
-}
-
-impl fmt::Debug for IdentityPin {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "IdentityPin({})", self.to_hex())
-    }
-}
+/// digits, and equality is constant-time.
+pub type IdentityPin = Fingerprint;
 
 /// Error returned when parsing a non-canonical hexadecimal [`IdentityPin`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct InvalidPinHex;
-
-impl fmt::Display for InvalidPinHex {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("identity pin must be 64 lowercase hexadecimal characters")
-    }
-}
-
-impl std::error::Error for InvalidPinHex {}
-
-fn lower_hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
-    }
-}
+pub type InvalidPinHex = FingerprintError;
 
 /// Typed 32-byte single-use Invite token generated directly from the OS
 /// cryptographic random source.
