@@ -7,13 +7,15 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex as StdMutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
 };
 
-use shaman_identity::{Fingerprint, IdentityKind, IdentitySigner, testing::deterministic_signer};
+use shaman_identity::{
+    CallbackSigner, Fingerprint, IdentityKind, IdentitySigner, testing::deterministic_signer,
+};
 use shaman_protocol::Way;
 use tokio::{
     io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf},
@@ -1229,13 +1231,14 @@ async fn partial_one_byte_reads_and_writes_succeed_and_mid_frame4_failure_report
         );
     }
 
-    // Failure BEFORE byte 1 of Frame 4 -> Disconnected (NOT UncertainDelivery);
-    // failure AFTER byte 1 of Frame 4 -> UncertainDelivery!
+    // Any write error once Frame 4 release begins (even on the very first write
+    // call, since layered transports such as TlsStream may encrypt/transmit
+    // bytes before returning Err) reports UncertainDelivery!
     for (extra_bytes_into_frame4, expected_submit, expected_close) in [
         (
             0usize,
-            Err(CodeSubmissionError::Closed(CloseNotice::Disconnected)),
-            DesktopCloseReason::Disconnected,
+            Ok(DesktopSubmitOutcome::UncertainDelivery),
+            DesktopCloseReason::UncertainDelivery,
         ),
         (
             12usize,
@@ -2011,5 +2014,655 @@ async fn wrong_well_formed_code_immediately_spends_attempt_and_leaves_invite_usa
         liveness
             .outstanding_expiry(&invite.token, Instant::now())
             .is_some()
+    );
+}
+
+/// Transport wrapper used to pause or count writes on the underlying stream
+/// beneath a real `tokio_rustls::TlsStream`.
+struct GatedTlsTransport<S> {
+    inner: S,
+    gate_enabled: Arc<AtomicBool>,
+    allow_after_gate: Arc<AtomicUsize>,
+    bytes_written: Arc<AtomicUsize>,
+    hit_pause: Arc<Notify>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for GatedTlsTransport<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for GatedTlsTransport<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.gate_enabled.load(Ordering::Acquire) {
+            let allowed = self.allow_after_gate.load(Ordering::Acquire);
+            if allowed == 0 {
+                self.hit_pause.notify_one();
+                return Poll::Pending;
+            }
+            let take = buf.len().min(allowed);
+            match Pin::new(&mut self.inner).poll_write(cx, &buf[..take]) {
+                Poll::Ready(Ok(n)) => {
+                    self.allow_after_gate.fetch_sub(n, Ordering::AcqRel);
+                    self.bytes_written.fetch_add(n, Ordering::AcqRel);
+                    Poll::Ready(Ok(n))
+                }
+                other => other,
+            }
+        } else {
+            match Pin::new(&mut self.inner).poll_write(cx, buf) {
+                Poll::Ready(Ok(n)) => {
+                    self.bytes_written.fetch_add(n, Ordering::AcqRel);
+                    Poll::Ready(Ok(n))
+                }
+                other => other,
+            }
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[tokio::test]
+async fn mid_release_abort_over_real_tls_stream_reports_uncertain_delivery_and_never_flushes_frame4()
+ {
+    let (d_signer, l_signer, _) = test_signers();
+    let relay_addr = relay("https://relay.example.com");
+    let (invite, invite_text) = make_invite(d_signer.fingerprint(), &[relay_addr.as_str()], 0xee);
+
+    // Test both 0 ciphertext bytes written (Frame 4 buffered inside rustls
+    // ServerConnection) and partial (4 ciphertext bytes written) over a real
+    // tokio_rustls::TlsStream.
+    for allow_ciphertext_bytes in [0usize, 4usize] {
+        let (_dg, d_gate) = watch::channel(true);
+        let (_lg, l_gate) = watch::channel(true);
+        let liveness = FakeLiveness::live(
+            invite.token.clone(),
+            Instant::now() + Duration::from_secs(600),
+        );
+        let coord = DesktopInteractiveCoordinator::with_timings_and_rng(
+            d_signer.fingerprint(),
+            d_gate,
+            liveness,
+            normal_timings(),
+            Arc::new(OsInteractiveRng::default()),
+        );
+        let mut offered = BTreeSet::new();
+        offered.insert(relay_addr.clone());
+        let d_handle = coord
+            .open_attempt(DesktopAttemptSpec {
+                owner: UiOwnerId::fresh(),
+                invite_text: invite_text.clone(),
+                offered_relays: offered,
+            })
+            .unwrap();
+        let (l_handle, l_runner) = prepare_laptop_attempt(
+            l_signer.fingerprint(),
+            LaptopInteractiveSpec {
+                owner: UiOwnerId::fresh(),
+                expected_serving_pin: d_signer.fingerprint(),
+                selected_relay: relay_addr.clone(),
+                gate: l_gate,
+                timings: normal_timings(),
+                rng: Arc::new(OsInteractiveRng::default()),
+                reaches_here: false,
+            },
+        )
+        .unwrap();
+
+        let (d_raw, l_raw) = tokio::io::duplex(64 * 1024);
+        let gate_enabled = Arc::new(AtomicBool::new(false));
+        let allow_after_gate = Arc::new(AtomicUsize::new(allow_ciphertext_bytes));
+        let bytes_written = Arc::new(AtomicUsize::new(0));
+        let hit_pause = Arc::new(Notify::new());
+        let gated_d = GatedTlsTransport {
+            inner: d_raw,
+            gate_enabled: gate_enabled.clone(),
+            allow_after_gate: allow_after_gate.clone(),
+            bytes_written: bytes_written.clone(),
+            hit_pause: hit_pause.clone(),
+        };
+
+        let d_task = tokio::spawn({
+            let coord = coord.clone();
+            let d_signer = d_signer.clone();
+            let relay_addr = relay_addr.clone();
+            async move {
+                coord
+                    .accept_tls_stream(&d_signer, relay_addr, gated_d)
+                    .await
+            }
+        });
+        let l_task = tokio::spawn({
+            let l_signer = l_signer.clone();
+            async move { l_runner.run_over_stream(&l_signer, l_raw).await }
+        });
+
+        let mut d_state = d_handle.subscribe_state();
+        let mut l_state = l_handle.subscribe_state();
+        let d_to_l = match &*d_state
+            .wait_for(|s| matches!(s, DesktopUiState::ShowingFirstCode { .. }))
+            .await
+            .unwrap()
+        {
+            DesktopUiState::ShowingFirstCode { d_to_l_code, .. } => d_to_l_code.as_str().to_owned(),
+            _ => unreachable!(),
+        };
+        l_state
+            .wait_for(|s| matches!(s, LaptopUiState::AwaitingFirstCode { .. }))
+            .await
+            .unwrap();
+        l_handle.submit_code(&d_to_l).await.unwrap();
+        let l_to_d = match &*l_state
+            .wait_for(|s| matches!(s, LaptopUiState::ShowingSecondCode { .. }))
+            .await
+            .unwrap()
+        {
+            LaptopUiState::ShowingSecondCode { l_to_d_code, .. } => l_to_d_code.as_str().to_owned(),
+            _ => unreachable!(),
+        };
+
+        // Arm the transport gate right before D submits L -> D so Frame 4
+        // stalls inside TlsStream::poll_write after at most
+        // `allow_ciphertext_bytes` ciphertext bytes reach the wire.
+        let bytes_before_frame4 = bytes_written.load(Ordering::Acquire);
+        gate_enabled.store(true, Ordering::Release);
+
+        let submit_task = {
+            let coord = coord.clone();
+            let owner = d_handle.owner_id();
+            tokio::spawn(async move { coord.submit_code_as(owner, &l_to_d).await })
+        };
+
+        hit_pause.notified().await;
+        let bytes_at_abort = bytes_written.load(Ordering::Acquire);
+        assert_eq!(bytes_at_abort, bytes_before_frame4 + allow_ciphertext_bytes);
+
+        // Re-open the gate right BEFORE cancelling: if handle_verified_channel
+        // wrongly called `stream.shutdown().await`, rustls would flush the
+        // buffered Frame 4 ciphertext onto the wire!
+        gate_enabled.store(false, Ordering::Release);
+
+        assert_eq!(d_handle.cancel().await, CancelOutcome::UncertainDelivery);
+        assert_eq!(
+            submit_task.await.unwrap(),
+            Ok(DesktopSubmitOutcome::UncertainDelivery)
+        );
+        assert_eq!(
+            d_task.await.unwrap(),
+            DesktopConnectionOutcome::AttemptConcluded(DesktopCloseReason::UncertainDelivery)
+        );
+        assert_eq!(
+            bytes_written.load(Ordering::Acquire),
+            bytes_at_abort,
+            "aborting mid-release over TlsStream must drop without flushing buffered Frame 4 ciphertext"
+        );
+        assert_eq!(
+            l_task.await.unwrap().unwrap_err(),
+            LaptopCloseReason::Disconnected
+        );
+    }
+}
+
+#[tokio::test]
+async fn submit_code_rejected_during_handshaking_and_releasing() {
+    let (d_signer, l_signer, _) = test_signers();
+    let d_id = d_signer.identity().clone();
+    let l_id = l_signer.identity().clone();
+    let relay_addr = relay("https://relay.example.com");
+    let binding = ChannelBinding::from_bytes([0x66; 32]);
+    let (invite, invite_text) = make_invite(d_id.fingerprint(), &[relay_addr.as_str()], 0x77);
+    let x = [0x01; SHARE_LEN];
+    let y = [0x02; SHARE_LEN];
+    let salt = [0x03; SALT_LEN];
+    let codes = derive_directional_codes(&x, &y);
+
+    let (_dg, d_gate) = watch::channel(true);
+    let (_lg, l_gate) = watch::channel(true);
+    let liveness = FakeLiveness::live(
+        invite.token.clone(),
+        Instant::now() + Duration::from_secs(600),
+    );
+    let coord = DesktopInteractiveCoordinator::with_timings_and_rng(
+        d_id.fingerprint(),
+        d_gate,
+        liveness,
+        normal_timings(),
+        Arc::new(FixedRng { x, salt, y }),
+    );
+    let mut offered = BTreeSet::new();
+    offered.insert(relay_addr.clone());
+    let d_handle = coord
+        .open_attempt(DesktopAttemptSpec {
+            owner: UiOwnerId::fresh(),
+            invite_text,
+            offered_relays: offered,
+        })
+        .unwrap();
+    let mut d_state = d_handle.subscribe_state();
+
+    // 1. L in Handshaking rejects submit_code with NotAwaitingCode.
+    {
+        let (l_handle, l_runner) = prepare_laptop_attempt(
+            l_id.fingerprint(),
+            LaptopInteractiveSpec {
+                owner: UiOwnerId::fresh(),
+                expected_serving_pin: d_id.fingerprint(),
+                selected_relay: relay_addr.clone(),
+                gate: l_gate.clone(),
+                timings: normal_timings(),
+                rng: Arc::new(FixedRng { x, salt, y }),
+                reaches_here: false,
+            },
+        )
+        .unwrap();
+        let (_silent_d, l_raw) = tokio::io::duplex(4096);
+        let l_chan =
+            InteractiveClientChannel::for_test(d_id.clone(), l_id.fingerprint(), binding.clone())
+                .unwrap();
+        let l_task =
+            tokio::spawn(async move { l_runner.run_verified_channel(l_chan, l_raw).await });
+        assert!(matches!(
+            l_handle.state(),
+            LaptopUiState::Handshaking { .. }
+        ));
+        assert_eq!(
+            l_handle.submit_code("2222-2222").await,
+            Err(CodeSubmissionError::NotAwaitingCode)
+        );
+        l_handle.cancel();
+        assert_eq!(
+            l_task.await.unwrap().unwrap_err(),
+            LaptopCloseReason::Cancelled
+        );
+    }
+
+    // 2. D in Handshaking rejects submit_code with NotAwaitingCode, then D in
+    //    Releasing also rejects a concurrent/second submit_code with NotAwaitingCode!
+    let reached = Arc::new(Notify::new());
+    let (d_raw, mut l_peer) = tokio::io::duplex(4096);
+    let paused_stream = FailAfterBytesStream {
+        inner: d_raw,
+        remaining_allowed: usize::MAX,
+        pause_on_byte: Some((
+            FRAME_COMMITMENT_LEN + FRAME_OPENING_LEN + 4,
+            reached.clone(),
+        )),
+        written: 0,
+    };
+    let d_chan =
+        InteractiveServerChannel::for_test(d_id.fingerprint(), l_id.clone(), binding).unwrap();
+    let d_task = tokio::spawn({
+        let coord = coord.clone();
+        let relay_addr = relay_addr.clone();
+        async move {
+            coord
+                .handle_verified_channel(relay_addr, d_chan, paused_stream)
+                .await
+        }
+    });
+
+    let mut f1 = [0_u8; FRAME_COMMITMENT_LEN];
+    l_peer.read_exact(&mut f1).await.unwrap();
+    d_state
+        .wait_for(|s| matches!(s, DesktopUiState::Handshaking { .. }))
+        .await
+        .unwrap();
+    assert_eq!(
+        d_handle.submit_code("2222-2222").await,
+        Err(CodeSubmissionError::NotAwaitingCode)
+    );
+
+    // Advance D to ShowingFirstCode, submit correct code, pause inside Releasing.
+    write_response_frame(&mut l_peer, &y).await.unwrap();
+    let mut f3 = [0_u8; FRAME_OPENING_LEN];
+    l_peer.read_exact(&mut f3).await.unwrap();
+    d_state
+        .wait_for(|s| matches!(s, DesktopUiState::ShowingFirstCode { .. }))
+        .await
+        .unwrap();
+
+    let l_to_d = codes.l_to_d.grouped().as_str().to_owned();
+    let submit_task = {
+        let coord = coord.clone();
+        let owner = d_handle.owner_id();
+        tokio::spawn(async move { coord.submit_code_as(owner, &l_to_d).await })
+    };
+    reached.notified().await;
+
+    // While D is Releasing, another submit_code MUST immediately return NotAwaitingCode.
+    assert_eq!(
+        d_handle.submit_code("2222-2222").await,
+        Err(CodeSubmissionError::NotAwaitingCode)
+    );
+    assert_eq!(
+        coord.submit_code_as(d_handle.owner_id(), "ZZZZ-ZZZZ").await,
+        Err(CodeSubmissionError::NotAwaitingCode)
+    );
+
+    assert_eq!(d_handle.cancel().await, CancelOutcome::UncertainDelivery);
+    assert_eq!(
+        submit_task.await.unwrap(),
+        Ok(DesktopSubmitOutcome::UncertainDelivery)
+    );
+    assert_eq!(
+        d_task.await.unwrap(),
+        DesktopConnectionOutcome::AttemptConcluded(DesktopCloseReason::UncertainDelivery)
+    );
+}
+
+#[tokio::test]
+async fn dropping_claimed_handle_verified_channel_unblocks_cancel_and_clears_slot() {
+    let (d_signer, l_signer, _) = test_signers();
+    let d_id = d_signer.identity().clone();
+    let l_id = l_signer.identity().clone();
+    let relay_addr = relay("https://relay.example.com");
+    let binding = ChannelBinding::from_bytes([0x99; 32]);
+    let (invite, invite_text) = make_invite(d_id.fingerprint(), &[relay_addr.as_str()], 0x9a);
+    let x = [0x01; SHARE_LEN];
+    let y = [0x02; SHARE_LEN];
+    let salt = [0x03; SALT_LEN];
+    let codes = derive_directional_codes(&x, &y);
+
+    let (_dg, d_gate) = watch::channel(true);
+    let liveness = FakeLiveness::live(
+        invite.token.clone(),
+        Instant::now() + Duration::from_secs(600),
+    );
+    let coord = DesktopInteractiveCoordinator::with_timings_and_rng(
+        d_id.fingerprint(),
+        d_gate,
+        liveness,
+        normal_timings(),
+        Arc::new(FixedRng { x, salt, y }),
+    );
+    let mut offered = BTreeSet::new();
+    offered.insert(relay_addr.clone());
+
+    // Case 1: Abort task during ShowingFirstCode -> Disconnected, slot cleared, cancel returns cleanly.
+    {
+        let d_handle = coord
+            .open_attempt(DesktopAttemptSpec {
+                owner: UiOwnerId::fresh(),
+                invite_text: invite_text.clone(),
+                offered_relays: offered.clone(),
+            })
+            .unwrap();
+        let mut d_state = d_handle.subscribe_state();
+        let (d_raw, mut l_peer) = tokio::io::duplex(4096);
+        let d_chan =
+            InteractiveServerChannel::for_test(d_id.fingerprint(), l_id.clone(), binding.clone())
+                .unwrap();
+        let d_task = tokio::spawn({
+            let coord = coord.clone();
+            let relay_addr = relay_addr.clone();
+            async move {
+                coord
+                    .handle_verified_channel(relay_addr, d_chan, d_raw)
+                    .await
+            }
+        });
+        let mut f1 = [0_u8; FRAME_COMMITMENT_LEN];
+        l_peer.read_exact(&mut f1).await.unwrap();
+        write_response_frame(&mut l_peer, &y).await.unwrap();
+        let mut f3 = [0_u8; FRAME_OPENING_LEN];
+        l_peer.read_exact(&mut f3).await.unwrap();
+        d_state
+            .wait_for(|s| matches!(s, DesktopUiState::ShowingFirstCode { .. }))
+            .await
+            .unwrap();
+
+        d_task.abort();
+        let _ = d_task.await;
+
+        assert_eq!(
+            d_handle.cancel().await,
+            CancelOutcome::AlreadyClosed(DesktopCloseReason::Disconnected)
+        );
+        assert!(!coord.has_live_attempt());
+    }
+
+    // Case 2: Abort task mid-Releasing -> UncertainDelivery, slot cleared, fresh attempt opens cleanly.
+    {
+        let d_handle = coord
+            .open_attempt(DesktopAttemptSpec {
+                owner: UiOwnerId::fresh(),
+                invite_text: invite_text.clone(),
+                offered_relays: offered.clone(),
+            })
+            .unwrap();
+        let mut d_state = d_handle.subscribe_state();
+        let reached = Arc::new(Notify::new());
+        let (d_raw, mut l_peer) = tokio::io::duplex(4096);
+        let paused_stream = FailAfterBytesStream {
+            inner: d_raw,
+            remaining_allowed: usize::MAX,
+            pause_on_byte: Some((
+                FRAME_COMMITMENT_LEN + FRAME_OPENING_LEN + 4,
+                reached.clone(),
+            )),
+            written: 0,
+        };
+        let d_chan =
+            InteractiveServerChannel::for_test(d_id.fingerprint(), l_id.clone(), binding).unwrap();
+        let d_task = tokio::spawn({
+            let coord = coord.clone();
+            let relay_addr = relay_addr.clone();
+            async move {
+                coord
+                    .handle_verified_channel(relay_addr, d_chan, paused_stream)
+                    .await
+            }
+        });
+        let mut f1 = [0_u8; FRAME_COMMITMENT_LEN];
+        l_peer.read_exact(&mut f1).await.unwrap();
+        write_response_frame(&mut l_peer, &y).await.unwrap();
+        let mut f3 = [0_u8; FRAME_OPENING_LEN];
+        l_peer.read_exact(&mut f3).await.unwrap();
+        d_state
+            .wait_for(|s| matches!(s, DesktopUiState::ShowingFirstCode { .. }))
+            .await
+            .unwrap();
+
+        let l_to_d = codes.l_to_d.grouped().as_str().to_owned();
+        let submit_task = {
+            let coord = coord.clone();
+            let owner = d_handle.owner_id();
+            tokio::spawn(async move { coord.submit_code_as(owner, &l_to_d).await })
+        };
+        reached.notified().await;
+
+        d_task.abort();
+        let _ = d_task.await;
+
+        assert_eq!(
+            d_handle.cancel().await,
+            CancelOutcome::AlreadyClosed(DesktopCloseReason::UncertainDelivery)
+        );
+        assert_eq!(
+            submit_task.await.unwrap(),
+            Err(CodeSubmissionError::Closed(CloseNotice::UncertainDelivery))
+        );
+        assert!(!coord.has_live_attempt());
+
+        // Coordinator slot is clean and immediately accepts a fresh attempt!
+        let _reopened = coord
+            .open_attempt(DesktopAttemptSpec {
+                owner: UiOwnerId::fresh(),
+                invite_text,
+                offered_relays: offered,
+            })
+            .expect("fresh attempt opens cleanly after task abort");
+    }
+}
+
+fn counting_signer(inner: IdentitySigner) -> (IdentitySigner, Arc<AtomicU64>) {
+    let count = Arc::new(AtomicU64::new(0));
+    let counter = count.clone();
+    let identity = inner.identity().clone();
+    let signer = IdentitySigner::new(CallbackSigner::new(identity, move |msg| {
+        counter.fetch_add(1, Ordering::AcqRel);
+        inner.sign(msg)
+    }));
+    (signer, count)
+}
+
+#[tokio::test]
+async fn accept_tls_stream_gates_before_server_pq_signing_and_preserves_reject_reasons() {
+    let (raw_d_signer, l_signer, _) = test_signers();
+    let (d_signer, server_signs) = counting_signer(raw_d_signer.clone());
+    let relay_a = relay("https://relay-a.example.com");
+    let relay_b = relay("https://relay-b.example.com");
+    let (invite, invite_text) = make_invite(d_signer.fingerprint(), &[relay_a.as_str()], 0xb1);
+
+    let (d_gate_tx, d_gate_rx) = watch::channel(false);
+    let liveness = FakeLiveness::live(
+        invite.token.clone(),
+        Instant::now() + Duration::from_secs(600),
+    );
+    let coord = DesktopInteractiveCoordinator::with_timings_and_rng(
+        d_signer.fingerprint(),
+        d_gate_rx,
+        liveness,
+        normal_timings(),
+        Arc::new(OsInteractiveRng::default()),
+    );
+
+    // 1. Disabled -> FeatureDisabled with ZERO server signing calls.
+    {
+        let (s_io, _c_io) = tokio::io::duplex(4096);
+        assert_eq!(
+            coord
+                .accept_tls_stream(&d_signer, relay_a.clone(), s_io)
+                .await,
+            DesktopConnectionOutcome::RejectedWithoutSpending(DesktopRejectReason::FeatureDisabled)
+        );
+        assert_eq!(server_signs.load(Ordering::Acquire), 0);
+    }
+
+    // 2. Enabled but no attempt open -> NoLiveAttempt with ZERO server signing calls.
+    d_gate_tx.send(true).unwrap();
+    {
+        let (s_io, _c_io) = tokio::io::duplex(4096);
+        assert_eq!(
+            coord
+                .accept_tls_stream(&d_signer, relay_a.clone(), s_io)
+                .await,
+            DesktopConnectionOutcome::RejectedWithoutSpending(DesktopRejectReason::NoLiveAttempt)
+        );
+        assert_eq!(server_signs.load(Ordering::Acquire), 0);
+    }
+
+    // 3. Attempt open on relay_a, arrival on relay_b -> RelayNotOffered with ZERO server signing calls.
+    let mut offered = BTreeSet::new();
+    offered.insert(relay_a.clone());
+    let d_handle = coord
+        .open_attempt(DesktopAttemptSpec {
+            owner: UiOwnerId::fresh(),
+            invite_text,
+            offered_relays: offered,
+        })
+        .unwrap();
+    {
+        let (s_io, _c_io) = tokio::io::duplex(4096);
+        assert_eq!(
+            coord
+                .accept_tls_stream(&d_signer, relay_b.clone(), s_io)
+                .await,
+            DesktopConnectionOutcome::RejectedWithoutSpending(DesktopRejectReason::RelayNotOffered)
+        );
+        assert_eq!(server_signs.load(Ordering::Acquire), 0);
+    }
+
+    // 4. Self-pairing arrival via accept_tls_stream preserves SelfPairingNotAllowed (not HandshakeFailed)
+    //    and leaves the attempt unspent.
+    {
+        let (s_io, c_io) = tokio::io::duplex(64 * 1024);
+        let d_task = tokio::spawn({
+            let coord = coord.clone();
+            let d_signer = d_signer.clone();
+            let relay_a = relay_a.clone();
+            async move { coord.accept_tls_stream(&d_signer, relay_a, s_io).await }
+        });
+        let self_resolver = Arc::new(rustls::sign::SingleCertAndKey::from(
+            crate::pq::certified_client_leaf(&raw_d_signer, None),
+        ));
+        let self_client =
+            interactive_client_config_with_resolver(d_signer.fingerprint(), self_resolver).unwrap();
+        let connector = tokio_rustls::TlsConnector::from(self_client.config);
+        let server_name =
+            rustls::pki_types::ServerName::try_from(crate::SERVING_IDENTITY_NAME).unwrap();
+        let _ = connector.connect(server_name, c_io).await;
+        assert_eq!(
+            d_task.await.unwrap(),
+            DesktopConnectionOutcome::RejectedWithoutSpending(
+                DesktopRejectReason::SelfPairingNotAllowed
+            )
+        );
+        assert!(matches!(
+            d_handle.state(),
+            DesktopUiState::AwaitingPeer { .. }
+        ));
+    }
+
+    // 5. Once claimed on relay_a, a second arrival via accept_tls_stream returns
+    //    AlreadyClaimed with ZERO additional server signing calls!
+    let (s_live, mut c_live) = tokio::io::duplex(64 * 1024);
+    let live_d_chan = InteractiveServerChannel::for_test(
+        d_signer.fingerprint(),
+        l_signer.identity().clone(),
+        ChannelBinding::from_bytes([0x5a; 32]),
+    )
+    .unwrap();
+    let live_task = tokio::spawn({
+        let coord = coord.clone();
+        let relay_a = relay_a.clone();
+        async move {
+            coord
+                .handle_verified_channel(relay_a, live_d_chan, s_live)
+                .await
+        }
+    });
+    let mut f1 = [0_u8; FRAME_COMMITMENT_LEN];
+    c_live.read_exact(&mut f1).await.unwrap();
+
+    let signs_before_second = server_signs.load(Ordering::Acquire);
+    {
+        let (s_io, _c_io) = tokio::io::duplex(4096);
+        assert_eq!(
+            coord
+                .accept_tls_stream(&d_signer, relay_a.clone(), s_io)
+                .await,
+            DesktopConnectionOutcome::RejectedWithoutSpending(DesktopRejectReason::AlreadyClaimed)
+        );
+        assert_eq!(
+            server_signs.load(Ordering::Acquire),
+            signs_before_second,
+            "already-claimed arrival must be rejected before server PQ signing"
+        );
+    }
+
+    assert_eq!(
+        d_handle.cancel().await,
+        CancelOutcome::CancelledBeforeRelease
+    );
+    assert_eq!(
+        live_task.await.unwrap(),
+        DesktopConnectionOutcome::AttemptConcluded(DesktopCloseReason::Cancelled)
     );
 }

@@ -47,9 +47,9 @@ use uuid::Uuid;
 
 use super::{
     channel::{
-        InteractiveAdmission, InteractiveChannelError, InteractiveClientChannel,
-        InteractivePreProofPolicy, InteractiveServerChannel, interactive_client_config,
-        interactive_server_config,
+        InteractiveAdmission, InteractiveAuthFailure, InteractiveChannelError,
+        InteractiveClientChannel, InteractivePreProofPolicy, InteractiveServerChannel,
+        interactive_client_config, interactive_server_config,
     },
     codec::{
         CanonicalRelayAddress, SALT_LEN, SHARE_LEN, TranscriptInputs, VerificationCode,
@@ -466,7 +466,7 @@ enum AttemptLifecycle {
 
 struct ReleaseState {
     lifecycle: AttemptLifecycle,
-    any_byte_sent: Arc<AtomicBool>,
+    may_have_left: Arc<AtomicBool>,
     abort_reason: Option<DesktopCloseReason>,
 }
 
@@ -696,7 +696,7 @@ impl DesktopInteractiveCoordinator {
             abort_notify: Arc::new(Notify::new()),
             release: Arc::new(StdMutex::new(ReleaseState {
                 lifecycle: AttemptLifecycle::AwaitingPeer,
-                any_byte_sent: Arc::new(AtomicBool::new(false)),
+                may_have_left: Arc::new(AtomicBool::new(false)),
                 abort_reason: None,
             })),
             code_tx: StdMutex::new(None),
@@ -933,12 +933,64 @@ impl DesktopInteractiveCoordinator {
         }
     }
 
+    /// Checks whether a live, unclaimed interactive attempt currently offers
+    /// `relay` without claiming or spending it.
+    ///
+    /// Called before TLS handshake acceptance so unopened, already-claimed,
+    /// disabled, or wrong-relay arrivals never trigger server PQ/hardware
+    /// signing work.
+    fn check_pre_handshake_admission(
+        &self,
+        relay: &CanonicalRelayAddress,
+    ) -> Result<(), DesktopRejectReason> {
+        if !self.is_enabled() {
+            return Err(DesktopRejectReason::FeatureDisabled);
+        }
+        let guard = self
+            .active
+            .lock()
+            .expect("interactive coordinator lock is not poisoned");
+        let Some(attempt) = guard.as_ref() else {
+            return Err(DesktopRejectReason::NoLiveAttempt);
+        };
+        {
+            let release = attempt
+                .release
+                .lock()
+                .expect("interactive release lock is not poisoned");
+            match release.lifecycle {
+                AttemptLifecycle::AwaitingPeer => {}
+                AttemptLifecycle::Claimed | AttemptLifecycle::Releasing => {
+                    return Err(DesktopRejectReason::AlreadyClaimed);
+                }
+                AttemptLifecycle::Closed(_) => {
+                    return Err(DesktopRejectReason::NoLiveAttempt);
+                }
+            }
+        }
+        if !attempt.owner_alive.load(Ordering::Acquire) {
+            return Err(DesktopRejectReason::UiClosed);
+        }
+        if !attempt.offered_relays.contains(relay) {
+            return Err(DesktopRejectReason::RelayNotOffered);
+        }
+        if self
+            .liveness
+            .outstanding_expiry(&attempt.invite_token, Instant::now())
+            .is_none()
+        {
+            return Err(DesktopRejectReason::InviteNotLive);
+        }
+        Ok(())
+    }
+
     /// Accepts a raw carried stream over `relay`, completes the dedicated
     /// `shaman-interactive/1` fresh PQ mTLS 1.3 handshake within
     /// `network_deadline`, and runs the interactive verification state machine.
     ///
     /// Legacy, malformed, wrong-ALPN, token-bearing, self, or failed handshakes
-    /// spend NOTHING.
+    /// spend NOTHING. Rejects unopened, already-claimed, disabled, or
+    /// wrong-relay arrivals BEFORE invoking the server's PQ signer.
     pub async fn accept_tls_stream<S>(
         &self,
         signer: &IdentitySigner,
@@ -948,10 +1000,8 @@ impl DesktopInteractiveCoordinator {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        if !self.is_enabled() {
-            return DesktopConnectionOutcome::RejectedWithoutSpending(
-                DesktopRejectReason::FeatureDisabled,
-            );
+        if let Err(reason) = self.check_pre_handshake_admission(&relay) {
+            return DesktopConnectionOutcome::RejectedWithoutSpending(reason);
         }
         let policy = self.pre_proof_policy(relay.clone());
         let Ok(tls) = interactive_server_config(signer, policy) else {
@@ -963,9 +1013,22 @@ impl DesktopInteractiveCoordinator {
         let accepted =
             tokio::time::timeout(self.timings.network_deadline, acceptor.accept(stream)).await;
         let Ok(Ok(tls_stream)) = accepted else {
-            return DesktopConnectionOutcome::RejectedWithoutSpending(
-                DesktopRejectReason::HandshakeFailed,
-            );
+            let reason = match tls.verifier.last_failure() {
+                Some(InteractiveAuthFailure::SelfPairingNotAllowed) => {
+                    DesktopRejectReason::SelfPairingNotAllowed
+                }
+                Some(InteractiveAuthFailure::FeatureDisabled) => {
+                    DesktopRejectReason::FeatureDisabled
+                }
+                Some(InteractiveAuthFailure::NoLiveAttempt) => {
+                    match self.check_pre_handshake_admission(&relay) {
+                        Err(specific) => specific,
+                        Ok(()) => DesktopRejectReason::NoLiveAttempt,
+                    }
+                }
+                _ => DesktopRejectReason::HandshakeFailed,
+            };
+            return DesktopConnectionOutcome::RejectedWithoutSpending(reason);
         };
         let channel = match InteractiveServerChannel::from_server_connection(
             tls_stream.get_ref().1,
@@ -1003,52 +1066,48 @@ impl DesktopInteractiveCoordinator {
         S: AsyncRead + AsyncWrite + Unpin,
     {
         if channel.laptop_pin() == self.server_pin {
-            let _ = stream.shutdown().await;
+            drop(stream);
             return DesktopConnectionOutcome::RejectedWithoutSpending(
                 DesktopRejectReason::SelfPairingNotAllowed,
             );
         }
 
         // Atomic claim across all offered relays immediately before commitment!
-        let (attempt, deadline, code_rx) = match self.try_claim_attempt(&relay) {
+        let (attempt, deadline) = match self.try_claim_attempt(&relay) {
             Ok(claimed) => claimed,
             Err(reason) => {
-                let _ = stream.shutdown().await;
+                drop(stream);
                 return DesktopConnectionOutcome::RejectedWithoutSpending(reason);
             }
         };
 
+        // Cancellation-safety guard: if this future is dropped before normal
+        // completion, finalize the claimed attempt and clear `self.active` so
+        // `cancel()` and future `open_attempt()` calls never wedge.
+        let claim_guard = ClaimedAttemptGuard::new(&self.active, attempt.clone());
+
         // From this point on, the attempt is atomically claimed: ANY disconnect
-        // or error consumes it. Always clear display, wipe secrets, and close
-        // the stream on exit.
+        // or error consumes it. Always clear display and wipe secrets on exit.
         let reason = self
-            .run_claimed_desktop_exchange(
-                &attempt,
-                &relay,
-                &channel,
-                deadline,
-                code_rx,
-                &mut stream,
-            )
+            .run_claimed_desktop_exchange(&attempt, &relay, &channel, deadline, &mut stream)
             .await;
 
-        attempt.finish(reason);
-        clear_slot_if_same(&self.active, attempt.id);
-        let _ = stream.shutdown().await;
+        claim_guard.finish(reason);
+        if reason == DesktopCloseReason::Delivered {
+            let _ = stream.shutdown().await;
+        } else {
+            // Drop without calling `shutdown()` so `tokio_rustls::TlsStream`
+            // cannot flush any buffered Frame 4 ciphertext onto the wire after
+            // an abort or release failure.
+            drop(stream);
+        }
         DesktopConnectionOutcome::AttemptConcluded(reason)
     }
 
     fn try_claim_attempt(
         &self,
         relay: &CanonicalRelayAddress,
-    ) -> Result<
-        (
-            Arc<ActiveDesktopAttempt>,
-            Instant,
-            mpsc::Receiver<CodeSubmission>,
-        ),
-        DesktopRejectReason,
-    > {
+    ) -> Result<(Arc<ActiveDesktopAttempt>, Instant), DesktopRejectReason> {
         if !self.is_enabled() {
             return Err(DesktopRejectReason::FeatureDisabled);
         }
@@ -1098,18 +1157,13 @@ impl DesktopInteractiveCoordinator {
         }
 
         let deadline = (now + self.timings.verification_timeout).min(current_expiry);
-        let (code_tx, code_rx) = mpsc::channel(4);
-        *attempt
-            .code_tx
-            .lock()
-            .expect("interactive code channel lock is not poisoned") = Some(code_tx);
         let _ = attempt.state_tx.send(DesktopUiState::Handshaking {
             role: InteractiveRole::DesktopServer,
             selected_relay: relay.clone(),
             deadline,
         });
 
-        Ok((attempt.clone(), deadline, code_rx))
+        Ok((attempt.clone(), deadline))
     }
 
     async fn run_claimed_desktop_exchange<S>(
@@ -1118,7 +1172,6 @@ impl DesktopInteractiveCoordinator {
         relay: &CanonicalRelayAddress,
         channel: &InteractiveServerChannel,
         deadline: Instant,
-        mut code_rx: mpsc::Receiver<CodeSubmission>,
         stream: &mut S,
     ) -> DesktopCloseReason
     where
@@ -1216,6 +1269,14 @@ impl DesktopInteractiveCoordinator {
             return reason;
         }
 
+        // Install `code_tx` only when entering `ShowingFirstCode` so submissions
+        // during `AwaitingPeer` and `Handshaking` return `NotAwaitingCode`.
+        let (code_tx, mut code_rx) = mpsc::channel(4);
+        *attempt
+            .code_tx
+            .lock()
+            .expect("interactive code channel lock is not poisoned") = Some(code_tx);
+
         let _ = attempt.state_tx.send(DesktopUiState::ShowingFirstCode {
             role: InteractiveRole::DesktopServer,
             selected_relay: relay.clone(),
@@ -1280,6 +1341,14 @@ impl DesktopInteractiveCoordinator {
             }
         };
 
+        // Stop accepting code submissions as soon as we leave `ShowingFirstCode`
+        // (entering `Releasing`), so concurrent/late calls return `NotAwaitingCode`.
+        *attempt
+            .code_tx
+            .lock()
+            .expect("interactive code channel lock is not poisoned") = None;
+        drop(code_rx);
+
         // ---- Serialized Release (Frame 4: 0x04 || F(invite)) ----
         // Encode Frame 4 ONLY after D's local code check passed!
         let Ok(frame4) = encode_invite_frame(attempt.invite_text.as_str()) else {
@@ -1290,7 +1359,7 @@ impl DesktopInteractiveCoordinator {
         // Atomically verify liveness & enter Releasing under the serialized
         // release mutex (serialized against cancel, UI drop, disable, and
         // invite invalidation).
-        let any_byte_sent = {
+        let may_have_left = {
             let mut release = attempt
                 .release
                 .lock()
@@ -1329,7 +1398,7 @@ impl DesktopInteractiveCoordinator {
                 return DesktopCloseReason::InviteInvalidated;
             }
             release.lifecycle = AttemptLifecycle::Releasing;
-            release.any_byte_sent.clone()
+            release.may_have_left.clone()
         };
 
         // Write Frame 4 under network deadline while racing with abort signals!
@@ -1341,7 +1410,7 @@ impl DesktopInteractiveCoordinator {
             &mut liveness_rx,
             write_deadline,
             deadline,
-            write_invite_frame_tracked(stream, &frame4, &any_byte_sent),
+            write_invite_frame_tracked(stream, &frame4, &may_have_left),
         )
         .await;
 
@@ -1361,16 +1430,12 @@ impl DesktopInteractiveCoordinator {
                     DesktopCloseReason::Delivered
                 }
             }
-            Ok(WriteInviteOutcome::FailedBeforeAnyByte(_)) => {
-                let _ = reply_tx.send(Err(CodeSubmissionError::Closed(CloseNotice::Disconnected)));
-                DesktopCloseReason::Disconnected
-            }
-            Ok(WriteInviteOutcome::FailedAfterBytesSent(_)) => {
+            Ok(WriteInviteOutcome::FailedAfterBytesMayHaveLeft(_)) => {
                 let _ = reply_tx.send(Ok(DesktopSubmitOutcome::UncertainDelivery));
                 DesktopCloseReason::UncertainDelivery
             }
             Err(abort_reason) => {
-                if any_byte_sent.load(Ordering::Acquire) {
+                if may_have_left.load(Ordering::Acquire) {
                     let _ = reply_tx.send(Ok(DesktopSubmitOutcome::UncertainDelivery));
                     DesktopCloseReason::UncertainDelivery
                 } else {
@@ -1464,6 +1529,54 @@ fn clear_slot_if_same(slot: &StdMutex<Option<Arc<ActiveDesktopAttempt>>>, id: u6
         .expect("interactive coordinator lock is not poisoned");
     if guard.as_ref().is_some_and(|current| current.id == id) {
         *guard = None;
+    }
+}
+
+struct ClaimedAttemptGuard<'a> {
+    active: &'a StdMutex<Option<Arc<ActiveDesktopAttempt>>>,
+    attempt: Option<Arc<ActiveDesktopAttempt>>,
+}
+
+impl<'a> ClaimedAttemptGuard<'a> {
+    fn new(
+        active: &'a StdMutex<Option<Arc<ActiveDesktopAttempt>>>,
+        attempt: Arc<ActiveDesktopAttempt>,
+    ) -> Self {
+        Self {
+            active,
+            attempt: Some(attempt),
+        }
+    }
+
+    fn finish(mut self, reason: DesktopCloseReason) {
+        if let Some(attempt) = self.attempt.take() {
+            attempt.finish(reason);
+            clear_slot_if_same(self.active, attempt.id);
+        }
+    }
+}
+
+impl Drop for ClaimedAttemptGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(attempt) = self.attempt.take() {
+            let reason = {
+                let release = attempt
+                    .release
+                    .lock()
+                    .expect("interactive release lock is not poisoned");
+                if matches!(release.lifecycle, AttemptLifecycle::Releasing)
+                    && release.may_have_left.load(Ordering::Acquire)
+                {
+                    DesktopCloseReason::UncertainDelivery
+                } else {
+                    release
+                        .abort_reason
+                        .unwrap_or(DesktopCloseReason::Disconnected)
+                }
+            };
+            attempt.finish(reason);
+            clear_slot_if_same(self.active, attempt.id);
+        }
     }
 }
 
@@ -1920,7 +2033,6 @@ impl fmt::Debug for LaptopInteractiveSpec {
 pub struct LaptopInteractiveRunner {
     spec: LaptopInteractiveSpec,
     control: Arc<LaptopSharedControl>,
-    code_rx: mpsc::Receiver<LaptopCodeSubmission>,
 }
 
 impl fmt::Debug for LaptopInteractiveRunner {
@@ -1947,24 +2059,19 @@ pub fn prepare_laptop_attempt(
         role: InteractiveRole::LaptopClient,
         selected_relay: spec.selected_relay.clone(),
     });
-    let (code_tx, code_rx) = mpsc::channel(4);
     let control = Arc::new(LaptopSharedControl {
         owner: spec.owner,
         owner_alive: Arc::new(AtomicBool::new(true)),
         state_tx,
         abort_notify: Arc::new(Notify::new()),
         abort_reason: StdMutex::new(None),
-        code_tx: StdMutex::new(Some(code_tx)),
+        code_tx: StdMutex::new(None),
     });
     let handle = LaptopAttemptHandle {
         control: control.clone(),
         state_rx,
     };
-    let runner = LaptopInteractiveRunner {
-        spec,
-        control,
-        code_rx,
-    };
+    let runner = LaptopInteractiveRunner { spec, control };
     Ok((handle, runner))
 }
 
@@ -1980,15 +2087,16 @@ impl LaptopInteractiveRunner {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
+        let guard = LaptopRunnerGuard::new(self.control.clone());
         if !*self.spec.gate.borrow() {
-            return self.finish_err(LaptopCloseReason::FeatureDisabled);
+            return guard.finish_err(LaptopCloseReason::FeatureDisabled);
         }
         let tls = match interactive_client_config(self.spec.expected_serving_pin, signer) {
             Ok(tls) => tls,
             Err(InteractiveChannelError::SelfPairingNotAllowed) => {
-                return self.finish_err(LaptopCloseReason::SelfPairingNotAllowed);
+                return guard.finish_err(LaptopCloseReason::SelfPairingNotAllowed);
             }
-            Err(_) => return self.finish_err(LaptopCloseReason::HandshakeFailed),
+            Err(_) => return guard.finish_err(LaptopCloseReason::HandshakeFailed),
         };
         let connector = TlsConnector::from(tls.config);
         let server_name = rustls::pki_types::ServerName::try_from(SERVING_IDENTITY_NAME)
@@ -2004,8 +2112,8 @@ impl LaptopInteractiveRunner {
         .await
         {
             Ok(Ok(tls_stream)) => tls_stream,
-            Ok(Err(_)) => return self.finish_err(LaptopCloseReason::HandshakeFailed),
-            Err(reason) => return self.finish_err(reason),
+            Ok(Err(_)) => return guard.finish_err(LaptopCloseReason::HandshakeFailed),
+            Err(reason) => return guard.finish_err(reason),
         };
 
         let channel = match InteractiveClientChannel::from_client_connection(
@@ -2015,11 +2123,12 @@ impl LaptopInteractiveRunner {
         ) {
             Ok(channel) => channel,
             Err(InteractiveChannelError::SelfPairingNotAllowed) => {
-                return self.finish_err(LaptopCloseReason::SelfPairingNotAllowed);
+                return guard.finish_err(LaptopCloseReason::SelfPairingNotAllowed);
             }
-            Err(_) => return self.finish_err(LaptopCloseReason::HandshakeFailed),
+            Err(_) => return guard.finish_err(LaptopCloseReason::HandshakeFailed),
         };
 
+        guard.disarm();
         self.run_verified_channel(channel, connected).await
     }
 
@@ -2033,32 +2142,19 @@ impl LaptopInteractiveRunner {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
+        let guard = LaptopRunnerGuard::new(self.control.clone());
         let result = self.drive_verified_channel(&channel, &mut stream).await;
-        let _ = stream.shutdown().await;
         match result {
             Ok(delivered) => {
-                *self
-                    .control
-                    .code_tx
-                    .lock()
-                    .expect("laptop code tx lock is not poisoned") = None;
-                let _ = self.control.state_tx.send(LaptopUiState::Closed {
-                    reason: LaptopCloseReason::Delivered,
-                });
+                let _ = stream.shutdown().await;
+                guard.finish_delivered();
                 Ok(delivered)
             }
-            Err(reason) => self.finish_err(reason),
+            Err(reason) => {
+                drop(stream);
+                guard.finish_err(reason)
+            }
         }
-    }
-
-    fn finish_err<T>(self, reason: LaptopCloseReason) -> Result<T, LaptopCloseReason> {
-        *self
-            .control
-            .code_tx
-            .lock()
-            .expect("laptop code tx lock is not poisoned") = None;
-        let _ = self.control.state_tx.send(LaptopUiState::Closed { reason });
-        Err(reason)
     }
 
     async fn drive_verified_channel<S>(
@@ -2158,7 +2254,15 @@ impl LaptopInteractiveRunner {
             return Err(reason);
         }
 
-        // Step 1 on L: hide BOTH d_to_l and l_to_d until local check succeeds!
+        // Step 1 on L: install `code_tx` only now (submissions during
+        // `Handshaking` return `NotAwaitingCode`) and hide BOTH codes until
+        // local check succeeds!
+        let (code_tx, mut code_rx) = mpsc::channel(4);
+        *self
+            .control
+            .code_tx
+            .lock()
+            .expect("laptop code tx lock is not poisoned") = Some(code_tx);
         let _ = self
             .control
             .state_tx
@@ -2200,7 +2304,7 @@ impl LaptopInteractiveRunner {
                         Ok(_) => LaptopCloseReason::ProtocolError,
                     });
                 }
-                maybe_sub = self.code_rx.recv() => {
+                maybe_sub = code_rx.recv() => {
                     let Some(sub) = maybe_sub else {
                         return Err(LaptopCloseReason::Cancelled);
                     };
@@ -2220,6 +2324,7 @@ impl LaptopInteractiveRunner {
             .code_tx
             .lock()
             .expect("laptop code tx lock is not poisoned") = None;
+        drop(code_rx);
 
         if let Some(reason) = check_laptop_live(&self.control, &gate, Some(deadline)) {
             return Err(reason);
@@ -2296,6 +2401,60 @@ impl LaptopInteractiveRunner {
             serving_identity: channel.desktop_identity().clone(),
             selected_relay: self.spec.selected_relay.clone(),
         })
+    }
+}
+
+struct LaptopRunnerGuard {
+    control: Option<Arc<LaptopSharedControl>>,
+}
+
+impl LaptopRunnerGuard {
+    fn new(control: Arc<LaptopSharedControl>) -> Self {
+        Self {
+            control: Some(control),
+        }
+    }
+
+    fn disarm(mut self) {
+        self.control = None;
+    }
+
+    fn finish_delivered(mut self) {
+        if let Some(control) = self.control.take() {
+            *control
+                .code_tx
+                .lock()
+                .expect("laptop code tx lock is not poisoned") = None;
+            let _ = control.state_tx.send(LaptopUiState::Closed {
+                reason: LaptopCloseReason::Delivered,
+            });
+        }
+    }
+
+    fn finish_err<T>(mut self, reason: LaptopCloseReason) -> Result<T, LaptopCloseReason> {
+        if let Some(control) = self.control.take() {
+            *control
+                .code_tx
+                .lock()
+                .expect("laptop code tx lock is not poisoned") = None;
+            let _ = control.state_tx.send(LaptopUiState::Closed { reason });
+        }
+        Err(reason)
+    }
+}
+
+impl Drop for LaptopRunnerGuard {
+    fn drop(&mut self) {
+        if let Some(control) = self.control.take() {
+            *control
+                .code_tx
+                .lock()
+                .expect("laptop code tx lock is not poisoned") = None;
+            let reason = control
+                .current_abort()
+                .unwrap_or(LaptopCloseReason::Disconnected);
+            let _ = control.state_tx.send(LaptopUiState::Closed { reason });
+        }
     }
 }
 

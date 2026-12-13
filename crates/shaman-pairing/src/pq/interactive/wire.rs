@@ -341,32 +341,32 @@ pub async fn read_opening_frame<S: AsyncRead + Unpin>(
 }
 
 /// Outcome of writing Frame 4 (`0x04 || F(invite)`), distinguishing clean
-/// failure before any byte left from partial/uncertain delivery after at least
-/// one byte was written.
+/// completion from failure after bytes may have entered the transport (including
+/// buffered TLS ciphertext inside `tokio_rustls::TlsStream`).
 #[derive(Debug)]
 pub enum WriteInviteOutcome {
     /// All bytes of Frame 4 were written and flushed cleanly.
     Complete,
-    /// Writing failed before any byte of Frame 4 entered the transport.
-    FailedBeforeAnyByte(io::Error),
-    /// At least one byte of Frame 4 was written to the transport before an I/O
-    /// error occurred (delivery to the peer is uncertain).
-    FailedAfterBytesSent(io::Error),
+    /// Writing or flushing failed after `stream.write` was invoked, so Frame 4
+    /// bytes may have left over the transport (delivery is uncertain).
+    FailedAfterBytesMayHaveLeft(io::Error),
 }
 
-/// Writes Frame 4 (`0x04 || F(invite)`) while setting `any_byte_sent` the
-/// moment the first byte is accepted by the underlying transport.
+/// Writes Frame 4 (`0x04 || F(invite)`), marking `may_have_left = true` BEFORE
+/// invoking the first `stream.write`.
 ///
-/// Using `any_byte_sent` allows serialized cancellation/disable/invalidation
-/// racing with release to determine accurately whether zero bytes left or
-/// delivery is uncertain.
+/// Setting `may_have_left` before the first write is required because layered
+/// transports such as `tokio_rustls::TlsStream` encrypt into an internal buffer
+/// and may transmit partial or complete ciphertext to the underlying I/O before
+/// `poll_write` returns `Pending` or `Err`.
 pub async fn write_invite_frame_tracked<S: AsyncWrite + Unpin>(
     stream: &mut S,
     frame: &WipedBytes,
-    any_byte_sent: &Arc<AtomicBool>,
+    may_have_left: &Arc<AtomicBool>,
 ) -> WriteInviteOutcome {
     let bytes = frame.as_slice();
     let mut written = 0usize;
+    may_have_left.store(true, Ordering::Release);
     while written < bytes.len() {
         match stream.write(&bytes[written..]).await {
             Ok(0) => {
@@ -374,28 +374,19 @@ pub async fn write_invite_frame_tracked<S: AsyncWrite + Unpin>(
                     io::ErrorKind::WriteZero,
                     "interactive invite frame write returned zero bytes",
                 );
-                return if any_byte_sent.load(Ordering::Acquire) {
-                    WriteInviteOutcome::FailedAfterBytesSent(err)
-                } else {
-                    WriteInviteOutcome::FailedBeforeAnyByte(err)
-                };
+                return WriteInviteOutcome::FailedAfterBytesMayHaveLeft(err);
             }
             Ok(n) => {
-                any_byte_sent.store(true, Ordering::Release);
                 written += n;
             }
             Err(err) => {
-                return if any_byte_sent.load(Ordering::Acquire) {
-                    WriteInviteOutcome::FailedAfterBytesSent(err)
-                } else {
-                    WriteInviteOutcome::FailedBeforeAnyByte(err)
-                };
+                return WriteInviteOutcome::FailedAfterBytesMayHaveLeft(err);
             }
         }
     }
     match stream.flush().await {
         Ok(()) => WriteInviteOutcome::Complete,
-        Err(err) => WriteInviteOutcome::FailedAfterBytesSent(err),
+        Err(err) => WriteInviteOutcome::FailedAfterBytesMayHaveLeft(err),
     }
 }
 
