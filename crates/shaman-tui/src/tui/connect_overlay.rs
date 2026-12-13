@@ -107,6 +107,10 @@ enum ConnectOverlayState {
     Loading,
     InviteEntry {
         invite: InviteText,
+        /// Set when pasted or typed input exceeded [`MAX_INVITE_ENCODED_BYTES`]
+        /// so [`ConnectOverlay::begin_preview`] always rejects oversize input
+        /// without unbounded allocation or silent truncation.
+        oversize: bool,
         error: Option<String>,
     },
     /// A machine chosen, its code being typed.
@@ -163,6 +167,7 @@ struct CodeEntry {
     machine: FoundMachine,
     /// What stands in the Invite field, for going back to.
     invite: InviteText,
+    invite_oversize: bool,
     typed: TypedCode,
     error: Option<String>,
 }
@@ -341,6 +346,7 @@ impl ConnectOverlay {
         self.leave_login();
         self.state = ConnectOverlayState::InviteEntry {
             invite: InviteText::default(),
+            oversize: false,
             error: None,
         };
         let asked = self.issue();
@@ -381,10 +387,14 @@ impl ConnectOverlay {
     /// whether one was chosen: one waiting to be reached is asked for its code,
     /// and any other says what to do there. It forms no Pairing.
     pub(super) fn choose_machine(&mut self) -> bool {
-        let ConnectOverlayState::InviteEntry { invite, .. } = &self.state else {
+        let ConnectOverlayState::InviteEntry {
+            invite, oversize, ..
+        } = &self.state
+        else {
             return false;
         };
         let invite = invite.clone();
+        let invite_oversize = *oversize;
         match self.machines.choose() {
             MachineChoice::Nothing => false,
             MachineChoice::Told => true,
@@ -392,6 +402,7 @@ impl ConnectOverlay {
                 self.state = ConnectOverlayState::CodeEntry(CodeEntry {
                     machine,
                     invite,
+                    invite_oversize,
                     typed: TypedCode::default(),
                     error: None,
                 });
@@ -690,61 +701,75 @@ impl ConnectOverlay {
     /// whatever the reader has already put there: this lands as it lands, and
     /// never takes a paste with it.
     pub(super) fn fail_invite_entry(&mut self, message: String) {
-        let invite = match &mut self.state {
-            ConnectOverlayState::InviteEntry { invite, .. } => std::mem::take(invite),
-            _ => InviteText::default(),
+        let (invite, oversize) = match &mut self.state {
+            ConnectOverlayState::InviteEntry {
+                invite, oversize, ..
+            } => (std::mem::take(invite), *oversize),
+            _ => (InviteText::default(), false),
         };
         self.state = ConnectOverlayState::InviteEntry {
             invite,
+            oversize,
             error: Some(message),
         };
     }
 
     pub(super) fn insert(&mut self, text: &str) {
         match &mut self.state {
-            ConnectOverlayState::InviteEntry { invite, error } => {
-                // An Invite holds no whitespace, and one copied from where it
-                // was displayed wrapped has line breaks wherever it wrapped.
-                // Cap buffered input at 32 KiB + 1 byte so huge pastes cannot
-                // allocate unboundedly while still exceeding the 32 KiB ceiling
-                // instead of silently truncating.
-                for character in text.chars().filter(|character| !character.is_whitespace()) {
-                    if invite.0.len() + character.len_utf8() > MAX_INVITE_ENCODED_BYTES + 1 {
-                        if invite.0.len() <= MAX_INVITE_ENCODED_BYTES {
-                            invite.0.push('!');
-                        }
-                        break;
-                    }
-                    invite.0.push(character);
-                }
+            ConnectOverlayState::InviteEntry {
+                invite,
+                oversize,
+                error,
+            } => {
+                push_bounded_invite(&mut invite.0, oversize, text);
                 *error = None;
                 self.machines.focus_invite();
             }
             ConnectOverlayState::CodeEntry(entry) => {
-                let mut typed = entry.typed.0.clone();
-                typed.extend(text.chars().filter(|character| !character.is_whitespace()));
                 // A whole Invite pasted, or typed, is the Invite it is: it
-                // goes where it would have gone, and spends no code.
-                let invite = if opens_as_an_invite(text) {
-                    Some(InviteText(
-                        text.chars().filter(|c| !c.is_whitespace()).collect(),
-                    ))
-                } else {
-                    opens_as_an_invite(&typed).then(|| InviteText(typed.to_string()))
-                };
-                if let Some(invite) = invite {
+                // goes where it would have gone, and spends no code. Check the
+                // prefix with bounded work so huge pastes never allocate
+                // unboundedly in either branch.
+                if opens_as_an_invite(text) {
+                    let mut invite = String::new();
+                    let mut oversize = false;
+                    push_bounded_invite(&mut invite, &mut oversize, text);
                     self.state = ConnectOverlayState::InviteEntry {
-                        invite,
+                        invite: InviteText(invite),
+                        oversize,
                         error: None,
                     };
                     self.machines.focus_invite();
                     return;
                 }
-                let kept = typed.char_indices().nth(MOST_TYPED).map(|(at, _)| at);
-                if let Some(kept) = kept {
-                    typed.truncate(kept);
+                // Check whether appending `text` to `entry.typed` forms an
+                // invite opening (`shaman-v...`) by inspecting at most
+                // `MOST_TYPED` non-whitespace characters first.
+                let mut prefix = String::with_capacity(MOST_TYPED);
+                for ch in entry
+                    .typed
+                    .0
+                    .chars()
+                    .chain(text.chars())
+                    .filter(|ch| !ch.is_whitespace())
+                    .take(MOST_TYPED)
+                {
+                    prefix.push(ch);
                 }
-                entry.typed = TypedCode(typed);
+                if opens_as_an_invite(&prefix) {
+                    let mut invite = String::new();
+                    let mut oversize = false;
+                    push_bounded_invite(&mut invite, &mut oversize, &entry.typed.0);
+                    push_bounded_invite(&mut invite, &mut oversize, text);
+                    self.state = ConnectOverlayState::InviteEntry {
+                        invite: InviteText(invite),
+                        oversize,
+                        error: None,
+                    };
+                    self.machines.focus_invite();
+                    return;
+                }
+                entry.typed = TypedCode(Zeroizing::new(prefix));
                 entry.error = None;
             }
             ConnectOverlayState::Details(draft) if draft.focus == ConnectFocus::Name => {
@@ -762,8 +787,15 @@ impl ConnectOverlay {
 
     pub(super) fn delete_backward(&mut self) {
         match &mut self.state {
-            ConnectOverlayState::InviteEntry { invite, error } => {
+            ConnectOverlayState::InviteEntry {
+                invite,
+                oversize,
+                error,
+            } => {
                 invite.0.pop();
+                if invite.0.is_empty() {
+                    *oversize = false;
+                }
                 *error = None;
                 self.machines.focus_invite();
             }
@@ -784,17 +816,22 @@ impl ConnectOverlay {
 
     /// Inspects the Invite pasted, answering the request that asks.
     pub(super) fn begin_preview(&mut self) -> Option<(ConnectRequest, InviteText)> {
-        let ConnectOverlayState::InviteEntry { invite, error } = &mut self.state else {
+        let ConnectOverlayState::InviteEntry {
+            invite,
+            oversize,
+            error,
+        } = &mut self.state
+        else {
             return None;
         };
         self.machines.focus_invite();
+        if *oversize || invite.0.len() > MAX_INVITE_ENCODED_BYTES {
+            *error = Some("Invite exceeds the 32 KiB size limit".to_owned());
+            return None;
+        }
         let invite = invite.trim().to_owned();
         if invite.is_empty() {
             *error = Some("Paste an invite first".to_owned());
-            return None;
-        }
-        if invite.len() > MAX_INVITE_ENCODED_BYTES {
-            *error = Some("Invite exceeds the 32 KiB size limit".to_owned());
             return None;
         }
         // A code goes to a machine, and this field would only call it malformed.
@@ -838,6 +875,7 @@ impl ConnectOverlay {
         if self.awaits_preview(request) {
             self.state = ConnectOverlayState::InviteEntry {
                 invite,
+                oversize: false,
                 error: Some(error),
             };
         }
@@ -1412,6 +1450,7 @@ impl ConnectOverlay {
             },
             ConnectOverlayState::CodeEntry(entry) => ConnectOverlayState::InviteEntry {
                 invite: entry.invite,
+                oversize: entry.invite_oversize,
                 error: None,
             },
             ConnectOverlayState::Fetching { entry, request, .. } => ConnectOverlayState::Fetching {
@@ -1545,7 +1584,9 @@ impl ConnectOverlay {
 
     pub(super) fn invite_entry(&self) -> Option<(&str, Option<&str>)> {
         match &self.state {
-            ConnectOverlayState::InviteEntry { invite, error } => Some((invite, error.as_deref())),
+            ConnectOverlayState::InviteEntry { invite, error, .. } => {
+                Some((invite, error.as_deref()))
+            }
             _ => None,
         }
     }
@@ -1868,5 +1909,123 @@ impl ConnectOverlay {
             Some(RemoteProbeStatus::Available)
         )
         .then(|| Outlook::Remote(remote.name.clone()))
+    }
+}
+
+/// Appends user-pasted or typed invite text to `dest` without exceeding
+/// [`MAX_INVITE_ENCODED_BYTES`], setting `*oversize = true` as soon as any
+/// character would cross the 32 KiB byte limit (including multi-byte UTF-8
+/// characters at the boundary) so input is never silently truncated.
+///
+/// For version 2 invites (`shaman-v2-`), interior whitespace is preserved so
+/// user input only trims surrounding whitespace (ADR-0118); pre-cutover v1
+/// invites keep wrapped-row whitespace stripping until cutover (#1146).
+fn push_bounded_invite(dest: &mut String, oversize: &mut bool, text: &str) {
+    if *oversize {
+        return;
+    }
+    let preserve_whitespace = dest.trim_start().starts_with("shaman-v2-")
+        || (dest.is_empty() && text.trim_start().starts_with("shaman-v2-"));
+    for character in text
+        .chars()
+        .filter(|character| preserve_whitespace || !character.is_whitespace())
+    {
+        if dest.len() + character.len_utf8() > MAX_INVITE_ENCODED_BYTES {
+            *oversize = true;
+            break;
+        }
+        dest.push(character);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn code_entry_overlay() -> ConnectOverlay {
+        ConnectOverlay {
+            state: ConnectOverlayState::CodeEntry(CodeEntry {
+                machine: FoundMachine {
+                    key: "desktop-key".to_owned(),
+                    fingerprint: "ab".repeat(32),
+                    name: "desktop".to_owned(),
+                    told_apart: None,
+                    state: crate::tui::found_machines::MachineState::Serving,
+                    waiting_at: vec!["https://relay.example.com".to_owned()],
+                    also_at: Vec::new(),
+                    also_named: Vec::new(),
+                },
+                invite: InviteText::default(),
+                invite_oversize: false,
+                typed: TypedCode::default(),
+                error: None,
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn invite_entry_flags_oversize_at_multibyte_utf8_boundaries() {
+        // 32,767 ASCII bytes + 2-byte UTF-8 char ('é') = 32,769 > 32,768.
+        let mut overlay = ConnectOverlay::default();
+        overlay.open_invite_entry();
+        let almost_full = format!(
+            "shaman-v2-{}",
+            "A".repeat(MAX_INVITE_ENCODED_BYTES - "shaman-v2-".len() - 1)
+        );
+        assert_eq!(almost_full.len(), MAX_INVITE_ENCODED_BYTES - 1);
+        overlay.insert(&almost_full);
+        overlay.insert("é");
+        assert!(overlay.begin_preview().is_none());
+        let (_, error) = overlay.invite_entry().unwrap();
+        assert_eq!(error, Some("Invite exceeds the 32 KiB size limit"));
+
+        // 32,766 ASCII bytes + 3-byte UTF-8 char ('€') = 32,769 > 32,768.
+        let mut overlay = ConnectOverlay::default();
+        overlay.open_invite_entry();
+        let two_short = format!(
+            "shaman-v2-{}",
+            "A".repeat(MAX_INVITE_ENCODED_BYTES - "shaman-v2-".len() - 2)
+        );
+        assert_eq!(two_short.len(), MAX_INVITE_ENCODED_BYTES - 2);
+        overlay.insert(&two_short);
+        overlay.insert("€");
+        assert!(overlay.begin_preview().is_none());
+        let (_, error) = overlay.invite_entry().unwrap();
+        assert_eq!(error, Some("Invite exceeds the 32 KiB size limit"));
+
+        // 32,766 ASCII bytes + 2-byte UTF-8 char ('é') = exact 32,768 fits.
+        let mut overlay = ConnectOverlay::default();
+        overlay.open_invite_entry();
+        overlay.insert(&two_short);
+        overlay.insert("é");
+        assert!(overlay.begin_preview().is_some());
+    }
+
+    #[test]
+    fn code_entry_caps_oversize_invite_paste_and_rejects_in_preview() {
+        let mut overlay = code_entry_overlay();
+        let huge = format!("shaman-v2-{}", "A".repeat(40_000));
+        overlay.insert(&huge);
+        let (stored, _) = overlay
+            .invite_entry()
+            .expect("invite paste in CodeEntry switches to InviteEntry");
+        assert!(
+            stored.len() <= MAX_INVITE_ENCODED_BYTES,
+            "buffered bytes must stay capped at 32 KiB, got {}",
+            stored.len()
+        );
+        assert!(overlay.begin_preview().is_none());
+        let (_, error) = overlay.invite_entry().unwrap();
+        assert_eq!(error, Some("Invite exceeds the 32 KiB size limit"));
+    }
+
+    #[test]
+    fn v2_paste_preserves_interior_whitespace_and_trims_only_surrounding() {
+        let mut overlay = ConnectOverlay::default();
+        overlay.open_invite_entry();
+        overlay.insert("  shaman-v2-AAA BBB\r\n ");
+        let (_, invite) = overlay.begin_preview().expect("submitted for preview");
+        assert_eq!(invite.0, "shaman-v2-AAA BBB");
     }
 }
