@@ -596,8 +596,8 @@ impl ThinClientWindow {
     }
 
     /// The top-level Session the main view is for, including while in its tree.
-    pub fn highlight_session(&self, session: Option<String>) {
-        self.window.view.highlight(session);
+    pub fn set_listing_open_session(&self, session: Option<String>) {
+        self.window.view.set_open_session(session);
     }
 
     /// Brings up the next of the settled shelf's rows in this window, while

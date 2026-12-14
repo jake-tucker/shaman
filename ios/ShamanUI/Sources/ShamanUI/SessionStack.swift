@@ -231,6 +231,13 @@ final class SessionStack {
     return true
   }
 
+  /// A confirmed swipe on the tree's row leaves the whole tree. A late
+  /// answer cannot close a newer route, even to the same session.
+  func settled(_ session: String, whileViewing open: SessionRoute?) {
+    guard let open, openSession == open, (open.within ?? open.session) == session else { return }
+    path = []
+  }
+
   /// Leaves the Session pushed as `route`, which turned out gone, with whatever is pushed over it.
   func leave(_ route: SessionRoute) {
     guard

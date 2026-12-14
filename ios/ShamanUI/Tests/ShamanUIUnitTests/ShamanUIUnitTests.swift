@@ -1025,6 +1025,20 @@ private func blockRows(_ markdown: String, of message: String = "m") -> [Convers
 }
 
 @Suite @MainActor struct SessionStackTests {
+  @Test func settlingTheTreesRowOnlyLeavesTheRouteThatAsked() {
+    let root = SessionRoute(session: "workstation-key/12")
+    let child = root.pushing("workstation-key/12.1")
+    let stack = SessionStack(core: FakeWindow(.paired), path: [.session(root), .session(child)])
+    stack.settled("workstation-key/1", whileViewing: child)
+    #expect(stack.openSession == child)
+    let reopened = root.pushing(child.session)
+    stack.path = [.session(root), .session(reopened)]
+    stack.settled(root.session, whileViewing: child)
+    #expect(stack.openSession == reopened)
+    stack.settled(root.session, whileViewing: reopened)
+    #expect(stack.path.isEmpty)
+  }
+
   @Test func aNoticeIsSaidByOneScreenOfTheWindowAsTheColumnsStandAndByNoneBeneathASheet() {
     let core = FakeWindow(.paired)
     let waiting = SessionRoute(session: "workstation-key/3")

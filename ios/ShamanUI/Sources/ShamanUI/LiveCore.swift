@@ -140,8 +140,8 @@ final class LiveWindow: WindowCore {
     window.toggleSettled()
   }
 
-  public func highlightSession(_ session: String?) {
-    window.highlightSession(session: session)
+  public func setListingOpenSession(_ session: String?) {
+    window.setListingOpenSession(session: session)
   }
 
   public func showMoreSettled() {

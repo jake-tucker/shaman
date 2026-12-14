@@ -85,6 +85,28 @@ pub(crate) struct Shelf {
     open: Option<String>,
 }
 
+/// The disclosure at the foot of the listing, with its spoken name and state.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct SettledHeading {
+    pub title: String,
+    pub count: String,
+    pub label: String,
+    pub value: String,
+    pub expanded: bool,
+}
+
+impl SettledHeading {
+    fn new(total: usize, expanded: bool) -> Self {
+        Self {
+            title: words::SETTLED.to_owned(),
+            count: total.to_string(),
+            label: words::settled_label(total),
+            value: if expanded { "Expanded" } else { "Collapsed" }.to_owned(),
+            expanded,
+        }
+    }
+}
+
 /// The listing, as the screen shown when no Session is open draws it.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct Listing {
@@ -112,10 +134,8 @@ pub struct Listing {
     /// Sessions, for each Remote in scope that answers and lets this phone
     /// read none of them, in the order paired. It offers nothing to try.
     pub withheld: Vec<WithheldRow>,
-    /// What the shelf of settled Sessions is headed.
-    pub settled_header: String,
-    pub settled_count: u64,
-    pub settled_expanded: bool,
+    /// Absent while searching or where nothing in scope is settled.
+    pub settled_heading: Option<SettledHeading>,
     /// The settled Sessions on show, the most recently ended first; none
     /// while a search is typed.
     pub settled: Vec<SettledRow>,
@@ -399,6 +419,10 @@ pub(crate) struct Narrowing {
 }
 
 impl Narrowing {
+    fn effective_scope(&self, remotes: &[Answered]) -> Scope {
+        self.scope.within(remotes, self.unjudged)
+    }
+
     /// Judges a scope handed back after a cold start among `remotes`, once
     /// they can say whether it is gone.
     fn judge(&mut self, remotes: &[Answered]) {
@@ -703,7 +727,7 @@ pub(crate) fn present(
 ) -> (Listing, Option<SessionTimestamp>) {
     let idle = u64::try_from(settle_after.as_millis()).unwrap_or(u64::MAX);
     let origin_named = remotes.len() > 1;
-    let scope = narrowing.scope.within(remotes, narrowing.unjudged);
+    let scope = narrowing.effective_scope(remotes);
     let mut active = Vec::new();
     let mut settled = Vec::new();
     let mut next_settling: Option<SessionTimestamp> = None;
@@ -818,9 +842,8 @@ pub(crate) fn present(
         search_prompt: "Search by title".to_owned(),
         empty,
         active: if searching { Vec::new() } else { active },
-        settled_header: words::SETTLED.to_owned(),
-        settled_count: shown.total as u64,
-        settled_expanded: shelf.state.expanded,
+        settled_heading: (!searching && shown.total > 0)
+            .then(|| SettledHeading::new(shown.total, shelf.state.expanded())),
         show_more: if searching {
             None
         } else {
@@ -1997,10 +2020,10 @@ impl ListingView {
     }
 
     pub fn toggle_settled(&self) {
-        self.change(|view| view.shelf.state.expanded = !view.shelf.state.expanded);
+        self.change(|view| view.shelf.state.toggle());
     }
 
-    pub fn highlight(&self, open: Option<String>) {
+    pub fn set_open_session(&self, open: Option<String>) {
         self.change(|view| view.shelf.open = open);
     }
 
@@ -2504,11 +2527,7 @@ impl Shared {
             for view in &mut state.views {
                 view.narrowing.judge(&answered);
                 if view.shown.borrow().scope
-                    != view
-                        .narrowing
-                        .scope
-                        .within(&answered, view.narrowing.unjudged)
-                        .reference()
+                    != view.narrowing.effective_scope(&answered).reference()
                 {
                     view.shelf.state.reset_depth();
                 }

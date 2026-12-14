@@ -84,7 +84,7 @@ pub(crate) fn remote(name: &str, sessions: Vec<SessionSummary>) -> Answered {
 
 fn expanded() -> Shelf {
     let mut shelf = Shelf::default();
-    shelf.state.expanded = true;
+    shelf.state.toggle();
     shelf
 }
 
@@ -161,7 +161,7 @@ fn a_session_settles_when_set_aside_or_after_three_idle_days() {
         ["Never moved", "Nearly left alone", "Working for days"]
     );
     assert_eq!(shelved(&listing.settled), ["Set aside", "Left alone"]);
-    assert_eq!(listing.settled_header, "Settled");
+    assert_eq!(listing.settled_heading.as_ref().unwrap().title, "Settled");
     assert_eq!(
         next,
         Some(SessionTimestamp(NOW.0 + 1)),
@@ -208,11 +208,14 @@ fn the_shelf_opens_on_its_first_rows_and_shows_more_a_batch_at_a_time() {
     let mut shelf = Shelf::default();
     let read = |shelf: &Shelf| present(&desk, NOW, shelf, SETTLE_AFTER, &Narrowing::default()).0;
     let closed = read(&shelf);
-    assert_eq!(closed.settled_count, 37);
-    assert!(!closed.settled_expanded);
+    let heading = closed.settled_heading.as_ref().unwrap();
+    assert_eq!(heading.count, "37");
+    assert_eq!(heading.label, "Settled, 37");
+    assert_eq!(heading.value, "Collapsed");
+    assert!(!heading.expanded);
     assert!(closed.settled.is_empty());
     assert_eq!(closed.show_more, None);
-    shelf.state.expanded = true;
+    shelf.state.toggle();
     let opened = read(&shelf);
     assert_eq!(opened.settled.len(), 10);
     assert_eq!(opened.settled[0].title, "Settled 0");

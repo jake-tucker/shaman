@@ -76,8 +76,9 @@ pub use intervention::{
 };
 use listing::Listings;
 pub use listing::{
-    ActiveRow, CheckoutLine, FoundRow, Listing, ScopeChoice, ScopeKind, ScopeSection, SettledRow,
-    Slot, Standing, UnreachableHint, UnreachableRow, UnreachableSheet, WithheldRow,
+    ActiveRow, CheckoutLine, FoundRow, Listing, ScopeChoice, ScopeKind, ScopeSection,
+    SettledHeading, SettledRow, Slot, Standing, UnreachableHint, UnreachableRow, UnreachableSheet,
+    WithheldRow,
 };
 pub use models::{
     ModelOptionChoiceRow, ModelOptionControl, ModelOptionRow, ModelRow, ModelSection,

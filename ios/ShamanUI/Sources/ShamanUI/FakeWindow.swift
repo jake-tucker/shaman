@@ -148,7 +148,7 @@
       tellListing()
     }
 
-    public func highlightSession(_ session: String?) {
+    public func setListingOpenSession(_ session: String?) {
       shelf.withLock { $0.open = session }
       tellListing()
     }

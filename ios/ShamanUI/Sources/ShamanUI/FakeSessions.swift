@@ -95,9 +95,11 @@
           WithheldRow(
             remote: FakeCore.fingerprint(of: $0), words: "\(originNamed ? $0 : "Server") [access paused]")
         },
-        settledHeader: "Settled",
-        settledCount: UInt64(settled.count),
-        settledExpanded: shelf.expanded,
+        settledHeading: found == nil && !settled.isEmpty
+          ? SettledHeading(
+            title: "Settled", count: String(settled.count), label: "Settled, \(settled.count)",
+            value: shelf.expanded ? "Expanded" : "Collapsed", expanded: shelf.expanded)
+          : nil,
         settled: found == nil ? visible : [],
         showMore: found == nil && shelf.expanded && more > 0 ? "Show \(more) more" : nil,
         found: found,

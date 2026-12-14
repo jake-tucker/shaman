@@ -168,7 +168,7 @@ async fn settling_puts_a_row_on_the_shelf_and_unsettling_brings_it_back() {
         .listing_until(|listing| !listing.settled.is_empty())
         .await;
     assert_eq!(titles(&listing), ["Write the tests"]);
-    assert_eq!(listing.settled_header, "Settled");
+    assert_eq!(listing.settled_heading.as_ref().unwrap().title, "Settled");
     assert_eq!(listing.settled.len(), 1);
     let shelved = &listing.settled[0];
     assert_eq!(shelved.title, "Map the workspace");
@@ -179,17 +179,24 @@ async fn settling_puts_a_row_on_the_shelf_and_unsettling_brings_it_back() {
     // A new window starts collapsed. Opening the session still gives it a row.
     let phone = phone.relaunched();
     let listing = phone
-        .listing_until(|listing| listing.settled_count == 1)
+        .listing_until(|listing| {
+            listing
+                .settled_heading
+                .as_ref()
+                .is_some_and(|heading| heading.count == "1")
+        })
         .await;
-    assert!(!listing.settled_expanded);
+    assert!(!listing.settled_heading.as_ref().unwrap().expanded);
     assert!(listing.settled.is_empty());
-    phone.window.highlight_session(Some(mapped.session.clone()));
+    phone
+        .window
+        .set_listing_open_session(Some(mapped.session.clone()));
     let listing = phone
         .listing_until(|listing| !listing.settled.is_empty())
         .await;
-    assert!(!listing.settled_expanded);
+    assert!(!listing.settled_heading.as_ref().unwrap().expanded);
     assert_eq!(listing.settled[0].title, "Map the workspace");
-    phone.window.highlight_session(None);
+    phone.window.set_listing_open_session(None);
     phone
         .listing_until(|listing| listing.settled.is_empty())
         .await;

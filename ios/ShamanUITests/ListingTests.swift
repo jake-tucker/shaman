@@ -113,8 +113,9 @@ final class ListingTests: XCTestCase {
     XCTAssertEqual(header.value as? String, "Collapsed")
     XCTAssertFalse(app.buttons["listing.showMore"].exists)
     header.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.5)).tap()
-    // By its words, as at the foot of the listing on a closed Duo the capsule floats over the row, which the user found
-    // fine on the phone, and takes a tap in its middle.
+    // Scroll to the foot so the floating toolbar is clear of the button.
+    // Tap toward the leading edge, beside the capsule on a closed Duo.
+    app.collectionViews["listing.list"].swipeUp()
     let showMore = app.scrolled(to: app.buttons["listing.showMore"], at: 0.1)
     XCTAssertEqual(showMore.label, "Show 2 more")
     let hidden = row("settled", titled: "Prune the stale worktrees", in: app)
@@ -122,8 +123,8 @@ final class ListingTests: XCTestCase {
     attach("The shelf, the rest behind Show more")
 
     showMore.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.5)).tap()
+    XCTAssertTrue(showMore.waitForNonExistence(timeout: 10), "the shelf is whole")
     app.scrolled(to: hidden, at: 0.1)
-    XCTAssertFalse(app.buttons["listing.showMore"].exists, "the shelf is whole")
   }
 
   @MainActor
