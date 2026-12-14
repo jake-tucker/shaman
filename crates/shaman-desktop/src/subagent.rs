@@ -18,9 +18,10 @@ use rune::{Chord, El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 use shaman_client_model::chord::Key as ModelKey;
 use shaman_client_model::keys::{ComposerMode, FocusedSurface, KeySurface};
+use shaman_client_model::remotes::RemoteRenames;
 use shaman_client_model::status::{StatusRole, WorkStanding};
 use shaman_client_model::subagent_picker::{
-    SubagentBarStanding, SubagentPickerRow, SubagentPickerRowKind,
+    SubagentBarReading, SubagentBarStanding, SubagentPickerRow, SubagentPickerRowKind,
 };
 use shaman_client_model::subagent_place::Separator;
 use shaman_client_model::working::working_elapsed;
@@ -99,21 +100,129 @@ pub(crate) fn is_stop_key(ev: &KeyEvent) -> bool {
         && matches!(&ev.key, Key::Text(s) if s.eq_ignore_ascii_case("x"))
 }
 
-/// Tracks focus synchronization for the Subagent bar and Subagent Picker
+/// Maximum number of recently visited sessions kept in the Subagent bar cache.
+const SUBAGENT_BAR_CACHE_CAP: usize = 64;
+
+/// Per-session cache and held reading for the Subagent bar so switching between Subagents keeps
+/// the bar mounted without flashing the composer.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct SubagentBarState {
+    session: Option<SessionReference>,
+    held: Option<SubagentBarReading>,
+    cache: Vec<(SessionReference, Option<SubagentBarReading>)>,
+}
+
+impl SubagentBarState {
+    fn rename_origins(&mut self, renames: &RemoteRenames) {
+        if let Some(session) = &mut self.session {
+            renames.apply_reference(session);
+        }
+        if let Some(held) = &mut self.held
+            && let Some(parent) = &mut held.parent
+        {
+            renames.apply_reference(parent);
+        }
+        for (session, bar) in &mut self.cache {
+            renames.apply_reference(session);
+            if let Some(bar) = bar
+                && let Some(parent) = &mut bar.parent
+            {
+                renames.apply_reference(parent);
+            }
+        }
+    }
+
+    fn cached(&self, session: &SessionReference) -> Option<&Option<SubagentBarReading>> {
+        self.cache
+            .iter()
+            .rev()
+            .find(|(key, _)| key == session)
+            .map(|(_, entry)| entry)
+    }
+
+    fn cache_upsert(&mut self, session: SessionReference, entry: Option<SubagentBarReading>) {
+        if let Some(pos) = self.cache.iter().position(|(key, _)| *key == session) {
+            self.cache.remove(pos);
+        }
+        self.cache.push((session, entry));
+        if self.cache.len() > SUBAGENT_BAR_CACHE_CAP {
+            self.cache.remove(0);
+        }
+    }
+
+    fn switch_session(&mut self, session: Option<SessionReference>) {
+        self.session = session;
+        match self.session.clone() {
+            None => self.held = None,
+            Some(next) => {
+                if let Some(cached) = self.cached(&next).cloned() {
+                    self.held = cached;
+                }
+            }
+        }
+    }
+
+    fn record_live(&mut self, bar: Option<SubagentBarReading>) {
+        if let Some(route) = self.session.clone() {
+            self.cache_upsert(route, bar.clone());
+        }
+        self.held = bar;
+    }
+}
+
+/// Tracks focus synchronization and cached bar state for the Subagent bar and Subagent Picker
 /// across frames.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct SubagentFocus {
     pub(crate) picker_was_open: bool,
     pub(crate) bar_session: Option<SessionReference>,
+    pub(crate) bar: SubagentBarState,
+}
+
+impl SubagentFocus {
+    pub(crate) fn rename_origins(&mut self, renames: &RemoteRenames) {
+        if let Some(session) = &mut self.bar_session {
+            renames.apply_reference(session);
+        }
+        self.bar.rename_origins(renames);
+    }
+}
+
+/// Resolves the Subagent bar to draw for the current open route, keeping the bar mounted while
+/// switching between Subagents without flashing the composer.
+pub(crate) fn resolved_bar(window: &Window) -> Option<(SubagentBarReading, bool)> {
+    let route = window.model.open().route()?;
+    if window.model.open().opening_error().is_some()
+        || window.model.open().waiting_for_remote().is_some()
+    {
+        return None;
+    }
+    if window.model.open().snapshot().is_some() {
+        return window.model.subagent_bar().map(|bar| (bar, true));
+    }
+    if let Some(cached) = window.subagent_focus.bar.cached(route) {
+        return cached.clone().map(|bar| (bar, false));
+    }
+    let tree = window.model.subagent_tree().tree_for(route)?;
+    if tree.top_level_reference() == *route {
+        return None;
+    }
+    tree.subagent_entry(route)?;
+    window
+        .subagent_focus
+        .bar
+        .held
+        .clone()
+        .map(|bar| (bar, false))
 }
 
 /// Draws the Subagent bar in place of the composer at the foot of an open
 /// Subagent's Session.
 pub(crate) fn bar_view(window: &Window, kit: &Kit) -> El {
-    let Some(bar) = window.model.subagent_bar() else {
+    let Some((bar, is_live)) = resolved_bar(window) else {
         return el();
     };
-    let Some(open_ref) = window.model.open().reference().cloned() else {
+    let Some(open_ref) = window.model.open().route().cloned() else {
         return el();
     };
     let c = &kit.c;
@@ -236,7 +345,10 @@ pub(crate) fn bar_view(window: &Window, kit: &Kit) -> El {
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .label_with(button_label_with_key(SUBAGENTS_LABEL, down_hint))
-                .on_press(|window: &mut Window| {
+                .on_press(move |window: &mut Window| {
+                    if !is_live {
+                        return;
+                    }
                     if window.model.subagent_picker().is_open() {
                         window.close_subagent_picker();
                     } else {
@@ -255,7 +367,9 @@ pub(crate) fn bar_view(window: &Window, kit: &Kit) -> El {
                 .control_size(ControlSize::Small)
                 .disabled(bar.stop_disabled)
                 .on_press(move |window: &mut Window| {
-                    window.stop_subagent(target.clone());
+                    if is_live {
+                        window.stop_subagent(target.clone());
+                    }
                 })
                 .build(kit)
                 .key(SUBAGENT_BAR_STOP_KEY),
@@ -270,8 +384,10 @@ pub(crate) fn bar_view(window: &Window, kit: &Kit) -> El {
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Small)
                 .label_with(button_label_with_key(BACK_LABEL, esc_hint))
-                .on_press(|window: &mut Window| {
-                    window.leave_subagent();
+                .on_press(move |window: &mut Window| {
+                    if is_live {
+                        window.leave_subagent();
+                    }
                 })
                 .build(kit)
                 .key(SUBAGENT_BAR_BACK_KEY),
@@ -632,10 +748,22 @@ pub(crate) fn poll(window: &mut Window, tx: &mut Tx) -> bool {
         }
     }
 
-    let bar_session =
-        (attached && !overlay_open && !picker_open && window.model.subagent_bar().is_some())
-            .then(|| window.model.open().reference().cloned())
-            .flatten();
+    let open_route = window.model.open().route().cloned();
+    if open_route != window.subagent_focus.bar.session {
+        window.subagent_focus.bar.switch_session(open_route);
+    }
+    if window.model.open().opening_error().is_some()
+        || window.model.open().waiting_for_remote().is_some()
+    {
+        window.subagent_focus.bar.held = None;
+    } else if window.model.open().snapshot().is_some() {
+        let live_bar = window.model.subagent_bar();
+        window.subagent_focus.bar.record_live(live_bar);
+    }
+
+    let bar_session = (attached && !overlay_open && !picker_open && resolved_bar(window).is_some())
+        .then(|| window.model.open().route().cloned())
+        .flatten();
     if bar_session != window.subagent_focus.bar_session {
         let was_subagent = window.subagent_focus.bar_session.is_some();
         window.subagent_focus.bar_session = bar_session.clone();

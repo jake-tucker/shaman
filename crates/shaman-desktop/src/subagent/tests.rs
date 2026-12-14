@@ -1278,3 +1278,90 @@ fn removing_remote_outlook_while_aside_focused_clears_aside_focus_on_local_landi
         "composer gains focus on Local Landing after Remote Outlook removal"
     );
 }
+
+#[test]
+fn switching_between_subagents_keeps_subagent_bar_mounted_without_flashing_composer() {
+    let f = nested_tree_fixture();
+    let mut rt = opened().rt;
+    let mut replies = running(&mut rt);
+    rt.update({
+        let top_ref = f.top_ref.clone();
+        move |w, _| w.open_session(top_ref)
+    });
+    hand_attached(
+        &mut rt,
+        f.top_ref.clone(),
+        fixtures::snapshot(&f.top, "Build desktop subagents"),
+    );
+    hand(
+        &mut rt,
+        RuntimeEvent::SubagentTree {
+            through: f.top_ref.clone(),
+            event: SubagentTreeEvent::Snapshot(f.tree.clone()),
+        },
+    );
+    rt.frame(0.0);
+    let _ = asked(&mut replies);
+
+    // 1. Open and hydrate Scout.
+    rt.update({
+        let scout_ref = f.scout_ref.clone();
+        move |w, _| w.open_tree_entry(scout_ref)
+    });
+    hand_attached(
+        &mut rt,
+        f.scout_ref.clone(),
+        fixtures::snapshot(&f.scout, "Inspect the Aside tree"),
+    );
+    assert!(find(&rt, SUBAGENT_BAR_KEY).is_some());
+    assert!(find(&rt, "composer").is_none());
+    assert_eq!(text_of(&rt, SUBAGENT_BAR_NAME_KEY), "Scout");
+
+    // 2. Switch to unvisited Tracer — before SessionAttached arrives, Subagent bar stays mounted (no composer flash).
+    rt.update({
+        let tracer_ref = f.tracer_ref.clone();
+        move |w, _| w.open_tree_entry(tracer_ref)
+    });
+    rt.frame(0.0);
+    assert!(
+        find(&rt, SUBAGENT_BAR_KEY).is_some(),
+        "subagent bar must stay mounted while switching to another subagent"
+    );
+    assert!(
+        find(&rt, "composer").is_none(),
+        "composer must not flash when switching between subagents"
+    );
+
+    // 3. Hydrate Tracer, then switch back to visited Scout — Scout's cached bar appears on frame 0.
+    hand_attached(
+        &mut rt,
+        f.tracer_ref.clone(),
+        fixtures::snapshot(&f.tracer, "Trace subagent focus transitions"),
+    );
+    assert_eq!(text_of(&rt, SUBAGENT_BAR_NAME_KEY), "Tracer");
+
+    rt.update({
+        let scout_ref = f.scout_ref.clone();
+        move |w, _| w.open_tree_entry(scout_ref)
+    });
+    rt.frame(0.0);
+    assert!(find(&rt, SUBAGENT_BAR_KEY).is_some());
+    assert!(find(&rt, "composer").is_none());
+    assert_eq!(
+        text_of(&rt, SUBAGENT_BAR_NAME_KEY),
+        "Scout",
+        "returning to a visited subagent restores its cached bar name on frame 0"
+    );
+
+    // 4. Switching to the top-level session shows the composer immediately (not the subagent bar).
+    rt.update({
+        let top_ref = f.top_ref.clone();
+        move |w, _| w.open_tree_entry(top_ref)
+    });
+    rt.frame(0.0);
+    assert!(
+        find(&rt, "composer").is_some(),
+        "switching to a top-level session shows the composer immediately"
+    );
+    assert!(find(&rt, SUBAGENT_BAR_KEY).is_none());
+}

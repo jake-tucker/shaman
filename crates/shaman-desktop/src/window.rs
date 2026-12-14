@@ -184,6 +184,8 @@ pub(crate) struct Window {
     pub(crate) aside_focused: bool,
     /// What the window holds of its Aside's live-duration ticking beside the model.
     pub(crate) aside_state: aside::AsideState,
+    /// Per-session cache and held snapshot for the band's header and trailing pills.
+    pub(crate) band_state: band::BandState,
     /// Focus tracking for the Subagent Picker and Subagent bar.
     pub(crate) subagent_focus: crate::subagent::SubagentFocus,
     /// What the window holds of an in-flight Restart: the confirmation dialog, the immediate "Restarting Shaman…"
@@ -313,6 +315,7 @@ impl Window {
             server_log: None,
             aside_focused: false,
             aside_state: aside::AsideState::default(),
+            band_state: band::BandState::default(),
             subagent_focus: crate::subagent::SubagentFocus::default(),
             restart: restart::RestartState::default(),
             update: crate::update::UpdateView::default(),
@@ -545,6 +548,7 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     let lapsed = crate::composer::poll(window, clock, tx);
     let approval = crate::approval::poll(window, clock, tx);
     let ticked = sessions::poll(window, clock, tx);
+    band::poll(window);
     let aside_tick = aside::poll(window, clock, tx);
     let subagent = crate::subagent::poll(window, tx);
     let whole = whole_window::poll(window, clock, tx);

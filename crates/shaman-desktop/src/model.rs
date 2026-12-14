@@ -1055,7 +1055,9 @@ impl Window {
             }
             self.diffs.rename_origins(&renames);
             self.dialogs.rename_origins(&renames);
-            self.aside_state.context.rename_origins(&renames);
+            self.aside_state.rename_origins(&renames);
+            self.band_state.rename_origins(&renames);
+            self.subagent_focus.rename_origins(&renames);
             self.skill_catalog.rename_origins(&renames);
             self.composer_attachments.rename_origins(&renames);
             self.pictures.rename_origins(&renames);

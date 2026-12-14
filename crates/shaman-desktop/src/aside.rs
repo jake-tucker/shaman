@@ -27,6 +27,7 @@ use shaman_client_model::header::INITIALISING_TITLE;
 use shaman_client_model::keys::{FocusedSurface, KeySurface};
 use shaman_client_model::model_picker::ModelPicker;
 use shaman_client_model::pairings::Reach;
+use shaman_client_model::remotes::RemoteRenames;
 use shaman_client_model::sidebar::words::working_duration;
 use shaman_client_model::status::{StatusRole, WorkStanding};
 use shaman_client_model::subagent_picker::AsideItemKey;
@@ -174,17 +175,82 @@ impl SectionKind {
     }
 }
 
+/// Maximum number of recently visited sessions kept in the Aside Changes cache.
+const CHANGES_CACHE_CAP: usize = 64;
+
+/// Per-session cache and held Changes list so switching sessions keeps the Changes section
+/// mounted without collapsing to blank during the in-flight attach gap.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AsideChangesState {
+    session: Option<SessionReference>,
+    held: Option<Vec<ChangedFile>>,
+    cache: Vec<(SessionReference, Vec<ChangedFile>)>,
+}
+
+impl AsideChangesState {
+    pub(crate) fn rename_origins(&mut self, renames: &RemoteRenames) {
+        if let Some(session) = &mut self.session {
+            renames.apply_reference(session);
+        }
+        for (session, _) in &mut self.cache {
+            renames.apply_reference(session);
+        }
+    }
+
+    fn cached(&self, session: &SessionReference) -> Option<&Vec<ChangedFile>> {
+        self.cache
+            .iter()
+            .rev()
+            .find(|(key, _)| key == session)
+            .map(|(_, entries)| entries)
+    }
+
+    fn cache_upsert(&mut self, session: SessionReference, entries: Vec<ChangedFile>) {
+        if let Some(pos) = self.cache.iter().position(|(key, _)| *key == session) {
+            self.cache.remove(pos);
+        }
+        self.cache.push((session, entries));
+        if self.cache.len() > CHANGES_CACHE_CAP {
+            self.cache.remove(0);
+        }
+    }
+
+    fn switch_session(&mut self, session: Option<SessionReference>) {
+        self.session = session;
+        match self.session.clone() {
+            None => self.held = None,
+            Some(next) => {
+                if let Some(cached) = self.cached(&next).cloned() {
+                    self.held = Some(cached);
+                }
+            }
+        }
+    }
+
+    fn record_live(&mut self, entries: Vec<ChangedFile>) {
+        if let Some(route) = self.session.clone() {
+            self.cache_upsert(route, entries.clone());
+        }
+        self.held = Some(entries);
+    }
+}
+
 /// What the window holds for the Aside's live duration ticks, measured Section
-/// heights, and Context & Cost disclosure state.
+/// heights, Changes cache, and Context & Cost disclosure state.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AsideState {
     pub(crate) ticked_at: Option<f64>,
     pub(crate) shows_live_work: Cell<bool>,
     pub(crate) layout: AsideLayout,
+    pub(crate) changes: AsideChangesState,
     pub(crate) context: context::AsideContextState,
 }
 
 impl AsideState {
+    pub(crate) fn rename_origins(&mut self, renames: &RemoteRenames) {
+        self.changes.rename_origins(renames);
+        self.context.rename_origins(renames);
+    }
     fn note(slot: &mut f32, value: f32) {
         if (*slot - value).abs() > 0.5 {
             *slot = value;
@@ -378,18 +444,42 @@ pub(crate) fn view(window: &Window, kit: &Kit) -> El {
     container
 }
 
+/// Resolves the Changes entries to draw for the current open route:
+/// - Live entries when hydrated (`ChangesReading::Ready`).
+/// - Per-session cached entries or held entries from the previous session while switching routes.
+/// - `None` (blank body, no count) when opening a first session from the Landing or when blocked.
+fn resolved_changes(window: &Window) -> Option<(Vec<ChangedFile>, bool)> {
+    match window.model.changed_files() {
+        ChangesReading::Ready(entries) => Some((entries, true)),
+        ChangesReading::AwaitingTranscript => {
+            let route = window.model.open().route()?;
+            if window.model.open().opening_error().is_some()
+                || window.model.open().waiting_for_remote().is_some()
+            {
+                return None;
+            }
+            if let Some(cached) = window.aside_state.changes.cached(route) {
+                return Some((cached.clone(), false));
+            }
+            window
+                .aside_state
+                .changes
+                .held
+                .clone()
+                .map(|entries| (entries, false))
+        }
+    }
+}
+
 /// Draws the Changes Section for the open Session: the files its own made File
 /// Changes touched, most recently changed first.
 fn changes_section(window: &Window, name: &'static str, cap: Option<f32>, kit: &Kit) -> El {
-    let reading = window.model.changed_files();
-    match reading {
-        ChangesReading::AwaitingTranscript => {
-            section_shell(SectionKind::Changes, name, None, 0, el(), cap, kit)
-        }
-        ChangesReading::Ready(entries) if entries.is_empty() => {
+    match resolved_changes(window) {
+        None => section_shell(SectionKind::Changes, name, None, 0, el(), cap, kit),
+        Some((entries, _)) if entries.is_empty() => {
             empty_section(SectionKind::Changes, name, cap, kit)
         }
-        ChangesReading::Ready(entries) => {
+        Some((entries, is_live)) => {
             let focused_key = window
                 .aside_focused
                 .then(|| window.model.aside_focus().focused())
@@ -398,7 +488,7 @@ fn changes_section(window: &Window, name: &'static str, cap: Option<f32>, kit: &
             for entry in &entries {
                 let is_focused =
                     focused_key == Some(&AsideItemKey::ChangedFile(entry.path.clone()));
-                list = list.child(changed_file_row(entry, is_focused, kit));
+                list = list.child(changed_file_row(entry, is_focused, is_live, kit));
             }
             section_shell(
                 SectionKind::Changes,
@@ -417,7 +507,7 @@ fn changes_section(window: &Window, name: &'static str, cap: Option<f32>, kit: &
 /// - Line 1: file-change icon, file name, optional added/deleted badge, summed `+added -removed`.
 /// - Line 2: dimmed directory indented beneath the file name (kept at one-line height when empty
 ///   at the Workspace's root so every entry has the same height).
-fn changed_file_row(entry: &ChangedFile, is_focused: bool, kit: &Kit) -> El {
+fn changed_file_row(entry: &ChangedFile, is_focused: bool, is_live: bool, kit: &Kit) -> El {
     let c = &kit.c;
     let key = change_entry_key(&entry.path);
     let icon_color = match entry.mark {
@@ -492,6 +582,9 @@ fn changed_file_row(entry: &ChangedFile, is_focused: bool, kit: &Kit) -> El {
     let copy_path = entry.path.to_string_lossy().into_owned();
     let latest_activity = entry.latest_activity_id();
     let on_secondary = move |_window: &mut Window, press: PointerPress, tx: &mut Tx| {
+        if !is_live {
+            return;
+        }
         let copy_path = copy_path.clone();
         let menu = PopupMenu::new()
             .item(PopupItem::new(COPY_PATH.0, COPY_PATH.1))
@@ -519,7 +612,11 @@ fn changed_file_row(entry: &ChangedFile, is_focused: bool, kit: &Kit) -> El {
             .label(entry.spoken())
             .focus_selected(is_focused)
             .preserve_focus_on_press(true)
-            .on_press(move |window: &mut Window| window.open_file_diff_sheet(open_path.clone()))
+            .on_press(move |window: &mut Window| {
+                if is_live {
+                    window.open_file_diff_sheet(open_path.clone());
+                }
+            })
             .on_secondary_press(on_secondary)
     } else {
         inner
@@ -1423,6 +1520,19 @@ pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
         }
     }
     if attached {
+        let open_route = window.model.open().route().cloned();
+        if open_route != window.aside_state.changes.session {
+            window.aside_state.changes.switch_session(open_route);
+        }
+        if window.model.open().opening_error().is_some()
+            || window.model.open().waiting_for_remote().is_some()
+        {
+            window.aside_state.changes.held = None;
+        } else if let ChangesReading::Ready(entries) = window.model.changed_files()
+            && window.model.open().snapshot().is_some()
+        {
+            window.aside_state.changes.record_live(entries);
+        }
         changed |= context::poll_cache_tick(window, tx);
     }
     if !attached || !window.aside_state.shows_live_work.get() {

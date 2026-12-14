@@ -1382,3 +1382,97 @@ fn a_paired_remotes_acp_provider_is_drawn_by_the_plug_in_the_aside() {
         "the Remote's catalog names it"
     );
 }
+
+#[test]
+fn switching_sessions_keeps_aside_changes_mounted_and_restores_visited_sessions() {
+    let Opened { mut rt, .. } = opened();
+    let mut replies = running(&mut rt);
+    land(&mut rt, settings_as(|_| ()));
+    let _ = asked(&mut replies);
+
+    // 1. Hydrate Session A with one changed file.
+    let session_a = fixtures::session();
+    let ref_a = SessionReference::new(Outlook::Local, session_a.id);
+    let mut snap_a = fixtures::snapshot(&session_a, "Session A");
+    let turn_a = fixtures::turn(shaman_protocol::TurnStatus::Completed);
+    let turn_a_id = turn_a.id;
+    snap_a.turns.push(turn_a);
+    let _ = fixtures::act(&mut snap_a, fixtures::edit(turn_a_id, "src/lib.rs"));
+
+    rt.update({
+        let ref_a = ref_a.clone();
+        move |w, _| w.open_session(ref_a)
+    });
+    hand(
+        &mut rt,
+        RuntimeEvent::SessionAttached {
+            reference: ref_a.clone(),
+            snapshot: Box::new(snap_a),
+        },
+    );
+    settle(&mut rt);
+
+    let lib_path = fixtures::workspace().join("src/lib.rs");
+    let app_path = fixtures::workspace().join("src/app.rs");
+
+    assert_eq!(text_of(&rt, "aside-changes-count"), "1");
+    assert!(find(&rt, &change_entry_key(&lib_path)).is_some());
+
+    // 2. Switch to an unvisited Session B — before SessionAttached arrives, Changes stays mounted.
+    let session_b = fixtures::session();
+    let ref_b = SessionReference::new(Outlook::Local, session_b.id);
+    rt.update({
+        let ref_b = ref_b.clone();
+        move |w, _| w.open_session(ref_b)
+    });
+    rt.frame(0.0);
+
+    assert_eq!(
+        text_of(&rt, "aside-changes-count"),
+        "1",
+        "changes count must not disappear while switching to an unvisited session"
+    );
+    assert!(
+        find(&rt, &change_entry_key(&lib_path)).is_some(),
+        "changes list stays mounted while loading an unvisited session"
+    );
+
+    // 3. Hydrate Session B with two changed files.
+    let mut snap_b = fixtures::snapshot(&session_b, "Session B");
+    let turn_b = fixtures::turn(shaman_protocol::TurnStatus::Completed);
+    let turn_b_id = turn_b.id;
+    snap_b.turns.push(turn_b);
+    let _ = fixtures::act(&mut snap_b, fixtures::edit(turn_b_id, "src/main.rs"));
+    let _ = fixtures::act(&mut snap_b, fixtures::edit(turn_b_id, "src/app.rs"));
+    hand(
+        &mut rt,
+        RuntimeEvent::SessionAttached {
+            reference: ref_b,
+            snapshot: Box::new(snap_b),
+        },
+    );
+    settle(&mut rt);
+
+    assert_eq!(text_of(&rt, "aside-changes-count"), "2");
+    assert!(find(&rt, &change_entry_key(&app_path)).is_some());
+
+    // 4. Switch back to visited Session A — its cached Changes list appears on frame 0.
+    rt.update({
+        let ref_a = ref_a.clone();
+        move |w, _| w.open_session(ref_a)
+    });
+    rt.frame(0.0);
+
+    assert_eq!(
+        text_of(&rt, "aside-changes-count"),
+        "1",
+        "returning to a visited session restores its cached changes count on frame 0"
+    );
+    assert!(find(&rt, &change_entry_key(&lib_path)).is_some());
+
+    // 5. Leaving to Landing clears held changes state.
+    rt.update(|w, _| w.leave_session());
+    rt.frame(0.0);
+    assert_eq!(text_of(&rt, "aside-changes-count"), "0");
+    assert_eq!(text_of(&rt, "aside-changes-none"), NONE_YET);
+}

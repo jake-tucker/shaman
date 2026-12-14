@@ -16,10 +16,13 @@ use rune::{El, Tx, el, row, text};
 use rune_kit::shell::{self, Toolbar};
 use rune_kit::{IconButton, IconButtonVariant, Kit, Loader};
 use shaman_client_model::checkouts_and_paths::{CheckoutStateForm, CheckoutStateLabel};
+use shaman_client_model::client::{GitPill, LinksPill};
 use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::header::{INITIALISING_TITLE, SessionHeader};
+use shaman_client_model::remotes::RemoteRenames;
 use shaman_client_model::subagent_tree::TrailCrumb;
 use shaman_client_model::working::WorkingState;
+use shaman_protocol::SessionReference;
 
 use crate::icons;
 use crate::platform::Controls;
@@ -59,6 +62,204 @@ pub(crate) const BAND_TRAIL_KEY: &str = "band-trail";
 /// The key of ancestor `index` (0 = top-level Session) in the Subagent trail.
 pub(crate) fn trail_crumb_key(index: usize) -> String {
     format!("band-trail-{index}")
+}
+
+/// Maximum number of recently visited sessions kept in the per-window band cache.
+const BAND_CACHE_CAP: usize = 64;
+
+/// Owned checkout reading rendered in the band header.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct OwnedCheckout {
+    pub(crate) glyph: Option<char>,
+    pub(crate) text: String,
+}
+
+/// Owned snapshot of [`SessionHeader`] so the band can stay mounted across in-flight session
+/// switches and restore visited sessions on frame 0.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct OwnedSessionHeader {
+    pub(crate) icon: Option<char>,
+    pub(crate) title: String,
+    pub(crate) title_pending: bool,
+    pub(crate) remote: Option<String>,
+    pub(crate) workspace_icon: char,
+    pub(crate) workspace_name: String,
+    pub(crate) checkout: Option<OwnedCheckout>,
+}
+
+impl From<&SessionHeader<'_>> for OwnedSessionHeader {
+    fn from(header: &SessionHeader<'_>) -> Self {
+        Self {
+            icon: header.icon,
+            title: header.title.clone(),
+            title_pending: header.title_pending,
+            remote: header.remote.clone(),
+            workspace_icon: header.workspace_icon,
+            workspace_name: header.workspace_name.clone(),
+            checkout: header.checkout.map(|reading| OwnedCheckout {
+                glyph: reading.glyph(),
+                text: CheckoutStateLabel::spell(reading, CheckoutStateForm::Standing).text(),
+            }),
+        }
+    }
+}
+
+/// Complete leading and trailing band readings for an open Session or Subagent.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct CachedBand {
+    pub(crate) header: OwnedSessionHeader,
+    pub(crate) is_subagent: bool,
+    pub(crate) trail: Vec<TrailCrumb>,
+    pub(crate) from_peer: Option<String>,
+    pub(crate) subagent_name: Option<String>,
+    pub(crate) links: Option<LinksPill>,
+    pub(crate) git: Option<GitPill>,
+}
+
+impl CachedBand {
+    fn capture(window: &Window, header: &SessionHeader<'_>) -> Self {
+        let is_subagent = window.model.is_subagent_session();
+        Self {
+            header: OwnedSessionHeader::from(header),
+            is_subagent,
+            trail: if is_subagent {
+                window.model.band_trail()
+            } else {
+                Vec::new()
+            },
+            from_peer: is_subagent
+                .then(|| window.model.subagent_from_peer().map(str::to_owned))
+                .flatten(),
+            subagent_name: is_subagent
+                .then(|| window.model.subagent_bar().map(|bar| bar.name))
+                .flatten(),
+            links: window.model.links_pill(),
+            git: window.model.git_pill(),
+        }
+    }
+}
+
+/// Resolved band state for the current frame.
+pub(crate) struct ResolvedBand {
+    pub(crate) band: CachedBand,
+    pub(crate) is_live: bool,
+}
+
+/// Per-window band cache: holds the previous session's header and trailing pills across an
+/// in-flight switch to an unvisited session, and restores visited sessions on frame 0.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BandState {
+    session: Option<SessionReference>,
+    held: Option<CachedBand>,
+    cache: Vec<(SessionReference, CachedBand)>,
+}
+
+impl BandState {
+    pub(crate) fn rename_origins(&mut self, renames: &RemoteRenames) {
+        if let Some(session) = &mut self.session {
+            renames.apply_reference(session);
+        }
+        for (session, band) in &mut self.cache {
+            renames.apply_reference(session);
+            for crumb in &mut band.trail {
+                renames.apply_reference(&mut crumb.reference);
+            }
+        }
+        if let Some(held) = &mut self.held {
+            for crumb in &mut held.trail {
+                renames.apply_reference(&mut crumb.reference);
+            }
+        }
+    }
+
+    fn cached(&self, session: &SessionReference) -> Option<&CachedBand> {
+        self.cache
+            .iter()
+            .rev()
+            .find(|(key, _)| key == session)
+            .map(|(_, entry)| entry)
+    }
+
+    fn cache_upsert(&mut self, session: SessionReference, entry: CachedBand) {
+        if let Some(pos) = self.cache.iter().position(|(key, _)| *key == session) {
+            self.cache.remove(pos);
+        }
+        self.cache.push((session, entry));
+        if self.cache.len() > BAND_CACHE_CAP {
+            self.cache.remove(0);
+        }
+    }
+
+    fn switch_session(&mut self, session: Option<SessionReference>) {
+        self.session = session;
+        match self.session.clone() {
+            None => self.held = None,
+            Some(next) => {
+                if let Some(cached) = self.cached(&next).cloned() {
+                    self.held = Some(cached);
+                }
+            }
+        }
+    }
+
+    fn record_live(&mut self, band: CachedBand) {
+        if let Some(route) = self.session.clone() {
+            self.cache_upsert(route, band.clone());
+        }
+        self.held = Some(band);
+    }
+}
+
+fn band_blocked(window: &Window) -> bool {
+    let open = window.model.open();
+    open.opening_error().is_some() || open.waiting_for_remote().is_some()
+}
+
+/// Polled on every frame: keeps the band's per-session cache and held snapshot aligned with
+/// the open route.
+pub(crate) fn poll(window: &mut Window) {
+    let open_route = window.model.open().route().cloned();
+    if open_route != window.band_state.session {
+        window.band_state.switch_session(open_route);
+    }
+    if band_blocked(window) {
+        window.band_state.held = None;
+        return;
+    }
+    if let Some(header) = window.model.session_header() {
+        let live = CachedBand::capture(window, &header);
+        window.band_state.record_live(live);
+    }
+}
+
+/// Resolves the open Session's band header and trailing pills:
+/// - Live snapshot readings when hydrated and healthy.
+/// - Per-session cached readings when switching back to a visited session or subagent.
+/// - Held readings from the previous session while an unvisited session's snapshot is in flight.
+/// - `None` on the Landing, on opening error / waiting for an unreachable remote, or on the first
+///   session opened from the Landing before its snapshot arrives.
+pub(crate) fn resolved(window: &Window) -> Option<ResolvedBand> {
+    let route = window.model.open().route()?;
+    if band_blocked(window) {
+        return None;
+    }
+    if let Some(header) = window.model.session_header() {
+        return Some(ResolvedBand {
+            band: CachedBand::capture(window, &header),
+            is_live: true,
+        });
+    }
+    if let Some(cached) = window.band_state.cached(route) {
+        return Some(ResolvedBand {
+            band: cached.clone(),
+            is_live: false,
+        });
+    }
+    let held = window.band_state.held.as_ref()?;
+    Some(ResolvedBand {
+        band: held.clone(),
+        is_live: false,
+    })
 }
 
 /// The band above the main view and the Aside: the open Session's header, then the Command Palette button and the
@@ -159,7 +360,8 @@ fn header(window: &Window, fit: Fit, kit: &Kit) -> El {
         if let Some(claimed) = crate::landing::claimed(window) {
             let mut header = window.model.header_of(window.model.outlook(), &claimed);
             header.checkout = None;
-            let line = session(window, line, &header, fit, kit, false);
+            let owned = OwnedSessionHeader::from(&header);
+            let line = session(window, line, &owned, fit, kit, false);
             let making = window
                 .model
                 .working_indicator()
@@ -209,15 +411,22 @@ fn header(window: &Window, fit: Fit, kit: &Kit) -> El {
     }
     // On its way, or failed to open, as the main view beneath says: the band names it at once by the Title its listing
     // gives it, and nothing it cannot read yet.
-    match window.model.session_header() {
-        Some(header) if open.opening_error().is_none() => {
-            if window.model.is_subagent_session() {
-                subagent_trail(window, line, &header, fit, kit)
+    match resolved(window) {
+        Some(resolved) => {
+            if resolved.band.is_subagent {
+                subagent_trail(window, line, &resolved.band, fit, kit)
             } else {
-                session(window, line, &header, fit, kit, true)
+                session(
+                    window,
+                    line,
+                    &resolved.band.header,
+                    fit,
+                    kit,
+                    resolved.is_live,
+                )
             }
         }
-        _ => {
+        None => {
             let mut line = if window.model.listed_title_pending() {
                 line.child(initialising_title(kit))
             } else if let Some(listed) = window.model.listed_title() {
@@ -270,15 +479,10 @@ fn unreachable_badge(kit: &Kit) -> El {
 /// them. A peer-owned Subagent opened apart from its parent's tree has no
 /// trail this Client reaches: a crumb saying whose it is, which opens nothing,
 /// stands in its place.
-fn subagent_trail(
-    window: &Window,
-    line: El,
-    header: &SessionHeader<'_>,
-    fit: Fit,
-    kit: &Kit,
-) -> El {
+fn subagent_trail(window: &Window, line: El, band: &CachedBand, fit: Fit, kit: &Kit) -> El {
     let c = &kit.c;
-    let crumbs: Vec<TrailCrumb> = window.model.band_trail();
+    let header = &band.header;
+    let crumbs = &band.trail;
     let mut trail = row()
         .key(BAND_TRAIL_KEY)
         .gap(6.0)
@@ -286,7 +490,7 @@ fn subagent_trail(
         .min_w(0.0)
         .shrink();
     if crumbs.is_empty()
-        && let Some(peer) = window.model.subagent_from_peer()
+        && let Some(peer) = &band.from_peer
     {
         trail = trail.child(
             text(format!("{FROM} {peer}"))
@@ -303,8 +507,8 @@ fn subagent_trail(
                 .a11y_hidden(),
         );
     }
-    for (index, crumb) in crumbs.into_iter().enumerate() {
-        let target = crumb.reference;
+    for (index, crumb) in crumbs.iter().enumerate() {
+        let target = crumb.reference.clone();
         let label = format!("Back to {}", crumb.title);
         let btn = kit
             .interactive(
@@ -314,7 +518,7 @@ fn subagent_trail(
                     .radius(kit.radius.sm)
                     .center_y()
                     .child(
-                        text(crumb.title)
+                        text(crumb.title.clone())
                             .font(kit.ty.body)
                             .color(c.text_muted)
                             .truncate()
@@ -339,10 +543,8 @@ fn subagent_trail(
     let own_title = if !header.title.is_empty() {
         header.title.clone()
     } else {
-        window
-            .model
-            .subagent_bar()
-            .map(|bar| bar.name)
+        band.subagent_name
+            .clone()
             .unwrap_or_else(|| "Subagent".to_owned())
     };
     trail = trail.child(title(own_title, fit, kit));
@@ -383,7 +585,12 @@ const GLYPH: f32 = 13.0;
 
 /// The least the header of an open Session is told by in, saying what `fit` has room for: its Title and its branch cut
 /// as far as either ever is.
-pub(crate) fn least_width(window: &Window, header: &SessionHeader<'_>, fit: Fit, kit: &Kit) -> f32 {
+pub(crate) fn least_width(
+    window: &Window,
+    header: &OwnedSessionHeader,
+    fit: Fit,
+    kit: &Kit,
+) -> f32 {
     let small = kit.ty.small;
     let mut held = Vec::new();
     if let Some(icon) = header.icon.filter(|_| fit.icon) {
@@ -413,12 +620,11 @@ pub(crate) fn least_width(window: &Window, header: &SessionHeader<'_>, fit: Fit,
     if !place.is_empty() {
         held.push(PLACE_INDENT + parted(&place, PLACE_GAP));
     }
-    if let Some(reading) = header.checkout {
-        let branch = CheckoutStateLabel::spell(reading, CheckoutStateForm::Standing).text();
+    if let Some(reading) = &header.checkout {
         let glyph = reading
-            .glyph()
+            .glyph
             .map_or(0.0, |glyph| icons::width(glyph, GLYPH) + CHECKOUT_GAP);
-        held.push(glyph + least_branch(&branch, small));
+        held.push(glyph + least_branch(&reading.text, small));
     }
     parted(&held, HEADER_GAP)
 }
@@ -460,7 +666,7 @@ fn initialising_title(kit: &Kit) -> El {
 fn session(
     window: &Window,
     mut line: El,
-    header: &SessionHeader<'_>,
+    header: &OwnedSessionHeader,
     fit: Fit,
     kit: &Kit,
     interactive: bool,
@@ -548,7 +754,7 @@ fn session(
 /// Where the open Session works, as its header names it: its Workspace beside its Icon, preceded by its Remote beside
 /// the Icon the user chose for it, and `unreachable` after the Remote while it does not answer.
 /// Short of room for its Workspace, its Remote alone is said.
-fn place(window: &Window, header: &SessionHeader<'_>, fit: Fit, kit: &Kit) -> Option<El> {
+fn place(window: &Window, header: &OwnedSessionHeader, fit: Fit, kit: &Kit) -> Option<El> {
     if !fit.workspace && header.remote.is_none() {
         return None;
     }
@@ -606,21 +812,20 @@ fn place(window: &Window, header: &SessionHeader<'_>, fit: Fit, kit: &Kit) -> Op
 }
 
 /// The branch the open Session's Worktree stands on, led by its glyph, where the model's reading names one.
-fn checkout(header: &SessionHeader<'_>, kit: &Kit) -> Option<El> {
-    let reading = header.checkout?;
-    let label = CheckoutStateLabel::spell(reading, CheckoutStateForm::Standing);
+fn checkout(header: &OwnedSessionHeader, kit: &Kit) -> Option<El> {
+    let reading = header.checkout.as_ref()?;
     let mut line = row()
         .key("band-checkout")
         .gap(CHECKOUT_GAP)
         .center_y()
         .min_w(0.0)
         .shrink();
-    if let Some(glyph) = reading.glyph() {
+    if let Some(glyph) = reading.glyph {
         line = line.child(icons::glyph(glyph, GLYPH, kit.c.icon_muted));
     }
     Some(
         line.child(
-            text(label.text())
+            text(reading.text.clone())
                 .key("band-checkout-state")
                 .font(kit.ty.small)
                 .color(kit.c.text_muted)
@@ -810,5 +1015,163 @@ mod tests {
             text_of(&rt, &format!("{}-title", crate::aside::OWN_ENTRY)),
             raw_prompt
         );
+    }
+
+    #[test]
+    fn switching_between_sessions_and_subagents_keeps_band_header_and_pills_mounted() {
+        use shaman_client_model::events::SubagentTreeEvent;
+        use shaman_client_runtime::RuntimeEvent;
+        use shaman_protocol::{
+            ActivityStatus, Outlook, SessionReference, SubagentTreeRevision, SubagentTreeSnapshot,
+        };
+
+        let mut rt = Opening::new().open().rt;
+        let mut replies = crate::testing::running(&mut rt);
+        crate::testing::land(
+            &mut rt,
+            crate::testing::settings(shaman_protocol::AppearanceMode::System),
+        );
+        let _ = crate::testing::asked(&mut replies);
+
+        // 1. Hydrate top-level Session A with icon, checkout branch, and git pill.
+        let mut session_a = crate::fixtures::session();
+        let assoc_a = crate::fixtures::worktree(
+            crate::fixtures::workspace(),
+            shaman_protocol::CheckoutKind::Main,
+        );
+        session_a.checkout = Some(assoc_a.clone());
+        let ref_a = SessionReference::new(Outlook::Local, session_a.id);
+        let mut snap_a = crate::fixtures::snapshot(&session_a, "Parent session");
+        snap_a.icon = Some(ICON.to_owned());
+
+        rt.update({
+            let ref_a = ref_a.clone();
+            move |w, _| {
+                crate::fixtures::reads_branch(w, &Outlook::Local, &assoc_a, "main");
+                w.open_session(ref_a);
+            }
+        });
+        crate::testing::hand(
+            &mut rt,
+            RuntimeEvent::SessionAttached {
+                reference: ref_a.clone(),
+                snapshot: Box::new(snap_a.clone()),
+            },
+        );
+        rt.settle_all();
+        rt.frame(0.0);
+        rt.frame(0.25);
+
+        assert_eq!(text_of(&rt, "band-title"), "Parent session");
+        assert!(find(&rt, "band-icon").is_some());
+        assert_eq!(text_of(&rt, "band-workspace"), "work");
+        assert_eq!(text_of(&rt, "band-checkout-state"), "main");
+        assert!(find(&rt, crate::pr::band::GIT_KEY).is_some());
+
+        // 2. Switch to an unvisited Subagent B — before SessionAttached arrives, the band stays mounted.
+        let sub_b =
+            crate::fixtures::subagent_session(session_a.id, "claude", Some("claude-sonnet-4-6"));
+        let ref_b = SessionReference::new(Outlook::Local, sub_b.id);
+        let tree = SubagentTreeSnapshot {
+            revision: SubagentTreeRevision::INITIAL,
+            top_level: crate::fixtures::tree_top_level(
+                &session_a,
+                "Parent session",
+                Some("claude"),
+                Some(ActivityStatus::Completed),
+            ),
+            subagents: vec![crate::fixtures::tree_entry(
+                sub_b.id,
+                session_a.id,
+                0,
+                "Researcher",
+                "Explore header flicker",
+                ActivityStatus::Completed,
+                Some("claude-sonnet-4-6"),
+            )],
+        };
+        crate::testing::hand(
+            &mut rt,
+            RuntimeEvent::SubagentTree {
+                through: ref_a.clone(),
+                event: SubagentTreeEvent::Snapshot(tree),
+            },
+        );
+
+        rt.update({
+            let ref_b = ref_b.clone();
+            move |w, _| w.open_session(ref_b)
+        });
+        rt.frame(0.0);
+
+        assert!(
+            find(&rt, "band-title").is_some(),
+            "leading header must not go blank while switching to an unvisited subagent"
+        );
+        assert!(
+            find(&rt, "band-workspace").is_some(),
+            "workspace stays mounted while loading"
+        );
+        assert!(
+            find(&rt, "band-checkout-state").is_some(),
+            "checkout state stays mounted while loading"
+        );
+        assert!(
+            find(&rt, crate::pr::band::GIT_KEY).is_some(),
+            "git pill stays mounted while loading"
+        );
+
+        // 3. Hydrate Subagent B.
+        let snap_b = crate::fixtures::snapshot(&sub_b, "Explore header flicker");
+        crate::testing::hand(
+            &mut rt,
+            RuntimeEvent::SessionAttached {
+                reference: ref_b.clone(),
+                snapshot: Box::new(snap_b),
+            },
+        );
+        rt.settle_all();
+        rt.frame(0.0);
+        rt.frame(0.25);
+
+        assert!(find(&rt, BAND_TRAIL_KEY).is_some());
+        assert_eq!(text_of(&rt, "band-title"), "Explore header flicker");
+
+        // 4. Switch back to visited Session A — its cached header and git pill appear on frame 0.
+        rt.update({
+            let ref_a = ref_a.clone();
+            move |w, _| w.open_session(ref_a)
+        });
+        rt.frame(0.0);
+
+        assert_eq!(
+            text_of(&rt, "band-title"),
+            "Parent session",
+            "visited top-level session restores its cached title on frame 0"
+        );
+        assert!(find(&rt, "band-icon").is_some());
+        assert_eq!(text_of(&rt, "band-checkout-state"), "main");
+        assert!(find(&rt, crate::pr::band::GIT_KEY).is_some());
+
+        // 5. Switch back to visited Subagent B — its cached trail and title appear on frame 0.
+        rt.update({
+            let ref_b = ref_b.clone();
+            move |w, _| w.open_session(ref_b)
+        });
+        rt.frame(0.0);
+
+        assert!(
+            find(&rt, BAND_TRAIL_KEY).is_some(),
+            "visited subagent restores its cached breadcrumb trail on frame 0"
+        );
+        assert_eq!(text_of(&rt, "band-title"), "Explore header flicker");
+
+        // 6. Leaving to Landing clears held band state immediately.
+        rt.update(|w, _| w.leave_session());
+        rt.frame(0.0);
+        assert_eq!(text_of(&rt, "band-title"), NEW_SESSION);
+        assert!(find(&rt, "band-icon").is_none());
+        assert!(find(&rt, "band-checkout").is_none());
+        assert!(find(&rt, crate::pr::band::GIT_KEY).is_none());
     }
 }

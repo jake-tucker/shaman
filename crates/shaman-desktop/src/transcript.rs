@@ -229,10 +229,10 @@ pub(crate) fn view(window: &Window, styles: &Styles, version: u64) -> El {
             None => pane.child(crate::landing::view(window, kit)),
         };
     }
-    // On its way, and failed to open, the composer stands at the foot and takes a draft behind a disabled Send.
+    // On its way, and failed to open, the foot keeps the Subagent bar for a Subagent or the composer otherwise.
     let waiting = |pane: El, above: El| {
         pane.child(above.w_full().grow(1.0).min_h(0.0))
-            .child(crate::composer::view(window, kit))
+            .child(crate::composer::session_foot(window, styles))
     };
     if let Some(error) = open.opening_error() {
         let departed = open

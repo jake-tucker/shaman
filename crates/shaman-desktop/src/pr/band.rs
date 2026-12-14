@@ -125,8 +125,8 @@ impl Fit {
 
     /// The most that has room in the band, by where it was last laid out.
     pub(crate) fn of(window: &Window, kit: &Kit) -> Fit {
-        let (Some(header), Some(room)) = (
-            window.model.session_header(),
+        let (Some(resolved), Some(room)) = (
+            crate::band::resolved(window),
             window.pr.span.room(window, kit),
         ) else {
             return Fit::ALL;
@@ -135,7 +135,13 @@ impl Fit {
         Fit::STEPS
             .into_iter()
             .find(|fit| {
-                crate::band::least_width(window, &header, *fit, kit) + work_width(window, *fit, kit)
+                crate::band::least_width(window, &resolved.band.header, *fit, kit)
+                    + work_width_for(
+                        resolved.band.links.as_ref(),
+                        resolved.band.git.as_ref(),
+                        *fit,
+                        kit,
+                    )
                     <= room
             })
             .unwrap_or(least)
@@ -143,15 +149,20 @@ impl Fit {
 }
 
 /// How wide [`cluster`] stands.
+#[cfg(test)]
 pub(crate) fn work_width(window: &Window, fit: Fit, kit: &Kit) -> f32 {
-    let links = window
-        .model
-        .links_pill()
-        .map(|pill| links_width(&pill, fit, kit));
-    let git = window
-        .model
-        .git_pill()
-        .map(|pill| git_width(&pill, fit.words, kit));
+    let resolved = crate::band::resolved(window);
+    work_width_for(
+        resolved.as_ref().and_then(|r| r.band.links.as_ref()),
+        resolved.as_ref().and_then(|r| r.band.git.as_ref()),
+        fit,
+        kit,
+    )
+}
+
+fn work_width_for(links: Option<&LinksPill>, git: Option<&GitPill>, fit: Fit, kit: &Kit) -> f32 {
+    let links = links.map(|pill| links_width(pill, fit, kit));
+    let git = git.map(|pill| git_width(pill, fit.words, kit));
     let apart = if links.is_some() && git.is_some() {
         APART
     } else {
@@ -265,16 +276,17 @@ pub(crate) fn entry_key(id: SemanticCommandId) -> String {
 /// is kept all the same, taking no room: what one Session leaves is measured for it, and never for the one before.
 pub(crate) fn cluster(window: &Window, fit: Fit, kit: &Kit, layer: &mut Vec<El>) -> El {
     let elsewhere = window.metrics.is_open() || window.issues_open();
-    let links = window
-        .model
-        .links_pill()
-        .filter(|_| !elsewhere)
-        .map(|pill| links(window, &pill, fit, kit));
-    let git = window
-        .model
-        .git_pill()
-        .filter(|_| !elsewhere)
-        .map(|pill| git(window, &pill, fit.words, kit, layer));
+    let resolved = (!elsewhere)
+        .then(|| crate::band::resolved(window))
+        .flatten();
+    let links = resolved
+        .as_ref()
+        .and_then(|r| r.band.links.as_ref())
+        .map(|pill| links(window, pill, fit, kit));
+    let git = resolved
+        .as_ref()
+        .and_then(|r| r.band.git.as_ref())
+        .map(|pill| git(window, pill, fit.words, kit, layer));
     let mut work = row().key(WORK_KEY).gap(APART).center_y();
     if links.is_none() && git.is_none() {
         // The gap the toolbar parts it by is taken back.
@@ -438,7 +450,11 @@ fn git(window: &Window, pill: &GitPill, says: bool, kit: &Kit, layer: &mut Vec<E
         .help("More git actions")
         .cursor(Cursor::Pointer)
         .preserve_focus_on_press(true)
-        .on_press(|window: &mut Window| window.pr.menu_open = !window.pr.menu_open);
+        .on_press(|window: &mut Window| {
+            if window.model.open().snapshot().is_some() {
+                window.pr.menu_open = !window.pr.menu_open;
+            }
+        });
     let mut menu = Menu::new("git-menu")
         .label(GIT_ACTIONS)
         .trigger(trigger)
