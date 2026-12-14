@@ -11,14 +11,16 @@ use shaman::{
     protocol::{
         IdentityAlgorithmTag, IdentityBacking, IdentityBlastRadius, IdentityKeyProblem,
         IdentityKindId, IdentityNoticeDismissal, IdentityProblemDisposition, IdentityStanding,
-        IdentityStrategyTag, IdentityUpgradeOffer, InvitePreview, IssuedInvite,
-        LocalIdentityRecordState, Peer, PeerGrantPreset, Relay, RelayListing, RelayState, Remote,
-        RemoteStatus, SavedIdentityDetails, SoftwareFallbackTier, Way,
+        IdentityStatus, IdentityStrategyTag, IdentityUpgradeOffer, InvitePreview, IssuedInvite,
+        LocalIdentityRecordState, Peer, PeerGrantPreset, PqCapabilityProbeStatus, Relay,
+        RelayListing, RelayState, Remote, RemoteStatus, SavedIdentityDetails, SoftwareFallbackTier,
+        Way,
     },
     tui::{
         Application, ApplicationEvent, ApplicationTransition, CANCELLED_IN_PLACE,
         FirstUseProbeResult, FirstUseTarget, HybridOption, IdentityAct, IdentityRequest,
-        IdentityUse, ProbeRow, ProbeRowStatus, RequestingOverlay, SoftwareOption,
+        IdentityUse, ProbeRow, ProbeRowStatus, RequestingOverlay, SOFTWARE_QUESTION,
+        SoftwareOption, probe_result_from_status,
     },
 };
 
@@ -1250,5 +1252,123 @@ fn serve_ways_mode_reveals_and_copies_full_local_fingerprint_when_serving_is_off
     assert_eq!(
         press(&mut application, KeyCode::Char('y')),
         ApplicationTransition::CopyToClipboard(full_fp.into())
+    );
+}
+
+#[test]
+fn opening_overlays_with_absent_identity_triggers_first_use_step_and_maps_ml_dsa_65_and_hybrid() {
+    let mut absent_standing = standing(IdentityBacking::None);
+    absent_standing.record = Some(LocalIdentityRecordState::Absent);
+
+    // 1. Opening /serve, /pair, /connect, and /relay with Absent identity starts
+    //    inline probing ("This machine's identity") in production.
+    for command in ["/serve", "/pair", "/connect", "/relay"] {
+        let mut app = Application::default();
+        hear(&mut app, absent_standing.clone());
+        let transition = run_slash_command(&mut app, command);
+        assert!(
+            matches!(
+                transition,
+                ApplicationTransition::BeginFirstUseIdentity { .. }
+            ),
+            "{command} with Absent identity must start first-use probe, got {transition:?}"
+        );
+        let screen = prose(&app);
+        assert!(
+            screen.contains("This machine's identity"),
+            "{command} must render inline first-use step: {screen}"
+        );
+        assert_eq!(
+            modal_prose(&app),
+            "",
+            "{command} must not open a separate modal for first-use step"
+        );
+    }
+
+    // 2. Probed HardwareMlDsa65 maps to FirstUseTarget::HardwareMlDsa65 (not 87)
+    //    and skips any chooser.
+    let status_65 = IdentityStatus {
+        backing: IdentityBacking::None,
+        allow_software: None,
+        dismissed_software_notice_fingerprint: None,
+        blast_radius: IdentityBlastRadius::default(),
+        shaman_identity_store_override: None,
+        hardware_probe: None,
+        release_build: true,
+        strongest_software_tier: None,
+        record: Some(LocalIdentityRecordState::Absent),
+        upgrade_offer: None,
+        software_consent: None,
+        pq_probe: Some(PqCapabilityProbeStatus::HardwareMlDsa65 {
+            storage_label: "the TPM 2.0".to_owned(),
+            folded_summary: "Checked hardware: TPM supports ML-DSA-65".to_owned(),
+        }),
+    };
+    let mut app65 = Application::default();
+    hear(&mut app65, absent_standing.clone());
+    let _ = run_slash_command(&mut app65, "/serve");
+    let prepare = app65
+        .handle_event(ApplicationEvent::IdentityFirstUseProbed(
+            probe_result_from_status(&status_65),
+        ))
+        .unwrap();
+    assert_eq!(
+        prepare,
+        ApplicationTransition::PrepareFirstUseIdentity(FirstUseTarget::HardwareMlDsa65)
+    );
+    assert!(
+        prose(&app65).contains("ML-DSA-65"),
+        "expected ML-DSA-65 preparation text"
+    );
+
+    // 3. Probed HybridChoice opens chooser with Hybrid preselected, and selecting
+    //    software opens "Use software alone?" defaulting to Cancel.
+    let status_hybrid = IdentityStatus {
+        pq_probe: Some(PqCapabilityProbeStatus::HybridChoice {
+            hybrid_storage_label: "the TPM and Windows credential store".to_owned(),
+            hardware_name: "the TPM".to_owned(),
+            software_tier: Some(SoftwareFallbackTier::System),
+            software_storage_label: Some("the Windows credential store".to_owned()),
+            unavailable_summary: Some("TPM does not support hardware ML-DSA.".to_owned()),
+            folded_summary: "Checked hardware: TPM found · no ML-DSA in hardware".to_owned(),
+        }),
+        ..status_65
+    };
+    let mut app_hybrid = Application::default();
+    hear(&mut app_hybrid, absent_standing);
+    let _ = run_slash_command(&mut app_hybrid, "/serve");
+    let after_probe = app_hybrid
+        .handle_event(ApplicationEvent::IdentityFirstUseProbed(
+            probe_result_from_status(&status_hybrid),
+        ))
+        .unwrap();
+    assert_eq!(after_probe, ApplicationTransition::Continue);
+    let chooser = prose(&app_hybrid);
+    assert!(chooser.contains("Split between the TPM and Windows credential store"));
+    assert!(chooser.contains("Two keys that must both sign"));
+
+    // Move to software alone and press Enter -> opens "Use software alone?" defaulting to Cancel.
+    assert_eq!(
+        press(&mut app_hybrid, KeyCode::Down),
+        ApplicationTransition::Continue
+    );
+    assert_eq!(
+        press(&mut app_hybrid, KeyCode::Enter),
+        ApplicationTransition::Continue
+    );
+    assert!(prose(&app_hybrid).contains(SOFTWARE_QUESTION));
+    // Pressing Enter immediately activates Cancel (returning to Hybrid chooser, NOT preparing software).
+    assert_eq!(
+        press(&mut app_hybrid, KeyCode::Enter),
+        ApplicationTransition::Continue
+    );
+    assert!(
+        !prose(&app_hybrid).contains(SOFTWARE_QUESTION),
+        "default Enter on guarded software confirmation beside hybrid must cancel back to chooser"
+    );
+    // Pressing Enter now confirms the preselected Hybrid option.
+    assert_eq!(
+        press(&mut app_hybrid, KeyCode::Enter),
+        ApplicationTransition::PrepareFirstUseIdentity(FirstUseTarget::Hybrid)
     );
 }

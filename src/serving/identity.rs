@@ -72,6 +72,7 @@ impl IdentityKeeping {
     pub(crate) fn for_this_machine(
         channel: &str,
         chosen: Option<IdentityStoreChoice>,
+        strategy: Option<StrategyControl>,
         _store_timeout: Duration,
         sign_timeout: Duration,
     ) -> Self {
@@ -81,7 +82,7 @@ impl IdentityKeeping {
             ..HardwareSigning::default()
         };
         let selection = Selection::for_this_build(chosen);
-        let backend = if !selection.warns_of_software() {
+        let backend = if !selection.warns_of_software() && strategy.is_none() {
             Arc::new(SoftwareOnlyIdentityBackend::new(store.clone())) as Arc<dyn IdentityBackend>
         } else {
             platform_identity_backend(signing, store.clone())
@@ -90,7 +91,7 @@ impl IdentityKeeping {
             store,
             backend,
             selection,
-            strategy: None,
+            strategy,
             channel: channel.to_owned(),
         }
     }
@@ -186,6 +187,15 @@ pub(crate) enum IdentityBacking {
 /// trust teardown or marker replacement.
 pub(crate) struct Replacement {
     verified: VerifiedIdentity,
+    warning: Option<String>,
+}
+
+impl Replacement {
+    /// Optional warning emitted when an explicit `--identity` override chose a
+    /// weaker strategy or software-only storage.
+    pub(crate) fn warning(&self) -> Option<&str> {
+        self.warning.as_deref()
+    }
 }
 
 /// What taking up a replacement, or letting go of the key, left behind.
@@ -193,6 +203,21 @@ pub(crate) struct Replacement {
 pub(crate) struct Replaced {
     pub(crate) old_fingerprint: Option<String>,
     pub(crate) generation: u64,
+    /// Kind of the newly installed identity, or `None` after reset (`let_go`).
+    pub(crate) kind: Option<IdentityKind>,
+}
+
+/// Outcome of ensuring a first-use identity with optional explicit controls.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EnsuredIdentity {
+    pub(crate) created: bool,
+    pub(crate) warning: Option<String>,
+}
+
+struct SelectedCreation {
+    target: SelectedTarget,
+    grants_consent: Option<SoftwareFallbackTier>,
+    warning: Option<String>,
 }
 
 impl IdentityKey {
@@ -356,9 +381,48 @@ impl IdentityKey {
 
     /// Prepares and verifies a replacement PQ identity without changing the
     /// active identity or local trust.
+    #[cfg(test)]
     pub(crate) async fn make_replacement(&self) -> Result<Replacement> {
-        self.off_workers("make a replacement server identity key", |kept| {
-            kept.make_replacement()
+        self.make_replacement_with(None, None).await
+    }
+
+    /// Prepares and verifies a replacement PQ identity using optional explicit
+    /// `--identity` strategy and software store overrides, without changing the
+    /// active identity or local trust.
+    pub(crate) async fn make_replacement_with(
+        &self,
+        strategy: Option<StrategyControl>,
+        software_store: Option<SoftwareStoreControl>,
+    ) -> Result<Replacement> {
+        self.off_workers("make a replacement server identity key", move |kept| {
+            kept.make_replacement_with(strategy, software_store)
+        })
+        .await?
+    }
+
+    /// Ensures this Server has a working identity key, creating one at first
+    /// use with optional explicit `--identity` strategy / software store
+    /// overrides if none exists yet, and leaving any existing identity intact.
+    pub(crate) async fn ensure_with(
+        &self,
+        strategy: Option<StrategyControl>,
+        software_store: Option<SoftwareStoreControl>,
+    ) -> Result<EnsuredIdentity> {
+        if self
+            .0
+            .fixed
+            .read()
+            .expect("fixed signer lock not poisoned")
+            .is_some()
+        {
+            return Ok(EnsuredIdentity {
+                created: false,
+                warning: None,
+            });
+        }
+        let _turn = self.0.turn.lock().await;
+        self.off_workers("ensure server identity key", move |kept| {
+            kept.ensure_with(strategy, software_store)
         })
         .await?
     }
@@ -491,12 +555,66 @@ impl KeptKey {
 
     fn create_first_use(&self) -> Result<IdentityMaterial> {
         let controls = self.keeping.controls();
-        let (target, grants_consent) = self.select_target(controls, false)?;
+        let (material, _ensured) = self.create_first_use_with_controls(controls)?;
+        Ok(material)
+    }
+
+    fn ensure_with(
+        &self,
+        strategy: Option<StrategyControl>,
+        software_store: Option<SoftwareStoreControl>,
+    ) -> Result<EnsuredIdentity> {
+        match self.custody.load() {
+            Ok(_loaded) => {
+                self.refused.send_replace(None);
+                Ok(EnsuredIdentity {
+                    created: false,
+                    warning: None,
+                })
+            }
+            Err(CustodyFailure::Absent) => {
+                let mut controls = self.keeping.controls();
+                if strategy.is_some() {
+                    controls.strategy = strategy;
+                }
+                if software_store.is_some() {
+                    controls.software_store = software_store;
+                }
+                let (_material, ensured) = self.create_first_use_with_controls(controls)?;
+                Ok(ensured)
+            }
+            Err(failure) => {
+                let is_software_file = super::identity_marker::IdentityMarker::read_file(
+                    &self
+                        .data_dir
+                        .join(super::identity_custody::IDENTITY_MARKER_FILE),
+                )
+                .ok()
+                .flatten()
+                .is_some_and(|m| {
+                    m.marker.storage.software_tier() == Some(SoftwareFallbackTier::File)
+                });
+                let err = custody_failure_to_error(failure, !is_software_file);
+                if let Some(unavail) = IdentityKeyUnavailable::within(&err)
+                    && unavail.disposition() == IdentityProblemDisposition::ConfirmedPermanentLoss
+                {
+                    self.refused.send_replace(Some(unavail.problem()));
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn create_first_use_with_controls(
+        &self,
+        controls: IdentityControls,
+    ) -> Result<(IdentityMaterial, EnsuredIdentity)> {
+        let selected = self.select_target(controls, false)?;
         let prepared = self
             .custody
             .prepare(PrepareRequest {
-                target,
-                grants_consent,
+                target: selected.target,
+                grants_consent: selected.grants_consent,
             })
             .map_err(|f| custody_failure_to_error(f, true))?;
         let verified = self
@@ -506,8 +624,17 @@ impl KeptKey {
         match self.custody.install(verified, InstallMode::FirstUse) {
             Ok(installed) => {
                 self.refused.send_replace(None);
-                self.log_created(target);
-                Ok(IdentityMaterial::new(installed.loaded.signer))
+                if let Some(warning) = &selected.warning {
+                    tracing::warn!("{warning}");
+                }
+                self.log_created(selected.target);
+                Ok((
+                    IdentityMaterial::new(installed.loaded.signer),
+                    EnsuredIdentity {
+                        created: true,
+                        warning: selected.warning,
+                    },
+                ))
             }
             Err(CustodyFailure::AlreadyExists { .. }) => {
                 // Concurrent creation won; load the winner.
@@ -516,7 +643,13 @@ impl KeptKey {
                     .load()
                     .map_err(|f| custody_failure_to_error(f, true))?;
                 self.refused.send_replace(None);
-                Ok(IdentityMaterial::new(loaded.signer))
+                Ok((
+                    IdentityMaterial::new(loaded.signer),
+                    EnsuredIdentity {
+                        created: false,
+                        warning: None,
+                    },
+                ))
             }
             Err(failure) => Err(custody_failure_to_error(failure, true)),
         }
@@ -559,9 +692,13 @@ impl KeptKey {
         &self,
         controls: IdentityControls,
         require_hardware_on_release: bool,
-    ) -> Result<(SelectedTarget, Option<SoftwareFallbackTier>)> {
+    ) -> Result<SelectedCreation> {
         if controls.is_debug_or_cargo_default() && controls.software_store.is_none() {
-            return Ok((SelectedTarget::Software(SoftwareFallbackTier::File), None));
+            return Ok(SelectedCreation {
+                target: SelectedTarget::Software(SoftwareFallbackTier::File),
+                grants_consent: None,
+                warning: None,
+            });
         }
         let policy = if require_hardware_on_release {
             PqIdentityPolicy::default()
@@ -585,8 +722,13 @@ impl KeptKey {
             SelectionDecision::Ready {
                 target,
                 grants_consent,
+                warning,
                 ..
-            } => Ok((target, grants_consent)),
+            } => Ok(SelectedCreation {
+                target,
+                grants_consent,
+                warning,
+            }),
             SelectionDecision::Refused(refusal) => Err(anyhow::Error::new(IdentityKeyUnavailable {
                 disposition: if require_hardware_on_release {
                     IdentityProblemDisposition::RemediationOnly
@@ -629,23 +771,36 @@ impl KeptKey {
         Ok(pq)
     }
 
-    fn make_replacement(&self) -> Result<Replacement> {
-        let controls = self.keeping.controls();
-        let require_hardware = self.keeping.strategy != Some(StrategyControl::Software)
+    fn make_replacement_with(
+        &self,
+        strategy: Option<StrategyControl>,
+        software_store: Option<SoftwareStoreControl>,
+    ) -> Result<Replacement> {
+        let mut controls = self.keeping.controls();
+        if strategy.is_some() {
+            controls.strategy = strategy;
+        }
+        if software_store.is_some() {
+            controls.software_store = software_store;
+        }
+        let require_hardware = controls.strategy != Some(StrategyControl::Software)
             && self.keeping.selection.warns_of_software();
-        let (target, grants_consent) = self.select_target(controls, require_hardware)?;
+        let selected = self.select_target(controls, require_hardware)?;
         let prepared = self
             .custody
             .prepare(PrepareRequest {
-                target,
-                grants_consent,
+                target: selected.target,
+                grants_consent: selected.grants_consent,
             })
             .map_err(|f| custody_failure_to_error(f, true))?;
         let verified = self
             .custody
             .verify(prepared)
             .map_err(|f| custody_failure_to_error(f, true))?;
-        Ok(Replacement { verified })
+        Ok(Replacement {
+            verified,
+            warning: selected.warning,
+        })
     }
 
     fn take_up(&self, replacement: Replacement) -> Result<Replaced> {
@@ -658,6 +813,7 @@ impl KeptKey {
         Ok(Replaced {
             old_fingerprint: installed.replaced_fingerprint.map(|fp| fp.to_hex()),
             generation: installed.loaded.generation,
+            kind: Some(installed.loaded.signer.kind()),
         })
     }
 
@@ -671,13 +827,14 @@ impl KeptKey {
         Ok(Replaced {
             old_fingerprint: old.map(|fp| fp.to_hex()),
             generation: self.custody.generation(),
+            kind: None,
         })
     }
 
     fn probe_pq_hardware(&self) -> Result<ProbeReport> {
         let controls = IdentityControls {
             build: IdentityBuildKind::Release,
-            interaction: InteractionMode::Unattended,
+            interaction: InteractionMode::Interactive,
             strategy: None,
             software_store: None,
         };

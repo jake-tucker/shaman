@@ -2210,6 +2210,9 @@ async fn started(
                 crate::serving::IdentityKeeping::for_this_machine(
                     config.channel(),
                     config.identity_store(),
+                    config
+                        .identity_strategy()
+                        .map(crate::identity_admin::strategy_control_from_protocol),
                     timings.identity_store_timeout,
                     timings.identity_sign_timeout,
                 ),

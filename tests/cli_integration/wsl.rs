@@ -277,6 +277,7 @@ impl CliFakeWslHost {
             upgrade_offer: None,
             software_consent: None,
             strongest_software_tier: Some(strongest),
+            pq_probe: None,
         });
     }
 

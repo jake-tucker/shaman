@@ -27,9 +27,10 @@ use tokio::sync::watch;
 use crate::{
     protocol::{
         self, HardwareProbeOutcome, HardwareProbeStatus, IdentityBlastRadius, IdentityCleared,
-        IdentityKeyProblem, IdentityKindId, IdentityNoticeDismissal, IdentityResetAnswer,
-        IdentityRotateAnswer, IdentityStanding, IdentityStatus, IdentityUpgradeOffer,
-        LocalIdentityRecordState, ServingSettings, SettingsSnapshot, SoftwareTierConsentStatus,
+        IdentityEnsureAnswer, IdentityKeyProblem, IdentityKindId, IdentityNoticeDismissal,
+        IdentityResetAnswer, IdentityRotateAnswer, IdentityStanding, IdentityStatus,
+        IdentityStrategyChoice, IdentityUpgradeOffer, LocalIdentityRecordState,
+        PqCapabilityProbeStatus, ServingSettings, SettingsSnapshot, SoftwareTierConsentStatus,
     },
     relays::RelayController,
     runtime::IdentityStoreChoice,
@@ -40,7 +41,8 @@ use crate::{
         identity_marker::{IdentityMarker, MarkerReadError, UNKNOWN_IDENTITY_MESSAGE},
         identity_policy::{PqIdentityPolicy, SoftwareTierConsent},
         identity_selection::{
-            CapabilityProbeResult, ProbedCapabilities, software_risk_explanation,
+            CapabilityProbeResult, ProbedCapabilities, SoftwareStoreControl, StrategyControl,
+            software_risk_explanation,
         },
     },
 };
@@ -224,6 +226,9 @@ impl IdentityAdmin {
         let keeping = crate::serving::IdentityKeeping::for_this_machine(
             config.channel(),
             config.identity_store(),
+            config
+                .identity_strategy()
+                .map(strategy_control_from_protocol),
             timings.identity_store_timeout,
             timings.identity_sign_timeout,
         );
@@ -425,6 +430,10 @@ impl IdentityAdmin {
             }
             _ => None,
         };
+        let pq_probe = asked
+            .as_ref()
+            .and_then(|(_, _, report)| report.as_ref())
+            .map(pq_probe_status_from_report);
         // Unasked, what was last found for a software-backed key is told,
         // which the hardware was asked of without changing anything.
         let hardware_probe = asked
@@ -457,6 +466,7 @@ impl IdentityAdmin {
             record: Some(record),
             upgrade_offer,
             software_consent,
+            pq_probe,
         })
     }
 
@@ -556,18 +566,34 @@ impl IdentityAdmin {
     }
 
     /// Replaces the identity key with a new one, kept as
-    /// [`IdentityKey::make_replacement`] keeps it, ending every Pairing and
+    /// [`IdentityKey::make_replacement_with`] keeps it, ending every Pairing and
     /// Relay Login: the replacement made and signing first, so failing that
     /// changes nothing; then, where a Server runs, every Remote and Relay
     /// asked under the old key to forget it, all within the budget; then
     /// every record of a Pairing or a Login cleared, and only then the
     /// marker written, naming the new key. The old key is deleted after,
-    /// the software this machine allowed forgotten, and Serving, where its
-    /// Settings ask for it, started again under the new key.
+    /// the software this machine allowed forgotten when the replacement is
+    /// hardware or hybrid, and Serving, where its Settings ask for it, started
+    /// again under the new key.
+    #[cfg(test)]
     pub(crate) async fn rotate(&self) -> Result<IdentityRotateAnswer> {
+        self.rotate_with_strategy(None, None).await
+    }
+
+    /// Replaces the identity key using optional explicit `--identity` strategy
+    /// and software store overrides.
+    pub(crate) async fn rotate_with_strategy(
+        &self,
+        strategy: Option<StrategyControl>,
+        software_store: Option<SoftwareStoreControl>,
+    ) -> Result<IdentityRotateAnswer> {
         let inner = &self.0;
         let changing = inner.changing.lock().await;
-        let replacement = inner.identity.make_replacement().await?;
+        let replacement = inner
+            .identity
+            .make_replacement_with(strategy, software_store)
+            .await?;
+        let warning = replacement.warning().map(str::to_owned);
         let mut pause = inner.serving.pause_for_identity().await;
         let (remote_withdrawals_attempted, relay_forgets_attempted) =
             if inner.run.settings.is_some() {
@@ -601,7 +627,15 @@ impl IdentityAdmin {
                 .into());
             }
         };
-        if self.replaces_in_hardware() {
+        let installed_in_hardware = matches!(
+            replaced.kind,
+            Some(
+                IdentityKind::HardwareMlDsa87
+                    | IdentityKind::HardwareMlDsa65
+                    | IdentityKind::HybridMlDsa65EcdsaP256Sha512
+            )
+        );
+        if installed_in_hardware {
             let _ = PqIdentityPolicy::change_with(
                 &inner.data_dir,
                 crate::runtime::replace_private_file,
@@ -626,6 +660,33 @@ impl IdentityAdmin {
                 relay_forgets_attempted: relay_forgets_attempted as u64,
                 ..ended
             },
+            warning,
+        })
+    }
+
+    /// Ensures this Server has a working identity key, creating one at first
+    /// use with optional explicit `--identity` strategy and software store
+    /// overrides if absent, and leaving any existing identity untouched.
+    pub(crate) async fn ensure_identity(
+        &self,
+        strategy: Option<StrategyControl>,
+        software_store: Option<SoftwareStoreControl>,
+    ) -> Result<IdentityEnsureAnswer> {
+        let inner = &self.0;
+        let changing = inner.changing.lock().await;
+        let ensured = inner.identity.ensure_with(strategy, software_store).await?;
+        if ensured.created {
+            self.forget_what_the_key_said();
+            drop(changing);
+            self.refresh();
+            self.retry_unstarted_serving().await;
+        } else {
+            drop(changing);
+        }
+        Ok(IdentityEnsureAnswer {
+            status: self.status(false).await?,
+            created: ensured.created,
+            warning: ensured.warning,
         })
     }
 
@@ -1071,6 +1132,118 @@ fn update_pq_software_consent(
     mutate(&mut consent);
     if let Ok(encoded) = serde_json::to_value(consent) {
         policy.later.insert("software_consent".to_owned(), encoded);
+    }
+}
+
+pub(crate) fn strategy_control_from_protocol(choice: IdentityStrategyChoice) -> StrategyControl {
+    match choice {
+        IdentityStrategyChoice::Hardware => StrategyControl::Hardware,
+        IdentityStrategyChoice::Hybrid => StrategyControl::Hybrid,
+        IdentityStrategyChoice::Software => StrategyControl::Software,
+    }
+}
+
+pub(crate) fn software_store_from_protocol(
+    tier: protocol::SoftwareFallbackTier,
+) -> Result<SoftwareStoreControl> {
+    match tier {
+        protocol::SoftwareFallbackTier::System => Ok(SoftwareStoreControl::System),
+        protocol::SoftwareFallbackTier::File => Ok(SoftwareStoreControl::File),
+        protocol::SoftwareFallbackTier::Unknown => Err(anyhow::anyhow!(
+            "this Shaman knows no such software storage tier"
+        )),
+    }
+}
+
+fn pq_probe_status_from_report(report: &ProbeReport) -> PqCapabilityProbeStatus {
+    let caps = &report.capabilities;
+    if let Some(CapabilityProbeResult::Available { storage_label }) = &caps.hardware_87 {
+        return PqCapabilityProbeStatus::HardwareMlDsa87 {
+            storage_label: storage_label.clone(),
+            folded_summary: report.folded_summary.clone(),
+        };
+    }
+    if let Some(CapabilityProbeResult::Available { storage_label }) = &caps.hardware_65 {
+        return PqCapabilityProbeStatus::HardwareMlDsa65 {
+            storage_label: storage_label.clone(),
+            folded_summary: report.folded_summary.clone(),
+        };
+    }
+    if let Some(CapabilityProbeResult::Available { storage_label }) = &caps.hybrid {
+        let (software_tier, software_storage_label) = match &caps.software_system {
+            Some(CapabilityProbeResult::Available { storage_label }) => (
+                Some(protocol::SoftwareFallbackTier::System),
+                Some(storage_label.clone()),
+            ),
+            Some(CapabilityProbeResult::ConfirmedUnsupported { .. }) => (
+                Some(protocol::SoftwareFallbackTier::File),
+                Some(caps.platform.software_file.clone()),
+            ),
+            _ => (None, None),
+        };
+        return PqCapabilityProbeStatus::HybridChoice {
+            hybrid_storage_label: storage_label.clone(),
+            hardware_name: caps.platform.hardware.clone(),
+            software_tier,
+            software_storage_label,
+            unavailable_summary: caps.unavailable_explanation(),
+            folded_summary: report.folded_summary.clone(),
+        };
+    }
+    for result in [
+        &caps.hardware_87,
+        &caps.hardware_65,
+        &caps.hybrid,
+        &caps.software_system,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        match result {
+            CapabilityProbeResult::Blocked {
+                detail,
+                remediation,
+                ..
+            } => {
+                return PqCapabilityProbeStatus::Blocked {
+                    cause: detail.clone(),
+                    remediation: remediation.clone(),
+                    folded_summary: report.folded_summary.clone(),
+                };
+            }
+            CapabilityProbeResult::TimedOut { detail } => {
+                return PqCapabilityProbeStatus::Blocked {
+                    cause: detail.clone(),
+                    remediation: "Press r to check again.".to_owned(),
+                    folded_summary: report.folded_summary.clone(),
+                };
+            }
+            CapabilityProbeResult::Available { .. }
+            | CapabilityProbeResult::ConfirmedUnsupported { .. } => {}
+        }
+    }
+    match &caps.software_system {
+        Some(CapabilityProbeResult::Available { storage_label }) => {
+            PqCapabilityProbeStatus::SoftwareOnly {
+                tier: protocol::SoftwareFallbackTier::System,
+                storage_label: storage_label.clone(),
+                unavailable_summary: caps.unavailable_explanation(),
+                folded_summary: report.folded_summary.clone(),
+            }
+        }
+        Some(CapabilityProbeResult::ConfirmedUnsupported { .. }) => {
+            PqCapabilityProbeStatus::SoftwareOnly {
+                tier: protocol::SoftwareFallbackTier::File,
+                storage_label: caps.platform.software_file.clone(),
+                unavailable_summary: caps.unavailable_explanation(),
+                folded_summary: report.folded_summary.clone(),
+            }
+        }
+        _ => PqCapabilityProbeStatus::Blocked {
+            cause: "Could not check this machine's identity storage.".to_owned(),
+            remediation: "Press r to check again.".to_owned(),
+            folded_summary: report.folded_summary.clone(),
+        },
     }
 }
 
@@ -2557,5 +2730,176 @@ mod tests {
             repo.remote_subagents().await.unwrap().is_empty(),
             "unsettled remote delegation rows must be forgotten from shaman.db during offline migration"
         );
+    }
+
+    #[tokio::test]
+    async fn rotate_and_ensure_with_explicit_strategy_create_exact_target_warn_and_preserve_software_consent()
+     {
+        let fixture = Fixture::new();
+        // Configure FakePqBackend with HardwareMlDsa87, Hybrid, and System all available.
+        fixture
+            .hardware
+            .set_hybrid_probe(Some(CapabilityProbeResult::Available {
+                storage_label: "the Secure Enclave and login keychain".to_owned(),
+            }));
+        let admin = fixture.admin(false, true);
+
+        // 1. First-use ensure with `--identity hybrid` on a hardware-capable machine
+        //    actually creates a Hybrid identity and emits a weaker-choice warning.
+        let ensured = admin
+            .ensure_identity(Some(StrategyControl::Hybrid), None)
+            .await
+            .unwrap();
+        assert!(ensured.created);
+        assert!(
+            ensured
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("--identity hybrid")),
+            "expected weaker-choice warning for --identity hybrid, got {:?}",
+            ensured.warning
+        );
+        let hybrid_fp = match ensured.status.record {
+            Some(LocalIdentityRecordState::Present {
+                kind, fingerprint, ..
+            }) => {
+                assert_eq!(kind, IdentityKindId::HybridMlDsa65EcdsaP256Sha512);
+                fingerprint
+            }
+            other => panic!("expected Present hybrid identity, got {other:?}"),
+        };
+
+        // 2. Subsequent ensure_identity with a different strategy leaves existing identity intact.
+        let untouched = admin
+            .ensure_identity(
+                Some(StrategyControl::Software),
+                Some(SoftwareStoreControl::File),
+            )
+            .await
+            .unwrap();
+        assert!(!untouched.created);
+        assert_eq!(untouched.warning, None);
+        assert_eq!(
+            untouched
+                .status
+                .record
+                .as_ref()
+                .and_then(LocalIdentityRecordState::fingerprint),
+            Some(hybrid_fp.as_str())
+        );
+
+        // 3. Rotating with `--identity software` + `SHAMAN_IDENTITY_STORE=file`
+        //    actually rotates to SoftwareMlDsa87 in file, emits warning, grants
+        //    file consent, and MUST NOT revoke that software consent.
+        let rotated_sw = admin
+            .rotate_with_strategy(
+                Some(StrategyControl::Software),
+                Some(SoftwareStoreControl::File),
+            )
+            .await
+            .unwrap();
+        assert!(
+            rotated_sw
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("--identity software")),
+            "expected weaker-choice warning for --identity software, got {:?}",
+            rotated_sw.warning
+        );
+        match &rotated_sw.status.record {
+            Some(LocalIdentityRecordState::Present {
+                kind,
+                storage,
+                software_warning,
+                ..
+            }) => {
+                assert_eq!(*kind, IdentityKindId::SoftwareMlDsa87);
+                assert!(storage.to_ascii_lowercase().contains("file"), "{storage}");
+                assert!(software_warning.is_some());
+            }
+            other => panic!("expected Present software identity, got {other:?}"),
+        }
+        assert_eq!(
+            rotated_sw.status.software_consent,
+            Some(SoftwareTierConsentStatus {
+                system: false,
+                file: true,
+            }),
+            "rotating to software must keep software consent intact"
+        );
+
+        // 4. Rotating back to `--identity hardware` installs hardware ML-DSA-87
+        //    and DOES revoke software consent.
+        let rotated_hw = admin
+            .rotate_with_strategy(Some(StrategyControl::Hardware), None)
+            .await
+            .unwrap();
+        assert_eq!(rotated_hw.warning, None);
+        match &rotated_hw.status.record {
+            Some(LocalIdentityRecordState::Present { kind, .. }) => {
+                assert_eq!(*kind, IdentityKindId::HardwareMlDsa87);
+            }
+            other => panic!("expected Present hardware identity, got {other:?}"),
+        }
+        assert_eq!(
+            rotated_hw.status.software_consent,
+            Some(SoftwareTierConsentStatus {
+                system: false,
+                file: false,
+            }),
+            "rotating to hardware must revoke software consent"
+        );
+    }
+
+    #[tokio::test]
+    async fn status_probe_reports_exact_pq_capabilities_for_ml_dsa_65_and_hybrid() {
+        // Hardware ML-DSA-65 only (ML-DSA-87 unsupported).
+        let fixture65 = Fixture::new();
+        fixture65
+            .hardware
+            .set_probe(HardwareProbe::Unavailable(HardwareCause::NoHardware(
+                "no ML-DSA-87 in hardware".to_owned(),
+            )));
+        fixture65
+            .hardware
+            .set_hardware_65_probe(Some(CapabilityProbeResult::Available {
+                storage_label: "the TPM 2.0".to_owned(),
+            }));
+        let admin65 = fixture65.admin(false, true);
+        let status65 = admin65.status(true).await.unwrap();
+        assert!(
+            matches!(
+                status65.pq_probe,
+                Some(PqCapabilityProbeStatus::HardwareMlDsa65 { .. })
+            ),
+            "expected HardwareMlDsa65 pq_probe, got {:?}",
+            status65.pq_probe
+        );
+
+        // Hybrid strongest (ML-DSA-87 and ML-DSA-65 unsupported) + system software store available.
+        let fixture_hybrid = Fixture::new();
+        fixture_hybrid
+            .hardware
+            .set_probe(HardwareProbe::Unavailable(HardwareCause::NoHardware(
+                "no ML-DSA-87 in hardware".to_owned(),
+            )));
+        fixture_hybrid
+            .hardware
+            .set_hybrid_probe(Some(CapabilityProbeResult::Available {
+                storage_label: "the TPM and Windows credential store".to_owned(),
+            }));
+        let admin_hybrid = fixture_hybrid.admin(false, true);
+        let status_hybrid = admin_hybrid.status(true).await.unwrap();
+        match status_hybrid.pq_probe {
+            Some(PqCapabilityProbeStatus::HybridChoice {
+                software_tier,
+                software_storage_label,
+                ..
+            }) => {
+                assert_eq!(software_tier, Some(protocol::SoftwareFallbackTier::System));
+                assert!(software_storage_label.is_some());
+            }
+            other => panic!("expected HybridChoice pq_probe, got {other:?}"),
+        }
     }
 }

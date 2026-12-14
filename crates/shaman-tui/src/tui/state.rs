@@ -83,7 +83,7 @@ use super::{
     },
     identity_step::{
         FirstUseProbeResult, FirstUseTarget, IdentityStep, IdentityStepAction, ProbeRow,
-        RequestingOverlay,
+        RequestingOverlay, default_probe_checklist,
     },
     keymap::{
         MetricsKeys, command_for_approval_posture_picker_event, command_for_aside_event,
@@ -2321,6 +2321,32 @@ impl TuiState {
             .unwrap_or_default();
         self.identity_modal
             .open_problem(*problem, blast_radius, interrupted);
+    }
+
+    /// True when this release-build Server has no local identity record yet
+    /// (`LocalIdentityRecordState::Absent`), so opening `/serve`, `/pair`,
+    /// `/connect`, or `/relay` must run the inline first-use identity step.
+    pub(super) fn needs_first_use_identity(&self) -> bool {
+        self.model.identity_standing().is_some_and(|standing| {
+            standing.release_build
+                && matches!(
+                    standing.record,
+                    Some(crate::protocol::LocalIdentityRecordState::Absent)
+                )
+                && standing.runtime_permanent_failure.is_none()
+        })
+    }
+
+    /// Starts the inline first-use identity probe inside `overlay`, clearing
+    /// any previous completion/cancellation notice.
+    pub(super) fn begin_first_use_identity_probe(
+        &mut self,
+        overlay: RequestingOverlay,
+        resume: IdentityUse,
+    ) {
+        self.identity_step_notice = None;
+        self.identity_step
+            .begin_probing(overlay, resume, default_probe_checklist());
     }
 
     /// How this machine's own Server's identity key stands where `/serve`
@@ -5197,6 +5223,12 @@ pub enum ApplicationTransition {
     /// Has the Client's own Server persist dismissal of a voluntary post-quantum
     /// upgrade notice keyed by `(fingerprint, best_available)` across restarts.
     DismissIdentityUpgradeNotice(crate::protocol::IdentityNoticeDismissal),
+    /// Starts the inline first-use capability probe (with 2s/8s wait notices)
+    /// when opening `/serve`, `/pair`, `/connect`, or `/relay` with an absent
+    /// identity, optionally running `follow` alongside it to load overlay data.
+    BeginFirstUseIdentity {
+        follow: Option<Box<ApplicationTransition>>,
+    },
     /// Asks the Server/custody layer to prepare and install the chosen first-use
     /// identity target (`hardware`, `hybrid`, or confirmed `software`).
     PrepareFirstUseIdentity(FirstUseTarget),
@@ -11499,12 +11531,32 @@ impl Application {
             SemanticCommandId::ConnectOpen => {
                 self.state.connect_overlay.open();
                 self.state.close_composer_mode();
-                Ok(ApplicationTransition::BeginConnecting)
+                if self.state.needs_first_use_identity() {
+                    self.state.begin_first_use_identity_probe(
+                        RequestingOverlay::Connect,
+                        IdentityUse::OpenServe,
+                    );
+                    Ok(ApplicationTransition::BeginFirstUseIdentity {
+                        follow: Some(Box::new(ApplicationTransition::BeginConnecting)),
+                    })
+                } else {
+                    Ok(ApplicationTransition::BeginConnecting)
+                }
             }
             SemanticCommandId::PairOpen => {
                 let machines = self.state.connect_overlay.open_invite_entry();
                 self.state.close_composer_mode();
-                Ok(ApplicationTransition::BeginPairing(machines))
+                if self.state.needs_first_use_identity() {
+                    self.state.begin_first_use_identity_probe(
+                        RequestingOverlay::Pair,
+                        IdentityUse::OpenServe,
+                    );
+                    Ok(ApplicationTransition::BeginFirstUseIdentity {
+                        follow: Some(Box::new(ApplicationTransition::BeginPairing(machines))),
+                    })
+                } else {
+                    Ok(ApplicationTransition::BeginPairing(machines))
+                }
             }
             SemanticCommandId::ConnectConfirm => {
                 if let Some((id, name)) = self.state.connect_overlay.accept_offer() {
@@ -11686,6 +11738,12 @@ impl Application {
                 if let Some(refused) = refused {
                     self.state
                         .open_identity_problem(Some(Box::new(refused)), IdentityUse::OpenServe);
+                } else if self.state.needs_first_use_identity() {
+                    self.state.begin_first_use_identity_probe(
+                        RequestingOverlay::Serve,
+                        IdentityUse::OpenServe,
+                    );
+                    return Ok(ApplicationTransition::BeginFirstUseIdentity { follow: None });
                 }
                 Ok(ApplicationTransition::Continue)
             }
@@ -11832,7 +11890,10 @@ impl Application {
                 Ok(self.take_identity_step_action(action))
             }
             SemanticCommandId::IdentityStepRetry => {
-                let action = self.state.identity_step.retry_probe(Vec::new());
+                let action = self
+                    .state
+                    .identity_step
+                    .retry_probe(default_probe_checklist());
                 Ok(self.take_identity_step_action(action))
             }
             SemanticCommandId::IdentityStepCancel => {
@@ -12077,7 +12138,17 @@ impl Application {
             SemanticCommandId::RelayOpen => {
                 let request = self.state.relay_overlay.open();
                 self.state.close_composer_mode();
-                Ok(ApplicationTransition::ListRelays(request))
+                if self.state.needs_first_use_identity() {
+                    self.state.begin_first_use_identity_probe(
+                        RequestingOverlay::Relay,
+                        IdentityUse::OpenServe,
+                    );
+                    Ok(ApplicationTransition::BeginFirstUseIdentity {
+                        follow: Some(Box::new(ApplicationTransition::ListRelays(request))),
+                    })
+                } else {
+                    Ok(ApplicationTransition::ListRelays(request))
+                }
             }
             SemanticCommandId::RelayPrevious => {
                 self.state.relay_overlay.select_previous();

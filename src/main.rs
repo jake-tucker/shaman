@@ -126,6 +126,10 @@ struct ServerArguments {
     /// software storage alone and never bypasses hardware/hybrid selection.
     #[arg(long, hide = true)]
     identity_store: Option<IdentityStoreChoice>,
+    /// Explicit `--identity hardware|hybrid|software` strategy forwarded by the
+    /// launcher for first-use identity creation.
+    #[arg(long, hide = true, value_enum)]
+    identity_strategy: Option<cli::IdentityStrategyArg>,
     /// How long this server waits for the channel's election lock to come
     /// free, for tests that hold a server in its election.
     #[arg(long, hide = true)]
@@ -303,6 +307,7 @@ async fn carry_out(asked: std::result::Result<Cli, ExitCode>) -> Result<ExitCode
                 ) {
                     return Ok(ExitCode::from(code));
                 }
+                config = config.with_identity_strategy(strategy.into());
             }
             if let Some(timeout_ms) = startup_timeout_ms {
                 config = config.with_startup_timeout(std::time::Duration::from_millis(timeout_ms));
@@ -413,6 +418,7 @@ async fn keep_server(arguments: ServerArguments) -> Result<()> {
         state_dir_check_interval_ms,
         last_stop,
         identity_store,
+        identity_strategy,
         election_handoff_ms,
         shutdown_deadline_ms,
         shutdown_overrun_ms,
@@ -432,6 +438,9 @@ async fn keep_server(arguments: ServerArguments) -> Result<()> {
     }
     if let Some(identity_store) = identity_store {
         config = config.with_identity_store(identity_store);
+    }
+    if let Some(identity_strategy) = identity_strategy {
+        config = config.with_identity_strategy(identity_strategy.into());
     }
     let log_guard =
         logging::init(&config, logging::Role::Server).context("initialize server logging")?;

@@ -63,6 +63,9 @@ pub(super) struct TuiClient {
     /// exchange in `/pair`. Aborting drops the loopback HTTP stream immediately
     /// so the Server tears down the exchange as UI closure.
     interactive_laptop: Option<(uuid::Uuid, JoinHandle<()>)>,
+    /// In-flight first-use identity capability probe task (including 2s and 8s
+    /// wait-acknowledgment ticks).
+    first_use_probe: Option<JoinHandle<()>>,
 }
 
 impl TuiClient {
@@ -75,7 +78,40 @@ impl TuiClient {
             title_proposal: None,
             interactive_desktop: None,
             interactive_laptop: None,
+            first_use_probe: None,
         }
+    }
+
+    fn spawn_first_use_identity_probe(
+        &mut self,
+        commands: Administration,
+        answers: Answers<ApplicationEvent>,
+    ) {
+        if let Some(earlier) = self.first_use_probe.take() {
+            earlier.abort();
+        }
+        self.first_use_probe = Some(tokio::spawn(async move {
+            let checklist = crate::tui::identity_step::default_probe_checklist();
+            let slow_answers = answers.clone();
+            let slow_checklist = checklist.clone();
+            let timers = tokio::spawn(async move {
+                tokio::time::sleep(crate::tui::identity_step::SLOW_WAIT_AT).await;
+                let _ = slow_answers.send(ApplicationEvent::IdentityFirstUseProgress {
+                    checklist: slow_checklist.clone(),
+                    elapsed: crate::tui::identity_step::SLOW_WAIT_AT,
+                });
+                let remainder = crate::tui::identity_step::LONG_WAIT_AT
+                    .saturating_sub(crate::tui::identity_step::SLOW_WAIT_AT);
+                tokio::time::sleep(remainder).await;
+                let _ = slow_answers.send(ApplicationEvent::IdentityFirstUseProgress {
+                    checklist: slow_checklist,
+                    elapsed: crate::tui::identity_step::LONG_WAIT_AT,
+                });
+            });
+            let result = probe_first_use_identity(&commands).await;
+            timers.abort();
+            let _ = answers.send(ApplicationEvent::IdentityFirstUseProbed(result));
+        }));
     }
 }
 
@@ -542,7 +578,29 @@ impl TuiClient {
                     let _ = answers.send(ApplicationEvent::IdentityActed { request, result });
                 });
             }
+            ApplicationTransition::BeginFirstUseIdentity { follow } => {
+                if let Some(next) = follow {
+                    match *next {
+                        ApplicationTransition::BeginConnecting => {
+                            spawn_remote_listing(managed.administration(), pairing());
+                        }
+                        ApplicationTransition::BeginPairing(request) => {
+                            spawn_remote_listing(managed.administration(), pairing());
+                            spawn_machine_finding(managed.administration(), request, pairing());
+                        }
+                        ApplicationTransition::ListRelays(request) => {
+                            spawn_relay_listing(managed.administration(), request, relays());
+                        }
+                        _ => {}
+                    }
+                }
+                let answers = Answers::to(context, TuiAnswer::Identity);
+                self.spawn_first_use_identity_probe(managed.administration(), answers);
+            }
             ApplicationTransition::PrepareFirstUseIdentity(target) => {
+                if let Some(probe) = self.first_use_probe.take() {
+                    probe.abort();
+                }
                 let commands = managed.administration();
                 let answers = Answers::to(context, TuiAnswer::Identity);
                 tokio::spawn(async move {
@@ -551,12 +609,8 @@ impl TuiClient {
                 });
             }
             ApplicationTransition::RetryFirstUseIdentityProbe => {
-                let commands = managed.administration();
                 let answers = Answers::to(context, TuiAnswer::Identity);
-                tokio::spawn(async move {
-                    let result = probe_first_use_identity(&commands).await;
-                    let _ = answers.send(ApplicationEvent::IdentityFirstUseProbed(result));
-                });
+                self.spawn_first_use_identity_probe(managed.administration(), answers);
             }
             ApplicationTransition::RemoveRelay { request, address } => {
                 spawn_relay_removal(managed.administration(), request, address, relays());
@@ -931,30 +985,56 @@ fn first_use_prepared_notice(
     format!("Identity kept in {store} ({})", target.algorithm_label())
 }
 
+fn first_use_prepared_notice_from_status(
+    target: crate::tui::identity_step::FirstUseTarget,
+    status: &crate::protocol::IdentityStatus,
+) -> String {
+    if let Some(crate::protocol::LocalIdentityRecordState::Present {
+        storage, algorithm, ..
+    }) = &status.record
+    {
+        let mut chars = storage.chars();
+        let lowered = match chars.next() {
+            Some(first) => first.to_lowercase().chain(chars).collect::<String>(),
+            None => String::new(),
+        };
+        if lowered.starts_with("in ") || lowered.starts_with("split ") {
+            return format!("Identity {lowered} ({algorithm})");
+        }
+        return format!("Identity kept in {lowered} ({algorithm})");
+    }
+    first_use_prepared_notice(target, &status.backing)
+}
+
 async fn prepare_first_use_identity(
     commands: &Administration,
     target: crate::tui::identity_step::FirstUseTarget,
 ) -> ApplicationEvent {
-    let prepared = match target {
-        crate::tui::identity_step::FirstUseTarget::Software(tier) => commands
-            .allow_identity_software(tier)
-            .await
-            .map(|status| first_use_prepared_notice(target, &status.backing)),
-        crate::tui::identity_step::FirstUseTarget::HardwareMlDsa87
-        | crate::tui::identity_step::FirstUseTarget::HardwareMlDsa65
-        | crate::tui::identity_step::FirstUseTarget::Hybrid => {
-            match commands.identity_status(false).await {
-                Ok(status) if !matches!(status.backing, crate::protocol::IdentityBacking::None) => {
-                    Ok(first_use_prepared_notice(target, &status.backing))
-                }
-                Ok(_) => commands
-                    .rotate_identity()
-                    .await
-                    .map(|rotated| first_use_prepared_notice(target, &rotated.status.backing)),
-                Err(error) => Err(error),
+    use crate::{
+        protocol::{IdentityEnsureRequest, IdentityStrategyChoice},
+        tui::identity_step::FirstUseTarget,
+    };
+
+    let request = match target {
+        FirstUseTarget::HardwareMlDsa87 | FirstUseTarget::HardwareMlDsa65 => {
+            IdentityEnsureRequest {
+                strategy: Some(IdentityStrategyChoice::Hardware),
+                software_store: None,
             }
         }
+        FirstUseTarget::Hybrid => IdentityEnsureRequest {
+            strategy: Some(IdentityStrategyChoice::Hybrid),
+            software_store: None,
+        },
+        FirstUseTarget::Software(tier) => IdentityEnsureRequest {
+            strategy: Some(IdentityStrategyChoice::Software),
+            software_store: Some(tier),
+        },
     };
+    let prepared = commands
+        .ensure_identity(request)
+        .await
+        .map(|ensured| first_use_prepared_notice_from_status(target, &ensured.status));
     match prepared {
         Ok(notice) => ApplicationEvent::IdentityFirstUsePrepared {
             notice: Some(notice),
@@ -969,10 +1049,7 @@ async fn prepare_first_use_identity(
 async fn probe_first_use_identity(
     commands: &Administration,
 ) -> crate::tui::identity_step::FirstUseProbeResult {
-    use crate::{
-        protocol::{HardwareProbeOutcome, SoftwareFallbackTier},
-        tui::identity_step::{FirstUseProbeResult, FirstUseTarget},
-    };
+    use crate::tui::identity_step::{FirstUseProbeResult, probe_result_from_status};
 
     let status = match commands.identity_status(true).await {
         Ok(status) => status,
@@ -989,68 +1066,7 @@ async fn probe_first_use_identity(
             };
         }
     };
-
-    let Some(probe) = status.hardware_probe else {
-        let tier = status
-            .strongest_software_tier
-            .unwrap_or(SoftwareFallbackTier::File);
-        return FirstUseProbeResult::SoftwareOnly {
-            software: software_option_for(tier),
-            unavailable_summary: None,
-            folded_summary: "Checked software identity storage".to_owned(),
-        };
-    };
-
-    match probe.outcome {
-        HardwareProbeOutcome::Available => FirstUseProbeResult::HardwareReady {
-            target: FirstUseTarget::HardwareMlDsa87,
-            storage_label: format!("the {}", probe.backend),
-            folded_summary: format!("Checked {}", probe.backend),
-        },
-        HardwareProbeOutcome::Unavailable => {
-            let tier = status
-                .strongest_software_tier
-                .unwrap_or(SoftwareFallbackTier::File);
-            FirstUseProbeResult::SoftwareOnly {
-                software: software_option_for(tier),
-                unavailable_summary: probe.cause,
-                folded_summary: format!("{} unavailable; software fallback ready", probe.backend),
-            }
-        }
-        HardwareProbeOutcome::FixableBlock | HardwareProbeOutcome::Transient => {
-            FirstUseProbeResult::Blocked {
-                cause: probe
-                    .cause
-                    .unwrap_or_else(|| format!("{} is not ready yet", probe.backend)),
-                remediation: probe
-                    .remediation
-                    .unwrap_or_else(|| "Resolve the block and press r to check again.".to_owned()),
-                folded_summary: format!("{} blocked", probe.backend),
-            }
-        }
-    }
-}
-
-fn software_option_for(
-    tier: crate::protocol::SoftwareFallbackTier,
-) -> crate::tui::identity_step::SoftwareOption {
-    use crate::{protocol::SoftwareFallbackTier, tui::identity_step::SoftwareOption};
-    match tier {
-        SoftwareFallbackTier::System => SoftwareOption {
-            tier,
-            title: "In the platform credential store alone".to_owned(),
-            risk: "The key is kept out of backups, but it is loaded into memory and can be read \
-                   by same-user processes."
-                .to_owned(),
-        },
-        SoftwareFallbackTier::File | SoftwareFallbackTier::Unknown => SoftwareOption {
-            tier,
-            title: "In an owner-only file alone".to_owned(),
-            risk: "The plaintext key sits in this machine's data directory and can travel with \
-                   backups, synced directories, and copies."
-                .to_owned(),
-        },
-    }
+    probe_result_from_status(&status)
 }
 
 /// The Relay a refusal says a login is needed at, where that is why: what

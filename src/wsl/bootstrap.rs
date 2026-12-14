@@ -2643,6 +2643,7 @@ mod tests {
             record: None,
             upgrade_offer: None,
             software_consent: None,
+            pq_probe: None,
         }
     }
 

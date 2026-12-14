@@ -97,7 +97,7 @@ pub use identity_step::{
     CANCELLED_IN_PLACE, FirstUseProbeResult, FirstUseTarget, HEADING as IDENTITY_STEP_HEADING,
     HybridOption, IdentityStep, IdentityStepAction, LONG_WAIT_AT, LONG_WAIT_NOTICE, ProbeRow,
     ProbeRowStatus, RequestingOverlay, SLOW_WAIT_AT, SLOW_WAIT_NOTICE, SOFTWARE_QUESTION,
-    SoftwareOption,
+    SoftwareOption, default_probe_checklist, probe_result_from_status,
 };
 pub use integrations::{
     ForgeAnswer, ForgeAsk, IntegrationsInputCommand, IntegrationsTarget, TypedText,

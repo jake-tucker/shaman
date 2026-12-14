@@ -598,6 +598,9 @@ pub(super) fn spawn_detached(
     if let Some(store) = config.runtime.identity_store() {
         command.arg("--identity-store").arg(store.to_string());
     }
+    if let Some(strategy) = config.runtime.identity_strategy() {
+        command.arg("--identity-strategy").arg(strategy.to_string());
+    }
     if let Some(handoff) = config.election_handoff {
         command
             .arg("--election-handoff-ms")

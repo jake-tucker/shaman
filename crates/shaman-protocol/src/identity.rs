@@ -414,6 +414,127 @@ pub struct IdentityStatus {
     /// Machine-local per-tier software consent state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub software_consent: Option<SoftwareTierConsentStatus>,
+    /// Detailed post-quantum capability probe result returned when `probe=true`
+    /// is asked over local administration (Spec #1130). Outside the held
+    /// Pairing wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_probe: Option<PqCapabilityProbeStatus>,
+}
+
+/// Detailed post-quantum capability probe result returned by local
+/// `GET /v1/server/identity?probe=true` for interactive first-use choosers
+/// (Spec #1130). Local administration only — outside the held Pairing wire.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PqCapabilityProbeStatus {
+    /// Hardware ML-DSA-87 is available; skip any chooser and prepare directly.
+    HardwareMlDsa87 {
+        storage_label: String,
+        folded_summary: String,
+    },
+    /// Hardware ML-DSA-65 is available; skip any chooser and prepare directly.
+    HardwareMlDsa65 {
+        storage_label: String,
+        folded_summary: String,
+    },
+    /// Hybrid P-256 + ML-DSA-65 is the strongest available choice (preselected
+    /// without warning); optional secondary software-alone option behind a
+    /// Cancel-default confirmation.
+    HybridChoice {
+        hybrid_storage_label: String,
+        hardware_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        software_tier: Option<SoftwareFallbackTier>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        software_storage_label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unavailable_summary: Option<String>,
+        folded_summary: String,
+    },
+    /// Hardware and hybrid are confirmed unsupported; only software alone is
+    /// available (opens on "Use software alone?" defaulting to explicit acceptance).
+    SoftwareOnly {
+        tier: SoftwareFallbackTier,
+        storage_label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unavailable_summary: Option<String>,
+        folded_summary: String,
+    },
+    /// Blocked by lock, permissions, timeout, or unknown support; offer
+    /// remediation and retry without descending silently.
+    Blocked {
+        cause: String,
+        remediation: String,
+        folded_summary: String,
+    },
+}
+
+/// Explicit strategy requested on local identity administration commands
+/// (`--identity hardware|hybrid|software` or interactive first-use chooser).
+/// Local administration only — outside the held Pairing wire.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdentityStrategyChoice {
+    Hardware,
+    Hybrid,
+    Software,
+}
+
+impl std::fmt::Display for IdentityStrategyChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Hardware => f.write_str("hardware"),
+            Self::Hybrid => f.write_str("hybrid"),
+            Self::Software => f.write_str("software"),
+        }
+    }
+}
+
+impl std::str::FromStr for IdentityStrategyChoice {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "hardware" => Ok(Self::Hardware),
+            "hybrid" => Ok(Self::Hybrid),
+            "software" => Ok(Self::Software),
+            other => Err(format!(
+                "invalid identity strategy {other:?}: expected `hardware`, `hybrid` or `software`"
+            )),
+        }
+    }
+}
+
+/// Optional explicit strategy/store requested on `POST /v1/server/identity/rotate`.
+/// Local administration only — outside the held Pairing wire.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct IdentityRotateRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<IdentityStrategyChoice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub software_store: Option<SoftwareFallbackTier>,
+}
+
+/// Optional explicit strategy/store requested on `POST /v1/server/identity/ensure`
+/// to create a first-use identity without altering any existing working identity.
+/// Local administration only — outside the held Pairing wire.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct IdentityEnsureRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<IdentityStrategyChoice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub software_store: Option<SoftwareFallbackTier>,
+}
+
+/// What `POST /v1/server/identity/ensure` answers: the key in place now,
+/// whether one was newly created at first use, and any weaker-choice warning.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct IdentityEnsureAnswer {
+    pub status: IdentityStatus,
+    #[serde(default)]
+    pub created: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 /// What `GET /v1/server/identity` is asked.
@@ -467,6 +588,10 @@ pub struct IdentityRotateAnswer {
     #[serde(default)]
     pub old_fingerprint: Option<String>,
     pub cleared: IdentityCleared,
+    /// Optional warning emitted when an explicit `--identity` override chose a
+    /// weaker strategy or software-only storage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 /// What `POST /v1/server/identity/reset` answers: how the identity stands,

@@ -25,7 +25,8 @@ use crate::{
     },
     protocol::{
         HardwareProbeOutcome, IdentityBacking, IdentityBlastRadius, IdentityCleared,
-        IdentityKeyProblem, IdentityProblemDisposition, IdentityStatus, LocalIdentityRecordState,
+        IdentityEnsureRequest, IdentityKeyProblem, IdentityProblemDisposition,
+        IdentityRotateRequest, IdentityStatus, IdentityStrategyChoice, LocalIdentityRecordState,
         SessionError, SoftwareFallbackTier,
     },
     serving::{
@@ -34,7 +35,6 @@ use crate::{
             InstallMode, LoadedIdentity, PrepareRequest, ProbeCancellation, ProbeOutcome,
             ProbeReport,
         },
-        identity_policy::PqIdentityPolicy,
         identity_selection::{
             IDENTITY_CONSENT_REQUIRED_EXIT_CODE, IdentityBuildKind, IdentityControls,
             InteractionMode, SelectedTarget, SelectionDecision, SoftwareStoreControl,
@@ -71,6 +71,23 @@ impl From<IdentityStrategyArg> for StrategyControl {
             IdentityStrategyArg::Hybrid => Self::Hybrid,
             IdentityStrategyArg::Software => Self::Software,
         }
+    }
+}
+
+impl From<IdentityStrategyArg> for IdentityStrategyChoice {
+    fn from(arg: IdentityStrategyArg) -> Self {
+        match arg {
+            IdentityStrategyArg::Hardware => Self::Hardware,
+            IdentityStrategyArg::Hybrid => Self::Hybrid,
+            IdentityStrategyArg::Software => Self::Software,
+        }
+    }
+}
+
+fn software_store_to_protocol(store: SoftwareStoreControl) -> SoftwareFallbackTier {
+    match store {
+        SoftwareStoreControl::System => SoftwareFallbackTier::System,
+        SoftwareStoreControl::File => SoftwareFallbackTier::File,
     }
 }
 
@@ -201,13 +218,17 @@ pub async fn identity(config: ManagedClientConfig, command: Option<IdentityComma
     finished.unwrap_or_else(|error| identity_failed(&error, &mut err))
 }
 
-/// Validates and enforces an explicit `--identity hardware|hybrid|software` CLI
-/// flag alongside `SHAMAN_IDENTITY_STORE` and persisted software consent.
+/// Validates an explicit `--identity hardware|hybrid|software` CLI flag
+/// alongside `SHAMAN_IDENTITY_STORE`.
 ///
 /// Rejects `SHAMAN_IDENTITY_STORE=hardware` and conflicting hardware/store
-/// overrides with `BAD_COMMAND_LINE`, and rejects unconsented `--identity
-/// software` on release builds with `IDENTITY_CONSENT_REQUIRED` (`6`) and an
-/// actionable remedy.
+/// overrides with `BAD_COMMAND_LINE`. Matches [`IdentityControls::cli_grants_consent`]:
+/// `--identity software` (with default/`system` store) grants CLI consent for
+/// the platform credential store, and `--identity software` together with
+/// `SHAMAN_IDENTITY_STORE=file` grants CLI consent for plaintext file storage;
+/// missing consent without `--identity software` (or falling back to file
+/// without `SHAMAN_IDENTITY_STORE=file`) fails at evaluation with
+/// `IDENTITY_CONSENT_REQUIRED` (`6`) and an actionable remedy.
 pub fn enforce_identity_strategy_arg(
     data_dir: &std::path::Path,
     strategy: Option<IdentityStrategyArg>,
@@ -236,21 +257,21 @@ pub fn enforce_identity_strategy_arg_for_this_build(
 }
 
 pub(crate) fn build_identity_controls(
-    data_dir: &std::path::Path,
+    _data_dir: &std::path::Path,
     strategy: Option<IdentityStrategyArg>,
     store_env_raw: Option<&str>,
     release_build: bool,
     err: &mut dyn Write,
 ) -> Result<Option<IdentityControls>, u8> {
-    let Some(arg) = strategy else {
-        return Ok(None);
-    };
     let software_store = match parse_pq_software_store_env(store_env_raw) {
         Ok(store) => store,
         Err(message) => {
             say(err, &format!("Error: {message}"));
             return Err(BAD_COMMAND_LINE);
         }
+    };
+    let Some(arg) = strategy else {
+        return Ok(None);
     };
     if arg == IdentityStrategyArg::Hardware && software_store.is_some() {
         say(
@@ -265,38 +286,43 @@ pub(crate) fn build_identity_controls(
     } else {
         IdentityBuildKind::Debug
     };
-    let controls = IdentityControls {
+    Ok(Some(IdentityControls {
         build,
         strategy: Some(arg.into()),
         software_store,
         interaction: InteractionMode::Unattended,
-    };
-    if arg == IdentityStrategyArg::Software && release_build {
-        let policy = PqIdentityPolicy::read(data_dir).unwrap_or_default();
-        let (consented, remedy_tier) = match software_store {
-            Some(SoftwareStoreControl::System) => (policy.software_consent.system, "system"),
-            Some(SoftwareStoreControl::File) => (policy.software_consent.file, "file"),
-            None => (
-                policy.software_consent.system || policy.software_consent.file,
-                "system",
-            ),
-        };
-        if !consented {
-            say(
-                err,
-                "Error: software-only identity requires explicit consent on this machine.",
-            );
-            say(
-                err,
-                &format!(
-                    "Run `shaman server identity allow-software {remedy_tier}` to allow \
-                     software-only identity creation on this machine, then retry."
-                ),
-            );
-            return Err(IDENTITY_CONSENT_REQUIRED);
+    }))
+}
+
+/// Ensures the running Server has an identity key created under `strategy`
+/// (and optional `SHAMAN_IDENTITY_STORE`) if none exists yet, emitting any
+/// weaker-choice warning on `err` and leaving any existing identity untouched.
+pub(crate) async fn ensure_cli_identity_strategy(
+    administration: &Administration,
+    strategy: IdentityStrategyArg,
+    store_env_raw: Option<&str>,
+    err: &mut dyn Write,
+) -> Result<(), u8> {
+    let software_store = match parse_pq_software_store_env(store_env_raw) {
+        Ok(store) => store,
+        Err(message) => {
+            say(err, &format!("Error: {message}"));
+            return Err(BAD_COMMAND_LINE);
         }
+    };
+    let request = IdentityEnsureRequest {
+        strategy: Some(strategy.into()),
+        software_store: software_store.map(software_store_to_protocol),
+    };
+    match administration.ensure_identity(request).await {
+        Ok(ensured) => {
+            if let Some(warning) = ensured.warning {
+                say(err, &format!("Warning: {warning}"));
+            }
+            Ok(())
+        }
+        Err(error) => Err(identity_failed(&error, err)),
     }
-    Ok(Some(controls))
 }
 
 /// What this machine's own Server says of its identity key: the `Identity:`
@@ -678,6 +704,14 @@ async fn rotate(
     yes: bool,
     err: &mut dyn Write,
 ) -> anyhow::Result<u8> {
+    let store_env = std::env::var(IDENTITY_STORE_ENV).ok();
+    let software_store = match parse_pq_software_store_env(store_env.as_deref()) {
+        Ok(store) => store,
+        Err(message) => {
+            say(err, &format!("Error: {message}"));
+            return Ok(BAD_COMMAND_LINE);
+        }
+    };
     if strategy == Some(IdentityStrategyArg::Hardware) {
         let current = reached.status(false).await?;
         if let Some(chosen @ ("system" | "file")) =
@@ -705,9 +739,23 @@ async fn rotate(
         return Ok(FAILED);
     }
     let rotated = match reached {
-        Reached::Online(administration) => administration.rotate_identity().await?,
-        Reached::AtRest { admin, .. } => admin.rotate().await?,
+        Reached::Online(administration) => {
+            administration
+                .rotate_identity_with(IdentityRotateRequest {
+                    strategy: strategy.map(Into::into),
+                    software_store: software_store.map(software_store_to_protocol),
+                })
+                .await?
+        }
+        Reached::AtRest { admin, .. } => {
+            admin
+                .rotate_with_strategy(strategy.map(Into::into), software_store)
+                .await?
+        }
     };
+    if let Some(warning) = &rotated.warning {
+        say(err, &format!("Warning: {warning}"));
+    }
     say(
         err,
         &format!(
@@ -770,6 +818,13 @@ fn cleared_said(cleared: &IdentityCleared) -> String {
     )
 }
 
+fn identity_problem_exit_code(problem: &IdentityKeyProblem) -> u8 {
+    match problem.disposition {
+        IdentityProblemDisposition::FallbackEligible { .. } => IDENTITY_CONSENT_REQUIRED,
+        _ => FAILED,
+    }
+}
+
 /// Says why an identity command could not do as it was asked, answering the
 /// status to exit with.
 fn identity_failed(error: &anyhow::Error, err: &mut dyn Write) -> u8 {
@@ -779,7 +834,7 @@ fn identity_failed(error: &anyhow::Error, err: &mut dyn Write) -> u8 {
         .map(crate::serving::IdentityKeyUnavailable::problem)
     {
         say_identity_problem(&problem, err);
-        return FAILED;
+        return identity_problem_exit_code(&problem);
     }
     super::failed(error, err)
 }
@@ -821,14 +876,18 @@ pub(super) fn say_identity_problem(problem: &IdentityKeyProblem, err: &mut dyn W
 /// Says why a command failed where the Server's refusal says why in kind
 /// that its identity key could not be got, answering whether it did.
 pub(crate) fn said_identity_refusal(error: &anyhow::Error, err: &mut dyn Write) -> bool {
-    let Some(problem) = error
+    identity_refusal_exit_code(error, err).is_some()
+}
+
+/// Says why a command failed where the Server's refusal says why in kind that
+/// its identity key could not be got, answering the CLI exit status to return
+/// (`IDENTITY_CONSENT_REQUIRED` when software consent is missing, else `FAILED`).
+pub(crate) fn identity_refusal_exit_code(error: &anyhow::Error, err: &mut dyn Write) -> Option<u8> {
+    let problem = error
         .downcast_ref::<SessionError>()
-        .and_then(|refusal| refusal.identity_problem.as_deref())
-    else {
-        return false;
-    };
+        .and_then(|refusal| refusal.identity_problem.as_deref())?;
     say_identity_problem(problem, err);
-    true
+    Some(identity_problem_exit_code(problem))
 }
 
 /// `text` with its first letter capitalised, as a sentence begins.
@@ -1135,6 +1194,7 @@ mod tests {
             record: None,
             upgrade_offer: None,
             software_consent: None,
+            pq_probe: None,
         }
     }
 
@@ -1753,40 +1813,45 @@ mod tests {
         );
         assert!(String::from_utf8(err).unwrap().contains("conflicts"));
 
-        // --identity software on release build without consent returns exit 6 + remedy.
+        // --identity software grants explicit CLI consent for system store, and
+        // --identity software + SHAMAN_IDENTITY_STORE=file grants file consent
+        // (matching IdentityControls::cli_grants_consent and Spec #1130).
         let mut err = Vec::new();
-        assert_eq!(
-            enforce_identity_strategy_arg(
-                dir.path(),
-                Some(IdentityStrategyArg::Software),
-                Some("file"),
-                true,
-                &mut err,
-            ),
-            Err(IDENTITY_CONSENT_REQUIRED)
+        let sw_system = build_identity_controls(
+            dir.path(),
+            Some(IdentityStrategyArg::Software),
+            None,
+            true,
+            &mut err,
+        )
+        .expect("--identity software allowed")
+        .expect("controls populated");
+        assert_eq!(sw_system.strategy, Some(StrategyControl::Software));
+        assert_eq!(sw_system.software_store, None);
+        assert!(
+            sw_system
+                .cli_grants_consent(crate::serving::identity_policy::SoftwareFallbackTier::System)
         );
-        let msg = String::from_utf8(err).unwrap();
-        assert!(msg.contains("allow-software file"), "{msg}");
+        assert!(
+            !sw_system
+                .cli_grants_consent(crate::serving::identity_policy::SoftwareFallbackTier::File)
+        );
 
-        // Granting file consent allows --identity software with SHAMAN_IDENTITY_STORE=file.
-        PqIdentityPolicy::change_with(dir.path(), crate::runtime::replace_private_file, |policy| {
-            policy
-                .software_consent
-                .grant(crate::serving::identity_policy::SoftwareFallbackTier::File);
-        })
-        .unwrap();
         let mut err = Vec::new();
-        let controls = build_identity_controls(
+        let sw_file = build_identity_controls(
             dir.path(),
             Some(IdentityStrategyArg::Software),
             Some("file"),
             true,
             &mut err,
         )
-        .expect("consented software allowed")
+        .expect("--identity software + SHAMAN_IDENTITY_STORE=file allowed")
         .expect("controls populated");
-        assert_eq!(controls.strategy, Some(StrategyControl::Software));
-        assert_eq!(controls.software_store, Some(SoftwareStoreControl::File));
+        assert_eq!(sw_file.strategy, Some(StrategyControl::Software));
+        assert_eq!(sw_file.software_store, Some(SoftwareStoreControl::File));
+        assert!(
+            sw_file.cli_grants_consent(crate::serving::identity_policy::SoftwareFallbackTier::File)
+        );
         assert_eq!(
             enforce_identity_strategy_arg(
                 dir.path(),
@@ -1816,6 +1881,7 @@ mod tests {
                     record: Some(record),
                     upgrade_offer,
                     software_consent: None,
+                    pq_probe: None,
                 }
             };
 

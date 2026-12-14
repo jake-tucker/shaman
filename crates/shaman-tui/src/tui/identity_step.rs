@@ -848,6 +848,171 @@ fn lower_lead(text: &str) -> String {
     }
 }
 
+/// Initial live probe checklist shown while checking this machine's hardware
+/// and key stores during first-use identity discovery.
+pub fn default_probe_checklist() -> Vec<ProbeRow> {
+    vec![
+        ProbeRow {
+            label: "Hardware ML-DSA-87".to_owned(),
+            status: ProbeRowStatus::Checking,
+            detail: None,
+        },
+        ProbeRow {
+            label: "Hardware ML-DSA-65".to_owned(),
+            status: ProbeRowStatus::Pending,
+            detail: None,
+        },
+        ProbeRow {
+            label: "Hybrid (P-256 with ML-DSA-65)".to_owned(),
+            status: ProbeRowStatus::Pending,
+            detail: None,
+        },
+        ProbeRow {
+            label: "Platform credential store".to_owned(),
+            status: ProbeRowStatus::Pending,
+            detail: None,
+        },
+    ]
+}
+
+/// Maps a probed [`crate::protocol::IdentityStatus`] (returned by
+/// `GET /v1/server/identity?probe=true`) into the exact [`FirstUseProbeResult`]
+/// driving the inline `"This machine's identity"` step.
+pub fn probe_result_from_status(status: &crate::protocol::IdentityStatus) -> FirstUseProbeResult {
+    use crate::protocol::{HardwareProbeOutcome, PqCapabilityProbeStatus};
+
+    if let Some(pq) = &status.pq_probe {
+        return match pq {
+            PqCapabilityProbeStatus::HardwareMlDsa87 {
+                storage_label,
+                folded_summary,
+            } => FirstUseProbeResult::HardwareReady {
+                target: FirstUseTarget::HardwareMlDsa87,
+                storage_label: storage_label.clone(),
+                folded_summary: folded_summary.clone(),
+            },
+            PqCapabilityProbeStatus::HardwareMlDsa65 {
+                storage_label,
+                folded_summary,
+            } => FirstUseProbeResult::HardwareReady {
+                target: FirstUseTarget::HardwareMlDsa65,
+                storage_label: storage_label.clone(),
+                folded_summary: folded_summary.clone(),
+            },
+            PqCapabilityProbeStatus::HybridChoice {
+                hybrid_storage_label,
+                hardware_name,
+                software_tier,
+                software_storage_label,
+                unavailable_summary,
+                folded_summary,
+            } => FirstUseProbeResult::HybridStrongest {
+                hybrid: HybridOption {
+                    title: format!("Split between {hybrid_storage_label}"),
+                    hardware_name: hardware_name.clone(),
+                },
+                software: software_tier.map(|tier| {
+                    software_option_with_label(tier, software_storage_label.as_deref())
+                }),
+                unavailable_summary: unavailable_summary.clone(),
+                folded_summary: folded_summary.clone(),
+            },
+            PqCapabilityProbeStatus::SoftwareOnly {
+                tier,
+                storage_label,
+                unavailable_summary,
+                folded_summary,
+            } => FirstUseProbeResult::SoftwareOnly {
+                software: software_option_with_label(*tier, Some(storage_label.as_str())),
+                unavailable_summary: unavailable_summary.clone(),
+                folded_summary: folded_summary.clone(),
+            },
+            PqCapabilityProbeStatus::Blocked {
+                cause,
+                remediation,
+                folded_summary,
+            } => FirstUseProbeResult::Blocked {
+                cause: cause.clone(),
+                remediation: remediation.clone(),
+                folded_summary: folded_summary.clone(),
+            },
+        };
+    }
+
+    let Some(probe) = &status.hardware_probe else {
+        let tier = status
+            .strongest_software_tier
+            .unwrap_or(SoftwareFallbackTier::File);
+        return FirstUseProbeResult::SoftwareOnly {
+            software: software_option_with_label(tier, None),
+            unavailable_summary: None,
+            folded_summary: "Checked software identity storage".to_owned(),
+        };
+    };
+
+    match probe.outcome {
+        HardwareProbeOutcome::Available => FirstUseProbeResult::HardwareReady {
+            target: FirstUseTarget::HardwareMlDsa87,
+            storage_label: format!("the {}", probe.backend),
+            folded_summary: format!("Checked {}", probe.backend),
+        },
+        HardwareProbeOutcome::Unavailable => {
+            let tier = status
+                .strongest_software_tier
+                .unwrap_or(SoftwareFallbackTier::File);
+            FirstUseProbeResult::SoftwareOnly {
+                software: software_option_with_label(tier, None),
+                unavailable_summary: probe.cause.clone(),
+                folded_summary: format!("{} unavailable; software fallback ready", probe.backend),
+            }
+        }
+        HardwareProbeOutcome::FixableBlock | HardwareProbeOutcome::Transient => {
+            FirstUseProbeResult::Blocked {
+                cause: probe
+                    .cause
+                    .clone()
+                    .unwrap_or_else(|| format!("{} is not ready yet", probe.backend)),
+                remediation: probe
+                    .remediation
+                    .clone()
+                    .unwrap_or_else(|| "Resolve the block and press r to check again.".to_owned()),
+                folded_summary: format!("{} blocked", probe.backend),
+            }
+        }
+    }
+}
+
+fn software_option_with_label(
+    tier: SoftwareFallbackTier,
+    storage_label: Option<&str>,
+) -> SoftwareOption {
+    match tier {
+        SoftwareFallbackTier::System => {
+            let label = storage_label.unwrap_or("the platform credential store");
+            SoftwareOption {
+                tier,
+                title: format!("In {label} alone"),
+                risk: format!(
+                    "Keys kept in {label} alone are kept out of backups, but can be read into \
+                     memory and extracted from a compromised machine by another process running \
+                     as this user."
+                ),
+            }
+        }
+        SoftwareFallbackTier::File | SoftwareFallbackTier::Unknown => {
+            let label = storage_label.unwrap_or("an owner-only file");
+            SoftwareOption {
+                tier,
+                title: format!("In {label} alone"),
+                risk: format!(
+                    "Keys kept in {label} alone sit in plaintext on disk, may be extracted from a \
+                     compromised machine, and travel with backups, synced directories, and copies."
+                ),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

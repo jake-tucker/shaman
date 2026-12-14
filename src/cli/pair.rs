@@ -41,8 +41,8 @@ use crate::{
 
 use super::{
     BAD_COMMAND_LINE, FAILED, IDENTITY_STORE_ENV, INTERRUPTED, IdentityStrategyArg,
-    InviteGrantArguments, SUCCESS, enforce_identity_strategy_arg, invite_refused, reach_server,
-    say, serving_change_said, way_left_out_said,
+    InviteGrantArguments, SUCCESS, enforce_identity_strategy_arg, ensure_cli_identity_strategy,
+    invite_refused, reach_server, say, serving_change_said, way_left_out_said,
 };
 
 /// Direct-transfer instruction shown on `D` (contains no peer-controlled text,
@@ -406,7 +406,7 @@ impl PairTerminal for StdPairTerminal {
 }
 
 /// Entry point for `shaman serve pair`.
-pub async fn pair(config: ManagedClientConfig, arguments: PairArguments) -> u8 {
+pub async fn pair(mut config: ManagedClientConfig, arguments: PairArguments) -> u8 {
     let mut terminal = StdPairTerminal::now();
     if !terminal.is_interactive() {
         terminal.write_line(
@@ -416,8 +416,8 @@ pub async fn pair(config: ManagedClientConfig, arguments: PairArguments) -> u8 {
         return FAILED;
     }
 
+    let store_env = std::env::var(IDENTITY_STORE_ENV).ok();
     if let Some(strategy) = arguments.identity {
-        let store_env = std::env::var(IDENTITY_STORE_ENV).ok();
         let mut err = std::io::stderr();
         if let Err(code) = enforce_identity_strategy_arg(
             config.runtime().data_dir(),
@@ -428,12 +428,24 @@ pub async fn pair(config: ManagedClientConfig, arguments: PairArguments) -> u8 {
         ) {
             return code;
         }
+        config = config.with_identity_strategy(strategy.into());
     }
 
     let mut err = std::io::stderr();
     let Some(client) = reach_server(config, &mut err).await else {
         return FAILED;
     };
+    if let Some(strategy) = arguments.identity
+        && let Err(code) = ensure_cli_identity_strategy(
+            &client.administration(),
+            strategy,
+            store_env.as_deref(),
+            &mut err,
+        )
+        .await
+    {
+        return code;
+    }
     let backend = ManagedPairBackend { client };
     run_interactive_pair(&backend, &mut terminal, &arguments, Uuid::new_v4()).await
 }

@@ -450,10 +450,36 @@ impl Administration {
     /// Replaces the local Server's identity key, ending every Pairing and
     /// Relay Login it has.
     pub async fn rotate_identity(&self) -> Result<crate::protocol::IdentityRotateAnswer> {
+        self.rotate_identity_with(crate::protocol::IdentityRotateRequest::default())
+            .await
+    }
+
+    /// Replaces the local Server's identity key using an explicit `--identity`
+    /// strategy and/or software store override, ending every Pairing and Relay
+    /// Login it has.
+    pub async fn rotate_identity_with(
+        &self,
+        request: crate::protocol::IdentityRotateRequest,
+    ) -> Result<crate::protocol::IdentityRotateAnswer> {
         self.post(
             &["server", "identity", "rotate"],
-            &serde_json::json!({}),
+            &request,
             "Identity rotation command",
+        )
+        .await
+    }
+
+    /// Ensures the local Server has an identity key, creating one at first use
+    /// with the requested strategy/store if none exists yet, and leaving any
+    /// existing working identity untouched.
+    pub async fn ensure_identity(
+        &self,
+        request: crate::protocol::IdentityEnsureRequest,
+    ) -> Result<crate::protocol::IdentityEnsureAnswer> {
+        self.post(
+            &["server", "identity", "ensure"],
+            &request,
+            "Identity first-use creation command",
         )
         .await
     }
