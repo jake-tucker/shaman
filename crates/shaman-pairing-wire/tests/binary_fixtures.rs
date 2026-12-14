@@ -2,11 +2,15 @@
 //! Pairing wire introduced at `PROTOCOL_FLOOR = 147` (ADR-0117, Spec #1130):
 //!
 //! 1. Canonical post-quantum identities (ML-DSA-87, ML-DSA-65, and RFC 10073
-//!    composite ML-DSA-65 + ECDSA-P256-SHA256) and BLAKE3-256 fingerprints.
+//!    composite ML-DSA-65 + ECDSA-P256-SHA512) and BLAKE3-256 fingerprints.
 //! 2. RFC 9925 unsigned X.509 leaves, including the `0x0906`, `0x0905`, and
 //!    `0xFE45` TLS 1.3 signature schemes and enrolment token CN encoding.
 //! 3. Binary `shaman-v2-` Invites (Base32 text and raw binary framing).
 //! 4. Experimental `shaman-interactive/1` binary wire frames and ALPN suite.
+//!
+//! Every fixture asserts exact pinned golden bytes, fingerprints, and strings
+//! (not round-trip identity alone) so any accidental wire-format drift fails
+//! CI immediately.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
@@ -33,8 +37,33 @@ use shaman_pairing::{
 use shaman_protocol::Way;
 use shaman_tls::{PQ_SIGNATURE_SCHEMES, SHAMAN_COMPOSITE_TLS_SCHEME, rustls_signature_scheme};
 
+fn hex_decode(hex: &str) -> Vec<u8> {
+    assert_eq!(hex.len() % 2, 0, "even hex length");
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("valid hex byte"))
+        .collect()
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+struct GoldenIdentityVector<'a> {
+    name: &'a str,
+    identity: &'a CanonicalIdentity,
+    total_len: usize,
+    prefix: [u8; 2],
+    spki_header_hex: &'a str,
+    fingerprint_hex: &'a str,
+    server_header_hex: &'a str,
+    client_header_hex: &'a str,
+    enroll_header_hex: &'a str,
+    leaf_trailer_hex: &'a str,
+}
+
 #[test]
-fn canonical_pq_identities_and_unsigned_leaves_keep_frozen_wire_layout() {
+fn canonical_pq_identities_and_unsigned_leaves_match_golden_vectors() {
     assert_eq!(u16::from(SHAMAN_COMPOSITE_TLS_SCHEME), 0xFE45);
     assert_eq!(
         PQ_SIGNATURE_SCHEMES.map(u16::from),
@@ -73,35 +102,129 @@ fn canonical_pq_identities_and_unsigned_leaves_keep_frozen_wire_layout() {
         P256PublicKey::from_uncompressed(&p256_uncompressed).expect("valid uncompressed P-256"),
     );
 
-    // Every canonical identity round-trips through an RFC 9925 unsigned leaf
-    // (server leaf, ordinary client leaf, and enrolment client leaf carrying
-    // the Invite token in its CN), preserving its exact 32-byte BLAKE3-256
-    // fingerprint.
+    let vectors = [
+        GoldenIdentityVector {
+            name: "software-ml-dsa-87",
+            identity: &software_87,
+            total_len: 2616,
+            prefix: [0x01, 0x03],
+            spki_header_hex: "30820a32300b060960864801650304031303820a2100",
+            fingerprint_hex: "262947ec721380e10b94cdb9de70709cd2868487a928285d203a87b009db43ba",
+            server_header_hex: "30820ad830820ac5a003020102020101300a06082b0601050507062430183116301406035504030c0d7368616d616e2d7365727665723020170d3235303130313030303030305a180f39393939313233313233353935395a30183116301406035504030c0d7368616d616e2d736572766572",
+            client_header_hex: "30820ab830820aa5a003020102020101300a06082b060105050706243010310e300c06082b060105050719010c003020170d3235303130313030303030305a180f39393939313233313233353935395a3000",
+            enroll_header_hex: "30820afc30820ae9a003020102020101300a06082b060105050706243010310e300c06082b060105050719010c003020170d3235303130313030303030305a180f39393939313233313233353935395a30443142304006035504030c397368616d616e2d696e766974652d516b4a43516b4a43516b4a43516b4a43516b4a43516b4a43516b4a43516b4a43516b4a43516b4a43516b49",
+            leaf_trailer_hex: "a3233021301f06146982f78ce29debbf82be939e919fde8cac84cb7e0101ff040404020103300a06082b06010505070624030100",
+        },
+        GoldenIdentityVector {
+            name: "hardware-ml-dsa-87",
+            identity: &hardware_87,
+            total_len: 2616,
+            prefix: [0x01, 0x01],
+            spki_header_hex: "30820a32300b060960864801650304031303820a2100",
+            fingerprint_hex: "df47e818c6acc33198b37959df030416a75192e8447b2a33dcc2857fcd81cbc0",
+            server_header_hex: "30820ad830820ac5a003020102020101300a06082b0601050507062430183116301406035504030c0d7368616d616e2d7365727665723020170d3235303130313030303030305a180f39393939313233313233353935395a30183116301406035504030c0d7368616d616e2d736572766572",
+            client_header_hex: "30820ab830820aa5a003020102020101300a06082b060105050706243010310e300c06082b060105050719010c003020170d3235303130313030303030305a180f39393939313233313233353935395a3000",
+            enroll_header_hex: "30820afc30820ae9a003020102020101300a06082b060105050706243010310e300c06082b060105050719010c003020170d3235303130313030303030305a180f39393939313233313233353935395a30443142304006035504030c397368616d616e2d696e766974652d516b4a43516b4a43516b4a43516b4a43516b4a43516b4a43516b4a43516b4a43516b4a43516b4a43516b49",
+            leaf_trailer_hex: "a3233021301f06146982f78ce29debbf82be939e919fde8cac84cb7e0101ff040404020101300a06082b06010505070624030100",
+        },
+        GoldenIdentityVector {
+            name: "hardware-ml-dsa-65",
+            identity: &hardware_65,
+            total_len: 1976,
+            prefix: [0x01, 0x01],
+            spki_header_hex: "308207b2300b0609608648016503040312038207a100",
+            fingerprint_hex: "ed52fb6a8089c789ff6403571f90cba9598c7eccf7d1b9b6cbe91d66c6f465c0",
+            server_header_hex: "3082085830820845a003020102020101300a06082b0601050507062430183116301406035504030c0d7368616d616e2d7365727665723020170d3235303130313030303030305a180f39393939313233313233353935395a30183116301406035504030c0d7368616d616e2d736572766572",
+            client_header_hex: "3082083830820825a003020102020101300a06082b060105050706243010310e300c06082b060105050719010c003020170d3235303130313030303030305a180f39393939313233313233353935395a3000",
+            enroll_header_hex: "3082087c30820869a003020102020101300a06082b060105050706243010310e300c06082b060105050719010c003020170d3235303130313030303030305a180f39393939313233313233353935395a30443142304006035504030c397368616d616e2d696e766974652d516b4a43516b4a43516b4a43516b4a43516b4a43516b4a43516b4a43516b4a43516b4a43516b4a43516b49",
+            leaf_trailer_hex: "a3233021301f06146982f78ce29debbf82be939e919fde8cac84cb7e0101ff040404020101300a06082b06010505070624030100",
+        },
+        GoldenIdentityVector {
+            name: "hybrid-ml-dsa-65-ecdsa-p256-sha512",
+            identity: &hybrid,
+            total_len: 2040,
+            prefix: [0x01, 0x02],
+            spki_header_hex: "308207f2300a06082b0601050507062d038207e200",
+            fingerprint_hex: "5fb159d89c48c090b6cb138f056c3fa6f0b0d3370fe1762ce458a9883288fc23",
+            server_header_hex: "3082089830820885a003020102020101300a06082b0601050507062430183116301406035504030c0d7368616d616e2d7365727665723020170d3235303130313030303030305a180f39393939313233313233353935395a30183116301406035504030c0d7368616d616e2d736572766572",
+            client_header_hex: "3082087830820865a003020102020101300a06082b060105050706243010310e300c06082b060105050719010c003020170d3235303130313030303030305a180f39393939313233313233353935395a3000",
+            enroll_header_hex: "308208bc308208a9a003020102020101300a06082b060105050706243010310e300c06082b060105050719010c003020170d3235303130313030303030305a180f39393939313233313233353935395a30443142304006035504030c397368616d616e2d696e766974652d516b4a43516b4a43516b4a43516b4a43516b4a43516b4a43516b4a43516b4a43516b4a43516b4a43516b49",
+            leaf_trailer_hex: "a3233021301f06146982f78ce29debbf82be939e919fde8cac84cb7e0101ff040404020102300a06082b06010505070624030100",
+        },
+    ];
+
     let token = InviteToken::from_bytes([0x42_u8; 32]);
-    for identity in [&software_87, &hardware_87, &hardware_65, &hybrid] {
-        let server_leaf = build_server_leaf(identity);
+    for v in vectors {
+        let name = v.name;
+        assert_eq!(v.identity.as_bytes().len(), v.total_len, "{name} len");
+        assert_eq!(&v.identity.as_bytes()[..2], &v.prefix, "{name} prefix");
+        let spki_hdr = hex_decode(v.spki_header_hex);
+        assert_eq!(
+            &v.identity.spki_der()[..spki_hdr.len()],
+            spki_hdr.as_slice(),
+            "{name} SPKI header"
+        );
+        assert_eq!(
+            v.identity.fingerprint().to_hex(),
+            v.fingerprint_hex,
+            "{name} fingerprint"
+        );
+
+        let trailer = hex_decode(v.leaf_trailer_hex);
+        let assemble_golden = |hdr_hex: &str| {
+            let mut der = hex_decode(hdr_hex);
+            der.extend_from_slice(v.identity.spki_der());
+            der.extend_from_slice(&trailer);
+            der
+        };
+
+        let golden_server = assemble_golden(v.server_header_hex);
+        let server_leaf = build_server_leaf(v.identity);
+        assert_eq!(
+            server_leaf.as_ref(),
+            golden_server.as_slice(),
+            "{name} server leaf DER"
+        );
         let parsed_server =
-            parse_unsigned_leaf(&server_leaf, &[], LeafRole::Server).expect("parse");
-        assert_eq!(parsed_server.identity, *identity);
-        assert_eq!(parsed_server.identity.fingerprint(), identity.fingerprint());
+            parse_unsigned_leaf(&server_leaf, &[], LeafRole::Server).expect("parse server leaf");
+        assert_eq!(parsed_server.identity, *v.identity);
         assert_eq!(parsed_server.enrollment_token, None);
 
-        let client_leaf = build_client_leaf(identity, None);
+        let golden_client = assemble_golden(v.client_header_hex);
+        let client_leaf = build_client_leaf(v.identity, None);
+        assert_eq!(
+            client_leaf.as_ref(),
+            golden_client.as_slice(),
+            "{name} client leaf DER"
+        );
         let parsed_client =
-            parse_unsigned_leaf(&client_leaf, &[], LeafRole::Client).expect("parse");
-        assert_eq!(parsed_client.identity, *identity);
+            parse_unsigned_leaf(&client_leaf, &[], LeafRole::Client).expect("parse client leaf");
+        assert_eq!(parsed_client.identity, *v.identity);
         assert_eq!(parsed_client.enrollment_token, None);
 
-        let enroll_leaf = build_client_leaf(identity, Some(&token));
+        let golden_enroll = assemble_golden(v.enroll_header_hex);
+        let enroll_leaf = build_client_leaf(v.identity, Some(&token));
+        assert_eq!(
+            enroll_leaf.as_ref(),
+            golden_enroll.as_slice(),
+            "{name} enroll leaf DER"
+        );
         let parsed_enroll =
-            parse_unsigned_leaf(&enroll_leaf, &[], LeafRole::Client).expect("parse");
-        assert_eq!(parsed_enroll.identity, *identity);
+            parse_unsigned_leaf(&enroll_leaf, &[], LeafRole::Client).expect("parse enroll leaf");
+        assert_eq!(parsed_enroll.identity, *v.identity);
         assert_eq!(parsed_enroll.enrollment_token.as_ref(), Some(&token));
     }
 }
 
 #[test]
-fn invite_v2_binary_and_text_wire_fixture_is_stable() {
+fn invite_v2_binary_and_text_match_golden_vectors() {
+    const GOLDEN_INVITE_BINARY_HEX: &str = "1111111111111111111111111111111111111111111111111111111111111111\
+         2222222222222222222222222222222222222222222222222222222222222222\
+         0c666978747572652d686f7374\
+         0106c000020a20fb\
+         031172656c61792e6578616d706c652e636f6d";
+    const GOLDEN_INVITE_TEXT: &str = "shaman-v2-CEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEISEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIQMMZUXQ5DVOJSS22DPON2ACBWAAABAUIH3AMIXEZLMMF4S4ZLYMFWXA3DFFZRW63I";
+
     let invite = InviteV2 {
         serving_pin: IdentityPin::from_bytes([0x11_u8; 32]),
         token: InviteToken::from_bytes([0x22_u8; 32]),
@@ -116,49 +239,59 @@ fn invite_v2_binary_and_text_wire_fixture_is_stable() {
     };
 
     let binary = encode_invite_v2_binary(&invite).expect("encode binary invite");
+    assert_eq!(hex_encode(&binary), GOLDEN_INVITE_BINARY_HEX);
     assert_eq!(
-        decode_invite_v2_binary(&binary).expect("decode binary invite"),
+        decode_invite_v2_binary(&hex_decode(GOLDEN_INVITE_BINARY_HEX))
+            .expect("decode golden binary invite"),
         invite
     );
 
     let text = encode_invite_v2(&invite).expect("encode text invite");
-    assert!(text.0.starts_with("shaman-v2-"));
+    assert_eq!(text.0, GOLDEN_INVITE_TEXT);
     assert_eq!(
-        parse_invite_v2(&text.0).expect("decode text invite"),
+        parse_invite_v2(GOLDEN_INVITE_TEXT).expect("decode golden text invite"),
         invite
     );
 }
 
 #[test]
-fn interactive_pairing_v1_binary_frames_and_suite_are_stable() {
+fn interactive_pairing_v1_frames_match_golden_vectors() {
     assert_eq!(INTERACTIVE_ALPN, b"shaman-interactive/1");
     assert_eq!(SUITE_ID, "shaman-interactive/1");
 
+    let mut golden_commitment = Vec::with_capacity(FRAME_COMMITMENT_LEN);
+    golden_commitment.push(FRAME_COMMITMENT);
+    golden_commitment.extend_from_slice(&[0xBB_u8; COMMITMENT_LEN]);
     let commitment = encode_commitment_frame(&[0xBB_u8; COMMITMENT_LEN]);
-    assert_eq!(commitment.len(), FRAME_COMMITMENT_LEN);
-    assert_eq!(commitment[0], FRAME_COMMITMENT);
+    assert_eq!(commitment.as_slice(), golden_commitment.as_slice());
     assert_eq!(
-        decode_commitment_frame(&commitment).expect("decode commitment"),
+        decode_commitment_frame(&golden_commitment).expect("decode golden commitment"),
         [0xBB_u8; COMMITMENT_LEN]
     );
 
+    let mut golden_response = Vec::with_capacity(FRAME_RESPONSE_LEN);
+    golden_response.push(FRAME_RESPONSE);
+    golden_response.extend_from_slice(&[0xCC_u8; SHARE_LEN]);
     let response = encode_response_frame(&[0xCC_u8; SHARE_LEN]);
-    assert_eq!(response.as_bytes().len(), FRAME_RESPONSE_LEN);
-    assert_eq!(response.as_bytes()[0], FRAME_RESPONSE);
+    assert_eq!(response.as_bytes(), golden_response.as_slice());
     assert_eq!(
-        decode_response_frame(response.as_bytes())
-            .expect("decode response")
+        decode_response_frame(&golden_response)
+            .expect("decode golden response")
             .as_bytes(),
         &[0xCC_u8; SHARE_LEN]
     );
 
+    let mut golden_opening = Vec::with_capacity(FRAME_OPENING_LEN);
+    golden_opening.push(FRAME_OPENING);
+    golden_opening.extend_from_slice(&[0xAA_u8; SHARE_LEN]);
+    golden_opening.extend_from_slice(&[0xDD_u8; SALT_LEN]);
     let opening = encode_opening_frame(&[0xAA_u8; SHARE_LEN], &[0xDD_u8; SALT_LEN]);
-    assert_eq!(opening.as_bytes().len(), FRAME_OPENING_LEN);
-    assert_eq!(opening.as_bytes()[0], FRAME_OPENING);
-    let (share, salt) = decode_opening_frame(opening.as_bytes()).expect("decode opening");
+    assert_eq!(opening.as_bytes(), golden_opening.as_slice());
+    let (share, salt) = decode_opening_frame(&golden_opening).expect("decode golden opening");
     assert_eq!(share.as_bytes(), &[0xAA_u8; SHARE_LEN]);
     assert_eq!(salt.as_bytes(), &[0xDD_u8; SALT_LEN]);
 
+    const GOLDEN_DELIVERED_INVITE: &str = "shaman-v2-GMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZUIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRAHMRSXG23UN5YAGELSMVWGC6JOMV4GC3LQNRSS4Y3PNU";
     let invite = InviteV2 {
         serving_pin: IdentityPin::from_bytes([0x33_u8; 32]),
         token: InviteToken::from_bytes([0x44_u8; 32]),
@@ -166,8 +299,15 @@ fn interactive_pairing_v1_binary_frames_and_suite_are_stable() {
         ways: vec![Way::Relay("https://relay.example.com".to_owned())],
     };
     let invite_text = encode_invite_v2(&invite).expect("encode invite");
+    assert_eq!(invite_text.0, GOLDEN_DELIVERED_INVITE);
+
+    let mut golden_invite_frame = Vec::with_capacity(5 + GOLDEN_DELIVERED_INVITE.len());
+    golden_invite_frame.push(FRAME_INVITE);
+    golden_invite_frame.extend_from_slice(&(GOLDEN_DELIVERED_INVITE.len() as u32).to_be_bytes());
+    golden_invite_frame.extend_from_slice(GOLDEN_DELIVERED_INVITE.as_bytes());
     let invite_frame = encode_invite_frame(&invite_text.0).expect("encode invite frame");
-    assert_eq!(invite_frame.as_slice()[0], FRAME_INVITE);
-    let decoded_invite = decode_invite_frame(invite_frame.as_slice()).expect("decode invite frame");
-    assert_eq!(decoded_invite.as_str(), invite_text.0.as_str());
+    assert_eq!(invite_frame.as_slice(), golden_invite_frame.as_slice());
+    let decoded_invite =
+        decode_invite_frame(&golden_invite_frame).expect("decode golden invite frame");
+    assert_eq!(decoded_invite.as_str(), GOLDEN_DELIVERED_INVITE);
 }

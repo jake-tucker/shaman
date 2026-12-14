@@ -389,8 +389,8 @@ pub struct IdentityStatus {
     #[serde(default)]
     pub dismissed_software_notice_fingerprint: Option<String>,
     pub blast_radius: IdentityBlastRadius,
-    /// The one store `SHAMAN_IDENTITY_STORE` names a new key be kept in,
-    /// where it names one: `hardware`, `system` or `file`.
+    /// The software store `SHAMAN_IDENTITY_STORE` names for software-only keys,
+    /// where it names one: `system` or `file`.
     #[serde(default)]
     pub shaman_identity_store_override: Option<String>,
     /// How this machine's hardware answered, where it was asked.

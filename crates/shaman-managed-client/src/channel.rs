@@ -436,14 +436,13 @@ impl std::str::FromStr for LastStop {
     }
 }
 
-/// A store a Server may keep a new identity key in, as `SHAMAN_IDENTITY_STORE`
-/// names it: `hardware`, the platform's Secure Enclave or TPM 2.0, `system`,
-/// the platform credential store, or `file`, an owner-only file in the
-/// Server's data directory. A store so named is the only one a new key is
-/// kept in: where it cannot keep the key, none is made.
+/// A software store a Server may keep a software-only identity key in, as
+/// `SHAMAN_IDENTITY_STORE` names it: `system`, the platform credential store,
+/// or `file`, an owner-only file in the Server's data directory. Controls
+/// software storage alone and never bypasses hardware/hybrid selection or
+/// grants software consent by itself (ADR-0116, Spec #1130).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IdentityStoreChoice {
-    Hardware,
     System,
     File,
 }
@@ -453,11 +452,15 @@ impl std::str::FromStr for IdentityStoreChoice {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
-            "hardware" => Ok(Self::Hardware),
             "system" => Ok(Self::System),
             "file" => Ok(Self::File),
+            "hardware" => Err(anyhow!(
+                "SHAMAN_IDENTITY_STORE=hardware is no longer valid (SHAMAN_IDENTITY_STORE \
+                 controls software storage only: use `system` or `file`, or pass \
+                 `--identity hardware` to require hardware)"
+            )),
             _ => Err(anyhow!(
-                "the identity store is `hardware`, `system` or `file`, not {value:?}"
+                "the identity store is `system` or `file`, not {value:?}"
             )),
         }
     }
@@ -466,7 +469,6 @@ impl std::str::FromStr for IdentityStoreChoice {
 impl std::fmt::Display for IdentityStoreChoice {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
-            Self::Hardware => "hardware",
             Self::System => "system",
             Self::File => "file",
         })

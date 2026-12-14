@@ -81,14 +81,7 @@ impl IdentityKeeping {
             ..HardwareSigning::default()
         };
         let selection = Selection::for_this_build(chosen);
-        let backend = if matches!(selection, Selection::DebugBuild | Selection::CargoRun)
-            || matches!(
-                selection,
-                Selection::Chosen {
-                    store: IdentityStoreChoice::File,
-                    ..
-                }
-            ) {
+        let backend = if !selection.warns_of_software() {
             Arc::new(SoftwareOnlyIdentityBackend::new(store.clone())) as Arc<dyn IdentityBackend>
         } else {
             platform_identity_backend(signing, store.clone())
@@ -126,30 +119,20 @@ impl IdentityKeeping {
             Selection::Chosen { shipped: true, .. } => IdentityBuildKind::Release,
             Selection::Chosen { shipped: false, .. } => IdentityBuildKind::Debug,
         };
-        let (strategy, software_store) = match self.selection {
+        let software_store = match self.selection {
             Selection::Chosen {
                 store: IdentityStoreChoice::System,
                 ..
-            } => (
-                self.strategy.or(Some(StrategyControl::Software)),
-                Some(SoftwareStoreControl::System),
-            ),
+            } => Some(SoftwareStoreControl::System),
             Selection::Chosen {
                 store: IdentityStoreChoice::File,
                 ..
-            } => (
-                self.strategy.or(Some(StrategyControl::Software)),
-                Some(SoftwareStoreControl::File),
-            ),
-            Selection::Chosen {
-                store: IdentityStoreChoice::Hardware,
-                ..
-            } => (self.strategy.or(Some(StrategyControl::Hardware)), None),
-            _ => (self.strategy, None),
+            } => Some(SoftwareStoreControl::File),
+            _ => None,
         };
         IdentityControls {
             build,
-            strategy,
+            strategy: self.strategy,
             software_store,
             interaction: InteractionMode::Unattended,
         }
@@ -598,67 +581,30 @@ impl KeptKey {
                 }));
             }
         };
-        let hardware_only_env = matches!(
-            self.keeping.selection,
-            Selection::Chosen {
-                store: IdentityStoreChoice::Hardware,
-                ..
-            }
-        );
         match report.evaluate(&controls, &policy) {
             SelectionDecision::Ready {
                 target,
                 grants_consent,
                 ..
             } => Ok((target, grants_consent)),
-            SelectionDecision::Refused(refusal) => {
-                let cause = if hardware_only_env {
-                    format!(
-                        "no new identity key could be made for this server in the {}, which \
-                         SHAMAN_IDENTITY_STORE=hardware names alone: {}.",
-                        platform_hardware(),
-                        refusal.cause,
-                    )
+            SelectionDecision::Refused(refusal) => Err(anyhow::Error::new(IdentityKeyUnavailable {
+                disposition: if require_hardware_on_release {
+                    IdentityProblemDisposition::RemediationOnly
                 } else {
-                    refusal.cause
-                };
-                if hardware_only_env {
-                    tracing::warn!("{cause}");
-                }
-                Err(anyhow::Error::new(IdentityKeyUnavailable {
-                    disposition: if require_hardware_on_release || hardware_only_env {
-                        IdentityProblemDisposition::RemediationOnly
-                    } else {
-                        IdentityProblemDisposition::FallbackEligible {
-                            strongest_software_tier: refusal.tier.into(),
-                        }
-                    },
-                    hardware_backend: Some(platform_hardware()),
-                    cause,
-                    remediation: Some(refusal.remedy),
-                }))
-            }
-            SelectionDecision::Remediation(rem) => {
-                let cause = if hardware_only_env {
-                    format!(
-                        "no new identity key could be made for this server in the {}, which \
-                         SHAMAN_IDENTITY_STORE=hardware names alone: {}.",
-                        platform_hardware(),
-                        rem.detail,
-                    )
-                } else {
-                    rem.detail
-                };
-                if hardware_only_env {
-                    tracing::warn!("{cause}");
-                }
-                Err(anyhow::Error::new(IdentityKeyUnavailable {
-                    disposition: block_cause_to_disposition(rem.cause),
-                    hardware_backend: Some(platform_hardware()),
-                    cause,
-                    remediation: Some(rem.remediation),
-                }))
-            }
+                    IdentityProblemDisposition::FallbackEligible {
+                        strongest_software_tier: refusal.tier.into(),
+                    }
+                },
+                hardware_backend: Some(platform_hardware()),
+                cause: refusal.cause,
+                remediation: Some(refusal.remedy),
+            })),
+            SelectionDecision::Remediation(rem) => Err(anyhow::Error::new(IdentityKeyUnavailable {
+                disposition: block_cause_to_disposition(rem.cause),
+                hardware_backend: Some(platform_hardware()),
+                cause: rem.detail,
+                remediation: Some(rem.remediation),
+            })),
             SelectionDecision::Chooser(chooser) => Err(anyhow::Error::new(IdentityKeyUnavailable {
                 disposition: IdentityProblemDisposition::RemediationOnly,
                 hardware_backend: Some(platform_hardware()),
@@ -685,13 +631,8 @@ impl KeptKey {
 
     fn make_replacement(&self) -> Result<Replacement> {
         let controls = self.keeping.controls();
-        let require_hardware = !matches!(
-            self.keeping.selection,
-            Selection::Chosen {
-                store: IdentityStoreChoice::System | IdentityStoreChoice::File,
-                ..
-            }
-        );
+        let require_hardware = self.keeping.strategy != Some(StrategyControl::Software)
+            && self.keeping.selection.warns_of_software();
         let (target, grants_consent) = self.select_target(controls, require_hardware)?;
         let prepared = self
             .custody
@@ -978,5 +919,78 @@ mod tests {
         let reset = reloaded.let_go().await.unwrap();
         assert_eq!(reset.old_fingerprint, Some(fp2.to_hex()));
         assert_eq!(reloaded.fingerprint().unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn release_identity_store_env_never_bypasses_hardware_or_grants_silent_file_consent() {
+        // 1. When hardware is available on a release build, SHAMAN_IDENTITY_STORE=file
+        //    alone MUST NOT bypass hardware selection.
+        let dir_hw = tempfile::tempdir().unwrap();
+        let hw_backend = Arc::new(super::super::hardware::FakePqBackend::new());
+        let key_hw = IdentityKey::kept_in(
+            dir_hw.path(),
+            IdentityKeeping {
+                store: Arc::new(NoSecretStore),
+                backend: hw_backend,
+                selection: Selection::Chosen {
+                    store: IdentityStoreChoice::File,
+                    shipped: true,
+                },
+                strategy: None,
+                channel: "release".to_owned(),
+            },
+        );
+        let signer = key_hw.signer().await.unwrap();
+        assert_eq!(
+            signer.kind(),
+            IdentityKind::HardwareMlDsa87,
+            "SHAMAN_IDENTITY_STORE=file alone must not bypass hardware on release builds"
+        );
+
+        // 2. When hardware is unavailable on a release build, SHAMAN_IDENTITY_STORE=file
+        //    alone MUST NOT silently grant file consent.
+        let dir_sw = tempfile::tempdir().unwrap();
+        let sw_store: Arc<dyn SecretStore> = Arc::new(NoSecretStore);
+        let sw_backend: Arc<dyn IdentityBackend> =
+            Arc::new(SoftwareOnlyIdentityBackend::new(sw_store.clone()));
+        let key_refused = IdentityKey::kept_in(
+            dir_sw.path(),
+            IdentityKeeping {
+                store: sw_store.clone(),
+                backend: sw_backend.clone(),
+                selection: Selection::Chosen {
+                    store: IdentityStoreChoice::File,
+                    shipped: true,
+                },
+                strategy: None,
+                channel: "release".to_owned(),
+            },
+        );
+        let Err(err) = key_refused.signer().await else {
+            panic!("SHAMAN_IDENTITY_STORE=file alone must not silently grant file consent");
+        };
+        let unavailable = IdentityKeyUnavailable::within(&err).expect("typed refusal");
+        assert!(matches!(
+            unavailable.disposition(),
+            IdentityProblemDisposition::FallbackEligible { .. }
+        ));
+
+        // 3. Combining explicit --identity software AND SHAMAN_IDENTITY_STORE=file
+        //    grants file consent and creates the software file identity.
+        let key_explicit = IdentityKey::kept_in(
+            dir_sw.path(),
+            IdentityKeeping {
+                store: sw_store,
+                backend: sw_backend,
+                selection: Selection::Chosen {
+                    store: IdentityStoreChoice::File,
+                    shipped: true,
+                },
+                strategy: Some(StrategyControl::Software),
+                channel: "release".to_owned(),
+            },
+        );
+        let signer_explicit = key_explicit.signer().await.unwrap();
+        assert_eq!(signer_explicit.kind(), IdentityKind::SoftwareMlDsa87);
     }
 }

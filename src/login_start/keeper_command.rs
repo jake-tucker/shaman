@@ -186,11 +186,7 @@ mod tests {
 
         // Each store a Keeper may be registered to have its Server keep a
         // new identity key in reads back as it was.
-        for store in [
-            IdentityStoreChoice::Hardware,
-            IdentityStoreChoice::System,
-            IdentityStoreChoice::File,
-        ] {
+        for store in [IdentityStoreChoice::System, IdentityStoreChoice::File] {
             let arguments = KeeperArguments {
                 identity_store: Some(store),
                 ..every_argument()

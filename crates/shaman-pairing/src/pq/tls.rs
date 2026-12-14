@@ -487,6 +487,7 @@ pub struct PqPinnedServerVerifier {
     expected_pin: Fingerprint,
     last_failure: StdMutex<Option<PeerAuthFailure>>,
     wrong_pin_rejections: AtomicU64,
+    unsupported_identity_rejections: AtomicU64,
     verified_identity: StdMutex<Option<CanonicalIdentity>>,
     cert_verified_count: AtomicU64,
     sig_verified_count: AtomicU64,
@@ -499,6 +500,7 @@ impl PqPinnedServerVerifier {
             expected_pin,
             last_failure: StdMutex::new(None),
             wrong_pin_rejections: AtomicU64::new(0),
+            unsupported_identity_rejections: AtomicU64::new(0),
             verified_identity: StdMutex::new(None),
             cert_verified_count: AtomicU64::new(0),
             sig_verified_count: AtomicU64::new(0),
@@ -523,6 +525,12 @@ impl PqPinnedServerVerifier {
         self.wrong_pin_rejections.load(Ordering::Acquire)
     }
 
+    /// How many times a server presented an unrecognized newer identity format,
+    /// strategy, or algorithm.
+    pub fn unsupported_identity_rejections(&self) -> u64 {
+        self.unsupported_identity_rejections.load(Ordering::Acquire)
+    }
+
     /// The verified serving [`CanonicalIdentity`] from the last successful
     /// `CertificateVerify`, if any.
     pub fn verified_identity(&self) -> Option<CanonicalIdentity> {
@@ -543,6 +551,10 @@ impl PqPinnedServerVerifier {
     }
 
     fn record_failure(&self, failure: PeerAuthFailure) {
+        if matches!(failure, PeerAuthFailure::Unsupported(_)) {
+            self.unsupported_identity_rejections
+                .fetch_add(1, Ordering::AcqRel);
+        }
         *self
             .last_failure
             .lock()
@@ -1056,5 +1068,34 @@ impl AuthenticatedServerConnection {
     /// The full 32-byte BLAKE3-256 fingerprint of the Serving Server.
     pub fn fingerprint(&self) -> Fingerprint {
         self.identity.fingerprint()
+    }
+}
+
+#[cfg(test)]
+mod verifier_counter_tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_identity_rejections_tracks_per_call_deltas_independently_of_other_failures() {
+        let verifier = PqPinnedServerVerifier::new(Fingerprint::from_bytes([0x11; 32]));
+        assert_eq!(verifier.unsupported_identity_rejections(), 0);
+        assert_eq!(verifier.wrong_pin_rejections(), 0);
+
+        let before = verifier.unsupported_identity_rejections();
+        verifier.record_failure(PeerAuthFailure::Unsupported(
+            shaman_identity::DecodeError::UnsupportedFormat(99),
+        ));
+        assert_eq!(verifier.unsupported_identity_rejections(), before + 1);
+
+        // A subsequent call starts from a new baseline; even though `last_failure`
+        // still remembers `Unsupported`, a non-unsupported error (or timeout that
+        // records nothing) MUST NOT trip the per-call delta.
+        let next_before = verifier.unsupported_identity_rejections();
+        assert_eq!(verifier.unsupported_identity_rejections(), next_before);
+        verifier.record_failure(PeerAuthFailure::WrongPin {
+            expected: Fingerprint::from_bytes([0x11; 32]),
+            actual: Fingerprint::from_bytes([0x22; 32]),
+        });
+        assert_eq!(verifier.unsupported_identity_rejections(), next_before);
     }
 }

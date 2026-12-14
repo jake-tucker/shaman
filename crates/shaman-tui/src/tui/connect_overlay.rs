@@ -1848,19 +1848,13 @@ impl ConnectOverlay {
 /// character would cross the 32 KiB byte limit (including multi-byte UTF-8
 /// characters at the boundary) so input is never silently truncated.
 ///
-/// For version 2 invites (`shaman-v2-`), interior whitespace is preserved so
-/// user input only trims surrounding whitespace (ADR-0118); pre-cutover v1
-/// invites keep wrapped-row whitespace stripping until cutover (#1146).
+/// Interior whitespace is preserved so submission trims surrounding whitespace
+/// alone (ADR-0118).
 fn push_bounded_invite(dest: &mut String, oversize: &mut bool, text: &str) {
     if *oversize {
         return;
     }
-    let preserve_whitespace = dest.trim_start().starts_with("shaman-v2-")
-        || (dest.is_empty() && text.trim_start().starts_with("shaman-v2-"));
-    for character in text
-        .chars()
-        .filter(|character| preserve_whitespace || !character.is_whitespace())
-    {
+    for character in text.chars() {
         if dest.len() + character.len_utf8() > MAX_INVITE_ENCODED_BYTES {
             *oversize = true;
             break;

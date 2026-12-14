@@ -51,7 +51,7 @@ use super::{
     invite_v2::InviteToken,
     no_longer_wanted,
     pq::{
-        AuthenticatedServerConnection, PeerAuthFailure, PqPinnedServerVerifier, pq_client_config,
+        AuthenticatedServerConnection, PqPinnedServerVerifier, pq_client_config,
         pq_tls_connect_with_context,
     },
     relay_refusal, small_answer,
@@ -1387,6 +1387,7 @@ where
     Fut: Future<Output = WayAttempt<T>>,
 {
     let rejected_before = client.verifier.wrong_pin_rejections();
+    let unsupported_before = client.verifier.unsupported_identity_rejections();
     let mut asked = Asked::default();
     while let Some((way, carrier)) = client.carrier(ways, &mut asked).await {
         let answer = carrier.send(asking()).await;
@@ -1399,12 +1400,9 @@ where
             WayAttempt::Rejected(failure) => return Err(NoAnswer::Refused(failure)),
         }
     }
-    let unsupported_identity = matches!(
-        client.verifier.last_failure(),
-        Some(PeerAuthFailure::Unsupported(_))
-    );
     Err(NoAnswer::Unreached {
-        unsupported_identity,
+        unsupported_identity: client.verifier.unsupported_identity_rejections()
+            != unsupported_before,
         other_key: client.verifier.wrong_pin_rejections() != rejected_before,
         refused: asked.refused,
     })

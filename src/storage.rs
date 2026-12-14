@@ -60,7 +60,7 @@ use rows::{
     ProviderSubagentIdentityRow, SessionRow, StoredRows, TurnRow, WorkspaceRow,
 };
 
-const DATABASE_FILE: &str = "shaman.db";
+pub(crate) const DATABASE_FILE: &str = "shaman.db";
 const CURRENT_SCHEMA_VERSION: &str = "20261211000000";
 const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");
 
