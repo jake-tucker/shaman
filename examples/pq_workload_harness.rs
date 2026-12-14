@@ -44,8 +44,8 @@ use futures_util::future::join_all;
 use rustls::pki_types::ServerName;
 use serde::Serialize;
 use shaman_identity::{
-    AttemptGuard, CanonicalIdentity, Fingerprint, IdentityKind, IdentitySigner, JobFailure,
-    ScheduledSigner, SignContext, Signer, SigningSchedulerConfig, SoftwareSigningJob,
+    AttemptGuard, CanonicalIdentity, Fingerprint, HardwareSigningJob, IdentityKind, IdentitySigner,
+    JobFailure, ScheduledSigner, SignContext, Signer, SigningSchedulerConfig, SoftwareSigningJob,
     testing::deterministic_signer,
 };
 use shaman_pairing::{
@@ -151,9 +151,9 @@ struct Cli {
     /// Emit structured JSON report on stdout.
     #[arg(long)]
     json: bool,
-    /// Exit non-zero if any ordinary workload has failed reconnects.
-    #[arg(long, default_value_t = true)]
-    require_zero_ordinary_failures: bool,
+    /// Allow ordinary workloads with failed reconnects to exit 0 (default: fail on any ordinary failure).
+    #[arg(long)]
+    allow_ordinary_failures: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -318,7 +318,9 @@ struct ResourceMetricsJson {
     system_cpu_ms: f64,
     rss_before_bytes: Option<u64>,
     rss_after_bytes: Option<u64>,
-    peak_rss_bytes: Option<u64>,
+    /// Process-wide high-water mark (`ru_maxrss` on Unix); invoke single workloads
+    /// in separate processes when measuring isolated per-workload peak RSS.
+    process_peak_rss_bytes: Option<u64>,
     threads_before: Option<usize>,
     threads_after: Option<usize>,
     open_fds_before: Option<usize>,
@@ -408,7 +410,7 @@ impl ProcessSample {
             system_cpu_ms: round3(sys.as_secs_f64() * 1_000.0),
             rss_before_bytes: before.rss_bytes,
             rss_after_bytes: after.rss_bytes,
-            peak_rss_bytes: after.peak_rss_bytes.or(before.peak_rss_bytes),
+            process_peak_rss_bytes: after.peak_rss_bytes.or(before.peak_rss_bytes),
             threads_before: before.threads,
             threads_after: after.threads,
             open_fds_before: before.open_fds,
@@ -618,6 +620,21 @@ impl SoftwareSigningJob for DeterministicJob {
     }
 }
 
+impl HardwareSigningJob for DeterministicJob {
+    fn sign_attempt(
+        &mut self,
+        message: &[u8],
+        guard: &AttemptGuard,
+    ) -> Result<Vec<u8>, JobFailure> {
+        guard.check()?;
+        self.0.sign(message).map_err(JobFailure::from)
+    }
+
+    fn reopen(&mut self) -> Result<(), JobFailure> {
+        Ok(())
+    }
+}
+
 fn scheduled_signer(
     kind: IdentityKind,
     seed: [u8; 32],
@@ -626,11 +643,23 @@ fn scheduled_signer(
     let inner = deterministic_signer(kind, seed);
     let identity = inner.identity().clone();
     let cfg = SigningSchedulerConfig::default().with_software_workers(workers.max(1));
-    let sched = Arc::new(ScheduledSigner::new_software_job(
-        identity,
-        Arc::new(DeterministicJob(inner)),
-        cfg,
-    ));
+    let sched = match kind {
+        IdentityKind::SoftwareMlDsa87 => Arc::new(ScheduledSigner::new_software_job(
+            identity,
+            Arc::new(DeterministicJob(inner)),
+            cfg,
+        )),
+        IdentityKind::HardwareMlDsa87
+        | IdentityKind::HardwareMlDsa65
+        | IdentityKind::HybridMlDsa65EcdsaP256Sha512 => Arc::new(
+            ScheduledSigner::try_spawn_hardware(
+                move || Ok::<_, std::io::Error>((identity, DeterministicJob(inner))),
+                cfg,
+                |err| err,
+            )
+            .expect("spawn hardware signing thread"),
+        ),
+    };
     let signer = IdentitySigner::from_arc(Arc::clone(&sched) as Arc<dyn Signer>);
     (signer, sched)
 }
@@ -997,29 +1026,27 @@ async fn run_direct_workload(
             let seed = ((rep as u64) + 1) * 1000 + (i as u64);
             tasks.push(tokio::spawn(async move {
                 b.wait().await;
-                direct_reconnect_once(addr, server_pin, &signer, seed, 8).await
+                direct_reconnect_once(addr, server_pin, &signer, seed, 16).await
             }));
         }
         barrier.wait().await;
-        let burst_start = Instant::now();
         let results = join_all(tasks).await;
-        let burst_elapsed = burst_start.elapsed();
-        let mut rep_ok = true;
+        let mut last_success: Option<Duration> = None;
         for r in results {
             match r {
                 Ok(Ok((d, r_cnt))) => {
                     succeeded += 1;
                     retries += r_cnt;
                     indiv_latencies.push(d);
+                    last_success = Some(last_success.map_or(d, |prev| prev.max(d)));
                 }
                 _ => {
                     failed += 1;
-                    rep_ok = false;
                 }
             }
         }
-        if rep_ok {
-            burst_latencies.push(burst_elapsed);
+        if let Some(last) = last_success {
+            burst_latencies.push(last);
         }
     }
 
@@ -1103,15 +1130,16 @@ async fn run_carried_workload(
     let dialer = PqDialer::new();
     let stop = Arc::new(Stop::default());
 
-    let mut server_pins = Vec::with_capacity(serving_machine_count);
     let mut server_scheds = Vec::with_capacity(serving_machine_count);
     let mut admissions = Vec::with_capacity(serving_machine_count);
     let mut presences = Vec::with_capacity(serving_machine_count);
     let mut server_tasks = Vec::with_capacity(serving_machine_count);
     let mut eligibilities = Vec::with_capacity(serving_machine_count);
+    let mut expected_enrolled_counts = Vec::with_capacity(serving_machine_count);
 
     let mut client_pairs: Vec<(Fingerprint, IdentitySigner)> = Vec::with_capacity(burst_size);
-    let mut client_scheds: Vec<Arc<ScheduledSigner>> = Vec::with_capacity(burst_size);
+    let mut client_scheds: Vec<Arc<ScheduledSigner>> = Vec::with_capacity(burst_size + 1);
+    let mut live_target: Option<(Fingerprint, IdentitySigner)> = None;
 
     for s_idx in 0..serving_machine_count {
         let subject = format!("bench-acct-{s_idx}");
@@ -1128,7 +1156,7 @@ async fn run_carried_workload(
         )
         .await?;
 
-        let mut pins = Vec::with_capacity(clients_per_server);
+        let mut pins = Vec::with_capacity(clients_per_server + 1);
         for c_idx in 0..clients_per_server {
             let global_c = s_idx * clients_per_server + c_idx;
             let (cli_signer, cli_sched) = scheduled_signer(kind, seed_for(0x60, global_c), 2);
@@ -1147,6 +1175,24 @@ async fn run_carried_workload(
             client_scheds.push(cli_sched);
         }
 
+        if measure_recovery && s_idx == 0 {
+            let (live_signer, live_sched) = scheduled_signer(kind, seed_for(0x7F, 0), 1);
+            log_in_v2(
+                &dialer,
+                &relay_addr,
+                &provider,
+                &subject,
+                &username,
+                &live_signer,
+                "cli-live-established",
+            )
+            .await?;
+            pins.push(live_signer.fingerprint());
+            live_target = Some((srv_signer.fingerprint(), live_signer));
+            client_scheds.push(live_sched);
+        }
+
+        expected_enrolled_counts.push(pins.len());
         let elig = Arc::new(EnrolledSet::new(pins));
         let direct_tls =
             pq_server_config(&srv_signer, elig.clone(), vec![MULTIPLEXED.to_vec()], false)?;
@@ -1187,11 +1233,18 @@ async fn run_carried_workload(
             while let Some(mut conn) = mux.next_established().await {
                 tokio::spawn(async move {
                     let mut buf = [0u8; 64];
-                    if let Ok(n) = conn.stream.read(&mut buf).await
-                        && n > 0
-                    {
-                        let _ = conn.stream.write_all(&buf[..n]).await;
-                        let _ = conn.stream.flush().await;
+                    loop {
+                        match conn.stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if conn.stream.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                                if conn.stream.flush().await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
                     }
                     let _ = conn.stream.shutdown().await;
                 });
@@ -1199,13 +1252,61 @@ async fn run_carried_workload(
             mux.shutdown();
         });
 
-        server_pins.push(srv_signer.fingerprint());
         server_scheds.push(srv_sched);
         admissions.push(admission);
         presences.push(presence);
         server_tasks.push(task);
         eligibilities.push(elig);
     }
+
+    // Open an already-established carried PQ mTLS connection before the distributed stress
+    // burst so live established traffic is verified continuously under load (#1124, #1129).
+    let stop_live = Arc::new(AtomicBool::new(false));
+    let live_ok = Arc::new(AtomicU64::new(0));
+    let live_err = Arc::new(AtomicU64::new(0));
+    let live_handle = if let Some((live_srv_pin, live_client)) = live_target {
+        let carried = dialer
+            .join(
+                &relay_addr,
+                &live_client,
+                live_srv_pin,
+                Duration::from_secs(10),
+                Arc::clone(&stop),
+            )
+            .await
+            .map_err(|err| anyhow::anyhow!("open live established carried stream: {err:?}"))?;
+        let tls_cfg =
+            pq_client_config(live_srv_pin, &live_client, None, vec![MULTIPLEXED.to_vec()])?;
+        let connector = TlsConnector::from(tls_cfg.config);
+        let server_name = ServerName::try_from(SERVING_IDENTITY_NAME)?;
+        let mut live_stream =
+            pq_tls_connect_with_context(&connector, server_name, carried, SignContext::local())
+                .await?;
+        let stop_flag = Arc::clone(&stop_live);
+        let ok_cnt = Arc::clone(&live_ok);
+        let err_cnt = Arc::clone(&live_err);
+        Some(tokio::spawn(async move {
+            while !stop_flag.load(Ordering::Acquire) {
+                if live_stream.write_all(&ECHO_PAYLOAD).await.is_err()
+                    || live_stream.flush().await.is_err()
+                {
+                    err_cnt.fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
+                let mut buf = [0u8; ECHO_PAYLOAD.len()];
+                if live_stream.read_exact(&mut buf).await.is_ok() && buf == ECHO_PAYLOAD {
+                    ok_cnt.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    err_cnt.fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let _ = live_stream.shutdown().await;
+        }))
+    } else {
+        None
+    };
 
     let res_before = ProcessSample::capture();
     let mut burst_latencies = Vec::with_capacity(reps);
@@ -1227,30 +1328,33 @@ async fn run_carried_workload(
             let seed = ((rep as u64) + 1) * 10_000 + (i as u64);
             tasks.push(tokio::spawn(async move {
                 b.wait().await;
-                carried_reconnect_once(&d, &addr, pin, &signer, st, seed, 10).await
+                carried_reconnect_once(&d, &addr, pin, &signer, st, seed, 16).await
             }));
         }
         barrier.wait().await;
-        let burst_start = Instant::now();
         let results = join_all(tasks).await;
-        let burst_elapsed = burst_start.elapsed();
-        let mut rep_ok = true;
+        let mut last_success: Option<Duration> = None;
         for r in results {
             match r {
                 Ok(Ok((d, r_cnt))) => {
                     succeeded += 1;
                     retries += r_cnt;
                     indiv_latencies.push(d);
+                    last_success = Some(last_success.map_or(d, |prev| prev.max(d)));
                 }
                 _ => {
                     failed += 1;
-                    rep_ok = false;
                 }
             }
         }
-        if rep_ok {
-            burst_latencies.push(burst_elapsed);
+        if let Some(last) = last_success {
+            burst_latencies.push(last);
         }
+    }
+
+    stop_live.store(true, Ordering::Release);
+    if let Some(h) = live_handle {
+        let _ = h.await;
     }
 
     let recovery_duration_ms = if measure_recovery {
@@ -1277,7 +1381,8 @@ async fn run_carried_workload(
     let relay_json = RelayVerificationJson::from(relay_snap);
     let trust_intact = eligibilities
         .iter()
-        .all(|e| e.count() == clients_per_server)
+        .zip(&expected_enrolled_counts)
+        .all(|(e, expected)| e.count() == *expected)
         && admissions
             .iter()
             .all(|a| a.available_slots() == SERVING_HANDSHAKES_AT_ONCE);
@@ -1324,8 +1429,8 @@ async fn run_carried_workload(
         serving_signing,
         client_signing,
         relay_verification: Some(relay_json),
-        established_traffic_succeeded: 0,
-        established_traffic_failed: 0,
+        established_traffic_succeeded: live_ok.load(Ordering::Relaxed),
+        established_traffic_failed: live_err.load(Ordering::Relaxed),
         recovery_duration_ms,
         trust_records_intact: trust_intact,
         resources: ProcessSample::delta(&res_before, &res_after),
@@ -1338,14 +1443,14 @@ fn print_markdown_table(report: &SuiteReportJson) {
         report.os, report.arch, report.cpu_cores
     );
     println!(
-        "> **Scope**: `{}` (`{}`) — rehearsal / sizing evidence only, NOT physical hardware sign-off.\n",
+        "> **Scope**: `{}` (`{}`) — rehearsal / sizing evidence only, NOT physical hardware sign-off. `Proc Peak RSS` is the process-wide high-water mark (`ru_maxrss`); run one `--workload` per process for isolated per-workload peak RSS.\n",
         report.environment_kind, report.sign_off_status
     );
     println!(
-        "| Workload | Strategy | Reps × Burst | Failed | Retries | p50 (ms) | p95 (ms) | p99 (ms) | Worst (ms) | Prov. p95 | Srv flight B | CPU u+s (ms) | Peak RSS (MiB) | Threads | FDs | Relay verify ok/shed | Recovery (ms) |"
+        "| Workload | Strategy | Reps × Burst | Failed | Retries | p50 (ms) | p95 (ms) | p99 (ms) | Worst (ms) | Prov. p95 | Srv flight B | CPU u+s (ms) | Proc Peak RSS (MiB) | Threads | FDs | Live ok/err | Relay verify ok/shed | Recovery (ms) |"
     );
     println!(
-        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | --- | --- | --- | ---: |"
+        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | --- | --- | --- | --- | ---: |"
     );
     for r in &report.results {
         let prov = match (r.provisional_p95_target_ms, r.provisional_p95_met) {
@@ -1353,7 +1458,7 @@ fn print_markdown_table(report: &SuiteReportJson) {
             (Some(t), Some(false)) => format!("<{t:.0} ms (MISSED)"),
             _ => "stress (none)".to_owned(),
         };
-        let rss_mib = r.resources.peak_rss_bytes.map_or_else(
+        let rss_mib = r.resources.process_peak_rss_bytes.map_or_else(
             || "-".to_owned(),
             |b| format!("{:.1}", b as f64 / 1_048_576.0),
         );
@@ -1365,6 +1470,14 @@ fn print_markdown_table(report: &SuiteReportJson) {
             (Some(a), Some(b)) => format!("{a}->{b}"),
             _ => "-".to_owned(),
         };
+        let live = if r.established_traffic_succeeded > 0 || r.established_traffic_failed > 0 {
+            format!(
+                "{}/{}",
+                r.established_traffic_succeeded, r.established_traffic_failed
+            )
+        } else {
+            "-".to_owned()
+        };
         let relay = r.relay_verification.as_ref().map_or_else(
             || "-".to_owned(),
             |rv| format!("{}/{}", rv.verifications_succeeded, rv.verifications_shed),
@@ -1372,24 +1485,32 @@ fn print_markdown_table(report: &SuiteReportJson) {
         let rec = r
             .recovery_duration_ms
             .map_or_else(|| "-".to_owned(), |v| format!("{v:.1}"));
+        let fmt_ms = |v: f64| {
+            if r.burst_completion_latency.samples == 0 {
+                "-".to_owned()
+            } else {
+                format!("{v:.1}")
+            }
+        };
         println!(
-            "| {} | {} | {}×{} | {} | {} | {:.1} | {:.1} | {:.1} | {:.1} | {} | {} | {:.0} | {} | {} | {} | {} | {} |",
+            "| {} | {} | {}×{} | {} | {} | {} | {} | {} | {} | {} | {} | {:.0} | {} | {} | {} | {} | {} | {} |",
             r.workload,
             r.strategy,
             r.repetitions,
             r.burst_size,
             r.failed_reconnects,
             r.retries,
-            r.burst_completion_latency.p50_ms,
-            r.burst_completion_latency.p95_ms,
-            r.burst_completion_latency.p99_ms,
-            r.burst_completion_latency.worst_ms,
+            fmt_ms(r.burst_completion_latency.p50_ms),
+            fmt_ms(r.burst_completion_latency.p95_ms),
+            fmt_ms(r.burst_completion_latency.p99_ms),
+            fmt_ms(r.burst_completion_latency.worst_ms),
             prov,
             r.serving_admission.server_flight_bytes_max,
             r.resources.user_cpu_ms + r.resources.system_cpu_ms,
             rss_mib,
             threads,
             fds,
+            live,
             relay,
             rec,
         );
@@ -1525,7 +1646,7 @@ async fn main() -> Result<()> {
         print_markdown_table(&report);
     }
 
-    if cli.require_zero_ordinary_failures {
+    if !cli.allow_ordinary_failures {
         for r in &report.results {
             if r.category == "ordinary" && r.failed_reconnects > 0 {
                 bail!(

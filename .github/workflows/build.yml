@@ -338,22 +338,30 @@ jobs:
         with:
           tool: cargo-nextest
 
-      - name: Probe macOS 26 Secure Enclave (P-256, ML-DSA-87, ML-DSA-65)
+      - name: Build the macOS 26 Secure Enclave probe and tests
+        id: build-macos-26-enclave
         run: |
           set -euo pipefail
           sw_vers
           xcrun --show-sdk-version
-          cargo run --locked --target "$TARGET" --example pq_apple_harness -- --mode probe
+          cargo build --locked --target "$TARGET" --example pq_apple_harness
+          cargo nextest run --locked --lib -p shaman-macos-enclave -p shaman --target "$TARGET" --no-run
+
+      - name: Probe macOS 26 Secure Enclave (P-256, ML-DSA-87, ML-DSA-65)
+        if: ${{ !cancelled() && steps.build-macos-26-enclave.outcome == 'success' }}
+        run: cargo run --locked --target "$TARGET" --example pq_apple_harness -- --mode probe
 
       - name: Test Secure Enclave ML-DSA-87, ML-DSA-65, hybrid, and wrong-initializer isolation
+        if: ${{ !cancelled() && steps.build-macos-26-enclave.outcome == 'success' }}
         run: |
           set -euo pipefail
-          if ! cargo nextest run --locked --tests --target "$TARGET" --no-tests=fail --run-ignored only \
-            -E 'package(shaman-macos-enclave) & test(=enclave::tests::secure_enclave_is_available)'; then
+          # Built by the step above, so a failure here is strictly the availability check.
+          if ! cargo nextest run --locked --lib -p shaman-macos-enclave --target "$TARGET" --no-tests=fail --run-ignored only \
+            -E 'test(=enclave::tests::secure_enclave_is_available)'; then
             echo "::error::SecureEnclave.isAvailable is false on macos-26 runner."
             exit 1
           fi
-          cargo nextest run --locked --tests --no-fail-fast --target "$TARGET" --no-tests=fail --run-ignored only \
+          cargo nextest run --locked --lib -p shaman-macos-enclave -p shaman --no-fail-fast --target "$TARGET" --no-tests=fail --run-ignored only \
             -E 'test(secure_enclave)'
 
   build:

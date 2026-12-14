@@ -197,13 +197,21 @@ Record all of the following (keeping **relay proof verification** strictly separ
 - **Queue, signing & verification timings**: serving/client signing `queue_delay_max` & `execution_duration_max` (`local` vs `inbound`), relay `verification_queue_delay_max` & `verification_duration_max`.
 - **Admission & flight sizes**: `peak_active_handshakes`, `established`, `shed`, `timed_out`, `refused_auth`, `cancelled`, `server_flight_bytes_max`, `client_flight_bytes_max`.
 - **Relay verification & joins**: `verifications_submitted`, `verifications_succeeded`, `verifications_invalid_proof`, `verifications_shed`, `verifications_timed_out`, `peak_active_verifications`, `peak_waiting_verifications`, `joins_succeeded`, `joins_busy_destination`, `joins_account_capped`, `peak_active_joins`.
-- **Process resource usage**: CPU (`user_cpu_ms` + `system_cpu_ms`), RSS / peak memory (`rss_before_bytes`, `rss_after_bytes`, `peak_rss_bytes`), threads (`threads_before` → `threads_after`), open FDs / handles (`open_fds_before` → `open_fds_after`).
+- **Process resource usage**: CPU (`user_cpu_ms` + `system_cpu_ms`), RSS / process-wide peak memory (`rss_before_bytes`, `rss_after_bytes`, `process_peak_rss_bytes` — invoke one workload per process when measuring isolated peak RSS), threads (`threads_before` → `threads_after`), open FDs / handles (`open_fds_before` → `open_fds_after`).
 - **Live traffic & recovery**: `established_traffic_succeeded`, `established_traffic_failed`, `recovery_duration_ms`, `trust_records_intact`.
 
-### 5.3 Running the workload harness
+### 5.3 Single-host loopback rehearsal vs physical multi-host benchmark collection
+
+**Loopback rehearsal & relay-verification sizing (`pq_workload_harness`)**:
+The built-in harness (`examples/pq_workload_harness.rs`) runs single-host loopback workloads with genuine PQ mTLS 1.3
+and `unstable-2` relay proofs — using single-thread hardware scheduling (`ScheduledSigner::try_spawn_hardware`) for
+`hardware-87`, `hardware-65`, and `hybrid` strategies and multi-worker software scheduling for `software-87` — to
+rehearse collection, check zero-failure bursts, exercise live established traffic and recovery during both `64` and
+`256` stresses, and size relay proof verification capacity. It does **not** substitute for physical multi-host
+measurements.
 
 ```sh
-# Full 100-repetition ordinary + 64/256 stress collection (default strategy software-87):
+# Full 100-repetition ordinary + 64/256 stress loopback rehearsal (default strategy software-87):
 scripts/pq-physical-validation.sh workloads --workload all --reps 100
 
 # Sweep all four canonical strategies (JSON output for archiving):
@@ -213,6 +221,21 @@ scripts/pq-physical-validation.sh workloads --workload all --strategy all --reps
 scripts/pq-physical-validation.sh workloads --workload sixty-four-distributed-carried \
   --reps 100 --relay-verifications-at-once 64 --relay-verification-queue 64
 ```
+
+**Physical multi-host / LAN / relay benchmark collection (required for release ratification)**:
+For Section 6.4 sign-off and threshold ratification, run installed release builds (`shaman`, `shaman-relay`, and the
+installed Release iPhone app) across real physical machines on a controlled LAN and against a real deployed
+`shaman-relay` (behind its production TLS terminator):
+
+1. Measure each serving platform row (Apple silicon Mac on macOS 26+, Windows 11 with physical TPM 2.0, Linux with
+   physical TPM 2.0) as the burst destination under its real hardware / hybrid / software keys, and measure a physical
+   iPhone as a peer over LAN and relay.
+2. For `64 distributed carried` and `256 distributed carried`, run multiple independent load-generator processes,
+   independent identities, multiple serving processes, and multiple relay accounts within relay limits so relay CPU
+   verification is measured independently from any single machine's hardware signing thread.
+3. Capture every metric in Section 5.2 (timing from simultaneous start to last usable connection including retries, plus
+   per-process CPU, RSS, threads, open FDs/handles, flight bytes, signing vs relay verification delays, and recovery)
+   and record all physical hardware/network metadata in Section 6.4.
 
 ### 5.4 Threshold ratification checkpoint (required before release)
 
