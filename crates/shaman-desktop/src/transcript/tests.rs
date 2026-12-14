@@ -397,6 +397,107 @@ fn a_streaming_message_with_a_short_last_line_settles_without_clipping_or_fading
 }
 
 #[test]
+fn working_indicator_stays_at_the_foot_while_reading_earlier_messages() {
+    let (mut snapshot, answer) = conversation("Reading earlier messages", 60);
+    snapshot.session.status = shaman_protocol::SessionStatus::Active;
+    snapshot.session.working_since = Some(SessionTimestamp(1_000));
+    let (mut rt, _replies) = reading(&snapshot);
+    let viewport = viewport_key(&SessionReference::new(Outlook::Local, snapshot.session.id));
+    let (x, y) = rt.find(&viewport).unwrap();
+    let initial = element(&rt, WORKING_INDICATOR).rect;
+    for frame in 0..100 {
+        if frame < 60 {
+            rt.wheel(x, y, 60.0);
+        }
+        rt.frame(1.0 / 60.0);
+        let drawn = element(&rt, WORKING_INDICATOR).rect;
+        assert!(
+            (drawn[1] - initial[1]).abs() <= 0.5,
+            "frame {frame}: {drawn:?} left {initial:?}"
+        );
+    }
+    assert!(
+        find(&rt, &message_key(answer)).is_none(),
+        "even the last message has unmounted"
+    );
+}
+
+#[test]
+fn latest_shares_the_working_line_and_returns_to_following_without_taking_focus() {
+    let (mut snapshot, answer) = conversation("Follow latest", 40);
+    snapshot.session.working_since = Some(SessionTimestamp(1_000));
+    let (mut rt, _replies) = reading(&snapshot);
+    let viewport = viewport_key(&SessionReference::new(Outlook::Local, snapshot.session.id));
+    let (x, y) = rt.find(&viewport).unwrap();
+    let focus = |rt: &Runtime<Window>| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.focused && !e.exiting)
+            .and_then(|e| e.key)
+    };
+    let before = focus(&rt).expect("composer has focus");
+    assert!(find(&rt, "transcript-latest").is_none());
+    rt.wheel(x, y, 30.0);
+    frames(&mut rt, 20);
+    let latest = element(&rt, "transcript-latest");
+    assert_eq!(latest.role, "button");
+    assert_eq!(latest.label.as_deref(), Some("Latest"));
+    let line = element(&rt, WORKING_INDICATOR).rect;
+    assert!((latest.rect[1] + latest.rect[3] / 2.0 - line[1] - line[3] / 2.0).abs() < 1.0);
+    assert!(latest.rect[0] > line[0] + line[2] / 2.0);
+    press(&mut rt, "transcript-latest");
+    frames(&mut rt, 45);
+    assert_eq!(focus(&rt).as_ref(), Some(&before));
+    assert!(find(&rt, "transcript-latest").is_none());
+    stream(
+        &mut rt,
+        &snapshot,
+        snapshot.revision.0 + 1,
+        vec![appended(answer, &"\n\nMore output".repeat(10))],
+    );
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+        assert!(find(&rt, "transcript-latest").is_none());
+    }
+    assert_eq!(rt.scroll_at_bottom(&viewport), Some(true));
+}
+
+#[test]
+fn latest_outlives_work_then_gives_the_whole_view_back_at_the_bottom() {
+    let (mut snapshot, answer) = conversation("Finishing while reading", 30);
+    snapshot.session.working_since = Some(SessionTimestamp(1_000));
+    let (mut rt, _replies) = reading(&snapshot);
+    let viewport = viewport_key(&SessionReference::new(Outlook::Local, snapshot.session.id));
+    let (x, y) = rt.find(&viewport).unwrap();
+    rt.wheel(x, y, 300.0);
+    frames(&mut rt, 30);
+    let before = element(&rt, "transcript-latest").rect;
+    stream(
+        &mut rt,
+        &snapshot,
+        snapshot.revision.0 + 1,
+        vec![
+            SessionChange::TurnStatusChanged {
+                turn_id: snapshot.turns.last().unwrap().id,
+                status: TurnStatus::Completed,
+                settled_at: Some(SessionTimestamp(2_000)),
+            },
+            SessionChange::SessionWorkingChanged {
+                working_since: None,
+            },
+        ],
+    );
+    frames(&mut rt, 30);
+    assert!(find(&rt, WORKING_INDICATOR).is_none());
+    assert_eq!(element(&rt, "transcript-latest").rect, before);
+    rt.wheel(x, y, -300.0);
+    frames(&mut rt, 45);
+    assert!(find(&rt, "transcript-latest").is_none());
+    let bottom = |key: &str| crate::testing::rect(&rt, key).bottom();
+    assert!((bottom(&message_key(answer)) - bottom(&viewport)).abs() < 1.0);
+}
+
+#[test]
 fn working_indicator_stays_fixed_at_bottom_once_it_reaches_the_composer_while_streaming() {
     let (mut snapshot, answer) = conversation("Long streaming", 20);
     snapshot.session.status = shaman_protocol::SessionStatus::Active;
@@ -536,12 +637,25 @@ fn working_indicator_glides_down_then_locks_at_composer_as_short_transcript_over
 
     let mut revision = snapshot.revision.0;
     let mut reached_bottom = false;
+    let phase = |rt: &Runtime<Window>| {
+        crate::testing::within(rt, WORKING_INDICATOR)
+            .into_iter()
+            .find_map(|element| element.loop_phase)
+            .expect("the spinner is running")
+    };
+    let mut previous = phase(&rt);
     let chunk = "\n\nAnother paragraph of streamed output that pushes the Working Indicator further down toward the composer.";
     for step in 0..24 {
         revision += 1;
         stream(&mut rt, &snapshot, revision, vec![appended(answer, chunk)]);
         for frame in 0..8 {
             rt.frame(1.0 / 60.0);
+            let now = phase(&rt);
+            assert!(
+                (now - previous).rem_euclid(1.0) < 0.05,
+                "spinner jumped from {previous} to {now}"
+            );
+            previous = now;
             let indicator = element(&rt, WORKING_INDICATOR).rect;
             let indicator_bottom = indicator[1] + indicator[3];
             assert!(
@@ -565,6 +679,13 @@ fn working_indicator_glides_down_then_locks_at_composer_as_short_transcript_over
         reached_bottom,
         "streamed enough lines for the Working Indicator to reach the composer"
     );
+    // Give the whole answer room again. The same spinner moves back under the last row.
+    rt.set_viewport((1280.0, 3200.0), 2.0);
+    frames(&mut rt, 45);
+    let line = crate::testing::rect(&rt, WORKING_INDICATOR);
+    assert!(line.bottom() < crate::testing::rect(&rt, &viewport).bottom() - 100.0);
+    assert!((line.y - crate::testing::rect(&rt, &message_key(answer)).bottom()).abs() < 1.0);
+    assert!(find(&rt, "transcript-latest").is_none());
 }
 
 #[test]

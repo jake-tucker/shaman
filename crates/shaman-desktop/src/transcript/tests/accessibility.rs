@@ -16,10 +16,10 @@ use shaman_protocol::{
     Activity, ActivityId, ActivityStatus, Answer, Approval, ApprovalId, ApprovalOutcome,
     ApprovalSubject, AttachmentBinding, AttachmentDescriptor, AttachmentId, AttachmentKind,
     Decision, GroupPosture, Message, MessageId, MessagePicture, MessageRole, MessageStatus,
-    ModelAttribution, ModelId, Outlook, PictureNaming, PictureOutcome, Prompt, PromptDelivery,
-    PromptId, PromptOrder, PromptStatus, ProviderId, Question, QuestionAnswer, Questionnaire,
-    QuestionnaireId, QuestionnaireOutcome, SessionChange, SessionReference, SessionRevision,
-    SessionTimestamp, SessionUpdate, TranscriptItem, Turn, TurnId, TurnStatus,
+    ModelAttribution, ModelId, PictureNaming, PictureOutcome, Prompt, PromptDelivery, PromptId,
+    PromptOrder, PromptStatus, ProviderId, Question, QuestionAnswer, Questionnaire,
+    QuestionnaireId, QuestionnaireOutcome, SessionChange, SessionRevision, SessionTimestamp,
+    SessionUpdate, TranscriptItem, Turn, TurnId, TurnStatus,
 };
 
 use super::reading::worked;
@@ -33,9 +33,7 @@ use crate::platform::Platform;
 use crate::questionnaire::QUESTIONNAIRE_PANEL_KEY;
 use crate::subagent::SUBAGENT_BAR_KEY;
 use crate::testing::{find, hand};
-use crate::transcript::{
-    WORKING_INDICATOR, marker_key, message_focus_key, opened_key, viewport_key,
-};
+use crate::transcript::{WORKING_INDICATOR, marker_key, message_focus_key, opened_key};
 use crate::window::{SessionClock, Window};
 
 const BARE: Mods = Mods {
@@ -202,6 +200,51 @@ fn shift_tab_from_draft_lands_on_queue_then_transcript_latest_row_and_is_one_tab
     assert_eq!(rt_plain.state.model.key_surface(), KeySurface::Transcript);
     send_key(&mut rt_plain, Key::Tab, BARE);
     assert_eq!(focused_key(&rt_plain).as_deref(), Some("composer"));
+}
+
+#[test]
+fn walking_down_keeps_each_message_above_the_pinned_working_line() {
+    let (mut snapshot, _) = conversation("Reading down", 25);
+    snapshot.session.working_since = Some(SessionTimestamp(1_000));
+    let (mut rt, _) = reading(&snapshot);
+    send_key(&mut rt, Key::Tab, SHIFT);
+    send_key(&mut rt, Key::Home, BARE);
+    super::frames(&mut rt, 45);
+    for message in snapshot.messages.iter().skip(1).take(14) {
+        send_key(&mut rt, Key::Down, BARE);
+        super::frames(&mut rt, 25);
+        let row = crate::testing::rect(&rt, &message_key(message.id));
+        let indicator = crate::testing::rect(&rt, WORKING_INDICATOR);
+        assert!(
+            row.bottom() <= indicator.y + 1.0,
+            "{row:?} hidden by {indicator:?}"
+        );
+    }
+}
+
+#[test]
+fn follow_latest_from_a_transcript_row_lands_on_the_working_indicator() {
+    let (mut snapshot, _) = conversation("Follow with the keyboard", 35);
+    snapshot.session.working_since = Some(SessionTimestamp(1_000));
+    for platform in Platform::ALL {
+        let (mut rt, _) = reading(&snapshot);
+        rt.update(|window, _| window.platform = platform);
+        send_key(&mut rt, Key::Tab, SHIFT);
+        settle_frames(&mut rt);
+        assert_eq!(focused_key(&rt).as_deref(), Some(WORKING_INDICATOR));
+        send_key(&mut rt, Key::Home, BARE);
+        super::frames(&mut rt, 40);
+        assert!(find(&rt, "transcript-latest").is_some());
+        match platform {
+            Platform::Mac => send_key(&mut rt, Key::Down, Mods { cmd: true, ..BARE }),
+            _ => send_key(&mut rt, Key::End, Mods { ctrl: true, ..BARE }),
+        }
+        super::frames(&mut rt, 45);
+        assert_eq!(focused_key(&rt).as_deref(), Some(WORKING_INDICATOR));
+        assert!(find(&rt, "transcript-latest").is_none());
+        send_key(&mut rt, Key::Tab, BARE);
+        assert_eq!(focused_key(&rt).as_deref(), Some("composer"));
+    }
 }
 
 #[test]
@@ -603,11 +646,9 @@ fn accessibility_tree_reports_every_row_kind_roles_names_states_and_positions() 
     settle_frames(&mut rt);
 
     let tree = rt.accessibility_json();
-    let reference = SessionReference::new(Outlook::Local, snapshot.session.id);
-
     // Transcript list container carries the unified setSize (virtual rows + Working Indicator).
     let expected_total = (rt.state.model.transcript_rows().unwrap().len() + 1) as u64;
-    let list_node = a11y_find(&tree, &viewport_key(&reference)).expect("Transcript list node");
+    let list_node = a11y_find(&tree, "transcript-list").expect("Transcript list node");
     assert_eq!(list_node["role"], "list");
     assert_eq!(list_node["name"], "Transcript");
     assert_eq!(list_node["setSize"].as_u64(), Some(expected_total));

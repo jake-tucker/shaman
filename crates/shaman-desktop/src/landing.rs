@@ -26,7 +26,7 @@
 
 use std::collections::HashMap;
 
-use rune::{Cursor, El, ScrollSpec, Tx, col, icon, row, text};
+use rune::{Cursor, El, Tx, col, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Spinner};
 use shaman_client_model::checkouts_and_paths::{
     CheckoutStateForm, CheckoutStateLabel, workspace_icon,
@@ -78,9 +78,6 @@ pub(crate) const TRY_AGAIN: &str = "Try again";
 /// What a refused Provisional Session says after its reason, of how to retry.
 pub(crate) const RETRY_HINT: &str =
     "Try again sends the same prompt, or write a new one to send in its place";
-
-/// How far the Provisional Session's column stands from the pane's sides, in points: as far as a Transcript's.
-const INSET: f32 = 24.0;
 
 /// How far the Landing's column stands at least from the pane's sides, in points: little enough that the composer
 /// stands its whole [`WIDTH`] in the main view a window has at the size it opens at beside both panes.
@@ -657,7 +654,8 @@ pub(crate) fn provisional(window: &Window, claim: &ProvisionalSession, kit: &Kit
     // Only the Server knows when Working began, and it has not said: the indicator counts no time, and says only
     // that the reader's interrupt is held, where it is.
     let interrupting = window.model.interrupt_requested_said();
-    let tail = match claim.state() {
+    let mut column = col().child(bubble);
+    let indicator = match claim.state() {
         ClaimState::Refused { error } => {
             let retry = (!claim.is_forbidden()).then(|| {
                 if window.model.outlook_is_unreachable() {
@@ -666,36 +664,24 @@ pub(crate) fn provisional(window: &Window, claim: &ProvisionalSession, kit: &Kit
                     Retry::Ready
                 }
             });
-            refused(error, retry, kit)
+            column = column.child(refused(error, retry, kit));
+            None
         }
         ClaimState::WaitingForRemote {
             remote,
             auto_retried,
-        } => stopped_answering(
-            remote,
-            !*auto_retried || window.model.outlook_is_unreachable(),
-            kit,
-        ),
-        ClaimState::Claimed { .. } => window
-            .model
-            .working_indicator()
-            .map(|indicator| {
-                transcript::working_indicator(
-                    &indicator,
-                    window.session_clock.now(),
-                    interrupting,
-                    kit,
-                )
-            })
-            .unwrap_or_else(rune::el),
+        } => {
+            column = column.child(stopped_answering(
+                remote,
+                !*auto_retried || window.model.outlook_is_unreachable(),
+                kit,
+            ));
+            None
+        }
+        ClaimState::Claimed { .. } => window.model.working_indicator().map(|indicator| {
+            transcript::working_indicator(&indicator, window.session_clock.now(), interrupting, kit)
+        }),
     };
-    let column = col()
-        .key("provisional-rows")
-        .w_full()
-        .max_w(transcript::COLUMN)
-        .min_w(0.0)
-        .child(bubble)
-        .child(tail);
     col()
         .key("session")
         .grow(1.0)
@@ -703,21 +689,19 @@ pub(crate) fn provisional(window: &Window, claim: &ProvisionalSession, kit: &Kit
         .min_h(0.0)
         .min_w(0.0)
         .child(
-            col()
-                .key("provisional")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .min_w(0.0)
-                .px(INSET)
-                .items_center()
-                .scroll(ScrollSpec::stick_bottom())
-                .preserve_focus_on_press(true)
-                .on_press(|window: &mut Window| {
-                    window.leave_aside();
-                    window.composer.focused = true;
-                })
-                .child(column),
+            transcript::foot::view(
+                window,
+                transcript::foot::PROVISIONAL,
+                "provisional-rows",
+                column,
+                indicator,
+                kit,
+            )
+            .preserve_focus_on_press(true)
+            .on_press(|window: &mut Window| {
+                window.leave_aside();
+                window.composer.focused = true;
+            }),
         )
         .child(composer::view(window, kit))
 }

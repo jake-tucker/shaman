@@ -27,8 +27,8 @@
 //!   gave its lines in a gutter beside it; and a File Change onto its diff in unified view (with a button beside its
 //!   line to open the Diff Sheet on it), while one still working or without a diff shows its paths alone and does not
 //!   open. Opening one moves no row's key and draws again only the row it stands in.
-//! - **The Working Indicator** stands after the latest row: which kind of work is under way, the Model working, and how
-//!   long it has been under way, counted on the Session's clock as each second ends ([`poll`]).
+//! - **The Working Indicator** follows the latest row until it reaches the composer, then stays there as the
+//!   reader scrolls back, with Latest on its right ([`foot`]). Its elapsed time follows the Session's clock ([`poll`]).
 //!
 //! One drag selects across Messages, every Message's own selection group being cleared, and copies as Rune copies it
 //! (the crate's `AGENTS.md` says why ⌘C is Rune's).
@@ -49,8 +49,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use rune::{
-    El, GrowthSpec, PointerPress, PopupItem, PopupMenu, ScrollSpec, Span, Spring, Tx, col, el,
-    icon, memo, rich, row, text,
+    El, GrowthSpec, PointerPress, PopupItem, PopupMenu, Span, Spring, Tx, col, el, icon, memo,
+    rich, row, text,
 };
 use rune_kit::syntax::SyntaxTheme;
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Markdown, MarkdownStyle, Spinner};
@@ -87,6 +87,8 @@ use crate::diff_sheet;
 use crate::theme::{self, Ansi, Styles};
 use crate::window::Window;
 
+pub(crate) mod foot;
+pub(crate) use foot::follow_key;
 pub(crate) mod nav;
 pub(crate) use nav::TranscriptFocus;
 
@@ -348,8 +350,31 @@ fn transcript(
         .active_key(session)
         .map(str::to_owned)
         .or_else(|| nav::latest_stop_key(window));
-    let has_working = window.model.working_indicator().is_some();
-    let total_count = count + usize::from(has_working);
+    let viewport = viewport_key(session);
+    let indicator = window.model.working_indicator().map(|indicator| {
+        let model_name = indicator.model.as_ref().map(|(provider, model)| {
+            window.model.model_picker().actual_model_display_name_on(
+                &session.origin,
+                provider,
+                model,
+            )
+        });
+        working_indicator_row(
+            &indicator,
+            model_name,
+            window.session_clock.now(),
+            None,
+            window.model.has_subagents_to_browse(),
+            Some((
+                session,
+                selected_stop.as_deref() == Some(WORKING_INDICATOR),
+                count,
+            )),
+            window.platform,
+            &drawing.kit,
+        )
+    });
+    let total_count = count + usize::from(indicator.is_some());
     let delegations = drawing.spawn_places(window).fingerprint(
         window
             .model
@@ -358,18 +383,9 @@ fn transcript(
             .map(|snapshot| snapshot.activities.as_slice())
             .unwrap_or_default(),
     );
+    let styles = Rc::clone(&drawing);
     let rows = col()
-        .key("rows")
-        // Omitted from the accessibility tree so each mounted virtual row (including the trailing
-        // Working Indicator while the Session works) stands as a direct `listitem` child of the
-        // `"Transcript"` `"list"`, carrying Rune's virtual `position` and `setSize` without extra
-        // wrapper layers. Keeping the Working Indicator inside the growth stack also makes `rows`
-        // the sole child of the scroll viewport so streaming growth pushes rows up smoothly while
-        // the indicator stays fixed at the foot once it reaches the composer.
         .role("none")
-        .w_full()
-        .max_w(COLUMN)
-        .min_w(0.0)
         .growth(GrowthSpec {
             edge: rune::edge::FAST_FEATHER,
             ..GrowthSpec::default()
@@ -377,12 +393,9 @@ fn transcript(
         // One drag crosses every Message: the list is the one selection, and each Message's Markdown clears its own.
         .selection_group(true)
         .virtual_rows(
-            total_count,
+            count,
             ROW_ESTIMATE,
             move |window: &Window, at| {
-                if has_working && at == count {
-                    return Cow::Borrowed(WORKING_INDICATOR);
-                }
                 Cow::Owned(
                     window
                         .model
@@ -392,30 +405,6 @@ fn transcript(
                 )
             },
             move |window: &Window, at| {
-                if has_working && at == count {
-                    let Some(indicator) = window.model.working_indicator() else {
-                        return el();
-                    };
-                    let show_subagents = window.model.has_subagents_to_browse();
-                    let model_name = indicator.model.as_ref().map(|(provider, model)| {
-                        window.model.model_picker().actual_model_display_name_on(
-                            &drawing.session.origin,
-                            provider,
-                            model,
-                        )
-                    });
-                    let indicator_selected = selected_stop.as_deref() == Some(WORKING_INDICATOR);
-                    return working_indicator_row(
-                        &indicator,
-                        model_name,
-                        window.session_clock.now(),
-                        None,
-                        show_subagents,
-                        Some((&drawing.session, indicator_selected, count)),
-                        window.platform,
-                        &drawing.kit,
-                    );
-                }
                 let Some(row) = window
                     .model
                     .transcript_rows()
@@ -478,24 +467,15 @@ fn transcript(
             },
         )
         .on_visible_rows(|window: &mut Window, range| window.note_visible_rows(range))
-        // Include `has_working` and (while working) `count` in the keys version: streaming into an
-        // existing row keeps the version constant (O(1) skip), idle appends keep the append-only
-        // fast path, and mid-turn inserts before the trailing Working Indicator or Turn completion
-        // cleanly rekey without breaking the append-only promise.
-        .virtual_rows_version((keys_version, has_working, has_working.then_some(count)))
+        .virtual_rows_version(keys_version)
         .virtual_rows_append_only();
-    col()
-        .key(viewport_key(session))
+    // The list owns both the scrolling rows and the one permanently mounted indicator,
+    // so arrow keys and assistive technology still reach it last.
+    foot::view(window, &viewport, "rows", rows, indicator, &styles.kit)
+        .key("transcript-list")
         .role("list")
         .label("Transcript")
         .focus_group()
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .min_w(0.0)
-        .px(INSET)
-        .items_center()
-        .scroll(ScrollSpec::stick_bottom())
         // A press on a row, or on the space between, leaves the keys in the composer (or Subagent bar).
         .preserve_focus_on_press(true)
         .on_press(|window: &mut Window, tx: &mut Tx| window.focus_main_foot(tx))
@@ -516,7 +496,6 @@ fn transcript(
                 window.transcript_selected();
             }
         })
-        .child(rows)
 }
 
 /// The Working Indicator, after the latest row: the Spinner, which kind of work is under way, what a Monitoring
@@ -565,8 +544,14 @@ fn working_indicator_row(
     } else if let Some(model) = indicator.working_model() {
         said.push(model_named(model).to_owned());
     }
+    let mut keep_tail = 0;
     if let Some(since) = indicator.since {
-        said.push(working_elapsed(since, now));
+        let elapsed = working_elapsed(since, now);
+        // Preserve the separator and clock at the end when a long model or watch name is cut.
+        if !said.is_empty() {
+            keep_tail = " · ".chars().count() + elapsed.chars().count();
+        }
+        said.push(elapsed);
     }
     if let Some(interrupting) = interrupting {
         said.push(interrupting);
@@ -584,6 +569,12 @@ fn working_indicator_row(
     } else {
         theme::role(k, StatusRole::Info)
     };
+    // Only a stilled label can contain an arbitrary remote name. Keep ordinary labels
+    // whole and let model names yield to the clock and actions.
+    let state = text(label.into_owned())
+        .key(format!("{WORKING_INDICATOR}-label"))
+        .font(k.ty.ui_medium)
+        .color(label_color);
     let mut line = row()
         .key(WORKING_INDICATOR)
         .w_full()
@@ -596,12 +587,7 @@ fn working_indicator_row(
         .radius(k.radius.sm)
         .label(spoken.join(", "))
         .child(indicator_mark)
-        .child(
-            text(label.into_owned())
-                .key(format!("{WORKING_INDICATOR}-label"))
-                .font(k.ty.ui_medium)
-                .color(label_color),
-        );
+        .child(if stilled { state.truncate() } else { state });
     line = if let Some((session, is_selected, row_count)) = transcript_row {
         focusable_row(
             line.role("listitem")
@@ -620,8 +606,7 @@ fn working_indicator_row(
                 .key(format!("{WORKING_INDICATOR}-detail"))
                 .font(k.ty.ui)
                 .color(c.text_muted)
-                .truncate()
-                .min_w(0.0),
+                .truncate_middle_with(rune::text::MiddleTruncate::tail(keep_tail)),
         );
     }
     if show_subagents {

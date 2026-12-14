@@ -819,6 +819,8 @@ pub(crate) fn key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let pages = if ev.key == Key::PageUp { -1 } else { 1 };
         if let Some(session) = window.model.open().reference() {
             tx.scroll_page(viewport_key(session), pages);
+        } else if window.model.provisional().is_some() {
+            tx.scroll_page(crate::transcript::foot::PROVISIONAL, pages);
         }
         return true;
     }
@@ -839,17 +841,7 @@ pub(crate) fn key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     // Follow latest, once the caret is at the draft's end; before then the chord takes the caret there, as the
     // editor's own.
-    let follow = match window.platform {
-        Platform::Mac => "mod+down",
-        Platform::Windows | Platform::Linux => "ctrl+end",
-    };
-    if at_end && is(window, ev, follow) {
-        if let Some(session) = window.model.open().reference() {
-            tx.scroll_to_bottom(viewport_key(session));
-        }
-        return true;
-    }
-    false
+    at_end && crate::transcript::follow_key(window, ev, tx)
 }
 
 /// An interrupt armed, as the window times its lapse on Rune's frame clock: when the model says it lapses, and the

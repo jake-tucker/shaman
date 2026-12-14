@@ -14,7 +14,7 @@
 //!   tree they spawned in, each opened by a press or `Return` and stopped from
 //!   its row or `X` without asking first.
 
-use rune::{Chord, El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text};
+use rune::{El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 use shaman_client_model::chord::Key as ModelKey;
 use shaman_client_model::keys::{ComposerMode, FocusedSurface, KeySurface};
@@ -30,8 +30,7 @@ use shaman_protocol::SessionReference;
 use crate::chords::{
     ListStep, bare_chord, button_label_with_key, format_chord, list_step, tooltip_with_chord,
 };
-use crate::composer::{bare, keys_of};
-use crate::platform::Platform;
+use crate::composer::bare;
 use crate::theme;
 use crate::transcript::{mark, viewport_key};
 use crate::whole_window::ServerStanding;
@@ -409,17 +408,7 @@ fn reading_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
-    let follow = match window.platform {
-        Platform::Mac => "mod+down",
-        Platform::Windows | Platform::Linux => "ctrl+end",
-    };
-    if Chord::parse(follow).is_ok_and(|chord| chord.matches_on(ev, keys_of(window.platform))) {
-        if let Some(session) = window.model.open().reference() {
-            tx.scroll_to_bottom(viewport_key(session));
-        }
-        return true;
-    }
-    false
+    crate::transcript::follow_key(window, ev, tx)
 }
 
 /// Draws the Subagent Picker docked directly over the composer or Subagent bar

@@ -166,6 +166,8 @@ pub(crate) struct Window {
     /// How long the Working Indicator last said its work had been under way, so the window is drawn again as that
     /// moves and not otherwise.
     pub(crate) counted: Option<String>,
+    /// Where the Transcript offers Latest and how much room its line has.
+    pub(crate) transcript_foot: transcript::foot::Foot,
     /// Roving keyboard focus memory for the open Session's Transcript (spec E16).
     pub(crate) transcript_focus: transcript::TranscriptFocus,
     /// Rune diff states for open inline File Changes and the Diff Sheet modal.
@@ -398,6 +400,7 @@ impl Window {
             resolution: Resolution::default(),
             session_clock: SessionClock::system(),
             counted: None,
+            transcript_foot: transcript::foot::Foot::default(),
             transcript_focus: transcript::TranscriptFocus::default(),
             diffs: Box::default(),
             pictures: crate::pictures::PictureStore::new(),

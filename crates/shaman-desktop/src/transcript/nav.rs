@@ -405,7 +405,7 @@ fn first_agent_message_picture(message: &Message) -> Option<PictureSource> {
     None
 }
 
-/// Key handler mounted on the Transcript scroll container (`viewport_key(session)`).
+/// Key handler for the Transcript, including the pinned Working Indicator.
 pub(crate) fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if window.overlay_open() || window.model.key_surface() != KeySurface::Transcript {
         return false;
@@ -420,6 +420,9 @@ pub(crate) fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> boo
         return true;
     }
 
+    if super::follow_key(window, ev, tx) {
+        return true;
+    }
     let step = list_step(window.platform, ev);
     let jump = if bare(ev.mods) {
         match ev.key {
@@ -525,20 +528,42 @@ fn scroll_and_focus_stop(
     tx: &mut Tx,
 ) {
     let viewport = viewport_key(session);
-    tx.scroll_into_view_in(viewport, target.scroll_selector.clone());
-    if tx.focused() == Some(target.focus_key.as_str()) {
-        window
-            .transcript_focus
-            .note_focused(session.clone(), target.focus_key.clone());
+    if target.focus_key == WORKING_INDICATOR {
+        // The indicator is already visible while reading back. End still goes to the very bottom.
+        tx.scroll_to_bottom(viewport);
+    } else {
+        tx.scroll_into_view_in(viewport, target.scroll_selector.clone());
+    }
+    focus_stop(window, session, target.focus_key.clone(), tx);
+}
+
+fn focus_stop(window: &mut Window, session: &SessionReference, key: String, tx: &mut Tx) {
+    if tx.focused() == Some(key.as_str()) {
+        window.transcript_focus.note_focused(session.clone(), key);
     } else {
         window
             .transcript_focus
-            .begin_navigation(session.clone(), target.focus_key.clone());
-        tx.focus_when_shown(target.focus_key.clone(), true);
+            .begin_navigation(session.clone(), key.clone());
+        tx.focus_when_shown(key, true);
     }
 }
 
 impl Window {
+    /// Follow output without moving a draft's caret. Only a reader walking the Transcript
+    /// needs a new keyboard stop when their row leaves the viewport.
+    pub(crate) fn follow_latest(&mut self, tx: &mut Tx) {
+        if let Some(session) = self.model.open().reference().cloned() {
+            tx.scroll_to_bottom(viewport_key(&session));
+            if self.model.key_surface() == KeySurface::Transcript
+                && let Some(key) = latest_stop_key(self)
+            {
+                focus_stop(self, &session, key, tx);
+            }
+        } else if self.model.provisional().is_some() {
+            tx.scroll_to_bottom(super::foot::PROVISIONAL);
+        }
+    }
+
     /// Carries out `"Focus transcript"` (`SemanticCommandId::TranscriptFocus`) and restores focus
     /// to the Transcript when the Command Palette closes over it (spec E16).
     pub(crate) fn focus_transcript(&mut self, tx: &mut Tx) -> bool {
