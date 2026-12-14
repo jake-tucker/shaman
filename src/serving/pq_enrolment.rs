@@ -2721,28 +2721,52 @@ mod tests {
             let _ = h2_conn.await;
         });
 
+        // Wait for the persistent connection's server-side TLS handshake to
+        // release its admission slot before saturating the 4 shared slots.
+        let idle_deadline = tokio::time::Instant::now() + Duration::from_millis(1000);
+        while server.admission().metrics_snapshot().active_handshakes != 0 {
+            assert!(
+                tokio::time::Instant::now() < idle_deadline,
+                "persistent connection should release its handshake slot: {:?}",
+                server.admission().metrics_snapshot()
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
         // Saturate all 4 shared handshake slots using silent Direct + Carried + QUIC arrivals.
+        // Wait for each direct TCP arrival to be admitted before opening the next so the
+        // 1-slot dialled arrival channel (`DIALLED_ARRIVALS_QUEUED = 1`) does not shed the
+        // second connect before the dispatcher drains the first.
         let mut silent = Vec::new();
-        for _ in 0..2 {
+        for expected in 1..=2 {
             let tcp = tokio::net::TcpStream::connect(server.addr())
                 .await
                 .expect("silent tcp");
             silent.push(Box::new(tcp) as Box<dyn ByteStream>);
+            let step_deadline = tokio::time::Instant::now() + Duration::from_millis(1000);
+            while server.admission().metrics_snapshot().active_handshakes < expected {
+                assert!(
+                    tokio::time::Instant::now() < step_deadline,
+                    "silent direct arrival {expected} admitted into shared budget"
+                );
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
         }
         let carried_inbox = server.carried_inbox();
         let (carried_client, carried_server) = tokio::io::duplex(1024);
-        let _ = carried_inbox.try_submit(carried_server, None, None);
+        assert!(carried_inbox.try_submit(carried_server, None, None).is_ok());
         silent.push(Box::new(carried_client));
         let quic_inbox = server.quic_inbox();
         let (quic_client, quic_server) = tokio::io::duplex(1024);
-        let _ = quic_inbox.try_submit(quic_server, None, None);
+        assert!(quic_inbox.try_submit(quic_server, None, None).is_ok());
         silent.push(Box::new(quic_client));
 
         let deadline = tokio::time::Instant::now() + Duration::from_millis(1000);
         while server.admission().metrics_snapshot().active_handshakes < 4 {
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "4 silent arrivals fill shared budget"
+                "4 silent arrivals fill shared budget: {:?}",
+                server.admission().metrics_snapshot()
             );
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
