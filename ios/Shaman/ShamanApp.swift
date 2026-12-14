@@ -189,8 +189,11 @@ private enum Opened {
       let environment = ProcessInfo.processInfo.environment
       let name = environment["SHAMAN_CORE_DIRECTORY"] ?? CoreDirectory.defaultName
       let ownItem = environment["SHAMAN_KEY_ITEM"].map(KeyItem.init(account:))
-      let store = KeychainPhoneBlobStore(accountPrefix: ownItem.map { "\($0.account)-" } ?? "")
       let legacyAccount = ownItem?.account ?? KeyItem.identity.account
+      let store = KeychainPhoneBlobStore(
+        accountPrefix: ownItem.map { "\($0.account)-" } ?? "",
+        unprefixedLegacyAccount: ownItem?.account
+      )
       if arguments.contains("--remove-core-directory") {
         do {
           if let dir = try? CoreDirectory.prepare(named: name) {
