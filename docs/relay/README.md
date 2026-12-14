@@ -71,7 +71,7 @@ somewhere on the machine's `PATH`, such as `/usr/local/bin/shaman-relay`.
 
 ```console
 $ shaman-relay --version
-shaman-relay 0.1.0 (Relay protocol unstable-1)
+shaman-relay 0.1.0 (Relay protocol unstable-2)
 ```
 
 ## Registering a GitHub App
@@ -639,23 +639,25 @@ not start on it again.
 
 ### Upgrading to `unstable-2`
 
-When moving from `unstable-1` to `unstable-2`:
+Moving from `unstable-1` to `unstable-2` is a **one-time coordinated breaking cutover** for post-quantum identities and pairing (ADR-0117; see the full [post-quantum release notes and operator guidance](../release-notes/post-quantum-identities-pairing.md)). Follow this rollout order within the same release window:
 
-1. Update any reverse proxy or TLS terminator in front of the relay so it supports TLS 1.3 with `X25519MLKEM768`
-   (or use the relay's built-in `listen_https`, which enforces TLS 1.3 with `X25519MLKEM768` out of the box).
-2. Upgrade and start the relay on the existing configuration and database. On startup, `unstable-2` idempotently
-   removes legacy pre-`unstable-2` logins and pending legacy removal records — freeing account login capacity even
-   for absent machines — while preserving accounts, identity-provider associations, admission rules, name pins, and
-   configuration.
-3. Upgrade every Shaman server and the iOS app in the same rollout window. Each machine logs in to the relay again
-   and pairs again under its post-quantum identity.
+1. **Back up the relay database** before upgrading. Starting `unstable-2` carries the database forward one-way; an older `unstable-1` relay will refuse it.
+2. **Update any reverse proxy or TLS terminator first** so it serves **TLS 1.3** with hybrid post-quantum **`X25519MLKEM768`** key exchange alone (no TLS 1.2 and no classical fallback or retry) — or use the relay's built-in `listen_https`, which enforces TLS 1.3 with `X25519MLKEM768` out of the box.
+3. **Publish and start the `unstable-2` relay** on the existing configuration and database (`shaman-relay run` before running operator commands). `unstable-2` is exact-match only (no fallback to `unstable-1`). On startup, it idempotently removes positively identified legacy pre-`unstable-2` logins and pending legacy removal records — freeing account login capacity even for absent machines — while preserving accounts, GitHub App associations, admission rules, username pins, and configuration.
+4. **Upgrade every Shaman server and the iPhone app in the same release window.** On upgrade, servers and phones automatically retire legacy P-256 trust once without using legacy keys, with no migration wizard, notice, or retained device list. Every machine must log in to each relay again and pair again in every desired direction with `shaman-v2-` invites; unsent iPhone drafts and peer-owned subagent trees are dropped as on ordinary removal (while ordinary local sessions, settings, iPhone device name, relay addresses, config pins, serving preferences, historical attribution, and ADR-0107 restrictions are preserved).
+5. **Verify post-upgrade capacity bounds:** `unstable-2` bounds concurrent post-upgrade identity proof verification separately from HTTPS handshake and connection caps (default `64` active verifications and `64` queued, shedding excess arrivals immediately rather than queuing without bound; final sizing is confirmed from distributed physical measurements before release).
+6. **Removing surviving old records after a compromise:** no old identity can vouch for a replacement, live rotation attempts withdrawal and login removal for at most 2 seconds, and offline rotation or reset contacts nobody. After a suspected compromise or offline reset, remove surviving old logins on the relay with `shaman-relay logins remove <fingerprint-prefix>` and remove surviving peer entries on remote servers with `shaman serve peers remove <peer>` (or `/serve`).
+
+Note that freezing Relay protocol v1 ([#505](https://github.com/jake-tucker/shaman/issues/505)) remains separate and waits on both this work and [#1064](https://github.com/jake-tucker/shaman/issues/1064) (dynamic addressing, NAT traversal, and QUIC transport).
 
 ## Using the Relay from Shaman
 
-Give your users the Relay's public address. In Shaman, each of them logs in to it from every Server they want to reach,
-or reach others from, and then makes the Servers they want reachable Serve through it. That Server issues an Invite, and
-the other machine pairs by it: choosing the machine from a list and typing its short code, or pasting the long string.
-All of it can be done in `/serve` as you go, and with no one at a screen [from the command line](#from-the-command-line).
+Give your users the relay's public address. In Shaman, each of them logs in to it from every server they want to reach,
+or reach others from, and then makes the servers they want reachable serve through it. That server issues a `shaman-v2-`
+invite, and the other machine or phone pairs by pasting the invite or scanning its terminal QR code (or, when both
+attended servers explicitly opt in to the Experimental `interactive_pairing` setting, by experimental two-code
+interactive pairing over a shared relay). All of it can be done in `/serve` as you go, and with no one at a screen
+[from the command line](#from-the-command-line).
 
 ### Logging in
 
@@ -699,33 +701,30 @@ directly where it can and through the Relay where it cannot. Esc goes back, leav
 Beneath the ways is what whoever redeems it may do here, **Operate · routine** unless you change it: `g` opens the
 editor a peer's access is changed in, and Enter there keeps what you chose for this Invite.
 
-An Invite offering a Relay also has a **short code**, shown above the long string in two groups, such as `K7QF-2MXP`,
-which is typed in `/pair` on the other machine with no string to carry. `c` copies the code and `Ctrl+C` the long string.
-An Invite offering direct ways alone has no code, since the code's exchange needs a connection the Relay joins. The code
-lives and dies with its Invite: it expires with it after ten minutes, the next Invite replaces it, and it is dead once
-the Invite is spent. Restarting the Server ends both.
+Every invite is a single one-use `shaman-v2-` string carrying the serving server's full fingerprint, a random 32-byte
+token, its suggested hostname, and the offered ways (`c` copies it). The old SPAKE2 short-code exchange (ADR-0065) has
+been retired. An invite expires after ten minutes, is replaced by the next invite, and ends once spent or when the
+server restarts.
 
-A code gets one try. If a wrong one is tried, or an attempt never finishes, it is dead, and `/serve` says so in its
-place, since an attempt you did not make is worth seeing. Any Shaman attached to this Server raises a Notice too, wherever
-you are in it, and `/serve` says it again when you reopen it, until another code replaces it or the Invite ends. The long
-string stays good, because a wrong guess says nothing about it, and `n` gets a new code for the same Invite, with no more
-time on it. Anyone logged in under your Account, or the Relay itself, can spoil a code this way, which costs a new one
-and gains them nothing else.
+When both attended servers sharing a relay explicitly opt in to the Experimental `interactive_pairing` setting (off by
+default, read-only to sidekicks, awaiting independent cryptographic review), `/serve` (or interactive `shaman serve
+pair`) can also open one explicit two-code interactive verification attempt over an isolated `shaman-interactive/1`
+mutual TLS channel to deliver that invite to `/pair` on the other machine (ADR-0118). A failed interactive attempt
+alone leaves the underlying invite usable until it expires, is replaced, or is spent.
 
-Reopening `/serve` shows the Invite you issued there, and its code, while it stands. One issued from elsewhere is said
-to stand and not shown, since issuing another replaces it and its code: those are held to be typed, not looked up.
+Reopening `/serve` shows the invite you issued there while it stands. One issued from elsewhere is said to stand and
+not shown, since issuing another replaces it.
 
-For a phone, `q` draws the Invite as a QR code in place of the overlay, for the Shaman app to scan, and `q` or Esc goes
-back. The code holds the Invite itself and nothing else, and is drawn only when asked: in half-blocks at the lowest
-error-correction level, with a margin of two modules, dark on light whatever the theme. One offering a single address
-takes up to 69 columns by 35 rows, and each address or Relay more makes it larger; a terminal too small says what size it
-needs. Once the Invite is redeemed the code closes on the overlay, which says which peer paired and lists it. Ended any
-other way, the code is taken down and the view says why.
+For a phone, `q` draws the invite as a compact QR code in place of the overlay, for the Shaman app to scan, and `q` or
+Esc goes back. The code holds the `shaman-v2-` invite itself and nothing else, and is drawn only when asked: in
+half-blocks at the lowest error-correction level (`L`), with a margin of two light modules, dark on light whatever the
+theme, sized to fit a standard 80 × 24 terminal for typical LAN + relay invites (showing the required terminal size and
+copy fallback when too small, or copy-only above QR capacity). Once the invite is redeemed the code closes on the
+overlay, which says which peer paired and lists it. Ended any other way, the code is taken down and the view says why.
 
-The Invite on screen can end from elsewhere: `shaman serve invite` or another Shaman attached to this Server replaces
-it, someone redeems it, it runs out, every peer is removed at once, or Serving stops. `/serve` then says it no longer
-works, and why, in its place. Neither it nor its code is shown any more, `Ctrl+C` copies nothing, and `i` issues
-another.
+The invite on screen can end from elsewhere: `shaman serve invite` or another Shaman attached to this server replaces
+it, someone redeems it, it runs out, every peer is removed at once, or serving stops. `/serve` then says it no longer
+works, and why, in its place. It is no longer shown, copy copies nothing, and `i` issues another.
 
 A Relay an Invite cannot offer is marked `[-]` and says why, and Space on its row puts that right where you stand:
 
@@ -767,8 +766,9 @@ On relay.example.com
   old-laptop    not Serving (run /serve there)
 ```
 
-- **Serving**: waiting at the Relay right now. Enter on it asks for the code its `/serve` shows; see
-  [Pairing through the Relay](#pairing-through-the-relay).
+- **Serving**: waiting at the relay right now. When `interactive_pairing` is enabled on both servers, Enter starts
+  experimental two-code interactive pairing over that relay; otherwise paste a `shaman-v2-` invite in the invite field
+  (see [Pairing through the Relay](#pairing-through-the-relay)).
 - **not Serving**: logged in but not waiting, which may mean Serving is off, it does not Serve through this Relay, or
   the machine is simply off. It cannot be chosen to pair, and Enter says what to do: put that right on it, then `Ctrl+R`
   here and type its code.
@@ -797,38 +797,23 @@ its preview. The Relay stores nothing to answer this, keeps no last-seen time, a
 
 ### Pairing through the Relay
 
-On the other machine, `/pair` takes the Invite in either of two forms: choose the machine from those found and type its
-short code, or paste the long string. A code can be typed in any case, with or without its separator, and pasted. It
-holds no `0`, `O`, `1` or `I`, and what could not be a code is refused there, which uses nothing. A whole Invite pasted
-where the code goes is taken for the Invite it is.
+On the other machine, `/pair` takes a `shaman-v2-` invite by pasting it into the invite field (or scanning its terminal
+QR code on iPhone). Every pairing connection uses fresh mutual TLS 1.3 with `X25519MLKEM768` alone and verifies both
+complete post-quantum identities.
 
-The code runs a password-authenticated key exchange with that machine over a connection the Relay joins, and its only
-output is the same Invite, encrypted to this Server. It adds nothing to what either machine trusts, and the Relay can
-neither read it nor search for the code afterwards. This Server tries once for each time you ask: where a machine waits
-at two Relays it goes on to the second only if the first would not join them, or if the machine answered at once that it
-took no guess there, as it does for a Relay its Invite does not offer. While it tries, Esc only says so: the code's one
-try is under way, and Shaman stays to show how it went. Where the code fails it is dead: Shaman says to get a new one, takes
-it out of the field, and tries nothing again for you. Do not type it again. Whatever answered in the other machine's
-place, a Relay or a machine you chose by mistake, gets one guess at the code each time you do, and the other machine
-never sees those.
+When both attended servers sharing a relay explicitly opt in to the Experimental `interactive_pairing` setting (off by
+default pending independent cryptographic review), `/pair` can also select a serving machine listed by that relay to
+run experimental two-code interactive pairing (`shaman-interactive/1`, ADR-0118). Each screen displays one 8-character
+verification code and checks the other locally over an isolated mutual TLS channel before the serving machine releases
+the `shaman-v2-` invite. A wrong well-formed code, cancellation, disconnect, timeout, or turning `interactive_pairing`
+off immediately ends the attempt, clears both screens and secrets, and leaves the invite usable if reopened. Delivery
+alone grants nothing: the receiving machine still validates the serving pin and selected relay inside the invite and
+shows the ordinary preview and confirmation before fresh enrolment.
 
-So if this machine says a code failed while the other still shows it waiting, nothing tried that code over there, and
-what answered in its place was not that machine: the Relay may be at fault. The other machine showing a wrong try says
-nothing either way, since whatever stood in can burn the code there too. A Relay in the path has about one chance in
-five hundred billion each time you try of guessing the code, which would get it the Invite (see
-[ADR-0065](../adr/0065-deliver-an-invite-by-a-short-code-through-a-pake-with-one-guess-per-code.md)).
-
-Where no code is live on the other machine, Shaman says to issue an Invite there, and takes what you typed away, since
-whatever gets one live gives a different code. If that machine does show a code, its Invite does not offer this Relay: a code
-works only over a Relay its Invite offers, so issue one that does there, or log in here at one it does. If the Invite
-delivered names another key than the one listed for the machine, Shaman refuses it and says so: the Relay's list was wrong or
-was lying. Esc at the preview pairs nothing: the code is used, the Invite stands until it
-expires, and `n` in `/serve` there gets another code for it.
-
-Either way, before anything is trusted, Shaman shows the Serving Server's
-fingerprint and, under **Reached by**, every way the Invite offers: each Relay whole, saying how this Server stands
+Either way, before anything is trusted, Shaman shows the serving server's
+full fingerprint and, under **Reached by**, every way the invite offers: each relay whole, saying how this server stands
 there — **logged in**, **login needed** or **Unreachable**. Enter trusts it, opening **Configure Remote**, where you
-name the Remote and may reorder the ways it is reached by; another Enter pairs. Esc at either step pairs nothing.
+name the remote and may reorder the ways it is reached by; another Enter pairs. Esc at either step pairs nothing.
 
 Pairing tries the direct ways the Invite offers first, and its Relays only once no direct way has answered within a
 moment, so it needs a Relay only where no direct way answers. Where it needs one this Server has yet to log in at, it
@@ -979,9 +964,14 @@ shaman relay add <address>
 shaman relay login <address>
 shaman relay serve-through <address> on|off
 shaman relay remove <address>
-shaman serve invite [--no-addresses] [--no-relays] [--relay <address>]... [--json] [--qr]
+shaman serve invite [--no-addresses] [--no-relays] [--relay <address>]... [--json]
                     [--preset observe|operate|full | --capability <cap>...]
                     [--posture-ceiling ask|routine|contained|unrestricted]
+                    [--identity hardware|hybrid|software]
+shaman serve pair [--no-addresses] [--relay <address>]...
+                  [--preset observe|operate|full | --capability <cap>...]
+                  [--posture-ceiling ask|routine|contained|unrestricted]
+                  [--identity hardware|hybrid|software]
 shaman serve peers [--json]
 shaman serve peers list [--json]
 shaman serve peers remove <peer>
@@ -1031,19 +1021,19 @@ code.
   in where the script took it to have left. One an earlier Shaman kept at a plain `http://` address elsewhere than this
   machine is removed without its Relay being told, since nothing is asked at such an address any longer: the command says
   so and succeeds.
-- **`serve invite`** turns Serving on as an Invite from `/serve` does and says so, which writes `serving.enabled` to
-  the Config Document as that does. It offers every way `/serve` would tick: this machine's own addresses and each
-  Relay it can offer, saying of each left out why. `--no-addresses` offers Relays alone, `--no-relays` addresses
-  alone, and `--relay <address>`, repeated, exactly the Relays named, however each is written. Naming one the Server
+- **`serve invite`** turns serving on as an invite from `/serve` does and says so, which writes `serving.enabled` to
+  the config document as that does. It offers every way `/serve` would tick: this machine's own addresses and each
+  relay it can offer, saying of each left out why. `--no-addresses` offers relays alone, `--no-relays` addresses
+  alone, and `--relay <address>`, repeated, exactly the relays named, however each is written. Naming one the server
   cannot offer fails, saying why and turning nothing on; so does asking for nothing that could be offered, such as a
-  listener bound to loopback with no Relay to offer. A listener found unable to listen, its port taken say, is said,
-  and the Invite offers the Relays all the same where there are any; where there are none it fails, with Serving left
-  on, as it says. `--qr` draws the Invite once more as a QR code for a phone to scan, as `/serve` does, last of all on
-  standard error, so standard output stays the Invite alone, then leaves. The code holds the Invite, so it is drawn
-  only where standard error is a terminal; a terminal too small for it says what size it needs instead. Either way the
-  Invite is issued and printed, and the command exits 0.
-  What whoever redeems it may do here is said by `--preset` or `--capability`, and how far an Agent may run on its own
+  listener bound to loopback with no relay to offer. A listener found unable to listen, its port taken say, is said,
+  and the invite offers the relays all the same where there are any; where there are none it fails, with serving left
+  on, as it says.
+  What whoever redeems it may do here is said by `--preset` or `--capability`, and how far an agent may run on its own
   there by `--posture-ceiling`, as [below](#what-a-peer-may-do); it is `operate` and `routine` where neither says.
+- **`serve pair`** guides an interactive terminal (locally or over authenticated SSH with a PTY) through experimental
+  two-code interactive pairing over an offered shared relay when `interactive_pairing` is turned on locally; it refuses
+  non-interactive execution cleanly without opening an attempt.
 - **`serve peers`** lists this Server's **peers**, the Servers and phones that may reach it, and whether Serving is on:
   each by the name it goes by here, whether it is connected, what it may do, whether Shaman there is too old to be let
   in, when it paired and was last seen, and its key's fingerprint. `serve peers list` is the same. A peer is seen as it
@@ -1065,12 +1055,10 @@ it. One that names no peer, or more than one, as where a peer is named what anot
 having changed nothing; where it names several they are listed on standard error, each with enough of its fingerprint to
 name it alone. The whole of a fingerprint always names its peer.
 
-An Invite lasts ten minutes, is redeemed once, and **replaces any issued before it**, so running `serve invite` twice kills
+An invite lasts ten minutes, is redeemed once, and **replaces any issued before it**, so running `serve invite` twice kills
 the first, and an open `/serve` showing it says so. Standard output closed outright (`>&-`) cannot be told from
-`> /dev/null`, so the command exits 0 having shown the Invite to nobody, and has still replaced the last one; a pipe closed
-by its reader does fail. Its **short code** goes to standard error only where that is a terminal, because it is as secret as
-the Invite and standard error is what a script's log keeps; `--json` carries it on standard output for whoever wants it. An Invite and
-its code reach no Log, and neither is ever an argument.
+`> /dev/null`, so the command exits 0 having shown the invite to nobody, and has still replaced the last one; a pipe closed
+by its reader does fail. An invite reaches no log and is never an argument.
 
 #### What a peer may do
 
@@ -1138,23 +1126,22 @@ since it can have left nothing there.
 until the Relay has named one, `unreachable_reason` says why it reads `unreachable`, and `pinned_in` names the Config
 Document pinning it. A login's code is never listed: `login_under_way` says there is one, and `relay login` shows it.
 
-`shaman serve invite --json` prints one line, its secrets on standard output as the plain form's Invite is:
+`shaman serve invite --json` prints one line, its secrets on standard output as the plain form's invite is:
 
 ```json
 {
-  "invite": "shaman-v1-...",
+  "invite": "shaman-v2-...",
   "ways": [
     { "kind": "direct", "address": "192.0.2.8:7777" },
     { "kind": "relay", "address": "https://relay.example.com" }
   ],
-  "short_code": "K7QF-2MXP",
   "capabilities": ["sessions:read", "sessions:operate", "filesystem:read", "usage:read"],
   "posture_ceiling": "routine"
 }
 ```
 
-`short_code` is null where the Invite offers no Relay. `capabilities` and `posture_ceiling` are what whoever redeems it
-may do here, however that was asked for: no preset is named.
+`capabilities` and `posture_ceiling` are what whoever redeems it may do here, however that was asked for: no preset is
+named.
 
 `shaman serve peers --json`, and `shaman serve peers list --json`, prints one line:
 
@@ -1195,32 +1182,39 @@ says what is known and what is not.
 
 #### The server's identity key
 
-Every Pairing and Relay Login rests on this Server's identity key. `shaman server status` says where it is kept, asking
-no store or hardware anything: `Identity: hardware-backed (TPM 2.0)`, `Identity: software-backed (owner-only file — not
-hardware-backed)`, or `Identity: not created yet`. These manage it, against the running Server, or on its data directory
-where none runs, starting none:
+Every pairing and relay login rests on this server's post-quantum identity key (ADR-0115, ADR-0116). `shaman server
+status` says where it is kept and which algorithm it uses, asking no store or hardware anything (for example, `In the
+Secure Enclave (ML-DSA-87)`, `Hybrid (TPM 2.0 P-256 + …)`, `In an owner-only file (ML-DSA-87)`, or `not created yet`),
+showing a persistent protection warning only for software alone. These commands manage it against the running server, or
+on its data directory where none runs, starting none:
 
 ```
 shaman server identity [status [--json]]
 shaman server identity allow-software system|file
+shaman server identity revoke-software system|file
 shaman server identity require-hardware
-shaman server identity rotate [--yes]
+shaman server identity rotate [--identity hardware|hybrid|software] [--yes]
 shaman server identity reset [--yes]
 ```
 
-- **`status`** adds the key's fingerprint, the software this machine allows for a new key, `SHAMAN_IDENTITY_STORE`
-  where it is set, whether the hardware could keep a key now, and how many peers, remotes and relay logins replacing it
-  would end.
-- **`allow-software`** lets this machine alone keep a new key in the platform credential store (`system`) or an
-  owner-only file (`file`) where no hardware can keep it, warning on standard error of that tier's risk. It is kept in
-  the data directory, never in a Config Document, so a synced `shaman.jsonc` never downgrades another machine.
-  **`require-hardware`** takes it back. Neither moves a key already kept.
-- **`rotate`** replaces the key with a new one in hardware, or where `SHAMAN_IDENTITY_STORE` names; **`reset`** starts
-  again with no key until one is next needed, as a key lost or refused for good needs. Both end every pairing and relay
-  login, keeping each relay's address and whether this machine serves through it, and leave local sessions running.
-  Without `--yes` each says what it would end and exits 1, changing nothing. Run against a running Server, `rotate`
-  first asks its remotes and relays, for two seconds, to forget it; run on the data directory, it asks nobody.
+- **`status`** adds the key's full 64-hex fingerprint, its strategy and algorithm, the software tiers this machine
+  allows for a new key, `SHAMAN_IDENTITY_STORE` where it is set (`system` or `file`, for software alone), whether the
+  hardware could keep a key or stronger upgrade now, and how many peers, remotes and relay logins replacing it would end.
+- **`allow-software`** lets this machine alone keep a new software-only ML-DSA-87 key in the platform credential store
+  (`system`) or an owner-only file (`file`), warning on standard error of that tier's risk. It is kept in the data
+  directory, never in a config document, so a synced `shaman.jsonc` never downgrades another machine.
+  **`revoke-software`** revokes consent for one tier without affecting the other, and **`require-hardware`** revokes
+  software consent altogether. None of them moves a key already kept.
+- **`rotate`** replaces the key with a new verified identity (preferring the strongest usable hardware or hybrid option,
+  or what `--identity` / `SHAMAN_IDENTITY_STORE` names); **`reset`** starts again with no key until one is next needed,
+  as a key lost or refused for good needs. Both end every local pairing and relay login, keeping each relay's address
+  and whether this machine serves through it, and leave local sessions running. Without `--yes` each says what it would
+  end and exits 1, changing nothing. Run against a running server, `rotate` first tries best-effort parallel withdrawal
+  and relay login removal under the old identity for at most two seconds; run offline on the data directory, `rotate`
+  and `reset` contact nobody. No old identity can vouch for a replacement: after a suspected compromise or offline
+  reset, remove surviving old peer records on remote machines (`shaman serve peers remove <peer>`) and surviving old
+  logins on relays (`shaman-relay logins remove <fingerprint-prefix>`).
 
-Where `serve invite` or `relay login` cannot use the key, it says why on standard error, what to do about it, and, where
-software may keep the key or only a new identity puts it right, the exact `allow-software` or `reset --yes` command,
-and exits 1.
+Where `serve invite`, `serve pair`, or `relay login` cannot use the key, it says why on standard error, what to do about
+it, and, where software may keep the key or only a new identity puts it right, the exact `allow-software` or `reset
+--yes` command, and exits nonzero (status `6` when an unattended run lacks software consent).
