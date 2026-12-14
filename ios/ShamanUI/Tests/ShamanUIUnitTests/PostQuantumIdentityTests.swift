@@ -344,4 +344,13 @@ private func scratchDirectory() throws -> URL {
     #expect(recovered?.pairAgain != nil)
     #expect(recovered?.lingeringAuthorityWarning?.contains("old peer and relay login entries") == true)
   }
+
+  @Test func debugKeychainPrefixDoesNotDoublePrefixUnprefixedLegacyAccount() {
+    let store = KeychainPhoneBlobStore(
+      accountPrefix: "ui-test-key-",
+      unprefixedLegacyAccount: "ui-test-key"
+    )
+    #expect(store.fullAccount(for: "ui-test-key") == "ui-test-key")
+    #expect(store.fullAccount(for: "shaman-pq-identity-1") == "ui-test-key-shaman-pq-identity-1")
+  }
 }

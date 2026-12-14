@@ -153,14 +153,26 @@ enum AppleEnclaveErrorClassifier {
 public final class KeychainPhoneBlobStore: PhoneBlobStore {
   public let service: String
   public let accountPrefix: String
+  /// Legacy Keychain account that must be addressed verbatim rather than prefixed
+  /// (used in `#if DEBUG` when `SHAMAN_KEY_ITEM` isolates both the legacy account
+  /// and prefixed post-quantum items).
+  public let unprefixedLegacyAccount: String?
 
-  public init(service: String = KeyItem.service, accountPrefix: String = "") {
+  public init(
+    service: String = KeyItem.service,
+    accountPrefix: String = "",
+    unprefixedLegacyAccount: String? = nil
+  ) {
     self.service = service
     self.accountPrefix = accountPrefix
+    self.unprefixedLegacyAccount = unprefixedLegacyAccount
   }
 
   public func fullAccount(for itemAccount: String) -> String {
-    accountPrefix + itemAccount
+    if let unprefixedLegacyAccount, itemAccount == unprefixedLegacyAccount {
+      return itemAccount
+    }
+    return accountPrefix + itemAccount
   }
 
   private func baseQuery(for itemAccount: String) -> [String: Any] {
