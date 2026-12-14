@@ -1,0 +1,6903 @@
+outer config only General("a QUIC-compatible TLS13_AES_128_GCM_SHA256 is required for initial packets") General("a QUIC-compatible TLS13_AES_128_GCM_SHA256 is required for initial packets")
+rustls client Some(General("a QUIC-compatible TLS13_AES_128_GCM_SHA256 is required for initial packets")) server Some(General("a QUIC-compatible TLS13_AES_128_GCM_SHA256 is required for initial packets"))
+quinn_proto wrappers ok
+quinn_proto client caught called `Result::unwrap()` on an `Err` value: General("a QUIC-compatible TLS13_AES_128_GCM_SHA256 is required for initial packets")
+quinn_proto server caught called `Result::unwrap()` on an `Err` value: General("a QUIC-compatible TLS13_AES_128_GCM_SHA256 is required for initial packets")
+noq_proto wrappers ok
+noq_proto client caught called `Result::unwrap()` on an `Err` value: General("a QUIC-compatible TLS13_AES_128_GCM_SHA256 is required for initial packets")
+noq_proto server caught called `Result::unwrap()` on an `Err` value: General("a QUIC-compatible TLS13_AES_128_GCM_SHA256 is required for initial packets")
+BEGIN quinn 0 0 prepare
+tls Client 1437
+pad Client 844
+udp C 1200 1795 forward
+udp C 1200 1821 forward
+tls Server 1178
+tls Server 7646
+udp S 1200 16014 forward
+udp S 1200 16059 forward
+udp S 1200 16085 forward
+amplification-blocked
+udp S 1200 16124 forward
+udp S 1200 16190 forward
+amplification-blocked
+udp S 1200 16210 forward
+pad Client 1105
+udp C 1200 28950 forward
+udp S 1200 41283 forward
+udp S 990 41341 forward
+tls Client 7516
+client-ready 55540
+udp C 1200 55558 forward
+udp C 1200 55597 forward
+udp C 1200 55612 forward
+udp C 1200 55627 forward
+udp C 1200 55641 forward
+udp C 1200 55653 forward
+udp C 650 55668 forward
+udp C 138 55683 forward
+udp S 47 67185 forward
+pad Server 1
+accepted 67798
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 67845 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 71 68015 forward
+udp C 31 79311 forward
+udp C 54 79458 forward
+udp S 31 80057 forward
+udp S 32 80243 forward
+model status=200 spent=false
+END prepare
+BEGIN quinn 0 0 commit
+tls Client 1431
+pad Client 850
+udp C 1200 804 forward
+udp C 1200 836 forward
+tls Server 1178
+tls Server 7659
+amplification-blocked
+amplification-blocked
+udp S 1200 16417 forward
+udp S 1200 16509 forward
+udp S 1200 16529 forward
+udp S 1200 16564 forward
+udp S 1200 16578 forward
+udp S 1200 16592 forward
+pad Client 1103
+udp C 1200 29138 forward
+udp S 1200 42213 forward
+udp S 1003 42378 forward
+tls Client 7516
+udp C 1200 62034 forward
+udp C 1200 62063 forward
+client-ready 62072
+udp C 1200 62085 forward
+udp C 1200 62119 forward
+udp C 1200 62138 forward
+udp C 1200 62155 forward
+udp C 650 62171 forward
+udp C 138 62183 forward
+udp S 47 74472 forward
+pad Server 1
+accepted 75020
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 75066 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 70 75251 forward
+udp S 31 86615 forward
+udp S 32 86737 forward
+udp C 31 86759 forward
+udp C 54 86774 forward
+model status=200 spent=true
+END commit
+BEGIN quinn 0 0 connect
+tls Client 1438
+pad Client 843
+udp C 1200 377 forward
+udp C 1200 403 forward
+tls Server 1178
+tls Server 7647
+amplification-blocked
+amplification-blocked
+udp S 1200 13984 forward
+udp S 1200 14003 forward
+udp S 1200 14018 forward
+udp S 1200 14031 forward
+udp S 1200 14047 forward
+udp S 1200 14059 forward
+pad Client 1105
+udp C 1200 26617 forward
+udp S 1200 38911 forward
+udp S 991 38966 forward
+tls Client 7448
+client-ready 55560
+udp C 1200 55606 forward
+udp C 1200 55682 forward
+udp C 1200 55703 forward
+udp C 1200 55716 forward
+udp C 1200 55729 forward
+udp C 1200 55745 forward
+udp C 582 55759 forward
+udp C 138 55774 forward
+udp S 47 67368 forward
+pad Server 1
+accepted 67891
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 67932 forward
+fresh mutual proof token=false
+END connect
+BEGIN quinn 0 0 reconnect
+tls Client 1435
+pad Client 846
+udp C 1200 348 forward
+udp C 1200 366 forward
+tls Server 1178
+tls Server 7651
+amplification-blocked
+amplification-blocked
+udp S 1200 13594 forward
+udp S 1200 13610 forward
+udp S 1200 13620 forward
+udp S 1200 13628 forward
+udp S 1200 13637 forward
+udp S 1200 13645 forward
+pad Client 1105
+udp C 1200 26268 forward
+udp S 1200 39180 forward
+udp S 995 39236 forward
+tls Client 7448
+client-ready 53346
+udp C 1200 53349 forward
+udp C 1200 53384 forward
+udp C 1200 53396 forward
+udp C 1200 53406 forward
+udp C 1200 53418 forward
+udp C 1200 53428 forward
+udp C 582 53441 forward
+udp C 138 53450 forward
+pad Server 1
+udp S 30 67922 forward
+accepted 67939
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END reconnect
+BEGIN quinn 0 1 prepare
+tls Client 1443
+pad Client 838
+udp C 1200 392 forward
+udp C 1200 412 forward
+tls Server 1178
+tls Server 5703
+udp S 1200 17416 forward
+amplification-blocked
+udp S 1200 17440 forward
+udp S 1200 17454 forward
+amplification-blocked
+udp S 1200 17471 forward
+udp S 1200 17492 forward
+udp S 1200 17522 forward
+pad Client 1103
+udp C 1200 29892 forward
+udp S 199 42212 forward
+tls Client 7516
+client-ready 55480
+udp C 1200 55532 forward
+udp C 1200 55555 forward
+udp C 1200 55571 forward
+udp C 1200 55582 forward
+udp C 1200 55591 forward
+udp C 1200 55601 forward
+udp C 650 55612 forward
+udp C 138 55629 forward
+pad Server 3
+udp S 47 70144 forward
+udp S 47 70277 forward
+udp S 47 70293 forward
+pad Server 2
+udp S 47 70313 forward
+udp S 47 70357 forward
+accepted 70371
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+udp S 47 70375 forward
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 70428 forward
+udp S 30 70480 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 71 70627 forward
+udp C 31 83288 forward
+udp C 54 83416 forward
+udp S 31 83436 forward
+udp S 32 83454 forward
+model status=200 spent=false
+END prepare
+BEGIN quinn 0 1 commit
+tls Client 1443
+pad Client 838
+udp C 1200 443 forward
+udp C 1200 464 forward
+tls Server 1178
+tls Server 5703
+amplification-blocked
+amplification-blocked
+udp S 1200 16786 forward
+udp S 1200 16807 forward
+udp S 1200 16827 forward
+udp S 1200 16837 forward
+udp S 1200 16849 forward
+udp S 1200 16860 forward
+pad Client 1103
+udp C 1200 32286 forward
+udp S 199 45500 forward
+tls Client 7516
+udp C 1200 59011 forward
+udp C 1200 59074 forward
+udp C 1200 59093 forward
+udp C 1200 59108 forward
+udp C 1200 59122 forward
+udp C 1200 59133 forward
+udp C 650 59142 forward
+client-ready 59184
+udp C 138 59208 forward
+udp S 47 73163 forward
+udp S 47 73457 forward
+udp S 47 73484 forward
+udp S 47 73570 forward
+udp S 47 73631 forward
+pad Server 1
+udp S 30 74401 forward
+accepted 74405
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 70 74796 forward
+udp C 31 85680 forward
+udp C 54 85844 forward
+udp S 31 85959 forward
+udp S 32 86154 forward
+model status=200 spent=true
+END commit
+BEGIN quinn 0 1 connect
+tls Client 1432
+pad Client 849
+udp C 1200 593 forward
+udp C 1200 617 forward
+tls Server 1178
+tls Server 5690
+amplification-blocked
+udp S 1200 17548 forward
+amplification-blocked
+udp S 1200 17622 forward
+udp S 1200 17646 forward
+udp S 1200 17658 forward
+udp S 1200 17673 forward
+udp S 1200 17689 forward
+pad Client 1103
+udp C 1200 30601 forward
+udp S 186 46068 forward
+tls Client 7448
+client-ready 63378
+udp C 1200 63442 forward
+udp C 1200 63463 forward
+udp C 1200 63478 forward
+udp C 1200 63488 forward
+udp C 1200 63498 forward
+udp C 1200 63505 forward
+udp C 582 63518 forward
+udp C 138 63527 forward
+udp S 47 76240 forward
+udp S 47 76397 forward
+pad Server 3
+pad Server 2
+udp S 47 78242 forward
+udp S 47 78267 forward
+udp S 30 78289 forward
+udp S 30 78309 forward
+accepted 78434
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END connect
+BEGIN quinn 0 1 reconnect
+tls Client 1440
+pad Client 841
+udp C 1200 540 forward
+udp C 1200 586 forward
+tls Server 1178
+tls Server 5691
+amplification-blocked
+amplification-blocked
+udp S 1200 15847 forward
+udp S 1200 15869 forward
+udp S 1200 15881 forward
+udp S 1200 15891 forward
+udp S 1200 15900 forward
+udp S 1200 15910 forward
+pad Client 1103
+udp C 1200 28445 forward
+udp S 187 40758 forward
+tls Client 7448
+client-ready 59687
+udp C 1200 59738 forward
+udp C 1200 59762 forward
+udp C 1200 59781 forward
+udp C 1200 59797 forward
+udp C 1200 59811 forward
+udp C 1200 59821 forward
+udp C 582 59836 forward
+udp C 138 59845 forward
+pad Server 1
+udp S 30 74690 forward
+accepted 74772
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END reconnect
+BEGIN quinn 0 2 prepare
+tls Client 1438
+pad Client 843
+udp C 1200 381 forward
+udp C 1200 400 forward
+tls Server 1178
+tls Server 5830
+amplification-blocked
+amplification-blocked
+udp S 1200 14517 forward
+udp S 1200 14532 forward
+udp S 1200 14541 forward
+udp S 1200 14551 forward
+udp S 1200 14561 forward
+udp S 1200 14571 forward
+pad Client 1105
+udp C 1200 27039 forward
+udp S 327 39316 forward
+tls Client 7516
+client-ready 52835
+udp C 1200 52863 forward
+udp C 1200 52880 forward
+udp C 1200 52891 forward
+udp C 1200 52903 forward
+udp C 1200 52916 forward
+udp C 1200 52925 forward
+udp C 650 52936 forward
+udp C 138 52951 forward
+udp S 47 65070 forward
+pad Server 1
+accepted 65495
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 65533 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 71 65678 forward
+udp S 31 76312 forward
+udp C 31 76359 forward
+udp C 54 76373 forward
+udp S 32 76382 forward
+model status=200 spent=false
+END prepare
+BEGIN quinn 0 2 commit
+tls Client 1428
+pad Client 853
+udp C 1200 562 forward
+udp C 1200 651 forward
+tls Server 1178
+tls Server 5837
+amplification-blocked
+amplification-blocked
+udp S 1200 14711 forward
+udp S 1200 14774 forward
+udp S 1200 14788 forward
+udp S 1200 14798 forward
+udp S 1200 14809 forward
+udp S 1200 14820 forward
+pad Client 1103
+udp C 1200 29237 forward
+udp C 47 29447 forward
+udp S 334 42011 forward
+tls Client 7516
+udp C 1200 57011 forward
+udp C 1200 57037 forward
+client-ready 57016
+udp C 1200 57053 forward
+udp C 1200 57093 forward
+udp C 1200 57109 forward
+udp C 1200 57120 forward
+udp C 650 57135 forward
+udp C 138 57146 forward
+udp S 47 75855 forward
+udp S 47 76032 forward
+pad Server 1
+udp S 47 76061 forward
+udp S 47 76143 forward
+udp S 47 76161 forward
+udp S 47 76189 forward
+udp S 30 76378 forward
+accepted 76408
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 70 76856 forward
+udp S 31 88999 forward
+udp C 31 89176 forward
+udp C 54 89198 forward
+udp S 32 89382 forward
+model status=200 spent=true
+END commit
+BEGIN quinn 0 2 connect
+tls Client 1435
+pad Client 846
+udp C 1200 1426 forward
+udp C 1200 1455 forward
+tls Server 1178
+tls Server 5831
+amplification-blocked
+amplification-blocked
+udp S 1200 15623 forward
+udp S 1200 15645 forward
+udp S 1200 15658 forward
+udp S 1200 15672 forward
+udp S 1200 15683 forward
+udp S 1200 15699 forward
+pad Client 1105
+udp C 1200 28964 forward
+udp S 328 43150 forward
+tls Client 7448
+udp C 1200 61399 forward
+udp C 1200 61422 forward
+client-ready 61431
+udp C 1200 61442 forward
+udp C 1200 61469 forward
+udp C 1200 61484 forward
+udp C 1200 61493 forward
+udp C 582 61503 forward
+udp C 138 61510 forward
+udp S 47 76601 forward
+pad Server 1
+accepted 77423
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 77453 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END connect
+BEGIN quinn 0 2 reconnect
+tls Client 1431
+pad Client 850
+udp C 1200 397 forward
+udp C 1200 442 forward
+tls Server 1178
+tls Server 5827
+amplification-blocked
+amplification-blocked
+udp S 1200 15033 forward
+udp S 1200 15051 forward
+udp S 1200 15061 forward
+udp S 1200 15072 forward
+udp S 1200 15082 forward
+udp S 1200 15100 forward
+pad Client 1105
+udp C 1200 33719 forward
+udp S 324 46256 forward
+tls Client 7448
+udp C 1200 68805 forward
+udp C 1200 68826 forward
+udp C 1200 68839 forward
+client-ready 68809
+udp C 1200 68851 forward
+udp C 1200 68886 forward
+udp C 1200 68897 forward
+udp C 582 68909 forward
+udp C 138 68919 forward
+udp S 47 81112 forward
+pad Server 1
+accepted 81674
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+udp S 30 81695 forward
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END reconnect
+BEGIN quinn 0 3 prepare
+tls Client 1431
+pad Client 850
+udp C 1200 423 forward
+udp C 1200 442 forward
+tls Server 1178
+tls Server 7649
+amplification-blocked
+amplification-blocked
+udp S 1200 16979 forward
+udp S 1200 16997 forward
+udp S 1200 17010 forward
+udp S 1200 17019 forward
+udp S 1200 17033 forward
+udp S 1200 17045 forward
+pad Client 1152
+pad Client 1103
+udp C 1200 31128 forward
+udp C 1200 31241 forward
+udp C 47 31270 forward
+udp C 47 31298 forward
+udp C 47 31406 forward
+udp C 47 31433 forward
+udp S 1200 43357 forward
+udp S 993 43551 forward
+udp C 47 56563 forward
+tls Client 7516
+udp C 1200 58488 forward
+udp C 1200 58505 forward
+udp C 1200 58517 forward
+udp C 1200 58528 forward
+udp C 1200 58539 forward
+udp C 1200 58552 forward
+udp C 650 58566 forward
+client-ready 58557
+udp C 138 58574 forward
+udp S 47 69080 forward
+udp S 47 69137 forward
+udp S 47 69155 forward
+udp S 47 70404 forward
+udp S 47 70419 forward
+pad Server 1
+accepted 70859
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 70900 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 71 71023 forward
+udp S 31 82650 forward
+udp S 32 82707 forward
+udp C 31 82776 forward
+udp C 54 82816 forward
+model status=200 spent=false
+END prepare
+BEGIN quinn 0 3 commit
+tls Client 1435
+pad Client 846
+udp C 1200 1255 forward
+udp C 1200 1278 forward
+tls Server 1178
+tls Server 7648
+udp S 1200 14727 forward
+amplification-blocked
+udp S 1200 14759 forward
+amplification-blocked
+udp S 1200 14770 forward
+udp S 1200 14803 forward
+udp S 1200 14814 forward
+udp S 1200 14826 forward
+pad Client 1105
+udp C 1200 27366 forward
+udp S 1200 39679 forward
+udp S 992 39731 forward
+tls Client 7516
+client-ready 53394
+udp C 1200 53396 forward
+udp C 1200 53430 forward
+udp C 1200 53440 forward
+udp C 1200 53451 forward
+udp C 1200 53463 forward
+udp C 1200 53472 forward
+udp C 650 53483 forward
+udp C 138 53491 forward
+pad Server 1
+udp S 30 67599 forward
+accepted 67649
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 70 67978 forward
+udp S 31 80351 forward
+udp C 31 80436 forward
+udp C 54 80460 forward
+udp S 32 80485 forward
+model status=200 spent=true
+END commit
+BEGIN quinn 0 3 connect
+tls Client 1429
+pad Client 852
+udp C 1200 514 forward
+udp C 1200 552 forward
+tls Server 1178
+tls Server 7652
+udp S 1200 15923 forward
+udp S 1200 15951 forward
+udp S 1200 15976 forward
+udp S 1200 15994 forward
+udp S 1200 16011 forward
+amplification-blocked
+udp S 1200 16068 forward
+amplification-blocked
+pad Client 1105
+udp C 1200 28079 forward
+udp S 1200 40488 forward
+udp S 996 40650 forward
+tls Client 7448
+client-ready 57612
+udp C 1200 57620 forward
+udp C 1200 57660 forward
+udp C 1200 57677 forward
+udp C 1200 57689 forward
+udp C 1200 57705 forward
+udp C 1200 57718 forward
+udp C 582 57726 forward
+udp C 138 57737 forward
+pad Server 1
+accepted 71403
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 71412 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END connect
+BEGIN quinn 0 3 reconnect
+tls Client 1430
+pad Client 851
+udp C 1200 1100 forward
+udp C 1200 1119 forward
+tls Server 1178
+tls Server 7655
+udp S 1200 15441 forward
+amplification-blocked
+udp S 1200 15501 forward
+udp S 1200 15524 forward
+udp S 1200 15543 forward
+udp S 1200 15561 forward
+udp S 1200 15624 forward
+amplification-blocked
+pad Client 1105
+udp C 1200 26983 forward
+udp S 1200 38444 forward
+udp S 999 38518 forward
+tls Client 7448
+udp C 1200 52655 forward
+udp C 1200 52678 forward
+client-ready 52684
+udp C 1200 52700 forward
+udp C 1200 52724 forward
+udp C 1200 52742 forward
+udp C 1200 52754 forward
+udp C 582 52766 forward
+udp C 138 52775 forward
+pad Server 1
+udp S 30 66960 forward
+accepted 67066
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END reconnect
+BEGIN quinn 1 0 prepare
+tls Client 1428
+pad Client 853
+udp C 1200 426 forward
+udp C 1200 452 forward
+tls Server 1178
+tls Server 7655
+amplification-blocked
+amplification-blocked
+udp S 1200 18013 forward
+udp S 1200 18036 forward
+udp S 1200 18051 forward
+udp S 1200 18063 forward
+udp S 1200 18075 forward
+udp S 1200 18090 forward
+pad Client 1105
+udp C 1200 31508 forward
+udp S 1200 45532 forward
+udp S 999 45651 forward
+tls Client 5558
+client-ready 60201
+udp C 1200 60242 forward
+udp C 1200 60257 forward
+udp C 1200 60276 forward
+udp C 1200 60290 forward
+udp C 998 60300 forward
+udp C 138 60314 forward
+udp S 47 72614 forward
+pad Server 1
+accepted 72925
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 72963 forward
+fresh mutual proof token=true
+udp C 71 73080 forward
+udp S 31 84616 forward
+udp C 31 84638 forward
+udp C 54 84651 forward
+udp S 32 84664 forward
+model status=200 spent=false
+END prepare
+BEGIN quinn 1 0 commit
+tls Client 1430
+pad Client 851
+udp C 1200 307 forward
+udp C 1200 325 forward
+tls Server 1178
+tls Server 7661
+amplification-blocked
+amplification-blocked
+udp S 1200 13350 forward
+udp S 1200 13376 forward
+udp S 1200 13388 forward
+udp S 1200 13396 forward
+udp S 1200 13403 forward
+udp S 1200 13410 forward
+pad Client 1105
+udp C 1200 25422 forward
+udp S 1200 36726 forward
+udp S 1005 36766 forward
+tls Client 5558
+client-ready 49565
+udp C 1200 49593 forward
+udp C 1200 49604 forward
+udp C 1200 49610 forward
+udp C 1200 49616 forward
+udp C 998 49622 forward
+udp C 138 49628 forward
+pad Server 1
+accepted 62535
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 62568 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 70 62727 forward
+udp S 31 75067 forward
+udp C 31 75106 forward
+udp C 54 75116 forward
+udp S 32 75123 forward
+model status=200 spent=true
+END commit
+BEGIN quinn 1 0 connect
+tls Client 1432
+pad Client 849
+udp C 1200 266 forward
+udp C 1200 277 forward
+tls Server 1178
+tls Server 7655
+amplification-blocked
+amplification-blocked
+udp S 1200 12641 forward
+udp S 1200 12660 forward
+udp S 1200 12668 forward
+udp S 1200 12679 forward
+udp S 1200 12691 forward
+udp S 1200 12697 forward
+pad Client 1105
+udp C 1200 25103 forward
+udp S 1200 37745 forward
+udp S 999 37784 forward
+tls Client 5490
+client-ready 51178
+udp C 1200 51211 forward
+udp C 1200 51226 forward
+udp C 1200 51243 forward
+udp C 1200 51253 forward
+udp C 930 51262 forward
+udp C 138 51269 forward
+udp S 47 63559 forward
+pad Server 1
+accepted 63809
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 63852 forward
+fresh mutual proof token=false
+END connect
+BEGIN quinn 1 0 reconnect
+tls Client 1443
+pad Client 838
+udp C 1200 296 forward
+udp C 1200 314 forward
+tls Server 1178
+tls Server 7654
+amplification-blocked
+amplification-blocked
+udp S 1200 13327 forward
+udp S 1200 13355 forward
+udp S 1200 13368 forward
+udp S 1200 13378 forward
+udp S 1200 13389 forward
+udp S 1200 13398 forward
+pad Client 1105
+udp C 1200 25880 forward
+udp S 1200 38546 forward
+udp S 998 38578 forward
+tls Client 5490
+client-ready 51686
+udp C 1200 51693 forward
+udp C 1200 51722 forward
+udp C 1200 51732 forward
+udp C 1200 51740 forward
+udp C 930 51747 forward
+udp C 138 51755 forward
+pad Server 1
+accepted 63708
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 63757 forward
+fresh mutual proof token=false
+END reconnect
+BEGIN quinn 1 1 prepare
+tls Client 1436
+pad Client 845
+udp C 1200 338 forward
+udp C 1200 358 forward
+tls Server 1178
+tls Server 5703
+amplification-blocked
+udp S 1200 13791 forward
+udp S 1200 13812 forward
+amplification-blocked
+udp S 1200 13827 forward
+udp S 1200 13858 forward
+udp S 1200 13869 forward
+udp S 1200 13881 forward
+pad Client 1103
+udp C 1200 26210 forward
+udp S 199 39015 forward
+tls Client 5558
+udp C 1200 51906 forward
+udp C 1200 51929 forward
+udp C 1200 51942 forward
+client-ready 51912
+udp C 1200 51956 forward
+udp C 997 51989 forward
+udp C 138 52001 forward
+pad Server 1
+accepted 64907
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 64933 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 71 65125 forward
+udp C 31 77555 forward
+udp C 54 77633 forward
+udp S 31 77644 forward
+udp S 32 77668 forward
+model status=200 spent=false
+END prepare
+BEGIN quinn 1 1 commit
+tls Client 1428
+pad Client 853
+udp C 1200 424 forward
+udp C 1200 443 forward
+tls Server 1178
+tls Server 5695
+amplification-blocked
+amplification-blocked
+udp S 1200 13384 forward
+udp S 1200 13409 forward
+udp S 1200 13423 forward
+udp S 1200 13433 forward
+udp S 1200 13442 forward
+udp S 1200 13455 forward
+pad Client 1103
+udp C 1200 26554 forward
+udp S 191 38968 forward
+tls Client 5558
+udp C 1200 51522 forward
+udp C 1200 51543 forward
+udp C 1200 51557 forward
+udp C 1200 51569 forward
+udp C 998 51581 forward
+client-ready 51524
+udp C 138 51593 forward
+pad Server 1
+accepted 64502
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 64542 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 70 64710 forward
+udp C 31 76358 forward
+udp S 31 76423 forward
+udp C 54 76432 forward
+udp S 32 76493 forward
+model status=200 spent=true
+END commit
+BEGIN quinn 1 1 connect
+tls Client 1442
+pad Client 839
+udp C 1200 518 forward
+udp C 1200 537 forward
+tls Server 1178
+tls Server 5693
+amplification-blocked
+udp S 1200 15079 forward
+udp S 1200 15104 forward
+udp S 1200 15119 forward
+udp S 1200 15131 forward
+udp S 1200 15144 forward
+amplification-blocked
+udp S 1200 15154 forward
+pad Client 1105
+udp C 1200 27904 forward
+udp S 189 40344 forward
+tls Client 5490
+client-ready 55257
+udp C 1200 55300 forward
+udp C 1200 55319 forward
+udp C 1200 55329 forward
+udp C 1200 55338 forward
+udp C 930 55347 forward
+udp C 138 55356 forward
+pad Server 1
+udp S 30 69173 forward
+accepted 69186
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END connect
+BEGIN quinn 1 1 reconnect
+tls Client 1441
+pad Client 840
+udp C 1200 502 forward
+udp C 1200 529 forward
+tls Server 1178
+tls Server 5700
+amplification-blocked
+amplification-blocked
+udp S 1200 17193 forward
+udp S 1200 17212 forward
+udp S 1200 17222 forward
+udp S 1200 17234 forward
+udp S 1200 17242 forward
+udp S 1200 17254 forward
+pad Client 1103
+udp C 1200 31272 forward
+udp C 47 31354 forward
+udp C 48 31383 forward
+udp S 196 43124 forward
+tls Client 5490
+udp C 1200 58983 forward
+udp C 1200 58999 forward
+client-ready 59011
+udp C 1200 59012 forward
+udp C 1200 59097 forward
+udp C 930 59119 forward
+udp C 138 59138 forward
+pad Server 1
+accepted 73758
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 73776 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END reconnect
+BEGIN quinn 1 2 prepare
+tls Client 1430
+pad Client 851
+udp C 1200 515 forward
+udp C 1200 542 forward
+tls Server 1178
+tls Server 5828
+udp S 1200 14097 forward
+udp S 1200 14129 forward
+udp S 1200 14143 forward
+udp S 1200 14161 forward
+amplification-blocked
+amplification-blocked
+udp S 1200 14186 forward
+udp S 1200 14263 forward
+pad Client 1105
+udp C 1200 26256 forward
+udp S 325 38750 forward
+tls Client 5558
+udp C 1200 52387 forward
+udp C 1200 52414 forward
+udp C 1200 52426 forward
+udp C 1200 52436 forward
+client-ready 52389
+udp C 998 52448 forward
+udp C 138 52488 forward
+udp S 47 64986 forward
+pad Server 1
+accepted 65713
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 65761 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 71 66025 forward
+udp C 31 77406 forward
+udp C 54 77514 forward
+udp S 31 77590 forward
+udp S 32 77918 forward
+model status=200 spent=false
+END prepare
+BEGIN quinn 1 2 commit
+tls Client 1434
+pad Client 847
+udp C 1200 697 forward
+udp C 1200 732 forward
+tls Server 1178
+tls Server 5838
+udp S 1200 15858 forward
+udp S 1200 15926 forward
+amplification-blocked
+udp S 1200 15947 forward
+amplification-blocked
+udp S 1200 15997 forward
+udp S 1200 16039 forward
+udp S 1200 16053 forward
+pad Client 1103
+udp C 1200 29512 forward
+udp C 47 29770 forward
+udp S 335 42171 forward
+tls Client 5558
+udp C 1200 54266 forward
+client-ready 54282
+udp C 1200 54283 forward
+udp C 1200 54311 forward
+udp C 1200 54319 forward
+udp C 998 54327 forward
+udp C 138 54341 forward
+udp S 47 66592 forward
+udp S 47 66631 forward
+pad Server 1
+accepted 66875
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 66926 forward
+fresh mutual proof token=true
+udp C 70 67046 forward
+udp S 31 78492 forward
+udp C 31 78538 forward
+udp C 54 78552 forward
+udp S 32 78560 forward
+model status=200 spent=true
+END commit
+BEGIN quinn 1 2 connect
+tls Client 1436
+pad Client 845
+udp C 1200 575 forward
+udp C 1200 598 forward
+tls Server 1178
+tls Server 5829
+amplification-blocked
+amplification-blocked
+udp S 1200 14855 forward
+udp S 1200 14929 forward
+udp S 1200 14939 forward
+udp S 1200 14949 forward
+udp S 1200 14957 forward
+udp S 1200 14972 forward
+pad Client 1105
+udp C 1200 27530 forward
+udp C 47 27796 forward
+udp S 326 40285 forward
+tls Client 5490
+udp C 1200 56040 forward
+udp C 1200 56100 forward
+udp C 1200 56113 forward
+udp C 1200 56127 forward
+udp C 930 56139 forward
+udp C 138 56156 forward
+client-ready 56173
+pad Server 3
+pad Server 2
+udp S 47 70278 forward
+udp S 47 70299 forward
+udp S 47 70321 forward
+udp S 47 70339 forward
+udp S 30 70358 forward
+udp S 30 70376 forward
+accepted 70497
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END connect
+BEGIN quinn 1 2 reconnect
+tls Client 1434
+pad Client 847
+udp C 1200 530 forward
+udp C 1200 568 forward
+tls Server 1178
+tls Server 5836
+udp S 1200 17963 forward
+amplification-blocked
+udp S 1200 18089 forward
+amplification-blocked
+udp S 1200 18155 forward
+udp S 1200 18213 forward
+udp S 1200 18263 forward
+udp S 1200 18327 forward
+pad Client 1105
+udp C 1200 32393 forward
+udp C 47 32424 forward
+udp S 333 45018 forward
+tls Client 5490
+udp C 1200 59973 forward
+udp C 1200 59996 forward
+client-ready 60006
+udp C 1200 60012 forward
+udp C 1200 60076 forward
+udp C 930 60091 forward
+udp C 138 60102 forward
+pad Server 1
+udp S 30 73453 forward
+accepted 73775
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END reconnect
+BEGIN quinn 1 3 prepare
+tls Client 1428
+pad Client 853
+udp C 1200 462 forward
+udp C 1200 480 forward
+tls Server 1178
+tls Server 7652
+amplification-blocked
+udp S 1200 14559 forward
+udp S 1200 14586 forward
+udp S 1200 14601 forward
+amplification-blocked
+udp S 1200 14614 forward
+udp S 1200 14655 forward
+udp S 1200 14668 forward
+pad Client 1104
+udp C 1200 27821 forward
+udp S 1200 40556 forward
+udp S 996 40637 forward
+tls Client 5558
+udp C 1200 56538 forward
+udp C 1200 56584 forward
+udp C 1200 56598 forward
+udp C 1200 56613 forward
+udp C 998 56626 forward
+client-ready 56672
+udp C 138 56694 forward
+udp S 47 69076 forward
+pad Server 1
+accepted 69477
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 69495 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 71 70053 forward
+udp S 31 82916 forward
+udp C 31 83205 forward
+udp C 54 83234 forward
+udp S 32 83578 forward
+model status=200 spent=false
+END prepare
+BEGIN quinn 1 3 commit
+tls Client 1432
+pad Client 849
+udp C 1200 2181 forward
+udp C 1200 2222 forward
+tls Server 1178
+tls Server 7655
+amplification-blocked
+amplification-blocked
+udp S 1200 20172 forward
+udp S 1200 20191 forward
+udp S 1200 20204 forward
+udp S 1200 20217 forward
+udp S 1200 20226 forward
+udp S 1200 20236 forward
+pad Client 1105
+udp C 1200 33942 forward
+udp S 1200 46191 forward
+udp S 999 46282 forward
+udp C 47 61917 forward
+tls Client 5558
+udp C 1200 62474 forward
+client-ready 62484
+udp C 1200 62501 forward
+udp C 1200 62516 forward
+udp C 1200 62532 forward
+udp C 998 62549 forward
+udp C 138 62563 forward
+pad Server 1
+udp S 30 77028 forward
+accepted 77731
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 70 78068 forward
+udp C 31 89683 forward
+udp S 31 89857 forward
+udp C 54 89885 forward
+udp S 32 89910 forward
+model status=200 spent=true
+END commit
+BEGIN quinn 1 3 connect
+tls Client 1442
+pad Client 839
+udp C 1200 962 forward
+udp C 1200 989 forward
+tls Server 1178
+tls Server 7648
+amplification-blocked
+amplification-blocked
+udp S 1200 16293 forward
+udp S 1200 16316 forward
+udp S 1200 16331 forward
+udp S 1200 16342 forward
+udp S 1200 16356 forward
+udp S 1200 16386 forward
+pad Client 1105
+udp C 1200 27900 forward
+udp S 1200 41000 forward
+udp S 992 41363 forward
+tls Client 5490
+client-ready 62901
+udp C 1200 62908 forward
+udp C 1200 62949 forward
+udp C 1200 62965 forward
+udp C 1200 62977 forward
+udp C 930 62985 forward
+udp C 138 62999 forward
+pad Server 1
+udp S 30 76499 forward
+accepted 76507
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END connect
+BEGIN quinn 1 3 reconnect
+tls Client 1432
+pad Client 849
+udp C 1200 618 forward
+udp C 1200 646 forward
+tls Server 1178
+tls Server 7655
+udp S 1200 16007 forward
+amplification-blocked
+udp S 1200 16060 forward
+amplification-blocked
+udp S 1200 16133 forward
+udp S 1200 16176 forward
+udp S 1200 16189 forward
+udp S 1200 16202 forward
+pad Client 1105
+udp C 1200 33417 forward
+udp S 1200 48248 forward
+udp S 999 48421 forward
+tls Client 5490
+client-ready 64171
+udp C 1200 64384 forward
+udp C 1200 64446 forward
+udp C 1200 64465 forward
+udp C 1200 64482 forward
+udp C 930 64493 forward
+udp C 138 64503 forward
+udp S 47 75092 forward
+pad Server 1
+accepted 75459
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+udp S 30 75481 forward
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END reconnect
+BEGIN quinn 2 0 prepare
+tls Client 1435
+pad Client 846
+udp C 1200 365 forward
+udp C 1200 382 forward
+tls Server 1178
+tls Server 7661
+amplification-blocked
+udp S 1200 13907 forward
+udp S 1200 13931 forward
+amplification-blocked
+udp S 1200 13947 forward
+udp S 1200 13984 forward
+udp S 1200 13992 forward
+udp S 1200 14001 forward
+pad Client 1105
+udp C 1200 26480 forward
+udp S 1200 38782 forward
+udp S 1005 38834 forward
+tls Client 5693
+client-ready 52117
+udp C 1200 52131 forward
+udp C 1200 52145 forward
+udp C 1200 52153 forward
+udp C 1200 52161 forward
+udp C 1133 52169 forward
+udp C 138 52176 forward
+pad Server 1
+accepted 63887
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 63925 forward
+fresh mutual proof token=true
+udp C 71 64045 forward
+udp C 31 76438 forward
+udp C 54 76541 forward
+udp S 31 76608 forward
+udp S 32 76679 forward
+model status=200 spent=false
+END prepare
+BEGIN quinn 2 0 commit
+tls Client 1434
+pad Client 847
+udp C 1200 764 forward
+udp C 1200 792 forward
+tls Server 1178
+tls Server 7658
+udp S 1200 15396 forward
+udp S 1200 15462 forward
+amplification-blocked
+amplification-blocked
+udp S 1200 15498 forward
+udp S 1200 15646 forward
+udp S 1200 15668 forward
+udp S 1200 15696 forward
+pad Client 1152
+udp C 1200 27290 forward
+pad Client 1104
+udp C 1200 28160 forward
+udp S 1200 39698 forward
+udp S 1002 39838 forward
+udp C 47 54471 forward
+tls Client 5693
+udp C 1200 57171 forward
+client-ready 57179
+udp C 1200 57195 forward
+udp C 1200 57229 forward
+udp C 1200 57240 forward
+udp C 1133 57249 forward
+udp C 138 57258 forward
+pad Server 1
+accepted 70097
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 70114 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 70 70308 forward
+udp S 31 81908 forward
+udp C 31 81971 forward
+udp C 54 81980 forward
+udp S 32 81992 forward
+model status=200 spent=true
+END commit
+BEGIN quinn 2 0 connect
+tls Client 1431
+pad Client 850
+udp C 1200 675 forward
+udp C 1200 702 forward
+tls Server 1178
+tls Server 7658
+amplification-blocked
+amplification-blocked
+udp S 1200 22012 forward
+udp S 1200 22031 forward
+udp S 1200 22047 forward
+udp S 1200 22062 forward
+udp S 1200 22071 forward
+udp S 1200 22086 forward
+pad Client 1104
+udp C 1200 34399 forward
+udp S 1200 46709 forward
+udp S 1002 46888 forward
+udp C 47 58957 forward
+tls Client 5624
+udp C 1200 61045 forward
+udp C 1200 61066 forward
+udp C 1200 61081 forward
+udp C 1200 61092 forward
+udp C 1064 61106 forward
+udp C 138 61114 forward
+client-ready 61095
+udp S 47 73748 forward
+udp S 47 74064 forward
+udp S 47 74100 forward
+udp S 47 74115 forward
+pad Server 1
+accepted 74312
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 74349 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END connect
+BEGIN quinn 2 0 reconnect
+tls Client 1437
+pad Client 844
+udp C 1200 382 forward
+udp C 1200 400 forward
+tls Server 1178
+tls Server 7659
+amplification-blocked
+amplification-blocked
+udp S 1200 15587 forward
+udp S 1200 15615 forward
+udp S 1200 15625 forward
+udp S 1200 15631 forward
+udp S 1200 15641 forward
+udp S 1200 15666 forward
+pad Client 1105
+udp C 1200 27741 forward
+udp S 1200 40464 forward
+udp S 1003 40667 forward
+tls Client 5626
+client-ready 55016
+udp C 1200 55030 forward
+udp C 1200 55047 forward
+udp C 1200 55059 forward
+udp C 1200 55068 forward
+udp C 1066 55077 forward
+udp C 138 55086 forward
+udp S 47 67554 forward
+pad Server 1
+accepted 68042
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 68102 forward
+fresh mutual proof token=false
+END reconnect
+BEGIN quinn 2 1 prepare
+tls Client 1435
+pad Client 846
+udp C 1200 447 forward
+udp C 1200 538 forward
+tls Server 1178
+tls Server 5701
+udp S 1200 13713 forward
+amplification-blocked
+udp S 1200 13741 forward
+amplification-blocked
+udp S 1200 13789 forward
+udp S 1200 13824 forward
+udp S 1200 13834 forward
+udp S 1200 13846 forward
+pad Client 1103
+udp C 1200 26123 forward
+udp S 197 37645 forward
+tls Client 5693
+udp C 1200 49736 forward
+client-ready 49752
+udp C 1200 49758 forward
+udp C 1200 49793 forward
+udp C 1200 49806 forward
+udp C 1133 49817 forward
+udp C 138 49825 forward
+udp S 47 61188 forward
+pad Server 1
+accepted 61613
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 61653 forward
+fresh mutual proof token=true
+udp C 71 61805 forward
+udp C 31 73410 forward
+udp C 54 73495 forward
+udp S 31 73504 forward
+udp S 32 73589 forward
+model status=200 spent=false
+END prepare
+BEGIN quinn 2 1 commit
+tls Client 1433
+pad Client 848
+udp C 1200 524 forward
+udp C 1200 548 forward
+tls Server 1178
+tls Server 5696
+amplification-blocked
+amplification-blocked
+udp S 1200 13789 forward
+udp S 1200 13818 forward
+udp S 1200 13826 forward
+udp S 1200 13837 forward
+udp S 1200 13844 forward
+udp S 1200 13855 forward
+pad Client 1105
+udp C 1200 25490 forward
+udp S 192 37746 forward
+tls Client 5693
+udp C 1200 50248 forward
+udp C 1200 50263 forward
+client-ready 50250
+udp C 1200 50272 forward
+udp C 1200 50299 forward
+udp C 1133 50309 forward
+udp C 138 50318 forward
+pad Server 1
+udp S 30 63756 forward
+accepted 63761
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 70 64051 forward
+udp S 31 75653 forward
+udp C 31 75760 forward
+udp C 54 75790 forward
+udp S 32 76082 forward
+model status=200 spent=true
+END commit
+BEGIN quinn 2 1 connect
+tls Client 1437
+pad Client 844
+udp C 1200 451 forward
+udp C 1200 475 forward
+tls Server 1178
+tls Server 5690
+amplification-blocked
+udp S 1200 13735 forward
+udp S 1200 13766 forward
+amplification-blocked
+udp S 1200 13778 forward
+udp S 1200 13805 forward
+udp S 1200 13813 forward
+udp S 1200 13822 forward
+pad Client 1103
+udp C 1200 26826 forward
+udp S 186 39458 forward
+tls Client 5625
+udp C 1200 56511 forward
+udp C 1200 56534 forward
+udp C 1200 56549 forward
+udp C 1200 56561 forward
+udp C 1065 56570 forward
+udp C 138 56579 forward
+client-ready 56518
+pad Server 1
+udp S 30 70481 forward
+accepted 70591
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END connect
+BEGIN quinn 2 1 reconnect
+tls Client 1428
+pad Client 853
+udp C 1200 1136 forward
+udp C 1200 1199 forward
+tls Server 1178
+tls Server 5695
+amplification-blocked
+amplification-blocked
+udp S 1200 17043 forward
+udp S 1200 17157 forward
+udp S 1200 17172 forward
+udp S 1200 17190 forward
+udp S 1200 17199 forward
+udp S 1200 17213 forward
+pad Client 1103
+udp C 1200 30252 forward
+udp S 191 41984 forward
+tls Client 5626
+client-ready 56832
+udp C 1200 56856 forward
+udp C 1200 56910 forward
+udp C 1200 56922 forward
+udp C 1200 56934 forward
+udp C 1066 56945 forward
+udp C 138 56957 forward
+pad Server 1
+udp S 30 70747 forward
+accepted 70849
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END reconnect
+BEGIN quinn 2 2 prepare
+tls Client 1433
+pad Client 848
+udp C 1200 413 forward
+udp C 1200 427 forward
+tls Server 1178
+tls Server 5830
+amplification-blocked
+amplification-blocked
+udp S 1200 13269 forward
+udp S 1200 13284 forward
+udp S 1200 13294 forward
+udp S 1200 13306 forward
+udp S 1200 13323 forward
+udp S 1200 13336 forward
+pad Client 1105
+udp C 1200 25939 forward
+udp S 327 38273 forward
+tls Client 5693
+client-ready 51311
+udp C 1200 51326 forward
+udp C 1200 51402 forward
+udp C 1200 51415 forward
+udp C 1200 51426 forward
+udp C 1133 51436 forward
+udp C 138 51443 forward
+pad Server 1
+accepted 64237
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 64249 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 71 64462 forward
+udp S 31 76875 forward
+udp C 31 76923 forward
+udp S 32 76939 forward
+udp C 54 76959 forward
+model status=200 spent=false
+END prepare
+BEGIN quinn 2 2 commit
+tls Client 1431
+pad Client 850
+udp C 1200 413 forward
+udp C 1200 431 forward
+tls Server 1178
+tls Server 5834
+udp S 1200 13341 forward
+amplification-blocked
+udp S 1200 13365 forward
+amplification-blocked
+udp S 1200 13390 forward
+udp S 1200 13418 forward
+udp S 1200 13427 forward
+udp S 1200 13437 forward
+pad Client 1105
+udp C 1200 26620 forward
+udp S 331 39799 forward
+tls Client 5693
+client-ready 54623
+udp C 1200 54630 forward
+udp C 1200 54727 forward
+udp C 1200 54743 forward
+udp C 1200 54756 forward
+udp C 1133 54764 forward
+udp C 138 54773 forward
+udp S 47 67187 forward
+pad Server 1
+accepted 67607
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 67667 forward
+fresh mutual proof token=true
+udp C 70 67797 forward
+udp C 31 80264 forward
+udp S 31 80410 forward
+udp C 54 80433 forward
+udp S 32 80450 forward
+model status=200 spent=true
+END commit
+BEGIN quinn 2 2 connect
+tls Client 1440
+pad Client 841
+udp C 1200 438 forward
+udp C 1200 466 forward
+tls Server 1178
+tls Server 5824
+amplification-blocked
+udp S 1200 14538 forward
+amplification-blocked
+udp S 1200 14562 forward
+udp S 1200 14605 forward
+udp S 1200 14618 forward
+udp S 1200 14641 forward
+udp S 1200 14650 forward
+pad Client 1105
+udp C 1200 26335 forward
+udp S 321 39851 forward
+tls Client 5626
+client-ready 57080
+udp C 1200 57127 forward
+udp C 1200 57145 forward
+udp C 1200 57225 forward
+udp C 1200 57271 forward
+udp C 1066 57294 forward
+udp C 138 57313 forward
+udp S 47 69768 forward
+pad Server 1
+accepted 70356
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 70399 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END connect
+BEGIN quinn 2 2 reconnect
+tls Client 1438
+pad Client 843
+udp C 1200 383 forward
+udp C 1200 402 forward
+tls Server 1178
+tls Server 5823
+amplification-blocked
+udp S 1200 15897 forward
+udp S 1200 15919 forward
+udp S 1200 15932 forward
+amplification-blocked
+udp S 1200 15943 forward
+udp S 1200 15969 forward
+udp S 1200 15979 forward
+pad Client 1105
+udp C 1200 27789 forward
+udp S 320 39719 forward
+tls Client 5625
+client-ready 53022
+udp C 1200 53021 forward
+udp C 1200 53067 forward
+udp C 1200 53082 forward
+udp C 1200 53092 forward
+udp C 1065 53102 forward
+udp C 138 53110 forward
+pad Server 1
+udp S 30 67312 forward
+accepted 68304
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END reconnect
+BEGIN quinn 2 3 prepare
+tls Client 1437
+pad Client 844
+udp C 1200 420 forward
+udp C 1200 467 forward
+tls Server 1178
+tls Server 7646
+amplification-blocked
+amplification-blocked
+udp S 1200 13262 forward
+udp S 1200 13369 forward
+udp S 1200 13388 forward
+udp S 1200 13407 forward
+udp S 1200 13422 forward
+udp S 1200 13440 forward
+pad Client 1105
+udp C 1200 25407 forward
+udp S 1200 36885 forward
+udp S 990 36934 forward
+tls Client 5693
+udp C 1200 49889 forward
+udp C 1200 49907 forward
+client-ready 49892
+udp C 1200 49916 forward
+udp C 1200 49944 forward
+udp C 1133 49953 forward
+udp C 138 49962 forward
+pad Server 1
+accepted 62574
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 62606 forward
+fresh mutual proof token=true
+udp C 71 62712 forward
+udp C 31 74272 forward
+udp S 31 74315 forward
+udp C 54 74328 forward
+udp S 32 74391 forward
+model status=200 spent=false
+END prepare
+BEGIN quinn 2 3 commit
+tls Client 1430
+pad Client 851
+udp C 1200 384 forward
+udp C 1200 424 forward
+tls Server 1178
+tls Server 7654
+amplification-blocked
+amplification-blocked
+udp S 1200 12751 forward
+udp S 1200 12770 forward
+udp S 1200 12784 forward
+udp S 1200 12791 forward
+udp S 1200 12817 forward
+udp S 1200 12832 forward
+pad Client 1105
+udp C 1200 25781 forward
+udp S 1200 38894 forward
+udp S 998 38962 forward
+tls Client 5694
+client-ready 53014
+udp C 1200 53021 forward
+udp C 1200 53047 forward
+udp C 1200 53055 forward
+udp C 1200 53064 forward
+udp C 1134 53071 forward
+udp C 138 53077 forward
+pad Server 1
+accepted 66739
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 66748 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 70 66978 forward
+udp C 31 79489 forward
+udp C 54 79582 forward
+udp S 31 79778 forward
+udp S 32 80045 forward
+model status=200 spent=true
+END commit
+BEGIN quinn 2 3 connect
+tls Client 1434
+pad Client 847
+udp C 1200 397 forward
+udp C 1200 434 forward
+tls Server 1178
+tls Server 7652
+udp S 1200 16837 forward
+amplification-blocked
+amplification-blocked
+udp S 1200 17054 forward
+udp S 1200 17167 forward
+udp S 1200 17185 forward
+udp S 1200 17203 forward
+udp S 1200 17222 forward
+pad Client 1105
+udp C 1200 28950 forward
+udp S 1200 41593 forward
+udp S 996 41683 forward
+tls Client 5625
+udp C 1200 56172 forward
+udp C 1200 56214 forward
+udp C 1200 56235 forward
+udp C 1200 56254 forward
+udp C 1065 56273 forward
+udp C 138 56290 forward
+client-ready 56321
+pad Server 1
+udp S 30 69711 forward
+accepted 69732
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END connect
+BEGIN quinn 2 3 reconnect
+tls Client 1430
+pad Client 851
+udp C 1200 616 forward
+udp C 1200 640 forward
+tls Server 1178
+tls Server 7651
+amplification-blocked
+udp S 1200 17138 forward
+udp S 1200 17169 forward
+udp S 1200 17180 forward
+udp S 1200 17188 forward
+amplification-blocked
+udp S 1200 17197 forward
+udp S 1200 17231 forward
+pad Client 1105
+udp C 1200 28985 forward
+udp S 1200 41431 forward
+udp S 995 41536 forward
+tls Client 5625
+client-ready 55278
+udp C 1200 55331 forward
+udp C 1200 55354 forward
+udp C 1200 55372 forward
+udp C 1200 55390 forward
+udp C 1065 55409 forward
+udp C 138 55426 forward
+udp S 47 70167 forward
+udp S 47 70232 forward
+udp S 47 70243 forward
+udp S 47 70256 forward
+pad Server 1
+accepted 70424
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 70445 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END reconnect
+BEGIN quinn 3 0 prepare
+tls Client 1435
+pad Client 846
+udp C 1200 270 forward
+udp C 1200 283 forward
+tls Server 1178
+tls Server 7656
+amplification-blocked
+udp S 1200 18587 forward
+amplification-blocked
+udp S 1200 18652 forward
+udp S 1200 18694 forward
+udp S 1200 18704 forward
+udp S 1200 18713 forward
+udp S 1200 18725 forward
+pad Client 1105
+udp C 1200 30469 forward
+udp S 1200 42860 forward
+udp S 1000 42933 forward
+tls Client 7516
+client-ready 60546
+udp C 1200 60561 forward
+udp C 1200 60640 forward
+udp C 1200 60649 forward
+udp C 1200 60658 forward
+udp C 1200 60666 forward
+udp C 1200 60678 forward
+udp C 650 60690 forward
+udp C 138 60700 forward
+udp S 47 73454 forward
+pad Server 1
+accepted 74477
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 74577 forward
+fresh mutual proof token=true
+udp C 71 74731 forward
+udp S 33 86850 forward
+udp C 31 86960 forward
+udp C 54 87083 forward
+udp S 32 87257 forward
+model status=200 spent=false
+END prepare
+BEGIN quinn 3 0 commit
+tls Client 1438
+pad Client 843
+udp C 1200 394 forward
+udp C 1200 442 forward
+tls Server 1178
+tls Server 7657
+udp S 1200 14334 forward
+udp S 1200 14362 forward
+amplification-blocked
+udp S 1200 14377 forward
+udp S 1200 14417 forward
+udp S 1200 14429 forward
+amplification-blocked
+udp S 1200 14442 forward
+pad Client 1105
+udp C 1200 26397 forward
+udp S 1200 38832 forward
+udp S 1001 38898 forward
+tls Client 7516
+client-ready 53241
+udp C 1200 53252 forward
+udp C 1200 53393 forward
+udp C 1200 53407 forward
+udp C 1200 53426 forward
+udp C 1200 53445 forward
+udp C 1200 53458 forward
+udp C 650 53474 forward
+udp C 138 53492 forward
+udp S 47 66024 forward
+pad Server 1
+accepted 66399
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 66444 forward
+fresh mutual proof token=true
+udp C 70 66570 forward
+udp C 31 78177 forward
+udp C 54 78257 forward
+udp S 31 78368 forward
+udp S 32 78412 forward
+model status=200 spent=true
+END commit
+BEGIN quinn 3 0 connect
+tls Client 1429
+pad Client 852
+udp C 1200 648 forward
+udp C 1200 668 forward
+tls Server 1178
+tls Server 7648
+amplification-blocked
+udp S 1200 19259 forward
+udp S 1200 19326 forward
+udp S 1200 19338 forward
+amplification-blocked
+udp S 1200 19349 forward
+udp S 1200 19393 forward
+udp S 1200 19401 forward
+pad Client 1103
+udp C 1200 33265 forward
+udp C 47 33323 forward
+udp S 1200 45713 forward
+udp S 992 45796 forward
+tls Client 7448
+client-ready 61333
+udp C 1200 61427 forward
+udp C 1200 61455 forward
+udp C 1200 61478 forward
+udp C 1200 61499 forward
+udp C 1200 61520 forward
+udp C 1200 61580 forward
+udp C 582 61603 forward
+udp C 138 61622 forward
+udp S 47 75160 forward
+pad Server 1
+udp S 47 75210 forward
+udp S 47 75231 forward
+udp S 47 75241 forward
+udp S 47 75248 forward
+udp S 47 75256 forward
+accepted 75289
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 75317 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END connect
+BEGIN quinn 3 0 reconnect
+tls Client 1432
+pad Client 849
+udp C 1200 263 forward
+udp C 1200 278 forward
+tls Server 1178
+tls Server 7660
+amplification-blocked
+amplification-blocked
+udp S 1200 17824 forward
+udp S 1200 17885 forward
+udp S 1200 17901 forward
+udp S 1200 17911 forward
+udp S 1200 17925 forward
+udp S 1200 17940 forward
+pad Client 1105
+udp C 1200 30437 forward
+udp S 1200 42909 forward
+udp S 1004 43005 forward
+tls Client 7448
+udp C 1200 59260 forward
+client-ready 59266
+udp C 1200 59280 forward
+udp C 1200 59304 forward
+udp C 1200 59313 forward
+udp C 1200 59324 forward
+udp C 1200 59332 forward
+udp C 582 59341 forward
+udp C 138 59348 forward
+pad Server 1
+udp S 30 72443 forward
+accepted 72504
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END reconnect
+BEGIN quinn 3 1 prepare
+tls Client 1440
+pad Client 841
+udp C 1200 357 forward
+udp C 1200 374 forward
+tls Server 1178
+tls Server 5688
+udp S 1200 14170 forward
+udp S 1200 14248 forward
+amplification-blocked
+udp S 1200 14298 forward
+udp S 1200 14374 forward
+udp S 1200 14427 forward
+udp S 1200 14471 forward
+pad Client 1151
+udp C 1200 27550 forward
+tls Client 7516
+udp C 1200 28552 forward
+udp C 1200 28570 forward
+udp C 1200 28581 forward
+client-ready 28593
+udp C 1200 28602 forward
+udp C 1200 28615 forward
+udp C 1200 28627 forward
+udp C 699 28636 forward
+udp C 138 28671 forward
+udp S 138 42112 forward
+udp S 47 42310 forward
+udp S 47 42342 forward
+udp S 47 42362 forward
+udp S 47 42381 forward
+udp S 47 42405 forward
+pad Server 1
+udp S 47 42427 forward
+accepted 42595
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 42597 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 71 42842 forward
+udp S 31 53916 forward
+udp S 32 53975 forward
+udp C 31 54032 forward
+udp C 54 54089 forward
+model status=200 spent=false
+END prepare
+BEGIN quinn 3 1 commit
+tls Client 1428
+pad Client 853
+udp C 1200 780 forward
+udp C 1200 799 forward
+tls Server 1178
+tls Server 5688
+udp S 1200 16594 forward
+amplification-blocked
+udp S 1200 16621 forward
+udp S 1200 16692 forward
+udp S 1200 16713 forward
+udp S 1200 16724 forward
+udp S 1200 16737 forward
+tls Client 7516
+udp C 1200 32434 forward
+udp C 1200 32475 forward
+udp C 1200 32487 forward
+udp C 1200 32498 forward
+udp C 1200 32508 forward
+client-ready 32443
+udp C 1200 32523 forward
+udp C 699 32553 forward
+udp C 138 32565 forward
+udp S 141 46314 forward
+accepted 46330
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 70 46846 forward
+udp S 31 58945 forward
+udp C 54 59128 forward
+udp S 32 59149 forward
+model status=200 spent=true
+udp C 31 70913 forward
+END commit
+BEGIN quinn 3 1 connect
+tls Client 1428
+pad Client 853
+udp C 1200 2336 forward
+udp C 1200 2368 forward
+tls Server 1178
+tls Server 5690
+amplification-blocked
+amplification-blocked
+udp S 1200 16431 forward
+udp S 1200 16457 forward
+udp S 1200 16482 forward
+udp S 1200 16504 forward
+udp S 1200 16524 forward
+udp S 1200 16546 forward
+pad Client 1103
+udp C 1200 29803 forward
+udp S 186 42805 forward
+tls Client 7448
+client-ready 55959
+udp C 1200 56012 forward
+udp C 1200 56071 forward
+udp C 1200 56083 forward
+udp C 1200 56092 forward
+udp C 1200 56101 forward
+udp C 1200 56111 forward
+udp C 582 56118 forward
+udp C 138 56140 forward
+udp S 47 68556 forward
+pad Server 1
+accepted 69455
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 69471 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END connect
+BEGIN quinn 3 1 reconnect
+tls Client 1432
+pad Client 849
+udp C 1200 380 forward
+udp C 1200 395 forward
+tls Server 1178
+tls Server 5689
+amplification-blocked
+amplification-blocked
+udp S 1200 16733 forward
+udp S 1200 16755 forward
+udp S 1200 16772 forward
+udp S 1200 16783 forward
+udp S 1200 16795 forward
+udp S 1200 16805 forward
+pad Client 1152
+udp C 1200 29328 forward
+pad Client 1103
+udp C 1200 32063 forward
+udp S 185 41402 forward
+tls Client 7448
+udp C 1200 55830 forward
+udp C 1200 56161 forward
+udp C 1200 56186 forward
+udp C 1200 56209 forward
+udp C 1200 56230 forward
+udp C 1200 56249 forward
+udp C 582 56426 forward
+udp C 138 56504 forward
+client-ready 56554
+udp S 47 67427 forward
+pad Server 1
+accepted 68058
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+udp S 30 68079 forward
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END reconnect
+BEGIN quinn 3 2 prepare
+tls Client 1428
+pad Client 853
+udp C 1200 516 forward
+udp C 1200 536 forward
+tls Server 1178
+tls Server 5834
+udp S 1200 14307 forward
+amplification-blocked
+udp S 1200 14369 forward
+amplification-blocked
+udp S 1200 14411 forward
+udp S 1200 14441 forward
+udp S 1200 14453 forward
+udp S 1200 14464 forward
+pad Client 1105
+udp C 1200 26002 forward
+udp S 331 37447 forward
+tls Client 7516
+client-ready 50936
+udp C 1200 50942 forward
+udp C 1200 50971 forward
+udp C 1200 50980 forward
+udp C 1200 50989 forward
+udp C 1200 50999 forward
+udp C 1200 51007 forward
+udp C 650 51018 forward
+udp C 138 51026 forward
+pad Server 1
+accepted 64106
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp S 30 64128 forward
+udp C 71 64389 forward
+udp C 31 76624 forward
+udp S 31 76688 forward
+udp C 54 76705 forward
+udp S 32 76721 forward
+model status=200 spent=false
+END prepare
+BEGIN quinn 3 2 commit
+tls Client 1439
+pad Client 842
+udp C 1200 998 forward
+udp C 1200 1030 forward
+tls Server 1178
+tls Server 5833
+udp S 1200 16386 forward
+udp S 1200 16462 forward
+udp S 1200 16479 forward
+amplification-blocked
+udp S 1200 16497 forward
+amplification-blocked
+udp S 1200 16541 forward
+udp S 1200 16577 forward
+pad Client 1104
+udp C 1200 30209 forward
+udp S 330 42646 forward
+tls Client 7516
+udp C 1200 55983 forward
+udp C 1200 56006 forward
+udp C 1200 56018 forward
+udp C 1200 56030 forward
+client-ready 56038
+udp C 1200 56053 forward
+udp C 1200 56063 forward
+udp C 650 56070 forward
+udp C 138 56082 forward
+udp S 47 70021 forward
+udp S 47 70232 forward
+pad Server 1
+udp S 47 70292 forward
+udp S 47 70335 forward
+udp S 47 70346 forward
+udp S 47 70353 forward
+accepted 70443
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 70499 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 70 70784 forward
+udp C 31 81646 forward
+udp S 31 81719 forward
+udp C 54 81734 forward
+udp S 32 81754 forward
+model status=200 spent=true
+END commit
+BEGIN quinn 3 2 connect
+tls Client 1441
+pad Client 840
+udp C 1200 681 forward
+udp C 1200 700 forward
+tls Server 1178
+tls Server 5826
+udp S 1200 15775 forward
+udp S 1200 15822 forward
+amplification-blocked
+amplification-blocked
+udp S 1200 15836 forward
+udp S 1200 15902 forward
+udp S 1200 15913 forward
+udp S 1200 15925 forward
+pad Client 1104
+udp C 1200 28725 forward
+udp S 323 41189 forward
+tls Client 7448
+udp C 1200 54168 forward
+udp C 1200 54190 forward
+udp C 1200 54204 forward
+client-ready 54214
+udp C 1200 54225 forward
+udp C 1200 54236 forward
+udp C 1200 54248 forward
+udp C 582 54263 forward
+udp C 138 54271 forward
+pad Server 1
+udp S 30 67238 forward
+accepted 67242
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END connect
+BEGIN quinn 3 2 reconnect
+tls Client 1434
+pad Client 847
+udp C 1200 373 forward
+udp C 1200 386 forward
+tls Server 1178
+tls Server 5835
+amplification-blocked
+amplification-blocked
+udp S 1200 18585 forward
+udp S 1200 18694 forward
+udp S 1200 18709 forward
+udp S 1200 18719 forward
+udp S 1200 18729 forward
+udp S 1200 18739 forward
+pad Client 1152
+pad Client 1105
+udp C 1200 31289 forward
+udp C 1200 31338 forward
+udp C 47 31348 forward
+udp C 47 31358 forward
+udp C 47 31366 forward
+udp C 47 31422 forward
+udp S 332 43528 forward
+tls Client 7448
+udp C 1200 58018 forward
+udp C 1200 58054 forward
+client-ready 58073
+udp C 1200 58084 forward
+udp C 1200 58138 forward
+udp C 1200 58150 forward
+udp C 1200 58168 forward
+udp C 582 58177 forward
+udp C 138 58186 forward
+pad Server 1
+accepted 70297
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 70309 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END reconnect
+BEGIN quinn 3 3 prepare
+tls Client 1441
+pad Client 840
+udp C 1200 383 forward
+udp C 1200 395 forward
+tls Server 1178
+tls Server 7652
+amplification-blocked
+udp S 1200 13328 forward
+udp S 1200 13375 forward
+udp S 1200 13402 forward
+amplification-blocked
+udp S 1200 13423 forward
+udp S 1200 13477 forward
+udp S 1200 13494 forward
+pad Client 1105
+udp C 1200 30931 forward
+udp S 1200 43855 forward
+udp S 996 43920 forward
+udp C 47 56243 forward
+tls Client 7516
+udp C 1200 57353 forward
+udp C 1200 57369 forward
+udp C 1200 57380 forward
+udp C 1200 57393 forward
+udp C 1200 57401 forward
+udp C 1200 57410 forward
+udp C 650 57419 forward
+client-ready 57425
+udp C 138 57474 forward
+udp S 47 67845 forward
+pad Server 1
+accepted 68225
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp S 30 68271 forward
+udp C 71 68348 forward
+udp S 31 80612 forward
+udp C 31 80644 forward
+udp S 32 80663 forward
+udp C 54 80670 forward
+model status=200 spent=false
+END prepare
+BEGIN quinn 3 3 commit
+tls Client 1430
+pad Client 851
+udp C 1200 295 forward
+udp C 1200 317 forward
+tls Server 1178
+tls Server 7647
+amplification-blocked
+amplification-blocked
+udp S 1200 14033 forward
+udp S 1200 14059 forward
+udp S 1200 14069 forward
+udp S 1200 14076 forward
+udp S 1200 14084 forward
+udp S 1200 14091 forward
+pad Client 1105
+udp C 1200 26495 forward
+udp S 1200 38763 forward
+udp S 991 38798 forward
+tls Client 7516
+client-ready 51759
+udp C 1200 51783 forward
+udp C 1200 51800 forward
+udp C 1200 51809 forward
+udp C 1200 51816 forward
+udp C 1200 51827 forward
+udp C 1200 51834 forward
+udp C 650 51844 forward
+udp C 138 51851 forward
+pad Server 1
+accepted 64211
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 64253 forward
+fresh mutual proof token=true
+udp C 70 64359 forward
+udp C 31 75867 forward
+udp S 31 75912 forward
+udp C 54 75920 forward
+udp S 32 75931 forward
+model status=200 spent=true
+END commit
+BEGIN quinn 3 3 connect
+tls Client 1433
+pad Client 848
+udp C 1200 232 forward
+udp C 1200 247 forward
+tls Server 1178
+tls Server 7656
+amplification-blocked
+udp S 1200 13672 forward
+udp S 1200 13710 forward
+udp S 1200 13721 forward
+amplification-blocked
+udp S 1200 13728 forward
+udp S 1200 13764 forward
+udp S 1200 13776 forward
+pad Client 1105
+udp C 1200 26332 forward
+udp S 1200 38635 forward
+udp S 1000 38672 forward
+tls Client 7448
+client-ready 52460
+udp C 1200 52465 forward
+udp C 1200 52494 forward
+udp C 1200 52503 forward
+udp C 1200 52514 forward
+udp C 1200 52521 forward
+udp C 1200 52531 forward
+udp C 582 52538 forward
+udp C 138 52548 forward
+udp S 47 63837 forward
+pad Server 1
+accepted 64204
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 64235 forward
+fresh mutual proof token=false
+END connect
+BEGIN quinn 3 3 reconnect
+tls Client 1441
+pad Client 840
+udp C 1200 293 forward
+udp C 1200 311 forward
+tls Server 1178
+tls Server 7646
+amplification-blocked
+udp S 1200 14546 forward
+udp S 1200 14571 forward
+udp S 1200 14582 forward
+amplification-blocked
+udp S 1200 14590 forward
+udp S 1200 14627 forward
+udp S 1200 14640 forward
+pad Client 1105
+udp C 1200 27087 forward
+udp S 1200 38389 forward
+udp S 990 38436 forward
+tls Client 7448
+client-ready 52399
+udp C 1200 52412 forward
+udp C 1200 52482 forward
+udp C 1200 52494 forward
+udp C 1200 52503 forward
+udp C 1200 52511 forward
+udp C 1200 52520 forward
+udp C 582 52528 forward
+udp C 138 52539 forward
+udp S 47 64884 forward
+pad Server 1
+accepted 65296
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 65332 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END reconnect
+BEGIN noq 0 0 prepare
+tls Client 1435
+pad Client 846
+udp C 1200 903 forward
+udp C 1200 918 forward
+tls Server 1178
+tls Server 7647
+udp S 1200 16474 forward
+udp S 1200 16499 forward
+udp S 1200 16510 forward
+amplification-blocked
+amplification-blocked
+udp S 1200 16596 forward
+amplification-blocked
+amplification-blocked
+udp S 1200 16619 forward
+udp S 1200 16668 forward
+pad Client 1105
+udp C 1200 27291 forward
+udp C 47 28673 forward
+udp S 1200 38243 forward
+udp S 991 38262 forward
+tls Client 7516
+client-ready 50915
+udp C 1200 50923 forward
+udp C 1200 50951 forward
+udp C 1200 50961 forward
+udp C 1200 50973 forward
+udp C 1200 50981 forward
+udp C 1200 59046 forward
+udp C 788 59101 forward
+udp S 47 62885 forward
+pad Server 1
+accepted 70956
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 71004 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 71 71247 forward
+udp C 31 82981 forward
+udp C 54 83006 forward
+udp S 31 83180 forward
+udp S 32 83200 forward
+model status=200 spent=false
+END prepare
+BEGIN noq 0 0 commit
+tls Client 1431
+pad Client 850
+udp C 1200 432 forward
+udp C 1200 460 forward
+tls Server 1178
+tls Server 7658
+amplification-blocked
+udp S 1200 12772 forward
+amplification-blocked
+udp S 1200 12881 forward
+amplification-blocked
+amplification-blocked
+udp S 1200 12953 forward
+udp S 1200 13007 forward
+udp S 1200 13022 forward
+udp S 1200 13033 forward
+pad Client 1105
+udp C 1200 25697 forward
+udp S 1200 38175 forward
+udp S 1002 38225 forward
+tls Client 7516
+udp C 1200 52091 forward
+udp C 1200 52107 forward
+udp C 1200 52116 forward
+udp C 1200 52128 forward
+udp C 1200 52164 forward
+udp C 1200 52172 forward
+udp C 650 52182 forward
+client-ready 52091
+udp C 138 61556 forward
+udp S 47 64152 forward
+pad Server 3
+accepted 64577
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 64618 forward
+fresh mutual proof token=true
+udp C 70 64778 forward
+pad Server 2
+udp S 30 72958 forward
+udp C 31 75501 forward
+udp S 31 76775 forward
+udp S 32 76803 forward
+udp C 54 84873 forward
+model status=200 spent=true
+END commit
+BEGIN noq 0 0 connect
+tls Client 1433
+pad Client 848
+udp C 1200 300 forward
+udp C 1200 316 forward
+tls Server 1178
+tls Server 7656
+udp S 1200 16922 forward
+udp S 1200 16953 forward
+amplification-blocked
+udp S 1200 16965 forward
+udp S 1200 17025 forward
+udp S 1200 17042 forward
+amplification-blocked
+udp S 1200 17052 forward
+amplification-blocked
+amplification-blocked
+pad Client 1105
+udp C 1200 28744 forward
+udp S 1200 41136 forward
+udp S 1000 41185 forward
+tls Client 7448
+client-ready 58668
+udp C 1200 58701 forward
+udp C 1200 58729 forward
+udp C 1200 58740 forward
+udp C 1200 58753 forward
+udp C 1200 58762 forward
+udp C 1200 67861 forward
+udp C 720 67902 forward
+udp S 47 72584 forward
+udp S 47 72698 forward
+udp S 47 80171 forward
+pad Server 1
+accepted 80546
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 80578 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END connect
+BEGIN noq 0 0 reconnect
+tls Client 1439
+pad Client 842
+udp C 1200 256 forward
+udp C 1200 271 forward
+tls Server 1178
+tls Server 7653
+amplification-blocked
+udp S 1200 14595 forward
+amplification-blocked
+udp S 1200 14620 forward
+udp S 1200 14658 forward
+udp S 1200 14670 forward
+amplification-blocked
+amplification-blocked
+udp S 1200 14682 forward
+udp S 1200 14717 forward
+pad Client 1105
+udp C 1200 27178 forward
+udp S 1200 41048 forward
+udp S 997 41093 forward
+tls Client 7448
+udp C 1200 55088 forward
+udp C 1200 55128 forward
+udp C 1200 55153 forward
+udp C 1200 55177 forward
+udp C 1200 55202 forward
+client-ready 55238
+udp C 1200 63464 forward
+udp C 720 63850 forward
+udp S 47 67977 forward
+udp S 47 68104 forward
+pad Server 1
+udp S 30 78867 forward
+accepted 78988
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END reconnect
+BEGIN noq 0 1 prepare
+tls Client 1440
+pad Client 841
+udp C 1200 318 forward
+udp C 1200 332 forward
+tls Server 1178
+tls Server 5688
+amplification-blocked
+udp S 1200 13634 forward
+udp S 1200 13663 forward
+udp S 1200 13685 forward
+udp S 1200 13706 forward
+udp S 1200 13728 forward
+udp S 1200 13750 forward
+pad Client 1103
+udp C 1200 31720 forward
+tls Client 7516
+client-ready 32046
+udp C 1200 32065 forward
+udp C 1200 32132 forward
+udp C 1200 32145 forward
+udp C 1200 32156 forward
+udp C 1200 32167 forward
+udp C 1200 40227 forward
+udp C 788 40277 forward
+udp S 138 42657 forward
+udp S 47 44054 forward
+udp S 47 44082 forward
+pad Server 1
+accepted 54865
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 54881 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 71 55312 forward
+udp S 31 72213 forward
+udp C 31 72795 forward
+udp C 54 72813 forward
+udp S 32 72827 forward
+model status=200 spent=false
+END prepare
+BEGIN noq 0 1 commit
+tls Client 1428
+pad Client 853
+udp C 1200 1009 forward
+udp C 1200 1049 forward
+tls Server 1178
+tls Server 5701
+udp S 1200 15142 forward
+udp S 1200 15250 forward
+amplification-blocked
+udp S 1200 15265 forward
+amplification-blocked
+amplification-blocked
+amplification-blocked
+udp S 1200 15321 forward
+udp S 1200 15392 forward
+udp S 1200 15406 forward
+pad Client 1103
+udp C 1200 29141 forward
+udp S 197 42375 forward
+tls Client 7516
+udp C 1200 57946 forward
+udp C 1200 58099 forward
+udp C 1200 58124 forward
+udp C 1200 58149 forward
+udp C 1200 58171 forward
+udp C 1200 58192 forward
+client-ready 58236
+udp C 788 66391 forward
+udp S 47 70390 forward
+pad Server 1
+accepted 79210
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 79219 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 70 79444 forward
+udp S 31 90935 forward
+udp C 31 91362 forward
+udp C 54 91400 forward
+udp S 32 91784 forward
+model status=200 spent=true
+END commit
+BEGIN noq 0 1 connect
+tls Client 1438
+pad Client 843
+udp C 1200 782 forward
+udp C 1200 817 forward
+tls Server 1178
+tls Server 5688
+udp S 1200 16255 forward
+amplification-blocked
+udp S 1200 16307 forward
+udp S 1200 16340 forward
+udp S 1200 16357 forward
+udp S 1200 16369 forward
+udp S 1200 16383 forward
+tls Client 7448
+udp C 1200 30909 forward
+udp C 1200 30931 forward
+udp C 1200 30945 forward
+udp C 1200 30957 forward
+udp C 1200 30969 forward
+client-ready 30978
+udp C 1200 30979 forward
+udp C 769 40240 forward
+udp S 185 42727 forward
+pad Server 1
+udp S 30 54613 forward
+accepted 54891
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END connect
+BEGIN noq 0 1 reconnect
+tls Client 1437
+pad Client 844
+udp C 1200 507 forward
+udp C 1200 529 forward
+tls Server 1178
+tls Server 5701
+amplification-blocked
+amplification-blocked
+udp S 1200 19872 forward
+udp S 1200 19897 forward
+amplification-blocked
+amplification-blocked
+udp S 1200 19913 forward
+udp S 1200 19955 forward
+udp S 1200 19970 forward
+udp S 1200 19983 forward
+pad Client 1103
+udp C 1200 33358 forward
+udp S 197 45838 forward
+tls Client 7448
+udp C 1200 60716 forward
+udp C 1200 60791 forward
+udp C 1200 60817 forward
+client-ready 60886
+udp C 1200 60982 forward
+udp C 1200 61074 forward
+udp C 1200 70051 forward
+udp C 720 70110 forward
+udp S 47 71904 forward
+udp S 47 72018 forward
+udp S 47 72043 forward
+udp S 47 72637 forward
+udp S 47 72687 forward
+udp S 47 83235 forward
+pad Server 1
+udp S 30 83821 forward
+accepted 83824
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END reconnect
+BEGIN noq 0 2 prepare
+tls Client 1434
+pad Client 847
+udp C 1200 420 forward
+udp C 1200 443 forward
+tls Server 1178
+tls Server 5825
+amplification-blocked
+udp S 1200 15063 forward
+udp S 1200 15089 forward
+udp S 1200 15103 forward
+amplification-blocked
+udp S 1200 15114 forward
+amplification-blocked
+amplification-blocked
+udp S 1200 15152 forward
+udp S 1200 15186 forward
+pad Client 1105
+udp C 1200 27213 forward
+udp S 322 39600 forward
+tls Client 7516
+client-ready 53018
+udp C 1200 53022 forward
+udp C 1200 53069 forward
+udp C 1200 53083 forward
+udp C 1200 53106 forward
+udp C 1200 53116 forward
+udp C 1200 60099 forward
+udp C 788 60175 forward
+udp S 47 64933 forward
+udp S 47 72245 forward
+pad Server 1
+accepted 73360
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 73370 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 71 73691 forward
+udp S 31 85151 forward
+udp C 31 85312 forward
+udp C 54 85340 forward
+udp S 32 85519 forward
+model status=200 spent=false
+END prepare
+BEGIN noq 0 2 commit
+tls Client 1438
+pad Client 843
+udp C 1200 733 forward
+udp C 1200 754 forward
+tls Server 1178
+tls Server 5827
+amplification-blocked
+amplification-blocked
+udp S 1200 17209 forward
+amplification-blocked
+amplification-blocked
+udp S 1200 17232 forward
+udp S 1200 17274 forward
+udp S 1200 17288 forward
+udp S 1200 17302 forward
+udp S 1200 17313 forward
+pad Client 1103
+udp C 1200 30009 forward
+udp S 324 41783 forward
+tls Client 7516
+udp C 1200 55094 forward
+client-ready 55113
+udp C 1200 55113 forward
+udp C 1200 55198 forward
+udp C 1200 55217 forward
+udp C 1200 55236 forward
+udp C 1200 64296 forward
+udp C 788 64348 forward
+udp S 47 66861 forward
+udp S 47 66892 forward
+udp S 47 76098 forward
+pad Server 1
+accepted 76472
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+udp S 30 76492 forward
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 70 76656 forward
+udp S 31 88615 forward
+udp C 31 88664 forward
+udp C 54 88675 forward
+udp S 32 88698 forward
+model status=200 spent=true
+END commit
+BEGIN noq 0 2 connect
+tls Client 1440
+pad Client 841
+udp C 1200 490 forward
+udp C 1200 516 forward
+tls Server 1178
+tls Server 5830
+amplification-blocked
+amplification-blocked
+amplification-blocked
+amplification-blocked
+udp S 1200 14514 forward
+udp S 1200 14571 forward
+udp S 1200 14584 forward
+udp S 1200 14594 forward
+udp S 1200 14603 forward
+udp S 1200 14613 forward
+pad Client 1103
+udp C 1200 29187 forward
+udp C 47 29220 forward
+udp C 47 29242 forward
+udp S 327 42300 forward
+tls Client 7448
+udp C 1200 55682 forward
+udp C 1200 55700 forward
+udp C 1200 55709 forward
+client-ready 55685
+udp C 1200 55722 forward
+udp C 1200 55755 forward
+udp C 1200 64055 forward
+udp C 720 64154 forward
+udp S 47 66951 forward
+udp S 47 67076 forward
+pad Server 1
+accepted 78076
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 78155 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END connect
+BEGIN noq 0 2 reconnect
+tls Client 1435
+pad Client 846
+udp C 1200 391 forward
+udp C 1200 410 forward
+tls Server 1178
+tls Server 5836
+udp S 1200 13835 forward
+amplification-blocked
+amplification-blocked
+udp S 1200 13853 forward
+amplification-blocked
+amplification-blocked
+udp S 1200 14003 forward
+udp S 1200 14060 forward
+udp S 1200 14072 forward
+udp S 1200 14083 forward
+pad Client 1104
+udp C 1200 27195 forward
+udp S 333 39187 forward
+tls Client 7448
+udp C 1200 55735 forward
+client-ready 55794
+udp C 1200 55832 forward
+udp C 1200 55875 forward
+udp C 1200 55889 forward
+udp C 1200 55900 forward
+udp C 1200 64062 forward
+udp C 720 64129 forward
+udp S 47 67760 forward
+udp S 47 67823 forward
+udp S 47 76569 forward
+pad Server 1
+accepted 77081
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+udp S 30 77093 forward
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END reconnect
+BEGIN noq 0 3 prepare
+tls Client 1432
+pad Client 849
+udp C 1200 365 forward
+udp C 1200 381 forward
+tls Server 1178
+tls Server 7660
+amplification-blocked
+amplification-blocked
+amplification-blocked
+amplification-blocked
+udp S 1200 18412 forward
+udp S 1200 18432 forward
+udp S 1200 18442 forward
+udp S 1200 18453 forward
+udp S 1200 18461 forward
+udp S 1200 18470 forward
+pad Client 1105
+udp C 1200 30291 forward
+udp S 1200 42726 forward
+udp S 1004 42838 forward
+tls Client 7516
+client-ready 61350
+udp C 1200 61377 forward
+udp C 1200 61393 forward
+udp C 1200 61404 forward
+udp C 1200 61413 forward
+udp C 1200 61421 forward
+udp C 1200 70499 forward
+udp C 788 70547 forward
+udp S 47 71957 forward
+udp S 47 72026 forward
+udp S 47 72056 forward
+udp S 47 82399 forward
+pad Server 1
+udp S 30 83431 forward
+accepted 83551
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 71 83777 forward
+udp C 31 94471 forward
+udp C 54 94589 forward
+udp S 31 94884 forward
+udp S 32 95062 forward
+model status=200 spent=false
+END prepare
+BEGIN noq 0 3 commit
+tls Client 1439
+pad Client 842
+udp C 1200 369 forward
+udp C 1200 437 forward
+tls Server 1178
+tls Server 7653
+amplification-blocked
+amplification-blocked
+udp S 1200 15662 forward
+amplification-blocked
+amplification-blocked
+udp S 1200 15725 forward
+udp S 1200 15758 forward
+udp S 1200 15773 forward
+udp S 1200 15784 forward
+udp S 1200 15795 forward
+pad Client 1104
+udp C 1200 27692 forward
+udp S 1200 40328 forward
+udp S 997 40571 forward
+tls Client 7516
+udp C 1200 56680 forward
+udp C 1200 56734 forward
+client-ready 56747
+udp C 1200 56758 forward
+udp C 1200 56783 forward
+udp C 1200 56795 forward
+udp C 1200 56810 forward
+udp C 788 66018 forward
+udp S 47 67479 forward
+udp S 47 67553 forward
+pad Server 1
+accepted 80728
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp S 30 81057 forward
+udp C 70 81086 forward
+udp C 31 92830 forward
+udp S 31 92876 forward
+udp C 54 92899 forward
+udp S 32 92922 forward
+model status=200 spent=true
+END commit
+BEGIN noq 0 3 connect
+tls Client 1432
+pad Client 849
+udp C 1200 501 forward
+udp C 1200 596 forward
+tls Server 1178
+tls Server 7646
+amplification-blocked
+amplification-blocked
+udp S 1200 16418 forward
+amplification-blocked
+amplification-blocked
+udp S 1200 16452 forward
+udp S 1200 16491 forward
+udp S 1200 16503 forward
+udp S 1200 16512 forward
+udp S 1200 16522 forward
+pad Client 1152
+udp C 1200 27028 forward
+pad Client 1105
+udp C 1200 28516 forward
+udp S 1200 39232 forward
+udp S 990 39270 forward
+udp C 47 50938 forward
+tls Client 7448
+udp C 1200 52837 forward
+udp C 1200 52852 forward
+client-ready 52862
+udp C 1200 52871 forward
+udp C 1200 52936 forward
+udp C 1200 61003 forward
+udp C 1200 61092 forward
+udp C 720 61112 forward
+udp S 47 64988 forward
+udp S 47 65079 forward
+udp S 47 73289 forward
+pad Server 1
+accepted 73805
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 73842 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END connect
+BEGIN noq 0 3 reconnect
+tls Client 1437
+pad Client 844
+udp C 1200 422 forward
+udp C 1200 440 forward
+tls Server 1178
+tls Server 7661
+udp S 1200 15427 forward
+amplification-blocked
+udp S 1200 15557 forward
+udp S 1200 15601 forward
+udp S 1200 15664 forward
+udp S 1200 15698 forward
+udp S 1200 15719 forward
+amplification-blocked
+amplification-blocked
+amplification-blocked
+pad Client 1104
+udp C 1200 28388 forward
+udp S 1200 42054 forward
+udp S 1005 42143 forward
+tls Client 7448
+udp C 1200 55485 forward
+udp C 1200 55559 forward
+client-ready 55514
+udp C 1200 55571 forward
+udp C 1200 55630 forward
+udp C 1200 55646 forward
+udp C 1200 63646 forward
+udp C 720 63690 forward
+udp S 47 67233 forward
+udp S 47 67282 forward
+udp S 47 75404 forward
+pad Server 1
+accepted 75783
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 75802 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END reconnect
+BEGIN noq 1 0 prepare
+tls Client 1440
+pad Client 841
+udp C 1200 269 forward
+udp C 1200 281 forward
+tls Server 1178
+tls Server 7661
+udp S 1200 16037 forward
+udp S 1200 16072 forward
+udp S 1200 16095 forward
+udp S 1200 16116 forward
+amplification-blocked
+udp S 1200 16159 forward
+amplification-blocked
+udp S 1200 16207 forward
+amplification-blocked
+amplification-blocked
+pad Client 1105
+udp C 1200 27675 forward
+udp S 1200 39279 forward
+udp S 1005 39391 forward
+tls Client 5558
+udp C 1200 55165 forward
+udp C 1200 55237 forward
+udp C 1200 55260 forward
+udp C 1200 55281 forward
+udp C 998 55304 forward
+udp C 138 55324 forward
+client-ready 55348
+pad Server 1
+accepted 68456
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 68471 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 71 68839 forward
+udp C 31 81549 forward
+udp S 31 81614 forward
+udp C 54 81634 forward
+udp S 32 81653 forward
+model status=200 spent=false
+END prepare
+BEGIN noq 1 0 commit
+tls Client 1440
+pad Client 841
+udp C 1200 488 forward
+udp C 1200 567 forward
+tls Server 1178
+tls Server 7660
+udp S 1200 15038 forward
+amplification-blocked
+udp S 1200 15099 forward
+udp S 1200 15138 forward
+udp S 1200 15150 forward
+amplification-blocked
+udp S 1200 15170 forward
+udp S 1200 15192 forward
+amplification-blocked
+amplification-blocked
+pad Client 1104
+udp C 1200 28873 forward
+udp S 1200 40367 forward
+udp S 1004 40444 forward
+udp C 47 52804 forward
+tls Client 5558
+udp C 1200 53548 forward
+client-ready 53605
+udp C 1200 53630 forward
+udp C 1200 53686 forward
+udp C 1200 53706 forward
+udp C 998 53724 forward
+udp C 138 61816 forward
+pad Server 3
+udp S 30 65261 forward
+accepted 65265
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 70 65541 forward
+pad Server 2
+udp S 30 74104 forward
+udp S 31 76975 forward
+udp C 31 77123 forward
+udp S 32 77353 forward
+udp C 54 86760 forward
+model status=200 spent=true
+udp C 31 90018 forward
+END commit
+BEGIN noq 1 0 connect
+tls Client 1437
+pad Client 844
+udp C 1200 571 forward
+udp C 1200 648 forward
+tls Server 1178
+tls Server 7655
+udp S 1200 14405 forward
+amplification-blocked
+udp S 1200 14436 forward
+amplification-blocked
+udp S 1200 14461 forward
+amplification-blocked
+amplification-blocked
+udp S 1200 14482 forward
+udp S 1200 14510 forward
+udp S 1200 14519 forward
+pad Client 1105
+udp C 1200 26508 forward
+udp S 1200 39329 forward
+udp S 999 39544 forward
+tls Client 5490
+client-ready 55060
+udp C 1200 55086 forward
+udp C 1200 55113 forward
+udp C 1200 55127 forward
+udp C 1200 55136 forward
+udp C 930 55144 forward
+udp C 138 55154 forward
+pad Server 1
+udp S 30 67722 forward
+accepted 67736
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END connect
+BEGIN noq 1 0 reconnect
+tls Client 1441
+pad Client 840
+udp C 1200 422 forward
+udp C 1200 441 forward
+tls Server 1178
+tls Server 7661
+udp S 1200 14038 forward
+udp S 1200 14085 forward
+udp S 1200 14105 forward
+amplification-blocked
+udp S 1200 14117 forward
+udp S 1200 14159 forward
+amplification-blocked
+udp S 1200 14182 forward
+amplification-blocked
+amplification-blocked
+pad Client 1103
+udp C 1200 28036 forward
+udp S 1200 39804 forward
+udp S 1005 39905 forward
+tls Client 5490
+udp C 1200 56415 forward
+udp C 1200 56480 forward
+client-ready 56428
+udp C 1200 56516 forward
+udp C 1200 56568 forward
+udp C 930 56577 forward
+udp C 138 56590 forward
+udp S 47 71429 forward
+udp S 47 71480 forward
+pad Server 1
+udp S 47 71497 forward
+udp S 47 71552 forward
+accepted 71572
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 71637 forward
+fresh mutual proof token=false
+END reconnect
+BEGIN noq 1 1 prepare
+tls Client 1438
+pad Client 843
+udp C 1200 478 forward
+udp C 1200 501 forward
+tls Server 1178
+tls Server 5688
+udp S 1200 14335 forward
+udp S 1200 14353 forward
+udp S 1200 14365 forward
+amplification-blocked
+udp S 1200 14377 forward
+udp S 1200 14411 forward
+udp S 1200 14423 forward
+tls Client 5558
+udp C 1200 27604 forward
+udp C 1200 27644 forward
+udp C 1200 27656 forward
+udp C 1200 27668 forward
+udp C 1047 27678 forward
+client-ready 27745
+udp C 138 27785 forward
+accepted 39949
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 141 39998 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 71 40395 forward
+udp S 31 51774 forward
+udp C 54 51846 forward
+udp S 32 51946 forward
+udp C 31 63634 forward
+model status=200 spent=false
+END prepare
+BEGIN noq 1 1 commit
+tls Client 1436
+pad Client 845
+udp C 1200 728 forward
+udp C 1200 892 forward
+tls Server 1178
+tls Server 5702
+amplification-blocked
+udp S 1200 19488 forward
+amplification-blocked
+udp S 1200 19557 forward
+udp S 1200 19643 forward
+udp S 1200 19666 forward
+amplification-blocked
+amplification-blocked
+udp S 1200 19689 forward
+udp S 1200 19779 forward
+pad Client 1103
+udp C 1200 31895 forward
+udp S 198 44251 forward
+tls Client 5558
+client-ready 56399
+udp C 1200 56405 forward
+udp C 1200 56436 forward
+udp C 1200 56446 forward
+udp C 1200 56457 forward
+udp C 998 56465 forward
+udp C 138 65614 forward
+udp S 47 68183 forward
+pad Server 3
+accepted 68442
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 68479 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 70 68630 forward
+pad Server 2
+udp S 30 77953 forward
+udp S 31 79324 forward
+udp C 31 79356 forward
+udp S 32 79507 forward
+udp C 31 90670 forward
+udp C 54 90783 forward
+model status=200 spent=true
+END commit
+BEGIN noq 1 1 connect
+tls Client 1442
+pad Client 839
+udp C 1200 802 forward
+udp C 1200 902 forward
+tls Server 1178
+tls Server 5691
+amplification-blocked
+amplification-blocked
+udp S 1200 14094 forward
+amplification-blocked
+amplification-blocked
+udp S 1200 14158 forward
+udp S 1200 14188 forward
+udp S 1200 14199 forward
+udp S 1200 14208 forward
+udp S 1200 14217 forward
+pad Client 1103
+udp C 1200 27830 forward
+udp S 187 40635 forward
+tls Client 5490
+client-ready 54122
+udp C 1200 54288 forward
+udp C 1200 54328 forward
+udp C 1200 54355 forward
+udp C 1200 54381 forward
+udp C 930 54419 forward
+udp C 138 54446 forward
+pad Server 1
+accepted 68711
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 68722 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END connect
+BEGIN noq 1 1 reconnect
+tls Client 1434
+pad Client 847
+udp C 1200 415 forward
+udp C 1200 433 forward
+tls Server 1178
+tls Server 5690
+amplification-blocked
+amplification-blocked
+udp S 1200 17802 forward
+amplification-blocked
+amplification-blocked
+udp S 1200 17938 forward
+udp S 1200 18019 forward
+udp S 1200 18039 forward
+udp S 1200 18057 forward
+udp S 1200 18080 forward
+pad Client 1103
+udp C 1200 31411 forward
+udp S 186 44020 forward
+tls Client 5490
+client-ready 58200
+udp C 1200 58234 forward
+udp C 1200 58309 forward
+udp C 1200 58332 forward
+udp C 1200 58349 forward
+udp C 930 58365 forward
+udp C 138 65457 forward
+udp S 47 72627 forward
+udp S 47 73961 forward
+udp S 47 74091 forward
+udp S 47 74117 forward
+pad Server 3
+accepted 74866
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 74903 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END reconnect
+pad Server 1
+BEGIN noq 1 2 prepare
+tls Client 1437
+pad Client 844
+udp C 1200 555 forward
+udp C 1200 674 forward
+tls Server 1178
+tls Server 5829
+amplification-blocked
+udp S 1200 13672 forward
+amplification-blocked
+udp S 1200 13690 forward
+amplification-blocked
+amplification-blocked
+udp S 1200 13710 forward
+udp S 1200 13739 forward
+udp S 1200 13748 forward
+udp S 1200 13759 forward
+pad Client 1105
+udp C 1200 25635 forward
+udp S 326 37924 forward
+tls Client 5558
+client-ready 51503
+udp C 1200 51504 forward
+udp C 1200 51540 forward
+udp C 1200 51552 forward
+udp C 1200 51562 forward
+udp C 998 51573 forward
+udp C 138 51582 forward
+pad Server 1
+accepted 63250
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+udp S 30 63276 forward
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 71 63491 forward
+udp S 31 75587 forward
+udp C 31 75646 forward
+udp S 32 75694 forward
+udp C 54 75729 forward
+model status=200 spent=false
+END prepare
+BEGIN noq 1 2 commit
+tls Client 1436
+pad Client 845
+udp C 1200 1580 forward
+udp C 1200 1608 forward
+tls Server 1178
+tls Server 5824
+amplification-blocked
+amplification-blocked
+udp S 1200 17599 forward
+udp S 1200 17635 forward
+udp S 1200 17653 forward
+udp S 1200 17664 forward
+udp S 1200 17674 forward
+udp S 1200 17686 forward
+amplification-blocked
+amplification-blocked
+pad Client 1105
+udp C 1200 30633 forward
+udp S 321 43017 forward
+tls Client 5558
+client-ready 59421
+udp C 1200 59454 forward
+udp C 1200 59471 forward
+udp C 1200 59483 forward
+udp C 1200 59494 forward
+udp C 998 59504 forward
+udp C 138 66410 forward
+udp S 47 71719 forward
+udp S 47 71852 forward
+pad Server 3
+udp S 30 72492 forward
+accepted 72493
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 70 72764 forward
+pad Server 2
+udp S 30 77864 forward
+udp S 31 84759 forward
+udp C 31 84932 forward
+udp S 32 85164 forward
+udp C 54 88880 forward
+model status=200 spent=true
+udp C 31 97254 forward
+END commit
+BEGIN noq 1 2 connect
+tls Client 1439
+pad Client 842
+udp C 1200 692 forward
+udp C 1200 723 forward
+tls Server 1178
+tls Server 5835
+udp S 1200 15942 forward
+amplification-blocked
+udp S 1200 15967 forward
+amplification-blocked
+udp S 1200 16008 forward
+amplification-blocked
+amplification-blocked
+udp S 1200 16054 forward
+udp S 1200 16096 forward
+udp S 1200 16113 forward
+pad Client 1152
+pad Client 1105
+udp C 1200 30375 forward
+udp C 1200 30710 forward
+udp C 47 30751 forward
+udp C 47 30780 forward
+udp C 47 30806 forward
+udp C 47 30896 forward
+udp S 332 42499 forward
+tls Client 5490
+udp C 1200 58385 forward
+udp C 1200 58422 forward
+udp C 1200 58439 forward
+udp C 1200 58463 forward
+client-ready 58442
+udp C 1068 66544 forward
+udp S 47 70248 forward
+pad Server 1
+accepted 80329
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 80339 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END connect
+BEGIN noq 1 2 reconnect
+tls Client 1430
+pad Client 851
+udp C 1200 456 forward
+udp C 1200 478 forward
+tls Server 1178
+tls Server 5838
+amplification-blocked
+amplification-blocked
+amplification-blocked
+amplification-blocked
+udp S 1200 16644 forward
+udp S 1200 16802 forward
+udp S 1200 16822 forward
+udp S 1200 16835 forward
+udp S 1200 16850 forward
+udp S 1200 16868 forward
+pad Client 1105
+udp C 1200 28810 forward
+udp S 335 41222 forward
+tls Client 5490
+udp C 1200 63327 forward
+udp C 1200 63349 forward
+udp C 1200 63372 forward
+client-ready 63378
+udp C 1200 63384 forward
+udp C 930 63470 forward
+udp C 138 71860 forward
+udp S 47 74661 forward
+pad Server 3
+accepted 75088
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 75121 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END reconnect
+pad Server 1
+BEGIN noq 1 3 prepare
+tls Client 1443
+pad Client 838
+udp C 1200 532 forward
+udp C 1200 548 forward
+tls Server 1178
+tls Server 7658
+udp S 1200 14294 forward
+udp S 1200 14344 forward
+udp S 1200 14357 forward
+amplification-blocked
+udp S 1200 14372 forward
+udp S 1200 14451 forward
+udp S 1200 14467 forward
+amplification-blocked
+amplification-blocked
+amplification-blocked
+pad Client 1105
+udp C 1200 26528 forward
+udp S 1200 38815 forward
+udp S 1002 39067 forward
+tls Client 5558
+udp C 1200 52776 forward
+udp C 1200 52841 forward
+udp C 1200 52867 forward
+udp C 1200 52889 forward
+udp C 998 52972 forward
+udp C 138 53000 forward
+client-ready 52929
+pad Server 1
+accepted 65913
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 65924 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 71 66240 forward
+udp C 31 77534 forward
+udp C 54 77733 forward
+udp S 31 77763 forward
+udp S 32 77888 forward
+model status=200 spent=false
+END prepare
+BEGIN noq 1 3 commit
+tls Client 1435
+pad Client 846
+udp C 1200 437 forward
+udp C 1200 457 forward
+tls Server 1178
+tls Server 7655
+amplification-blocked
+amplification-blocked
+amplification-blocked
+udp S 1200 16011 forward
+udp S 1200 16044 forward
+amplification-blocked
+udp S 1200 16063 forward
+udp S 1200 16104 forward
+udp S 1200 16120 forward
+udp S 1200 16131 forward
+pad Client 1104
+udp C 1200 28460 forward
+udp S 1200 41434 forward
+udp S 999 41666 forward
+tls Client 5558
+udp C 1200 57457 forward
+udp C 1200 57520 forward
+client-ready 57465
+udp C 1200 57535 forward
+udp C 1200 57597 forward
+udp C 998 57608 forward
+udp C 138 57617 forward
+pad Server 1
+udp S 30 71391 forward
+accepted 71450
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 70 71861 forward
+udp C 31 84401 forward
+udp S 31 84443 forward
+udp C 54 84452 forward
+udp S 32 84537 forward
+model status=200 spent=true
+END commit
+BEGIN noq 1 3 connect
+tls Client 1431
+pad Client 850
+udp C 1200 476 forward
+udp C 1200 545 forward
+tls Server 1178
+tls Server 7661
+amplification-blocked
+amplification-blocked
+udp S 1200 15295 forward
+amplification-blocked
+amplification-blocked
+udp S 1200 15320 forward
+udp S 1200 15342 forward
+udp S 1200 15349 forward
+udp S 1200 15357 forward
+udp S 1200 15364 forward
+pad Client 1105
+udp C 1200 28633 forward
+udp S 1200 40932 forward
+udp S 1005 41023 forward
+tls Client 5490
+client-ready 55644
+udp C 1200 55683 forward
+udp C 1200 55748 forward
+udp C 1200 55780 forward
+udp C 1200 55810 forward
+udp C 930 55891 forward
+udp C 138 64215 forward
+udp S 47 68704 forward
+udp S 47 68832 forward
+udp S 47 68863 forward
+udp S 47 68884 forward
+pad Server 3
+udp S 30 69415 forward
+accepted 69456
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END connect
+BEGIN noq 1 3 reconnect
+pad Server 1
+tls Client 1433
+pad Client 848
+udp C 1200 567 forward
+udp C 1200 601 forward
+tls Server 1178
+tls Server 7648
+amplification-blocked
+amplification-blocked
+udp S 1200 17027 forward
+amplification-blocked
+amplification-blocked
+udp S 1200 17055 forward
+udp S 1200 17095 forward
+udp S 1200 17112 forward
+udp S 1200 17122 forward
+udp S 1200 17131 forward
+pad Client 1105
+udp C 1200 36791 forward
+udp S 1200 49390 forward
+udp S 992 49525 forward
+tls Client 5490
+client-ready 66337
+udp C 1200 66350 forward
+udp C 1200 66376 forward
+udp C 1200 66390 forward
+udp C 1200 73466 forward
+udp C 1068 73509 forward
+udp S 47 78192 forward
+udp S 47 78225 forward
+udp S 47 86408 forward
+pad Server 1
+udp S 30 87405 forward
+accepted 87447
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END reconnect
+BEGIN noq 2 0 prepare
+tls Client 1432
+pad Client 849
+udp C 1200 417 forward
+udp C 1200 442 forward
+tls Server 1178
+tls Server 7661
+amplification-blocked
+udp S 1200 14740 forward
+udp S 1200 14767 forward
+udp S 1200 14782 forward
+amplification-blocked
+amplification-blocked
+amplification-blocked
+udp S 1200 14795 forward
+udp S 1200 14856 forward
+udp S 1200 14870 forward
+pad Client 1105
+udp C 1200 26462 forward
+udp S 1200 38856 forward
+udp S 1005 38938 forward
+tls Client 5693
+client-ready 54721
+udp C 1200 54756 forward
+udp C 1200 54780 forward
+udp C 1200 54794 forward
+udp C 1200 54807 forward
+udp C 1133 54818 forward
+udp C 138 54831 forward
+udp S 47 67168 forward
+pad Server 1
+accepted 67595
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 67632 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 71 67820 forward
+udp C 31 79032 forward
+udp C 54 79070 forward
+udp S 31 79113 forward
+udp S 32 79163 forward
+model status=200 spent=false
+END prepare
+BEGIN noq 2 0 commit
+tls Client 1436
+pad Client 845
+udp C 1200 288 forward
+udp C 1200 300 forward
+tls Server 1178
+tls Server 7655
+amplification-blocked
+udp S 1200 13297 forward
+udp S 1200 13322 forward
+amplification-blocked
+udp S 1200 13334 forward
+udp S 1200 13370 forward
+udp S 1200 13384 forward
+udp S 1200 13399 forward
+amplification-blocked
+amplification-blocked
+pad Client 1105
+udp C 1200 24852 forward
+udp S 1200 37723 forward
+udp S 999 37840 forward
+tls Client 5692
+client-ready 54390
+udp C 1200 54424 forward
+udp C 1200 54548 forward
+udp C 1200 54578 forward
+udp C 1200 54600 forward
+udp C 1132 54620 forward
+udp C 138 54643 forward
+pad Server 1
+accepted 67254
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 67260 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 70 67455 forward
+udp C 31 77749 forward
+udp C 54 77787 forward
+udp S 31 79111 forward
+udp S 32 79155 forward
+model status=200 spent=true
+END commit
+BEGIN noq 2 0 connect
+tls Client 1438
+pad Client 843
+udp C 1200 344 forward
+udp C 1200 366 forward
+tls Server 1178
+tls Server 7650
+amplification-blocked
+amplification-blocked
+udp S 1200 13502 forward
+udp S 1200 13528 forward
+amplification-blocked
+amplification-blocked
+udp S 1200 13546 forward
+udp S 1200 13582 forward
+udp S 1200 13590 forward
+udp S 1200 13599 forward
+pad Client 1105
+udp C 1200 26062 forward
+udp S 1200 37851 forward
+udp S 994 37889 forward
+tls Client 5624
+client-ready 50082
+udp C 1200 50116 forward
+udp C 1200 50128 forward
+udp C 1200 50138 forward
+udp C 1200 50146 forward
+udp C 1064 50154 forward
+udp C 138 50161 forward
+pad Server 1
+accepted 61790
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 61815 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END connect
+BEGIN noq 2 0 reconnect
+tls Client 1442
+pad Client 839
+udp C 1200 254 forward
+udp C 1200 263 forward
+tls Server 1178
+tls Server 7648
+amplification-blocked
+udp S 1200 14816 forward
+amplification-blocked
+udp S 1200 14831 forward
+amplification-blocked
+amplification-blocked
+udp S 1200 14849 forward
+udp S 1200 14881 forward
+udp S 1200 14889 forward
+udp S 1200 14897 forward
+pad Client 1105
+udp C 1200 27301 forward
+udp S 1200 39964 forward
+udp S 992 40078 forward
+tls Client 5625
+udp C 1200 53562 forward
+udp C 1200 53575 forward
+client-ready 53578
+udp C 1200 53584 forward
+udp C 1200 53610 forward
+udp C 1065 53616 forward
+udp C 138 61653 forward
+pad Server 3
+accepted 65515
+handshake-end
+udp S 30 65532 forward
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END reconnect
+pad Server 1
+BEGIN noq 2 1 prepare
+tls Client 1437
+pad Client 844
+udp C 1200 305 forward
+udp C 1200 320 forward
+tls Server 1178
+tls Server 5700
+amplification-blocked
+amplification-blocked
+udp S 1200 13696 forward
+udp S 1200 13710 forward
+udp S 1200 13718 forward
+udp S 1200 13725 forward
+udp S 1200 13732 forward
+udp S 1200 13741 forward
+amplification-blocked
+amplification-blocked
+pad Client 1105
+udp C 1200 25630 forward
+udp S 196 38288 forward
+tls Client 5694
+client-ready 51321
+udp C 1200 51322 forward
+udp C 1200 51357 forward
+udp C 1200 51372 forward
+udp C 1200 51380 forward
+udp C 1134 51391 forward
+udp C 138 51397 forward
+pad Server 1
+accepted 63942
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 63967 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 71 64139 forward
+udp S 31 75153 forward
+udp C 31 75185 forward
+udp C 54 75195 forward
+udp S 32 75203 forward
+model status=200 spent=false
+END prepare
+BEGIN noq 2 1 commit
+tls Client 1431
+pad Client 850
+udp C 1200 265 forward
+udp C 1200 280 forward
+tls Server 1178
+tls Server 5701
+udp S 1200 12478 forward
+udp S 1200 12497 forward
+amplification-blocked
+udp S 1200 12511 forward
+amplification-blocked
+udp S 1200 12543 forward
+amplification-blocked
+amplification-blocked
+udp S 1200 12551 forward
+udp S 1200 12591 forward
+pad Client 1105
+udp C 1200 24435 forward
+udp S 197 36727 forward
+tls Client 5693
+udp C 1200 50082 forward
+udp C 1200 50098 forward
+udp C 1200 50107 forward
+client-ready 50085
+udp C 1200 50116 forward
+udp C 1133 50145 forward
+udp C 138 50153 forward
+pad Server 1
+accepted 62762
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 62785 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 70 62917 forward
+udp S 31 74405 forward
+udp C 31 74438 forward
+udp C 54 74445 forward
+udp S 32 74452 forward
+model status=200 spent=true
+END commit
+BEGIN noq 2 1 connect
+tls Client 1436
+pad Client 845
+udp C 1200 270 forward
+udp C 1200 283 forward
+tls Server 1178
+tls Server 5703
+amplification-blocked
+udp S 1200 12266 forward
+amplification-blocked
+udp S 1200 12300 forward
+udp S 1200 12345 forward
+udp S 1200 12356 forward
+amplification-blocked
+amplification-blocked
+udp S 1200 12367 forward
+udp S 1200 12410 forward
+pad Client 1105
+udp C 1200 24029 forward
+udp S 199 36547 forward
+tls Client 5625
+client-ready 49807
+udp C 1200 49813 forward
+udp C 1200 49835 forward
+udp C 1200 49842 forward
+udp C 1200 49852 forward
+udp C 1065 49859 forward
+udp C 138 49869 forward
+pad Server 1
+udp S 30 61765 forward
+accepted 61775
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END connect
+BEGIN noq 2 1 reconnect
+tls Client 1433
+pad Client 848
+udp C 1200 267 forward
+udp C 1200 303 forward
+tls Server 1178
+tls Server 5693
+amplification-blocked
+udp S 1200 13836 forward
+amplification-blocked
+udp S 1200 13849 forward
+udp S 1200 13870 forward
+amplification-blocked
+amplification-blocked
+udp S 1200 13880 forward
+udp S 1200 13904 forward
+udp S 1200 13912 forward
+pad Client 1105
+udp C 1200 26564 forward
+udp S 189 38880 forward
+tls Client 5626
+client-ready 51732
+udp C 1200 51737 forward
+udp C 1200 51760 forward
+udp C 1200 51768 forward
+udp C 1200 51776 forward
+udp C 1066 51784 forward
+udp C 138 51791 forward
+pad Server 1
+accepted 63660
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 63686 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END reconnect
+BEGIN noq 2 2 prepare
+tls Client 1441
+pad Client 840
+udp C 1200 341 forward
+udp C 1200 355 forward
+tls Server 1178
+tls Server 5826
+amplification-blocked
+amplification-blocked
+udp S 1200 12132 forward
+amplification-blocked
+amplification-blocked
+udp S 1200 12157 forward
+udp S 1200 12177 forward
+udp S 1200 12185 forward
+udp S 1200 12192 forward
+udp S 1200 12201 forward
+pad Client 1105
+udp C 1200 24725 forward
+udp S 323 36255 forward
+tls Client 5693
+client-ready 49221
+udp C 1200 49253 forward
+udp C 1200 49273 forward
+udp C 1200 49281 forward
+udp C 1200 49289 forward
+udp C 1133 49297 forward
+udp C 138 49304 forward
+udp S 47 61653 forward
+pad Server 1
+accepted 62026
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 62051 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 71 62247 forward
+udp S 31 74506 forward
+udp C 33 74548 forward
+udp C 54 74556 forward
+udp S 32 74605 forward
+model status=200 spent=false
+END prepare
+BEGIN noq 2 2 commit
+tls Client 1435
+pad Client 846
+udp C 1200 278 forward
+udp C 1200 291 forward
+tls Server 1178
+tls Server 5835
+amplification-blocked
+amplification-blocked
+udp S 1200 13991 forward
+udp S 1200 14015 forward
+udp S 1200 14034 forward
+udp S 1200 14046 forward
+amplification-blocked
+amplification-blocked
+udp S 1200 14055 forward
+udp S 1200 14096 forward
+pad Client 1105
+udp C 1200 25043 forward
+udp S 332 36706 forward
+tls Client 5694
+client-ready 49889
+udp C 1200 49891 forward
+udp C 1200 49927 forward
+udp C 1200 49940 forward
+udp C 1200 49948 forward
+udp C 1134 49959 forward
+udp C 138 49966 forward
+pad Server 1
+accepted 62591
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 62616 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 70 62804 forward
+udp C 31 75609 forward
+udp S 31 75643 forward
+udp C 54 75655 forward
+udp S 32 75664 forward
+model status=200 spent=true
+END commit
+BEGIN noq 2 2 connect
+tls Client 1431
+pad Client 850
+udp C 1200 273 forward
+udp C 1200 286 forward
+tls Server 1178
+tls Server 5831
+amplification-blocked
+udp S 1200 13116 forward
+amplification-blocked
+udp S 1200 13148 forward
+udp S 1200 13180 forward
+amplification-blocked
+amplification-blocked
+udp S 1200 13200 forward
+udp S 1200 13230 forward
+udp S 1200 13241 forward
+pad Client 1105
+udp C 1200 25709 forward
+udp S 328 37401 forward
+tls Client 5624
+client-ready 48729
+udp C 1200 48733 forward
+udp C 1200 48787 forward
+udp C 1200 48797 forward
+udp C 1200 48811 forward
+udp C 1064 48820 forward
+udp C 138 48833 forward
+pad Server 1
+accepted 61464
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 61496 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END connect
+BEGIN noq 2 2 reconnect
+tls Client 1441
+pad Client 840
+udp C 1200 261 forward
+udp C 1200 283 forward
+tls Server 1178
+tls Server 5824
+amplification-blocked
+amplification-blocked
+udp S 1200 14681 forward
+amplification-blocked
+amplification-blocked
+udp S 1200 14705 forward
+udp S 1200 14741 forward
+udp S 1200 14749 forward
+udp S 1200 14757 forward
+udp S 1200 14764 forward
+pad Client 1105
+udp C 1200 27307 forward
+udp S 321 39661 forward
+tls Client 5625
+udp C 1200 52620 forward
+udp C 1200 52634 forward
+client-ready 52642
+udp C 1200 52646 forward
+udp C 1200 52674 forward
+udp C 1065 52682 forward
+udp C 138 59755 forward
+pad Server 3
+accepted 64749
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 64787 forward
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END reconnect
+pad Server 1
+BEGIN noq 2 3 prepare
+tls Client 1443
+pad Client 838
+udp C 1200 296 forward
+udp C 1200 329 forward
+tls Server 1178
+tls Server 7659
+amplification-blocked
+udp S 1200 13948 forward
+udp S 1200 13969 forward
+udp S 1200 13982 forward
+amplification-blocked
+udp S 1200 13991 forward
+amplification-blocked
+amplification-blocked
+udp S 1200 14027 forward
+udp S 1200 14057 forward
+pad Client 1105
+udp C 1200 26483 forward
+udp S 1200 38790 forward
+udp S 1003 38823 forward
+tls Client 5694
+udp C 1200 52136 forward
+client-ready 52145
+udp C 1200 52151 forward
+udp C 1200 52183 forward
+udp C 1200 52196 forward
+udp C 1134 52204 forward
+udp C 138 59085 forward
+pad Server 3
+accepted 64247
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 64287 forward
+fresh mutual proof token=true
+udp C 71 64549 forward
+pad Server 2
+udp S 30 71123 forward
+udp C 31 77702 forward
+udp S 31 78602 forward
+udp S 32 78649 forward
+udp C 54 82810 forward
+udp C 31 93852 forward
+model status=200 spent=false
+END prepare
+BEGIN noq 2 3 commit
+tls Client 1443
+pad Client 838
+udp C 1200 1368 forward
+udp C 1200 1383 forward
+tls Server 1178
+tls Server 7660
+amplification-blocked
+amplification-blocked
+amplification-blocked
+amplification-blocked
+udp S 1200 18264 forward
+udp S 1200 18274 forward
+udp S 1200 18281 forward
+udp S 1200 18288 forward
+udp S 1200 18294 forward
+udp S 1200 18301 forward
+pad Client 1105
+udp C 1200 32227 forward
+udp S 1200 46314 forward
+udp S 1004 46346 forward
+tls Client 5692
+udp C 1200 61031 forward
+udp C 1200 61048 forward
+udp C 1200 61061 forward
+udp C 1200 61074 forward
+udp C 1132 61083 forward
+client-ready 62496
+udp C 138 69876 forward
+udp S 47 74418 forward
+udp S 47 74453 forward
+pad Server 3
+accepted 74884
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp S 30 75145 forward
+udp C 70 75794 forward
+pad Server 2
+udp S 30 84396 forward
+udp S 31 88342 forward
+udp C 31 88418 forward
+udp S 32 89678 forward
+udp C 54 99247 forward
+model status=200 spent=true
+END commit
+BEGIN noq 2 3 connect
+tls Client 1435
+pad Client 846
+udp C 1200 4855 forward
+udp C 1200 4949 forward
+tls Server 1178
+tls Server 7654
+amplification-blocked
+amplification-blocked
+amplification-blocked
+amplification-blocked
+udp S 1200 19194 forward
+udp S 1200 19209 forward
+udp S 1200 19217 forward
+udp S 1200 19224 forward
+udp S 1200 19231 forward
+udp S 1200 19239 forward
+pad Client 1105
+udp C 1200 33058 forward
+udp S 1200 47974 forward
+udp S 998 48052 forward
+tls Client 5625
+udp C 1200 67767 forward
+udp C 1200 67780 forward
+udp C 1200 67788 forward
+udp C 1200 67797 forward
+udp C 1065 67805 forward
+client-ready 68500
+udp C 138 77812 forward
+pad Server 3
+udp S 47 80689 forward
+udp S 30 80702 forward
+accepted 83550
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END connect
+BEGIN noq 2 3 reconnect
+tls Client 1430
+pad Server 1
+pad Client 851
+udp C 1200 2562 forward
+udp C 1200 2592 forward
+tls Server 1178
+tls Server 7655
+amplification-blocked
+amplification-blocked
+amplification-blocked
+amplification-blocked
+udp S 1200 16911 forward
+udp S 1200 16941 forward
+udp S 1200 16950 forward
+udp S 1200 16960 forward
+udp S 1200 16971 forward
+udp S 1200 16982 forward
+pad Client 1105
+udp C 1200 30200 forward
+udp S 1200 43055 forward
+udp S 999 49581 forward
+tls Client 5626
+udp C 1200 65365 forward
+udp C 1200 65377 forward
+udp C 1200 65385 forward
+udp C 1200 65392 forward
+udp C 1066 65400 forward
+client-ready 65433
+udp C 138 74695 forward
+pad Server 3
+udp S 47 78772 forward
+udp S 47 78783 forward
+udp S 30 78792 forward
+accepted 79345
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END reconnect
+pad Server 1
+BEGIN noq 3 0 prepare
+tls Client 1437
+pad Client 844
+udp C 1200 1292 forward
+udp C 1200 1411 forward
+tls Server 1178
+tls Server 7656
+amplification-blocked
+amplification-blocked
+amplification-blocked
+amplification-blocked
+udp S 1200 16015 forward
+udp S 1200 16039 forward
+udp S 1200 16050 forward
+udp S 1200 16058 forward
+udp S 1200 16066 forward
+udp S 1200 16074 forward
+pad Client 1105
+udp C 1200 29932 forward
+udp S 1200 42343 forward
+udp S 1000 42461 forward
+tls Client 7516
+udp C 1200 56279 forward
+udp C 1200 56292 forward
+udp C 1200 56300 forward
+udp C 1200 56307 forward
+udp C 1200 56315 forward
+client-ready 56329
+udp C 1200 64832 forward
+udp C 788 64902 forward
+udp S 47 68031 forward
+udp S 47 68097 forward
+udp S 47 68118 forward
+udp S 47 68138 forward
+udp S 47 68157 forward
+udp S 47 78178 forward
+pad Server 1
+accepted 78561
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp S 30 80210 forward
+udp C 71 80259 forward
+udp C 31 91948 forward
+udp C 54 91988 forward
+udp S 31 92123 forward
+udp S 32 92942 forward
+model status=200 spent=false
+END prepare
+BEGIN noq 3 0 commit
+tls Client 1432
+pad Client 849
+udp C 1200 322 forward
+udp C 1200 335 forward
+tls Server 1178
+tls Server 7661
+amplification-blocked
+amplification-blocked
+amplification-blocked
+amplification-blocked
+udp S 1200 14923 forward
+udp S 1200 14934 forward
+udp S 1200 14942 forward
+udp S 1200 14949 forward
+udp S 1200 14956 forward
+udp S 1200 14963 forward
+pad Client 1105
+udp C 1200 28126 forward
+udp S 1200 40976 forward
+udp S 1005 41013 forward
+tls Client 7516
+udp C 1200 54433 forward
+udp C 1200 54446 forward
+udp C 1200 54455 forward
+udp C 1200 54468 forward
+udp C 1200 54475 forward
+client-ready 54490
+udp C 1200 63036 forward
+udp C 788 63071 forward
+udp S 47 67424 forward
+udp S 47 67499 forward
+udp S 47 67522 forward
+udp S 47 67544 forward
+udp S 47 67563 forward
+pad Server 1
+accepted 75103
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 75145 forward
+fresh mutual proof token=true
+udp C 70 75392 forward
+udp S 31 87993 forward
+udp C 31 88044 forward
+udp C 54 88054 forward
+udp S 32 88062 forward
+model status=200 spent=true
+END commit
+BEGIN noq 3 0 connect
+tls Client 1429
+pad Client 852
+udp C 1200 1227 forward
+udp C 1200 1263 forward
+tls Server 1178
+tls Server 7647
+udp S 1200 16589 forward
+amplification-blocked
+udp S 1200 16665 forward
+udp S 1200 16722 forward
+udp S 1200 16753 forward
+udp S 1200 16820 forward
+udp S 1200 16847 forward
+amplification-blocked
+amplification-blocked
+amplification-blocked
+pad Client 1103
+udp C 1200 29532 forward
+udp S 1200 42551 forward
+udp S 991 43037 forward
+tls Client 7448
+udp C 1200 56105 forward
+udp C 1200 56135 forward
+udp C 1200 56155 forward
+udp C 1200 56176 forward
+udp C 1200 56196 forward
+client-ready 56695
+udp C 1200 65640 forward
+udp C 720 65825 forward
+udp S 47 66952 forward
+udp S 47 68463 forward
+udp S 47 79224 forward
+pad Server 1
+accepted 79970
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END connect
+BEGIN noq 3 0 reconnect
+tls Client 1433
+pad Client 848
+udp C 1200 1701 forward
+udp C 1200 1716 forward
+tls Server 1178
+tls Server 7650
+amplification-blocked
+amplification-blocked
+amplification-blocked
+amplification-blocked
+udp S 1200 17599 forward
+udp S 1200 17609 forward
+udp S 1200 17617 forward
+udp S 1200 17623 forward
+udp S 1200 17630 forward
+udp S 1200 17636 forward
+pad Client 1105
+udp C 1200 29688 forward
+udp S 1200 41554 forward
+udp S 994 41591 forward
+tls Client 7448
+client-ready 54451
+udp C 1200 54491 forward
+udp C 1200 54559 forward
+udp C 1200 54589 forward
+udp C 1200 54616 forward
+udp C 1200 54639 forward
+udp C 1200 62954 forward
+udp C 720 62994 forward
+udp S 47 65837 forward
+udp S 47 65927 forward
+udp S 47 65950 forward
+udp S 47 75406 forward
+pad Server 1
+udp S 30 76501 forward
+accepted 76514
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END reconnect
+BEGIN noq 3 1 prepare
+tls Client 1441
+pad Client 840
+udp C 1200 378 forward
+udp C 1200 449 forward
+tls Server 1178
+tls Server 5694
+udp S 1200 14243 forward
+amplification-blocked
+udp S 1200 14299 forward
+amplification-blocked
+udp S 1200 14359 forward
+amplification-blocked
+amplification-blocked
+udp S 1200 14408 forward
+udp S 1200 14468 forward
+udp S 1200 14490 forward
+pad Client 1105
+udp C 1200 27720 forward
+udp S 190 40177 forward
+tls Client 7516
+udp C 1200 52433 forward
+udp C 1200 52446 forward
+udp C 1200 52454 forward
+udp C 1200 52462 forward
+udp C 1200 52469 forward
+client-ready 52483
+udp C 1200 60608 forward
+udp C 788 60685 forward
+udp S 47 65479 forward
+udp S 47 65498 forward
+udp S 47 65581 forward
+udp S 47 65593 forward
+udp S 47 65604 forward
+pad Server 1
+udp S 47 76962 forward
+udp S 30 77015 forward
+accepted 78311
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 71 80382 forward
+udp C 31 91069 forward
+udp C 54 91087 forward
+udp S 31 94036 forward
+udp S 32 94065 forward
+model status=200 spent=false
+END prepare
+BEGIN noq 3 1 commit
+tls Client 1433
+pad Client 848
+udp C 1200 1905 forward
+udp C 1200 1922 forward
+tls Server 1178
+tls Server 5689
+amplification-blocked
+amplification-blocked
+amplification-blocked
+amplification-blocked
+udp S 1200 20609 forward
+udp S 1200 20648 forward
+udp S 1200 20657 forward
+udp S 1200 20665 forward
+udp S 1200 20673 forward
+udp S 1200 20682 forward
+pad Client 1152
+pad Client 1105
+udp C 1200 35324 forward
+udp C 1200 36875 forward
+udp C 47 36936 forward
+udp C 47 36960 forward
+udp C 47 36982 forward
+udp C 47 37288 forward
+udp S 185 50349 forward
+tls Client 7516
+udp C 1200 67461 forward
+udp C 1200 67475 forward
+udp C 1200 67483 forward
+udp C 1200 67490 forward
+client-ready 68339
+udp C 1200 78004 forward
+udp C 1200 78040 forward
+udp S 47 80844 forward
+udp S 47 80872 forward
+udp S 47 80880 forward
+udp S 47 80887 forward
+udp C 788 83000 forward
+udp S 47 90360 forward
+udp S 47 90404 forward
+pad Server 1
+udp S 30 95882 forward
+accepted 96109
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 70 97431 forward
+udp S 31 108181 forward
+udp C 31 108212 forward
+udp C 54 108221 forward
+udp S 32 109648 forward
+model status=200 spent=true
+END commit
+BEGIN noq 3 1 connect
+tls Client 1438
+pad Client 843
+udp C 1200 1534 forward
+udp C 1200 1548 forward
+tls Server 1178
+tls Server 5693
+amplification-blocked
+amplification-blocked
+amplification-blocked
+amplification-blocked
+udp S 1200 16028 forward
+udp S 1200 16038 forward
+udp S 1200 16046 forward
+udp S 1200 16053 forward
+udp S 1200 16059 forward
+udp S 1200 16067 forward
+pad Client 1103
+udp C 1200 28579 forward
+udp S 189 42193 forward
+tls Client 7448
+udp C 1200 59567 forward
+udp C 1200 59581 forward
+udp C 1200 59589 forward
+udp C 1200 59597 forward
+client-ready 59602
+udp C 1200 59604 forward
+udp C 1200 68189 forward
+udp C 720 68214 forward
+udp S 47 71695 forward
+udp S 47 72061 forward
+pad Server 1
+accepted 81316
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END connect
+BEGIN noq 3 1 reconnect
+tls Client 1440
+pad Client 841
+udp C 1200 514 forward
+udp C 1200 528 forward
+tls Server 1178
+tls Server 5698
+amplification-blocked
+amplification-blocked
+amplification-blocked
+amplification-blocked
+udp S 1200 17264 forward
+udp S 1200 17273 forward
+udp S 1200 17282 forward
+udp S 1200 17290 forward
+udp S 1200 17297 forward
+udp S 1200 17306 forward
+pad Client 1103
+udp C 1200 30613 forward
+udp S 194 46216 forward
+tls Client 7448
+udp C 1200 62720 forward
+udp C 1200 62745 forward
+udp C 1200 62756 forward
+udp C 1200 62764 forward
+udp C 1200 62773 forward
+client-ready 65941
+udp C 1200 73155 forward
+udp C 720 73192 forward
+udp S 47 73324 forward
+udp S 47 73336 forward
+udp S 47 73350 forward
+pad Server 1
+udp S 30 89556 forward
+accepted 89667
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END reconnect
+BEGIN noq 3 2 prepare
+tls Client 1441
+pad Client 840
+udp C 1200 1242 forward
+udp C 1200 1301 forward
+tls Server 1178
+tls Server 5830
+amplification-blocked
+amplification-blocked
+amplification-blocked
+amplification-blocked
+udp S 1200 15971 forward
+udp S 1200 15981 forward
+udp S 1200 15989 forward
+udp S 1200 15996 forward
+udp S 1200 16002 forward
+udp S 1200 16009 forward
+pad Client 1105
+udp C 1200 29795 forward
+udp S 327 48256 forward
+tls Client 7516
+udp C 1200 64652 forward
+udp C 1200 64665 forward
+udp C 1200 64674 forward
+udp C 1200 64680 forward
+udp C 1200 64687 forward
+client-ready 64974
+udp C 1200 75385 forward
+udp C 788 75424 forward
+udp S 47 75582 forward
+udp S 47 75598 forward
+udp S 47 75610 forward
+udp S 47 75622 forward
+udp S 47 75629 forward
+pad Server 1
+udp S 47 90867 forward
+udp S 30 90885 forward
+accepted 91132
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 71 94870 forward
+udp C 31 103739 forward
+udp C 54 103830 forward
+udp S 31 110258 forward
+udp S 32 111643 forward
+model status=200 spent=false
+END prepare
+BEGIN noq 3 2 commit
+tls Client 1432
+pad Client 849
+udp C 1200 2682 forward
+udp C 1200 2713 forward
+tls Server 1178
+tls Server 5828
+amplification-blocked
+amplification-blocked
+amplification-blocked
+amplification-blocked
+udp S 1200 22296 forward
+udp S 1200 22327 forward
+udp S 1200 22337 forward
+udp S 1200 22345 forward
+udp S 1200 22352 forward
+udp S 1200 22361 forward
+pad Client 1105
+udp C 1200 34509 forward
+udp C 47 34534 forward
+udp S 325 48504 forward
+tls Client 7516
+client-ready 70297
+udp C 1200 70307 forward
+udp C 1200 70449 forward
+udp C 1200 70489 forward
+udp C 1200 70528 forward
+udp C 1200 70565 forward
+udp C 1200 80892 forward
+udp C 788 80929 forward
+udp S 47 82992 forward
+udp S 47 83136 forward
+udp S 47 83184 forward
+udp S 47 85872 forward
+udp S 47 85900 forward
+pad Server 1
+udp S 47 94585 forward
+udp S 30 94595 forward
+accepted 94748
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 70 97878 forward
+udp C 31 107374 forward
+udp C 54 107452 forward
+udp S 31 118043 forward
+udp S 32 121298 forward
+model status=200 spent=true
+END commit
+BEGIN noq 3 2 connect
+tls Client 1432
+pad Client 849
+udp C 1200 1103 forward
+udp C 1200 1117 forward
+tls Server 1178
+tls Server 5834
+amplification-blocked
+amplification-blocked
+amplification-blocked
+amplification-blocked
+udp S 1200 17508 forward
+udp S 1200 17534 forward
+udp S 1200 17544 forward
+udp S 1200 17553 forward
+udp S 1200 17560 forward
+udp S 1200 17568 forward
+pad Client 1105
+udp C 1200 31556 forward
+udp S 331 43990 forward
+tls Client 7448
+udp C 1200 58115 forward
+udp C 1200 58130 forward
+udp C 1200 58138 forward
+udp C 1200 58146 forward
+udp C 1200 58152 forward
+client-ready 58675
+udp C 1200 66418 forward
+udp C 720 66444 forward
+udp S 47 71571 forward
+udp S 48 71660 forward
+udp S 47 71694 forward
+udp S 47 79786 forward
+pad Server 1
+accepted 79962
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+udp S 30 80050 forward
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END connect
+BEGIN noq 3 2 reconnect
+tls Client 1430
+pad Client 851
+udp C 1200 1018 forward
+udp C 1200 1045 forward
+tls Server 1178
+tls Server 5827
+amplification-blocked
+amplification-blocked
+amplification-blocked
+amplification-blocked
+udp S 1200 15153 forward
+udp S 1200 15169 forward
+udp S 1200 15179 forward
+udp S 1200 15187 forward
+udp S 1200 15194 forward
+udp S 1200 15201 forward
+pad Client 1105
+udp C 1200 25874 forward
+udp S 324 37970 forward
+tls Client 7448
+client-ready 54819
+udp C 1200 54826 forward
+udp C 1200 54920 forward
+udp C 1200 54930 forward
+udp C 1200 54940 forward
+udp C 1200 54949 forward
+udp C 1200 54956 forward
+udp C 582 54963 forward
+udp C 138 66124 forward
+udp S 47 66374 forward
+udp S 47 66385 forward
+udp S 47 66393 forward
+pad Server 3
+accepted 68684
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END reconnect
+pad Server 1
+BEGIN noq 3 3 prepare
+tls Client 1442
+pad Client 839
+udp C 1200 3569 forward
+udp C 1200 3581 forward
+tls Server 1178
+tls Server 7655
+amplification-blocked
+amplification-blocked
+amplification-blocked
+amplification-blocked
+udp S 1200 20971 forward
+udp S 1200 21006 forward
+udp S 1200 21016 forward
+udp S 1200 21025 forward
+udp S 1200 21033 forward
+udp S 1200 21041 forward
+pad Client 1105
+udp C 1200 38364 forward
+udp S 1200 55565 forward
+udp S 999 55601 forward
+tls Client 7516
+udp C 1200 70636 forward
+udp C 1200 70650 forward
+udp C 1200 70658 forward
+udp C 1200 70666 forward
+udp C 1200 70673 forward
+client-ready 74602
+udp C 1200 82273 forward
+udp C 788 82294 forward
+udp S 47 82437 forward
+udp S 47 82447 forward
+udp S 47 82453 forward
+udp S 47 82459 forward
+udp S 47 82465 forward
+pad Server 1
+udp S 30 97121 forward
+accepted 97674
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=true
+udp C 71 102138 forward
+udp C 31 111252 forward
+udp C 54 111291 forward
+udp S 31 114477 forward
+udp S 32 114507 forward
+model status=200 spent=false
+END prepare
+BEGIN noq 3 3 commit
+tls Client 1441
+pad Client 840
+udp C 1200 1002 forward
+udp C 1200 1016 forward
+tls Server 1178
+tls Server 7652
+amplification-blocked
+amplification-blocked
+amplification-blocked
+amplification-blocked
+udp S 1200 14028 forward
+udp S 1200 14043 forward
+udp S 1200 14053 forward
+udp S 1200 14062 forward
+udp S 1200 14071 forward
+udp S 1200 14080 forward
+pad Client 1105
+udp C 1200 27426 forward
+udp S 1200 39915 forward
+udp S 996 40000 forward
+tls Client 7516
+client-ready 54665
+udp C 1200 54692 forward
+udp C 1200 54766 forward
+udp C 1200 54791 forward
+udp C 1200 54813 forward
+udp C 1200 54836 forward
+udp C 1200 63179 forward
+udp C 788 63204 forward
+udp S 47 66076 forward
+udp S 47 66110 forward
+udp S 47 66120 forward
+pad Server 1
+accepted 75663
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 75750 forward
+fresh mutual proof token=true
+udp C 70 76098 forward
+udp C 31 87380 forward
+udp C 54 87422 forward
+udp S 31 89037 forward
+udp S 32 89311 forward
+model status=200 spent=true
+END commit
+BEGIN noq 3 3 connect
+tls Client 1434
+pad Client 847
+udp C 1200 539 forward
+udp C 1200 580 forward
+tls Server 1178
+tls Server 7649
+amplification-blocked
+amplification-blocked
+amplification-blocked
+amplification-blocked
+udp S 1200 21318 forward
+udp S 1200 21356 forward
+udp S 1200 21364 forward
+udp S 1200 21371 forward
+udp S 1200 21378 forward
+udp S 1200 21387 forward
+pad Client 1103
+udp C 1200 34728 forward
+udp C 47 38137 forward
+udp S 1200 49420 forward
+udp S 993 49491 forward
+tls Client 7448
+client-ready 64657
+udp C 1200 64665 forward
+udp C 1200 65599 forward
+udp C 1200 65607 forward
+udp C 1200 65615 forward
+udp C 1200 65623 forward
+udp C 1200 74527 forward
+udp C 720 75009 forward
+udp S 47 79147 forward
+udp S 47 79203 forward
+udp S 47 79222 forward
+pad Server 1
+accepted 92851
+udp S 30 92874 forward
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END connect
+BEGIN noq 3 3 reconnect
+tls Client 1438
+pad Client 843
+udp C 1200 3204 forward
+udp C 1200 3230 forward
+tls Server 1178
+tls Server 7653
+amplification-blocked
+amplification-blocked
+amplification-blocked
+amplification-blocked
+udp S 1200 24310 forward
+udp S 1200 24333 forward
+udp S 1200 24394 forward
+udp S 1200 24415 forward
+udp S 1200 24434 forward
+udp S 1200 24457 forward
+pad Client 1105
+udp C 1200 37128 forward
+udp S 1200 49451 forward
+udp S 997 49496 forward
+tls Client 7448
+udp C 1200 66504 forward
+udp C 1200 66536 forward
+udp C 1200 66557 forward
+udp C 1200 66576 forward
+client-ready 66608
+udp C 1200 77601 forward
+udp C 1200 77686 forward
+udp S 47 78123 forward
+udp S 47 78156 forward
+udp C 720 85197 forward
+udp S 47 89981 forward
+pad Server 1
+accepted 97954
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 97984 forward
+fresh mutual proof token=false
+END reconnect
+BEGIN quinn 2 0 extra
+tls Client 2547
+pad Client 874
+udp C 1200 407 forward
+udp C 1200 476 forward
+udp C 1200 508 forward
+tls Server 1178
+tls Server 7646
+udp S 1200 14362 forward
+udp S 1200 14382 forward
+udp S 1200 14390 forward
+udp S 1200 14396 forward
+udp S 1200 14402 forward
+udp S 1200 14410 forward
+udp S 1200 14417 forward
+udp S 852 14423 forward
+udp S 138 14429 forward
+tls Client 5626
+udp C 1200 28069 forward
+udp C 1200 28079 forward
+udp C 1200 28086 forward
+udp C 1200 28092 forward
+udp C 1115 28097 forward
+udp C 138 28104 forward
+client-ready 28228
+udp S 47 40683 forward
+udp S 47 40749 forward
+pad Server 1
+udp S 30 41405 forward
+accepted 41442
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END extra
+BEGIN quinn 2 1 extra
+tls Client 2543
+pad Client 878
+udp C 1200 616 forward
+udp C 1200 635 forward
+udp C 1200 643 forward
+tls Server 1178
+tls Server 5693
+udp S 1200 16828 forward
+udp S 1200 16840 forward
+udp S 1200 16847 forward
+udp S 1200 16862 forward
+udp S 1200 16869 forward
+udp S 1200 16878 forward
+udp S 51 16884 forward
+udp S 138 16889 forward
+tls Client 5625
+udp C 1200 30218 forward
+udp C 1200 30234 forward
+udp C 1200 30242 forward
+udp C 1200 30250 forward
+udp C 1114 30257 forward
+udp C 138 30262 forward
+client-ready 30375
+pad Server 1
+udp S 30 43667 forward
+accepted 43722
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END extra
+BEGIN quinn 2 2 extra
+tls Client 2540
+pad Client 881
+udp C 1200 386 forward
+udp C 1200 452 forward
+udp C 1200 472 forward
+udp S 48 11526 forward
+udp S 48 11684 forward
+tls Server 1178
+tls Server 5835
+udp S 1200 12307 forward
+udp S 1200 12371 forward
+udp S 1200 12393 forward
+udp S 1200 12402 forward
+udp S 1200 12408 forward
+udp S 1200 12415 forward
+udp S 194 12421 forward
+udp S 138 12427 forward
+tls Client 5624
+udp C 1200 25810 forward
+udp C 1200 25823 forward
+client-ready 25827
+udp C 1200 25830 forward
+udp C 1200 25914 forward
+udp C 1113 25922 forward
+udp C 138 25930 forward
+pad Server 1
+udp S 30 39269 forward
+accepted 39290
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END extra
+BEGIN quinn 2 3 extra
+tls Client 2548
+pad Client 873
+udp C 1200 647 forward
+udp C 1200 675 forward
+udp C 1200 696 forward
+tls Server 1178
+tls Server 7650
+udp S 1200 19682 forward
+udp S 1200 19693 forward
+udp S 1200 19702 forward
+udp S 1200 19710 forward
+udp S 1200 19719 forward
+udp S 1200 19728 forward
+udp S 1200 19734 forward
+udp S 856 19743 forward
+udp S 138 19749 forward
+tls Client 5625
+udp C 1200 34350 forward
+udp C 1200 34379 forward
+udp C 1200 34388 forward
+udp C 1200 34395 forward
+udp C 1114 34402 forward
+udp C 138 34462 forward
+client-ready 34489
+udp S 47 46990 forward
+pad Server 1
+accepted 47343
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 47375 forward
+fresh mutual proof token=false
+END extra
+BEGIN noq 2 0 extra
+tls Client 2544
+pad Client 877
+udp C 1200 972 forward
+udp C 1200 1000 forward
+udp C 1200 1012 forward
+tls Server 1178
+tls Server 7656
+udp S 1200 18667 forward
+udp S 1200 18736 forward
+udp S 1200 18776 forward
+udp S 1200 18799 forward
+udp S 1200 18818 forward
+udp S 1200 18837 forward
+udp S 1200 18857 forward
+udp S 862 18876 forward
+udp S 138 18895 forward
+tls Client 5624
+udp C 1200 31833 forward
+udp C 1200 31846 forward
+client-ready 31850
+udp C 1200 31853 forward
+udp C 1200 31989 forward
+udp C 1113 32014 forward
+udp C 138 32043 forward
+udp S 47 43970 forward
+udp S 47 44037 forward
+udp S 47 44056 forward
+udp S 47 44075 forward
+pad Server 1
+udp S 30 44346 forward
+accepted 44373
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END extra
+BEGIN noq 2 1 extra
+tls Client 2543
+pad Client 878
+udp C 1200 539 forward
+udp C 1200 573 forward
+udp C 1200 587 forward
+tls Server 1178
+tls Server 5701
+udp S 1200 16876 forward
+udp S 1200 16959 forward
+udp S 1200 17066 forward
+udp S 1200 17082 forward
+udp S 1200 17090 forward
+udp S 1200 17099 forward
+udp S 59 17106 forward
+udp S 138 17112 forward
+tls Client 5625
+udp C 1200 30629 forward
+udp C 1200 30643 forward
+udp C 1200 30650 forward
+udp C 1200 30656 forward
+udp C 1114 30662 forward
+udp C 138 30668 forward
+client-ready 30683
+pad Server 1
+udp S 30 43378 forward
+accepted 43466
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END extra
+BEGIN noq 2 2 extra
+tls Client 2544
+pad Client 877
+udp C 1200 528 forward
+udp C 1200 554 forward
+udp C 1200 574 forward
+tls Server 1178
+tls Server 5834
+udp S 1200 13903 forward
+udp S 1200 13965 forward
+udp S 1200 13987 forward
+udp S 1200 14007 forward
+udp S 1200 14028 forward
+udp S 1200 14047 forward
+udp S 193 14065 forward
+udp S 138 14083 forward
+tls Client 5625
+client-ready 27505
+udp C 1200 27536 forward
+udp C 1200 27594 forward
+udp C 1200 27613 forward
+udp C 1200 27631 forward
+udp C 1114 27649 forward
+udp C 138 27667 forward
+udp S 47 40371 forward
+udp S 47 40869 forward
+udp S 47 40971 forward
+udp S 47 40990 forward
+pad Server 1
+udp S 30 41264 forward
+accepted 43227
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END extra
+BEGIN noq 2 3 extra
+tls Client 2535
+pad Client 886
+udp C 1200 457 forward
+udp C 1200 521 forward
+udp C 1200 545 forward
+tls Server 1178
+tls Server 7660
+udp S 1200 27438 forward
+udp S 1200 27478 forward
+udp S 1200 27501 forward
+udp S 1200 27521 forward
+udp S 1200 27542 forward
+udp S 1200 27564 forward
+udp S 1200 27584 forward
+udp S 866 27703 forward
+udp S 138 27730 forward
+tls Client 5625
+udp C 1200 45934 forward
+udp C 1200 45985 forward
+udp C 1200 46005 forward
+udp C 1200 46024 forward
+client-ready 47306
+udp C 1114 57750 forward
+udp C 138 57793 forward
+udp S 47 57922 forward
+udp S 47 57932 forward
+pad Server 1
+udp S 30 74841 forward
+accepted 76017
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END extra
+BEGIN quinn 2 0 retry
+tls Client 1429
+pad Client 852
+udp C 1200 3975 forward
+udp C 1200 3988 forward
+udp S 108 22408 forward
+pad Client 736
+udp C 1200 37485 forward
+udp C 1200 37496 forward
+tls Server 1178
+tls Server 7670
+udp S 1200 59606 forward
+udp S 1200 59671 forward
+udp S 1200 59692 forward
+udp S 1200 59710 forward
+udp S 1200 59730 forward
+udp S 1200 59752 forward
+udp S 1200 59772 forward
+udp S 876 59789 forward
+udp S 138 59807 forward
+pad Client 1082
+pad Client 1035
+tls Client 5626
+udp C 1200 74077 forward
+udp C 1200 74088 forward
+client-ready 75883
+udp C 47 75962 forward
+udp C 47 76002 forward
+udp C 47 76029 forward
+udp C 47 76048 forward
+udp C 47 76067 forward
+udp C 1200 76089 forward
+udp C 1200 76110 forward
+udp C 1200 76129 forward
+udp C 1200 76151 forward
+udp C 1066 76170 forward
+udp C 138 76198 forward
+pad Server 3
+pad Server 2
+udp S 47 90507 forward
+udp S 47 90515 forward
+udp S 47 90521 forward
+udp S 47 90527 forward
+udp S 30 90533 forward
+udp S 30 90538 forward
+accepted 91556
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END retry
+BEGIN quinn 2 1 retry
+tls Client 1442
+pad Client 839
+udp C 1200 1510 forward
+udp C 1200 1572 forward
+udp S 108 17301 forward
+pad Client 723
+udp C 1200 34088 forward
+udp C 1200 34102 forward
+tls Server 1178
+tls Server 5704
+udp S 1200 49970 forward
+udp S 1200 49993 forward
+udp S 1200 50002 forward
+udp S 1200 50011 forward
+udp S 1200 50021 forward
+udp S 1200 50030 forward
+udp S 62 50039 forward
+udp S 138 50045 forward
+pad Client 1082
+pad Client 1035
+udp C 1200 64584 forward
+udp C 1200 64596 forward
+udp C 47 64603 forward
+udp C 47 64610 forward
+udp C 47 64616 forward
+tls Client 5625
+udp C 48 67221 forward
+udp C 1200 67233 forward
+udp C 1200 67241 forward
+udp C 1200 67247 forward
+udp C 1200 67254 forward
+udp C 1065 67260 forward
+udp C 138 67265 forward
+client-ready 67703
+udp S 47 77895 forward
+udp S 47 77922 forward
+udp S 47 77933 forward
+udp S 47 77941 forward
+pad Server 1
+accepted 78206
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END retry
+BEGIN quinn 2 2 retry
+tls Client 1429
+pad Client 852
+udp C 1200 310 forward
+udp C 1200 340 forward
+udp S 108 12862 forward
+pad Client 736
+udp C 1200 27967 forward
+udp C 1200 30122 forward
+tls Server 1178
+tls Server 5845
+udp S 1200 44842 forward
+udp S 1200 44859 forward
+udp S 1200 44869 forward
+udp S 1200 44875 forward
+udp S 1200 44882 forward
+udp S 1200 44888 forward
+udp S 204 44894 forward
+udp S 138 44903 forward
+tls Client 5625
+udp C 1200 59785 forward
+udp C 1200 59799 forward
+udp C 1200 59807 forward
+udp C 1200 59815 forward
+udp C 1184 59822 forward
+udp C 138 59828 forward
+client-ready 59842
+pad Server 3
+pad Server 2
+udp S 47 76640 forward
+udp S 47 76650 forward
+udp S 47 76657 forward
+udp S 47 76663 forward
+udp S 30 76669 forward
+udp S 30 76676 forward
+accepted 79880
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END retry
+BEGIN quinn 2 3 retry
+tls Client 1441
+pad Client 840
+udp C 1200 5433 forward
+udp C 1200 5473 forward
+udp S 108 30437 forward
+pad Client 724
+udp C 1200 53612 forward
+udp C 1200 53684 forward
+tls Server 1178
+tls Server 7665
+udp S 1200 70503 forward
+udp S 1200 70523 forward
+udp S 1200 70530 forward
+udp S 1200 70536 forward
+udp S 1200 70542 forward
+udp S 1200 70551 forward
+udp S 1200 70557 forward
+udp S 871 70563 forward
+udp S 138 70569 forward
+pad Client 1082
+pad Client 1035
+udp C 1200 86552 forward
+udp C 1200 86580 forward
+udp C 47 86588 forward
+udp C 47 86595 forward
+udp C 47 86603 forward
+udp C 47 86609 forward
+udp C 47 86615 forward
+tls Client 5624
+client-ready 88410
+udp C 1200 88516 forward
+udp C 1200 88541 forward
+udp C 1200 88560 forward
+udp C 1200 88578 forward
+udp C 1064 88598 forward
+udp C 138 88615 forward
+udp S 47 99525 forward
+pad Server 1
+udp S 47 100067 forward
+udp S 47 100125 forward
+udp S 47 100144 forward
+udp S 30 100161 forward
+accepted 100318
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END retry
+BEGIN noq 2 0 retry
+tls Client 1440
+pad Client 841
+udp C 1200 2875 forward
+udp C 1200 2927 forward
+udp S 108 16999 forward
+pad Client 725
+udp C 1200 29954 forward
+udp C 1200 30020 forward
+tls Server 1178
+tls Server 7664
+udp S 1200 44947 forward
+udp S 1200 44961 forward
+udp S 1200 44968 forward
+udp S 1200 44976 forward
+udp S 1200 44983 forward
+udp S 1200 44990 forward
+udp S 1200 44996 forward
+udp S 870 45002 forward
+udp S 138 45089 forward
+pad Client 1082
+udp C 1200 57975 forward
+tls Client 5626
+client-ready 59017
+udp C 1200 59020 forward
+udp C 1200 59123 forward
+udp C 1200 59148 forward
+udp C 1200 59170 forward
+udp C 1185 59188 forward
+udp C 138 66475 forward
+udp S 47 69576 forward
+udp S 47 70996 forward
+pad Server 3
+udp S 30 71745 forward
+accepted 71755
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+pad Server 1
+END retry
+BEGIN noq 2 1 retry
+tls Client 1436
+pad Client 845
+udp C 1200 400 forward
+udp C 1200 479 forward
+udp S 108 12768 forward
+pad Client 729
+udp C 1200 28517 forward
+udp C 1200 28545 forward
+tls Server 1178
+tls Server 5700
+udp S 1200 51197 forward
+udp S 1200 51237 forward
+udp S 1200 51248 forward
+udp S 1200 51255 forward
+udp S 1200 51263 forward
+udp S 1200 51275 forward
+udp S 58 51282 forward
+udp S 138 51288 forward
+pad Client 1082
+pad Client 1035
+tls Client 5625
+udp C 1200 64863 forward
+udp C 1200 64872 forward
+udp C 47 64878 forward
+udp C 47 64884 forward
+udp C 47 64890 forward
+udp C 47 64895 forward
+udp C 1200 64901 forward
+udp C 1200 64906 forward
+udp C 1200 64913 forward
+client-ready 67160
+udp C 1200 78884 forward
+udp C 1174 78925 forward
+udp S 47 79186 forward
+udp S 47 79198 forward
+udp C 54 83890 forward
+pad Server 1
+udp C 32 91997 forward
+udp S 30 92009 forward
+accepted 93009
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END retry
+BEGIN noq 2 2 retry
+tls Client 1438
+pad Client 843
+udp C 1200 1789 forward
+udp C 1200 1817 forward
+udp S 108 17521 forward
+pad Client 727
+udp C 1200 29561 forward
+udp C 1200 29573 forward
+tls Server 1178
+tls Server 5833
+udp S 1200 44244 forward
+udp S 1200 44292 forward
+udp S 1200 44315 forward
+udp S 1200 44339 forward
+udp S 1200 44359 forward
+udp S 1200 44381 forward
+udp S 192 44399 forward
+udp S 138 44418 forward
+pad Client 1082
+pad Client 1035
+udp C 1200 57445 forward
+udp C 1200 57532 forward
+tls Client 5624
+client-ready 58787
+udp C 1200 58814 forward
+udp C 1200 58872 forward
+udp C 1200 58894 forward
+udp C 1200 58917 forward
+udp C 1174 67043 forward
+udp C 54 67115 forward
+udp S 47 71370 forward
+udp S 47 71409 forward
+udp S 47 71416 forward
+udp S 47 71422 forward
+udp S 35 83600 forward
+accepted 83737
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END retry
+BEGIN noq 2 3 retry
+tls Client 1441
+pad Client 840
+udp C 1200 370 forward
+udp C 1200 429 forward
+udp S 108 13676 forward
+pad Client 724
+udp C 1200 25442 forward
+udp C 1200 25455 forward
+tls Server 1178
+tls Server 7666
+udp S 1200 39701 forward
+udp S 1200 39718 forward
+udp S 1200 39725 forward
+udp S 1200 39731 forward
+udp S 1200 39739 forward
+udp S 1200 39746 forward
+udp S 1200 39752 forward
+udp S 872 39759 forward
+udp S 138 39765 forward
+pad Client 1082
+udp C 1200 52609 forward
+tls Client 5625
+client-ready 55343
+udp C 1200 55361 forward
+udp C 1200 55377 forward
+udp C 1200 55386 forward
+udp C 1200 55392 forward
+udp C 1184 55399 forward
+udp C 138 64141 forward
+pad Server 3
+udp S 47 67739 forward
+udp S 47 67752 forward
+udp S 30 67760 forward
+accepted 68923
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END retry
+BEGIN quinn 2 0 loss
+tls Client 1436
+udp C 1200 810 forward
+pad Client 845
+udp C 1200 2272 forward
+tls Server 1178
+tls Server 7646
+amplification-blocked
+amplification-blocked
+udp S 1200 29401 forward
+udp S 1200 29425 forward
+udp S 1200 29433 drop
+udp S 1200 29440 forward
+udp S 1200 29448 forward
+udp S 1200 29455 forward
+pad Client 1103
+udp C 1200 44659 forward
+udp S 1200 58988 forward
+udp S 1200 59012 forward
+udp S 990 59112 forward
+tls Client 5625
+udp C 1200 77895 forward
+udp C 1200 77923 forward
+udp C 1200 77950 forward
+udp C 1200 77970 forward
+udp C 1067 77988 forward
+udp C 138 79615 forward
+client-ready 79025
+pad Server 3
+pad Server 2
+udp S 47 90818 forward
+udp S 47 90827 forward
+udp S 47 90834 forward
+udp S 47 90840 forward
+udp S 30 90846 forward
+udp S 30 90852 forward
+accepted 92150
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END loss
+BEGIN quinn 2 1 loss
+tls Client 1434
+pad Client 847
+udp C 1200 436 forward
+udp C 1200 482 forward
+tls Server 1178
+tls Server 5700
+udp S 1200 15571 forward
+udp S 1200 15607 forward
+amplification-blocked
+amplification-blocked
+udp S 1200 15727 drop
+udp S 1200 15734 forward
+udp S 1200 15740 forward
+udp S 1200 15746 forward
+pad Client 1103
+udp C 1200 28548 forward
+udp S 1200 41098 forward
+udp S 196 41170 forward
+tls Client 5624
+udp C 1200 54916 forward
+udp C 1200 54930 forward
+udp C 1200 54938 forward
+udp C 1200 54945 forward
+udp C 1066 54953 forward
+client-ready 54957
+udp C 138 54959 forward
+pad Server 1
+accepted 67596
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END loss
+BEGIN quinn 2 2 loss
+tls Client 1441
+pad Client 840
+udp C 1200 537 forward
+udp C 1200 581 forward
+tls Server 1178
+tls Server 5822
+amplification-blocked
+amplification-blocked
+udp S 1200 14752 forward
+udp S 1200 14810 forward
+udp S 1200 14840 drop
+udp S 1200 14860 forward
+udp S 1200 14879 forward
+udp S 1200 14897 forward
+pad Client 1103
+udp C 1200 30032 forward
+udp S 1200 49868 forward
+udp S 319 49915 forward
+tls Client 5624
+udp C 1200 66092 forward
+udp C 1200 66113 forward
+udp C 1200 66126 forward
+udp C 1200 66134 forward
+udp C 1066 66142 forward
+udp C 138 66149 forward
+client-ready 67107
+pad Server 1
+udp S 47 83449 forward
+udp S 47 83479 forward
+udp S 30 83489 forward
+accepted 84265
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END loss
+BEGIN quinn 2 3 loss
+tls Client 1432
+pad Client 849
+udp C 1200 4735 forward
+udp C 1200 4769 forward
+tls Server 1178
+tls Server 7658
+amplification-blocked
+amplification-blocked
+udp S 1200 21850 forward
+udp S 1200 21860 forward
+udp S 1200 21867 drop
+udp S 1200 21874 forward
+udp S 1200 21880 forward
+udp S 1200 21886 forward
+pad Client 1103
+udp C 1200 36082 forward
+udp S 1200 48830 forward
+udp S 1200 48909 forward
+udp S 1002 48932 forward
+tls Client 5624
+udp C 1200 66715 forward
+udp C 1200 66744 forward
+udp C 1200 66752 forward
+udp C 1200 66758 forward
+udp C 1066 66765 forward
+udp C 138 66772 forward
+client-ready 66787
+pad Server 1
+udp S 47 81267 forward
+udp S 47 81290 forward
+udp S 30 81307 forward
+accepted 82491
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END loss
+BEGIN noq 2 0 loss
+tls Client 1440
+pad Client 841
+udp C 1200 4422 forward
+udp C 1200 4462 forward
+tls Server 1178
+tls Server 7655
+amplification-blocked
+amplification-blocked
+amplification-blocked
+amplification-blocked
+udp S 1200 32027 forward
+udp S 1200 32038 forward
+udp S 1200 32046 drop
+udp S 1200 32055 forward
+udp S 1200 32063 forward
+udp S 1200 32070 forward
+pad Client 1103
+udp C 1200 48497 forward
+udp S 1200 61642 forward
+udp S 1200 61716 forward
+udp S 999 61738 forward
+tls Client 5624
+udp C 1200 77724 forward
+udp C 1200 77737 forward
+udp C 1200 77745 forward
+client-ready 78732
+udp C 1200 88107 forward
+udp C 1176 88147 forward
+udp S 47 92430 forward
+udp C 54 98281 forward
+pad Server 1
+udp S 47 99210 forward
+udp S 30 99222 forward
+accepted 100651
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END loss
+BEGIN noq 2 1 loss
+tls Client 1443
+pad Client 838
+udp C 1200 1959 forward
+udp C 1200 1977 forward
+tls Server 1178
+tls Server 5689
+amplification-blocked
+amplification-blocked
+amplification-blocked
+amplification-blocked
+udp S 1200 21036 forward
+udp S 1200 21104 forward
+udp S 1200 21124 drop
+udp S 1200 21143 forward
+udp S 1200 21161 forward
+udp S 1200 21183 forward
+pad Client 1105
+udp C 1200 35318 forward
+udp C 49 35329 forward
+udp C 49 35335 forward
+udp C 49 35342 forward
+udp S 185 49575 forward
+udp S 1200 49639 forward
+udp C 49 62183 forward
+tls Client 5625
+client-ready 64279
+udp C 1200 64475 forward
+udp C 1200 64490 forward
+udp C 1200 64499 forward
+udp C 1200 64507 forward
+udp C 1177 64514 forward
+udp C 54 72857 forward
+pad Server 1
+udp S 47 79783 forward
+udp S 47 79795 forward
+udp S 47 79802 forward
+udp S 47 79808 forward
+udp S 30 79814 forward
+accepted 80173
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END loss
+pad Client 1
+BEGIN noq 2 2 loss
+tls Client 1428
+pad Client 853
+udp C 1200 1465 forward
+udp C 1200 1482 forward
+tls Server 1178
+tls Server 5836
+udp S 1200 17664 forward
+udp S 1200 17692 forward
+udp S 1200 17701 drop
+amplification-blocked
+udp S 1200 17708 forward
+udp S 1200 17755 forward
+udp S 1200 17772 forward
+amplification-blocked
+amplification-blocked
+amplification-blocked
+pad Client 1103
+udp C 1200 30820 forward
+udp S 1200 43240 forward
+udp S 333 43308 forward
+tls Client 5625
+udp C 1200 57898 forward
+udp C 1200 57913 forward
+udp C 1200 57926 forward
+udp C 1200 57935 forward
+udp C 1067 57945 forward
+client-ready 57967
+udp C 138 67461 forward
+pad Server 3
+udp S 47 70105 forward
+udp S 47 70160 forward
+udp S 47 70171 forward
+udp S 47 70181 forward
+udp S 30 70191 forward
+accepted 70617
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+pad Server 1
+END loss
+BEGIN noq 2 3 loss
+tls Client 1432
+pad Client 849
+udp C 1200 447 forward
+udp C 1200 569 forward
+tls Server 1178
+tls Server 7656
+amplification-blocked
+amplification-blocked
+amplification-blocked
+amplification-blocked
+udp S 1200 19039 forward
+udp S 1200 19050 forward
+udp S 1200 19057 drop
+udp S 1200 19063 forward
+udp S 1200 19069 forward
+udp S 1200 19074 forward
+pad Client 1103
+udp C 1200 33990 forward
+udp C 49 34020 forward
+udp S 1200 46606 forward
+udp S 1000 46639 forward
+udp S 1200 46647 forward
+udp C 49 62523 forward
+tls Client 5626
+udp C 1200 63788 forward
+udp C 1200 63855 forward
+udp C 1200 63875 forward
+udp C 1200 63895 forward
+udp C 1068 63914 forward
+client-ready 63995
+udp C 138 72842 forward
+pad Server 3
+udp S 47 78831 forward
+udp S 47 78944 forward
+udp S 47 78959 forward
+udp S 47 78968 forward
+udp S 30 78976 forward
+accepted 79136
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+END loss
+BEGIN quinn 2 0 pin
+tls Client 1434
+pad Client 847
+udp C 1200 5252 forward
+udp C 1200 5286 forward
+tls Server 1178
+tls Server 7648
+amplification-blocked
+amplification-blocked
+udp S 1200 25960 forward
+udp S 1200 25977 forward
+udp S 1200 25986 forward
+udp S 1200 25994 forward
+udp S 1200 26002 forward
+udp S 1200 26011 forward
+pad Client 1105
+udp C 1200 38808 forward
+udp C 47 38820 forward
+udp S 1200 51523 forward
+udp S 992 51564 forward
+udp C 91 64054 forward
+handshake-end
+proofs client-signs=0 server-verified=0 client-checked=0 client-proof-checks=0
+rejected before client leaf Some(TransportError(Error { code: Code::crypto(30), frame: None, reason: "invalid peer certificate: UnknownIssuer" }))
+END pin
+BEGIN quinn 2 0 bad-server
+tls Client 1440
+pad Client 841
+udp C 1200 1685 forward
+udp C 1200 1711 forward
+tls Server 1178
+tls Server 7649
+amplification-blocked
+udp S 1200 17564 forward
+amplification-blocked
+udp S 1200 17652 forward
+udp S 1200 17693 forward
+udp S 1200 17702 forward
+udp S 1200 17710 forward
+udp S 1200 17722 forward
+pad Client 1105
+udp C 1200 29181 forward
+udp S 1200 41065 forward
+udp S 993 41147 forward
+udp C 91 54912 forward
+handshake-end
+proofs client-signs=0 server-verified=0 client-checked=0 client-proof-checks=0
+rejected before client leaf Some(TransportError(Error { code: Code::crypto(33), frame: None, reason: "invalid peer certificate: BadSignature" }))
+END bad-server
+BEGIN quinn 2 0 bad-client
+tls Client 1431
+pad Client 850
+udp C 1200 1126 forward
+udp C 1200 1138 forward
+tls Server 1178
+tls Server 7655
+amplification-blocked
+amplification-blocked
+udp S 1200 18681 forward
+udp S 1200 18692 forward
+udp S 1200 18698 forward
+udp S 1200 18706 forward
+udp S 1200 18714 forward
+udp S 1200 18721 forward
+pad Client 1105
+udp C 1200 31832 forward
+udp S 1200 44240 forward
+udp S 999 44313 forward
+tls Client 5694
+client-ready 60293
+udp C 1200 60318 forward
+udp C 1200 60380 forward
+udp C 1200 60403 forward
+udp C 1200 60425 forward
+udp C 1134 60444 forward
+udp C 138 60465 forward
+udp S 47 73522 forward
+udp S 47 73564 forward
+udp S 47 73579 forward
+udp S 47 73588 forward
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+rejected client client-ready=true Some(TransportError(Error { code: Code::crypto(33), frame: None, reason: "invalid peer certificate: BadSignature" }))
+END bad-client
+BEGIN quinn 2 0 withdrawn
+tls Client 1432
+pad Client 849
+udp C 1200 436 forward
+udp C 1200 449 forward
+tls Server 1178
+tls Server 7655
+udp S 1200 13337 forward
+udp S 1200 13364 forward
+udp S 1200 13372 forward
+udp S 1200 13378 forward
+udp S 1200 13385 forward
+udp S 1200 13392 forward
+amplification-blocked
+amplification-blocked
+pad Client 1104
+udp C 1200 25660 forward
+udp S 1200 40130 forward
+udp S 999 40609 forward
+tls Client 5626
+client-ready 58838
+udp C 1200 58913 forward
+udp C 1200 58961 forward
+udp C 1200 58989 forward
+udp C 1200 59014 forward
+udp C 1066 59035 forward
+udp C 138 59055 forward
+udp S 161 71461 forward
+udp S 161 71499 forward
+udp S 161 71506 forward
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=0
+rejected client client-ready=true Some(TransportError(Error { code: Code::crypto(30), frame: None, reason: "invalid peer certificate: UnknownIssuer" }))
+END withdrawn
+BEGIN quinn 2 0 revoked
+tls Client 1435
+pad Client 846
+udp C 1200 376 forward
+udp C 1200 495 forward
+tls Server 1178
+tls Server 7653
+amplification-blocked
+amplification-blocked
+udp S 1200 14050 forward
+udp S 1200 14062 forward
+udp S 1200 14070 forward
+udp S 1200 14077 forward
+udp S 1200 14084 forward
+udp S 1200 14092 forward
+pad Client 1105
+udp C 1200 27379 forward
+udp S 1200 40227 forward
+udp S 997 40255 forward
+tls Client 5626
+udp C 1200 53701 forward
+udp C 1200 53716 forward
+udp C 1200 53724 forward
+udp C 1200 53731 forward
+udp C 1066 53737 forward
+udp C 138 53743 forward
+client-ready 55127
+udp S 47 66070 forward
+pad Server 1
+accepted 66414
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+udp S 30 66458 forward
+fresh mutual proof token=false
+udp C 35 66686 forward
+udp C 31 78391 forward
+udp S 31 78463 forward
+udp C 54 78485 forward
+udp S 32 79143 forward
+model status=401 spent=false
+udp S 41 90097 forward
+udp C 35 102908 forward
+revoked connection closed
+END revoked
+BEGIN noq 2 0 pin
+tls Client 1441
+pad Client 840
+udp C 1200 1020 forward
+udp C 1200 1090 forward
+tls Server 1178
+tls Server 7651
+amplification-blocked
+udp S 1200 18862 forward
+amplification-blocked
+udp S 1200 18919 forward
+udp S 1200 18960 forward
+udp S 1200 18971 forward
+amplification-blocked
+amplification-blocked
+udp S 1200 18979 forward
+udp S 1200 19062 forward
+pad Client 1105
+udp C 1200 31973 forward
+udp S 1200 44444 forward
+udp S 995 44516 forward
+udp C 91 57530 forward
+handshake-end
+proofs client-signs=0 server-verified=0 client-checked=0 client-proof-checks=0
+rejected before client leaf Some(TransportError(Error { code: Code::crypto(30), frame: None, reason: "invalid peer certificate: UnknownIssuer", crypto: Some(InvalidCertificate(UnknownIssuer)) }))
+END pin
+BEGIN noq 2 0 bad-server
+tls Client 1442
+pad Client 839
+udp C 1200 691 forward
+udp C 1200 723 forward
+tls Server 1178
+tls Server 7660
+amplification-blocked
+amplification-blocked
+amplification-blocked
+amplification-blocked
+udp S 1200 13875 forward
+udp S 1200 13935 forward
+udp S 1200 13957 forward
+udp S 1200 13980 forward
+udp S 1200 14002 forward
+udp S 1200 14024 forward
+pad Client 1105
+udp C 1200 25686 forward
+udp S 1200 38387 forward
+udp S 1004 38414 forward
+udp C 91 58810 forward
+handshake-end
+proofs client-signs=0 server-verified=0 client-checked=0 client-proof-checks=0
+rejected before client leaf Some(TransportError(Error { code: Code::crypto(33), frame: None, reason: "invalid peer certificate: BadSignature", crypto: Some(InvalidCertificate(BadSignature)) }))
+END bad-server
+BEGIN noq 2 0 bad-client
+tls Client 1434
+pad Client 847
+udp C 1200 9569 forward
+udp C 1200 9594 forward
+tls Server 1178
+tls Server 7652
+amplification-blocked
+amplification-blocked
+amplification-blocked
+amplification-blocked
+udp S 1200 32274 forward
+udp S 1200 32316 forward
+udp S 1200 32325 forward
+udp S 1200 32335 forward
+udp S 1200 32343 forward
+udp S 1200 32353 forward
+pad Client 1105
+udp C 1200 49946 forward
+udp S 1200 68262 forward
+udp S 996 68292 forward
+tls Client 5693
+udp C 1200 80595 forward
+udp C 1200 80606 forward
+udp C 1200 80613 forward
+client-ready 82804
+udp C 1200 90882 forward
+udp C 1133 90922 forward
+udp S 47 93833 forward
+udp S 47 93855 forward
+udp S 47 93862 forward
+udp C 138 103062 forward
+udp S 47 105014 forward
+udp S 159 105044 forward
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+rejected client client-ready=true Some(TransportError(Error { code: Code::crypto(33), frame: None, reason: "invalid peer certificate: BadSignature", crypto: Some(InvalidCertificate(BadSignature)) }))
+END bad-client
+BEGIN noq 2 0 withdrawn
+tls Client 1436
+pad Client 845
+udp C 1200 4391 forward
+udp C 1200 4437 forward
+tls Server 1178
+tls Server 7648
+amplification-blocked
+amplification-blocked
+amplification-blocked
+amplification-blocked
+udp S 1200 24017 forward
+udp S 1200 24028 forward
+udp S 1200 24035 forward
+udp S 1200 24043 forward
+udp S 1200 24049 forward
+udp S 1200 24056 forward
+pad Client 1105
+udp C 1200 38665 forward
+udp S 1200 51972 forward
+udp S 992 52035 forward
+tls Client 5625
+udp C 1200 66365 forward
+udp C 1200 66376 forward
+udp C 1200 66383 forward
+client-ready 67675
+udp C 1200 75453 forward
+udp C 1175 75558 forward
+udp S 161 82287 forward
+udp S 161 82360 forward
+udp C 54 82375 forward
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=0
+rejected client client-ready=true Some(TransportError(Error { code: Code::crypto(30), frame: None, reason: "invalid peer certificate: UnknownIssuer", crypto: Some(InvalidCertificate(UnknownIssuer)) }))
+END withdrawn
+BEGIN noq 2 0 revoked
+tls Client 1442
+pad Client 839
+udp C 1200 4924 forward
+udp C 1200 7871 forward
+tls Server 1178
+tls Server 7659
+amplification-blocked
+amplification-blocked
+amplification-blocked
+amplification-blocked
+udp S 49 20979 forward
+udp S 1200 21041 forward
+udp S 1200 21062 forward
+udp S 1200 21082 forward
+udp S 1200 21101 forward
+udp S 1200 21124 forward
+udp S 1200 21144 forward
+pad Client 1105
+udp C 1200 35130 forward
+udp S 1200 47685 forward
+udp S 1003 47716 forward
+tls Client 5624
+udp C 1200 61067 forward
+udp C 1200 61083 forward
+udp C 1200 61093 forward
+udp C 1200 61102 forward
+udp C 1064 61112 forward
+client-ready 61133
+udp C 138 72029 forward
+pad Server 3
+udp S 47 73080 forward
+udp S 47 73090 forward
+udp S 47 73097 forward
+udp S 47 73103 forward
+udp S 30 73110 forward
+accepted 73150
+handshake-end
+proofs client-signs=1 server-verified=1 client-checked=1 client-proof-checks=1
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+fresh mutual proof token=false
+udp C 35 73990 forward
+pad Server 2
+udp S 30 83502 forward
+udp C 31 85007 forward
+udp S 31 85266 forward
+udp S 32 85281 forward
+model status=401 spent=false
+udp C 31 96994 forward
+udp C 54 97043 forward
+udp S 42 97078 forward
+udp S 42 97108 forward
+revoked connection closed
+udp C 35 109388 forward
+udp S 42 109474 forward
+udp S 42 109482 forward
+END revoked
+BEGIN quinn 2 0 finished
+tls Client 1441
+pad Client 840
+udp C 1200 1010 forward
+udp C 1200 1076 forward
+tls Server 1178
+tls Server 7649
+corrupted Finished
+amplification-blocked
+amplification-blocked
+udp S 1200 16484 forward
+udp S 1200 16564 forward
+udp S 1200 16587 forward
+udp S 1200 16615 forward
+udp S 1200 16638 forward
+udp S 1200 16665 forward
+pad Client 1105
+udp C 1200 29603 forward
+udp C 47 29631 forward
+udp S 1200 42116 forward
+udp S 993 42159 forward
+udp C 81 54925 forward
+handshake-end
+proofs client-signs=0 server-verified=1 client-checked=0 client-proof-checks=0
+rejected before client leaf Some(TransportError(Error { code: Code::crypto(33), frame: None, reason: "cannot decrypt peer's message" }))
+END finished
+BEGIN noq 2 0 finished
+tls Client 1429
+pad Client 852
+udp C 1200 970 forward
+udp C 1200 984 forward
+tls Server 1178
+tls Server 7653
+corrupted Finished
+amplification-blocked
+amplification-blocked
+amplification-blocked
+amplification-blocked
+udp S 1200 14840 forward
+udp S 1200 14850 forward
+udp S 1200 14856 forward
+udp S 1200 14862 forward
+udp S 1200 14868 forward
+udp S 1200 14874 forward
+pad Client 1103
+udp C 1200 29282 forward
+udp S 1200 40297 forward
+udp S 997 40342 forward
+udp C 82 53708 forward
+handshake-end
+proofs client-signs=0 server-verified=1 client-checked=0 client-proof-checks=0
+rejected before client leaf Some(TransportError(Error { code: Code::crypto(33), frame: None, reason: "cannot decrypt peer's message", crypto: Some(DecryptError) }))
+END finished
+BEGIN quinn 2 0 blocked
+tls Client 1429
+pad Client 852
+udp C 1200 683 drop
+udp C 1200 708 drop
+tcp h2 fresh proofs and response
+fallback us=35913 free=64
+pad Client 1141
+END blocked
+BEGIN noq 2 0 blocked
+tls Client 1436
+pad Client 845
+udp C 1200 429 drop
+udp C 1200 493 drop
+tcp h2 fresh proofs and response
+pad Client 1141
+udp C 1200 43347 drop
+fallback us=43374 free=64
+END blocked
+BEGIN quinn 2 0 race
+carried opening 9920ms leaves 80ms, expired denied, signer cap 5000ms
+tls Client 1440
+pad Client 841
+tls Server 1178
+tls Server 7657
+amplification-blocked
+amplification-blocked
+pad Client 1099
+tls Client 5625
+pad Server 2
+pad Server 1
+tls Client 1431
+pad Client 850
+separate=false stream-before-cancel=false stream-us=112803 saturated=64
+tcp h2 fresh proofs and response
+race peak=64 shed=2 free=64 peak-waiting=16 cancelled=15 late=1 workers=1 local=1 tcp=1 queue-us=119098
+END race
+BEGIN noq 2 0 race
+carried opening 9920ms leaves 80ms, expired denied, signer cap 5000ms
+tls Client 1436
+pad Client 845
+tls Server 1178
+tls Server 7648
+amplification-blocked
+amplification-blocked
+amplification-blocked
+amplification-blocked
+pad Client 1097
+tls Client 5625
+pad Server 3
+pad Server 2
+tls Client 1435
+pad Client 846
+pad Client 3
+pad Client 3
+separate=false stream-before-cancel=false stream-us=101687 saturated=64
+tcp h2 fresh proofs and response
+race peak=64 shed=2 free=64 peak-waiting=16 cancelled=15 late=1 workers=1 local=1 tcp=1 queue-us=107785
+END race
+BEGIN quinn 2 0 separate
+carried opening 9920ms leaves 80ms, expired denied, signer cap 5000ms
+tls Client 1441
+pad Client 840
+tls Server 1178
+tls Server 7660
+amplification-blocked
+amplification-blocked
+pad Client 1099
+tls Client 5626
+pad Server 1
+tls Client 1438
+pad Client 843
+separate=true stream-before-cancel=true stream-us=404 saturated=64
+pad Client 1141
+tcp h2 fresh proofs and response
+race peak=64 shed=2 free=64 peak-waiting=16 cancelled=15 late=1 workers=1 local=1 tcp=1 queue-us=4691
+END separate
+BEGIN noq 2 0 separate
+carried opening 9920ms leaves 80ms, expired denied, signer cap 5000ms
+tls Client 1429
+pad Client 852
+tls Server 1178
+tls Server 7647
+amplification-blocked
+amplification-blocked
+amplification-blocked
+amplification-blocked
+pad Client 1099
+tls Client 5625
+pad Server 1
+tls Client 1437
+pad Client 844
+separate=true stream-before-cancel=true stream-us=830 saturated=64
+pad Client 1141
+tcp h2 fresh proofs and response
+race peak=64 shed=2 free=64 peak-waiting=16 cancelled=15 late=1 workers=1 local=1 tcp=1 queue-us=3141
+END separate

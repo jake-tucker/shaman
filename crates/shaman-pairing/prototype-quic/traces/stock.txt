@@ -1,0 +1,26 @@
+outer config only General("a QUIC-compatible TLS13_AES_128_GCM_SHA256 is required for initial packets") General("a QUIC-compatible TLS13_AES_128_GCM_SHA256 is required for initial packets")
+rustls client Some(General("a QUIC-compatible TLS13_AES_128_GCM_SHA256 is required for initial packets")) server Some(General("a QUIC-compatible TLS13_AES_128_GCM_SHA256 is required for initial packets"))
+quinn_proto wrappers ok
+caught panic location: quinn-proto-0.11.16/src/crypto/rustls.rs:377:18:
+quinn_proto client caught called `Result::unwrap()` on an `Err` value: General("a QUIC-compatible TLS13_AES_128_GCM_SHA256 is required for initial packets")
+caught panic location: quinn-proto-0.11.16/src/crypto/rustls.rs:526:22:
+quinn_proto server caught called `Result::unwrap()` on an `Err` value: General("a QUIC-compatible TLS13_AES_128_GCM_SHA256 is required for initial packets")
+noq_proto wrappers ok
+caught panic location: noq-proto-1.7.0/src/crypto/rustls.rs:401:18:
+noq_proto client caught called `Result::unwrap()` on an `Err` value: General("a QUIC-compatible TLS13_AES_128_GCM_SHA256 is required for initial packets")
+caught panic location: noq-proto-1.7.0/src/crypto/rustls.rs:559:22:
+noq_proto server caught called `Result::unwrap()` on an `Err` value: General("a QUIC-compatible TLS13_AES_128_GCM_SHA256 is required for initial packets")
+    Updating quinn v0.11.11 -> v0.11.12
+    Updating quinn-proto v0.11.16 -> v0.11.19
+outer config only General("a QUIC-compatible TLS13_AES_128_GCM_SHA256 is required for initial packets") General("a QUIC-compatible TLS13_AES_128_GCM_SHA256 is required for initial packets")
+rustls client Some(General("a QUIC-compatible TLS13_AES_128_GCM_SHA256 is required for initial packets")) server Some(General("a QUIC-compatible TLS13_AES_128_GCM_SHA256 is required for initial packets"))
+quinn_proto wrappers ok
+caught panic location: quinn-proto-0.11.19/src/crypto/rustls.rs:377:18:
+quinn_proto client caught called `Result::unwrap()` on an `Err` value: General("a QUIC-compatible TLS13_AES_128_GCM_SHA256 is required for initial packets")
+caught panic location: quinn-proto-0.11.19/src/crypto/rustls.rs:526:22:
+quinn_proto server caught called `Result::unwrap()` on an `Err` value: General("a QUIC-compatible TLS13_AES_128_GCM_SHA256 is required for initial packets")
+noq_proto wrappers ok
+caught panic location: noq-proto-1.7.0/src/crypto/rustls.rs:401:18:
+noq_proto client caught called `Result::unwrap()` on an `Err` value: General("a QUIC-compatible TLS13_AES_128_GCM_SHA256 is required for initial packets")
+caught panic location: noq-proto-1.7.0/src/crypto/rustls.rs:559:22:
+noq_proto server caught called `Result::unwrap()` on an `Err` value: General("a QUIC-compatible TLS13_AES_128_GCM_SHA256 is required for initial packets")

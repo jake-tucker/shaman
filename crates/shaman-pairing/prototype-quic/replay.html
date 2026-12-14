@@ -1,0 +1,61 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Cold QUIC connections · Shaman prototype</title>
+<style>
+body{color:#1e3030;background:#f6f7f4;font:16px/1.5 system-ui;margin:5vh auto;max-width:850px;padding:0 4%}
+h1{font-size:clamp(24px,5vw,40px);letter-spacing:-.04em;margin:10px 0}small{color:#435859}
+b,button.active{color:#006653}button{font:inherit;color:inherit;background:white;border:1px solid #c9d4cf;border-radius:6px;padding:6px 12px;cursor:pointer}
+button:hover,button.active{background:#dcf3e8;border-color:#00856a}button:disabled{opacity:.4;cursor:default}
+nav,footer{display:flex;gap:6px;flex-wrap:wrap}section{background:white;border:1px solid #d4dfdc;border-radius:12px;padding:20px;margin:20px 0}
+.metrics{display:grid;grid-template-columns:1fr 1fr;gap:16px}strong{display:block;font:600 26px ui-monospace,monospace}
+input{width:100%;accent-color:#006653}#event{min-height:3em}#counter{margin-left:auto;align-self:center}
+</style>
+<small>SHAMAN &nbsp; / &nbsp; THROWAWAY PROTOTYPE</small>
+<h1>When can the client send its proof?</h1>
+<p>Step through a cold connection. Before address validation the server can send up to three times what it receives. Two 1,200-byte datagrams buy 7,200 bytes. Does the proof fit?</p>
+<nav id="tabs"></nav>
+<p id="guide"></p>
+<section>
+<div class="metrics" id="metrics"></div>
+<p id="event" aria-live="polite"></p>
+<input aria-label="Trace position" id="step" type="range" min="0">
+<footer><button id="back">Back</button><button id="next">Next event</button><button id="end">Show outcome</button><button id="reset">Reset</button><small id="counter"></small></footer>
+</section>
+<small>Recorded on loopback with modified rustls and fixture keys. Both stock stacks failed before sending a packet. UDP counts include losses and exclude IP headers. TLS counts show plaintext emitted once, inside those datagrams. Logs from different tasks can interleave. Closing packets may follow the last event.</small>
+<script>
+const cases=[["Cold path", "Quinn · Hybrid client and ML-DSA-87 server. Watch what happens after six response datagrams.", ["tls Client 1431", "pad Client 850", "udp C 1200 675 forward", "udp C 1200 702 forward", "tls Server 1178", "tls Server 7658", "amplification-blocked", "amplification-blocked", "udp S 1200 22012 forward", "udp S 1200 22031 forward", "udp S 1200 22047 forward", "udp S 1200 22062 forward", "udp S 1200 22071 forward", "udp S 1200 22086 forward", "pad Client 1104", "udp C 1200 34399 forward", "udp S 1200 46709 forward", "udp S 1002 46888 forward", "udp C 47 58957 forward", "tls Client 5624", "udp C 1200 61045 forward", "udp C 1200 61066 forward", "udp C 1200 61081 forward", "udp C 1200 61092 forward", "udp C 1064 61106 forward", "udp C 138 61114 forward", "client-ready 61095", "udp S 47 73748 forward", "udp S 47 74064 forward", "udp S 47 74100 forward", "udp S 47 74115 forward", "pad Server 1", "accepted 74312", "udp S 30 74349 forward", "Both proofs passed. The client had to send more bytes before the server could finish its proof."]], ["Just fits", "noq · ML-DSA-87 client and ML-DSA-65 server. Hitting the limit can still leave enough bytes for authentication.", ["tls Client 1438", "pad Client 843", "udp C 1200 782 forward", "udp C 1200 817 forward", "tls Server 1178", "tls Server 5688", "udp S 1200 16255 forward", "amplification-blocked", "udp S 1200 16307 forward", "udp S 1200 16340 forward", "udp S 1200 16357 forward", "udp S 1200 16369 forward", "udp S 1200 16383 forward", "tls Client 7448", "udp C 1200 30909 forward", "udp C 1200 30931 forward", "udp C 1200 30945 forward", "udp C 1200 30957 forward", "udp C 1200 30969 forward", "client-ready 30978", "udp C 1200 30979 forward", "udp C 769 40240 forward", "udp S 185 42727 forward", "pad Server 1", "udp S 30 54613 forward", "accepted 54891", "Both proofs passed. The server proof fit in the first six datagrams in this run."]], ["Larger hello", "Quinn · A reserved transport parameter expands the first flight to three datagrams.", ["tls Client 2547", "pad Client 874", "udp C 1200 407 forward", "udp C 1200 476 forward", "udp C 1200 508 forward", "tls Server 1178", "tls Server 7646", "udp S 1200 14362 forward", "udp S 1200 14382 forward", "udp S 1200 14390 forward", "udp S 1200 14396 forward", "udp S 1200 14402 forward", "udp S 1200 14410 forward", "udp S 1200 14417 forward", "udp S 852 14423 forward", "udp S 138 14429 forward", "tls Client 5626", "udp C 1200 28069 forward", "udp C 1200 28079 forward", "udp C 1200 28086 forward", "udp C 1200 28092 forward", "udp C 1115 28097 forward", "udp C 138 28104 forward", "client-ready 28228", "udp S 47 40683 forward", "udp S 47 40749 forward", "pad Server 1", "udp S 30 41405 forward", "accepted 41442", "Both proofs passed. The server could send 10,800 bytes before validation."]], ["Retry", "Quinn · Validate the address first. Look for a small reply and a repeated hello.", ["tls Client 1429", "pad Client 852", "udp C 1200 3975 forward", "udp C 1200 3988 forward", "udp S 108 22408 forward", "pad Client 736", "udp C 1200 37485 forward", "udp C 1200 37496 forward", "tls Server 1178", "tls Server 7670", "udp S 1200 59606 forward", "udp S 1200 59671 forward", "udp S 1200 59692 forward", "udp S 1200 59710 forward", "udp S 1200 59730 forward", "udp S 1200 59752 forward", "udp S 1200 59772 forward", "udp S 876 59789 forward", "udp S 138 59807 forward", "pad Client 1082", "pad Client 1035", "tls Client 5626", "udp C 1200 74077 forward", "udp C 1200 74088 forward", "client-ready 75883", "udp C 47 75962 forward", "udp C 47 76002 forward", "udp C 47 76029 forward", "udp C 47 76048 forward", "udp C 47 76067 forward", "udp C 1200 76089 forward", "udp C 1200 76110 forward", "udp C 1200 76129 forward", "udp C 1200 76151 forward", "udp C 1066 76170 forward", "udp C 138 76198 forward", "pad Server 3", "pad Server 2", "udp S 47 90507 forward", "udp S 47 90515 forward", "udp S 47 90521 forward", "udp S 47 90527 forward", "udp S 30 90533 forward", "udp S 30 90538 forward", "accepted 91556", "Both proofs passed. Retry cost an exchange before signing."]], ["Loss", "Quinn · Drop the third server datagram and watch the repeat traffic.", ["tls Client 1436", "udp C 1200 810 forward", "pad Client 845", "udp C 1200 2272 forward", "tls Server 1178", "tls Server 7646", "amplification-blocked", "amplification-blocked", "udp S 1200 29401 forward", "udp S 1200 29425 forward", "udp S 1200 29433 drop", "udp S 1200 29440 forward", "udp S 1200 29448 forward", "udp S 1200 29455 forward", "pad Client 1103", "udp C 1200 44659 forward", "udp S 1200 58988 forward", "udp S 1200 59012 forward", "udp S 990 59112 forward", "tls Client 5625", "udp C 1200 77895 forward", "udp C 1200 77923 forward", "udp C 1200 77950 forward", "udp C 1200 77970 forward", "udp C 1067 77988 forward", "udp C 138 79615 forward", "client-ready 79025", "pad Server 3", "pad Server 2", "udp S 47 90818 forward", "udp S 47 90827 forward", "udp S 47 90834 forward", "udp S 47 90840 forward", "udp S 30 90846 forward", "udp S 30 90852 forward", "accepted 92150", "Both proofs passed despite a lost datagram."]], ["Bad Finished", "Quinn · The server signature is valid but the last handshake message is corrupted.", ["tls Client 1441", "pad Client 840", "udp C 1200 1010 forward", "udp C 1200 1076 forward", "tls Server 1178", "tls Server 7649", "corrupted Finished", "amplification-blocked", "amplification-blocked", "udp S 1200 16484 forward", "udp S 1200 16564 forward", "udp S 1200 16587 forward", "udp S 1200 16615 forward", "udp S 1200 16638 forward", "udp S 1200 16665 forward", "pad Client 1105", "udp C 1200 29603 forward", "udp C 47 29631 forward", "udp S 1200 42116 forward", "udp S 993 42159 forward", "udp C 81 54925 forward", "Rejected. The client sent no leaf and performed no signature."]], ["Bad client proof", "Quinn · Watch which side reports ready before the server verifies the client.", ["tls Client 1431", "pad Client 850", "udp C 1200 1126 forward", "udp C 1200 1138 forward", "tls Server 1178", "tls Server 7655", "amplification-blocked", "amplification-blocked", "udp S 1200 18681 forward", "udp S 1200 18692 forward", "udp S 1200 18698 forward", "udp S 1200 18706 forward", "udp S 1200 18714 forward", "udp S 1200 18721 forward", "pad Client 1105", "udp C 1200 31832 forward", "udp S 1200 44240 forward", "udp S 999 44313 forward", "tls Client 5694", "client-ready 60293", "udp C 1200 60318 forward", "udp C 1200 60380 forward", "udp C 1200 60403 forward", "udp C 1200 60425 forward", "udp C 1134 60444 forward", "udp C 138 60465 forward", "udp S 47 73522 forward", "udp S 47 73564 forward", "udp S 47 73579 forward", "udp S 47 73588 forward", "Rejected by the server after client readiness. No pairing response succeeded."]], ["Blocked UDP", "Quinn · Drop every UDP datagram. Start TCP after an illustrative 30 ms.", ["tls Client 1429", "pad Client 852", "udp C 1200 683 drop", "udp C 1200 708 drop", "pad Client 1141", "The TCP connection proved both identities and returned a byte with h2 negotiated."]]];
+function describe(text){
+ const [kind,side,n,t,action]=text.split(" ");
+ if(kind==="udp")return (side==="C"?"Client → server":"Server → client")+" · "+n+" bytes at "+(t/1000).toFixed(1)+" ms"+(action==="drop"?" · dropped":"");
+ if(kind==="tls")return side+" emitted "+n+" TLS handshake bytes.";
+ if(kind==="pad")return side+" added "+n+" bytes of packet padding.";
+ if(kind==="amplification-blocked")return "Server reached the amplification limit. Check whether any proof bytes still need to be sent.";
+ if(kind==="client-ready")return "Client reported ready at "+(side/1000).toFixed(1)+" ms. Server acceptance is still unconfirmed.";
+ if(kind==="accepted")return "Server accepted the proof at "+(side/1000).toFixed(1)+" ms.";
+ return text;
+}
+function totals(lines){
+ const counts=[0,0,0,0];
+ for(const line of lines){
+  const [type,side,n]=line.split(" ");
+  if(type==="udp"||type==="tls")counts[(type==="tls"?2:0)+(side.startsWith("S")?1:0)]+=Number(n);
+ }
+ return counts
+}
+const $=id=>document.getElementById(id);
+let which=0,pos=0;
+function show(i){
+ const [name,guide,trace]=cases[which];
+ pos=Math.max(0,Math.min(i,trace.length));
+ $("guide").textContent=guide;
+ $("step").max=trace.length;$("step").value=pos;
+ $("counter").textContent=pos+" / "+trace.length;
+ $("metrics").innerHTML=totals(trace.slice(0,pos)).map((v,k)=>'<div><small>'+["Client UDP bytes","Server UDP bytes","Client TLS bytes","Server TLS bytes"][k]+'</small><strong>'+v.toLocaleString("en")+'</strong></div>').join("");
+ $("event").textContent=pos?describe(trace[pos-1]):"Start with a fresh connection. Select Next event to follow the exchange.";
+ $("back").disabled=pos===0;$("next").disabled=pos===trace.length;
+ Array.from($("tabs").children).forEach((b,k)=>b.classList.toggle("active",which===k))
+}
+cases.forEach(([title],k)=>{const b=document.createElement("button");b.textContent=title;b.onclick=()=>{which=k;show(0)};$("tabs").append(b)});
+$("back").onclick=()=>show(pos-1);$("next").onclick=()=>show(pos+1);$("reset").onclick=()=>show(0);$("end").onclick=()=>show(Infinity);$("step").oninput=e=>show(+e.target.value);show(0)
+</script>

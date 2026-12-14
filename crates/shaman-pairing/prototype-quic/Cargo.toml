@@ -1,0 +1,25 @@
+[workspace]
+
+[package]
+name = "prototype-quic"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+shaman-tls = { path = "../../shaman-tls" }
+serde_json = "1"
+shaman-protocol = { path = "../../shaman-protocol" }
+shaman-pairing = { path = "..", features = ["test-support"] }
+shaman-identity = { path = "../../shaman-identity", features = ["test-support"] }
+quinn = { version = "=0.11.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+quinn-proto = { version = "=0.11.16", default-features = false, features = ["rustls-ring"] }
+noq = { version = "=1.7.0", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+noq-proto = { version = "=1.7.0", default-features = false, features = ["rustls-ring"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["ring","std"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "io-util"] }
+tokio-rustls = {version="0.26",default-features=false,features=["ring"]}
+
+[profile.dev]
+debug = 0
+opt-level = 1
