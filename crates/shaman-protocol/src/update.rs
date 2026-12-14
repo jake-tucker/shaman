@@ -19,6 +19,12 @@ use crate::SessionTimestamp;
 /// it fresh.
 pub const UPDATE_STATUS_EVENT: &str = "update_status";
 
+/// Environment variable passed to a reopened macOS desktop app after an
+/// update so the app replaces the apply-helper-started Server (named by its
+/// `instance_id`) with one launched directly by the app bundle, keeping
+/// macOS Local Network privacy attributed to the desktop app.
+pub const RELAUNCH_REPLACE_SERVER_ENV: &str = "SHAMAN_RELAUNCH_REPLACE_SERVER";
+
 /// The release cadence a build follows: only stable for now, a nightly track
 /// left open for when nightly builds ship.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]

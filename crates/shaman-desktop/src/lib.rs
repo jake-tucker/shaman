@@ -256,13 +256,33 @@ fn start_config(
 ) -> anyhow::Result<StartConfig> {
     let executable = executable?;
     let carried = carried::carried_shaman(&executable, platform::Platform::current());
-    let client = ManagedClientConfig::for_this_user(channel.clone())?;
+    #[cfg_attr(
+        not(target_os = "macos"),
+        allow(
+            unused_mut,
+            reason = "only macOS replaces an apply-helper-started Server on relaunch"
+        )
+    )]
+    let mut client = ManagedClientConfig::for_this_user(channel.clone())?;
+    #[cfg(target_os = "macos")]
+    if let Some(instance_id) = parse_relaunch_replace_server_id(
+        std::env::var(shaman_protocol::update::RELAUNCH_REPLACE_SERVER_ENV)
+            .ok()
+            .as_deref(),
+    ) {
+        client = client.with_replace_instance_id(instance_id);
+    }
     // What an update set aside beside the app and could not remove while it ran (ADR-0100).
     shaman_managed_client::update_leftovers::sweep_beside_current_executable(client.data_dir());
     let config = StartConfig::new(client, carried);
     #[cfg(unix)]
     let config = config.with_shell_env(shell_env::ShellEnvConfig::system());
     Ok(config)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_relaunch_replace_server_id(raw: Option<&str>) -> Option<uuid::Uuid> {
+    raw.and_then(|value| uuid::Uuid::parse_str(value.trim()).ok())
 }
 
 /// Where the app's own executable is, through any link it was launched by.
@@ -385,5 +405,17 @@ mod tests {
     fn windows_takes_the_executable_as_launched() {
         let executable = PathBuf::from(r"C:\Users\someone\AppData\Local\Shaman\shaman-desktop.exe");
         assert_eq!(resolved(executable.clone()).unwrap(), executable);
+    }
+
+    #[test]
+    fn parse_relaunch_replace_server_id_accepts_uuid_and_ignores_invalid() {
+        let id = uuid::Uuid::new_v4();
+        assert_eq!(
+            parse_relaunch_replace_server_id(Some(&format!("  {id}\n"))),
+            Some(id)
+        );
+        assert_eq!(parse_relaunch_replace_server_id(Some("")), None);
+        assert_eq!(parse_relaunch_replace_server_id(Some("not-a-uuid")), None);
+        assert_eq!(parse_relaunch_replace_server_id(None), None);
     }
 }

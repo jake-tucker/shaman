@@ -171,6 +171,8 @@ write_info_plist() {
     <string>$minimum</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Shaman reaches the machines you pair with on your local network.</string>
 </dict>
 </plist>
 PLIST

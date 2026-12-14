@@ -969,6 +969,10 @@ fn packaging_script_produces_valid_macos_dmg_with_workspace_version() {
         ("CFBundleShortVersionString", version.as_str()),
         ("CFBundleVersion", version.as_str()),
         ("LSMinimumSystemVersion", minimum.as_str()),
+        (
+            "NSLocalNetworkUsageDescription",
+            "Shaman reaches the machines you pair with on your local network.",
+        ),
     ] {
         let extracted = Command::new("plutil")
             .args(["-extract", key, "raw"])

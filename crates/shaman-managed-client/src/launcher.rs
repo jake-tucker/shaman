@@ -177,7 +177,8 @@ pub(super) async fn ensure_server(
         let error = match probe_result {
             Ok(registration) => match registration.health.lifecycle {
                 LifecycleState::Ready
-                    if registration.health.build_identity != launching_build_identity =>
+                    if registration.health.build_identity != launching_build_identity
+                        || config.replace_instance_id == Some(registration.health.instance_id) =>
                 {
                     let _ = spawned.take();
                     registration_seen = true;
@@ -1335,5 +1336,116 @@ mod tests {
             .expect("StoppedDuringLaunch");
         assert_eq!(stopped.instance_id, stopped_id);
         assert_eq!(*stages.lock().unwrap(), [RestartStage::ReadingEnvironment]);
+    }
+
+    #[tokio::test]
+    async fn replace_instance_id_replaces_a_matching_same_build_server() {
+        let state = tempfile::tempdir().unwrap();
+        let fake_exe = state.path().join("fake-shaman");
+        std::fs::write(&fake_exe, b"not-a-real-binary").unwrap();
+        let same_build = build_identity::for_executable(&fake_exe).unwrap();
+
+        let target_instance = uuid::Uuid::new_v4();
+        let identity = ServerIdentity {
+            instance_id: target_instance,
+            pid: std::process::id(),
+            protocol_version: PROTOCOL_VERSION,
+            build_identity: same_build,
+        };
+        let health = Health::new(identity.clone(), LifecycleState::Ready);
+
+        #[derive(Clone)]
+        struct MockState {
+            health: Health,
+            stopped: Arc<AtomicUsize>,
+            descriptor_path: PathBuf,
+        }
+
+        let base_config = ManagedClientConfig::new(state.path(), "replace-instance-id")
+            .unwrap()
+            .with_startup_timeout(Duration::from_millis(250))
+            .with_server_executable(&fake_exe);
+        base_config.create_private_runtime_dir().unwrap();
+
+        let stopped = Arc::new(AtomicUsize::new(0));
+        let app_state = MockState {
+            health,
+            stopped: Arc::clone(&stopped),
+            descriptor_path: base_config.descriptor_path(),
+        };
+        let app = Router::new()
+            .route(
+                "/health",
+                routing::get(|State(state): State<MockState>| async move {
+                    if state.stopped.load(Ordering::SeqCst) > 0 {
+                        return (
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            Json(serde_json::json!({})),
+                        );
+                    }
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(serde_json::to_value(&state.health).unwrap()),
+                    )
+                }),
+            )
+            .route(
+                "/v1/server/stop",
+                routing::post(|State(state): State<MockState>| async move {
+                    state.stopped.fetch_add(1, Ordering::SeqCst);
+                    let _ = std::fs::remove_file(&state.descriptor_path);
+                    axum::http::StatusCode::OK
+                }),
+            )
+            .with_state(app_state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let descriptor =
+            RuntimeDescriptor::new(format!("http://{addr}"), "test-token".to_owned(), identity);
+        crate::channel::publish_runtime_file(
+            &base_config.descriptor_path(),
+            "runtime descriptor",
+            &serde_json::to_vec(&descriptor).unwrap(),
+        )
+        .unwrap();
+
+        // A different instance ID attaches without replacing the same-build server.
+        let non_matching = base_config
+            .clone()
+            .with_replace_instance_id(uuid::Uuid::new_v4());
+        let baseline = StopBaseline::read(&non_matching);
+        let mut deadline = tokio::time::Instant::now() + non_matching.startup_timeout;
+        let attached = ensure_server(&non_matching, &mut deadline, baseline, &|_| {})
+            .await
+            .expect("non-matching replace_instance_id attaches to same-build server");
+        assert_eq!(attached.health.instance_id, target_instance);
+        assert_eq!(stopped.load(Ordering::SeqCst), 0);
+
+        // Matching replace_instance_id stops the same-build server as a replacement and launches.
+        let matching = base_config.with_replace_instance_id(target_instance);
+        let baseline = StopBaseline::read(&matching);
+        let mut deadline = tokio::time::Instant::now() + matching.startup_timeout;
+        let error = ensure_server(&matching, &mut deadline, baseline, &|_| {})
+            .await
+            .err()
+            .expect("non-executable fake binary fails at replacement launch");
+        server_task.abort();
+
+        assert_eq!(
+            stopped.load(Ordering::SeqCst),
+            1,
+            "matching replace_instance_id must stop the same-build server for replacement"
+        );
+        assert_eq!(
+            error
+                .downcast_ref::<StartupError>()
+                .map(StartupError::failure),
+            Some(StartupFailure::Unlaunchable)
+        );
     }
 }

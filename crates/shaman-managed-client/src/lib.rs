@@ -134,6 +134,9 @@ pub struct ManagedClientConfig {
     /// environment rather than this process's, as one an update hands over to
     /// does, given exactly the environment of the Server it replaces.
     clears_server_environment: bool,
+    /// When set, a ready Server whose `instance_id` matches this value is
+    /// replaced on connect even if its build identity already matches.
+    replace_instance_id: Option<uuid::Uuid>,
 }
 
 impl ManagedClientConfig {
@@ -154,6 +157,7 @@ impl ManagedClientConfig {
             attachment_fetch_timeout: ATTACHMENT_FETCH_TIMEOUT,
             election_handoff: None,
             clears_server_environment: false,
+            replace_instance_id: None,
         })
     }
 
@@ -204,6 +208,18 @@ impl ManagedClientConfig {
 
     pub fn with_server_executable(mut self, executable: impl Into<PathBuf>) -> Self {
         self.server_executable = executable.into();
+        self
+    }
+
+    /// Replaces a ready Server whose `instance_id` matches `instance_id` on
+    /// connect, even when it already runs the same build and wire version.
+    ///
+    /// On macOS, a reopened desktop app uses this after an update so the
+    /// long-lived Server is launched directly by the app bundle (inheriting its
+    /// macOS Local Network privacy attribution) instead of remaining attributed
+    /// to the detached apply helper.
+    pub fn with_replace_instance_id(mut self, instance_id: uuid::Uuid) -> Self {
+        self.replace_instance_id = Some(instance_id);
         self
     }
 

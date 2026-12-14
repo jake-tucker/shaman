@@ -500,7 +500,7 @@ impl<'a> Apply<'a> {
                 return self.recover_swap(&failure, election).await;
             }
             drop(election);
-            self.commit(&swapped);
+            self.commit(&swapped, None);
             return ApplyOutcome::Committed;
         }
 
@@ -524,12 +524,12 @@ impl<'a> Apply<'a> {
             )),
         };
         match gate {
-            Ok(()) => {
+            Ok(instance_id) => {
                 tracing::info!(
                     "Shaman {} is ready; committing the update",
                     self.handoff.target_version
                 );
-                self.commit(&swapped);
+                self.commit(&swapped, Some(instance_id));
                 ApplyOutcome::Committed
             }
             Err((reason, server)) => {
@@ -700,15 +700,15 @@ impl<'a> Apply<'a> {
         }
     }
 
-    /// Waits for the Channel's Server to be ready as the update's build, giving up at the health timeout, or at once
-    /// where `server` exited with no other Server standing in its place.
-    async fn wait_until_ready(&self, server: &mut LaunchedServer) -> Result<(), String> {
+    /// Waits for the Channel's Server to be ready as the update's build, returning its `instance_id`, or giving up at
+    /// the health timeout — or at once where `server` exited with no other Server standing in its place.
+    async fn wait_until_ready(&self, server: &mut LaunchedServer) -> Result<Uuid, String> {
         let deadline = tokio::time::Instant::now() + self.timings.health_timeout;
         loop {
             let status = server_status(&self.config).await;
             if let Ok(ServerStatus::Ready(health)) = &status {
                 if health.identity.build_identity == self.expected_identity {
-                    return Ok(());
+                    return Ok(health.instance_id);
                 }
                 tracing::info!(
                     "a server of another build stands: {}",
@@ -738,7 +738,7 @@ impl<'a> Apply<'a> {
 
     /// Commits the update: lets go of what was set aside and the database's copy, then closes the desktop app and opens
     /// it again on the new version where it was running.
-    fn commit(&mut self, swapped: &Swapped) {
+    fn commit(&mut self, swapped: &Swapped, started_instance_id: Option<Uuid>) {
         // Journalled first, so a kill while committing finishes the update rather than half undoing it. A standalone
         // apply journalled it before it came here; after a Server was started, a journal that cannot be written still
         // tells a later start to keep the new version, from `Starting`, so committing goes on.
@@ -761,7 +761,7 @@ impl<'a> Apply<'a> {
                 &self.desktop_pids,
                 waits,
                 &self.handoff.gui_env,
-                &relaunch_env(),
+                &relaunch_env(self.platform, started_instance_id),
             );
             tracing::info!("desktop app: {reopened:?}");
             // On Windows the old app's executable is let go once it has closed.
@@ -1041,18 +1041,31 @@ fn repair_dangling_link(link: &Path, bundle: &Path) {
     }
 }
 
-/// What the desktop app is opened again with besides its own environment: under the test override, the override
-/// itself, which macOS's `open` would not pass on, and the state directory its test is taken down by.
-fn relaunch_env() -> Vec<(String, String)> {
+/// What the desktop app is opened again with besides its own environment:
+/// - on macOS, when the apply helper started the new Server, its `instance_id` in
+///   [`crate::protocol::update::RELAUNCH_REPLACE_SERVER_ENV`] so the reopened app replaces that
+///   helper-spawned Server with one launched directly by the app bundle (keeping macOS Local
+///   Network privacy attributed to the app);
+/// - under the test override, the override itself, which macOS's `open` would not pass on, and
+///   the state directory its test is taken down by.
+fn relaunch_env(platform: Platform, started_instance_id: Option<Uuid>) -> Vec<(String, String)> {
+    let mut carried = Vec::new();
+    if platform == Platform::MacOs
+        && let Some(instance_id) = started_instance_id
+    {
+        carried.push((
+            crate::protocol::update::RELAUNCH_REPLACE_SERVER_ENV.to_owned(),
+            instance_id.to_string(),
+        ));
+    }
     #[cfg(shaman_updater_test_override)]
     if let Ok(path) = std::env::var(super::TEST_CONFIG_VARIABLE) {
-        let mut carried = vec![(super::TEST_CONFIG_VARIABLE.to_owned(), path)];
+        carried.push((super::TEST_CONFIG_VARIABLE.to_owned(), path));
         if let Ok(state_dir) = std::env::var("SHAMAN_STATE_DIR") {
             carried.push(("SHAMAN_STATE_DIR".to_owned(), state_dir));
         }
-        return carried;
     }
-    Vec::new()
+    carried
 }
 
 /// Leaves why the apply of `handoff` failed, having replaced nothing, for the Server to tell its Clients.
@@ -1539,6 +1552,31 @@ mod tests {
         assert_eq!(
             recorded.reason,
             "the new version was not ready; and rolling back failed"
+        );
+    }
+
+    #[test]
+    fn relaunch_env_passes_replace_server_id_only_on_macos_when_started() {
+        let id = Uuid::from_u128(42);
+        let key = crate::protocol::update::RELAUNCH_REPLACE_SERVER_ENV;
+
+        let macos = relaunch_env(Platform::MacOs, Some(id));
+        assert!(macos.iter().any(|(k, v)| k == key && v == &id.to_string()));
+
+        assert!(
+            !relaunch_env(Platform::MacOs, None)
+                .iter()
+                .any(|(k, _)| k == key)
+        );
+        assert!(
+            !relaunch_env(Platform::Linux, Some(id))
+                .iter()
+                .any(|(k, _)| k == key)
+        );
+        assert!(
+            !relaunch_env(Platform::Windows, Some(id))
+                .iter()
+                .any(|(k, _)| k == key)
         );
     }
 }
