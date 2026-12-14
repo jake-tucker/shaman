@@ -1200,7 +1200,7 @@ async fn shaman_identity_store_chooses_where_a_launched_server_keeps_its_key() {
     assert!(!refused.status.success());
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(
-        stderr.contains("the identity store is `hardware`, `system` or `file`, not \"keychain\""),
+        stderr.contains("the identity store is `system` or `file`, not \"keychain\""),
         "{stderr}"
     );
     assert!(
@@ -1247,16 +1247,13 @@ async fn shaman_identity_store_chooses_where_a_launched_server_keeps_its_key() {
     );
 }
 
-/// `SHAMAN_IDENTITY_STORE=hardware` is a store the client launching a
-/// Server accepts, and it names that store alone: a Server Serving from its
-/// start makes its key in this machine's hardware, or — with none it can use —
-/// makes none anywhere else, and its Log says why, naming the variable. Its
-/// local work goes on all the same: it answers its status and stops as ever.
+/// `SHAMAN_IDENTITY_STORE=hardware` is retired at the post-quantum cutover:
+/// `SHAMAN_IDENTITY_STORE` controls software storage (`system` or `file`)
+/// alone, while hardware selection is requested via `--identity hardware`.
 #[tokio::test]
-async fn shaman_identity_store_hardware_is_accepted_and_names_that_store_alone() {
+async fn shaman_identity_store_hardware_is_rejected() {
     let servers = DetachedServers::new();
     let channel = "identity-store-hardware-test";
-    let key = MadeKey::of(&servers, channel);
     std::fs::write(
         servers.state_dir().join("shaman.jsonc"),
         r#"{ "serving": { "enabled": true, "port": 0, "bindAddress": "127.0.0.1" } }"#,
@@ -1272,91 +1269,22 @@ async fn shaman_identity_store_hardware_is_accepted_and_names_that_store_alone()
     )
     .await;
     assert!(
-        started.status.success(),
-        "server start failed: {}",
-        String::from_utf8_lossy(&started.stderr)
+        !started.status.success(),
+        "SHAMAN_IDENTITY_STORE=hardware must be rejected"
     );
-    let logs = servers.state_dir().join(channel).join("log");
-    // Which of the two is this machine's to say: a developer's may have a TPM
-    // or a Secure Enclave this build can use.
-    let refused = "SHAMAN_IDENTITY_STORE=hardware names alone";
-    let made = "Server identity key is made and kept in the";
-    let in_hardware = timeout(PROGRESS_DEADLINE, async {
-        loop {
-            let logged = std::fs::read_dir(&logs)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
-                .collect::<String>();
-            if logged
-                .lines()
-                .any(|line| line.contains(made) && line.contains("hardware-backed: "))
-            {
-                break true;
-            }
-            if logged.contains(refused) {
-                break false;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect(
-        "the server logs that its key is in hardware, or that none could be made in the hardware \
-         SHAMAN_IDENTITY_STORE names",
-    );
-    let backing = identity_status_json(&servers, channel).await["backing"]["kind"].clone();
-    // The data directory is in the state directory, as the launcher is
-    // given it: nothing anywhere beneath it is a key, nor, with none made,
-    // a marker of one.
-    let mut kept = Vec::new();
-    let mut unread = vec![servers.state_dir().to_owned()];
-    while let Some(directory) = unread.pop() {
-        for entry in std::fs::read_dir(&directory)
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
-            let path = entry.path();
-            if path.is_dir() {
-                unread.push(path);
-            } else {
-                let name = entry.file_name();
-                if name == "server-identity.json" || name == "server-identity.pk8" {
-                    kept.push(name);
-                }
-            }
-        }
-    }
-
-    let status = run_server_cli_with_env(
-        &servers,
-        channel,
-        "status",
-        "SHAMAN_IDENTITY_STORE",
-        "hardware",
-    )
-    .await;
+    let stderr = String::from_utf8_lossy(&started.stderr);
     assert!(
-        status.status.success(),
-        "server status failed: {}",
-        String::from_utf8_lossy(&status.stderr)
+        stderr.contains("SHAMAN_IDENTITY_STORE") && stderr.contains("--identity hardware"),
+        "expected clear rejection guidance on stderr, got: {stderr}"
     );
-    let stopped = run_server_cli(&servers, channel, "stop").await;
     assert!(
-        stopped.status.success(),
-        "server stop failed: {}",
-        String::from_utf8_lossy(&stopped.stderr)
+        !servers
+            .state_dir()
+            .join(channel)
+            .join("server-identity.json")
+            .exists(),
+        "no identity marker may be created when SHAMAN_IDENTITY_STORE=hardware is rejected"
     );
-    key.let_go().expect("the key is let go of");
-    if in_hardware {
-        assert_eq!(backing, "hardware");
-        assert_eq!(kept, ["server-identity.json"], "no software keeps it");
-    } else {
-        assert_eq!(backing, "none");
-        assert!(kept.is_empty(), "no key is made anywhere else: {kept:?}");
-    }
 }
 
 /// The identity key a test's Server may make, let go of as the test ends
@@ -1483,7 +1411,7 @@ async fn server_identity_refuses_a_command_line_it_cannot_read() {
     assert!(!refused.status.success());
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(
-        stderr.contains("the identity store is `hardware`, `system` or `file`, not \"keychain\""),
+        stderr.contains("the identity store is `system` or `file`, not \"keychain\""),
         "{stderr}"
     );
 }

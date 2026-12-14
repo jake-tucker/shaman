@@ -2224,50 +2224,19 @@ async fn started(
         crate::serving::legacy_migration::inspect_server_legacy_state(config.data_dir())?,
         crate::serving::legacy_migration::ServerLegacyInspection::Legacy(_)
     ) {
-        let (migration_writer, migration_storage) = StorageWriter::spawn(repository.clone());
-        let migration_sessions = SessionStore::new_with_cache_declarations(
-            persisted_sessions,
-            migration_storage,
-            Vec::new(),
-            workspaces.clone(),
-            None,
-        );
-        let ended_remote_ids = Arc::new(std::sync::Mutex::new(Vec::<SessionId>::new()));
-        let ended_for_settler = Arc::clone(&ended_remote_ids);
-        let teardown = Arc::new(
-            crate::serving::legacy_migration::SessionStoreTrustTeardown::new(
-                migration_sessions,
-                || Ok(()),
-            )
-            .with_ended_remote_delegation_settler(move |ended| {
-                ended_for_settler
-                    .lock()
-                    .expect("ended remote delegations lock not poisoned")
-                    .extend_from_slice(ended);
-                Ok(())
-            }),
-        );
         let deleter = Arc::new(
             crate::serving::PlatformLegacyExternalKeyDeleter::for_this_machine(
                 identity_keeping.store.clone(),
             ),
         );
-        crate::serving::legacy_migration::ServerLegacyMigration::new(
-            config.data_dir().to_path_buf(),
-            teardown,
+        crate::serving::legacy_migration::retire_legacy_state_with_repository(
+            config.data_dir(),
+            &repository,
+            persisted_sessions,
+            workspaces.clone(),
             deleter,
         )
-        .run()
-        .context("retire pre-cutover legacy server identity state")?;
-        let _ = migration_writer.shutdown().await;
-        let ended_ids = std::mem::take(
-            &mut *ended_remote_ids
-                .lock()
-                .expect("ended remote delegations lock not poisoned"),
-        );
-        for ended_id in ended_ids {
-            let _ = repository.forget_remote_subagent(ended_id).await;
-        }
+        .await?;
         persisted_sessions = repository
             .load_sessions()
             .await

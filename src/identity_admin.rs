@@ -216,7 +216,7 @@ impl IdentityAdmin {
     /// keep its key, asking no Remote or Relay anything and starting no
     /// Serving. Whoever asks for it holds the channel's election lock, so no
     /// Server starts over the directory meanwhile.
-    pub(crate) fn at_rest(config: &crate::RuntimeConfig) -> Result<Self> {
+    pub(crate) async fn at_rest(config: &crate::RuntimeConfig) -> Result<Self> {
         let data_dir = config.data_dir();
         std::fs::create_dir_all(data_dir)
             .with_context(|| format!("create the data directory {data_dir:?}"))?;
@@ -227,20 +227,48 @@ impl IdentityAdmin {
             timings.identity_store_timeout,
             timings.identity_sign_timeout,
         );
-        // Automatically retire any pre-cutover legacy P-256 trust and consent
+        // Automatically retire any pre-cutover legacy P-256 trust, peer-owned
+        // subagent trees, outstanding remote delegations, and legacy consent
         // before opening offline identity or pairing stores (ADR-0117).
-        let deleter = Arc::new(
-            crate::serving::PlatformLegacyExternalKeyDeleter::for_this_machine(
-                keeping.store.clone(),
-            ),
-        );
-        crate::serving::legacy_migration::ServerLegacyMigration::new(
-            data_dir.to_path_buf(),
-            Arc::new(crate::serving::legacy_migration::OfflineTrustTeardown),
-            deleter,
-        )
-        .run()
-        .context("retire pre-cutover legacy server identity state")?;
+        if matches!(
+            crate::serving::legacy_migration::inspect_server_legacy_state(data_dir)?,
+            crate::serving::legacy_migration::ServerLegacyInspection::Legacy(_)
+        ) {
+            let deleter = Arc::new(
+                crate::serving::PlatformLegacyExternalKeyDeleter::for_this_machine(
+                    keeping.store.clone(),
+                ),
+            );
+            if data_dir.join(crate::storage::DATABASE_FILE).exists() {
+                let repository = crate::storage::StorageRepository::open(data_dir)
+                    .await
+                    .context("open Session repository for offline legacy identity retirement")?;
+                let persisted_sessions = repository
+                    .load_sessions()
+                    .await
+                    .context("load persisted Sessions for offline legacy identity retirement")?;
+                let workspaces = repository
+                    .workspaces()
+                    .await
+                    .context("load Workspaces for offline legacy identity retirement")?;
+                crate::serving::legacy_migration::retire_legacy_state_with_repository(
+                    data_dir,
+                    &repository,
+                    persisted_sessions,
+                    workspaces,
+                    deleter,
+                )
+                .await?;
+            } else {
+                crate::serving::legacy_migration::ServerLegacyMigration::new(
+                    data_dir.to_path_buf(),
+                    Arc::new(crate::serving::legacy_migration::OfflineTrustTeardown),
+                    deleter,
+                )
+                .run()
+                .context("retire pre-cutover legacy server identity state")?;
+            }
+        }
         let identity = IdentityKey::kept_in(data_dir, keeping);
         let serving = ServingController::at_rest(identity.clone(), |identity| {
             crate::pairing::Redeemer::new(
@@ -2401,5 +2429,133 @@ mod tests {
             })
         );
         assert_eq!(revoked.allow_software, None);
+    }
+
+    #[tokio::test]
+    async fn at_rest_legacy_migration_retires_peer_owned_subagents_in_shaman_db() {
+        use crate::{
+            ansi::NormalizedText,
+            protocol::{
+                AgentSelection, ExecutionDirectory, ProviderId, RemoteParent, SessionId,
+                SessionTimestamp, SpawnerForgeReach, Workspace,
+            },
+            sessions::{BrokeredLocation, PeerSpawn, SessionStore},
+            storage::{RemoteSubagentRow, StorageRepository, StorageWriter},
+        };
+
+        let state_dir = tempfile::tempdir().unwrap();
+        let data_base_dir = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let canonical_ws = crate::paths::canonical(ws.path()).unwrap();
+        let config = crate::RuntimeConfig::new(state_dir.path(), "offline-migration-db")
+            .unwrap()
+            .with_data_dir(data_base_dir.path());
+        let channel_data_dir = config.data_dir();
+        std::fs::create_dir_all(channel_data_dir).unwrap();
+
+        let old_peer_fp = "11".repeat(32);
+        let peer_subagent_id = SessionId::new();
+        let remote_subagent_id = SessionId::new();
+
+        // Populate shaman.db with both a peer-owned subagent AND an unsettled
+        // remote delegation row BEFORE offline migration.
+        let repo = StorageRepository::open(channel_data_dir).await.unwrap();
+        let (writer, storage) = StorageWriter::spawn(repo.clone());
+        let store = SessionStore::new_with_cache_declarations(
+            repo.load_sessions().await.unwrap(),
+            storage,
+            Vec::new(),
+            Default::default(),
+            None,
+        );
+        store
+            .spawn_peer_owned_subagent(
+                PeerSpawn {
+                    session_id: peer_subagent_id,
+                    remote_parent: RemoteParent {
+                        peer_fingerprint: old_peer_fp.clone(),
+                        peer_name: "laptop".to_owned(),
+                        parent_session_id: SessionId::new(),
+                        root_session_id: SessionId::new(),
+                        delegator_name: Some("delegator".to_owned()),
+                        subagent_name: Some("worker".to_owned()),
+                        ancestor_depth: 1,
+                        origin_max_depth: 4,
+                        origin_max_concurrent: 16,
+                        forge: Box::new(SpawnerForgeReach::default()),
+                    },
+                    selection: AgentSelection {
+                        provider: ProviderId::new("claude"),
+                        model: crate::protocol::ModelId::new("sonnet"),
+                        options: Default::default(),
+                    },
+                    name: "worker".to_owned(),
+                    description: "peer-owned work".to_owned(),
+                    location: BrokeredLocation {
+                        execution_directory: ExecutionDirectory {
+                            path: canonical_ws.clone(),
+                        },
+                        workspace: Workspace::directory(canonical_ws),
+                        checkout: None,
+                    },
+                    spawner_posture: None,
+                },
+                NormalizedText {
+                    content: "do peer work".to_owned(),
+                    truncated: false,
+                },
+            )
+            .unwrap();
+        writer.shutdown().await.unwrap();
+        repo.record_remote_subagent(RemoteSubagentRow {
+            session_id: remote_subagent_id,
+            parent_session_id: SessionId::new(),
+            remote_name: "studio".to_owned(),
+            fingerprint: old_peer_fp.clone(),
+            spawn_order: 1,
+            cached_meta_json: "{}".to_owned(),
+            last_seq: 1,
+            pending_delete: false,
+            pending_stop: false,
+            created_at: SessionTimestamp(1_000),
+        })
+        .await
+        .unwrap();
+        assert_eq!(repo.load_sessions().await.unwrap().readable.len(), 1);
+        assert_eq!(repo.remote_subagents().await.unwrap().len(), 1);
+
+        // Seed pre-cutover legacy P-256 identity + peers.json in the channel's data_dir.
+        let legacy_pk8 = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .unwrap()
+            .serialize_der();
+        std::fs::write(channel_data_dir.join("server-identity.pk8"), legacy_pk8).unwrap();
+        std::fs::write(
+            channel_data_dir.join("peers.json"),
+            serde_json::json!([{"id": old_peer_fp, "public_key": [1, 2, 3]}]).to_string(),
+        )
+        .unwrap();
+
+        // Offline IdentityAdmin::at_rest must retire files, peer-owned
+        // subagents, AND remote delegation records in shaman.db so nothing
+        // leaks when the Server starts later.
+        let _admin = IdentityAdmin::at_rest(&config).await.unwrap();
+        assert!(!channel_data_dir.join("server-identity.pk8").exists());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(
+                &std::fs::read(channel_data_dir.join("peers.json")).unwrap()
+            )
+            .unwrap(),
+            serde_json::json!([])
+        );
+        let remaining = repo.load_sessions().await.unwrap();
+        assert!(
+            remaining.readable.is_empty(),
+            "peer-owned subagent must be retired from shaman.db during offline migration, found {} sessions",
+            remaining.readable.len()
+        );
+        assert!(
+            repo.remote_subagents().await.unwrap().is_empty(),
+            "unsettled remote delegation rows must be forgotten from shaman.db during offline migration"
+        );
     }
 }

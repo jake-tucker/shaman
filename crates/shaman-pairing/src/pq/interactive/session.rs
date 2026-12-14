@@ -35,7 +35,7 @@ use std::{
 };
 
 use ring::rand::{SecureRandom as _, SystemRandom};
-use shaman_identity::{CanonicalIdentity, Fingerprint, IdentitySigner};
+use shaman_identity::{CanonicalIdentity, Fingerprint, IdentitySigner, SignContext};
 use shaman_protocol::{InvitePreview, Way};
 use tokio::{
     io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _},
@@ -1018,10 +1018,51 @@ impl DesktopInteractiveCoordinator {
             );
         };
         let acceptor = TlsAcceptor::from(tls.config);
-        let accepted =
-            tokio::time::timeout(self.timings.network_deadline, acceptor.accept(stream)).await;
-        self.finish_accepted_handshake(signer, relay, &tls.verifier, accepted)
-            .await
+        let sign_ctx = SignContext::inbound().with_budget(self.timings.network_deadline);
+        let accepted = tokio::time::timeout(
+            self.timings.network_deadline,
+            crate::pq::tls::pq_tls_accept_with_context(&acceptor, stream, sign_ctx),
+        )
+        .await;
+        match self.verify_accepted_handshake(signer, &relay, &tls.verifier, accepted) {
+            Ok((channel, tls_stream)) => {
+                self.handle_verified_channel(relay, channel, tls_stream)
+                    .await
+            }
+            Err(reason) => DesktopConnectionOutcome::RejectedWithoutSpending(reason),
+        }
+    }
+
+    /// Completes ONLY the TLS handshake of a pre-parsed `ClientHello`
+    /// (`tokio_rustls::StartHandshake`) that offered `shaman-interactive/1`
+    /// ALPN, rejecting unopened/disabled/wrong-relay arrivals BEFORE invoking
+    /// the server's PQ signer and wrapping the finish step in
+    /// [`crate::pq::tls::pq_tls_finish_handshake_with_context`].
+    ///
+    /// Callers with a bounded serving handshake pool should call this while
+    /// holding a handshake slot, release the slot on `Ok`, and run
+    /// [`Self::handle_verified_channel`] on a separate task so a 2-minute
+    /// interactive exchange never ties up a TLS handshake slot.
+    pub async fn complete_lazy_handshake<S>(
+        &self,
+        signer: &IdentitySigner,
+        relay: &CanonicalRelayAddress,
+        start: tokio_rustls::StartHandshake<S>,
+    ) -> Result<(InteractiveServerChannel, tokio_rustls::server::TlsStream<S>), DesktopRejectReason>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        self.check_pre_handshake_admission(relay)?;
+        let policy = self.pre_proof_policy(relay.clone());
+        let tls = interactive_server_config(signer, policy)
+            .map_err(|_| DesktopRejectReason::HandshakeFailed)?;
+        let sign_ctx = SignContext::inbound().with_budget(self.timings.network_deadline);
+        let accepted = tokio::time::timeout(
+            self.timings.network_deadline,
+            crate::pq::tls::pq_tls_finish_handshake_with_context(start, tls.config, sign_ctx),
+        )
+        .await;
+        self.verify_accepted_handshake(signer, relay, &tls.verifier, accepted)
     }
 
     /// Completes a pre-parsed TLS `ClientHello` (`tokio_rustls::StartHandshake`)
@@ -1037,32 +1078,25 @@ impl DesktopInteractiveCoordinator {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        if let Err(reason) = self.check_pre_handshake_admission(&relay) {
-            return DesktopConnectionOutcome::RejectedWithoutSpending(reason);
+        match self.complete_lazy_handshake(signer, &relay, start).await {
+            Ok((channel, tls_stream)) => {
+                self.handle_verified_channel(relay, channel, tls_stream)
+                    .await
+            }
+            Err(reason) => DesktopConnectionOutcome::RejectedWithoutSpending(reason),
         }
-        let policy = self.pre_proof_policy(relay.clone());
-        let Ok(tls) = interactive_server_config(signer, policy) else {
-            return DesktopConnectionOutcome::RejectedWithoutSpending(
-                DesktopRejectReason::HandshakeFailed,
-            );
-        };
-        let accepted =
-            tokio::time::timeout(self.timings.network_deadline, start.into_stream(tls.config))
-                .await;
-        self.finish_accepted_handshake(signer, relay, &tls.verifier, accepted)
-            .await
     }
 
-    async fn finish_accepted_handshake<S>(
+    fn verify_accepted_handshake<S>(
         &self,
         signer: &IdentitySigner,
-        relay: CanonicalRelayAddress,
+        relay: &CanonicalRelayAddress,
         verifier: &super::channel::InteractiveClientVerifier,
         accepted: Result<
             std::io::Result<tokio_rustls::server::TlsStream<S>>,
             tokio::time::error::Elapsed,
         >,
-    ) -> DesktopConnectionOutcome
+    ) -> Result<(InteractiveServerChannel, tokio_rustls::server::TlsStream<S>), DesktopRejectReason>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -1075,14 +1109,14 @@ impl DesktopInteractiveCoordinator {
                     DesktopRejectReason::FeatureDisabled
                 }
                 Some(InteractiveAuthFailure::NoLiveAttempt) => {
-                    match self.check_pre_handshake_admission(&relay) {
+                    match self.check_pre_handshake_admission(relay) {
                         Err(specific) => specific,
                         Ok(()) => DesktopRejectReason::NoLiveAttempt,
                     }
                 }
                 _ => DesktopRejectReason::HandshakeFailed,
             };
-            return DesktopConnectionOutcome::RejectedWithoutSpending(reason);
+            return Err(reason);
         };
         let channel = match InteractiveServerChannel::from_server_connection(
             tls_stream.get_ref().1,
@@ -1090,18 +1124,13 @@ impl DesktopInteractiveCoordinator {
         ) {
             Ok(channel) => channel,
             Err(InteractiveChannelError::SelfPairingNotAllowed) => {
-                return DesktopConnectionOutcome::RejectedWithoutSpending(
-                    DesktopRejectReason::SelfPairingNotAllowed,
-                );
+                return Err(DesktopRejectReason::SelfPairingNotAllowed);
             }
             Err(_) => {
-                return DesktopConnectionOutcome::RejectedWithoutSpending(
-                    DesktopRejectReason::HandshakeFailed,
-                );
+                return Err(DesktopRejectReason::HandshakeFailed);
             }
         };
-        self.handle_verified_channel(relay, channel, tls_stream)
-            .await
+        Ok((channel, tls_stream))
     }
 
     /// Runs the `D` state machine on an already-verified

@@ -434,7 +434,11 @@ impl super::identity_custody::IdentityBackend for SoftwareOnlyIdentityBackend {
             {
                 StorageReference::MacosKeychain { item }
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(windows)]
+            {
+                StorageReference::WindowsSoftwareKsp { item }
+            }
+            #[cfg(not(any(target_os = "macos", windows)))]
             {
                 StorageReference::LinuxSecretService { item }
             }
@@ -464,6 +468,7 @@ impl super::identity_custody::IdentityBackend for SoftwareOnlyIdentityBackend {
         }
         let item = match storage {
             StorageReference::MacosKeychain { item }
+            | StorageReference::WindowsSoftwareKsp { item }
             | StorageReference::LinuxSecretService { item } => item,
             _ => {
                 return Err(BackendError::Unsupported {
@@ -509,6 +514,7 @@ impl super::identity_custody::IdentityBackend for SoftwareOnlyIdentityBackend {
     ) -> Result<(), super::identity_custody::BackendError> {
         use super::identity_marker::StorageReference;
         if let StorageReference::MacosKeychain { item }
+        | StorageReference::WindowsSoftwareKsp { item }
         | StorageReference::LinuxSecretService { item } = storage
         {
             let _ = self.store.delete(item);
@@ -958,5 +964,32 @@ mod tests {
             );
             assert_lowercase_domain_terms(reason.told());
         }
+    }
+
+    #[test]
+    fn software_only_backend_creates_native_platform_storage_reference_and_reopens() {
+        use super::super::identity_custody::{BackendCreateTarget, IdentityBackend as _};
+        use crate::secret_store::FakeSecretStore;
+
+        let store = Arc::new(FakeSecretStore::default());
+        let backend = SoftwareOnlyIdentityBackend::new(store);
+        let created = backend
+            .create(BackendCreateTarget::SoftwareSystem, "test-label")
+            .expect("create software system identity");
+        assert!(
+            created.storage.is_native_platform(),
+            "created storage reference must be native on this platform: {:?}",
+            created.storage
+        );
+        let reopened = backend
+            .open(
+                shaman_identity::IdentityKind::SoftwareMlDsa87,
+                &created.storage,
+            )
+            .expect("reopen software system identity");
+        assert_eq!(reopened.fingerprint(), created.signer.fingerprint());
+        backend
+            .delete_external(&created.storage)
+            .expect("delete software system identity");
     }
 }

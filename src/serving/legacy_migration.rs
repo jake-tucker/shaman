@@ -725,10 +725,86 @@ pub(crate) struct ServerMigrationReport {
     pub(crate) external_key_deleted: bool,
 }
 
+/// Runs automatic pre-cutover legacy retirement against `data_dir` and the
+/// persisted SQLite `repository`, retiring peer-owned subagent trees and
+/// unsettled remote brokered subagent delegations alongside the trust files
+/// (ADR-0117, Spec #1130).
+pub(crate) async fn retire_legacy_state_with_repository(
+    data_dir: &Path,
+    repository: &crate::storage::StorageRepository,
+    persisted_sessions: crate::storage::RestoredSessions,
+    workspaces: std::collections::HashMap<
+        crate::protocol::WorkspaceId,
+        crate::storage::StoredWorkspace,
+    >,
+    deleter: Arc<dyn LegacyExternalKeyDeleter>,
+) -> Result<ServerMigrationOutcome> {
+    let remote_rows = repository
+        .remote_subagents()
+        .await
+        .context("load recorded remote brokered subagents for legacy identity retirement")?;
+    let (migration_writer, migration_storage) =
+        crate::storage::StorageWriter::spawn(repository.clone());
+    let migration_sessions = SessionStore::new_with_cache_declarations(
+        persisted_sessions,
+        migration_storage,
+        Vec::new(),
+        workspaces,
+        None,
+    );
+    let taken_remote = migration_sessions.take_up_remote_subagents(remote_rows);
+    let doomed_remote_ids = Arc::new(std::sync::Mutex::new(
+        taken_remote
+            .orphans
+            .into_iter()
+            .map(|row| row.session_id)
+            .collect::<Vec<SessionId>>(),
+    ));
+    let deleted_remote_collector = Arc::clone(&doomed_remote_ids);
+    let ended_remote_collector = Arc::clone(&doomed_remote_ids);
+    let teardown = Arc::new(
+        SessionStoreTrustTeardown::new(migration_sessions, || Ok(()))
+            .with_deleted_session_settler(move |deleted| {
+                deleted_remote_collector
+                    .lock()
+                    .expect("ended remote delegations lock not poisoned")
+                    .extend(
+                        deleted
+                            .remote_subagents
+                            .into_iter()
+                            .map(|row| row.session_id),
+                    );
+                Ok(())
+            })
+            .with_ended_remote_delegation_settler(move |ended| {
+                ended_remote_collector
+                    .lock()
+                    .expect("ended remote delegations lock not poisoned")
+                    .extend_from_slice(ended);
+                Ok(())
+            }),
+    );
+    let outcome = ServerLegacyMigration::new(data_dir.to_path_buf(), teardown, deleter)
+        .run()
+        .context("retire pre-cutover legacy server identity state")?;
+    let _ = migration_writer.shutdown().await;
+    if matches!(outcome, ServerMigrationOutcome::Retired(_)) {
+        let forgotten: std::collections::HashSet<SessionId> = std::mem::take(
+            &mut *doomed_remote_ids
+                .lock()
+                .expect("ended remote delegations lock not poisoned"),
+        )
+        .into_iter()
+        .collect();
+        for ended_id in forgotten {
+            let _ = repository.forget_remote_subagent(ended_id).await;
+        }
+    }
+    Ok(outcome)
+}
+
 /// Crash-resumable automatic legacy retirement coordinator for a Server's
 /// `data_dir`.
-///
-/// Staged behind internal interfaces and kept dormant until cutover (#1146).
 pub(crate) struct ServerLegacyMigration {
     data_dir: PathBuf,
     teardown: Arc<dyn ServerTrustTeardown>,

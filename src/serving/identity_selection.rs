@@ -117,7 +117,7 @@ impl Selection {
             Self::DebugBuild
             | Self::CargoRun
             | Self::Chosen {
-                store: IdentityStoreChoice::File | IdentityStoreChoice::Hardware,
+                store: IdentityStoreChoice::File,
                 ..
             } => false,
         }
@@ -1361,7 +1361,7 @@ mod tests {
     /// new key is kept in.
     #[test]
     fn the_build_selects_the_store_and_shaman_identity_store_overrides_it() {
-        use IdentityStoreChoice::{File, Hardware, System};
+        use IdentityStoreChoice::{File, System};
 
         assert_eq!(
             Selection::for_build(false, false, None).creation(),
@@ -1385,10 +1385,10 @@ mod tests {
         );
         for debug_build in [false, true] {
             for run_by_cargo in [false, true] {
-                for chosen in [Hardware, System, File] {
+                for chosen in [System, File] {
                     let selection = Selection::for_build(debug_build, run_by_cargo, Some(chosen));
                     assert_eq!(selection.creation(), Creation::Only(chosen));
-                    assert_eq!(selection.chose_software(), chosen != Hardware);
+                    assert!(selection.chose_software());
                     assert_eq!(selection.moves_file_into_store(), chosen == System);
                     assert_eq!(
                         selection.warns_of_software(),
@@ -1430,10 +1430,16 @@ mod tests {
         assert!(!Selection::DebugBuild.moves_file_into_store());
         assert!(!Selection::CargoRun.moves_file_into_store());
 
-        assert_eq!("hardware".parse::<IdentityStoreChoice>().unwrap(), Hardware);
+        assert!(
+            "hardware"
+                .parse::<IdentityStoreChoice>()
+                .unwrap_err()
+                .to_string()
+                .contains("SHAMAN_IDENTITY_STORE=hardware")
+        );
         assert_eq!("system".parse::<IdentityStoreChoice>().unwrap(), System);
         assert_eq!("file".parse::<IdentityStoreChoice>().unwrap(), File);
-        for chosen in [Hardware, System, File] {
+        for chosen in [System, File] {
             assert_eq!(
                 chosen.to_string().parse::<IdentityStoreChoice>().unwrap(),
                 chosen
@@ -1442,7 +1448,7 @@ mod tests {
         let error = "keychain".parse::<IdentityStoreChoice>().unwrap_err();
         assert_eq!(
             error.to_string(),
-            "the identity store is `hardware`, `system` or `file`, not \"keychain\""
+            "the identity store is `system` or `file`, not \"keychain\""
         );
     }
 

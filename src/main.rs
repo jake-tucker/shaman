@@ -121,9 +121,9 @@ struct ServerArguments {
     /// stop recorded since ends this server once it is elected.
     #[arg(long, hide = true)]
     last_stop: Option<LastStop>,
-    /// The store a new identity key is kept in whatever the build, as
-    /// the launcher read `SHAMAN_IDENTITY_STORE`: `hardware`, `system` or
-    /// `file`.
+    /// The software store a software-only identity key is kept in, as the
+    /// launcher read `SHAMAN_IDENTITY_STORE`: `system` or `file`. Controls
+    /// software storage alone and never bypasses hardware/hybrid selection.
     #[arg(long, hide = true)]
     identity_store: Option<IdentityStoreChoice>,
     /// How long this server waits for the channel's election lock to come

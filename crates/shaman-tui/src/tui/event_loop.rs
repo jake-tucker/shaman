@@ -912,9 +912,6 @@ impl RunLoop {
                     dismissal,
                 )));
             }
-            Transition::PrepareFirstUseIdentity(_) | Transition::RetryFirstUseIdentityProbe => {
-                // Staged for post-cutover first-use identity probe/create routes (#1146).
-            }
             own => asks.push(Ask::Own(TuiRequest::Transition(own))),
         }
     }

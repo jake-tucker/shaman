@@ -3797,10 +3797,20 @@ impl PairingAcceptor {
                                         .clone();
                                     if let (Some(coordinator), Ok(relay_addr)) =
                                         (coordinator, CanonicalRelayAddress::parse(&**way))
+                                        && let Ok((channel, tls_stream)) = coordinator
+                                            .complete_lazy_handshake(&signer, &relay_addr, start)
+                                            .await
                                     {
-                                        let _ = coordinator
-                                            .accept_lazy_handshake(&signer, relay_addr, start)
-                                            .await;
+                                        // Release the bounded serving handshake slot immediately
+                                        // once TLS establishes; the 2-minute interactive exchange
+                                        // runs on its own task.
+                                        tokio::spawn(async move {
+                                            let _ = coordinator
+                                                .handle_verified_channel(
+                                                    relay_addr, channel, tls_stream,
+                                                )
+                                                .await;
+                                        });
                                     }
                                     return None;
                                 }
@@ -6226,7 +6236,7 @@ mod tests {
                 IdentityKeeping {
                     store: Arc::new(crate::secret_store::FakeSecretStore::default()),
                     backend: hardware.clone(),
-                    selection: Selection::chosen(crate::runtime::IdentityStoreChoice::Hardware),
+                    selection: Selection::ReleaseBuild,
                     strategy: None,
                     channel: "test".to_owned(),
                 },

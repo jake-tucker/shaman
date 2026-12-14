@@ -362,7 +362,7 @@ impl Reached {
             );
         }
         Ok(Self::AtRest {
-            admin: IdentityAdmin::at_rest(runtime)?,
+            admin: IdentityAdmin::at_rest(runtime).await?,
             _lock: lock,
         })
     }

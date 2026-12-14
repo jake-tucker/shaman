@@ -1376,11 +1376,11 @@ fn redemption_in_flight() -> (Application, ConnectRequest) {
 }
 
 #[test]
-fn an_invite_copied_across_wrapped_rows_is_inspected_whole() {
+fn pasted_invite_trims_surrounding_whitespace_and_preserves_interior_whitespace() {
     let mut application = invite_entry();
     application
         .handle_terminal_event(InputEvent::Paste(
-            "  shaman-v1-exa\nmple\r\n  wrap\tped \n".to_owned(),
+            "  shaman-v2-EXAMPLE\nWRAPPED \n".to_owned(),
         ))
         .unwrap();
 
@@ -1389,7 +1389,7 @@ fn an_invite_copied_across_wrapped_rows_is_inspected_whole() {
     else {
         panic!("Enter inspects the invite pasted");
     };
-    assert_eq!(invite, "shaman-v1-examplewrapped");
+    assert_eq!(invite, "shaman-v2-EXAMPLE\nWRAPPED");
 }
 
 #[test]

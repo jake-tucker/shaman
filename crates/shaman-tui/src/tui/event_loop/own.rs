@@ -542,6 +542,22 @@ impl TuiClient {
                     let _ = answers.send(ApplicationEvent::IdentityActed { request, result });
                 });
             }
+            ApplicationTransition::PrepareFirstUseIdentity(target) => {
+                let commands = managed.administration();
+                let answers = Answers::to(context, TuiAnswer::Identity);
+                tokio::spawn(async move {
+                    let event = prepare_first_use_identity(&commands, target).await;
+                    let _ = answers.send(event);
+                });
+            }
+            ApplicationTransition::RetryFirstUseIdentityProbe => {
+                let commands = managed.administration();
+                let answers = Answers::to(context, TuiAnswer::Identity);
+                tokio::spawn(async move {
+                    let result = probe_first_use_identity(&commands).await;
+                    let _ = answers.send(ApplicationEvent::IdentityFirstUseProbed(result));
+                });
+            }
             ApplicationTransition::RemoveRelay { request, address } => {
                 spawn_relay_removal(managed.administration(), request, address, relays());
             }
@@ -865,6 +881,175 @@ fn identity_refusal_said(error: &anyhow::Error) -> String {
         Some(problem) => format!("{} {}", problem.cause, problem.remediation),
         None => session_error(error)
             .map_or_else(|| format!("{error:#}"), |refusal| refusal.message.clone()),
+    }
+}
+
+fn identity_failure_parts(error: &anyhow::Error) -> (String, String) {
+    match identity_problem(error) {
+        Some(problem) => (problem.cause, problem.remediation),
+        None => (
+            session_error(error)
+                .map_or_else(|| format!("{error:#}"), |refusal| refusal.message.clone()),
+            String::new(),
+        ),
+    }
+}
+
+fn first_use_prepared_notice(
+    target: crate::tui::identity_step::FirstUseTarget,
+    backing: &crate::protocol::IdentityBacking,
+) -> String {
+    let store = match backing {
+        crate::protocol::IdentityBacking::Hardware { backend, .. } => format!("the {backend}"),
+        crate::protocol::IdentityBacking::Software {
+            tier: crate::protocol::SoftwareFallbackTier::System,
+            ..
+        } => "the platform credential store".to_owned(),
+        crate::protocol::IdentityBacking::Software {
+            tier: crate::protocol::SoftwareFallbackTier::File,
+            ..
+        } => "an owner-only file".to_owned(),
+        crate::protocol::IdentityBacking::Software {
+            tier: crate::protocol::SoftwareFallbackTier::Unknown,
+            ..
+        } => "software".to_owned(),
+        crate::protocol::IdentityBacking::None => match target {
+            crate::tui::identity_step::FirstUseTarget::Software(
+                crate::protocol::SoftwareFallbackTier::System,
+            ) => "the platform credential store".to_owned(),
+            crate::tui::identity_step::FirstUseTarget::Software(
+                crate::protocol::SoftwareFallbackTier::File,
+            ) => "an owner-only file".to_owned(),
+            crate::tui::identity_step::FirstUseTarget::Software(
+                crate::protocol::SoftwareFallbackTier::Unknown,
+            ) => "software".to_owned(),
+            crate::tui::identity_step::FirstUseTarget::HardwareMlDsa87
+            | crate::tui::identity_step::FirstUseTarget::HardwareMlDsa65
+            | crate::tui::identity_step::FirstUseTarget::Hybrid => "hardware".to_owned(),
+        },
+    };
+    format!("Identity kept in {store} ({})", target.algorithm_label())
+}
+
+async fn prepare_first_use_identity(
+    commands: &Administration,
+    target: crate::tui::identity_step::FirstUseTarget,
+) -> ApplicationEvent {
+    let prepared = match target {
+        crate::tui::identity_step::FirstUseTarget::Software(tier) => commands
+            .allow_identity_software(tier)
+            .await
+            .map(|status| first_use_prepared_notice(target, &status.backing)),
+        crate::tui::identity_step::FirstUseTarget::HardwareMlDsa87
+        | crate::tui::identity_step::FirstUseTarget::HardwareMlDsa65
+        | crate::tui::identity_step::FirstUseTarget::Hybrid => {
+            match commands.identity_status(false).await {
+                Ok(status) if !matches!(status.backing, crate::protocol::IdentityBacking::None) => {
+                    Ok(first_use_prepared_notice(target, &status.backing))
+                }
+                Ok(_) => commands
+                    .rotate_identity()
+                    .await
+                    .map(|rotated| first_use_prepared_notice(target, &rotated.status.backing)),
+                Err(error) => Err(error),
+            }
+        }
+    };
+    match prepared {
+        Ok(notice) => ApplicationEvent::IdentityFirstUsePrepared {
+            notice: Some(notice),
+        },
+        Err(error) => {
+            let (cause, remediation) = identity_failure_parts(&error);
+            ApplicationEvent::IdentityFirstUseFailed { cause, remediation }
+        }
+    }
+}
+
+async fn probe_first_use_identity(
+    commands: &Administration,
+) -> crate::tui::identity_step::FirstUseProbeResult {
+    use crate::{
+        protocol::{HardwareProbeOutcome, SoftwareFallbackTier},
+        tui::identity_step::{FirstUseProbeResult, FirstUseTarget},
+    };
+
+    let status = match commands.identity_status(true).await {
+        Ok(status) => status,
+        Err(error) => {
+            let (cause, remediation) = identity_failure_parts(&error);
+            return FirstUseProbeResult::Blocked {
+                cause,
+                remediation: if remediation.is_empty() {
+                    "Press r to check again.".to_owned()
+                } else {
+                    remediation
+                },
+                folded_summary: "Could not reach the server to check identity storage".to_owned(),
+            };
+        }
+    };
+
+    let Some(probe) = status.hardware_probe else {
+        let tier = status
+            .strongest_software_tier
+            .unwrap_or(SoftwareFallbackTier::File);
+        return FirstUseProbeResult::SoftwareOnly {
+            software: software_option_for(tier),
+            unavailable_summary: None,
+            folded_summary: "Checked software identity storage".to_owned(),
+        };
+    };
+
+    match probe.outcome {
+        HardwareProbeOutcome::Available => FirstUseProbeResult::HardwareReady {
+            target: FirstUseTarget::HardwareMlDsa87,
+            storage_label: format!("the {}", probe.backend),
+            folded_summary: format!("Checked {}", probe.backend),
+        },
+        HardwareProbeOutcome::Unavailable => {
+            let tier = status
+                .strongest_software_tier
+                .unwrap_or(SoftwareFallbackTier::File);
+            FirstUseProbeResult::SoftwareOnly {
+                software: software_option_for(tier),
+                unavailable_summary: probe.cause,
+                folded_summary: format!("{} unavailable; software fallback ready", probe.backend),
+            }
+        }
+        HardwareProbeOutcome::FixableBlock | HardwareProbeOutcome::Transient => {
+            FirstUseProbeResult::Blocked {
+                cause: probe
+                    .cause
+                    .unwrap_or_else(|| format!("{} is not ready yet", probe.backend)),
+                remediation: probe
+                    .remediation
+                    .unwrap_or_else(|| "Resolve the block and press r to check again.".to_owned()),
+                folded_summary: format!("{} blocked", probe.backend),
+            }
+        }
+    }
+}
+
+fn software_option_for(
+    tier: crate::protocol::SoftwareFallbackTier,
+) -> crate::tui::identity_step::SoftwareOption {
+    use crate::{protocol::SoftwareFallbackTier, tui::identity_step::SoftwareOption};
+    match tier {
+        SoftwareFallbackTier::System => SoftwareOption {
+            tier,
+            title: "In the platform credential store alone".to_owned(),
+            risk: "The key is kept out of backups, but it is loaded into memory and can be read \
+                   by same-user processes."
+                .to_owned(),
+        },
+        SoftwareFallbackTier::File | SoftwareFallbackTier::Unknown => SoftwareOption {
+            tier,
+            title: "In an owner-only file alone".to_owned(),
+            risk: "The plaintext key sits in this machine's data directory and can travel with \
+                   backups, synced directories, and copies."
+                .to_owned(),
+        },
     }
 }
 
