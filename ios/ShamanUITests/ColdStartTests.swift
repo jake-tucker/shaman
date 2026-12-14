@@ -255,7 +255,7 @@ final class ColdStartTests: XCTestCase {
     // Launched again holding no Remote, it pairs with the same Server.
     app = XCUIApplication()
     app.launchArguments = ["--fake", "fresh"]
-    app.launchEnvironment["SHAMAN_INVITE"] = "shaman-v1-fake-workstation"
+    app.launchEnvironment["SHAMAN_INVITE"] = "shaman-v2-fake-workstation"
     app.launch()
     XCTAssertTrue(app.descendants(matching: .any)["confirm.hostname"].waitForExistence(timeout: 10))
     app.scrolled(to: app.buttons["confirm.pair"]).tap()

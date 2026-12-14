@@ -3,7 +3,7 @@ import XCTest
 /// Pairing by scanning an Invite or pasting it, over the fake.
 final class PairingTests: XCTestCase {
   /// The Invite the fake reads as the workstation's.
-  private let invite = "shaman-v1-fake-workstation"
+  private let invite = "shaman-v2-fake-workstation"
 
   override func setUp() {
     continueAfterFailure = false
@@ -100,7 +100,7 @@ final class PairingTests: XCTestCase {
   @MainActor
   func testAPairingNoWayAnsweredStaysWithTryAgain() {
     let app = launched("fresh")
-    paste("shaman-v1-unanswered", in: app)
+    paste("shaman-v2-unanswered", in: app)
     XCTAssertEqual(hostname(in: app), "workstation")
     shown("confirm.pair", in: app).tap()
     let failure = app.staticTexts["confirm.failure"]
@@ -114,7 +114,7 @@ final class PairingTests: XCTestCase {
   @MainActor
   func testADeadInviteStaysWithTheServersWordsAndScanAgain() {
     let app = launched("fresh")
-    paste("shaman-v1-dead", in: app)
+    paste("shaman-v2-dead", in: app)
     XCTAssertEqual(hostname(in: app), "workstation")
     shown("confirm.pair", in: app).tap()
     let failure = app.staticTexts["confirm.failure"]
@@ -160,7 +160,7 @@ final class PairingTests: XCTestCase {
   @MainActor
   func testTheScannerPassesOverWhatIsNoInviteAndTheFirstInviteGoesToItsConfirmation() {
     let app = launched(
-      "fresh", arguments: scanning("https://example.com", invite, "shaman-v1-fake-another") + ["--scan-every", "3"])
+      "fresh", arguments: scanning("https://example.com", invite, "shaman-v2-fake-another") + ["--scan-every", "3"])
     let scan = app.buttons["pairing.scan"]
     XCTAssertTrue(scan.waitForExistence(timeout: 10))
     XCTAssertTrue(app.buttons["pairing.paste"].exists, "paste is offered beside scan")
@@ -185,7 +185,7 @@ final class PairingTests: XCTestCase {
 
   @MainActor
   func testScanAgainAfterADeadScannedInviteReturnsToTheScanner() {
-    let app = launched("fresh", arguments: scanning("shaman-v1-dead", invite))
+    let app = launched("fresh", arguments: scanning("shaman-v2-dead", invite))
     let scan = app.buttons["pairing.scan"]
     XCTAssertTrue(scan.waitForExistence(timeout: 10))
     scan.tap()
@@ -208,7 +208,7 @@ final class PairingTests: XCTestCase {
   /// then. Returned to, it scans again and takes that one.
   @MainActor
   func testABackSwipeGivenUpOverAScannedInvitePushesNoSecondConfirmation() {
-    let app = launched("fresh", arguments: scanning(invite, "shaman-v1-fake-another") + ["--scan-every", "1"])
+    let app = launched("fresh", arguments: scanning(invite, "shaman-v2-fake-another") + ["--scan-every", "1"])
     let scan = app.buttons["pairing.scan"]
     XCTAssertTrue(scan.waitForExistence(timeout: 10))
     scan.tap()

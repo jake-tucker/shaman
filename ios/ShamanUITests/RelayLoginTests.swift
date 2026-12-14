@@ -190,7 +190,7 @@ final class RelayLoginTests: XCTestCase {
 
   @MainActor
   func testARelayWayNeedingALoginIsPairedPastByADirectWay() {
-    let app = launched("fresh", invite: "shaman-v1-fake-workstation-relay")
+    let app = launched("fresh", invite: "shaman-v2-fake-workstation-relay")
     let way = element("confirm.way.3", in: app)
     XCTAssertTrue(way.waitForExistence(timeout: 10))
     XCTAssertTrue(way.label.contains("login needed"), way.label)
@@ -207,7 +207,7 @@ final class RelayLoginTests: XCTestCase {
 
   @MainActor
   func testAPairingThroughARelayAloneAsksForTheLoginAndGoesOnByItselfOnceItIsDone() {
-    let app = launched("fresh", invite: "shaman-v1-fake-workstation-relayonly")
+    let app = launched("fresh", invite: "shaman-v2-fake-workstation-relayonly")
     let way = element("confirm.way.0", in: app)
     XCTAssertTrue(way.waitForExistence(timeout: 10))
     XCTAssertTrue(way.label.contains("login needed"), way.label)

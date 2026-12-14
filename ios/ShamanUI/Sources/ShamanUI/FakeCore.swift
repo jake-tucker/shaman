@@ -120,7 +120,7 @@
     /// pair as an expired one does; one holding "unanswered" fails as one no way answered does; one holding "relay"
     /// offers `relay` after the direct ways, and pairs by them with no login; and one holding "relayonly" offers the
     /// relay alone, and pairs only once the phone is logged in there.
-    public static let invite = "shaman-v1-fake-workstation"
+    public static let invite = "shaman-v2-fake-workstation"
 
     private let device: Mutex<ThisDevice>
     private let held: Mutex<[ServerRow]>
@@ -856,11 +856,6 @@
     }
 
     public func pairingPrompt() -> String {
-      "On the server, run /serve in Shaman and press q, or run `shaman serve invite --qr`, then scan the code it "
-        + "draws or paste the invite here."
-    }
-
-    public func pairingPromptV2() -> String {
       "On the server, run /serve in Shaman and press q to show a QR code, or run `shaman serve invite` to copy the "
         + "invite, then scan the code or paste the invite here."
     }
@@ -878,17 +873,6 @@
     }
 
     public func readInvite(_ invite: String) -> InviteReading {
-      let invite = invite.trimmingCharacters(in: .whitespacesAndNewlines)
-      guard invite.hasPrefix("shaman-") else {
-        return .unreadable(message: "Invite must start with `shaman-`; was all of it copied?")
-      }
-      guard invite.hasPrefix("shaman-v1-") else {
-        return .unreadable(message: "Invite is malformed")
-      }
-      return fakeReadInvite(invite)
-    }
-
-    public func readInviteV2(_ invite: String) -> InviteReading {
       if invite.utf8.count > 32 * 1024 {
         return .unreadable(message: "Invite exceeds the 32 KiB size limit")
       }
@@ -1180,7 +1164,7 @@
         identityState: .present,
         pairAgain: scenario == .pairAgain ? pairAgain : nil,
         lingeringAuthorityWarning: scenario == .pairAgain ? lingeringWarning : nil,
-        protocolVersion: 116)
+        protocolVersion: 147)
     }
   }
 

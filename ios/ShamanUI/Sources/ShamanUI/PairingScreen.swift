@@ -488,6 +488,6 @@ final class ConfirmationModel {
   }
 
   #Preview("A malformed Invite") {
-    PairingScreen(core: FakeWindow(.fresh), invite: "shaman-v2-not-yet")
+    PairingScreen(core: FakeWindow(.fresh), invite: "shaman-v3-not-yet")
   }
 #endif

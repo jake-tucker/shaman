@@ -6,9 +6,18 @@ import ShamanCore
 public final class LiveCore: DeviceCore {
   private let client: ThinClient
 
-  public init(directory: URL, signer: any KeySigner) throws(OpenError) {
+  public init(
+    directory: URL,
+    enclave: any PhoneEnclaveBridge = ApplePhoneEnclaveBridge(),
+    store: any PhoneBlobStore = KeychainPhoneBlobStore(),
+    legacyKeychainAccount: String? = KeyItem.identity.account
+  ) throws(OpenError) {
     do {
-      client = try ThinClient.open(directory: directory.path(percentEncoded: false), signer: signer)
+      client = try ThinClient.open(
+        directory: directory.path(percentEncoded: false),
+        enclave: enclave,
+        store: store,
+        legacyKeychainAccount: legacyKeychainAccount)
     } catch let error as OpenError {
       throw error
     } catch {
@@ -80,10 +89,6 @@ public final class LiveCore: DeviceCore {
     client.pairingPrompt()
   }
 
-  public func pairingPromptV2() -> String {
-    client.pairingPromptV2()
-  }
-
   public func scanWords() -> ScanWords {
     client.scanWords()
   }
@@ -94,10 +99,6 @@ public final class LiveCore: DeviceCore {
 
   public func readInvite(_ invite: String) -> InviteReading {
     client.readInvite(invite: invite)
-  }
-
-  public func readInviteV2(_ invite: String) -> InviteReading {
-    client.readInviteV2(invite: invite)
   }
 
   public func logIn(at relay: String) -> AsyncStream<DeviceLogin> {
@@ -343,32 +344,60 @@ private func acted(_ act: () async throws -> Void) async throws(ActError) {
   }
 }
 
-/// The live core over the key `IdentityKey` found, or why there is none.
+/// The live core over this phone's post-quantum Secure Enclave identity, or why there is none.
 public enum Opening {
   case core(LiveCore)
-  /// The records could not be read or kept, or there is no key to open them under.
+  /// The records could not be read or kept, or the identity cannot be used right now without risking data loss.
   case failed(String)
-  /// The key cannot prove this phone: the chip will not take its blob, or it will not sign. Starting again under a
-  /// new key is the user's to choose.
+  /// The saved identity cannot prove this phone: the Keychain item is missing or damaged, or the chip permanently
+  /// refused it. Starting again under a new key is the user's to choose.
   case keyRefused(String)
 
-  /// The core kept in `directory`, over the key `found`.
-  public static func of(_ found: IdentityKey.Found, in directory: URL) -> Opening {
-    switch found {
-    case .ready(let signer): over(signer, in: directory)
-    case .failed(let message): .failed(message)
-    case .refused(let message): .keyRefused(message)
-    }
-  }
-
-  /// The core kept in `directory`, over the key `signer` signs with.
-  static func over(_ signer: any KeySigner, in directory: URL) -> Opening {
+  /// Opens the core kept in `directory` using `enclave` and `store`.
+  public static func open(
+    in directory: URL,
+    enclave: any PhoneEnclaveBridge = ApplePhoneEnclaveBridge(),
+    store: any PhoneBlobStore = KeychainPhoneBlobStore(),
+    legacyKeychainAccount: String? = KeyItem.identity.account
+  ) -> Opening {
     do {
-      return .core(try LiveCore(directory: directory, signer: signer))
+      return .core(
+        try LiveCore(
+          directory: directory, enclave: enclave, store: store, legacyKeychainAccount: legacyKeychainAccount))
     } catch .KeyRefused(let message) {
       return .keyRefused(message)
     } catch {
       return .failed(error.message)
+    }
+  }
+
+  /// Runs guarded explicit recovery (`prepareReplacement` + `commitReplacementWithSummary`) before reopening the core,
+  /// preserving existing relationships and device name if replacement creation fails.
+  public static func recoverAndOpen(
+    in directory: URL,
+    enclave: any PhoneEnclaveBridge = ApplePhoneEnclaveBridge(),
+    store: any PhoneBlobStore = KeychainPhoneBlobStore(),
+    legacyKeychainAccount: String? = KeyItem.identity.account
+  ) -> Opening {
+    let custody = PhoneIdentityCustody(
+      directory: directory.path(percentEncoded: false), bridge: enclave, store: store)
+    do {
+      let prepared = try custody.prepareReplacement()
+      _ = try custody.commitReplacementWithSummary(prepared: prepared)
+    } catch let error as PhoneCustodyError {
+      return .failed(custodyMessage(error))
+    } catch {
+      return .failed("This phone's new identity key could not be created: \(error.localizedDescription)")
+    }
+    return open(
+      in: directory, enclave: enclave, store: store, legacyKeychainAccount: legacyKeychainAccount)
+  }
+
+  private static func custodyMessage(_ error: PhoneCustodyError) -> String {
+    switch error {
+    case .PermanentLoss(let message), .Blocked(let message), .UnsupportedHardware(let message),
+      .UnsupportedIdentity(let message), .Persistence(let message):
+      message
     }
   }
 }

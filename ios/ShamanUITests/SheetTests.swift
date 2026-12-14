@@ -167,7 +167,7 @@ final class SheetTests: XCTestCase {
     XCTAssertTrue(app.buttons["pairing.paste"].waitForExistence(timeout: 10))
     XCTAssertEqual(app.barStandsVertically, vertical, "Back over what it pushes, in the bar")
 
-    let confirming = launched("paired", invite: "shaman-v1-fake-workstation")
+    let confirming = launched("paired", invite: "shaman-v2-fake-workstation")
     keepsTheBar(cell(holding: "confirm.hostname", in: confirming), vertical: vertical, in: confirming)
     attach("Pairing's confirmation beside its bar")
   }

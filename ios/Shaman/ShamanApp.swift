@@ -42,9 +42,9 @@ struct ShamanApp: App {
           RootScreen(core: core, appVersion: Self.version)
         #endif
       case .failed(let message): CoreFailedScreen(message: message)
-      case .keyRefused(let message, let directory, let item):
+      case .keyRefused(let message, let directory, let store, let legacyAccount):
         KeyRefusedScreen(message: message) {
-          opened = Opened.open(directory, IdentityKey.startAgain(in: item), item)
+          opened = Opened.recover(directory, store: store, legacyAccount: legacyAccount)
           opened.followed(by: follower)
         }
       #if DEBUG
@@ -156,20 +156,21 @@ struct ShamanApp: App {
 private enum Opened {
   case core(any DeviceCore)
   case failed(String)
-  /// The key cannot prove this phone, as where the Keychain gave up a blob the chip will not take: the core in
-  /// `directory` opens once the user chooses to start again under a new key, kept in `item`.
-  case keyRefused(String, directory: URL, item: KeyItem)
+  /// The saved identity cannot prove this phone: the core in `directory` opens once the user chooses to start again
+  /// under a new post-quantum key kept in `store`.
+  case keyRefused(String, directory: URL, store: KeychainPhoneBlobStore, legacyAccount: String?)
   #if DEBUG
     /// The directory a run kept its records in was removed, as `--remove-core-directory` asks.
     case removed(String)
   #endif
 
-  /// The live core, kept in its directory and proving this phone by the identity key in the Keychain. In debug builds
-  /// `--fake <scenario>` chooses the fake instead, which keeps its drafts in the directory `SHAMAN_CORE_DIRECTORY`
-  /// names where it names one, and the environment's `SHAMAN_CORE_DIRECTORY` names a directory of
-  /// its own for the live core and `SHAMAN_KEY_ITEM` a Keychain item of its own for its key, so a UI test starts
-  /// afresh; `--remove-core-directory` removes that directory, and that item where one is named, and opens nothing, so
-  /// the test leaves nothing behind. `--spoil-key` puts a blob the chip will not take in the named item first.
+  /// The live core, kept in its directory and proving this phone by its post-quantum Secure Enclave identity. In debug
+  /// builds `--fake <scenario>` chooses the fake instead, which keeps its drafts in the directory
+  /// `SHAMAN_CORE_DIRECTORY` names where it names one, and the environment's `SHAMAN_CORE_DIRECTORY` names a directory
+  /// of its own for the live core and `SHAMAN_KEY_ITEM` a Keychain account prefix of its own for its key, so a UI test
+  /// starts afresh; `--remove-core-directory` removes that directory, and that item where one is named, and opens
+  /// nothing, so the test leaves nothing behind. `--spoil-key` writes a damaged saved identity record beside a spoiled
+  /// Keychain blob first.
   static func choose() -> Self {
     #if DEBUG
       let arguments = ProcessInfo.processInfo.arguments
@@ -188,8 +189,13 @@ private enum Opened {
       let environment = ProcessInfo.processInfo.environment
       let name = environment["SHAMAN_CORE_DIRECTORY"] ?? CoreDirectory.defaultName
       let ownItem = environment["SHAMAN_KEY_ITEM"].map(KeyItem.init(account:))
+      let store = KeychainPhoneBlobStore(accountPrefix: ownItem.map { "\($0.account)-" } ?? "")
+      let legacyAccount = ownItem?.account ?? KeyItem.identity.account
       if arguments.contains("--remove-core-directory") {
         do {
+          if let dir = try? CoreDirectory.prepare(named: name) {
+            removeStoredIdentityKey(in: dir, store: store)
+          }
           try CoreDirectory.remove(named: name)
           try ownItem?.remove()
         } catch {
@@ -197,22 +203,27 @@ private enum Opened {
         }
         return .removed(name)
       }
-      if arguments.contains("--spoil-key"), let ownItem {
-        try? ownItem.remove()
-        try? ownItem.add(Data("not a key".utf8))
+      let directory: URL
+      do {
+        directory = try CoreDirectory.prepare(named: name)
+      } catch {
+        return .failed("This phone's records could not be kept: \(error.localizedDescription)")
       }
-      let item = ownItem ?? .identity
+      if arguments.contains("--spoil-key") {
+        spoilIdentity(in: directory, store: store)
+      }
     #else
       let name = CoreDirectory.defaultName
-      let item = KeyItem.identity
+      let store = KeychainPhoneBlobStore()
+      let legacyAccount: String? = KeyItem.identity.account
+      let directory: URL
+      do {
+        directory = try CoreDirectory.prepare(named: name)
+      } catch {
+        return .failed("This phone's records could not be kept: \(error.localizedDescription)")
+      }
     #endif
-    let directory: URL
-    do {
-      directory = try CoreDirectory.prepare(named: name)
-    } catch {
-      return .failed("This phone's records could not be kept: \(error.localizedDescription)")
-    }
-    return open(directory, IdentityKey.find(in: item), item)
+    return open(directory, store: store, legacyAccount: legacyAccount)
   }
 
   /// Has `follower` follow for the core, where there is one.
@@ -222,12 +233,50 @@ private enum Opened {
     }
   }
 
-  /// The live core in `directory`, over the key `found`, kept in `item`.
-  static func open(_ directory: URL, _ found: IdentityKey.Found, _ item: KeyItem) -> Self {
-    switch Opening.of(found, in: directory) {
+  /// The live core in `directory`, backed by `store`.
+  static func open(_ directory: URL, store: KeychainPhoneBlobStore, legacyAccount: String?) -> Self {
+    switch Opening.open(in: directory, store: store, legacyKeychainAccount: legacyAccount) {
     case .core(let core): .core(core)
     case .failed(let message): .failed(message)
-    case .keyRefused(let message): .keyRefused(message, directory: directory, item: item)
+    case .keyRefused(let message):
+      .keyRefused(message, directory: directory, store: store, legacyAccount: legacyAccount)
     }
   }
+
+  /// Runs guarded replacement recovery and opens the core in `directory`.
+  static func recover(_ directory: URL, store: KeychainPhoneBlobStore, legacyAccount: String?) -> Self {
+    switch Opening.recoverAndOpen(in: directory, store: store, legacyKeychainAccount: legacyAccount) {
+    case .core(let core): .core(core)
+    case .failed(let message): .failed(message)
+    case .keyRefused(let message):
+      .keyRefused(message, directory: directory, store: store, legacyAccount: legacyAccount)
+    }
+  }
+
+  #if DEBUG
+    private static func removeStoredIdentityKey(in directory: URL, store: KeychainPhoneBlobStore) {
+      let markerURL = directory.appending(path: "phone-identity.json")
+      guard let data = try? Data(contentsOf: markerURL),
+        let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        let account = object["keychain_account"] as? String
+      else { return }
+      try? store.deleteBlob(itemAccount: account)
+    }
+
+    private static func spoilIdentity(in directory: URL, store: KeychainPhoneBlobStore) {
+      let account = "spoiled-key"
+      try? store.writeBlob(itemAccount: account, envelopeBytes: Data("not a key".utf8))
+      let record: [String: Any] = [
+        "format": 1,
+        "strategy": "hardware",
+        "algorithm": "ml_dsa_87",
+        "fingerprint": String(repeating: "a", count: 64),
+        "keychain_account": account,
+        "envelope_checksum": String(repeating: "b", count: 64),
+      ]
+      if let data = try? JSONSerialization.data(withJSONObject: record) {
+        try? data.write(to: directory.appending(path: "phone-identity.json"))
+      }
+    }
+  #endif
 }

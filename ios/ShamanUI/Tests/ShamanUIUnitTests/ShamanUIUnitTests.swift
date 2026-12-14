@@ -82,52 +82,17 @@ private func scratch() throws -> URL {
   }
 }
 
-/// A key made in the simulator's Secure Enclave, as the app makes one. The package's tests run without the Keychain,
-/// which an unhosted test bundle has no entitlement to reach; `ShamanTests`, hosted in the app, covers the item itself.
-private func madeKey() throws -> EnclaveSigner {
-  try EnclaveSigner.made()
+/// Opens a `LiveCore` in `directory` using the simulator's post-quantum Secure Enclave and an in-memory blob store
+/// (the unhosted package test bundle has no Keychain entitlement).
+private func openLiveCore(
+  in directory: URL,
+  store: MemoryPhoneBlobStore = MemoryPhoneBlobStore()
+) throws -> LiveCore {
+  try LiveCore(
+    directory: directory, enclave: ApplePhoneEnclaveBridge(), store: store, legacyKeychainAccount: nil)
 }
 
-/// A Keychain held in memory, which may be told not to say whether it holds the item, or not to keep one.
-private final class MemoryStore: KeyStore {
-  let reads: OSStatus?
-  let adds: OSStatus?
-  let blob = Mutex<Data?>(nil)
-
-  init(holding blob: Data? = nil, reads: OSStatus? = nil, adds: OSStatus? = nil) {
-    self.blob.withLock { $0 = blob }
-    self.reads = reads
-    self.adds = adds
-  }
-
-  func read() throws(KeychainFailure) -> Data? {
-    if let reads { throw KeychainFailure(status: reads) }
-    return blob.withLock { $0 }
-  }
-
-  func add(_ blob: Data) throws(KeychainFailure) {
-    if let adds { throw KeychainFailure(status: adds) }
-    try self.blob.withLock { (held: inout Data?) throws(KeychainFailure) in
-      guard held == nil else { throw KeychainFailure(status: errSecDuplicateItem) }
-      held = blob
-    }
-  }
-
-  func remove() throws(KeychainFailure) {
-    blob.withLock { $0 = nil }
-  }
-}
-
-@Suite struct EnclaveSignerTests {
-  @Test func itSignsWithTheKeyOverSHA256AsDERAndNamesTheKeyAsDER() throws {
-    let signer = try madeKey()
-    let key = try P256.Signing.PublicKey(derRepresentation: signer.publicKey())
-    let message = Data("a message".utf8)
-    let signature = try P256.Signing.ECDSASignature(derRepresentation: try signer.sign(message: message))
-    #expect(key.isValidSignature(signature, for: message), "the key's, over SHA-256, in ASN.1 DER")
-    #expect(!key.isValidSignature(signature, for: Data("another".utf8)))
-  }
-
+@Suite struct KeyPolicyTests {
   /// The access control a key is made under, compared whole with others by the Security framework's own equality.
   @Test func theKeyIsMadeForSigningAloneAfterTheFirstUnlockOnThisPhone() throws {
     func control(_ accessibility: CFString, _ flags: SecAccessControlCreateFlags) throws -> SecAccessControl {
@@ -146,124 +111,64 @@ private final class MemoryStore: KeyStore {
       #expect(!CFEqual(madeUnder, other), "\(other)")
     }
   }
-
-  @Test func aKeyIsMadeAgainFromItsBlob() throws {
-    let made = try madeKey()
-    let again = EnclaveSigner(try SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: made.blob))
-    #expect(again.publicKey() == made.publicKey())
-  }
-
-  @Test func theCoreSignsThroughItAndShowsTheFingerprintAServerWould() async throws {
-    let base = try scratch()
-    defer { try? FileManager.default.removeItem(at: base) }
-    let core = try LiveCore(directory: try CoreDirectory.prepare(in: base), signer: try madeKey())
-    var heard = core.thisDevice().makeAsyncIterator()
-    let fingerprint = try #require(await heard.next()?.fingerprint)
-    #expect(fingerprint.count == 64)
-    #expect(fingerprint.allSatisfy { $0.isHexDigit })
-  }
-}
-
-/// A key that will not sign, as a chip may refuse.
-private final class RefusingSigner: KeySigner {
-  private let key: Data
-
-  init() throws {
-    key = try madeKey().publicKey()
-  }
-
-  func publicKey() -> Data { key }
-
-  func sign(message: Data) throws(SignError) -> Data {
-    throw .Refused(message: "the chip will not take the key")
-  }
 }
 
 @Suite struct OpeningTests {
-  @Test func aKeyThatWillNotSignOffersToStartAgainInTheCoresWords() throws {
+  @Test func aFreshCoreOpensWithDeferredIdentityCreation() async throws {
     let base = try scratch()
     defer { try? FileManager.default.removeItem(at: base) }
-    let opening = Opening.over(try RefusingSigner(), in: try CoreDirectory.prepare(in: base))
-    guard case .keyRefused(let message) = opening else {
-      Issue.record("a key that will not sign was not refused: \(opening)")
-      return
-    }
-    #expect(message == "This phone's identity key would not sign: the chip will not take the key")
-  }
-
-  @Test func aKeyTheChipRefusesOffersToStartAgain() throws {
-    let base = try scratch()
-    defer { try? FileManager.default.removeItem(at: base) }
-    let opening = Opening.of(.refused("refused"), in: try CoreDirectory.prepare(in: base))
-    guard case .keyRefused("refused") = opening else {
-      Issue.record("\(opening)")
-      return
-    }
-  }
-
-  @Test func aKeyThatSignsOpensTheCore() throws {
-    let base = try scratch()
-    defer { try? FileManager.default.removeItem(at: base) }
-    guard case .core = Opening.of(.ready(try madeKey()), in: try CoreDirectory.prepare(in: base)) else {
+    let directory = try CoreDirectory.prepare(in: base)
+    let store = MemoryPhoneBlobStore()
+    guard
+      case .core(let core) = Opening.open(
+        in: directory, enclave: ApplePhoneEnclaveBridge(), store: store, legacyKeychainAccount: nil)
+    else {
       Issue.record("the core did not open")
       return
     }
-  }
-}
-
-@Suite struct IdentityKeyTests {
-  @Test func aKeyIsMadeWhereTheItemIsAbsentAndReusedAfter() throws {
-    let store = MemoryStore()
-    guard case .ready(let made) = IdentityKey.find(in: store) else {
-      Issue.record("no key was made")
-      return
-    }
-    #expect(try store.read() == made.blob, "its blob is kept")
-    guard case .ready(let found) = IdentityKey.find(in: store) else {
-      Issue.record("the key was not found again")
-      return
-    }
-    #expect(found.publicKey() == made.publicKey(), "the one key, reused")
+    var heard = core.thisDevice().makeAsyncIterator()
+    let device = try #require(await heard.next())
+    #expect(device.identityState == .absent)
+    #expect(device.identityStatus == "No identity created yet")
+    #expect(device.fingerprint.isEmpty)
   }
 
-  @Test func aBlobTheChipRefusesIsSaidSoAndKeptUntilTheUserStartsAgain() throws {
-    let spoiled = Data("not a key".utf8)
-    let store = MemoryStore(holding: spoiled)
-    guard case .refused(let message) = IdentityKey.find(in: store) else {
-      Issue.record("a spoiled blob was taken")
-      return
-    }
-    #expect(message.hasPrefix("The Secure Enclave will not take this phone's identity key"), "\(message)")
-    #expect(try store.read() == spoiled, "nothing is made on the app's own motion")
+  @Test func aMissingKeychainItemOffersGuardedRecoveryWithoutDiscardingRecords() async throws {
+    let base = try scratch()
+    defer { try? FileManager.default.removeItem(at: base) }
+    let directory = try CoreDirectory.prepare(in: base)
+    let store = MemoryPhoneBlobStore()
+    let custody = PhoneIdentityCustody(
+      directory: directory.path(percentEncoded: false), bridge: ApplePhoneEnclaveBridge(), store: store)
+    let initial = try custody.loadOrCreate()
+    try Data(#"[{"name":"laptop"}]"#.utf8).write(to: directory.appending(path: "remotes.json"))
 
-    guard case .ready(let started) = IdentityKey.startAgain(in: store) else {
-      Issue.record("no key was made starting again")
+    let emptyStore = MemoryPhoneBlobStore()
+    let opening = Opening.open(
+      in: directory, enclave: ApplePhoneEnclaveBridge(), store: emptyStore, legacyKeychainAccount: nil)
+    guard case .keyRefused(let message) = opening else {
+      Issue.record("expected keyRefused when Keychain item is missing, got \(opening)")
       return
     }
-    guard case .ready(let found) = IdentityKey.find(in: store) else {
-      Issue.record("the new key was not kept")
-      return
-    }
-    #expect(found.publicKey() == started.publicKey())
-  }
+    #expect(message.contains("missing from the Keychain"))
+    #expect(
+      FileManager.default.fileExists(atPath: directory.appending(path: "remotes.json").path(percentEncoded: false)),
+      "records stay intact until explicit recovery")
 
-  @Test func aKeychainThatDoesNotSayTheItemIsAbsentCostsNoKey() {
-    let store = MemoryStore(reads: errSecInteractionNotAllowed)
-    guard case .failed(let message) = IdentityKey.find(in: store) else {
-      Issue.record("a key was made, or one found, where the Keychain said neither")
+    guard
+      case .core(let recovered) = Opening.recoverAndOpen(
+        in: directory, enclave: ApplePhoneEnclaveBridge(), store: emptyStore, legacyKeychainAccount: nil)
+    else {
+      Issue.record("guarded recovery failed")
       return
     }
-    #expect(message.hasPrefix("This phone's identity key could not be read from the Keychain"), "\(message)")
-    #expect(store.blob.withLock { $0 } == nil, "nothing is made")
-  }
-
-  @Test func aKeyTheKeychainWillNotKeepIsSaidSo() {
-    let store = MemoryStore(adds: errSecNotAvailable)
-    guard case .failed(let message) = IdentityKey.find(in: store) else {
-      Issue.record("a key the Keychain did not keep was used")
-      return
-    }
-    #expect(message.hasPrefix("This phone's new identity key could not be kept"), "\(message)")
+    var heard = recovered.thisDevice().makeAsyncIterator()
+    let device = try #require(await heard.next())
+    #expect(device.fingerprint.count == 64)
+    #expect(device.fingerprint != initial.fingerprint())
+    #expect(device.pairAgain != nil)
+    #expect(
+      !FileManager.default.fileExists(atPath: directory.appending(path: "remotes.json").path(percentEncoded: false)))
   }
 }
 
@@ -271,7 +176,7 @@ private final class RefusingSigner: KeySigner {
   @Test func aNewPhoneIsFirstOfferedAsIPhoneAndARefusalIsInTheCoresWords() async throws {
     let base = try scratch()
     defer { try? FileManager.default.removeItem(at: base) }
-    let core = try LiveCore(directory: try CoreDirectory.prepare(in: base), signer: try madeKey())
+    let core = try openLiveCore(in: try CoreDirectory.prepare(in: base))
     var heard = core.thisDevice().makeAsyncIterator()
     #expect(await heard.next()?.name == "iPhone")
 
@@ -282,22 +187,30 @@ private final class RefusingSigner: KeySigner {
     #expect(await heard.next()?.name == "Pocket")
   }
 
-  @Test func recordsOfALostKeyAreDiscardedUnderANewOneAndTheNameStays() async throws {
+  @Test func recordsOfARecoveredIdentityAreClearedUnderTheNewOneAndTheNameStays() async throws {
     let base = try scratch()
     defer { try? FileManager.default.removeItem(at: base) }
     let directory = try CoreDirectory.prepare(in: base)
-    let lost = try LiveCore(directory: directory, signer: try madeKey())
-    var heard = lost.thisDevice().makeAsyncIterator()
-    let before = try #require(await heard.next())
+    let firstStore = MemoryPhoneBlobStore()
+    let firstCustody = PhoneIdentityCustody(
+      directory: directory.path(percentEncoded: false), bridge: ApplePhoneEnclaveBridge(), store: firstStore)
+    let before = try firstCustody.loadOrCreate()
+    let lost = try openLiveCore(in: directory, store: firstStore)
     try await lost.renameDevice("Pocket")
-    _ = await heard.next()
     try Data(#"[{"name":"laptop"}]"#.utf8).write(to: directory.appending(path: "remotes.json"))
 
-    let core = try LiveCore(directory: directory, signer: try madeKey())
+    let newStore = MemoryPhoneBlobStore()
+    guard
+      case .core(let core) = Opening.recoverAndOpen(
+        in: directory, enclave: ApplePhoneEnclaveBridge(), store: newStore, legacyKeychainAccount: nil)
+    else {
+      Issue.record("expected guarded recovery to open core")
+      return
+    }
     var device = core.thisDevice().makeAsyncIterator()
     let after = try #require(await device.next())
     #expect(after.name == "Pocket")
-    #expect(after.fingerprint != before.fingerprint)
+    #expect(after.fingerprint != before.fingerprint())
     #expect(after.pairAgain != nil)
     #expect(
       !FileManager.default.fileExists(atPath: directory.appending(path: "remotes.json").path(percentEncoded: false)))
@@ -308,7 +221,7 @@ private final class RefusingSigner: KeySigner {
   @Test func aTurnsWorkAndAnActivitysDetailCrossFromTheCoreThroughTheirStreams() async throws {
     let base = try scratch()
     defer { try? FileManager.default.removeItem(at: base) }
-    let core = try LiveCore(directory: try CoreDirectory.prepare(in: base), signer: try madeKey())
+    let core = try openLiveCore(in: try CoreDirectory.prepare(in: base))
     // A Session on a Remote the phone does not hold is never read, so what is attached to it says it is gone at once.
     let session = core.window().openSession("nobody/\(UUID().uuidString.lowercased())")
     defer { session.close() }
@@ -437,7 +350,7 @@ private final class RefusingSigner: KeySigner {
   @Test func theLiveCoreSaysNothingOfItsOwnAccordAsItOpens() async throws {
     let base = try scratch()
     defer { try? FileManager.default.removeItem(at: base) }
-    let core = try LiveCore(directory: try CoreDirectory.prepare(in: base), signer: try madeKey())
+    let core = try openLiveCore(in: try CoreDirectory.prepare(in: base))
     var heard = core.window().notices().makeAsyncIterator()
     let first = await heard.next()
     #expect(first == .some(nil))
@@ -2752,9 +2665,9 @@ private final class HeldTime: BackgroundTasks {
     let base = try scratch()
     defer { try? FileManager.default.removeItem(at: base) }
     let directory = try CoreDirectory.prepare(in: base)
-    let key = try madeKey()
+    let store = MemoryPhoneBlobStore()
     do {
-      let core = try LiveCore(directory: directory, signer: key)
+      let core = try openLiveCore(in: directory, store: store)
       let (model, following) = try await screen(over: core.window())
       model.text = "half a thought"
       core.leftFront()
@@ -2765,7 +2678,7 @@ private final class HeldTime: BackgroundTasks {
       FileManager.default.fileExists(atPath: directory.appending(path: "drafts.json").path(percentEncoded: false)),
       "kept in the core's directory")
 
-    let core = try LiveCore(directory: directory, signer: key)
+    let core = try openLiveCore(in: directory, store: store)
     let (model, following) = try await screen(over: core.window())
     defer { following.cancel() }
     #expect(model.text == "half a thought")
@@ -3510,7 +3423,7 @@ private final class RecordingBrowser: LoginBrowser {
   @Test func aNameKeptReadsAsTheCoreKeptIt() async throws {
     let base = try scratch()
     defer { try? FileManager.default.removeItem(at: base) }
-    let core = try LiveCore(directory: try CoreDirectory.prepare(in: base), signer: try madeKey())
+    let core = try openLiveCore(in: try CoreDirectory.prepare(in: base))
     let model = DeviceModel(core: core.window())
     let task = Task { await model.follow() }
     defer { task.cancel() }
@@ -3645,7 +3558,7 @@ private final class RecordingBrowser: LoginBrowser {
   @Test func aRemoteTheCoreDoesNotHoldIsGoneToRenameOrRemove() async throws {
     let base = try scratch()
     defer { try? FileManager.default.removeItem(at: base) }
-    let core = try LiveCore(directory: try CoreDirectory.prepare(in: base), signer: try madeKey())
+    let core = try openLiveCore(in: try CoreDirectory.prepare(in: base))
     let gone = ActError.Gone(message: "This phone is no longer paired with that server")
     await #expect(throws: gone) { try await core.renameRemote("not-a-remote", to: "study") }
     await #expect(throws: gone) { try await core.removeRemote("not-a-remote") }
@@ -3726,7 +3639,7 @@ private final class CountedScanner {
     #expect(model.heard(.read(FakeCore.invite)) == FakeCore.invite)
     #expect(model.scanning == false)
     #expect(model.passedOver == nil)
-    #expect(model.heard(.read("shaman-v1-fake-another")) == nil, "only the first Invite is taken")
+    #expect(model.heard(.read("shaman-v2-fake-another")) == nil, "only the first Invite is taken")
   }
 
   @Test func thePassedOverNoteGoesOnceItsCodeLeavesTheFrame() {
@@ -3740,7 +3653,7 @@ private final class CountedScanner {
 
   @Test func aMalformedInviteIsTakenSoItsConfirmationSaysWhatIsWrong() {
     let model = atTop()
-    #expect(model.heard(.read("shaman-v2-from-a-newer-shaman")) == "shaman-v2-from-a-newer-shaman")
+    #expect(model.heard(.read("shaman-v3-from-a-newer-shaman")) == "shaman-v3-from-a-newer-shaman")
   }
 
   /// A back swipe begun from the confirmation and given up shows the scanner for a moment, and takes it off screen
@@ -3751,18 +3664,18 @@ private final class CountedScanner {
     model.stands(atTop: false)
     #expect(model.scanning == false)
     #expect(model.heard(.left(FakeCore.invite)) == nil)
-    #expect(model.heard(.read("shaman-v1-fake-another")) == nil)
+    #expect(model.heard(.read("shaman-v2-fake-another")) == nil)
     model.stands(atTop: false)
-    #expect(model.heard(.read("shaman-v1-fake-another")) == nil)
+    #expect(model.heard(.read("shaman-v2-fake-another")) == nil)
   }
 
   @Test func returnedToItPassesOverTheInviteItTookUntilThatCodeLeavesTheFrame() {
     let model = atTop()
-    #expect(model.heard(.read("shaman-v1-dead")) == "shaman-v1-dead")
+    #expect(model.heard(.read("shaman-v2-dead")) == "shaman-v2-dead")
     model.stands(atTop: false)
     model.stands(atTop: true)
     #expect(model.scanning)
-    #expect(model.heard(.read("shaman-v1-dead")) == nil, "the dead Invite still in front of the camera")
+    #expect(model.heard(.read("shaman-v2-dead")) == nil, "the dead Invite still in front of the camera")
     #expect(model.scanning)
     #expect(model.passedOver == nil, "an Invite is not said to be no invite")
     #expect(model.heard(.read(FakeCore.invite)) == FakeCore.invite, "another is taken")
@@ -3804,7 +3717,7 @@ private final class CountedScanner {
       "hostname": "workstation",
     ]
     let json = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
-    return "shaman-v1-" + base64URL(json)
+    return "shaman-v2-" + base64URL(json)
   }
 
   /// Read back by Core Image's detector, as Vision's needs hardware the simulator lacks.
@@ -4024,7 +3937,7 @@ private final class CountedScanner {
   @Test func whatALaunchAsksIsShownInTheFirstWindowDrawnAlone() {
     let phone = FakeCore(.paired)
     let launch = LaunchArguments(
-      invite: "shaman-v1-fake-workstation", opening: "workstation-key/1", composing: true, aside: .tree)
+      invite: "shaman-v2-fake-workstation", opening: "workstation-key/1", composing: true, aside: .tree)
     // SwiftUI may make a root and let it go before it is drawn: made first, it claims nothing.
     let neverDrawn = HeldWindow(over: phone, launch: launch)
     let first = HeldWindow(over: phone, launch: launch)
@@ -4033,7 +3946,7 @@ private final class CountedScanner {
     #expect(
       first.launched
         == LaunchArguments.Asked(
-          invite: "shaman-v1-fake-workstation", opening: "workstation-key/1", composing: true, aside: .tree))
+          invite: "shaman-v2-fake-workstation", opening: "workstation-key/1", composing: true, aside: .tree))
     #expect(first.launched.opening == "workstation-key/1", "claimed once, and kept by the window that claimed it")
     #expect(second.launched == LaunchArguments.Asked(), "a window drawn after shows nothing of it")
     #expect(neverDrawn.launched == LaunchArguments.Asked())
