@@ -5174,6 +5174,70 @@ mod tests {
         store.delete(&key_ref).unwrap();
     }
 
+    /// Physical `/dev/tpmrm0` sealed-hybrid smoke test for `LinuxIdentityBackend`
+    /// and `IdentityCustody` (ADR-0116, #1136, #1147): probes real `/dev/tpmrm0`
+    /// without Secret Service (`NoSecretStore`), seals an ML-DSA-65 seed inline
+    /// under the exact same TPM storage parent as the TPM P-256 signing key,
+    /// installs into a scratch tempdir, drops everything, reloads from disk, and
+    /// cryptographically verifies both hybrid components. Touches no persistent
+    /// TPM slots and leaves nothing behind after tempdir drop.
+    /// Run by hand on a Linux machine with `/dev/tpmrm0`:
+    /// `cargo nextest run --locked --lib --run-ignored only -E 'test(dev_tpmrm0)'`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "touches this machine's /dev/tpmrm0"]
+    fn dev_tpmrm0_hybrid_seals_reloads_and_signs() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend =
+            platform_linux_identity_backend(HardwareSigning::default(), Arc::new(NoSecretStore));
+        let custody = linux_custody(dir.path(), backend.clone());
+
+        let ProbeOutcome::Completed(report) = custody.probe(
+            &release_unattended_controls(),
+            &ProbeCancellation::new(),
+            &mut |_| {},
+        ) else {
+            panic!("dev_tpmrm0 hybrid probe cancelled");
+        };
+        assert_eq!(
+            report.capabilities.hybrid,
+            Some(CapabilityProbeResult::Available {
+                storage_label: LINUX_HYBRID_STORAGE_LABEL.to_owned(),
+            })
+        );
+
+        let prepared = custody
+            .prepare(PrepareRequest {
+                target: SelectedTarget::Hybrid,
+                grants_consent: None,
+            })
+            .expect("prepare sealed hybrid on real /dev/tpmrm0");
+        let verified = custody.verify(prepared).expect("verify hybrid challenge");
+        let installed = custody
+            .install(verified, InstallMode::FirstUse)
+            .expect("install hybrid marker");
+        let fp = installed.loaded.fingerprint();
+        let StorageReference::LinuxHybrid { parent_srk, .. } =
+            installed.loaded.marker.marker.storage
+        else {
+            panic!("expected LinuxHybrid storage reference");
+        };
+        eprintln!("real /dev/tpmrm0 hybrid sealed under parent SRK: {parent_srk:?}");
+        assert_both_hybrid_components_verified(
+            &installed.loaded.signer,
+            b"dev-tpmrm0-hybrid-before-reload",
+        );
+        drop(installed);
+        drop(custody);
+
+        let reloaded_custody = linux_custody(dir.path(), backend);
+        let reloaded = reloaded_custody
+            .load()
+            .expect("reload sealed hybrid from /dev/tpmrm0");
+        assert_eq!(reloaded.fingerprint(), fp);
+        assert_both_hybrid_components_verified(&reloaded.signer, b"dev-tpmrm0-hybrid-after-reload");
+    }
+
     /// What runs against `swtpm`, a real TPM 2.0 emulator: each test starts
     /// one of its own over a state directory of its own, which nothing
     /// outlives. They need `swtpm` on `PATH`, so CI runs them on Linux

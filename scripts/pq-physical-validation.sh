@@ -38,12 +38,17 @@ shift
 case "$cmd" in
   channel)
     prefix=${1:-pq-val}
+    if [[ ! "$prefix" =~ ^[A-Za-z0-9._-]+$ ]]; then
+      echo "Invalid channel prefix '$prefix': use only letters, digits, '.', '_' or '-'." >&2
+      exit 2
+    fi
     stamp=$(date -u +%Y%m%dT%H%M%SZ)
     channel="${prefix}-${stamp}-$$"
+    quoted_channel=$(printf '%q' "$channel")
     cat <<EOF
 # Disposable channel for installed-build post-quantum validation (#1147).
 # Run these lines in your shell before exercising an installed release binary:
-export SHAMAN_CHANNEL=${channel}
+export SHAMAN_CHANNEL=${quoted_channel}
 unset SHAMAN_IDENTITY_STORE
 
 # When finished with this disposable channel, tear it down cleanly:

@@ -527,8 +527,8 @@ mod macos {
             let mut tls =
                 pq_tls_accept_with_context(&acceptor, tcp, SignContext::inbound()).await?;
             let mut buf = [0u8; 16];
-            let n = tls.read(&mut buf).await?;
-            tls.write_all(&buf[..n]).await?;
+            tls.read_exact(&mut buf).await?;
+            tls.write_all(&buf).await?;
             tls.flush().await?;
             Ok::<(), anyhow::Error>(())
         });
