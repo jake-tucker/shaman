@@ -18,6 +18,7 @@ mod wsl;
 use std::io::Write;
 
 mod identity;
+pub(crate) use identity::ensure_cli_identity_strategy;
 pub(crate) use identity::said_identity_refusal;
 pub use identity::{
     IDENTITY_CONSENT_REQUIRED, IDENTITY_STORE_ENV, IdentityCommand, IdentityStrategyArg,
@@ -220,27 +221,39 @@ impl InviteArguments {
 
 /// Runs `command` against the Channel's Server, starting one as a Client would,
 /// answering the status to exit with.
-pub async fn relay(config: ManagedClientConfig, command: RelayCommand) -> u8 {
+pub async fn relay(mut config: ManagedClientConfig, command: RelayCommand) -> u8 {
     let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
-    if let RelayCommand::Login {
-        identity: Some(strategy),
-        ..
-    } = &command
-    {
-        let store_env = std::env::var(IDENTITY_STORE_ENV).ok();
+    let store_env = std::env::var(IDENTITY_STORE_ENV).ok();
+    let requested_identity = match &command {
+        RelayCommand::Login { identity, .. } => *identity,
+        _ => None,
+    };
+    if let Some(strategy) = requested_identity {
         if let Err(code) = enforce_identity_strategy_arg(
             config.runtime().data_dir(),
-            Some(*strategy),
+            Some(strategy),
             store_env.as_deref(),
             crate::runtime::this_build_ships(),
             &mut err,
         ) {
             return code;
         }
+        config = config.with_identity_strategy(strategy.into());
     }
     let Some(client) = reach_server(config, &mut err).await else {
         return FAILED;
     };
+    if let Some(strategy) = requested_identity
+        && let Err(code) = ensure_cli_identity_strategy(
+            &client.administration(),
+            strategy,
+            store_env.as_deref(),
+            &mut err,
+        )
+        .await
+    {
+        return code;
+    }
     let finished = match command {
         RelayCommand::List { json } => list(&client, json, &mut out, &mut err).await,
         RelayCommand::Add { address } => add(&client, &address, &mut err).await,
@@ -265,7 +278,7 @@ pub async fn serve(config: ManagedClientConfig, command: ServeCommand) -> u8 {
     }
 }
 
-async fn invite(config: ManagedClientConfig, arguments: InviteArguments) -> u8 {
+async fn invite(mut config: ManagedClientConfig, arguments: InviteArguments) -> u8 {
     let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
     // Nothing needs a Server to tell this, so none is started for it.
     let request = match arguments.request() {
@@ -275,8 +288,8 @@ async fn invite(config: ManagedClientConfig, arguments: InviteArguments) -> u8 {
             return BAD_COMMAND_LINE;
         }
     };
+    let store_env = std::env::var(IDENTITY_STORE_ENV).ok();
     if let Some(strategy) = arguments.identity {
-        let store_env = std::env::var(IDENTITY_STORE_ENV).ok();
         if let Err(code) = enforce_identity_strategy_arg(
             config.runtime().data_dir(),
             Some(strategy),
@@ -286,10 +299,22 @@ async fn invite(config: ManagedClientConfig, arguments: InviteArguments) -> u8 {
         ) {
             return code;
         }
+        config = config.with_identity_strategy(strategy.into());
     }
     let Some(client) = reach_server(config, &mut err).await else {
         return FAILED;
     };
+    if let Some(strategy) = arguments.identity
+        && let Err(code) = ensure_cli_identity_strategy(
+            &client.administration(),
+            strategy,
+            store_env.as_deref(),
+            &mut err,
+        )
+        .await
+    {
+        return code;
+    }
     match client.offer_invite(request).await {
         Ok(InviteOfferAnswer::Issued(offered)) => {
             print_invite(&offered, arguments.json, &mut out, &mut err)
@@ -422,8 +447,8 @@ fn say(err: &mut dyn Write, line: &str) {
 /// Says why a command could not do as it was asked, in the Server's words where
 /// they are the Server's, answering the status to exit with.
 fn failed(error: &anyhow::Error, err: &mut dyn Write) -> u8 {
-    if identity::said_identity_refusal(error, err) {
-        return FAILED;
+    if let Some(code) = identity::identity_refusal_exit_code(error, err) {
+        return code;
     }
     match error.downcast_ref::<SessionError>() {
         Some(refusal) => {
@@ -719,7 +744,14 @@ fn login_not_begun(error: &anyhow::Error, address: &str, err: &mut dyn Write) ->
     if let Some(problem) = &refusal.identity_problem {
         say(err, &format!("Error: Could not begin a login at {address}"));
         identity::say_identity_problem(problem, err);
-        return FAILED;
+        return if matches!(
+            problem.disposition,
+            crate::protocol::IdentityProblemDisposition::FallbackEligible { .. }
+        ) {
+            IDENTITY_CONSENT_REQUIRED
+        } else {
+            FAILED
+        };
     }
     match refusal.code {
         SessionErrorCode::InvalidRelayAddress => failed(error, err),

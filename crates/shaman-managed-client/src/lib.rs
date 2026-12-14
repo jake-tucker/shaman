@@ -327,6 +327,16 @@ impl ManagedClientConfig {
         self
     }
 
+    /// Has a server this client launches request `strategy` when creating its
+    /// identity key at first use, as `--identity hardware|hybrid|software` asks.
+    pub fn with_identity_strategy(
+        mut self,
+        strategy: crate::protocol::IdentityStrategyChoice,
+    ) -> Self {
+        self.runtime = self.runtime.with_identity_strategy(strategy);
+        self
+    }
+
     pub fn runtime(&self) -> &RuntimeConfig {
         &self.runtime
     }

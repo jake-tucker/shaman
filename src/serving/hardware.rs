@@ -596,7 +596,10 @@ pub(crate) struct FakePqCalls {
 #[cfg(test)]
 struct FakePqState {
     probe: HardwareProbe,
+    hardware_65_probe: Option<super::identity_selection::CapabilityProbeResult>,
+    hybrid_probe: Option<super::identity_selection::CapabilityProbeResult>,
     keys: std::collections::HashMap<ItemId, [u8; shaman_identity::ML_DSA_SEED_LEN]>,
+    hybrid_keys: std::collections::HashMap<ItemId, shaman_identity::IdentitySigner>,
     fail_open: Option<fn() -> HardwareError>,
     refuse_signing_after: Option<usize>,
     calls: FakePqCalls,
@@ -608,7 +611,10 @@ impl FakePqBackend {
         Self {
             state: std::sync::Mutex::new(FakePqState {
                 probe: HardwareProbe::Available,
+                hardware_65_probe: None,
+                hybrid_probe: None,
                 keys: std::collections::HashMap::new(),
+                hybrid_keys: std::collections::HashMap::new(),
                 fail_open: None,
                 refuse_signing_after: None,
                 calls: FakePqCalls::default(),
@@ -624,6 +630,20 @@ impl FakePqBackend {
 
     pub(crate) fn set_probe(&self, probe: HardwareProbe) {
         self.state.lock().unwrap().probe = probe;
+    }
+
+    pub(crate) fn set_hardware_65_probe(
+        &self,
+        probe: Option<super::identity_selection::CapabilityProbeResult>,
+    ) {
+        self.state.lock().unwrap().hardware_65_probe = probe;
+    }
+
+    pub(crate) fn set_hybrid_probe(
+        &self,
+        probe: Option<super::identity_selection::CapabilityProbeResult>,
+    ) {
+        self.state.lock().unwrap().hybrid_probe = probe;
     }
 
     pub(crate) fn fail_open(&self, failure: Option<fn() -> HardwareError>) {
@@ -713,6 +733,7 @@ impl super::identity_custody::IdentityBackend for FakePqBackend {
         matches!(
             storage,
             super::identity_marker::StorageReference::MacosSecureEnclave { .. }
+                | super::identity_marker::StorageReference::MacosHybrid { .. }
                 | super::identity_marker::StorageReference::SoftwareFile { .. }
         )
     }
@@ -770,13 +791,28 @@ impl super::identity_custody::IdentityBackend for FakePqBackend {
                     },
                 }
             }
-            ProbeTarget::HardwareMlDsa65 | ProbeTarget::Hybrid => {
-                CapabilityProbeResult::ConfirmedUnsupported {
+            ProbeTarget::HardwareMlDsa65 => self
+                .state
+                .lock()
+                .unwrap()
+                .hardware_65_probe
+                .clone()
+                .unwrap_or_else(|| CapabilityProbeResult::ConfirmedUnsupported {
                     reason: UnsupportedReason::NoHardware,
                     detail: "not configured on fake backend".to_owned(),
                     remedy: None,
-                }
-            }
+                }),
+            ProbeTarget::Hybrid => self
+                .state
+                .lock()
+                .unwrap()
+                .hybrid_probe
+                .clone()
+                .unwrap_or_else(|| CapabilityProbeResult::ConfirmedUnsupported {
+                    reason: UnsupportedReason::NoHardware,
+                    detail: "not configured on fake backend".to_owned(),
+                    remedy: None,
+                }),
             ProbeTarget::SoftwareSystem => {
                 if let Some(store) = &self.store {
                     match store.get(&ItemId::random()) {
@@ -811,25 +847,69 @@ impl super::identity_custody::IdentityBackend for FakePqBackend {
             identity_custody::{BackendCreateTarget, BackendCreatedKey, BackendError},
             identity_marker::StorageReference,
         };
-        use shaman_identity::generate_ml_dsa_seed;
+        use ring::{
+            rand::SystemRandom,
+            signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _},
+        };
+        use shaman_identity::{
+            CompositeSigner, IdentitySigner, P256PublicKey, SignError, SoftwareMlDsa65Signer,
+            generate_ml_dsa_seed,
+        };
 
-        if target != BackendCreateTarget::HardwareMlDsa87 {
-            return Err(BackendError::Unsupported {
-                detail: format!("fake backend does not create {target:?}"),
-            });
+        match target {
+            BackendCreateTarget::HardwareMlDsa87 => {
+                let seed = generate_ml_dsa_seed().expect("generate ML-DSA seed");
+                let item = ItemId::random();
+                self.state.lock().unwrap().keys.insert(item, *seed);
+                let signer = self.make_signer(*seed);
+                let checksum = blake3::hash(seed.as_slice()).to_hex().to_string();
+                Ok(BackendCreatedKey {
+                    storage: StorageReference::MacosSecureEnclave {
+                        item,
+                        envelope_checksum: checksum,
+                    },
+                    signer,
+                })
+            }
+            BackendCreateTarget::Hybrid => {
+                let (mldsa65, _) = SoftwareMlDsa65Signer::generate().expect("generate ML-DSA-65");
+                let rng = SystemRandom::new();
+                let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
+                    .expect("generate P-256");
+                let p256 = Arc::new(
+                    EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
+                        .expect("load P-256"),
+                );
+                let pub_key =
+                    P256PublicKey::from_uncompressed(p256.public_key().as_ref()).expect("p256 pub");
+                let signer =
+                    IdentitySigner::new(CompositeSigner::new(mldsa65, pub_key, move |m_prime| {
+                        let rng = SystemRandom::new();
+                        p256.sign(&rng, m_prime)
+                            .map(|sig| sig.as_ref().to_vec())
+                            .map_err(|_| SignError::permanent("fake hybrid p256 failed"))
+                    }));
+                let p256_enclave_item = ItemId::random();
+                let ml_dsa_65_keychain_item = ItemId::random();
+                let checksum = blake3::hash(pkcs8.as_ref()).to_hex().to_string();
+                self.state
+                    .lock()
+                    .unwrap()
+                    .hybrid_keys
+                    .insert(p256_enclave_item, signer.clone());
+                Ok(BackendCreatedKey {
+                    storage: StorageReference::MacosHybrid {
+                        p256_enclave_item,
+                        p256_envelope_checksum: checksum,
+                        ml_dsa_65_keychain_item,
+                    },
+                    signer,
+                })
+            }
+            other => Err(BackendError::Unsupported {
+                detail: format!("fake backend does not create {other:?}"),
+            }),
         }
-        let seed = generate_ml_dsa_seed().expect("generate ML-DSA seed");
-        let item = ItemId::random();
-        self.state.lock().unwrap().keys.insert(item, *seed);
-        let signer = self.make_signer(*seed);
-        let checksum = blake3::hash(seed.as_slice()).to_hex().to_string();
-        Ok(BackendCreatedKey {
-            storage: StorageReference::MacosSecureEnclave {
-                item,
-                envelope_checksum: checksum,
-            },
-            signer,
-        })
     }
 
     fn open(
@@ -865,24 +945,39 @@ impl super::identity_custody::IdentityBackend for FakePqBackend {
                 },
             });
         }
-        let StorageReference::MacosSecureEnclave { item, .. } = storage else {
-            return Err(BackendError::Permanent {
+        match storage {
+            StorageReference::MacosSecureEnclave { item, .. } => {
+                let seed = self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .keys
+                    .get(item)
+                    .copied()
+                    .ok_or_else(|| BackendError::Permanent {
+                        cause: PermanentLossCause::KeyErased,
+                        detail: "fake hardware no longer keeps the key".to_owned(),
+                    })?;
+                Ok(self.make_signer(seed))
+            }
+            StorageReference::MacosHybrid {
+                p256_enclave_item, ..
+            } => self
+                .state
+                .lock()
+                .unwrap()
+                .hybrid_keys
+                .get(p256_enclave_item)
+                .cloned()
+                .ok_or_else(|| BackendError::Permanent {
+                    cause: PermanentLossCause::KeyErased,
+                    detail: "fake hybrid key no longer exists".to_owned(),
+                }),
+            _ => Err(BackendError::Permanent {
                 cause: PermanentLossCause::PlatformMismatch,
                 detail: "storage reference is not for fake hardware".to_owned(),
-            });
-        };
-        let seed = self
-            .state
-            .lock()
-            .unwrap()
-            .keys
-            .get(item)
-            .copied()
-            .ok_or_else(|| BackendError::Permanent {
-                cause: PermanentLossCause::KeyErased,
-                detail: "fake hardware no longer keeps the key".to_owned(),
-            })?;
-        Ok(self.make_signer(seed))
+            }),
+        }
     }
 
     fn delete_external(
@@ -890,8 +985,20 @@ impl super::identity_custody::IdentityBackend for FakePqBackend {
         storage: &super::identity_marker::StorageReference,
     ) -> Result<(), super::identity_custody::BackendError> {
         use super::identity_marker::StorageReference;
-        if let StorageReference::MacosSecureEnclave { item, .. } = storage {
-            self.state.lock().unwrap().keys.remove(item);
+        match storage {
+            StorageReference::MacosSecureEnclave { item, .. } => {
+                self.state.lock().unwrap().keys.remove(item);
+            }
+            StorageReference::MacosHybrid {
+                p256_enclave_item, ..
+            } => {
+                self.state
+                    .lock()
+                    .unwrap()
+                    .hybrid_keys
+                    .remove(p256_enclave_item);
+            }
+            _ => {}
         }
         Ok(())
     }

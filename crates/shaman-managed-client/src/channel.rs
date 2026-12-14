@@ -139,6 +139,9 @@ pub struct RuntimeConfig {
     /// `SHAMAN_IDENTITY_STORE` names one. See
     /// [`RuntimeConfig::with_identity_store`].
     identity_store: Option<IdentityStoreChoice>,
+    /// Explicit `--identity hardware|hybrid|software` strategy forwarded to a
+    /// launched Server for first-use identity creation.
+    identity_strategy: Option<shaman_protocol::IdentityStrategyChoice>,
     /// The home this Server reads `~` from and abbreviates paths to, where it
     /// is given rather than discovered. See [`RuntimeConfig::with_home_dir`].
     home_dir: Option<PathBuf>,
@@ -163,6 +166,7 @@ impl RuntimeConfig {
             makes_dirs: true,
             launched_after: None,
             identity_store: None,
+            identity_strategy: None,
             home_dir: None,
             current_dir: None,
         })
@@ -242,6 +246,21 @@ impl RuntimeConfig {
     /// is named.
     pub fn identity_store(&self) -> Option<IdentityStoreChoice> {
         self.identity_store
+    }
+
+    /// Configures a Server to request an exact strategy (`hardware`, `hybrid`
+    /// or `software`) when creating its identity key at first use.
+    pub fn with_identity_strategy(
+        mut self,
+        strategy: shaman_protocol::IdentityStrategyChoice,
+    ) -> Self {
+        self.identity_strategy = Some(strategy);
+        self
+    }
+
+    /// The explicit `--identity` strategy forwarded for first-use creation, if any.
+    pub fn identity_strategy(&self) -> Option<shaman_protocol::IdentityStrategyChoice> {
+        self.identity_strategy
     }
 
     /// Configures a Server to take `home_dir` as its home: the directory `~`

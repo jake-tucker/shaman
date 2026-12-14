@@ -12,12 +12,15 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
-use super::{AppState, decode_session_command, error_response, is_authenticated};
+use super::{
+    AppState, decode_session_command, error_response, is_authenticated, session_command_body,
+    typed_session_command,
+};
 use crate::{
-    identity_admin::KeyStands,
+    identity_admin::{KeyStands, software_store_from_protocol, strategy_control_from_protocol},
     protocol::{
-        IdentityFallbackRequest, IdentityNoticeDismissal, IdentityStatusQuery, SessionError,
-        SessionErrorCode,
+        IdentityEnsureRequest, IdentityFallbackRequest, IdentityNoticeDismissal,
+        IdentityRotateRequest, IdentityStatusQuery, SessionError, SessionErrorCode,
     },
     serving::IdentityKeyUnavailable,
 };
@@ -29,6 +32,7 @@ pub(super) fn routes() -> crate::route_table::Routes<AppState> {
         .post("/v1/server/identity/revoke-software", revoke_software)
         .delete("/v1/server/identity/fallback", require_hardware)
         .post("/v1/server/identity/rotate", rotate_identity)
+        .post("/v1/server/identity/ensure", ensure_identity)
         .post("/v1/server/identity/reset", reset_identity)
         .post(
             "/v1/server/identity/software-notice-dismiss",
@@ -84,14 +88,64 @@ async fn require_hardware(State(state): State<AppState>, headers: HeaderMap) -> 
     answered(&state, state.identity.require_hardware().await)
 }
 
-async fn rotate_identity(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !is_authenticated(&headers, &state.descriptor.token) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    let result = state.identity.rotate().await;
+async fn rotate_identity(State(state): State<AppState>, request: Request) -> Response {
+    let body = match session_command_body(&state, request, "Identity rotation").await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let parsed: IdentityRotateRequest = if body.is_empty() {
+        IdentityRotateRequest::default()
+    } else {
+        match typed_session_command(&body, "Identity rotation") {
+            Ok(parsed) => parsed,
+            Err(response) => return response,
+        }
+    };
+    let strategy = parsed.strategy.map(strategy_control_from_protocol);
+    let software_store = match parsed
+        .software_store
+        .map(software_store_from_protocol)
+        .transpose()
+    {
+        Ok(store) => store,
+        Err(failed) => return failure_response(&state, &failed),
+    };
+    let result = state
+        .identity
+        .rotate_with_strategy(strategy, software_store)
+        .await;
     if state.serving.redeemer().list_remotes().is_empty() {
         let _ = state.wsl.on_all_remotes_forgotten().await;
     }
+    answered(&state, result)
+}
+
+async fn ensure_identity(State(state): State<AppState>, request: Request) -> Response {
+    let body = match session_command_body(&state, request, "Identity first-use creation").await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let parsed: IdentityEnsureRequest = if body.is_empty() {
+        IdentityEnsureRequest::default()
+    } else {
+        match typed_session_command(&body, "Identity first-use creation") {
+            Ok(parsed) => parsed,
+            Err(response) => return response,
+        }
+    };
+    let strategy = parsed.strategy.map(strategy_control_from_protocol);
+    let software_store = match parsed
+        .software_store
+        .map(software_store_from_protocol)
+        .transpose()
+    {
+        Ok(store) => store,
+        Err(failed) => return failure_response(&state, &failed),
+    };
+    let result = state
+        .identity
+        .ensure_identity(strategy, software_store)
+        .await;
     answered(&state, result)
 }
 
