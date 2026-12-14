@@ -494,6 +494,22 @@ impl PqDialer {
     /// Takes up a join named `join` with an explicit enclosing deadline and/or
     /// cancellation token, always enforcing [`SignOrigin::Inbound`] so a relay
     /// can never claim local signing priority by requesting a join.
+    pub async fn take_up_join_with_context(
+        &self,
+        address: &str,
+        signer: &IdentitySigner,
+        join: Vec<u8>,
+        answer_timeout: Duration,
+        stop: Arc<Stop>,
+        sign_context: SignContext,
+    ) -> Result<CarriedStream, DialFailure> {
+        self.accept_with_context(address, signer, join, answer_timeout, stop, sign_context)
+            .await
+    }
+
+    /// Takes up a join named `join` with an explicit enclosing deadline and/or
+    /// cancellation token, always enforcing [`SignOrigin::Inbound`] so a relay
+    /// can never claim local signing priority by requesting a join.
     pub async fn accept_with_context(
         &self,
         address: &str,

@@ -1048,17 +1048,22 @@ impl DesktopInteractiveCoordinator {
         signer: &IdentitySigner,
         relay: &CanonicalRelayAddress,
         start: tokio_rustls::StartHandshake<S>,
+        handshake_budget: Duration,
     ) -> Result<(InteractiveServerChannel, tokio_rustls::server::TlsStream<S>), DesktopRejectReason>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         self.check_pre_handshake_admission(relay)?;
+        let budget = self.timings.network_deadline.min(handshake_budget);
+        if budget.is_zero() {
+            return Err(DesktopRejectReason::HandshakeFailed);
+        }
         let policy = self.pre_proof_policy(relay.clone());
         let tls = interactive_server_config(signer, policy)
             .map_err(|_| DesktopRejectReason::HandshakeFailed)?;
-        let sign_ctx = SignContext::inbound().with_budget(self.timings.network_deadline);
+        let sign_ctx = SignContext::inbound().with_budget(budget);
         let accepted = tokio::time::timeout(
-            self.timings.network_deadline,
+            budget,
             crate::pq::tls::pq_tls_finish_handshake_with_context(start, tls.config, sign_ctx),
         )
         .await;
@@ -1078,7 +1083,10 @@ impl DesktopInteractiveCoordinator {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        match self.complete_lazy_handshake(signer, &relay, start).await {
+        match self
+            .complete_lazy_handshake(signer, &relay, start, self.timings.network_deadline)
+            .await
+        {
             Ok((channel, tls_stream)) => {
                 self.handle_verified_channel(relay, channel, tls_stream)
                     .await
