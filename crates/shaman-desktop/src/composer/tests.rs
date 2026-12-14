@@ -479,6 +479,23 @@ fn the_keys_stay_in_the_composer_as_its_view_is_replaced_and_after_any_press() {
 }
 
 #[test]
+fn latest_in_an_idle_session_keeps_the_draft_and_its_caret() {
+    let idle = session("Idle", 30, false);
+    let (mut rt, _) = reading(&[&idle]);
+    typed(&mut rt, "still writing");
+    rt.update(|w, _| w.composer.set_caret(5));
+    tap(&mut rt, Key::PageUp);
+    frames(&mut rt, 30);
+    assert!(find(&rt, crate::transcript::WORKING_INDICATOR).is_none());
+    press(&mut rt, "transcript-latest");
+    frames(&mut rt, 30);
+    assert!(find(&rt, "transcript-latest").is_none());
+    assert_eq!(draft(&rt), "still writing");
+    assert_eq!(rt.state.composer.focus, 5);
+    assert!(in_composer(&rt));
+}
+
+#[test]
 fn page_up_and_down_page_the_transcript_and_the_follow_chord_follows_from_the_drafts_end() {
     for platform in Platform::ALL {
         let name = platform.name();

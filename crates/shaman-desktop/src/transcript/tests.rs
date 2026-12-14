@@ -468,9 +468,11 @@ fn latest_outlives_work_then_gives_the_whole_view_back_at_the_bottom() {
     snapshot.session.working_since = Some(SessionTimestamp(1_000));
     let (mut rt, _replies) = reading(&snapshot);
     let viewport = viewport_key(&SessionReference::new(Outlook::Local, snapshot.session.id));
-    let (x, y) = rt.find(&viewport).unwrap();
+    // A wheel over either part of the pinned line still scrolls the transcript beneath it.
+    let (x, y) = rt.find(WORKING_INDICATOR).unwrap();
     rt.wheel(x, y, 300.0);
     frames(&mut rt, 30);
+    assert_eq!(rt.scroll_at_bottom(&viewport), Some(false));
     let before = element(&rt, "transcript-latest").rect;
     stream(
         &mut rt,
@@ -490,6 +492,7 @@ fn latest_outlives_work_then_gives_the_whole_view_back_at_the_bottom() {
     frames(&mut rt, 30);
     assert!(find(&rt, WORKING_INDICATOR).is_none());
     assert_eq!(element(&rt, "transcript-latest").rect, before);
+    let (x, y) = rt.find("transcript-latest").unwrap();
     rt.wheel(x, y, -300.0);
     frames(&mut rt, 45);
     assert!(find(&rt, "transcript-latest").is_none());
@@ -617,6 +620,62 @@ fn working_indicator_stays_fixed_at_bottom_once_it_reaches_the_composer_while_st
     assert_eq!(said(&rt, closing), "All done.");
 }
 
+/// Exactly one indicator, whose spinner advances continuously across the change of position.
+fn spinner_phase(rt: &Runtime<Window>) -> f64 {
+    assert_eq!(
+        rt.elements()
+            .iter()
+            .filter(|e| e.key.as_deref() == Some(WORKING_INDICATOR))
+            .count(),
+        1
+    );
+    crate::testing::within(rt, WORKING_INDICATOR)
+        .into_iter()
+        .find_map(|element| element.loop_phase)
+        .expect("the spinner is running")
+}
+
+fn advance_spinner(rt: &mut Runtime<Window>, previous: &mut f64) {
+    rt.frame(1.0 / 60.0);
+    let now = spinner_phase(rt);
+    assert!(
+        (now - *previous).rem_euclid(1.0) < 0.05,
+        "spinner jumped from {previous} to {now}"
+    );
+    *previous = now;
+}
+
+#[test]
+fn a_collapsing_fold_brings_the_same_working_indicator_back_under_the_answer() {
+    let (mut snapshot, turn, _) = reading::worked();
+    snapshot.session.working_since = Some(SessionTimestamp(1_000));
+    let (mut rt, _) = reading(&snapshot);
+    let view = viewport_key(&SessionReference::new(Outlook::Local, snapshot.session.id));
+    let bottom = |rt: &Runtime<Window>, key: &str| crate::testing::rect(rt, key).bottom();
+    let room = bottom(&rt, &view) - bottom(&rt, WORKING_INDICATOR);
+    let (width, height) = rt.viewport();
+    rt.set_viewport((width, height - room + 16.0), 2.0);
+    frames(&mut rt, 30);
+    let shut = bottom(&rt, WORKING_INDICATOR);
+    let marker = marker_key(&reading::fold_key(turn));
+    press(&mut rt, &marker);
+    frames(&mut rt, 30);
+    let mut last = bottom(&rt, WORKING_INDICATOR);
+    assert!((last - bottom(&rt, &view)).abs() < 1.0 && last > shut + 5.0);
+    let mut phase = spinner_phase(&rt);
+    press(&mut rt, &marker);
+    for _ in 0..30 {
+        advance_spinner(&mut rt, &mut phase);
+        let now = bottom(&rt, WORKING_INDICATOR);
+        assert!(
+            now <= last + 0.5 && now >= shut - 1.0,
+            "{last} to {now}, heading for {shut}"
+        );
+        last = now;
+    }
+    assert!((last - shut).abs() < 1.0);
+}
+
 #[test]
 fn working_indicator_glides_down_then_locks_at_composer_as_short_transcript_overflows() {
     let (mut snapshot, answer) = conversation("Short to overflowing", 1);
@@ -637,25 +696,13 @@ fn working_indicator_glides_down_then_locks_at_composer_as_short_transcript_over
 
     let mut revision = snapshot.revision.0;
     let mut reached_bottom = false;
-    let phase = |rt: &Runtime<Window>| {
-        crate::testing::within(rt, WORKING_INDICATOR)
-            .into_iter()
-            .find_map(|element| element.loop_phase)
-            .expect("the spinner is running")
-    };
-    let mut previous = phase(&rt);
+    let mut previous = spinner_phase(&rt);
     let chunk = "\n\nAnother paragraph of streamed output that pushes the Working Indicator further down toward the composer.";
     for step in 0..24 {
         revision += 1;
         stream(&mut rt, &snapshot, revision, vec![appended(answer, chunk)]);
         for frame in 0..8 {
-            rt.frame(1.0 / 60.0);
-            let now = phase(&rt);
-            assert!(
-                (now - previous).rem_euclid(1.0) < 0.05,
-                "spinner jumped from {previous} to {now}"
-            );
-            previous = now;
+            advance_spinner(&mut rt, &mut previous);
             let indicator = element(&rt, WORKING_INDICATOR).rect;
             let indicator_bottom = indicator[1] + indicator[3];
             assert!(
@@ -681,7 +728,15 @@ fn working_indicator_glides_down_then_locks_at_composer_as_short_transcript_over
     );
     // Give the whole answer room again. The same spinner moves back under the last row.
     rt.set_viewport((1280.0, 3200.0), 2.0);
-    frames(&mut rt, 45);
+    for _ in 0..45 {
+        advance_spinner(&mut rt, &mut previous);
+        let top = crate::testing::rect(&rt, WORKING_INDICATOR).y;
+        assert!(
+            top >= prev_top - 0.5,
+            "indicator reversed from {prev_top} to {top}"
+        );
+        prev_top = top;
+    }
     let line = crate::testing::rect(&rt, WORKING_INDICATOR);
     assert!(line.bottom() < crate::testing::rect(&rt, &viewport).bottom() - 100.0);
     assert!((line.y - crate::testing::rect(&rt, &message_key(answer)).bottom()).abs() < 1.0);

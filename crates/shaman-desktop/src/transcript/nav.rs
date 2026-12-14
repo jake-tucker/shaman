@@ -452,6 +452,10 @@ pub(crate) fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> boo
             (None, None) => cur,
         };
         let target = &stops[next];
+        if target.focus_key == WORKING_INDICATOR {
+            // Walking to the last item or pressing End deliberately returns to the latest output.
+            tx.scroll_to_bottom(viewport_key(&session));
+        }
         scroll_and_focus_stop(window, &session, target, tx);
         return true;
     }
@@ -527,12 +531,9 @@ fn scroll_and_focus_stop(
     target: &TranscriptStop,
     tx: &mut Tx,
 ) {
-    let viewport = viewport_key(session);
-    if target.focus_key == WORKING_INDICATOR {
-        // The indicator is already visible while reading back. End still goes to the very bottom.
-        tx.scroll_to_bottom(viewport);
-    } else {
-        tx.scroll_into_view_in(viewport, target.scroll_selector.clone());
+    // The indicator is already visible. Restoring focus to it must leave the reader in place.
+    if target.focus_key != WORKING_INDICATOR {
+        tx.scroll_into_view_in(viewport_key(session), target.scroll_selector.clone());
     }
     focus_stop(window, session, target.focus_key.clone(), tx);
 }

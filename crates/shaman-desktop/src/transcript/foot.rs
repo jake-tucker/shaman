@@ -104,6 +104,7 @@ fn line(
         col()
             .key("transcript-foot")
             .role("none")
+            .wheel_scrolls(viewport)
             .w_full()
             .px(INSET)
             .items_center()

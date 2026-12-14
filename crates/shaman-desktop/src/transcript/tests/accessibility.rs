@@ -223,6 +223,28 @@ fn walking_down_keeps_each_message_above_the_pinned_working_line() {
 }
 
 #[test]
+fn focusing_the_visible_working_indicator_preserves_the_readers_place_until_end() {
+    let (mut snapshot, _) = conversation("Reading back", 25);
+    snapshot.session.working_since = Some(SessionTimestamp(1_000));
+    let (mut rt, _) = reading(&snapshot);
+    send_key(&mut rt, Key::PageUp, BARE);
+    super::frames(&mut rt, 40);
+    assert!(find(&rt, "transcript-latest").is_some());
+    rt.update(|w, tx| assert!(w.run_command(SemanticCommandId::TranscriptFocus, tx)));
+    super::frames(&mut rt, 40);
+    assert_eq!(focused_key(&rt).as_deref(), Some(WORKING_INDICATOR));
+    assert!(find(&rt, "transcript-latest").is_some());
+    send_key(&mut rt, Key::Tab, BARE);
+    assert_eq!(focused_key(&rt).as_deref(), Some("composer"));
+    send_key(&mut rt, Key::Tab, SHIFT);
+    assert_eq!(focused_key(&rt).as_deref(), Some(WORKING_INDICATOR));
+    assert!(find(&rt, "transcript-latest").is_some());
+    send_key(&mut rt, Key::End, BARE);
+    super::frames(&mut rt, 40);
+    assert!(find(&rt, "transcript-latest").is_none());
+}
+
+#[test]
 fn follow_latest_from_a_transcript_row_lands_on_the_working_indicator() {
     let (mut snapshot, _) = conversation("Follow with the keyboard", 35);
     snapshot.session.working_since = Some(SessionTimestamp(1_000));
