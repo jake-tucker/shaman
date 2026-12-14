@@ -82,17 +82,15 @@ impl TrustedCertificate {
     /// A TLS acceptor presenting this certificate's chain and key.
     #[allow(dead_code)]
     pub(crate) fn acceptor(&self) -> tokio_rustls::TlsAcceptor {
-        let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-            shaman_tls::testing::ring_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            self.chain.clone(),
-            rustls::pki_types::PrivateKeyDer::Pkcs8(self.key.clone().into()),
-        )
-        .unwrap();
+        let tls = rustls::ServerConfig::builder_with_provider(shaman_tls::https_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                self.chain.clone(),
+                rustls::pki_types::PrivateKeyDer::Pkcs8(self.key.clone().into()),
+            )
+            .unwrap();
         tokio_rustls::TlsAcceptor::from(Arc::new(tls))
     }
 }
