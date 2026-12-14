@@ -88,7 +88,6 @@ use crate::theme::{self, Ansi, Styles};
 use crate::window::Window;
 
 pub(crate) mod foot;
-pub(crate) use foot::follow_key;
 pub(crate) mod nav;
 pub(crate) use nav::TranscriptFocus;
 
@@ -169,7 +168,10 @@ pub(crate) fn show_all_key(unit: &str) -> String {
     format!("{unit}-show-all")
 }
 
-/// The key of the Working Indicator, which stands after the latest row.
+/// The button that resumes following the Transcript.
+pub(crate) const LATEST: &str = "transcript-latest";
+
+/// The Working Indicator at the foot of the Transcript, including while reading back.
 pub(crate) const WORKING_INDICATOR: &str = "working-indicator";
 
 /// The key of the `"Subagents"` button on the Working Indicator while any
@@ -331,8 +333,8 @@ fn failed_to_open(error: &str, departed: bool, kit: &Kit) -> El {
     )
 }
 
-/// The Transcript: the rows the model keeps, each built only in view and kept while its revision stands, and after the
-/// latest the Working Indicator while the Session works.
+/// The Transcript: the rows the model keeps, each built only in view and kept while its revision stands, and the
+/// Working Indicator outside the virtual rows so it stays mounted while reading back.
 fn transcript(
     window: &Window,
     session: &SessionReference,
@@ -383,7 +385,7 @@ fn transcript(
             .map(|snapshot| snapshot.activities.as_slice())
             .unwrap_or_default(),
     );
-    let styles = Rc::clone(&drawing);
+    let row_drawing = Rc::clone(&drawing);
     let rows = col()
         .role("none")
         .growth(GrowthSpec {
@@ -424,12 +426,18 @@ fn transcript(
                         .model
                         .read_transcript_row(at, |units| {
                             if fold_run {
-                                fold_run_row(&key, units, &drawing, window, row_selected.as_deref())
+                                fold_run_row(
+                                    &key,
+                                    units,
+                                    &row_drawing,
+                                    window,
+                                    row_selected.as_deref(),
+                                )
                             } else {
                                 drawn_row(
                                     &key,
                                     units,
-                                    &drawing,
+                                    &row_drawing,
                                     window,
                                     row_selected.as_deref(),
                                     row_place,
@@ -471,7 +479,7 @@ fn transcript(
         .virtual_rows_append_only();
     // The list owns both the scrolling rows and the one permanently mounted indicator,
     // so arrow keys and assistive technology still reach it last.
-    foot::view(window, &viewport, "rows", rows, indicator, &styles.kit)
+    foot::view(window, &viewport, rows, indicator, &drawing.kit)
         .key("transcript-list")
         .role("list")
         .label("Transcript")
@@ -498,7 +506,13 @@ fn transcript(
         })
 }
 
-/// The Working Indicator, after the latest row: the Spinner, which kind of work is under way, what a Monitoring
+/// Carry the presence of the Subagents button with its row so sizing Latest never walks the tree again.
+pub(crate) struct IndicatorLine {
+    row: El,
+    has_subagents: bool,
+}
+
+/// The Working Indicator at the foot of the Transcript: the Spinner, which kind of work is under way, what a Monitoring
 /// Session waits on, the Model working in the Turn under way, how long it has been under way, and any held interrupt
 /// note. It names the Model its Provider says works, where it says one, and never the Agent Selection, so changing
 /// that while the Turn works leaves it as it was. Its words are read where a screen reader lands on it, and never
@@ -508,7 +522,7 @@ pub(crate) fn working_indicator(
     now: SessionTimestamp,
     interrupting: Option<String>,
     k: &Kit,
-) -> El {
+) -> IndicatorLine {
     working_indicator_row(
         indicator,
         None,
@@ -531,7 +545,7 @@ fn working_indicator_row(
     transcript_row: Option<(&SessionReference, bool, usize)>,
     platform: crate::platform::Platform,
     k: &Kit,
-) -> El {
+) -> IndicatorLine {
     let c = &k.c;
     let stilled = indicator.is_stilled();
     let mut said = Vec::new();
@@ -601,13 +615,15 @@ fn working_indicator_row(
         line.role("group")
     };
     if !said.is_empty() {
-        line = line.child(
-            text(said.join(" · "))
-                .key(format!("{WORKING_INDICATOR}-detail"))
-                .font(k.ty.ui)
-                .color(c.text_muted)
-                .truncate_middle_with(rune::text::MiddleTruncate::tail(keep_tail)),
-        );
+        let detail = text(said.join(" · "))
+            .key(format!("{WORKING_INDICATOR}-detail"))
+            .font(k.ty.ui)
+            .color(c.text_muted);
+        line = line.child(if indicator.since.is_some() && said.len() == 1 {
+            detail
+        } else {
+            detail.truncate_middle_with(rune::text::MiddleTruncate::tail(keep_tail))
+        });
     }
     if show_subagents {
         let down_hint = crate::chords::format_chord(
@@ -635,7 +651,10 @@ fn working_indicator_row(
                 .preserve_focus_on_press(true),
         );
     }
-    line
+    IndicatorLine {
+        row: line,
+        has_subagents: show_subagents,
+    }
 }
 
 /// Marks a Transcript row (or Turn Fold marker) as a keyboard-roving stop inside the Transcript's

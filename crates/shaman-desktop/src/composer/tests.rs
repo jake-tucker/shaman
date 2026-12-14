@@ -12,6 +12,7 @@ use shaman_protocol::{
 use super::*;
 use crate::fixtures;
 use crate::testing::{asked, element, find, hand, opened, press, running, text_of};
+use crate::transcript::LATEST;
 
 type Replies = shaman_client_runtime::Replies<crate::run::Desktop>;
 
@@ -487,9 +488,9 @@ fn latest_in_an_idle_session_keeps_the_draft_and_its_caret() {
     tap(&mut rt, Key::PageUp);
     frames(&mut rt, 30);
     assert!(find(&rt, crate::transcript::WORKING_INDICATOR).is_none());
-    press(&mut rt, "transcript-latest");
+    press(&mut rt, LATEST);
     frames(&mut rt, 30);
-    assert!(find(&rt, "transcript-latest").is_none());
+    assert!(find(&rt, LATEST).is_none());
     assert_eq!(draft(&rt), "still writing");
     assert_eq!(rt.state.composer.focus, 5);
     assert!(in_composer(&rt));

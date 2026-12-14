@@ -18,6 +18,7 @@
 use std::collections::HashSet;
 
 use rune::{Key, KeyEvent, Tx};
+use shaman_client_model::chord::{Chord, Key as ModelKey, Modifiers};
 use shaman_client_model::keys::{FocusedSurface, KeySurface};
 use shaman_client_model::pictures::{PictureSource, message_tiles, readable_dimensions};
 use shaman_client_model::transcript::{Opening, RowKey, TranscriptUnit};
@@ -30,6 +31,7 @@ use shaman_protocol::{
 use crate::chords::{ListStep, list_step};
 use crate::composer::bare;
 use crate::pictures::markdown::drawn_matched_images;
+use crate::platform::Platform;
 use crate::transcript::{WORKING_INDICATOR, marker_key, message_focus_key, viewport_key};
 use crate::window::Window;
 
@@ -405,6 +407,36 @@ fn first_agent_message_picture(message: &Message) -> Option<PictureSource> {
     None
 }
 
+/// Like paging, following the Transcript is local to the surface holding the keys.
+pub(super) fn follow_chord(platform: Platform) -> Chord {
+    match platform {
+        Platform::Mac => Chord::new(ModelKey::Down, Modifiers::PRIMARY),
+        Platform::Windows | Platform::Linux => Chord::new(ModelKey::End, Modifiers::CONTROL),
+    }
+}
+
+/// Paging and following share one handler across the Transcript and the controls below it.
+/// A draft takes the follow chord for its own caret until the caret reaches the end.
+pub(crate) fn scroll_key(
+    window: &mut Window,
+    ev: &KeyEvent,
+    tx: &mut Tx,
+    can_follow: bool,
+) -> bool {
+    if bare(ev.mods) && matches!(ev.key, Key::PageUp | Key::PageDown) {
+        if let Some(session) = window.model.open().reference() {
+            let pages = if ev.key == Key::PageUp { -1 } else { 1 };
+            tx.scroll_page(viewport_key(session), pages);
+        }
+        return true;
+    }
+    if can_follow && crate::chords::matches(window.platform, ev, follow_chord(window.platform)) {
+        window.follow_latest(tx);
+        return true;
+    }
+    false
+}
+
 /// Key handler for the Transcript, including the pinned Working Indicator.
 pub(crate) fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if window.overlay_open() || window.model.key_surface() != KeySurface::Transcript {
@@ -414,13 +446,7 @@ pub(crate) fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> boo
         return false;
     };
 
-    if bare(ev.mods) && matches!(ev.key, Key::PageUp | Key::PageDown) {
-        let pages = if ev.key == Key::PageUp { -1 } else { 1 };
-        tx.scroll_page(viewport_key(&session), pages);
-        return true;
-    }
-
-    if super::follow_key(window, ev, tx) {
+    if scroll_key(window, ev, tx, true) {
         return true;
     }
     let step = list_step(window.platform, ev);

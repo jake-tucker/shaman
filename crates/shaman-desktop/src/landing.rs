@@ -15,7 +15,7 @@
 //! TUI's alone. Which reading opens which picker is the pickers' own issue; here none takes a press.
 //!
 //! **The Provisional Session** stands in the main view from the first Prompt until the Server answers: the Prompt a
-//! bubble at the right of the column, as a Session's own Prompt is, and after it the Working Indicator with no elapsed
+//! bubble at the right of the column and the Working Indicator kept in view below it, with no elapsed
 //! time, saying "Creating worktree" while one is made, and "interrupting…" once the reader's interrupt is held for the
 //! Session. A refusal leaves a row in the indicator's place, whose "Try again" asks again with the refused Prompt
 //! whatever the composer holds; the composer's button reads the same while nothing is typed (the model's
@@ -633,8 +633,7 @@ pub(crate) fn prompt_key(claim: &ProvisionalSession) -> String {
     UnitKey::Provisional(claim.prompt().id).to_string()
 }
 
-/// The Provisional Session: its Prompt a bubble, the Working Indicator after it or the refusal in its place, and the
-/// composer at the column's foot.
+/// The Provisional Session keeps the Working Indicator in view above the composer. A refusal stays with the Prompt.
 pub(crate) fn provisional(window: &Window, claim: &ProvisionalSession, kit: &Kit) -> El {
     let key = prompt_key(claim);
     let prompt = claim.prompt();
@@ -692,7 +691,6 @@ pub(crate) fn provisional(window: &Window, claim: &ProvisionalSession, kit: &Kit
             transcript::foot::view(
                 window,
                 transcript::foot::PROVISIONAL,
-                "provisional-rows",
                 column,
                 indicator,
                 kit,

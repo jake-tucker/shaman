@@ -32,7 +32,7 @@ use crate::chords::{
 };
 use crate::composer::bare;
 use crate::theme;
-use crate::transcript::{mark, viewport_key};
+use crate::transcript::mark;
 use crate::whole_window::ServerStanding;
 use crate::window::{HeldSessionCache, Window};
 
@@ -391,24 +391,13 @@ fn handle_bar_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if list_step(window.platform, ev) == Some(ListStep::Next) {
         return window.open_subagent_picker();
     }
-    reading_key(window, ev, tx)
+    crate::transcript::nav::scroll_key(window, ev, tx, true)
 }
 
 /// Key handler for whatever stands at a Session's foot with no draft in it: `PageUp`/`PageDown` and follow-latest
 /// scroll the Transcript.
 pub(crate) fn handle_reading_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    !window.overlay_open() && reading_key(window, ev, tx)
-}
-
-fn reading_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if bare(ev.mods) && matches!(ev.key, Key::PageUp | Key::PageDown) {
-        let pages = if ev.key == Key::PageUp { -1 } else { 1 };
-        if let Some(session) = window.model.open().reference() {
-            tx.scroll_page(viewport_key(session), pages);
-        }
-        return true;
-    }
-    crate::transcript::follow_key(window, ev, tx)
+    !window.overlay_open() && crate::transcript::nav::scroll_key(window, ev, tx, true)
 }
 
 /// Draws the Subagent Picker docked directly over the composer or Subagent bar

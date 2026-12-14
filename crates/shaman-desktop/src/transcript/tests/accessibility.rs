@@ -33,7 +33,7 @@ use crate::platform::Platform;
 use crate::questionnaire::QUESTIONNAIRE_PANEL_KEY;
 use crate::subagent::SUBAGENT_BAR_KEY;
 use crate::testing::{find, hand};
-use crate::transcript::{WORKING_INDICATOR, marker_key, message_focus_key, opened_key};
+use crate::transcript::{LATEST, WORKING_INDICATOR, marker_key, message_focus_key, opened_key};
 use crate::window::{SessionClock, Window};
 
 const BARE: Mods = Mods {
@@ -229,19 +229,19 @@ fn focusing_the_visible_working_indicator_preserves_the_readers_place_until_end(
     let (mut rt, _) = reading(&snapshot);
     send_key(&mut rt, Key::PageUp, BARE);
     super::frames(&mut rt, 40);
-    assert!(find(&rt, "transcript-latest").is_some());
+    assert!(find(&rt, LATEST).is_some());
     rt.update(|w, tx| assert!(w.run_command(SemanticCommandId::TranscriptFocus, tx)));
     super::frames(&mut rt, 40);
     assert_eq!(focused_key(&rt).as_deref(), Some(WORKING_INDICATOR));
-    assert!(find(&rt, "transcript-latest").is_some());
+    assert!(find(&rt, LATEST).is_some());
     send_key(&mut rt, Key::Tab, BARE);
     assert_eq!(focused_key(&rt).as_deref(), Some("composer"));
     send_key(&mut rt, Key::Tab, SHIFT);
     assert_eq!(focused_key(&rt).as_deref(), Some(WORKING_INDICATOR));
-    assert!(find(&rt, "transcript-latest").is_some());
+    assert!(find(&rt, LATEST).is_some());
     send_key(&mut rt, Key::End, BARE);
     super::frames(&mut rt, 40);
-    assert!(find(&rt, "transcript-latest").is_none());
+    assert!(find(&rt, LATEST).is_none());
 }
 
 #[test]
@@ -256,14 +256,14 @@ fn follow_latest_from_a_transcript_row_lands_on_the_working_indicator() {
         assert_eq!(focused_key(&rt).as_deref(), Some(WORKING_INDICATOR));
         send_key(&mut rt, Key::Home, BARE);
         super::frames(&mut rt, 40);
-        assert!(find(&rt, "transcript-latest").is_some());
+        assert!(find(&rt, LATEST).is_some());
         match platform {
             Platform::Mac => send_key(&mut rt, Key::Down, Mods { cmd: true, ..BARE }),
             _ => send_key(&mut rt, Key::End, Mods { ctrl: true, ..BARE }),
         }
         super::frames(&mut rt, 45);
         assert_eq!(focused_key(&rt).as_deref(), Some(WORKING_INDICATOR));
-        assert!(find(&rt, "transcript-latest").is_none());
+        assert!(find(&rt, LATEST).is_none());
         send_key(&mut rt, Key::Tab, BARE);
         assert_eq!(focused_key(&rt).as_deref(), Some("composer"));
     }

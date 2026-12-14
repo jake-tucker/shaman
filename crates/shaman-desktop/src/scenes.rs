@@ -287,6 +287,19 @@ pub(crate) const SCENES: &[Scene] = &[
         fixtures::conversation(&mut snapshot, 3);
         fixtures::open(w, snapshot);
     }),
+    // Reading back while working with Subagents, and after work ends.
+    ("transcript-reading-back", |w| {
+        pose_subagent_tree(w, SubagentScenePose::ReadingBack);
+        crate::transcript::foot::preview_reading_back(w);
+    }),
+    ("transcript-idle-back", |w| {
+        attached(w, Platform::current());
+        let open = listed(w);
+        let mut snapshot = fixtures::snapshot(&open, TITLES[0]);
+        fixtures::settled_conversation(&mut snapshot, 20);
+        fixtures::open(w, snapshot);
+        crate::transcript::foot::preview_reading_back(w);
+    }),
     // A settled Turn's work behind its fold, between its Prompt and its answer.
     ("fold-shut", |w| {
         worked(w);
@@ -3683,6 +3696,7 @@ enum SubagentScenePose {
     ChildOpen,
     GrandchildIntervention,
     TopLevelPicker,
+    ReadingBack,
 }
 
 /// Poses a nested Subagent tree (`top` -> `scout` -> `tracer`, plus settled `verifier`) for visual inspection.
@@ -3704,7 +3718,7 @@ fn pose_subagent_tree(window: &mut Window, pose: SubagentScenePose) {
         Some("claude-haiku-4-5"),
     );
     tracer_entry.needs_intervention = true;
-    let tree = shaman_protocol::SubagentTreeSnapshot {
+    let mut tree = shaman_protocol::SubagentTreeSnapshot {
         revision: shaman_protocol::SubagentTreeRevision::INITIAL,
         top_level: fixtures::tree_top_level(
             &top,
@@ -3809,13 +3823,31 @@ fn pose_subagent_tree(window: &mut Window, pose: SubagentScenePose) {
             );
             window.present_intervention_if_unblocked();
         }
-        SubagentScenePose::TopLevelPicker => {
+        SubagentScenePose::TopLevelPicker | SubagentScenePose::ReadingBack => {
             let mut snapshot = fixtures::snapshot(&top, TITLES[0]);
-            snapshot.session.status = shaman_protocol::SessionStatus::Active;
-            snapshot.session.working_since = Some(shaman_protocol::SessionTimestamp(
+            let reading_back = matches!(pose, SubagentScenePose::ReadingBack);
+            if reading_back {
+                fixtures::settled_conversation(&mut snapshot, 20);
+            }
+            let since = Some(shaman_protocol::SessionTimestamp(
                 window.session_clock.now().0.saturating_sub(52_000),
             ));
+            snapshot.session.working_since = since;
             let (working, _) = fixtures::still_working(&mut snapshot);
+            if reading_back {
+                tree.top_level.working_since = since;
+                tree.top_level.own_working_since = since;
+                for entry in &mut tree.subagents {
+                    if entry.working_since.is_some() {
+                        entry.working_since = since;
+                    }
+                }
+                snapshot.current_model = Some(fixtures::working_model(
+                    working,
+                    "claude",
+                    "claude-sonnet-4-5-20250929[1m]",
+                ));
+            }
             fixtures::act(
                 &mut snapshot,
                 fixtures::subagent_activity(
@@ -3830,7 +3862,9 @@ fn pose_subagent_tree(window: &mut Window, pose: SubagentScenePose) {
             );
             fixtures::open(window, snapshot);
             fixtures::subagent_tree(window, top_ref, tree);
-            window.open_subagent_picker();
+            if !reading_back {
+                window.open_subagent_picker();
+            }
         }
     }
 }

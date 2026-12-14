@@ -22,7 +22,7 @@ use crate::sessions;
 use crate::testing::{
     asked, element, find, hand, opened, pose, press, rect, running, said_by, text_of,
 };
-use crate::transcript::{WORKING_INDICATOR_SUBAGENTS, subagent_intervention_key};
+use crate::transcript::{LATEST, WORKING_INDICATOR_SUBAGENTS, subagent_intervention_key};
 use crate::window::Window;
 
 const BARE: Mods = Mods {
@@ -523,28 +523,32 @@ fn stopping_working_subagent_from_aside_bar_and_picker_never_asks_and_transcript
 
 #[test]
 fn a_narrow_working_line_keeps_both_actions_and_drops_the_latest_shortcut() {
-    let f = nested_tree_fixture();
-    let now = SessionTimestamp(crate::testing::NOW);
-    let listed = vec![fixtures::listed_at(&f.top, "Narrow window", now)];
-    let mut snapshot = fixtures::snapshot(&f.top, "Narrow window");
-    fixtures::conversation(&mut snapshot, 20);
-    snapshot.session.working_since = Some(SessionTimestamp(now.0 - 15_000));
-    let (mut rt, _replies) = attach_window(listed, snapshot, Some((f.top_ref.clone(), f.tree)));
+    let mut rt = opened().rt;
+    pose(&mut rt, "transcript-reading-back");
     rt.update(|w, _| w.platform = Platform::Windows);
-    rt.set_viewport((480.0, 700.0), 2.0);
-    for _ in 0..10 {
-        rt.frame(0.1);
+    for width in [530.0, 480.0] {
+        rt.set_viewport((width, 700.0), 2.0);
+        for _ in 0..10 {
+            rt.frame(0.1);
+        }
+        let subagents = rect(&rt, WORKING_INDICATOR_SUBAGENTS);
+        let latest = rect(&rt, LATEST);
+        let detail = element(&rt, "working-indicator-detail");
+        assert_eq!(text_of(&rt, "working-indicator-label"), "Working");
+        assert!(
+            detail.text_cut,
+            "model name yields first at {width}: {:?}",
+            detail.text
+        );
+        assert!(detail.rect[2] > 50.0, "room for the clock at {width}");
+        assert!(subagents.right() <= latest.x && latest.right() <= width);
+        assert_eq!(subagents.y, latest.y);
+        if width > 480.0 {
+            assert!(text_of(&rt, LATEST).contains("Ctrl+End"));
+        } else {
+            assert_eq!(text_of(&rt, LATEST), "Latest ↓");
+        }
     }
-    let (x, y) = rt.find(&viewport_key(&f.top_ref)).unwrap();
-    rt.wheel(x, y, 300.0);
-    for _ in 0..10 {
-        rt.frame(0.1);
-    }
-    let subagents = rect(&rt, WORKING_INDICATOR_SUBAGENTS);
-    let latest = rect(&rt, "transcript-latest");
-    assert!(subagents.right() <= latest.x && latest.right() <= 480.0);
-    assert_eq!(subagents.y, latest.y);
-    assert_eq!(text_of(&rt, "transcript-latest"), "Latest ↓");
     press(&mut rt, WORKING_INDICATOR_SUBAGENTS);
     assert!(rt.state.model.subagent_picker().is_open());
 }

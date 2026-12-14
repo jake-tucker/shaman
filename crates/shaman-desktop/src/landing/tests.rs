@@ -22,6 +22,7 @@ use crate::testing::{
     Opened, asked, element, find, hand, land, opened, opens_in, press, rect, running, settings_as,
     text_of,
 };
+use crate::transcript::LATEST;
 
 type Replies = shaman_client_runtime::Replies<crate::run::Desktop>;
 
@@ -492,20 +493,25 @@ fn the_aside_stands_on_the_landing_with_its_sections_empty() {
 
 #[test]
 fn a_long_first_prompt_keeps_the_working_indicator_and_offers_latest() {
-    let (mut rt, _replies) = on_the_landing();
-    sends(&mut rt, &"Read this very long first prompt. ".repeat(160));
-    let view = rect(&rt, "provisional");
-    let line = rect(&rt, "working-indicator");
-    assert!((line.bottom() - view.bottom()).abs() < 1.0);
-    rt.wheel(view.x + 100.0, view.y + 60.0, 180.0);
-    settled(&mut rt);
-    assert_eq!(rt.scroll_at_bottom("provisional"), Some(false));
-    assert_eq!(rect(&rt, "working-indicator").y, line.y);
-    press(&mut rt, "transcript-latest");
-    settled(&mut rt);
-    assert_eq!(rt.scroll_at_bottom("provisional"), Some(true));
-    assert!(find(&rt, "transcript-latest").is_none());
-    assert_eq!(focused(&rt).as_deref(), Some("composer"));
+    for worktree in [false, true] {
+        let (mut rt, _replies) = on_the_landing();
+        if worktree {
+            rt.update(|w, _| w.model.landing_mut().set_new_worktree(Some(intent())));
+        }
+        sends(&mut rt, &"Read this very long first prompt. ".repeat(160));
+        let view = rect(&rt, "provisional");
+        let line = rect(&rt, "working-indicator");
+        assert!((line.bottom() - view.bottom()).abs() < 1.0);
+        rt.wheel(view.x + 100.0, view.y + 60.0, 180.0);
+        settled(&mut rt);
+        assert_eq!(rt.scroll_at_bottom("provisional"), Some(false));
+        assert_eq!(rect(&rt, "working-indicator").y, line.y);
+        press(&mut rt, LATEST);
+        settled(&mut rt);
+        assert_eq!(rt.scroll_at_bottom("provisional"), Some(true));
+        assert!(find(&rt, LATEST).is_none());
+        assert_eq!(focused(&rt).as_deref(), Some("composer"));
+    }
 }
 
 #[test]
@@ -531,7 +537,7 @@ fn the_first_prompt_shows_at_once_as_a_provisional_session_with_the_composer_at_
         said(&rt, &crate::transcript::text_key(&bubble)),
         "Draw the landing"
     );
-    let column = rect(&rt, "provisional-rows");
+    let column = rect(&rt, "rows");
     let drawn = rect(&rt, &bubble);
     assert!(
         (drawn.right() - column.right()).abs() < 1.0,

@@ -423,32 +423,49 @@ fn working_indicator_stays_at_the_foot_while_reading_earlier_messages() {
 }
 
 #[test]
+fn waiting_and_monitoring_keep_their_clock_beside_latest() {
+    let since = Some(SessionTimestamp(crate::testing::NOW - 65_000));
+    for (working, monitoring, label) in [
+        (since, None, "Waiting for subagents"),
+        (None, since, "Monitoring"),
+    ] {
+        let mut snapshot = fixtures::snapshot(&fixtures::session(), label);
+        fixtures::settled_conversation(&mut snapshot, 20);
+        snapshot.session.working_since = working;
+        snapshot.session.monitoring_since = monitoring;
+        let (mut rt, _) = reading(&snapshot);
+        let (x, y) = rt.find(WORKING_INDICATOR).unwrap();
+        rt.wheel(x, y, 300.0);
+        frames(&mut rt, 30);
+        assert!(find(&rt, LATEST).is_some());
+        assert_eq!(text_of(&rt, "working-indicator-label"), label);
+        let clock = element(&rt, "working-indicator-detail");
+        assert!(!clock.text_cut);
+        assert!((clock.rect[1] + clock.rect[3] / 2.0 - y).abs() < 1.0);
+    }
+}
+
+#[test]
 fn latest_shares_the_working_line_and_returns_to_following_without_taking_focus() {
     let (mut snapshot, answer) = conversation("Follow latest", 40);
     snapshot.session.working_since = Some(SessionTimestamp(1_000));
     let (mut rt, _replies) = reading(&snapshot);
     let viewport = viewport_key(&SessionReference::new(Outlook::Local, snapshot.session.id));
     let (x, y) = rt.find(&viewport).unwrap();
-    let focus = |rt: &Runtime<Window>| {
-        rt.elements()
-            .into_iter()
-            .find(|e| e.focused && !e.exiting)
-            .and_then(|e| e.key)
-    };
-    let before = focus(&rt).expect("composer has focus");
-    assert!(find(&rt, "transcript-latest").is_none());
+    assert!(element(&rt, "composer").focused);
+    assert!(find(&rt, LATEST).is_none());
     rt.wheel(x, y, 30.0);
     frames(&mut rt, 20);
-    let latest = element(&rt, "transcript-latest");
+    let latest = element(&rt, LATEST);
     assert_eq!(latest.role, "button");
     assert_eq!(latest.label.as_deref(), Some("Latest"));
     let line = element(&rt, WORKING_INDICATOR).rect;
     assert!((latest.rect[1] + latest.rect[3] / 2.0 - line[1] - line[3] / 2.0).abs() < 1.0);
     assert!(latest.rect[0] > line[0] + line[2] / 2.0);
-    press(&mut rt, "transcript-latest");
+    press(&mut rt, LATEST);
     frames(&mut rt, 45);
-    assert_eq!(focus(&rt).as_ref(), Some(&before));
-    assert!(find(&rt, "transcript-latest").is_none());
+    assert!(element(&rt, "composer").focused);
+    assert!(find(&rt, LATEST).is_none());
     stream(
         &mut rt,
         &snapshot,
@@ -457,7 +474,7 @@ fn latest_shares_the_working_line_and_returns_to_following_without_taking_focus(
     );
     for _ in 0..60 {
         rt.frame(1.0 / 60.0);
-        assert!(find(&rt, "transcript-latest").is_none());
+        assert!(find(&rt, LATEST).is_none());
     }
     assert_eq!(rt.scroll_at_bottom(&viewport), Some(true));
 }
@@ -473,7 +490,7 @@ fn latest_outlives_work_then_gives_the_whole_view_back_at_the_bottom() {
     rt.wheel(x, y, 300.0);
     frames(&mut rt, 30);
     assert_eq!(rt.scroll_at_bottom(&viewport), Some(false));
-    let before = element(&rt, "transcript-latest").rect;
+    let before = element(&rt, LATEST).rect;
     stream(
         &mut rt,
         &snapshot,
@@ -491,11 +508,11 @@ fn latest_outlives_work_then_gives_the_whole_view_back_at_the_bottom() {
     );
     frames(&mut rt, 30);
     assert!(find(&rt, WORKING_INDICATOR).is_none());
-    assert_eq!(element(&rt, "transcript-latest").rect, before);
-    let (x, y) = rt.find("transcript-latest").unwrap();
+    assert_eq!(element(&rt, LATEST).rect, before);
+    let (x, y) = rt.find(LATEST).unwrap();
     rt.wheel(x, y, -300.0);
     frames(&mut rt, 45);
-    assert!(find(&rt, "transcript-latest").is_none());
+    assert!(find(&rt, LATEST).is_none());
     let bottom = |key: &str| crate::testing::rect(&rt, key).bottom();
     assert!((bottom(&message_key(answer)) - bottom(&viewport)).abs() < 1.0);
 }
@@ -740,7 +757,7 @@ fn working_indicator_glides_down_then_locks_at_composer_as_short_transcript_over
     let line = crate::testing::rect(&rt, WORKING_INDICATOR);
     assert!(line.bottom() < crate::testing::rect(&rt, &viewport).bottom() - 100.0);
     assert!((line.y - crate::testing::rect(&rt, &message_key(answer)).bottom()).abs() < 1.0);
-    assert!(find(&rt, "transcript-latest").is_none());
+    assert!(find(&rt, LATEST).is_none());
 }
 
 #[test]

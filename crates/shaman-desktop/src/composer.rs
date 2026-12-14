@@ -56,7 +56,7 @@ use crate::chords::{ListStep, command_label, list_step, tooltip_with_chord};
 use crate::icons;
 use crate::platform::Platform;
 use crate::theme::{self, Styles};
-use crate::transcript::{COLUMN, viewport_key};
+use crate::transcript::COLUMN;
 use crate::window::Window;
 
 pub(crate) mod attachments;
@@ -815,15 +815,6 @@ pub(crate) fn key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     let at_end = collapsed && caret == window.composer.text.len();
-    if bare(ev.mods) && matches!(ev.key, Key::PageUp | Key::PageDown) {
-        let pages = if ev.key == Key::PageUp { -1 } else { 1 };
-        if let Some(session) = window.model.open().reference() {
-            tx.scroll_page(viewport_key(session), pages);
-        } else if window.model.provisional().is_some() {
-            tx.scroll_page(crate::transcript::foot::PROVISIONAL, pages);
-        }
-        return true;
-    }
     if let Some(step) = list_step(window.platform, ev) {
         match step {
             ListStep::Previous if collapsed && caret == 0 => return window.recall(true),
@@ -841,7 +832,7 @@ pub(crate) fn key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     // Follow latest, once the caret is at the draft's end; before then the chord takes the caret there, as the
     // editor's own.
-    at_end && crate::transcript::follow_key(window, ev, tx)
+    crate::transcript::nav::scroll_key(window, ev, tx, at_end)
 }
 
 /// An interrupt armed, as the window times its lapse on Rune's frame clock: when the model says it lapses, and the
