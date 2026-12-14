@@ -277,7 +277,7 @@ starts, and `--camera granted` opens it with nothing to read.
 
 ```sh
 xcrun simctl launch --terminate-running-process "$UDID" com.jaketucker.shaman --fake fresh \
-  --scan https://example.com --scan shaman-v1-fake-workstation
+  --scan https://example.com --scan shaman-v2-fake-workstation
 ```
 
 **Relays.** A login at a Relay opens GitHub in the system's authentication sheet (`ASWebAuthenticationSession`), over

@@ -34,7 +34,7 @@ final class PosedBookTests: XCTestCase {
     let app = try Pose.book.launched(
       self,
       [
-        "--fake", "fresh", "--forget-scene", "--scan", "shaman-v1-fake-workstation", "--scan-every", "20",
+        "--fake", "fresh", "--forget-scene", "--scan", "shaman-v2-fake-workstation", "--scan-every", "20",
       ])
     XCTAssertTrue(app.staticTexts["Pair with a server"].waitForExistence(timeout: 10), "pairing alone is offered")
     let window = app.window.frame

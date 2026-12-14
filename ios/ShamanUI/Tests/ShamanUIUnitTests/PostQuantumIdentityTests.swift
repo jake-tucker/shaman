@@ -8,7 +8,7 @@ import Testing
 @testable import ShamanUI
 
 /// In-memory `PhoneBlobStore` for unhosted package unit tests (no Keychain entitlement required).
-private final class MemoryPhoneBlobStore: PhoneBlobStore {
+final class MemoryPhoneBlobStore: PhoneBlobStore {
   let items = Mutex<[String: Data]>([:])
   let locked = Atomic<Bool>(false)
 

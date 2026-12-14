@@ -5,7 +5,7 @@ import XCTest
 /// turned iPhone 18 Pro Max, and the scanner's picture takes the whole width, its words at the bottom in the middle.
 final class PairingColumnTests: TurningTestCase {
   /// The Invite the fake reads as the workstation's.
-  private let invite = "shaman-v1-fake-workstation"
+  private let invite = "shaman-v2-fake-workstation"
 
   /// Waits until the form on screen reads in a column at most 700 points across, in the middle of the window.
   @MainActor

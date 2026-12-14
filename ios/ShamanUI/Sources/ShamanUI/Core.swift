@@ -65,9 +65,6 @@ public protocol DeviceCore: AnyObject, Sendable {
   /// What the screen where pairing begins says to do.
   func pairingPrompt() -> String
 
-  /// What the screen where pairing begins says once CLI `--qr` is removed at cutover (#1146, ADR-0118).
-  func pairingPromptV2() -> String
-
   /// What the scanner's screen and the offer to scan say, of which the app shows whichever the camera calls for.
   func scanWords() -> ScanWords
 
@@ -77,10 +74,6 @@ public protocol DeviceCore: AnyObject, Sendable {
 
   /// Reads `invite` for the confirmation screen, dialling nothing.
   func readInvite(_ invite: String) -> InviteReading
-
-  /// Reads a version 2 `invite` for the confirmation screen, dialling nothing, preserving older-machine vs update-app
-  /// vs malformed guidance (ADR-0118, staged for cutover #1146).
-  func readInviteV2(_ invite: String) -> InviteReading
 
   /// Logs in at the Relay a login offer hands back, which a Remote of this phone's or the Invite last read offers: how
   /// the login stands, now and on every change, from asking for a code to done or failed. The stream ending before the

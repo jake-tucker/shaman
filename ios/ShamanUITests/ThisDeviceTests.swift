@@ -86,39 +86,23 @@ final class ThisDeviceTests: XCTestCase {
     XCTAssertTrue(field.waitForExistence(timeout: 10))
     XCTAssertEqual(field.value as? String, "Pocket")
     XCTAssertEqual(app.staticTexts["device.version"].label, "Version, 0.1.0 (1)")
-    XCTAssertEqual(app.staticTexts["device.protocol"].label, "Protocol, 116")
+    XCTAssertEqual(app.staticTexts["device.protocol"].label, "Protocol, 147")
   }
 
   @MainActor
-  func testTheKeysFingerprintIsShownAndStaysAcrossARelaunch() {
+  func testTheFreshPhoneDefersIdentityCreationAcrossARelaunch() {
     let directory = ownDirectory()
     var app = launched(in: directory)
-    let shown = fingerprint(app)
-    XCTAssertEqual(shown.count, 64, shown)
-    XCTAssertTrue(shown.allSatisfy(\.isHexDigit), shown)
-    attach("This device with its fingerprint")
+    let identity = app.staticTexts["device.identity"]
+    XCTAssertTrue(identity.waitForExistence(timeout: 10))
+    XCTAssertTrue(identity.label.contains("No identity created yet"), identity.label)
+    attach("This device before first identity use")
 
     app.terminate()
     app = launched(in: directory)
-    XCTAssertEqual(fingerprint(app), shown, "the one key, reused")
-  }
-
-  @MainActor
-  func testUnderANewKeyTheNameStaysAndTheFingerprintIsTheNewKeys() {
-    let directory = ownDirectory()
-    var app = launched(in: directory)
-    let lost = fingerprint(app)
-    rename(app, to: "Pocket")
-    XCTAssertEqual(app.textFields["device.name"].value as? String, "Pocket")
-    app.terminate()
-
-    // The Keychain no longer holds the key the records were kept under.
-    let newKey = "\(directory)-new"
-    addTeardownBlock { @MainActor in self.remove("\(directory)-gone", key: newKey) }
-    app = launched(in: directory, key: newKey)
-    let new = fingerprint(app)
-    XCTAssertNotEqual(new, lost)
-    XCTAssertEqual(app.textFields["device.name"].value as? String, "Pocket", "the name stays")
+    let relaunched = app.staticTexts["device.identity"]
+    XCTAssertTrue(relaunched.waitForExistence(timeout: 10))
+    XCTAssertTrue(relaunched.label.contains("No identity created yet"), relaunched.label)
   }
 
   @MainActor
