@@ -2205,18 +2205,44 @@ impl ServingController {
         self.serving.subscribe()
     }
 
+    /// Enclosing serving handshake budget (10 seconds by default, injectable
+    /// in tests via [`Self::with_handshake_timeout`]).
+    pub(crate) fn handshake_timeout(&self) -> tokio::time::Duration {
+        self.handshake_timeout
+    }
+
     /// Hands the Serving side's acceptor a connection a Relay carried to this
     /// Server, to be taken as one dialled to its listener is: through the
     /// same TLS 1.3 handshake, pinned Peer keys, enrollment and revocation.
     /// It is dropped unless the Server is still in the stretch of Serving
     /// numbered `stretch`, which the join it carries was taken up in, or
     /// where the acceptor has more waiting on it than it takes.
+    #[cfg(test)]
     pub(crate) fn accept_carried(
         &self,
         stream: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
         stretch: u64,
         relay: &str,
     ) {
+        self.accept_carried_with_deadline(stream, stretch, relay, None);
+    }
+
+    /// Like [`Self::accept_carried`], carrying an enclosing handshake deadline
+    /// started when the Relay `Reach { join }` arrived so carried opening and
+    /// the inner TLS handshake share one 10-second serving handshake budget.
+    pub(crate) fn accept_carried_with_deadline(
+        &self,
+        stream: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
+        stretch: u64,
+        relay: &str,
+        deadline: Option<tokio::time::Instant>,
+    ) {
+        if deadline.is_some_and(|dl| dl <= tokio::time::Instant::now()) {
+            tracing::debug!(
+                "a connection a Relay carried had already exhausted its handshake budget"
+            );
+            return;
+        }
         let carried = self
             .carried
             .lock()
@@ -2228,6 +2254,7 @@ impl ServingController {
             stream: Box::new(stream),
             from: ArrivedFrom::Relay(relay.into()),
             closes_with: None,
+            deadline,
         };
         if carried.is_none_or(|carried| carried.try_send(arrival).is_err()) {
             tracing::debug!("a connection a Relay carried was dropped untaken");
@@ -3509,6 +3536,10 @@ struct Arrival {
     /// What closes the connection beside its Peer's revocation and Serving
     /// stopping: for one dialled to the listener, that listener's stopping.
     closes_with: Option<Arc<ConnectionRevocation>>,
+    /// Optional enclosing handshake deadline started before this arrival
+    /// entered the acceptor (e.g. when a Relay `Reach { join }` arrived so
+    /// carried opening + TLS handshake share one 10-second serving budget).
+    deadline: Option<tokio::time::Instant>,
 }
 
 /// Where a connection the Serving side accepts came from, as what is logged
@@ -3549,6 +3580,7 @@ fn dialled_to(listener: TcpListener) -> Arrivals {
                         stream: Box::new(stream),
                         from: ArrivedFrom::Direct(network_address),
                         closes_with: None,
+                        deadline: None,
                     };
                     return Some((arrival, listener));
                 }
@@ -3627,6 +3659,7 @@ async fn listen_wsl(
                     stream,
                     from: ArrivedFrom::Wsl { port },
                     closes_with: Some(closes_with.clone()),
+                    deadline: None,
                 });
                 {
                     let mut waiting = waiting
@@ -3752,8 +3785,21 @@ impl PairingAcceptor {
                     let signer = self.signer.clone();
                     let interactive = self.interactive.clone();
                     self.handshakes.spawn(async move {
-                        let by = tokio::time::Instant::now() + handshake_timeout;
-                        let sign_ctx = SignContext::inbound().with_budget(handshake_timeout);
+                        let now = tokio::time::Instant::now();
+                        let default_by = now + handshake_timeout;
+                        let by = arrival.deadline.map_or(default_by, |dl| dl.min(default_by));
+                        let initial_remaining = by.saturating_duration_since(now);
+                        if initial_remaining.is_zero() {
+                            return Some((
+                                Ok(Err(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "serving handshake budget exhausted before handshake started",
+                                ))),
+                                arrival.from,
+                                arrival.closes_with,
+                            ));
+                        }
+                        let sign_ctx = SignContext::inbound().with_budget(initial_remaining);
                         let handshake = match &arrival.from {
                             ArrivedFrom::Direct(_) | ArrivedFrom::Wsl { .. } => {
                                 let accept = pq_tls_accept_with_context(
@@ -3790,6 +3836,18 @@ impl PairingAcceptor {
                                     .is_some_and(|mut protocols| {
                                         protocols.any(|protocol| protocol == INTERACTIVE_ALPN)
                                     });
+                                let remaining =
+                                    by.saturating_duration_since(tokio::time::Instant::now());
+                                if remaining.is_zero() {
+                                    return Some((
+                                        Ok(Err(std::io::Error::new(
+                                            std::io::ErrorKind::TimedOut,
+                                            "serving handshake budget exhausted",
+                                        ))),
+                                        arrival.from,
+                                        arrival.closes_with,
+                                    ));
+                                }
                                 if wants_interactive {
                                     let coordinator = interactive
                                         .lock()
@@ -3798,7 +3856,12 @@ impl PairingAcceptor {
                                     if let (Some(coordinator), Ok(relay_addr)) =
                                         (coordinator, CanonicalRelayAddress::parse(&**way))
                                         && let Ok((channel, tls_stream)) = coordinator
-                                            .complete_lazy_handshake(&signer, &relay_addr, start)
+                                            .complete_lazy_handshake(
+                                                &signer,
+                                                &relay_addr,
+                                                start,
+                                                remaining,
+                                            )
                                             .await
                                     {
                                         // Release the bounded serving handshake slot immediately
@@ -3814,7 +3877,6 @@ impl PairingAcceptor {
                                     }
                                     return None;
                                 }
-                                let remaining = by.saturating_duration_since(tokio::time::Instant::now());
                                 let finish = pq_tls_finish_handshake_with_context(
                                     start,
                                     tls.carried_config.clone(),

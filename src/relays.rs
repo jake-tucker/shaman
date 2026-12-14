@@ -32,7 +32,7 @@ use std::{
 use anyhow::Result;
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
-use shaman_relay_protocol::{self as relay_protocol, Bytes, Refusal, RelayMessage, ServerMessage};
+use shaman_relay_protocol::{self as relay_protocol, Refusal, RelayMessage, ServerMessage};
 use tokio::{
     sync::{Notify, watch},
     task::{JoinHandle, JoinSet},
@@ -727,49 +727,55 @@ impl RelayController {
             tracing::debug!("a Relay asked more joins of this Server than it takes up at once");
             return;
         }
+        let budget = self.layer().serving.handshake_timeout();
+        let enclosing_deadline = std::time::Instant::now() + budget;
+        let deadline = tokio::time::Instant::now() + budget;
         let controller = self.clone();
         let address = address.to_owned();
         let hand_off = session.hand_off();
         session.take_ups.spawn(async move {
-            controller.accept_join(&address, join, hand_off).await;
+            controller
+                .accept_join(&address, join, hand_off, enclosing_deadline, deadline)
+                .await;
         });
     }
 
-    /// Opens a connection to the Relay at `address`, proving the Server's
-    /// key, takes up the join named `join` on it, and hands what the join
-    /// then carries to the Serving side, whose acceptor judges it as it
-    /// does a connection dialled to its listener — where `hand_off` still
+    /// Opens a connection to the Relay at `address`, proving the Server's key
+    /// under [`shaman_identity::SignOrigin::Inbound`], takes up the join named
+    /// `join` within the shared enclosing handshake budget started on
+    /// `Reach { join }`, and hands what the join then carries to the Serving
+    /// side with the remaining handshake deadline — where `hand_off` still
     /// stands once the join is made.
-    async fn accept_join(&self, address: &str, join: Vec<u8>, hand_off: HandOff) {
-        let answer_timeout = self.layer().timings.answer_timeout;
-        let Ok((mut conversation, _)) = self.client.dial(address).await else {
+    async fn accept_join(
+        &self,
+        address: &str,
+        join: Vec<u8>,
+        hand_off: HandOff,
+        enclosing_deadline: std::time::Instant,
+        deadline: tokio::time::Instant,
+    ) {
+        let sign_ctx =
+            shaman_identity::SignContext::inbound().with_enclosing_deadline(enclosing_deadline);
+        let Ok(carried) = self
+            .client
+            .take_up_join_with_context(address, join, sign_ctx)
+            .await
+        else {
             tracing::debug!("a join a Relay asked of this Server could not be taken up");
             return;
         };
-        if conversation
-            .say(&ServerMessage::Accept { join: Bytes(join) })
-            .await
-            .is_err()
-        {
-            return;
-        }
-        match tokio::time::timeout(answer_timeout, conversation.hear()).await {
-            Ok(Some(RelayMessage::Joined)) => {
-                // Judged and handed on while the Relays are held, so no change
-                // to the choice to Serve through the Relay comes between.
-                let _relays = self.client.lock();
-                if hand_off.stands() {
-                    let carried = self.client.carry(conversation);
-                    self.layer()
-                        .serving
-                        .accept_carried(carried, hand_off.waited.stretch, address);
-                } else {
-                    tracing::debug!(
-                        "a join was made through a Relay this Server no longer waits at"
-                    );
-                }
-            }
-            _ => tracing::debug!("a Relay did not make the join this Server took up"),
+        // Judged and handed on while the Relays are held, so no change
+        // to the choice to Serve through the Relay comes between.
+        let _relays = self.client.lock();
+        if hand_off.stands() {
+            self.layer().serving.accept_carried_with_deadline(
+                carried,
+                hand_off.waited.stretch,
+                address,
+                Some(deadline),
+            );
+        } else {
+            tracing::debug!("a join was made through a Relay this Server no longer waits at");
         }
     }
 }
@@ -1514,5 +1520,260 @@ mod tests {
 
         relays.shutdown();
         probe_server.abort();
+    }
+
+    /// Taking up a Relay-requested join (`Reach { join }`) must:
+    /// 1. Sign its outgoing join-accept WebSocket proof under
+    ///    `SignOrigin::Inbound` with an enclosing deadline (never `Local`).
+    /// 2. Share ONE enclosing serving handshake budget across carried opening
+    ///    and the inner TLS handshake instead of starting a fresh timer after
+    ///    `Joined`.
+    #[tokio::test]
+    async fn accept_join_signs_inbound_and_shares_enclosing_handshake_budget() {
+        use std::sync::Mutex;
+
+        use axum::{
+            Router,
+            extract::ws::{Message, WebSocket, WebSocketUpgrade},
+            routing::get,
+        };
+        use futures_util::StreamExt;
+        use shaman_identity::{
+            CanonicalIdentity, IdentitySigner, PendingSignature, SignContext, SignError,
+            SignOrigin, Signer, SoftwareMlDsa87Signer,
+        };
+        use shaman_relay_protocol::{Account, Bytes};
+
+        struct RecordingSigner {
+            inner: SoftwareMlDsa87Signer,
+            recorded: Arc<Mutex<Vec<(SignOrigin, bool)>>>,
+        }
+
+        impl Signer for RecordingSigner {
+            fn identity(&self) -> &CanonicalIdentity {
+                Signer::identity(&self.inner)
+            }
+
+            fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SignError> {
+                Signer::sign(&self.inner, message)
+            }
+
+            fn sign_with_context(
+                &self,
+                message: &[u8],
+                context: &SignContext,
+            ) -> Result<Vec<u8>, SignError> {
+                self.recorded
+                    .lock()
+                    .unwrap()
+                    .push((context.origin, context.enclosing_deadline.is_some()));
+                Signer::sign_with_context(&self.inner, message, context)
+            }
+
+            fn submit_with_context(
+                &self,
+                message: Vec<u8>,
+                context: &SignContext,
+            ) -> Result<PendingSignature, SignError> {
+                self.recorded
+                    .lock()
+                    .unwrap()
+                    .push((context.origin, context.enclosing_deadline.is_some()));
+                Signer::submit_with_context(&self.inner, message, context)
+            }
+        }
+
+        async fn send_msg(ws: &mut WebSocket, msg: &RelayMessage) {
+            let text = serde_json::to_string(msg).unwrap();
+            let _ = ws.send(Message::Text(text.into())).await;
+        }
+
+        async fn recv_msg(ws: &mut WebSocket) -> Option<ServerMessage> {
+            while let Some(Ok(frame)) = ws.next().await {
+                if let Message::Text(text) = frame {
+                    return serde_json::from_str(&text).ok();
+                }
+            }
+            None
+        }
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let (software_signer, _) = SoftwareMlDsa87Signer::generate().unwrap();
+        let signer = IdentitySigner::new(RecordingSigner {
+            inner: software_signer,
+            recorded: Arc::clone(&recorded),
+        });
+
+        // Shared enclosing budget = 320 ms; mock relay consumes 180 ms before
+        // replying `Joined`, then stalls on the inner TLS handshake so the
+        // serving acceptor must close the carried stream within the remaining
+        // ~140 ms (total well below 2 * 320 ms = 640 ms).
+        let handshake_budget = Duration::from_millis(320);
+        let carried_opening_delay = Duration::from_millis(180);
+
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel::<(Duration, Duration)>();
+        let closed_tx = Arc::new(Mutex::new(Some(closed_tx)));
+        let reach_sent_at = Arc::new(Mutex::new(None::<tokio::time::Instant>));
+
+        let relay_addr = addr.clone();
+        let reach_sent_at_srv = Arc::clone(&reach_sent_at);
+        let app = Router::new().route(
+            shaman_relay_protocol::ENDPOINT_PATH,
+            get(move |ws: WebSocketUpgrade| {
+                let relay_addr = relay_addr.clone();
+                let closed_tx = Arc::clone(&closed_tx);
+                let reach_sent_at = Arc::clone(&reach_sent_at_srv);
+                async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        let Some(ServerMessage::Hello { .. }) = recv_msg(&mut socket).await else {
+                            return;
+                        };
+                        send_msg(
+                            &mut socket,
+                            &RelayMessage::Challenge {
+                                version: shaman_relay_protocol::v2::VERSION,
+                                nonce: Bytes(vec![7u8; 32]),
+                                relay: relay_addr,
+                            },
+                        )
+                        .await;
+                        let Some(ServerMessage::Proof { .. }) = recv_msg(&mut socket).await else {
+                            return;
+                        };
+                        send_msg(
+                            &mut socket,
+                            &RelayMessage::Proven {
+                                login: Some(Account {
+                                    provider: "test".to_owned(),
+                                    username: "alice".to_owned(),
+                                }),
+                            },
+                        )
+                        .await;
+
+                        match recv_msg(&mut socket).await {
+                            Some(ServerMessage::Wait) => {
+                                send_msg(&mut socket, &RelayMessage::Waiting).await;
+                                *reach_sent_at.lock().unwrap() = Some(tokio::time::Instant::now());
+                                send_msg(
+                                    &mut socket,
+                                    &RelayMessage::Reach {
+                                        join: Bytes(vec![42u8; 32]),
+                                    },
+                                )
+                                .await;
+                                while recv_msg(&mut socket).await.is_some() {}
+                            }
+                            Some(ServerMessage::Accept { .. }) => {
+                                tokio::time::sleep(carried_opening_delay).await;
+                                let joined_at = tokio::time::Instant::now();
+                                send_msg(&mut socket, &RelayMessage::Joined).await;
+                                // Stall (send no TLS ClientHello) and measure how long
+                                // the serving acceptor keeps this carried stream open.
+                                while let Some(Ok(frame)) = socket.next().await {
+                                    if matches!(frame, Message::Close(_)) {
+                                        break;
+                                    }
+                                }
+                                let closed_at = tokio::time::Instant::now();
+                                let since_reach = reach_sent_at
+                                    .lock()
+                                    .unwrap()
+                                    .map_or(Duration::ZERO, |t| closed_at.duration_since(t));
+                                let since_joined = closed_at.duration_since(joined_at);
+                                if let Some(tx) = closed_tx.lock().unwrap().take() {
+                                    let _ = tx.send((since_reach, since_joined));
+                                }
+                            }
+                            _ => {}
+                        }
+                    })
+                }
+            }),
+        );
+        let relay_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join(crate::pairing::relay::RELAYS_FILE),
+            serde_json::json!([{
+                "address": addr,
+                "logged_in": true,
+                "login_needed": false,
+                "serve_through": true,
+            }])
+            .to_string(),
+        )
+        .unwrap();
+
+        let identity = IdentityKey::given(directory.path(), signer).unwrap();
+        let serving = ServingController::for_tests(
+            directory.path(),
+            identity,
+            "http://127.0.0.1:1".to_owned(),
+        )
+        .with_handshake_timeout(handshake_budget);
+        serving
+            .adopt(crate::protocol::ServingSettings {
+                enabled: true,
+                bind_address: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                port: 0,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let relays = RelayController::new(
+            directory.path(),
+            WorkspacePaths::default(),
+            serving.clone(),
+            RelayTimings {
+                answer_timeout: Duration::from_secs(2),
+                retry_initial: Duration::from_millis(50),
+                retry_max: Duration::from_millis(100),
+                heartbeat_interval: Duration::from_secs(30),
+                heartbeat_timeout: Duration::from_secs(10),
+            },
+            Uuid::new_v4(),
+        )
+        .unwrap();
+        relays.start();
+
+        let (since_reach, since_joined) = tokio::time::timeout(Duration::from_secs(3), closed_rx)
+            .await
+            .expect("carried connection closed when shared handshake budget elapsed")
+            .expect("relay observed carried close");
+
+        // 1. Wait connection signed under Local; join take-up signed under Inbound
+        //    with an enclosing deadline.
+        let signs = recorded.lock().unwrap().clone();
+        assert!(
+            signs.iter().any(|(origin, _)| *origin == SignOrigin::Local),
+            "waiting connection must sign under Local: {signs:?}"
+        );
+        assert!(
+            signs
+                .iter()
+                .any(|(origin, has_deadline)| *origin == SignOrigin::Inbound && *has_deadline),
+            "accept_join must sign under SignOrigin::Inbound with an enclosing deadline: {signs:?}"
+        );
+
+        // 2. Carried opening (~180 ms) + stalled TLS handshake shared the single
+        //    320 ms budget instead of getting a fresh 320 ms timer after `Joined`.
+        assert!(
+            since_joined < handshake_budget.saturating_sub(Duration::from_millis(40)),
+            "inner TLS wait after Joined ({since_joined:?}) must use only the remaining budget \
+             (not a fresh {handshake_budget:?} timer); total since Reach = {since_reach:?}"
+        );
+
+        relays.shutdown();
+        serving.shutdown().await;
+        relay_task.abort();
     }
 }

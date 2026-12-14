@@ -467,6 +467,42 @@ impl<H: RelayHooks> RelayJoiner<H> {
         conversation.carried(self.carrying.stop())
     }
 
+    /// Takes up a Relay-requested join named `join` on a fresh proven
+    /// connection, always attributing signing to
+    /// [`shaman_identity::SignOrigin::Inbound`] and enforcing the enclosing
+    /// deadline in `sign_context` (Spec #1130 "Capacity").
+    pub async fn take_up_join_with_context(
+        &self,
+        address: &str,
+        join: Vec<u8>,
+        sign_context: shaman_identity::SignContext,
+    ) -> std::result::Result<CarriedStream, DialFailure> {
+        if !canonical_relay(address) {
+            return Err(DialFailure::Refused(format!(
+                "{}; {ADDED_AGAIN}",
+                undiallable(address)
+            )));
+        }
+        let material =
+            self.identity
+                .material()
+                .await
+                .map_err(|failure| DialFailure::IdentityUnavailable {
+                    message: failure.message,
+                    problem: failure.identity_problem,
+                })?;
+        self.dialer
+            .take_up_join_with_context(
+                address,
+                &material.signer,
+                join,
+                self.timings.answer_timeout,
+                self.carrying.stop(),
+                sign_context,
+            )
+            .await
+    }
+
     /// This machine's full 32-byte BLAKE3-256 identity fingerprint pin.
     pub async fn fingerprint(&self) -> std::result::Result<Fingerprint, PairingFailure> {
         Ok(self.identity.material().await?.fingerprint())
@@ -662,6 +698,18 @@ impl<H: RelayHooks> RelayClient<H> {
     /// See [`RelayJoiner::carry`].
     pub fn carry(&self, conversation: Conversation) -> CarriedStream {
         self.joiner.carry(conversation)
+    }
+
+    /// See [`RelayJoiner::take_up_join_with_context`].
+    pub async fn take_up_join_with_context(
+        &self,
+        address: &str,
+        join: Vec<u8>,
+        sign_context: shaman_identity::SignContext,
+    ) -> std::result::Result<CarriedStream, DialFailure> {
+        self.joiner
+            .take_up_join_with_context(address, join, sign_context)
+            .await
     }
 
     /// See [`RelayJoiner::fingerprint`].
