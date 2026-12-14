@@ -279,14 +279,15 @@ pub(crate) fn cluster(window: &Window, fit: Fit, kit: &Kit, layer: &mut Vec<El>)
     let resolved = (!elsewhere)
         .then(|| crate::band::resolved(window))
         .flatten();
+    let is_live = resolved.as_ref().is_some_and(|r| r.is_live);
     let links = resolved
         .as_ref()
         .and_then(|r| r.band.links.as_ref())
-        .map(|pill| links(window, pill, fit, kit));
+        .map(|pill| links(window, pill, fit, is_live, kit));
     let git = resolved
         .as_ref()
         .and_then(|r| r.band.git.as_ref())
-        .map(|pill| git(window, pill, fit.words, kit, layer));
+        .map(|pill| git(window, pill, fit.words, is_live, kit, layer));
     let mut work = row().key(WORK_KEY).gap(APART).center_y();
     if links.is_none() && git.is_none() {
         // The gap the toolbar parts it by is taken back.
@@ -299,7 +300,7 @@ pub(crate) fn cluster(window: &Window, fit: Fit, kit: &Kit, layer: &mut Vec<El>)
         })
 }
 
-fn links(window: &Window, pill: &LinksPill, fit: Fit, kit: &Kit) -> El {
+fn links(window: &Window, pill: &LinksPill, fit: Fit, is_live: bool, kit: &Kit) -> El {
     let c = &kit.c;
     let open = matches!(
         window.model.work().sheet(),
@@ -388,10 +389,21 @@ fn links(window: &Window, pill: &LinksPill, fit: Fit, kit: &Kit) -> El {
         .expanded(open)
         .cursor(Cursor::Pointer)
         .preserve_focus_on_press(true)
-        .on_press(invokes(SemanticCommandId::LinksToggle))
+        .on_press(move |window: &mut Window, tx: &mut rune::Tx| {
+            if is_live {
+                invokes(SemanticCommandId::LinksToggle)(window, tx);
+            }
+        })
 }
 
-fn git(window: &Window, pill: &GitPill, says: bool, kit: &Kit, layer: &mut Vec<El>) -> El {
+fn git(
+    window: &Window,
+    pill: &GitPill,
+    says: bool,
+    is_live: bool,
+    kit: &Kit,
+    layer: &mut Vec<El>,
+) -> El {
     let c = &kit.c;
     let (mark, called) = match pill {
         GitPill::Running(phase) => (
@@ -434,7 +446,11 @@ fn git(window: &Window, pill: &GitPill, says: bool, kit: &Kit, layer: &mut Vec<E
         .cursor(Cursor::Pointer)
         .preserve_focus_on_press(true)
         // What stopped part way is turned back to rather than begun anew, and so is what runs.
-        .on_press(invokes(SemanticCommandId::GitActionsToggle));
+        .on_press(move |window: &mut Window, tx: &mut rune::Tx| {
+            if is_live {
+                invokes(SemanticCommandId::GitActionsToggle)(window, tx);
+            }
+        });
     let open = window.pr.menu_open;
     let trigger = kit
         .interactive(
@@ -450,8 +466,8 @@ fn git(window: &Window, pill: &GitPill, says: bool, kit: &Kit, layer: &mut Vec<E
         .help("More git actions")
         .cursor(Cursor::Pointer)
         .preserve_focus_on_press(true)
-        .on_press(|window: &mut Window| {
-            if window.model.open().snapshot().is_some() {
+        .on_press(move |window: &mut Window| {
+            if is_live {
                 window.pr.menu_open = !window.pr.menu_open;
             }
         });

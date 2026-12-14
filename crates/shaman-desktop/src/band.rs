@@ -22,7 +22,7 @@ use shaman_client_model::header::{INITIALISING_TITLE, SessionHeader};
 use shaman_client_model::remotes::RemoteRenames;
 use shaman_client_model::subagent_tree::TrailCrumb;
 use shaman_client_model::working::WorkingState;
-use shaman_protocol::SessionReference;
+use shaman_protocol::Outlook;
 
 use crate::icons;
 use crate::platform::Controls;
@@ -30,7 +30,7 @@ use crate::pr::band::Fit;
 use crate::pr::parts::{least_branch, width};
 use crate::theme;
 use crate::unreachable::UNREACHABLE;
-use crate::window::Window;
+use crate::window::{HeldSessionCache, Window};
 
 /// What the band says on the Landing, where no Session is open.
 pub(crate) const NEW_SESSION: &str = "New session";
@@ -64,9 +64,6 @@ pub(crate) fn trail_crumb_key(index: usize) -> String {
     format!("band-trail-{index}")
 }
 
-/// Maximum number of recently visited sessions kept in the per-window band cache.
-const BAND_CACHE_CAP: usize = 64;
-
 /// Owned checkout reading rendered in the band header.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct OwnedCheckout {
@@ -75,9 +72,11 @@ pub(crate) struct OwnedCheckout {
 }
 
 /// Owned snapshot of [`SessionHeader`] so the band can stay mounted across in-flight session
-/// switches and restore visited sessions on frame 0.
+/// switches and restore visited sessions on frame 0 without bleeding another origin's status.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct OwnedSessionHeader {
+    pub(crate) origin: Outlook,
+    pub(crate) remote_unreachable: bool,
     pub(crate) icon: Option<char>,
     pub(crate) title: String,
     pub(crate) title_pending: bool,
@@ -87,9 +86,11 @@ pub(crate) struct OwnedSessionHeader {
     pub(crate) checkout: Option<OwnedCheckout>,
 }
 
-impl From<&SessionHeader<'_>> for OwnedSessionHeader {
-    fn from(header: &SessionHeader<'_>) -> Self {
+impl OwnedSessionHeader {
+    fn from_header(origin: Outlook, remote_unreachable: bool, header: &SessionHeader<'_>) -> Self {
         Self {
+            origin,
+            remote_unreachable,
             icon: header.icon,
             title: header.title.clone(),
             title_pending: header.title_pending,
@@ -119,8 +120,10 @@ pub(crate) struct CachedBand {
 impl CachedBand {
     fn capture(window: &Window, header: &SessionHeader<'_>) -> Self {
         let is_subagent = window.model.is_subagent_session();
+        let origin = window.model.open_origin().clone();
+        let remote_unreachable = window.model.unreachable_remote().is_some();
         Self {
-            header: OwnedSessionHeader::from(header),
+            header: OwnedSessionHeader::from_header(origin, remote_unreachable, header),
             is_subagent,
             trail: if is_subagent {
                 window.model.band_trail()
@@ -137,6 +140,18 @@ impl CachedBand {
             git: window.model.git_pill(),
         }
     }
+
+    fn rename_origins(&mut self, renames: &RemoteRenames) {
+        renames.apply_origin(&mut self.header.origin);
+        if let Some(remote) = &mut self.header.remote
+            && let Some(renamed) = renames.renamed_name(remote)
+        {
+            *remote = renamed.to_owned();
+        }
+        for crumb in &mut self.trail {
+            renames.apply_reference(&mut crumb.reference);
+        }
+    }
 }
 
 /// Resolved band state for the current frame.
@@ -149,86 +164,28 @@ pub(crate) struct ResolvedBand {
 /// in-flight switch to an unvisited session, and restores visited sessions on frame 0.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct BandState {
-    session: Option<SessionReference>,
-    held: Option<CachedBand>,
-    cache: Vec<(SessionReference, CachedBand)>,
+    cache: HeldSessionCache<CachedBand>,
 }
 
 impl BandState {
     pub(crate) fn rename_origins(&mut self, renames: &RemoteRenames) {
-        if let Some(session) = &mut self.session {
-            renames.apply_reference(session);
-        }
-        for (session, band) in &mut self.cache {
-            renames.apply_reference(session);
-            for crumb in &mut band.trail {
-                renames.apply_reference(&mut crumb.reference);
-            }
-        }
-        if let Some(held) = &mut self.held {
-            for crumb in &mut held.trail {
-                renames.apply_reference(&mut crumb.reference);
-            }
-        }
-    }
-
-    fn cached(&self, session: &SessionReference) -> Option<&CachedBand> {
         self.cache
-            .iter()
-            .rev()
-            .find(|(key, _)| key == session)
-            .map(|(_, entry)| entry)
+            .rename_origins_with(renames, CachedBand::rename_origins);
     }
-
-    fn cache_upsert(&mut self, session: SessionReference, entry: CachedBand) {
-        if let Some(pos) = self.cache.iter().position(|(key, _)| *key == session) {
-            self.cache.remove(pos);
-        }
-        self.cache.push((session, entry));
-        if self.cache.len() > BAND_CACHE_CAP {
-            self.cache.remove(0);
-        }
-    }
-
-    fn switch_session(&mut self, session: Option<SessionReference>) {
-        self.session = session;
-        match self.session.clone() {
-            None => self.held = None,
-            Some(next) => {
-                if let Some(cached) = self.cached(&next).cloned() {
-                    self.held = Some(cached);
-                }
-            }
-        }
-    }
-
-    fn record_live(&mut self, band: CachedBand) {
-        if let Some(route) = self.session.clone() {
-            self.cache_upsert(route, band.clone());
-        }
-        self.held = Some(band);
-    }
-}
-
-fn band_blocked(window: &Window) -> bool {
-    let open = window.model.open();
-    open.opening_error().is_some() || open.waiting_for_remote().is_some()
 }
 
 /// Polled on every frame: keeps the band's per-session cache and held snapshot aligned with
 /// the open route.
 pub(crate) fn poll(window: &mut Window) {
     let open_route = window.model.open().route().cloned();
-    if open_route != window.band_state.session {
-        window.band_state.switch_session(open_route);
-    }
-    if band_blocked(window) {
-        window.band_state.held = None;
+    window.band_state.cache.sync_route(open_route);
+    if window.open_route_blocked() {
+        window.band_state.cache.clear_held();
         return;
     }
     if let Some(header) = window.model.session_header() {
         let live = CachedBand::capture(window, &header);
-        window.band_state.record_live(live);
+        window.band_state.cache.record_live(live);
     }
 }
 
@@ -240,7 +197,7 @@ pub(crate) fn poll(window: &mut Window) {
 ///   session opened from the Landing before its snapshot arrives.
 pub(crate) fn resolved(window: &Window) -> Option<ResolvedBand> {
     let route = window.model.open().route()?;
-    if band_blocked(window) {
+    if window.open_route_blocked() {
         return None;
     }
     if let Some(header) = window.model.session_header() {
@@ -249,13 +206,13 @@ pub(crate) fn resolved(window: &Window) -> Option<ResolvedBand> {
             is_live: true,
         });
     }
-    if let Some(cached) = window.band_state.cached(route) {
+    if let Some(cached) = window.band_state.cache.cached(route) {
         return Some(ResolvedBand {
             band: cached.clone(),
             is_live: false,
         });
     }
-    let held = window.band_state.held.as_ref()?;
+    let held = window.band_state.cache.held()?;
     Some(ResolvedBand {
         band: held.clone(),
         is_live: false,
@@ -360,8 +317,12 @@ fn header(window: &Window, fit: Fit, kit: &Kit) -> El {
         if let Some(claimed) = crate::landing::claimed(window) {
             let mut header = window.model.header_of(window.model.outlook(), &claimed);
             header.checkout = None;
-            let owned = OwnedSessionHeader::from(&header);
-            let line = session(window, line, &owned, fit, kit, false);
+            let owned = OwnedSessionHeader::from_header(
+                window.model.outlook().clone(),
+                window.model.unreachable_remote().is_some(),
+                &header,
+            );
+            let line = session(window, line, &owned, fit, kit, false, false);
             let making = window
                 .model
                 .working_indicator()
@@ -414,7 +375,7 @@ fn header(window: &Window, fit: Fit, kit: &Kit) -> El {
     match resolved(window) {
         Some(resolved) => {
             if resolved.band.is_subagent {
-                subagent_trail(window, line, &resolved.band, fit, kit)
+                subagent_trail(window, line, &resolved.band, fit, kit, resolved.is_live)
             } else {
                 session(
                     window,
@@ -423,6 +384,7 @@ fn header(window: &Window, fit: Fit, kit: &Kit) -> El {
                     fit,
                     kit,
                     resolved.is_live,
+                    true,
                 )
             }
         }
@@ -479,7 +441,14 @@ fn unreachable_badge(kit: &Kit) -> El {
 /// them. A peer-owned Subagent opened apart from its parent's tree has no
 /// trail this Client reaches: a crumb saying whose it is, which opens nothing,
 /// stands in its place.
-fn subagent_trail(window: &Window, line: El, band: &CachedBand, fit: Fit, kit: &Kit) -> El {
+fn subagent_trail(
+    window: &Window,
+    line: El,
+    band: &CachedBand,
+    fit: Fit,
+    kit: &Kit,
+    is_live: bool,
+) -> El {
     let c = &kit.c;
     let header = &band.header;
     let crumbs = &band.trail;
@@ -530,6 +499,9 @@ fn subagent_trail(window: &Window, line: El, band: &CachedBand, fit: Fit, kit: &
             .label(label)
             .preserve_focus_on_press(true)
             .on_press(move |window: &mut Window, tx: &mut Tx| {
+                if !is_live {
+                    return;
+                }
                 window.open_tree_entry(target.clone());
                 window.focus_main_foot(tx);
             });
@@ -606,7 +578,7 @@ pub(crate) fn least_width(
             GLYPH,
         ));
         place.push(width(remote, small));
-        if window.model.unreachable_remote().is_some() {
+        if header.remote_unreachable {
             place.push(width(UNREACHABLE, small));
         }
         if fit.workspace {
@@ -670,13 +642,14 @@ fn session(
     fit: Fit,
     kit: &Kit,
     interactive: bool,
+    keep_button_padding: bool,
 ) -> El {
     let c = &kit.c;
     let open_session = interactive
         .then(|| window.model.open().reference().cloned())
         .flatten();
-    let unreachable = window.model.unreachable_remote().is_some();
-    let changes = !unreachable && window.model.access_in_view().operates();
+    let unreachable = header.remote_unreachable;
+    let changes = !unreachable && window.model.access_on(&header.origin).operates();
     if header.title_pending {
         line = line.child(initialising_title(kit));
     } else if !header.title.is_empty() {
@@ -699,6 +672,16 @@ fn session(
                     .on_press(move |window: &mut Window| {
                         window.open_session_icon_picker(session_ref.clone());
                     }),
+                );
+            } else if keep_button_padding && changes {
+                line = line.child(
+                    row()
+                        .key("band-icon")
+                        .px(ICON_PAD)
+                        .py(2.0)
+                        .radius(kit.radius.sm)
+                        .center_y()
+                        .child(icons::glyph(icon, ICON, c.icon_base)),
                 );
             } else {
                 line = line.child(
@@ -743,6 +726,24 @@ fn session(
                     window.open_rename_dialog(session_ref.clone(), None);
                 }),
             );
+        } else if keep_button_padding && changes {
+            line = line.child(
+                row()
+                    .key("band-title")
+                    .px(TITLE_PAD)
+                    .py(2.0)
+                    .radius(kit.radius.sm)
+                    .center_y()
+                    .min_w(title_least(&header.title, fit, kit) + 2.0 * TITLE_PAD)
+                    .shrink_by(TITLE_GIVES)
+                    .child(
+                        text(header.title.clone())
+                            .font(kit.ty.body_medium)
+                            .color(c.text_base)
+                            .truncate()
+                            .min_w(0.0),
+                    ),
+            );
         } else {
             line = line.child(title(header.title.clone(), fit, kit));
         }
@@ -776,14 +777,10 @@ fn place(window: &Window, header: &OwnedSessionHeader, fit: Fit, kit: &Kit) -> O
                     .font(kit.ty.small)
                     .color(c.text_muted),
             );
-        if window.model.unreachable_remote().is_some() {
+        if header.remote_unreachable {
             place = place.child(unreachable_badge(kit));
         } else {
-            place = place.children(crate::restricted::tag(
-                window,
-                window.model.open_origin(),
-                kit,
-            ));
+            place = place.children(crate::restricted::tag(window, &header.origin, kit));
         }
         if fit.workspace {
             place = place.child(
@@ -1152,6 +1149,23 @@ mod tests {
         assert!(find(&rt, "band-icon").is_some());
         assert_eq!(text_of(&rt, "band-checkout-state"), "main");
         assert!(find(&rt, crate::pr::band::GIT_KEY).is_some());
+        let workspace_x_loading = left(&rt, "band-workspace");
+
+        // Hydrating Session A keeps the exact same horizontal geometry (no padding jump).
+        crate::testing::hand(
+            &mut rt,
+            RuntimeEvent::SessionAttached {
+                reference: ref_a.clone(),
+                snapshot: Box::new(snap_a),
+            },
+        );
+        rt.settle_all();
+        rt.frame(0.0);
+        let workspace_x_live = left(&rt, "band-workspace");
+        assert!(
+            (workspace_x_live - workspace_x_loading).abs() < 1.0,
+            "band header must not shift horizontally on hydrate (loading={workspace_x_loading}, live={workspace_x_live})"
+        );
 
         // 5. Switch back to visited Subagent B — its cached trail and title appear on frame 0.
         rt.update({

@@ -35,7 +35,7 @@ use crate::platform::Platform;
 use crate::theme;
 use crate::transcript::{mark, viewport_key};
 use crate::whole_window::ServerStanding;
-use crate::window::Window;
+use crate::window::{HeldSessionCache, Window};
 
 #[cfg(test)]
 mod tests;
@@ -100,74 +100,29 @@ pub(crate) fn is_stop_key(ev: &KeyEvent) -> bool {
         && matches!(&ev.key, Key::Text(s) if s.eq_ignore_ascii_case("x"))
 }
 
-/// Maximum number of recently visited sessions kept in the Subagent bar cache.
-const SUBAGENT_BAR_CACHE_CAP: usize = 64;
-
 /// Per-session cache and held reading for the Subagent bar so switching between Subagents keeps
 /// the bar mounted without flashing the composer.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct SubagentBarState {
-    session: Option<SessionReference>,
-    held: Option<SubagentBarReading>,
-    cache: Vec<(SessionReference, Option<SubagentBarReading>)>,
+    cache: HeldSessionCache<Option<SubagentBarReading>>,
 }
 
 impl SubagentBarState {
     fn rename_origins(&mut self, renames: &RemoteRenames) {
-        if let Some(session) = &mut self.session {
-            renames.apply_reference(session);
-        }
-        if let Some(held) = &mut self.held
-            && let Some(parent) = &mut held.parent
-        {
-            renames.apply_reference(parent);
-        }
-        for (session, bar) in &mut self.cache {
-            renames.apply_reference(session);
+        self.cache.rename_origins_with(renames, |bar, renames| {
             if let Some(bar) = bar
                 && let Some(parent) = &mut bar.parent
             {
                 renames.apply_reference(parent);
             }
-        }
+        });
     }
+}
 
-    fn cached(&self, session: &SessionReference) -> Option<&Option<SubagentBarReading>> {
-        self.cache
-            .iter()
-            .rev()
-            .find(|(key, _)| key == session)
-            .map(|(_, entry)| entry)
-    }
-
-    fn cache_upsert(&mut self, session: SessionReference, entry: Option<SubagentBarReading>) {
-        if let Some(pos) = self.cache.iter().position(|(key, _)| *key == session) {
-            self.cache.remove(pos);
-        }
-        self.cache.push((session, entry));
-        if self.cache.len() > SUBAGENT_BAR_CACHE_CAP {
-            self.cache.remove(0);
-        }
-    }
-
-    fn switch_session(&mut self, session: Option<SessionReference>) {
-        self.session = session;
-        match self.session.clone() {
-            None => self.held = None,
-            Some(next) => {
-                if let Some(cached) = self.cached(&next).cloned() {
-                    self.held = cached;
-                }
-            }
-        }
-    }
-
-    fn record_live(&mut self, bar: Option<SubagentBarReading>) {
-        if let Some(route) = self.session.clone() {
-            self.cache_upsert(route, bar.clone());
-        }
-        self.held = bar;
-    }
+/// Resolved Subagent bar state for the current frame.
+pub(crate) struct ResolvedSubagentBar {
+    pub(crate) bar: SubagentBarReading,
+    pub(crate) is_live: bool,
 }
 
 /// Tracks focus synchronization and cached bar state for the Subagent bar and Subagent Picker
@@ -190,18 +145,22 @@ impl SubagentFocus {
 
 /// Resolves the Subagent bar to draw for the current open route, keeping the bar mounted while
 /// switching between Subagents without flashing the composer.
-pub(crate) fn resolved_bar(window: &Window) -> Option<(SubagentBarReading, bool)> {
+pub(crate) fn resolved_bar(window: &Window) -> Option<ResolvedSubagentBar> {
     let route = window.model.open().route()?;
-    if window.model.open().opening_error().is_some()
-        || window.model.open().waiting_for_remote().is_some()
-    {
+    if window.open_route_blocked() {
         return None;
     }
     if window.model.open().snapshot().is_some() {
-        return window.model.subagent_bar().map(|bar| (bar, true));
+        return window
+            .model
+            .subagent_bar()
+            .map(|bar| ResolvedSubagentBar { bar, is_live: true });
     }
-    if let Some(cached) = window.subagent_focus.bar.cached(route) {
-        return cached.clone().map(|bar| (bar, false));
+    if let Some(cached) = window.subagent_focus.bar.cache.cached(route) {
+        return cached.clone().map(|bar| ResolvedSubagentBar {
+            bar,
+            is_live: false,
+        });
     }
     let tree = window.model.subagent_tree().tree_for(route)?;
     if tree.top_level_reference() == *route {
@@ -211,15 +170,19 @@ pub(crate) fn resolved_bar(window: &Window) -> Option<(SubagentBarReading, bool)
     window
         .subagent_focus
         .bar
-        .held
-        .clone()
-        .map(|bar| (bar, false))
+        .cache
+        .held()
+        .and_then(|held| held.clone())
+        .map(|bar| ResolvedSubagentBar {
+            bar,
+            is_live: false,
+        })
 }
 
 /// Draws the Subagent bar in place of the composer at the foot of an open
 /// Subagent's Session.
 pub(crate) fn bar_view(window: &Window, kit: &Kit) -> El {
-    let Some((bar, is_live)) = resolved_bar(window) else {
+    let Some(ResolvedSubagentBar { bar, is_live }) = resolved_bar(window) else {
         return el();
     };
     let Some(open_ref) = window.model.open().route().cloned() else {
@@ -749,16 +712,12 @@ pub(crate) fn poll(window: &mut Window, tx: &mut Tx) -> bool {
     }
 
     let open_route = window.model.open().route().cloned();
-    if open_route != window.subagent_focus.bar.session {
-        window.subagent_focus.bar.switch_session(open_route);
-    }
-    if window.model.open().opening_error().is_some()
-        || window.model.open().waiting_for_remote().is_some()
-    {
-        window.subagent_focus.bar.held = None;
+    window.subagent_focus.bar.cache.sync_route(open_route);
+    if window.open_route_blocked() {
+        window.subagent_focus.bar.cache.clear_held();
     } else if window.model.open().snapshot().is_some() {
         let live_bar = window.model.subagent_bar();
-        window.subagent_focus.bar.record_live(live_bar);
+        window.subagent_focus.bar.cache.record_live(live_bar);
     }
 
     let bar_session = (attached && !overlay_open && !picker_open && resolved_bar(window).is_some())

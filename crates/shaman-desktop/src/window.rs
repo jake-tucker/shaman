@@ -230,7 +230,99 @@ impl SessionClock {
     }
 }
 
+/// Bounded per-session cache plus last-rendered value held across in-flight session switches.
+///
+/// Used by the band, Subagent bar, and Aside Changes section so switching between sessions or
+/// subagents keeps elements mounted without layout shifts and restores visited sessions on frame 0.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct HeldSessionCache<T> {
+    session: Option<shaman_protocol::SessionReference>,
+    held: Option<T>,
+    cache: Vec<(shaman_protocol::SessionReference, T)>,
+}
+
+impl<T> Default for HeldSessionCache<T> {
+    fn default() -> Self {
+        Self {
+            session: None,
+            held: None,
+            cache: Vec::new(),
+        }
+    }
+}
+
+impl<T: Clone> HeldSessionCache<T> {
+    const CAP: usize = 64;
+
+    pub(crate) fn held(&self) -> Option<&T> {
+        self.held.as_ref()
+    }
+
+    pub(crate) fn clear_held(&mut self) {
+        self.held = None;
+    }
+
+    pub(crate) fn cached(&self, session: &shaman_protocol::SessionReference) -> Option<&T> {
+        self.cache
+            .iter()
+            .rev()
+            .find(|(key, _)| key == session)
+            .map(|(_, entry)| entry)
+    }
+
+    pub(crate) fn sync_route(&mut self, open_route: Option<shaman_protocol::SessionReference>) {
+        if open_route == self.session {
+            return;
+        }
+        self.session = open_route;
+        match self.session.clone() {
+            None => self.held = None,
+            Some(next) => {
+                if let Some(cached) = self.cached(&next).cloned() {
+                    self.held = Some(cached);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn record_live(&mut self, value: T) {
+        if let Some(route) = self.session.clone() {
+            if let Some(pos) = self.cache.iter().position(|(key, _)| *key == route) {
+                self.cache.remove(pos);
+            }
+            self.cache.push((route, value.clone()));
+            if self.cache.len() > Self::CAP {
+                self.cache.remove(0);
+            }
+        }
+        self.held = Some(value);
+    }
+
+    pub(crate) fn rename_origins_with(
+        &mut self,
+        renames: &shaman_client_model::remotes::RemoteRenames,
+        mut rename_value: impl FnMut(&mut T, &shaman_client_model::remotes::RemoteRenames),
+    ) {
+        if let Some(session) = &mut self.session {
+            renames.apply_reference(session);
+        }
+        if let Some(held) = &mut self.held {
+            rename_value(held, renames);
+        }
+        for (session, value) in &mut self.cache {
+            renames.apply_reference(session);
+            rename_value(value, renames);
+        }
+    }
+}
+
 impl Window {
+    /// Whether the open route cannot render held/cached session UI because opening failed or it
+    /// is waiting on an unreachable Remote.
+    pub(crate) fn open_route_blocked(&self) -> bool {
+        let open = self.model.open();
+        open.opening_error().is_some() || open.waiting_for_remote().is_some()
+    }
     /// The window as it opens on `channel`, laid out for this build's platform and starting its Server, which it asks
     /// for again through `start`, standing where `paths` says its user's home is. Its frame, its panes and the form it
     /// paints in are what [`layout::opening`] makes of the OS with no Server's Settings in hand, which nothing else sets

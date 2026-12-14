@@ -48,7 +48,7 @@ use crate::subagent::{STOP_LABEL, SUBAGENTS_LABEL, is_stop_key};
 use crate::theme;
 use crate::transcript::mark;
 use crate::whole_window::ServerStanding;
-use crate::window::Window;
+use crate::window::{HeldSessionCache, Window};
 
 pub(crate) mod context;
 
@@ -175,64 +175,23 @@ impl SectionKind {
     }
 }
 
-/// Maximum number of recently visited sessions kept in the Aside Changes cache.
-const CHANGES_CACHE_CAP: usize = 64;
-
 /// Per-session cache and held Changes list so switching sessions keeps the Changes section
 /// mounted without collapsing to blank during the in-flight attach gap.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AsideChangesState {
-    session: Option<SessionReference>,
-    held: Option<Vec<ChangedFile>>,
-    cache: Vec<(SessionReference, Vec<ChangedFile>)>,
+    cache: HeldSessionCache<Vec<ChangedFile>>,
 }
 
 impl AsideChangesState {
     pub(crate) fn rename_origins(&mut self, renames: &RemoteRenames) {
-        if let Some(session) = &mut self.session {
-            renames.apply_reference(session);
-        }
-        for (session, _) in &mut self.cache {
-            renames.apply_reference(session);
-        }
+        self.cache.rename_origins_with(renames, |_, _| {});
     }
+}
 
-    fn cached(&self, session: &SessionReference) -> Option<&Vec<ChangedFile>> {
-        self.cache
-            .iter()
-            .rev()
-            .find(|(key, _)| key == session)
-            .map(|(_, entries)| entries)
-    }
-
-    fn cache_upsert(&mut self, session: SessionReference, entries: Vec<ChangedFile>) {
-        if let Some(pos) = self.cache.iter().position(|(key, _)| *key == session) {
-            self.cache.remove(pos);
-        }
-        self.cache.push((session, entries));
-        if self.cache.len() > CHANGES_CACHE_CAP {
-            self.cache.remove(0);
-        }
-    }
-
-    fn switch_session(&mut self, session: Option<SessionReference>) {
-        self.session = session;
-        match self.session.clone() {
-            None => self.held = None,
-            Some(next) => {
-                if let Some(cached) = self.cached(&next).cloned() {
-                    self.held = Some(cached);
-                }
-            }
-        }
-    }
-
-    fn record_live(&mut self, entries: Vec<ChangedFile>) {
-        if let Some(route) = self.session.clone() {
-            self.cache_upsert(route, entries.clone());
-        }
-        self.held = Some(entries);
-    }
+/// Resolved Aside Changes state for the current frame.
+struct ResolvedChanges {
+    entries: Vec<ChangedFile>,
+    is_live: bool,
 }
 
 /// What the window holds for the Aside's live duration ticks, measured Section
@@ -448,25 +407,33 @@ pub(crate) fn view(window: &Window, kit: &Kit) -> El {
 /// - Live entries when hydrated (`ChangesReading::Ready`).
 /// - Per-session cached entries or held entries from the previous session while switching routes.
 /// - `None` (blank body, no count) when opening a first session from the Landing or when blocked.
-fn resolved_changes(window: &Window) -> Option<(Vec<ChangedFile>, bool)> {
+fn resolved_changes(window: &Window) -> Option<ResolvedChanges> {
     match window.model.changed_files() {
-        ChangesReading::Ready(entries) => Some((entries, true)),
+        ChangesReading::Ready(entries) => Some(ResolvedChanges {
+            entries,
+            is_live: true,
+        }),
         ChangesReading::AwaitingTranscript => {
             let route = window.model.open().route()?;
-            if window.model.open().opening_error().is_some()
-                || window.model.open().waiting_for_remote().is_some()
-            {
+            if window.open_route_blocked() {
                 return None;
             }
-            if let Some(cached) = window.aside_state.changes.cached(route) {
-                return Some((cached.clone(), false));
+            if let Some(cached) = window.aside_state.changes.cache.cached(route) {
+                return Some(ResolvedChanges {
+                    entries: cached.clone(),
+                    is_live: false,
+                });
             }
             window
                 .aside_state
                 .changes
-                .held
-                .clone()
-                .map(|entries| (entries, false))
+                .cache
+                .held()
+                .cloned()
+                .map(|entries| ResolvedChanges {
+                    entries,
+                    is_live: false,
+                })
         }
     }
 }
@@ -476,10 +443,10 @@ fn resolved_changes(window: &Window) -> Option<(Vec<ChangedFile>, bool)> {
 fn changes_section(window: &Window, name: &'static str, cap: Option<f32>, kit: &Kit) -> El {
     match resolved_changes(window) {
         None => section_shell(SectionKind::Changes, name, None, 0, el(), cap, kit),
-        Some((entries, _)) if entries.is_empty() => {
+        Some(ResolvedChanges { entries, .. }) if entries.is_empty() => {
             empty_section(SectionKind::Changes, name, cap, kit)
         }
-        Some((entries, is_live)) => {
+        Some(ResolvedChanges { entries, is_live }) => {
             let focused_key = window
                 .aside_focused
                 .then(|| window.model.aside_focus().focused())
@@ -1521,17 +1488,13 @@ pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     }
     if attached {
         let open_route = window.model.open().route().cloned();
-        if open_route != window.aside_state.changes.session {
-            window.aside_state.changes.switch_session(open_route);
-        }
-        if window.model.open().opening_error().is_some()
-            || window.model.open().waiting_for_remote().is_some()
-        {
-            window.aside_state.changes.held = None;
+        window.aside_state.changes.cache.sync_route(open_route);
+        if window.open_route_blocked() {
+            window.aside_state.changes.cache.clear_held();
         } else if let ChangesReading::Ready(entries) = window.model.changed_files()
             && window.model.open().snapshot().is_some()
         {
-            window.aside_state.changes.record_live(entries);
+            window.aside_state.changes.cache.record_live(entries);
         }
         changed |= context::poll_cache_tick(window, tx);
     }
