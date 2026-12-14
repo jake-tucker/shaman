@@ -1325,6 +1325,224 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn all_16_ordered_strategies_complete_prepare_commit_and_reconnect_carried_through_relay()
+    {
+        use shaman_pairing::{
+            pq::{RELAY_TAKE_UPS_AT_ONCE, dial_health_carried, redeem_invite_v2_carried},
+            relay::v2::{PqDialer, PqRelayPresence, PqRelayPresenceConfig, Stop},
+        };
+        use shaman_relay::{
+            Admission, AdmissionRule, Identity as RelayIdentity, RelayConfig, ScriptedProvider,
+        };
+
+        let relay_dir = tempfile::tempdir().expect("relay tempdir");
+        let provider = Arc::new(ScriptedProvider::new().standing_in_for("github"));
+        let admission = Admission::by([provider.clone() as Arc<dyn AdmissionRule>]);
+        let probe = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind ephemeral port");
+        let relay_socket = probe.local_addr().expect("relay local addr");
+        drop(probe);
+        let relay_addr = format!("http://{relay_socket}");
+        let relay_cfg = RelayConfig::new(
+            relay_socket,
+            relay_dir.path().join("relay.db"),
+            relay_addr.clone(),
+        )
+        .with_connection_log(std::io::sink())
+        .with_admission(admission)
+        .with_greeting_timeout(Duration::from_secs(5))
+        .with_join_timeout(Duration::from_secs(5));
+        let relay = shaman_relay::start(relay_cfg, provider.clone())
+            .await
+            .expect("start unstable-2 relay");
+
+        let dialer = PqDialer::new();
+        let stop = Arc::new(Stop::default());
+
+        let log_in = |signer: IdentitySigner, label: String| {
+            let dialer = dialer.clone();
+            let relay_addr = relay_addr.clone();
+            let provider = provider.clone();
+            async move {
+                let (mut conv, _) = dialer
+                    .open(&relay_addr, &signer, Duration::from_secs(5))
+                    .await
+                    .expect("open unstable-2 relay for login");
+                conv.say(&shaman_relay_protocol::v2::ServerMessage::BeginLogin { hostname: label })
+                    .await
+                    .expect("send BeginLogin");
+                let shaman_relay_protocol::v2::RelayMessage::LoginStarted { user_code, .. } =
+                    conv.hear().await.expect("expect LoginStarted")
+                else {
+                    panic!("expected LoginStarted");
+                };
+                assert!(provider.approve(
+                    &user_code,
+                    RelayIdentity {
+                        subject: "matrix-16".to_owned(),
+                        username: "matrix-user".to_owned(),
+                    },
+                ));
+                assert!(matches!(
+                    conv.hear().await,
+                    Some(shaman_relay_protocol::v2::RelayMessage::LoginDone { .. })
+                ));
+                conv.close().await;
+            }
+        };
+
+        for (si, server_kind) in IdentityKind::ALL.into_iter().enumerate() {
+            let (server_signer, server_signs) =
+                counting_signer(deterministic_signer(server_kind, [si as u8 + 101; 32]));
+            log_in(server_signer.clone(), format!("carried-server-{si}")).await;
+
+            let server = PqDirectServer::start(
+                server_signer.clone(),
+                format!("carried-server-{si}"),
+                PairingProtocol::CURRENT,
+            )
+            .await
+            .unwrap();
+
+            let mut presence = PqRelayPresence::start(
+                dialer.clone(),
+                relay_addr.clone(),
+                server_signer.clone(),
+                server.carried_inbox(),
+                Arc::clone(&stop),
+                PqRelayPresenceConfig {
+                    answer_timeout: Duration::from_secs(5),
+                    handshake_timeout: Duration::from_secs(10),
+                    retry_initial: Duration::from_millis(15),
+                    retry_max: Duration::from_millis(100),
+                    max_take_ups_at_once: RELAY_TAKE_UPS_AT_ONCE,
+                    jitter_seed: Some(si as u64 + 1),
+                },
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_secs(5), presence.wait_until_waiting())
+                    .await
+                    .expect("server relay presence waiting")
+            );
+
+            let ways = vec![Way::Relay(relay_addr.clone())];
+            let expected_grant = PeerGrantPreset::Operate.grant();
+
+            for (ci, client_kind) in IdentityKind::ALL.into_iter().enumerate() {
+                let (client_signer, client_signs) =
+                    counting_signer(deterministic_signer(client_kind, [ci as u8 + 140; 32]));
+                log_in(client_signer.clone(), format!("carried-client-{si}-{ci}")).await;
+
+                let server_signs_before = server_signs.load(Ordering::Acquire);
+                let client_signs_before = client_signs.load(Ordering::Acquire);
+
+                let (_invite, encoded) = ok_or_panic(server.core().issue_invite(
+                    ways.clone(),
+                    expected_grant.clone(),
+                    DEFAULT_INVITE_TTL,
+                ));
+                let decoded = parse_invite_v2(&encoded).unwrap();
+                assert_eq!(decoded.serving_pin, server_signer.fingerprint());
+
+                // Full two-phase Prepare + Commit over two separate fresh carried connections.
+                let outcome = redeem_invite_v2_carried(
+                    &dialer,
+                    &relay_addr,
+                    &decoded,
+                    &client_signer,
+                    PairingProtocol::CURRENT,
+                    Some(format!("carried-client-{ci}")),
+                    None,
+                    Duration::from_secs(5),
+                    Arc::clone(&stop),
+                )
+                .await
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "({server_kind:?}, {client_kind:?}) carried enrolment failed: {}",
+                        err.message
+                    )
+                });
+                assert_eq!(outcome.server_identity, *server_signer.identity());
+                assert_eq!(
+                    outcome
+                        .prepare
+                        .grant
+                        .grant_spoken_at(outcome.prepare.protocol_version),
+                    Some(expected_grant.clone())
+                );
+                assert_eq!(
+                    outcome
+                        .commit
+                        .grant
+                        .grant_spoken_at(outcome.commit.protocol_version),
+                    Some(expected_grant.clone())
+                );
+
+                // Verify server recorded full pin + strategy + algorithm.
+                let stored = server
+                    .core()
+                    .peer_by_pin(&client_signer.fingerprint())
+                    .expect("carried enrolled peer stored by full pin");
+                assert_eq!(stored.strategy, client_signer.strategy());
+                assert_eq!(stored.algorithm, client_signer.algorithm());
+                assert_eq!(stored.grant, expected_grant);
+
+                // Fresh non-enrolment carried reconnect to /health proves post-enrolment peer access.
+                let (status, health, auth_srv) = dial_health_carried(
+                    &dialer,
+                    &relay_addr,
+                    server_signer.fingerprint(),
+                    &client_signer,
+                    PairingProtocol::CURRENT,
+                    Duration::from_secs(5),
+                    Arc::clone(&stop),
+                )
+                .await
+                .unwrap_or_else(|err| {
+                    panic!("({server_kind:?}, {client_kind:?}) carried reconnect failed: {err}")
+                });
+                assert_eq!(status, StatusCode::OK);
+                let health = health.expect("carried health response body");
+                assert_eq!(
+                    health.grant.grant_spoken_at(health.protocol_version),
+                    Some(expected_grant.clone())
+                );
+                assert_eq!(auth_srv.identity(), server_signer.identity());
+
+                // Each carried connection costs TWO fresh signatures per side (relay WS proof +
+                // end-to-end PQ mTLS CertificateVerify): 3 connections = 6 fresh signatures each.
+                assert_eq!(
+                    client_signs.load(Ordering::Acquire) - client_signs_before,
+                    6,
+                    "({server_kind:?}, {client_kind:?}): client must prove afresh on relay join + mTLS for Prepare, Commit, and Health"
+                );
+                assert_eq!(
+                    server_signs.load(Ordering::Acquire) - server_signs_before,
+                    6,
+                    "({server_kind:?}, {client_kind:?}): server must prove afresh on relay accept + mTLS for Prepare, Commit, and Health"
+                );
+
+                let remotes = PqRemoteStore::new();
+                let saved_remote = remotes.upsert_authenticated(
+                    &auth_srv,
+                    outcome.commit.hostname.clone(),
+                    ways.clone(),
+                    expected_grant.clone(),
+                );
+                assert_eq!(saved_remote.strategy, server_signer.strategy());
+                assert_eq!(saved_remote.algorithm, server_signer.algorithm());
+            }
+
+            presence.shutdown();
+            server.shutdown();
+        }
+
+        relay.shutdown().await.expect("shutdown unstable-2 relay");
+    }
+
+    #[tokio::test]
     async fn race_prepares_reserve_nothing_and_race_commits_write_exactly_once() {
         let server_signer = deterministic_signer(IdentityKind::HardwareMlDsa87, [1; 32]);
         let server = PqDirectServer::start(server_signer, "workstation", PairingProtocol::CURRENT)

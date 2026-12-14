@@ -330,9 +330,29 @@ mod tests {
             let key = Key::open_for(alg, &created.blob).unwrap();
             assert_eq!(key.algorithm(), alg);
             assert_eq!(key.public_key(), created.public_key);
+            let identity = match alg {
+                KeyAlgorithm::MlDsa87 => {
+                    let pk: [u8; shaman_identity::ML_DSA_87_PUBLIC_KEY_LEN] =
+                        created.public_key.as_slice().try_into().unwrap();
+                    shaman_identity::CanonicalIdentity::hardware_ml_dsa_87(&pk)
+                }
+                KeyAlgorithm::MlDsa65 => {
+                    let pk: [u8; shaman_identity::ML_DSA_65_PUBLIC_KEY_LEN] =
+                        created.public_key.as_slice().try_into().unwrap();
+                    shaman_identity::CanonicalIdentity::hardware_ml_dsa_65(&pk)
+                }
+                KeyAlgorithm::P256 => unreachable!(),
+            };
             for message in [&b""[..], b"message", &[7; 10_000]] {
                 let signature = key.sign(message).unwrap();
                 assert_eq!(signature.len(), expected_sig_len);
+                identity
+                    .verify(message, &signature)
+                    .expect("Secure Enclave ML-DSA signature must verify independently");
+                assert!(
+                    identity.verify(b"different-message", &signature).is_err(),
+                    "Secure Enclave ML-DSA signature must reject altered message"
+                );
             }
 
             let again = Key::open_for(alg, &created.blob).unwrap();
@@ -340,6 +360,9 @@ mod tests {
                 .join()
                 .unwrap();
             assert_eq!(sig.len(), expected_sig_len);
+            identity
+                .verify(b"cross-thread", &sig)
+                .expect("reopened cross-thread Secure Enclave signature must verify");
         }
     }
 
