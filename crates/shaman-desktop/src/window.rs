@@ -586,6 +586,7 @@ pub(crate) fn app(window: Window) -> App<Window> {
     let spec = AppSpec {
         scenes: scenes(),
         setup: Some(|window: &mut Window, waker| {
+            window.settings.notification_permission.wake = waker.clone();
             window
                 .pictures
                 .attach_image_cache(rune::ImageCache::new(waker.clone()));
@@ -653,6 +654,7 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     let diffs = window.sync_diffs();
     let update = window.poll_update(clock, tx);
     let integrations = window.poll_integrations(tx);
+    let notification_permission = window.poll_notification_permission();
     let issues = window.poll_issues(tx);
     let work = window.poll_work(tx);
     let mut focus = sync_focus(window, tx);
@@ -671,6 +673,7 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
         || diffs
         || update
         || integrations
+        || notification_permission
         || issues
         || work
         || focus

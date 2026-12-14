@@ -1500,6 +1500,15 @@ pub(crate) const SCENES: &[Scene] = &[
     ("settings-narrow", |w| {
         pose_settings_view(w, Some(520.0));
     }),
+    // The permission warning at the foot of General on macOS.
+    ("settings-notifications-blocked", |w| {
+        pose_settings_view(w, None);
+        w.platform = Platform::Mac;
+        w.settings.preview_scroll_bottom = true;
+        w.settings
+            .notification_permission
+            .pose(rune_notify::Permission::Denied);
+    }),
     // The settings view with a whole-file Config Document error banner, both per-key inline diagnostic tones
     // (Warning and AtNextStart), rail diagnostic dots, and an expanded metadata disclosure.
     ("settings-diagnostics", |w| {

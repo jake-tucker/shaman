@@ -1088,6 +1088,8 @@ pub(crate) struct NotificationPress {
     pub(crate) activation_token: Option<String>,
 }
 
+type PermissionReply = Box<dyn FnOnce(rune_notify::Permission) + Send>;
+
 /// Posting and withdrawing OS Notifications, and registering the app's identity with the OS.
 pub(crate) trait OsNotifications: Send + Sync {
     /// Gives this process its notification identity before any window opens.
@@ -1097,6 +1099,9 @@ pub(crate) trait OsNotifications: Send + Sync {
     /// - **Linux**: records app name and `<id>.desktop` in memory without touching D-Bus.
     /// - **macOS**: no-op (identity comes from the `.app` bundle).
     fn register(&self, identity: &NotificationIdentity) -> Result<(), String>;
+
+    /// Reads the current permission without prompting. The OS may answer on a background thread.
+    fn permission(&self, reply: PermissionReply);
 
     /// Posts `notification` silently and with no buttons, replacing any standing one with the same `id`.
     ///
@@ -1122,6 +1127,10 @@ impl OsNotifications for RuneNotifications {
         }
         // No activation scheme in the first cut (E15).
         rune_notify::register(&built)
+    }
+
+    fn permission(&self, reply: PermissionReply) {
+        rune_notify::permission(reply);
     }
 
     fn post(&self, notification: &OsNotification) {
@@ -1182,6 +1191,7 @@ pub(crate) struct RecordedNotifications {
 #[derive(Default)]
 struct RecordedNotificationsInner {
     registered: Vec<NotificationIdentity>,
+    permission_checks: std::collections::VecDeque<PermissionReply>,
     events: Vec<NotificationRecord>,
     standing: BTreeMap<String, OsNotification>,
 }
@@ -1192,6 +1202,10 @@ struct RecordedNotificationsInner {
     allow(dead_code, reason = "only tests read what the stand-in recorded")
 )]
 impl RecordedNotifications {
+    pub(crate) fn take_permission_check(&self) -> Option<PermissionReply> {
+        self.inner.lock().unwrap().permission_checks.pop_front()
+    }
+
     pub(crate) fn registered(&self) -> Vec<NotificationIdentity> {
         self.inner.lock().unwrap().registered.clone()
     }
@@ -1248,6 +1262,15 @@ impl RecordingNotifications {
 
 #[cfg(any(debug_assertions, test))]
 impl OsNotifications for RecordingNotifications {
+    fn permission(&self, reply: PermissionReply) {
+        self.recorded
+            .inner
+            .lock()
+            .unwrap()
+            .permission_checks
+            .push_back(reply);
+    }
+
     fn register(&self, identity: &NotificationIdentity) -> Result<(), String> {
         self.recorded
             .inner

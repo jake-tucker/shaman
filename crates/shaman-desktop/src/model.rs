@@ -1257,6 +1257,9 @@ impl Window {
     /// Native window focus transition (`App::on_focus`): tells the model whether the window holds the reader's
     /// attention, withdrawing any standing Notification for the open Session when focus returns.
     pub(crate) fn focus_changed(&mut self, focused: bool, _tx: &mut Tx) {
+        if focused && !self.model.notifications().has_attention() {
+            self.settings.notification_permission.refresh();
+        }
         self.pr.inactive = !focused;
         self.withdrawn_on_focus = None;
         let applied = self

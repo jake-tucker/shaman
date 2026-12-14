@@ -64,6 +64,7 @@ use crate::window::Window;
 mod confirmation;
 pub(crate) mod identity;
 pub(crate) mod integrations;
+mod notification_permission;
 pub(crate) mod peers;
 pub(crate) mod providers;
 pub(crate) mod split;
@@ -672,6 +673,8 @@ pub(crate) struct PendingEdit {
 pub(crate) struct SettingsView {
     open: bool,
     schema: &'static [SettingDescriptor],
+    /// The OS permission behind the Notifications row while the sheet is open.
+    pub(crate) notification_permission: notification_permission::NotificationPermission,
     /// The Setting group on show.
     pub(crate) group: SettingGroup,
     /// What the Providers group holds.
@@ -724,6 +727,7 @@ impl Default for SettingsView {
         Self {
             open: false,
             schema: SCHEMA,
+            notification_permission: Default::default(),
             group: SettingGroup::General,
             providers: providers::ProvidersView::default(),
             identity: identity::IdentityView::default(),
@@ -800,6 +804,7 @@ impl SettingsView {
     }
 
     fn reset_navigation(&mut self) {
+        self.notification_permission.clear();
         self.group = SettingGroup::General;
         self.selected_by_group = [0; PANEL_GROUPS.len()];
         self.expanded_info.clear();
@@ -914,6 +919,8 @@ impl SettingsView {
     pub(crate) fn pose_open(&mut self) {
         self.open = true;
         self.reset_navigation();
+        self.notification_permission
+            .pose(rune_notify::Permission::Allowed);
         self.pending.clear();
         self.errors.clear();
     }
@@ -2884,13 +2891,19 @@ fn rail_group_summary(
     group: SettingGroup,
 ) -> shaman_client_model::settings::GroupBadgeSummary {
     let pinned_keys = window.settings.effective_pinned_keys(&window.model);
-    group_badge_summary(
+    let mut summary = group_badge_summary(
         window.settings.schema,
         group,
         ClientKind::Desktop,
         pinned_keys.iter().map(Cow::as_ref),
         window.model.settings_diagnostics(),
-    )
+    );
+    if window.settings.notification_permission.warns_group(group)
+        && summary.diagnostic != Some(SettingsDiagnosticSeverity::Error)
+    {
+        summary.diagnostic = Some(SettingsDiagnosticSeverity::Warning);
+    }
+    summary
 }
 
 /// Shared tab item for both the wide vertical category rail and the medium/compact horizontal pill strip.
@@ -3992,11 +4005,18 @@ pub(crate) fn setting_row(
         .get(descriptor.key)
         .map(String::as_str);
     let info_open = window.settings.is_info_expanded(descriptor.key);
-    let row_diagnostics: Vec<(SettingsDiagnosticSeverity, String)> =
+    let mut row_diagnostics: Vec<(SettingsDiagnosticSeverity, String)> =
         diagnostics_for_keys(window.model.settings_diagnostics(), &[descriptor.key])
             .into_iter()
             .map(|diagnostic| (diagnostic.severity, format_diagnostic(diagnostic, paths)))
             .collect();
+    if let Some(message) = window
+        .settings
+        .notification_permission
+        .warning_for(descriptor, window.platform)
+    {
+        row_diagnostics.push((SettingsDiagnosticSeverity::Warning, message.to_owned()));
+    }
     let diag_texts: Vec<&str> = row_diagnostics
         .iter()
         .map(|(_, message)| message.as_str())

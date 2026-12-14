@@ -136,6 +136,17 @@ impl NotificationPoster {
         self.backend.register(identity)
     }
 
+    /// Each read gets its own answer so a late reply can't overwrite a newer check after a focus change.
+    pub(crate) fn permission(&self, wake: rune::Waker) -> Arc<OnceLock<rune_notify::Permission>> {
+        let answer = Arc::new(OnceLock::new());
+        let reply = answer.clone();
+        self.backend.permission(Box::new(move |permission| {
+            let _ = reply.set(permission);
+            wake();
+        }));
+        answer
+    }
+
     /// Marks the window's first frame ready and flushes any standing Notifications that arrived before it.
     pub(crate) fn mark_ready(&self) {
         let to_post = {

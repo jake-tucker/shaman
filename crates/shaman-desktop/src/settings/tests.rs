@@ -2535,6 +2535,126 @@ fn whole_file_error_banner_overflow_stays_bounded_and_keyboard_scrollable_in_sho
 }
 
 #[test]
+fn notification_permission_warning_follows_the_displayed_choice_and_window_focus() {
+    use rune_notify::Permission;
+    use shaman_protocol::settings::keys::NOTIFICATIONS_EVENTS as KEY;
+
+    let opened = Opening::new().open();
+    let mut rt = opened.rt;
+    let os = opened.recorded.notifications;
+    let _replies = running(&mut rt);
+    land(&mut rt, answered());
+    land(&mut rt, settings(AppearanceMode::System));
+    assert!(os.take_permission_check().is_none());
+    rt.update(|window, tx| {
+        window.platform = Platform::Mac;
+        window.open_settings(tx);
+    });
+    settled(&mut rt);
+    let warning = row_diagnostic_key(KEY, 0);
+    assert!(find(&rt, &warning).is_none());
+    os.take_permission_check().expect("All checks permission")(Permission::Denied);
+    rt.frame(0.0);
+    scroll_list_to(&mut rt, &row_key(KEY));
+    let message = text_of(&rt, &warning);
+    assert!(message.contains("System Settings") && message.contains("Allow Notifications"));
+    let tree = rt.accessibility_json();
+    assert!(
+        a11y_node(&tree, &row_key(KEY)).unwrap()["description"]
+            .as_str()
+            .unwrap()
+            .contains(&message)
+    );
+    let dot = nav_dot_key(SettingGroup::General);
+    assert!(find(&rt, &dot).is_some());
+    assert!(os.take_permission_check().is_none(), "no check per frame");
+
+    // While the Server is still answering, the warning follows the selected segment.
+    press(&mut rt, &row_segment_key(KEY, 2));
+    assert!(find(&rt, &warning).is_none());
+    assert!(find(&rt, &dot).is_none());
+    assert!(os.take_permission_check().is_none());
+    press(&mut rt, &row_segment_key(KEY, 1));
+    os.take_permission_check()
+        .expect("Attention checks permission")(Permission::Denied);
+    rt.frame(0.0);
+    assert!(find(&rt, &warning).is_some());
+
+    // Returning from System Settings after granting permission clears the warning in place.
+    rt.window_focus(false);
+    rt.window_focus(true);
+    rt.frame(0.0);
+    os.take_permission_check().unwrap()(Permission::Allowed);
+    rt.frame(0.0);
+    assert!(find(&rt, &warning).is_none());
+    assert!(find(&rt, &dot).is_none());
+    assert!(os.events().is_empty());
+}
+
+#[test]
+fn notification_permission_warning_fits_the_narrow_sheet_and_names_the_platform_settings() {
+    use shaman_protocol::settings::keys::NOTIFICATIONS_EVENTS as KEY;
+
+    let mut rt = Opening::new().open().rt;
+    crate::testing::pose(&mut rt, "settings-notifications-blocked");
+    rt.window_focus(true);
+    for (platform, instruction) in [
+        (Platform::Mac, "System Settings → Notifications → Shaman"),
+        (Platform::Windows, "Settings → System → Notifications"),
+        (
+            Platform::Linux,
+            "notification permissions in your system settings",
+        ),
+    ] {
+        rt.update(|window, _| {
+            window.platform = platform;
+            window.settings.preview_width = Some(520.0);
+        });
+        settled(&mut rt);
+        let warning = row_diagnostic_key(KEY, 0);
+        assert!(text_of(&rt, &warning).contains(instruction));
+        assert!(rect(&rt, &warning).y >= rect(&rt, &row_control_key(KEY)).bottom());
+        assert!(rect(&rt, &warning).bottom() <= rect(&rt, SETTINGS_LIST_KEY).bottom());
+    }
+}
+
+#[test]
+fn notification_permission_skips_none_and_ignores_stale_or_inconclusive_replies() {
+    use rune_notify::Permission;
+    use shaman_protocol::{NotificationEvents, settings::keys::NOTIFICATIONS_EVENTS};
+
+    let opened = Opening::new().open();
+    let mut rt = opened.rt;
+    let os = opened.recorded.notifications;
+    let _replies = running(&mut rt);
+    land(&mut rt, answered());
+    let events = |choice| settings_as(|s| s.notifications.events = choice);
+    land(&mut rt, events(NotificationEvents::None));
+    rt.update(|window, tx| window.open_settings(tx));
+    settled(&mut rt);
+    assert!(os.take_permission_check().is_none());
+
+    let warning = row_diagnostic_key(NOTIFICATIONS_EVENTS, 0);
+    land(&mut rt, events(NotificationEvents::All));
+    let stale = os.take_permission_check().unwrap();
+    land(&mut rt, events(NotificationEvents::None));
+    land(&mut rt, events(NotificationEvents::Attention));
+    os.take_permission_check().unwrap()(Permission::NotDetermined);
+    stale(Permission::Denied);
+    rt.frame(0.0);
+    assert!(find(&rt, &warning).is_none());
+    for status in [Permission::Provisional, Permission::Unavailable] {
+        rt.update(|window, tx| window.close_settings(tx));
+        rt.frame(0.0);
+        rt.update(|window, tx| window.open_settings(tx));
+        rt.frame(0.0);
+        os.take_permission_check().unwrap()(status);
+        rt.frame(0.0);
+        assert!(find(&rt, &warning).is_none());
+    }
+}
+
+#[test]
 fn per_key_inline_diagnostics_show_distinct_tones_rail_dots_and_a11y_descriptions() {
     use crate::testing::pose;
 
