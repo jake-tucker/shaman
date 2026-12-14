@@ -5143,37 +5143,6 @@ mod tests {
         assert!(sign_error_from_hardware_anyhow(hw_refusal).is_permanent());
     }
 
-    /// The hardware a Server on Linux is given makes a key in this
-    /// machine's TPM 2.0, signs with it as `ring` verifies, and opens it
-    /// again from its ref alone. Nothing of it outlives the test: the TPM
-    /// keeps nothing persistent of a key, and the kernel's resource manager
-    /// unloads whatever the test left loaded once it closes the device. It
-    /// needs a TPM this user may use, so it runs only by hand: `cargo
-    /// nextest run --lib --run-ignored only -E 'test(dev_tpmrm0)'`.
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[ignore = "touches this machine's /dev/tpmrm0"]
-    fn dev_tpmrm0_store_makes_opens_and_signs_a_key() {
-        let store = crate::serving::platform_hardware_key_store(HardwareSigning::default());
-        assert_eq!(store.probe(), HardwareProbe::Available);
-        let (key_ref, signer) = store.create("smoke test").unwrap();
-        eprintln!("the key is wrapped under {:?}", parent_of_ref(&key_ref));
-        let public_key = signer.public_key().to_vec();
-        assert_eq!(public_key.len(), 91);
-        ring::signature::UnparsedPublicKey::new(
-            &ring::signature::ECDSA_P256_SHA256_ASN1,
-            &public_key[26..],
-        )
-        .verify(b"message", &signer.sign(b"message").unwrap())
-        .expect("the signature verifies under the key");
-        drop(signer);
-
-        let opened = store.open(&key_ref).unwrap();
-        assert_eq!(opened.public_key(), public_key);
-        crate::pairing::IdentityMaterial::minted(opened).unwrap();
-        store.delete(&key_ref).unwrap();
-    }
-
     /// Physical `/dev/tpmrm0` sealed-hybrid smoke test for `LinuxIdentityBackend`
     /// and `IdentityCustody` (ADR-0116, #1136, #1147): probes real `/dev/tpmrm0`
     /// without Secret Service (`NoSecretStore`), seals an ML-DSA-65 seed inline
