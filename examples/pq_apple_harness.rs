@@ -68,7 +68,7 @@ mod macos {
         ML_DSA_87_PUBLIC_KEY_LEN, ML_DSA_87_SIGNATURE_LEN, SignContext,
         testing::deterministic_signer,
     };
-    use shaman_macos_enclave::{ErrorKind, Key, KeyAlgorithm};
+    use shaman_macos_enclave::{AlgorithmSupport, ErrorKind, Key, KeyAlgorithm};
     use shaman_pairing::{
         MULTIPLEXED, SERVING_IDENTITY_NAME,
         pq::{
@@ -319,12 +319,26 @@ mod macos {
             KeyAlgorithm::P256 => bail!("exercise_ml_dsa called with P-256"),
         };
 
-        let supports_api = shaman_macos_enclave::supports_algorithm(alg);
-        if !supports_api {
+        let support = shaman_macos_enclave::algorithm_support(alg);
+        if !support.is_supported() {
+            let (outcome, detail) = match support {
+                AlgorithmSupport::MissingSdkSupport => (
+                    "missing_sdk_support",
+                    "built without macOS 26 SDK support (compiled against SDK < 26)",
+                ),
+                AlgorithmSupport::NoSecureEnclave => {
+                    ("confirmed_unsupported", "this Mac has no Secure Enclave")
+                }
+                AlgorithmSupport::UnsupportedOsVersion => (
+                    "confirmed_unsupported",
+                    "confirmed unsupported by macOS version (requires macOS 26 or later)",
+                ),
+                AlgorithmSupport::Supported => unreachable!(),
+            };
             return Ok(AlgorithmReport {
                 algorithm: alg_name.to_owned(),
                 supports_api: false,
-                outcome: "confirmed_unsupported".to_owned(),
+                outcome: outcome.to_owned(),
                 create_ms: None,
                 reopen_ms: None,
                 sign_ms: None,
@@ -333,7 +347,7 @@ mod macos {
                 relay_unstable2_proof_passed: None,
                 keychain_round_trip_passed: None,
                 fingerprint_prefix: None,
-                detail: "confirmed unsupported by macOS runtime / SDK".to_owned(),
+                detail: detail.to_owned(),
             });
         }
 
@@ -750,6 +764,19 @@ mod macos {
                     a.detail
                 );
             }
+        }
+
+        let missing_sdk: Vec<&str> = report
+            .algorithms
+            .iter()
+            .filter(|a| a.outcome == "missing_sdk_support")
+            .map(|a| a.algorithm.as_str())
+            .collect();
+        if !missing_sdk.is_empty() && parse_os_major(&os_version).is_some_and(|major| major >= 26) {
+            bail!(
+                "binary was built without macOS 26 SDK support for {:?} on macOS {os_version}",
+                missing_sdk
+            );
         }
 
         let missing_ml_dsa: Vec<&str> = report

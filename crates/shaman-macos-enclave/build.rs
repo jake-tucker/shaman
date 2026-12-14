@@ -15,6 +15,11 @@ use std::{
 /// `scripts/check-macos-linkage.sh` reads it from this line, to check the binary asks for exactly it.
 const MINIMUM_MACOS: (u32, u32) = (11, 0);
 
+/// The oldest macOS SDK that carries Secure Enclave ML-DSA APIs (`SecureEnclave.MLDSA87` / `MLDSA65`).
+/// `scripts/check-macos-linkage.sh` reads it from this line, so shipping macOS builds cannot silently
+/// drop ML-DSA by building against an older SDK.
+const MINIMUM_ML_DSA_SDK_MAJOR: u32 = 26;
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
@@ -38,7 +43,8 @@ fn main() {
     let library = out.join("libshaman_macos_enclave.a");
 
     let sdk_version = output(Command::new("xcrun").args(["--show-sdk-version"]));
-    let has_macos_26_sdk = parse_sdk_major(&sdk_version).is_some_and(|major| major >= 26);
+    let has_macos_26_sdk =
+        parse_sdk_major(&sdk_version).is_some_and(|major| major >= MINIMUM_ML_DSA_SDK_MAJOR);
 
     let mut swiftc = Command::new("xcrun");
     swiftc

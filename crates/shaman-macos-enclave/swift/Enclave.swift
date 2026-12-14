@@ -32,6 +32,12 @@ private let other: Int32 = 4
 /// Confirmed lack of OS or Secure Enclave support for the requested algorithm (e.g., ML-DSA on pre-macOS 26).
 private let algorithmUnsupported: Int32 = 5
 
+/// Algorithm support answers for `shaman_se_algorithm_support`.
+private let supportAvailable: Int32 = 0
+private let supportNoSecureEnclave: Int32 = 1
+private let supportUnsupportedOsVersion: Int32 = 2
+private let supportMissingSdkSupport: Int32 = 3
+
 /// Algorithm tags matching `AppleEnvelopeAlgorithm`.
 private let algMlDsa87: Int32 = 1
 private let algMlDsa65: Int32 = 2
@@ -90,25 +96,25 @@ public func shamanSeIsAvailable() -> Bool {
   SecureEnclave.isAvailable
 }
 
-/// Whether this Mac and running macOS version offer the Secure Enclave API for `algorithm`.
-@_cdecl("shaman_se_supports_algorithm")
-public func shamanSeSupportsAlgorithm(_ algorithm: Int32) -> Bool {
-  guard SecureEnclave.isAvailable else { return false }
+/// Whether this Mac, running macOS version, and build SDK offer the Secure Enclave API for `algorithm`.
+@_cdecl("shaman_se_algorithm_support")
+public func shamanSeAlgorithmSupport(_ algorithm: Int32) -> Int32 {
+  guard SecureEnclave.isAvailable else { return supportNoSecureEnclave }
   switch algorithm {
   case algP256:
-    return true
+    return supportAvailable
   case algMlDsa87, algMlDsa65:
     #if SHAMAN_MACOS_26_SDK
       if #available(macOS 26.0, *) {
-        return true
+        return supportAvailable
       } else {
-        return false
+        return supportUnsupportedOsVersion
       }
     #else
-      return false
+      return supportMissingSdkSupport
     #endif
   default:
-    return false
+    return supportUnsupportedOsVersion
   }
 }
 

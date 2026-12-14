@@ -672,7 +672,7 @@ impl ProbedCapabilities {
         {
             if let CapabilityProbeResult::ConfirmedUnsupported { detail, remedy, .. } = result {
                 let text = match remedy {
-                    Some(r) => format!("{detail}. {r}"),
+                    Some(r) => format!("{}. {r}", detail.trim_end_matches('.')),
                     None => detail.clone(),
                 };
                 if !parts.contains(&text) {

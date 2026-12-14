@@ -2,14 +2,14 @@
 
 use std::{ffi::c_void, ptr::NonNull, slice};
 
-use crate::{Created, Error, KeyAlgorithm};
+use crate::{AlgorithmSupport, Created, Error, KeyAlgorithm};
 
 /// The Swift library's answer for a call that did as asked, as `swift/Enclave.swift` names it.
 const OK: i32 = 0;
 
 unsafe extern "C" {
     fn shaman_se_is_available() -> bool;
-    fn shaman_se_supports_algorithm(algorithm: i32) -> bool;
+    fn shaman_se_algorithm_support(algorithm: i32) -> i32;
     fn shaman_se_create_for(
         algorithm: i32,
         out_blob: *mut *mut u8,
@@ -51,10 +51,16 @@ pub fn is_available() -> bool {
     unsafe { shaman_se_is_available() }
 }
 
+/// Whether this Mac, running macOS version, and build SDK offer the Secure Enclave API for
+/// `algorithm`.
+pub fn algorithm_support(algorithm: KeyAlgorithm) -> AlgorithmSupport {
+    // SAFETY: only reads `SecureEnclave.isAvailable` and `#available(macOS 26.0, *)`.
+    AlgorithmSupport::from_code(unsafe { shaman_se_algorithm_support(algorithm as i32) })
+}
+
 /// Whether this Mac and running macOS version offer the Secure Enclave API for `algorithm`.
 pub fn supports_algorithm(algorithm: KeyAlgorithm) -> bool {
-    // SAFETY: only reads `SecureEnclave.isAvailable` and `#available(macOS 26.0, *)`.
-    unsafe { shaman_se_supports_algorithm(algorithm as i32) }
+    algorithm_support(algorithm).is_supported()
 }
 
 /// Makes a new P-256 key in the Secure Enclave (pre-cutover convenience wrapper over [`create_for`]).
@@ -262,6 +268,9 @@ mod tests {
     #[test]
     fn whether_a_secure_enclave_is_there_answers_on_any_mac() {
         let _ = is_available();
+        let _ = algorithm_support(KeyAlgorithm::P256);
+        let _ = algorithm_support(KeyAlgorithm::MlDsa87);
+        let _ = algorithm_support(KeyAlgorithm::MlDsa65);
         let _ = supports_algorithm(KeyAlgorithm::P256);
         let _ = supports_algorithm(KeyAlgorithm::MlDsa87);
         let _ = supports_algorithm(KeyAlgorithm::MlDsa65);

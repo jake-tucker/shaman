@@ -83,7 +83,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: shellcheck scripts/install.sh scripts/test-install.sh scripts/pq-physical-validation.sh
+      - run: shellcheck scripts/install.sh scripts/test-install.sh scripts/pq-physical-validation.sh scripts/check-macos-linkage.sh
       - name: Lint the release signing wizard
         run: shellcheck scripts/release-signing-wizard.sh
       - name: Install desktop-file-utils
@@ -145,7 +145,7 @@ jobs:
         include:
           - { target: x86_64-unknown-linux-gnu, runner: ubuntu-24.04, archive: tar.gz, exe: "" }
           - { target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm, archive: tar.gz, exe: "" }
-          - { target: aarch64-apple-darwin, runner: macos-15, archive: tar.gz, exe: "" }
+          - { target: aarch64-apple-darwin, runner: macos-26, archive: tar.gz, exe: "" }
           - { target: x86_64-pc-windows-msvc, runner: windows-2025, archive: zip, exe: .exe }
           - { target: aarch64-pc-windows-msvc, runner: windows-11-arm, archive: zip, exe: .exe }
     env:
@@ -273,20 +273,28 @@ jobs:
         run: cargo nextest run --locked --tests --no-fail-fast --target "$TARGET" --no-tests=fail --run-ignored only -E 'test(swtpm)'
 
       # The Secure Enclave's tests are ignored where they run by default, as a Mac may have no chip to run them on
-      # (ADR-0097); each makes its keys afresh and keeps nothing in any keychain. Hosted macos-15 runners retain pre-26
-      # Mac hybrid (SE P-256 + ML-DSA-65) coverage while skipping ML-DSA native enclave checks on confirmed lack of OS
-      # support. Required macos-26 ML-DSA-87 and ML-DSA-65 probing runs in `macos-26-enclave-probe` below.
-      - name: Build the Secure Enclave tests
+      # (ADR-0097); each makes its keys afresh and keeps nothing in any keychain. On macOS 26 runners, this exercises
+      # P-256, ML-DSA-87, ML-DSA-65, hybrid (SE P-256 + ML-DSA-65), and wrong-initializer isolation (Spec #1130,
+      # Decision #1129, Issue #1147). Virtual runner results provide API/integration evidence only and never substitute
+      # for physical Apple silicon release validation.
+      - name: Build the Secure Enclave probe and tests
         id: build-enclave-tests
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && runner.os == 'macOS' }}
-        run: cargo nextest run --locked --tests --target "$TARGET" --no-run
-
-      - name: Test the Secure Enclave (pre-26 Mac hybrid coverage)
-        if: ${{ !cancelled() && steps.build-enclave-tests.outcome == 'success' && runner.os == 'macOS' }}
         run: |
           set -euo pipefail
           sw_vers
           xcrun --show-sdk-version
+          cargo build --locked --target "$TARGET" --example pq_apple_harness
+          cargo nextest run --locked --tests --target "$TARGET" --no-run
+
+      - name: Probe macOS 26 Secure Enclave (P-256, ML-DSA-87, ML-DSA-65)
+        if: ${{ !cancelled() && steps.build-enclave-tests.outcome == 'success' && runner.os == 'macOS' }}
+        run: cargo run --locked --target "$TARGET" --example pq_apple_harness -- --mode probe
+
+      - name: Test the Secure Enclave
+        if: ${{ !cancelled() && steps.build-enclave-tests.outcome == 'success' && runner.os == 'macOS' }}
+        run: |
+          set -euo pipefail
           # Built by the step above, so a failure here is the one test's: that the chip is there.
           if ! cargo nextest run --locked --tests --target "$TARGET" --no-tests=fail --run-ignored only \
             -E 'package(shaman-macos-enclave) & test(=enclave::tests::secure_enclave_is_available)'; then
@@ -304,65 +312,6 @@ jobs:
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-install.ps1
           pwsh -NoProfile -File scripts/test-install.ps1
-
-  # Required macOS 26 Secure Enclave capability probe for BOTH ML-DSA-87 and ML-DSA-65 (Spec #1130, Decision #1129,
-  # Issue #1147). Reports each algorithm's capability and runs create, envelope persistence, reopen, sign, and
-  # independent verification wherever supported; skips ONLY confirmed lack of support and surfaces lost support for
-  # investigation. Unexpected errors fail the job. Virtual runner results provide API/integration evidence only and
-  # never substitute for physical Apple silicon release validation.
-  macos-26-enclave-probe:
-    name: macOS 26 Secure Enclave probe
-    if: ${{ !inputs.tag }}
-    runs-on: macos-26
-    permissions:
-      contents: read
-    env:
-      TARGET: aarch64-apple-darwin
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install the toolchain
-        run: *toolchain
-
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          key: macos-26-enclave-probe
-          cache-on-failure: true
-
-      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
-        with:
-          tool: cargo-nextest
-
-      - name: Build the macOS 26 Secure Enclave probe and tests
-        id: build-macos-26-enclave
-        run: |
-          set -euo pipefail
-          sw_vers
-          xcrun --show-sdk-version
-          cargo build --locked --target "$TARGET" --example pq_apple_harness
-          cargo nextest run --locked --lib -p shaman-macos-enclave -p shaman --target "$TARGET" --no-run
-
-      - name: Probe macOS 26 Secure Enclave (P-256, ML-DSA-87, ML-DSA-65)
-        if: ${{ !cancelled() && steps.build-macos-26-enclave.outcome == 'success' }}
-        run: cargo run --locked --target "$TARGET" --example pq_apple_harness -- --mode probe
-
-      - name: Test Secure Enclave ML-DSA-87, ML-DSA-65, hybrid, and wrong-initializer isolation
-        if: ${{ !cancelled() && steps.build-macos-26-enclave.outcome == 'success' }}
-        run: |
-          set -euo pipefail
-          # Built by the step above, so a failure here is strictly the availability check.
-          if ! cargo nextest run --locked --lib -p shaman-macos-enclave --target "$TARGET" --no-tests=fail --run-ignored only \
-            -E 'test(=enclave::tests::secure_enclave_is_available)'; then
-            echo "::error::SecureEnclave.isAvailable is false on macos-26 runner."
-            exit 1
-          fi
-          cargo nextest run --locked --lib -p shaman-macos-enclave -p shaman --no-fail-fast --target "$TARGET" --no-tests=fail --run-ignored only \
-            -E 'test(secure_enclave)'
 
   build:
     name: Build ${{ matrix.target }}

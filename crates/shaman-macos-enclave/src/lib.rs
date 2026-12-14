@@ -17,7 +17,17 @@ use std::fmt;
 mod enclave;
 
 #[cfg(target_os = "macos")]
-pub use enclave::{Key, create, create_for, is_available, supports_algorithm};
+pub use enclave::{Key, algorithm_support, create, create_for, is_available, supports_algorithm};
+
+// The Swift library's answers for `shaman_se_algorithm_support`, as `swift/Enclave.swift` names them.
+#[cfg(any(target_os = "macos", test))]
+const SUPPORT_AVAILABLE: i32 = 0;
+#[cfg(any(target_os = "macos", test))]
+const SUPPORT_NO_SECURE_ENCLAVE: i32 = 1;
+#[cfg(any(target_os = "macos", test))]
+const SUPPORT_UNSUPPORTED_OS_VERSION: i32 = 2;
+#[cfg(any(target_os = "macos", test))]
+const SUPPORT_MISSING_SDK_SUPPORT: i32 = 3;
 
 // The Swift library's answers for a call that failed, as `swift/Enclave.swift` names them.
 #[cfg(any(target_os = "macos", test))]
@@ -57,6 +67,39 @@ impl KeyAlgorithm {
 impl fmt::Display for KeyAlgorithm {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.name())
+    }
+}
+
+/// Whether this Mac, running macOS version, and build SDK offer the Secure Enclave API for a
+/// [`KeyAlgorithm`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlgorithmSupport {
+    /// This build and this Mac's Secure Enclave / macOS version offer the algorithm API.
+    Supported,
+    /// This Mac has no Secure Enclave.
+    NoSecureEnclave,
+    /// This binary was built with the macOS 26+ SDK, but the running macOS version is older than 26.
+    UnsupportedOsVersion,
+    /// This binary was built against a macOS SDK older than 26, so ML-DSA Secure Enclave APIs were
+    /// not compiled in (even if the running macOS version is 26 or later).
+    MissingSdkSupport,
+}
+
+impl AlgorithmSupport {
+    /// Whether the Secure Enclave API for this algorithm is usable.
+    pub const fn is_supported(self) -> bool {
+        matches!(self, Self::Supported)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn from_code(code: i32) -> Self {
+        match code {
+            SUPPORT_AVAILABLE => Self::Supported,
+            SUPPORT_NO_SECURE_ENCLAVE => Self::NoSecureEnclave,
+            SUPPORT_MISSING_SDK_SUPPORT => Self::MissingSdkSupport,
+            SUPPORT_UNSUPPORTED_OS_VERSION => Self::UnsupportedOsVersion,
+            _ => Self::UnsupportedOsVersion,
+        }
     }
 }
 
@@ -181,5 +224,33 @@ mod tests {
         );
         assert_eq!(error.to_string(), "CryptoTokenKit -3: corrupted");
         assert_eq!(error.error_code(), -3);
+    }
+
+    #[test]
+    fn algorithm_support_codes_distinguish_missing_sdk_from_old_os() {
+        assert_eq!(
+            AlgorithmSupport::from_code(SUPPORT_AVAILABLE),
+            AlgorithmSupport::Supported
+        );
+        assert!(AlgorithmSupport::Supported.is_supported());
+        assert_eq!(
+            AlgorithmSupport::from_code(SUPPORT_NO_SECURE_ENCLAVE),
+            AlgorithmSupport::NoSecureEnclave
+        );
+        assert!(!AlgorithmSupport::NoSecureEnclave.is_supported());
+        assert_eq!(
+            AlgorithmSupport::from_code(SUPPORT_UNSUPPORTED_OS_VERSION),
+            AlgorithmSupport::UnsupportedOsVersion
+        );
+        assert!(!AlgorithmSupport::UnsupportedOsVersion.is_supported());
+        assert_eq!(
+            AlgorithmSupport::from_code(SUPPORT_MISSING_SDK_SUPPORT),
+            AlgorithmSupport::MissingSdkSupport
+        );
+        assert!(!AlgorithmSupport::MissingSdkSupport.is_supported());
+        assert_eq!(
+            AlgorithmSupport::from_code(99),
+            AlgorithmSupport::UnsupportedOsVersion
+        );
     }
 }

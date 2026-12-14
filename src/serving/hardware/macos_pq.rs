@@ -25,7 +25,7 @@ use shaman_identity::{
     SoftwareMlDsa87Signer,
 };
 use shaman_macos_enclave::{
-    Created, Error as EnclaveError, ErrorKind as EnclaveErrorKind, KeyAlgorithm,
+    AlgorithmSupport, Created, Error as EnclaveError, ErrorKind as EnclaveErrorKind, KeyAlgorithm,
 };
 use zeroize::Zeroizing;
 
@@ -60,9 +60,9 @@ pub(crate) trait PqEnclave: Send + Sync + 'static {
     /// Whether this Mac has a Secure Enclave (`SecureEnclave.isAvailable`).
     fn is_available(&self) -> bool;
 
-    /// Whether this Mac and running macOS version offer the Secure Enclave API
-    /// for `algorithm` (pre-26 macOS returns `false` for ML-DSA-87 and ML-DSA-65).
-    fn supports_algorithm(&self, algorithm: KeyAlgorithm) -> bool;
+    /// Whether this Mac, running macOS version, and build SDK offer the Secure Enclave API
+    /// for `algorithm` (distinguishing pre-26 macOS from a binary built without the macOS 26 SDK).
+    fn algorithm_support(&self, algorithm: KeyAlgorithm) -> AlgorithmSupport;
 
     /// Creates a new Secure Enclave key for `algorithm`.
     fn create(&self, algorithm: KeyAlgorithm) -> Result<Created, EnclaveError>;
@@ -187,15 +187,37 @@ impl<E: PqEnclave> MacosIdentityBackend<E> {
                 remedy: None,
             };
         }
-        if !self.enclave.supports_algorithm(algorithm) {
-            return CapabilityProbeResult::ConfirmedUnsupported {
-                reason: UnsupportedReason::AlgorithmUnsupported,
-                detail: format!(
-                    "This version of macOS does not support Secure Enclave {algorithm} (requires \
-                     macOS 26 or later)."
-                ),
-                remedy: Some("Update to macOS 26 or later on a supported Mac.".to_owned()),
-            };
+        match self.enclave.algorithm_support(algorithm) {
+            AlgorithmSupport::Supported => {}
+            AlgorithmSupport::NoSecureEnclave => {
+                return CapabilityProbeResult::ConfirmedUnsupported {
+                    reason: UnsupportedReason::NoHardware,
+                    detail: "This Mac has no Secure Enclave.".to_owned(),
+                    remedy: None,
+                };
+            }
+            AlgorithmSupport::UnsupportedOsVersion => {
+                return CapabilityProbeResult::ConfirmedUnsupported {
+                    reason: UnsupportedReason::AlgorithmUnsupported,
+                    detail: format!(
+                        "This version of macOS does not support Secure Enclave {algorithm} \
+                         (requires macOS 26 or later)."
+                    ),
+                    remedy: Some("Update to macOS 26 or later on a supported Mac.".to_owned()),
+                };
+            }
+            AlgorithmSupport::MissingSdkSupport => {
+                return CapabilityProbeResult::ConfirmedUnsupported {
+                    reason: UnsupportedReason::AlgorithmUnsupported,
+                    detail: format!(
+                        "This build of Shaman was compiled without macOS 26 SDK support for \
+                         Secure Enclave {algorithm}."
+                    ),
+                    remedy: Some(
+                        "Update or rebuild Shaman with the macOS 26 SDK or later.".to_owned(),
+                    ),
+                };
+            }
         }
         if let Err(locked) = (self.keychain_unlocked)() {
             return CapabilityProbeResult::Blocked {
@@ -573,12 +595,28 @@ impl<E: PqEnclave> IdentityBackend for MacosIdentityBackend<E> {
                         detail: "This Mac has no Secure Enclave.".to_owned(),
                     });
                 }
-                if !self.enclave.supports_algorithm(key_alg) {
-                    return Err(BackendError::Unsupported {
-                        detail: format!(
-                            "This version of macOS does not support Secure Enclave {key_alg}."
-                        ),
-                    });
+                match self.enclave.algorithm_support(key_alg) {
+                    AlgorithmSupport::Supported => {}
+                    AlgorithmSupport::NoSecureEnclave => {
+                        return Err(BackendError::Unsupported {
+                            detail: "This Mac has no Secure Enclave.".to_owned(),
+                        });
+                    }
+                    AlgorithmSupport::UnsupportedOsVersion => {
+                        return Err(BackendError::Unsupported {
+                            detail: format!(
+                                "This version of macOS does not support Secure Enclave {key_alg}."
+                            ),
+                        });
+                    }
+                    AlgorithmSupport::MissingSdkSupport => {
+                        return Err(BackendError::Unsupported {
+                            detail: format!(
+                                "This build of Shaman was compiled without macOS 26 SDK support \
+                                 for Secure Enclave {key_alg}."
+                            ),
+                        });
+                    }
                 }
                 let created = self
                     .enclave
@@ -754,12 +792,33 @@ impl<E: PqEnclave> IdentityBackend for MacosIdentityBackend<E> {
                             .to_owned(),
                     });
                 }
-                if !self.enclave.supports_algorithm(key_alg) {
-                    return Err(BackendError::Unsupported {
-                        detail: format!(
-                            "This version of macOS does not support Secure Enclave {key_alg}."
-                        ),
-                    });
+                match self.enclave.algorithm_support(key_alg) {
+                    AlgorithmSupport::Supported => {}
+                    AlgorithmSupport::NoSecureEnclave => {
+                        return Err(BackendError::Blocked {
+                            cause: CustodyBlockCause::TemporarilyMissingDevice,
+                            detail: "This Mac has no accessible Secure Enclave right now."
+                                .to_owned(),
+                            remediation: "Restore hardware access or reset this server's identity \
+                                          explicitly."
+                                .to_owned(),
+                        });
+                    }
+                    AlgorithmSupport::UnsupportedOsVersion => {
+                        return Err(BackendError::Unsupported {
+                            detail: format!(
+                                "This version of macOS does not support Secure Enclave {key_alg}."
+                            ),
+                        });
+                    }
+                    AlgorithmSupport::MissingSdkSupport => {
+                        return Err(BackendError::Unsupported {
+                            detail: format!(
+                                "This build of Shaman was compiled without macOS 26 SDK support \
+                                 for Secure Enclave {key_alg}."
+                            ),
+                        });
+                    }
                 }
 
                 self.spawn_ml_dsa_signer(key_alg, raw_blob, None)
@@ -1121,8 +1180,8 @@ impl PqEnclave for RealPqEnclave {
         shaman_macos_enclave::is_available()
     }
 
-    fn supports_algorithm(&self, algorithm: KeyAlgorithm) -> bool {
-        shaman_macos_enclave::supports_algorithm(algorithm)
+    fn algorithm_support(&self, algorithm: KeyAlgorithm) -> AlgorithmSupport {
+        shaman_macos_enclave::algorithm_support(algorithm)
     }
 
     fn create(&self, algorithm: KeyAlgorithm) -> Result<Created, EnclaveError> {
@@ -1211,6 +1270,7 @@ mod tests {
         available: AtomicBool,
         supports_87: AtomicBool,
         supports_65: AtomicBool,
+        missing_ml_dsa_sdk: AtomicBool,
         fail_create: Mutex<Option<EnclaveErrorKind>>,
         fail_open: Mutex<Option<EnclaveErrorKind>>,
         fail_sign: Mutex<Option<EnclaveErrorKind>>,
@@ -1227,6 +1287,7 @@ mod tests {
                 available: AtomicBool::new(true),
                 supports_87: AtomicBool::new(true),
                 supports_65: AtomicBool::new(true),
+                missing_ml_dsa_sdk: AtomicBool::new(false),
                 fail_create: Mutex::default(),
                 fail_open: Mutex::default(),
                 fail_sign: Mutex::default(),
@@ -1243,6 +1304,12 @@ mod tests {
             let enclave = Self::default();
             enclave.supports_87.store(false, Ordering::SeqCst);
             enclave.supports_65.store(false, Ordering::SeqCst);
+            enclave
+        }
+
+        fn built_without_macos_26_sdk() -> Self {
+            let enclave = Self::default();
+            enclave.missing_ml_dsa_sdk.store(true, Ordering::SeqCst);
             enclave
         }
 
@@ -1276,14 +1343,30 @@ mod tests {
             self.available.load(Ordering::SeqCst)
         }
 
-        fn supports_algorithm(&self, algorithm: KeyAlgorithm) -> bool {
+        fn algorithm_support(&self, algorithm: KeyAlgorithm) -> AlgorithmSupport {
             if !self.is_available() {
-                return false;
+                return AlgorithmSupport::NoSecureEnclave;
             }
             match algorithm {
-                KeyAlgorithm::P256 => true,
-                KeyAlgorithm::MlDsa87 => self.supports_87.load(Ordering::SeqCst),
-                KeyAlgorithm::MlDsa65 => self.supports_65.load(Ordering::SeqCst),
+                KeyAlgorithm::P256 => AlgorithmSupport::Supported,
+                KeyAlgorithm::MlDsa87 => {
+                    if self.missing_ml_dsa_sdk.load(Ordering::SeqCst) {
+                        AlgorithmSupport::MissingSdkSupport
+                    } else if self.supports_87.load(Ordering::SeqCst) {
+                        AlgorithmSupport::Supported
+                    } else {
+                        AlgorithmSupport::UnsupportedOsVersion
+                    }
+                }
+                KeyAlgorithm::MlDsa65 => {
+                    if self.missing_ml_dsa_sdk.load(Ordering::SeqCst) {
+                        AlgorithmSupport::MissingSdkSupport
+                    } else if self.supports_65.load(Ordering::SeqCst) {
+                        AlgorithmSupport::Supported
+                    } else {
+                        AlgorithmSupport::UnsupportedOsVersion
+                    }
+                }
             }
         }
 
@@ -1296,7 +1379,7 @@ mod tests {
                     "no Secure Enclave",
                 ));
             }
-            if !self.supports_algorithm(algorithm) {
+            if !self.algorithm_support(algorithm).is_supported() {
                 return Err(EnclaveError::new(
                     EnclaveErrorKind::AlgorithmUnsupported,
                     -4,
@@ -1349,7 +1432,7 @@ mod tests {
                     "no Secure Enclave",
                 ));
             }
-            if !self.supports_algorithm(algorithm) {
+            if !self.algorithm_support(algorithm).is_supported() {
                 return Err(EnclaveError::new(
                     EnclaveErrorKind::AlgorithmUnsupported,
                     -4,
@@ -2206,6 +2289,51 @@ mod tests {
         assert_eq!(reloaded.fingerprint(), installed.loaded.fingerprint());
         let sig2 = reloaded.signer.sign(msg).unwrap();
         reloaded.identity().verify(msg, &sig2).unwrap();
+    }
+
+    /// A binary compiled without the macOS 26 SDK reports missing SDK support rather than blaming
+    /// the user's macOS version.
+    #[test]
+    fn missing_macos_26_sdk_reports_build_mismatch_instead_of_os_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let enclave = Arc::new(SpyFakeEnclave::built_without_macos_26_sdk());
+        let blobs = Arc::new(FakeSecretStore::default());
+        let unlocked = Arc::new(AtomicBool::new(true));
+        let custody = custody_for(
+            dir.path(),
+            &enclave,
+            &blobs,
+            &unlocked,
+            Duration::from_secs(5),
+        );
+
+        let controls = IdentityControls {
+            build: IdentityBuildKind::Release,
+            strategy: None,
+            software_store: None,
+            interaction: InteractionMode::Unattended,
+        };
+        let ProbeOutcome::Completed(report) =
+            custody.probe(&controls, &ProbeCancellation::new(), &mut |_| {})
+        else {
+            panic!("probe must complete");
+        };
+        let explanation = report
+            .capabilities
+            .unavailable_explanation()
+            .expect("missing SDK explanation");
+        assert!(
+            explanation.contains("compiled without macOS 26 SDK support"),
+            "expected missing SDK detail, got: {explanation}"
+        );
+        assert!(
+            !explanation.contains("This version of macOS does not support"),
+            "must not blame the running macOS version: {explanation}"
+        );
+        assert!(
+            !explanation.contains(".."),
+            "unavailable explanation must not contain double periods: {explanation}"
+        );
     }
 
     /// Mac software ML-DSA-87 stores the 32-byte seed in the login keychain (preserving signed
