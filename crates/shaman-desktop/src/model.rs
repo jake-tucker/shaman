@@ -44,7 +44,7 @@ use shaman_client_model::{
     listing::{SessionListSurface, listed_context},
     notifications::{NotificationCall, NotificationChange},
     remotes::{OutlookLeftRemote, RemoteRenames, RemotesChanged},
-    sidebar::{SidebarListingScope, shelves::SETTLED_SHELF_OPENING},
+    sidebar::SidebarListingScope,
 };
 use shaman_client_runtime::{
     Event, Reply, RuntimeEvent, RuntimeRequest, Wants, Whereabouts, owed, taking,
@@ -912,11 +912,8 @@ impl Window {
         {
             self.sidebar.resting_on = None;
         }
-        if self
-            .sidebar
-            .highlighted
-            .as_ref()
-            .is_some_and(|reference| reference.origin == *origin)
+        if let Some(crate::sessions::SidebarItem::Session(reference)) = &self.sidebar.highlighted
+            && reference.origin == *origin
         {
             self.sidebar.highlighted = None;
         }
@@ -1040,7 +1037,9 @@ impl Window {
             if let Some(resting) = &mut self.sidebar.resting_on {
                 renames.apply_reference(resting);
             }
-            if let Some(highlighted) = &mut self.sidebar.highlighted {
+            if let Some(crate::sessions::SidebarItem::Session(highlighted)) =
+                &mut self.sidebar.highlighted
+            {
                 renames.apply_reference(highlighted);
             }
             if let Some(menu) = &mut self.sidebar.menu {
@@ -1143,7 +1142,7 @@ impl Window {
                 self.model
                     .sidebar_mut()
                     .choose_scope(SidebarListingScope::AllWorkspaces);
-                self.sidebar.settled_on_show = SETTLED_SHELF_OPENING;
+                self.sidebar.shelf.reset_depth();
                 self.model.sidebar_mut().adopt_outlook(outlook, true);
             }
             OutlookScopeUpdate::PreserveEverywhereFromRow => {
@@ -1153,7 +1152,7 @@ impl Window {
                     self.model
                         .sidebar_mut()
                         .choose_scope(SidebarListingScope::AllWorkspaces);
-                    self.sidebar.settled_on_show = SETTLED_SHELF_OPENING;
+                    self.sidebar.shelf.reset_depth();
                     self.model.sidebar_mut().adopt_outlook(outlook, true);
                 }
             }
@@ -1166,7 +1165,7 @@ impl Window {
                         .sidebar_mut()
                         .choose_scope(SidebarListingScope::AllWorkspaces);
                 }
-                self.sidebar.settled_on_show = SETTLED_SHELF_OPENING;
+                self.sidebar.shelf.reset_depth();
                 self.model.sidebar_mut().adopt_outlook(outlook, true);
             }
         }

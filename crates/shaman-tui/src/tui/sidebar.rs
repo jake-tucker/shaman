@@ -1,7 +1,12 @@
 //! The Sidebar: the collapsible column beside the main view listing Sessions.
 
 use crate::tui::commands::InvokeOn as _;
-use std::{cell::RefCell, collections::HashSet, ops::Range, path::Path};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashSet,
+    ops::Range,
+    path::Path,
+};
 
 use ratatui::layout::Position;
 
@@ -15,16 +20,14 @@ use shaman_client_model::{
     listing::{ListedSession, ListingChange, listed_context},
     sidebar::{
         ListingLanded, SidebarListing, SidebarListingScope,
-        shelves::{
-            SETTLED_SHELF_BATCH, SETTLED_SHELF_OPENING, Settlement, ended_at, title_carries,
-        },
+        shelves::{SettledShelf, Settlement, ended_at, title_carries},
     },
 };
 
 use super::{
     ScrollDirection, SessionListRequest,
     commands::{SemanticCommandId, SemanticInvocation},
-    list_window::{ListWindow, OpenEntry, WindowEntry, furthest_opening},
+    list_window::{ListWindow, OpenEntry, WindowEntry, earliest_opening, furthest_opening},
     side_column::{Side, SideColumn, ToggleStep},
 };
 
@@ -69,11 +72,9 @@ pub(super) struct Sidebar {
     /// Recovering Remotes whose offer to try again leads to a login at a
     /// Relay, which their row says beneath its mark.
     logins_needed: HashSet<Outlook>,
-    /// How much of the settled shelf is on show. History is the longest part
-    /// of a body of work and the least of what a reader is choosing between,
-    /// so the shelf opens on its first rows and the tail stands behind an
-    /// affordance they ask for.
-    settled_on_show: usize,
+    shelf: SettledShelf,
+    /// A single frame brings the newly revealed rows into view, even on a pointer press.
+    reveal_shelf: Cell<bool>,
     /// What the reader has typed into the search box. While it says anything
     /// both shelves stand down and the Sidebar answers with the Sessions whose
     /// Titles carry it; empty, it is the whole list again. It belongs to the
@@ -156,6 +157,7 @@ enum SidebarFocus {
     Session(SessionReference),
     Unreachable(Outlook),
     Withheld(Outlook),
+    Heading,
     ShowMore,
 }
 
@@ -282,7 +284,7 @@ impl SidebarShelf<'_> {
 
 /// The Sidebar's body, top to bottom: the active Sessions with space around
 /// and between them, recovering Remotes, then — where there is a settled shelf
-/// to open — the divider and settled Sessions.
+/// to open — the heading and settled Sessions.
 #[derive(Clone, Debug)]
 pub(super) enum SidebarEntry<'a> {
     Row(SidebarRow<'a>),
@@ -293,10 +295,12 @@ pub(super) enum SidebarEntry<'a> {
     /// One Workspace the open selector offers, which stands in place of the
     /// shelves while the reader is choosing between them.
     Scope(SidebarScopeEntry),
-    /// The rule closing the active list and opening the settled shelf. It
-    /// stands only where something is settled: a reader with nothing set aside
-    /// is shown no shelf to set it on.
-    Divider,
+    /// The button at the top of a nonempty settled shelf.
+    Heading {
+        total: usize,
+        expanded: bool,
+        focused: bool,
+    },
     /// The row at the foot of a settled shelf holding more than is on show,
     /// which brings up the next of it.
     ShowMore(SidebarShowMore),
@@ -350,12 +354,12 @@ impl SidebarEntry<'_> {
     /// The lines this entry takes, which is what a column measures its window
     /// in: entries are not all the same height, so the window is settled in
     /// lines rather than in rows.
-    const fn lines(&self) -> usize {
+    pub(super) const fn lines(&self) -> usize {
         match self {
             Self::Row(row) => row.shelf.lines(),
             Self::Unreachable(remote) => remote.lines(),
             Self::Spacer
-            | Self::Divider
+            | Self::Heading { .. }
             | Self::ShowMore(_)
             | Self::Scope(_)
             | Self::Withheld(_) => 1,
@@ -371,24 +375,24 @@ impl SidebarEntry<'_> {
             | Self::Unreachable(_)
             | Self::Withheld(_)
             | Self::Scope(_)
-            | Self::Divider
+            | Self::Heading { .. }
             | Self::ShowMore(_) => false,
         }
     }
 
     /// Whether the keys can stand on this entry at all: every row but one
     /// for a Session the client could not read, which the arrows pass over,
-    /// and neither the blanks nor the divider, which are not rows.
+    /// and the blank lines between rows.
     const fn is_focusable(&self) -> bool {
         match self {
             Self::Row(row) => !row.unreadable,
             Self::ShowMore(_) | Self::Scope(_) | Self::Unreachable(_) | Self::Withheld(_) => true,
-            Self::Spacer | Self::Divider => false,
+            Self::Heading { .. } => true,
+            Self::Spacer => false,
         }
     }
 
-    /// Whether this is the entry the keys are on. The divider never is: it
-    /// is a rule rather than a row, so the arrows step over it.
+    /// Whether this is the entry the keys are on.
     pub(super) const fn is_focused(&self) -> bool {
         match self {
             Self::Row(row) => row.focused,
@@ -396,7 +400,8 @@ impl SidebarEntry<'_> {
             Self::Scope(scope) => scope.focused,
             Self::Unreachable(remote) => remote.focused,
             Self::Withheld(remote) => remote.focused,
-            Self::Spacer | Self::Divider => false,
+            Self::Heading { focused, .. } => *focused,
+            Self::Spacer => false,
         }
     }
 
@@ -409,13 +414,12 @@ impl SidebarEntry<'_> {
             | Self::Unreachable(_)
             | Self::Withheld(_)
             | Self::Scope(_)
-            | Self::Divider
+            | Self::Heading { .. }
             | Self::ShowMore(_) => None,
         }
     }
 
-    /// What pressing this entry asks for, and `None` for the divider, which is
-    /// a rule rather than a row and so answers no press.
+    /// What pressing this entry asks for, and nothing for a blank line.
     pub(super) fn target(&self) -> Option<SidebarTarget> {
         match self {
             Self::Row(row) => Some(SidebarTarget::Session(row.reference.clone())),
@@ -423,7 +427,8 @@ impl SidebarEntry<'_> {
             Self::Scope(scope) => Some(SidebarTarget::Scope(scope.scope.clone())),
             Self::Unreachable(remote) => Some(SidebarTarget::Unreachable(remote.outlook.clone())),
             Self::Withheld(remote) => Some(SidebarTarget::Withheld(remote.outlook.clone())),
-            Self::Spacer | Self::Divider => None,
+            Self::Heading { .. } => Some(SidebarTarget::Heading),
+            Self::Spacer => None,
         }
     }
 }
@@ -439,8 +444,7 @@ pub(super) struct SidebarGeometry {
     /// itself or out in the main view lands on nothing. The edge's grab zone
     /// is the column's, not the Sidebar's: see [`SideColumn`].
     columns: Range<u16>,
-    /// The entries the body drew, top to bottom. The divider draws no span:
-    /// it stands for nothing to press.
+    /// The entries the body drew, top to bottom.
     rows: Vec<SidebarSpan>,
     /// Where the context menu drew its items, where one was open. It is drawn
     /// over the rows, so it is asked first.
@@ -466,6 +470,7 @@ pub(super) enum SidebarTarget {
     Session(SessionReference),
     Unreachable(Outlook),
     Withheld(Outlook),
+    Heading,
     ShowMore,
     Selector,
     Scope(SidebarListingScope),
@@ -756,7 +761,8 @@ impl Sidebar {
             row_density: SidebarRowDensity::default(),
             selector_open: false,
             logins_needed: HashSet::new(),
-            settled_on_show: SETTLED_SHELF_OPENING,
+            shelf: SettledShelf::default(),
+            reveal_shelf: Cell::new(false),
             query: String::new(),
             focus: None,
             attaching: None,
@@ -1259,6 +1265,7 @@ impl Sidebar {
             SidebarTarget::Session(reference) => SidebarFocus::Session(reference),
             SidebarTarget::Unreachable(outlook) => SidebarFocus::Unreachable(outlook),
             SidebarTarget::Withheld(outlook) => SidebarFocus::Withheld(outlook),
+            SidebarTarget::Heading => SidebarFocus::Heading,
             SidebarTarget::ShowMore => SidebarFocus::ShowMore,
             SidebarTarget::Selector => SidebarFocus::Selector,
             SidebarTarget::Scope(scope) => SidebarFocus::Scope(scope),
@@ -1322,8 +1329,7 @@ impl Sidebar {
         if revealed {
             // A query belongs to the look the reader was taking, and a Sidebar
             // coming into view is the start of another one — so it opens on
-            // the whole body of work, as the settled shelf opens on its first
-            // rows again, and a menu or a set of selector entries left open on
+            // the whole body of work, and a menu or a set of selector entries left open on
             // some earlier look is put away with it. The scope itself stands:
             // it is where the reader works rather than a look they were
             // taking.
@@ -1331,30 +1337,8 @@ impl Sidebar {
             self.close_selector();
             self.clear_query(listed);
             self.window.open();
-            self.ask_for_sessions(listed);
+            listed.ask_for_sessions();
         }
-    }
-
-    /// Asks the server for the Sessions in scope and leaves the request for
-    /// whoever can dispatch it.
-    ///
-    /// The scope is not part of the ask: the Sidebar always asks for the whole
-    /// body of work, because the selector's entries are read off what comes
-    /// back and narrowing the ask would take the other Workspaces off the
-    /// selector along with their Sessions.
-    ///
-    /// The settled shelf opens on its first rows again with every ask. The
-    /// tail a reader brought up belongs to the listing they brought it up on,
-    /// so a Sidebar coming back into view starts back at the top of the shelf
-    /// rather than inheriting however deep they had walked into some other
-    /// body of work — as does one narrowed to another Workspace, which resets
-    /// the shelf without asking again. A listing re-asked only to catch up
-    /// with the server
-    /// (<https://github.com/jake-tucker/shaman/issues/183>) is not the reader
-    /// moving anywhere, and must leave their shelf where they left it.
-    fn ask_for_sessions(&mut self, listed: &mut SidebarListing) {
-        self.settled_on_show = SETTLED_SHELF_OPENING;
-        listed.ask_for_sessions();
     }
 
     /// Takes what an event of `outlook`'s Session catalog says of the rows
@@ -1414,21 +1398,24 @@ impl Sidebar {
     ) -> bool {
         self.column.is_revealed()
             && self.column.is_on_screen()
-            && self.body(listed).into_iter().any(|entry| match entry {
-                // What rises is a duration an active row draws, which it
-                // draws only where its Standing reads Working or Monitoring.
-                BodyEntry::Session(row, Standing::Active) => matches!(
-                    row.reading(open).standing(),
-                    Some(SessionStanding::Working | SessionStanding::Monitoring)
-                ),
-                BodyEntry::Session(_, Standing::Settled)
-                | BodyEntry::Spacer
-                | BodyEntry::Unreachable(_)
-                | BodyEntry::Withheld(_)
-                | BodyEntry::Scope(_)
-                | BodyEntry::Divider
-                | BodyEntry::ShowMore(_) => false,
-            })
+            && self
+                .body(listed, open)
+                .into_iter()
+                .any(|entry| match entry {
+                    // What rises is a duration an active row draws, which it
+                    // draws only where its Standing reads Working or Monitoring.
+                    BodyEntry::Session(row, Standing::Active) => matches!(
+                        row.reading(open).standing(),
+                        Some(SessionStanding::Working | SessionStanding::Monitoring)
+                    ),
+                    BodyEntry::Session(_, Standing::Settled)
+                    | BodyEntry::Spacer
+                    | BodyEntry::Unreachable(_)
+                    | BodyEntry::Withheld(_)
+                    | BodyEntry::Scope(_)
+                    | BodyEntry::Heading(_)
+                    | BodyEntry::ShowMore(_) => false,
+                })
     }
 
     /// Which recovering Remotes' offer to try again leads to a login at a
@@ -1654,6 +1641,11 @@ impl Sidebar {
                 return SidebarActivation::RetryOrigin(outlook);
             }
             SidebarFocus::Withheld(outlook) => return SidebarActivation::TurnOutlook(outlook),
+            SidebarFocus::Heading => {
+                self.shelf.expanded = !self.shelf.expanded;
+                self.reveal_shelf.set(self.shelf.expanded);
+                return SidebarActivation::Answered;
+            }
             SidebarFocus::ShowMore => {
                 self.show_more(listed);
                 return SidebarActivation::Answered;
@@ -1669,7 +1661,7 @@ impl Sidebar {
                     && scope != SidebarListingScope::Everywhere;
                 self.choose_scope(listed, scope);
                 if enters_everywhere {
-                    self.ask_for_sessions(listed);
+                    listed.ask_for_sessions();
                     return SidebarActivation::ListEverywhereRemotes;
                 }
                 if leaves_everywhere {
@@ -1747,7 +1739,7 @@ impl Sidebar {
         self.deleting = None;
         self.menu = None;
         if listed.adopt_outlook(outlook, self.column.is_revealed()) {
-            self.settled_on_show = SETTLED_SHELF_OPENING;
+            self.shelf.reset_depth();
         }
     }
 
@@ -1774,15 +1766,20 @@ impl Sidebar {
         if !self.column.is_revealed() || *listed.scope() == SidebarListingScope::Everywhere {
             return;
         }
-        self.settled_on_show = SETTLED_SHELF_OPENING;
+        self.shelf.reset_depth();
         listed.revisit_origin_on_show();
+    }
+
+    /// Whether the shelf is expanded, only while its heading holds row focus.
+    pub(super) fn focused_shelf(&self) -> Option<bool> {
+        (self.focus == Some(SidebarFocus::Heading)).then_some(self.shelf.expanded)
     }
 
     /// Brings up the next of the settled shelf. Where that was the whole of
     /// what was left, the affordance the reader was standing on goes with it,
     /// so they land on the last row it brought up rather than on nothing.
     fn show_more(&mut self, listed: &SidebarListing) {
-        self.settled_on_show = self.settled_on_show.saturating_add(SETTLED_SHELF_BATCH);
+        self.shelf.show_more();
         let focusable = self.focusable(listed);
         if !focusable.contains(&SidebarFocus::ShowMore) {
             self.focus = focusable.last().cloned();
@@ -1838,7 +1835,7 @@ impl Sidebar {
     /// another's.
     fn scope_moved(&mut self) {
         self.window.open();
-        self.settled_on_show = SETTLED_SHELF_OPENING;
+        self.shelf.reset_depth();
     }
 
     /// The selector as a frame draws it.
@@ -1936,6 +1933,20 @@ impl Sidebar {
         if self.focus.is_some() && anchor.is_none() {
             self.window.scroll_to(self.window.first());
         }
+        if self.reveal_shelf.take()
+            && capacity > 0
+            && let Some(heading) = entries
+                .iter()
+                .position(|entry| matches!(entry, SidebarEntry::Heading { .. }))
+        {
+            let last = (heading + 2.min(capacity - 1)).min(entries.len() - 1);
+            self.window.scroll_to(
+                self.window
+                    .first()
+                    .max(earliest_opening(&measured, last, capacity))
+                    .min(heading),
+            );
+        }
         let shown = self.window.settle(&measured, capacity, anchor);
         self.drawn_body.replace(Some(DrawnBody {
             stops: wheel_stops(&entries),
@@ -1962,11 +1973,15 @@ impl Sidebar {
         open: Option<&SessionReference>,
         name: &dyn Fn(&Path) -> String,
     ) -> Vec<SidebarEntry<'a>> {
-        self.body(listed)
+        self.body(listed, open)
             .into_iter()
             .map(|entry| match entry {
                 BodyEntry::Spacer => SidebarEntry::Spacer,
-                BodyEntry::Divider => SidebarEntry::Divider,
+                BodyEntry::Heading(total) => SidebarEntry::Heading {
+                    total,
+                    expanded: self.shelf.expanded,
+                    focused: self.focus == Some(SidebarFocus::Heading),
+                },
                 BodyEntry::Unreachable(outlook) => SidebarEntry::Unreachable(SidebarUnreachable {
                     outlook,
                     name: outlook
@@ -2048,7 +2063,7 @@ impl Sidebar {
     }
 
     /// The Sidebar's body top to bottom: the active Sessions, recovering
-    /// Remotes, then the divider and as much of the settled shelf as is on show
+    /// Remotes, then the heading and as much of the settled shelf as is on show
     /// — or, while the reader is searching, the results in place of both; and
     /// while they are choosing a Workspace, the selector's own entries in
     /// place of everything.
@@ -2056,7 +2071,11 @@ impl Sidebar {
     /// Everything the Sidebar has to say about what stands where is said here
     /// and nowhere else, so the rows the frame draws and the rows the arrows
     /// walk can never disagree.
-    fn body<'a>(&'a self, listed: &'a SidebarListing) -> Vec<BodyEntry<'a>> {
+    fn body<'a>(
+        &'a self,
+        listed: &'a SidebarListing,
+        open: Option<&SessionReference>,
+    ) -> Vec<BodyEntry<'a>> {
         // The entries stand in place of both shelves, as the results of a query
         // do: a reader choosing where to look is not choosing what to open.
         if self.selector_open {
@@ -2084,18 +2103,20 @@ impl Sidebar {
         } else {
             body.extend(in_place_of_sessions(listed.listing().outlook()));
         }
-        let shelf = self.shelf(listed, settlement);
-        if shelf.on_show.is_empty() {
-            return body;
+        let shelf = self.shelf.project(listed.settled(settlement), |row| {
+            Some(row.reference()) == open || (self.shelf.expanded &&
+                matches!(&self.focus, Some(SidebarFocus::Session(reference)) if reference == row.reference()))
+        });
+        if shelf.total > 0 {
+            body.push(BodyEntry::Heading(shelf.total));
+            body.extend(
+                shelf
+                    .rows
+                    .into_iter()
+                    .map(|row| BodyEntry::Session(row, Standing::Settled)),
+            );
+            body.extend(shelf.more.map(BodyEntry::ShowMore));
         }
-        body.push(BodyEntry::Divider);
-        body.extend(
-            shelf
-                .on_show
-                .into_iter()
-                .map(|session| BodyEntry::Session(session, Standing::Settled)),
-        );
-        body.extend(shelf.batch.map(BodyEntry::ShowMore));
         body
     }
 
@@ -2103,7 +2124,7 @@ impl Sidebar {
     /// as one flat list.
     ///
     /// Searching is a look across the whole body of work rather than down one
-    /// shelf, so both shelves stand down: no divider parts the results, and
+    /// shelf, so both shelves stand down: no heading parts the results, and
     /// nothing stands behind the affordance — a reader who narrowed the list
     /// themselves is shown the whole of what they narrowed it to. The results
     /// keep the order the shelves would have drawn them in, so a Session sits
@@ -2129,42 +2150,6 @@ impl Sidebar {
                 .map(|row| BodyEntry::Session(row, Standing::Settled)),
         );
         results
-    }
-
-    /// The settled shelf as one pass over the listing draws it: the rows on
-    /// show, and what the affordance under them offers. Both readings are
-    /// settled here and nowhere else, so the rows the arrows walk and the rows
-    /// the frame draws can never disagree about where the shelf ends.
-    fn shelf<'a>(&'a self, listed: &'a SidebarListing, settlement: Settlement) -> DrawnShelf<'a> {
-        let settled = listed.settled(settlement);
-        let mut on_show = settled
-            .iter()
-            .take(self.settled_on_show)
-            .cloned()
-            .collect::<Vec<_>>();
-        // The row the keys are on stands whatever the cap says: focus that
-        // moved onto a row the shelf has since capped away would be one the
-        // arrows cannot step off and Enter cannot act on. It stands at the
-        // foot of the shelf rather than in the order the rest keep, because it
-        // is there on the reader's account rather than on its work's.
-        //
-        // Only focus earns this. The open Session does not: the shelf's cap is
-        // the reader's own reading of their history, and opening a Session
-        // deep in it must not quietly grow the shelf to say so.
-        if let Some(SidebarFocus::Session(focused)) = &self.focus
-            && let Some(deeper) = settled
-                .iter()
-                .skip(self.settled_on_show)
-                .find(|row| row.reference() == focused)
-                .cloned()
-        {
-            on_show.push(deeper);
-        }
-        let hidden = settled.len() - on_show.len();
-        DrawnShelf {
-            batch: (hidden > 0).then(|| hidden.min(SETTLED_SHELF_BATCH)),
-            on_show,
-        }
     }
 
     fn row<'a>(
@@ -2205,8 +2190,7 @@ impl Sidebar {
     /// Every row the reader can be on, in the order the Sidebar draws them,
     /// which is the order the arrows walk: the selector standing above the
     /// list and the affordance sharing its line, left to right, then the body
-    /// without the divider, which is a rule rather than a row. A Session the
-    /// client could not read is not among them either: every row the arrows
+    /// including the shelf heading. Unreadable Sessions are skipped: every row the arrows
     /// can land on is one Enter could open, and its drawn place in the list
     /// is what the arrows step over.
     ///
@@ -2214,8 +2198,16 @@ impl Sidebar {
     /// reader is inside the control rather than on it, and Esc is the way back
     /// out.
     fn focusable(&self, listed: &SidebarListing) -> Vec<SidebarFocus> {
+        self.focusable_with_open(listed, self.open_entry.drawn().as_ref())
+    }
+
+    fn focusable_with_open(
+        &self,
+        listed: &SidebarListing,
+        open: Option<&SessionReference>,
+    ) -> Vec<SidebarFocus> {
         let rows = self
-            .body(listed)
+            .body(listed, open)
             .into_iter()
             .filter_map(|entry| match entry {
                 BodyEntry::Session(row, _) => row
@@ -2225,7 +2217,8 @@ impl Sidebar {
                 BodyEntry::Scope(scope) => Some(SidebarFocus::Scope(scope)),
                 BodyEntry::Unreachable(outlook) => Some(SidebarFocus::Unreachable(outlook.clone())),
                 BodyEntry::Withheld(outlook) => Some(SidebarFocus::Withheld(outlook.clone())),
-                BodyEntry::Spacer | BodyEntry::Divider => None,
+                BodyEntry::Heading(_) => Some(SidebarFocus::Heading),
+                BodyEntry::Spacer => None,
             });
         if self.selector_open {
             return rows.collect();
@@ -2280,7 +2273,7 @@ impl Sidebar {
     /// selector otherwise.
     ///
     /// Nothing here reveals the open Session. A Session the query, the
-    /// Workspace scope, the settled shelf's cap, or the listing itself leaves
+    /// Workspace scope or the listing itself leaves
     /// out has no row to stand on, and the reader starts at the top of the
     /// column instead — the Sidebar never invents a row, and never puts focus
     /// on some other Session as a stand-in.
@@ -2292,7 +2285,7 @@ impl Sidebar {
         // Read with nothing focused, so the settled shelf's exception for the
         // focused row cannot conjure the very row this is asking after.
         self.focus = None;
-        let focusable = self.focusable(listed);
+        let focusable = self.focusable_with_open(listed, open);
         self.focus = open
             .cloned()
             .map(SidebarFocus::Session)
@@ -2362,7 +2355,7 @@ enum BodyEntry<'a> {
     Withheld(&'a Outlook),
     /// One Workspace the open selector offers.
     Scope(SidebarListingScope),
-    Divider,
+    Heading(usize),
     /// The affordance closing a capped settled shelf, and how many rows acting
     /// on it brings up.
     ShowMore(usize),
@@ -2400,16 +2393,6 @@ fn active_session_entries<'a>(
 enum Standing {
     Active,
     Settled,
-}
-
-/// The settled shelf as the Sidebar draws it on one pass.
-#[derive(Debug)]
-struct DrawnShelf<'a> {
-    /// The rows on show, top to bottom.
-    on_show: Vec<&'a ListedSession>,
-    /// How many rows the affordance under them brings up, and `None` where the
-    /// whole shelf is up and there is no affordance to draw.
-    batch: Option<usize>,
 }
 
 /// Where the wheel may open the window: at the head of the body, at every
@@ -2734,7 +2717,7 @@ mod tests {
 
     #[test]
     fn active_sessions_have_one_blank_line_above_below_and_between_them() {
-        let sidebar = showing(vec![
+        let sidebar = browsing(vec![
             summary("Older, still going", 1, 20),
             set_aside("Ended last", 2, 10, 70),
             set_aside("Ended first", 4, 90, 30),
@@ -2760,11 +2743,11 @@ mod tests {
                 BLANK,
                 "Older, still going",
                 BLANK,
-                DIVIDER,
+                HEADING,
                 "Ended last",
                 "Ended first",
             ],
-            "the lower blank separates the active sessions from the settled divider"
+            "the lower blank separates the active sessions from the settled heading"
         );
     }
 
@@ -2948,8 +2931,9 @@ mod tests {
     }
 
     #[test]
-    fn the_settled_stand_below_the_divider_in_the_order_their_work_ended() {
+    fn the_settled_stand_below_the_heading_in_the_order_their_work_ended() {
         let mut sidebar = Held::new(root());
+        sidebar.shelf.expanded = true;
         sidebar
             .ui
             .adopt_settings(&mut sidebar.listed, &settling_nothing());
@@ -2974,7 +2958,7 @@ mod tests {
                 BLANK,
                 "Older, still going",
                 BLANK,
-                DIVIDER,
+                HEADING,
                 "Ended last",
                 "Ended first"
             ],
@@ -2988,6 +2972,7 @@ mod tests {
     #[test]
     fn a_session_settles_itself_the_moment_its_idle_reaches_the_threshold() {
         let mut sidebar = Held::new(root());
+        sidebar.shelf.expanded = true;
         sidebar.ui.adopt_settings(
             &mut sidebar.listed,
             &under(SidebarSettings {
@@ -3013,13 +2998,14 @@ mod tests {
 
         assert_eq!(
             drawn(&sidebar),
-            vec![BLANK, "A minute short of it", BLANK, DIVIDER, "Reached it"]
+            vec![BLANK, "A minute short of it", BLANK, HEADING, "Reached it"]
         );
     }
 
     #[test]
     fn a_column_windows_in_lines_because_the_two_shelves_are_not_one_height() {
         let mut sidebar = Held::new(root());
+        sidebar.shelf.expanded = true;
         sidebar
             .ui
             .adopt_settings(&mut sidebar.listed, &settling_nothing());
@@ -3037,8 +3023,8 @@ mod tests {
 
         assert_eq!(
             drawn_within(&sidebar, 7),
-            vec![BLANK, "Still going", BLANK, DIVIDER, "Ended last"],
-            "the active session and its surrounding blanks take five lines before the divider and shelf"
+            vec![BLANK, "Still going", BLANK, HEADING, "Ended last"],
+            "the active session and its surrounding blanks take five lines before the heading and shelf"
         );
         assert_eq!(
             drawn_within(&sidebar, 8),
@@ -3046,7 +3032,7 @@ mod tests {
                 BLANK,
                 "Still going",
                 BLANK,
-                DIVIDER,
+                HEADING,
                 "Ended last",
                 "Ended first"
             ],
@@ -3061,17 +3047,31 @@ mod tests {
     }
 
     #[test]
+    fn the_settled_heading_alone_stands_until_activated() {
+        let mut sidebar = showing(set_aside_shelf(12));
+        assert_eq!(drawn(&sidebar), [HEADING]);
+        sidebar.ui.focus_previous(&sidebar.listed);
+        assert_eq!(
+            sidebar.ui.activate(&mut sidebar.listed, None),
+            SidebarActivation::Answered
+        );
+        assert_eq!(drawn(&sidebar).last().unwrap(), "Show 2 more");
+        sidebar.ui.focus_next(&sidebar.listed);
+        assert_eq!(focused(&sidebar), Some("Settled 0"));
+    }
+
+    #[test]
     fn the_settled_shelf_opens_on_ten_rows_and_offers_what_is_under_them() {
-        let sidebar = showing(set_aside_shelf(12));
+        let sidebar = browsing(set_aside_shelf(12));
 
         let drawn = drawn(&sidebar);
 
         assert_eq!(
             drawn.len(),
             12,
-            "the divider, ten rows of the shelf, and the affordance: {drawn:?}"
+            "the heading, ten rows of the shelf, and the affordance: {drawn:?}"
         );
-        assert_eq!(drawn[0], DIVIDER);
+        assert_eq!(drawn[0], HEADING);
         assert_eq!(drawn[10], "Settled 9", "the tenth row is the last on show");
         assert_eq!(
             drawn[11], "Show 2 more",
@@ -3081,18 +3081,18 @@ mod tests {
 
     #[test]
     fn a_shelf_no_longer_than_it_opens_on_is_shown_whole_and_offers_nothing() {
-        let sidebar = showing(set_aside_shelf(10));
+        let sidebar = browsing(set_aside_shelf(10));
 
         assert_eq!(
             drawn(&sidebar).len(),
             11,
-            "the divider and every row of the shelf, with nothing left to ask for"
+            "the heading and every row of the shelf, with nothing left to ask for"
         );
     }
 
     #[test]
     fn the_affordance_brings_up_a_batch_at_a_time_to_the_end_of_the_shelf() {
-        let mut sidebar = showing(set_aside_shelf(40));
+        let mut sidebar = browsing(set_aside_shelf(40));
 
         // Opening with no Session open starts the keys on the selector, and up
         // off the top of the column wraps to the last entry of all: the
@@ -3110,7 +3110,7 @@ mod tests {
         assert_eq!(
             revealed.len(),
             37,
-            "the divider, 35 rows, and the affordance"
+            "the heading, 35 rows, and the affordance"
         );
         assert_eq!(revealed[36], "Show 5 more");
 
@@ -3119,7 +3119,7 @@ mod tests {
         assert_eq!(
             drawn(&sidebar).len(),
             41,
-            "the divider and the whole shelf, with no affordance left to draw"
+            "the heading and the whole shelf, with no affordance left to draw"
         );
         assert_eq!(
             focused(&sidebar),
@@ -3146,6 +3146,7 @@ mod tests {
         let shallower = whole[2..].to_vec();
 
         let (mut sidebar, request) = driven();
+        sidebar.shelf.expanded = true;
         let deep = SessionReference::new(Outlook::Local, deep);
         sidebar
             .ui
@@ -3173,40 +3174,29 @@ mod tests {
         );
     }
 
-    /// The open Session earns no such exception. How deep a reader's history
-    /// is on show is their own reading of it, and opening something out of
-    /// sight must not quietly grow the shelf to say so.
     #[test]
-    fn a_deeply_settled_open_session_is_left_under_the_shelf_cap() {
+    fn an_open_session_below_the_cap_has_its_own_row_and_focus() {
         let deep = SessionId::new();
         let mut shelf = set_aside_shelf(12);
-        let SessionListItem::Readable(deepest) = &mut shelf[11] else {
-            unreachable!("the fixture builds readable sessions");
-        };
-        deepest.session.id = deep;
-
-        let sidebar = showing_on(shelf, Some(deep));
-
-        let drawn = drawn(&sidebar);
-        assert!(
-            !drawn.contains(&"Settled 11".to_owned()),
-            "the shelf shows the ten rows it opens on, whatever is open: {drawn:?}"
-        );
+        identify(&mut shelf, 11, deep);
+        let mut sidebar = showing_on(shelf, Some(deep));
+        let open = SessionReference::new(Outlook::Local, deep);
         assert_eq!(
-            drawn.last().map(String::as_str),
-            Some("Show 2 more"),
-            "and goes on offering both the rows under it: {drawn:?}"
+            drawn_opening_on(&sidebar, 20, &open),
+            [HEADING, "Settled 11"]
         );
+        sidebar.ui.focus_previous(&sidebar.listed);
         assert_eq!(
-            focused(&sidebar),
-            None,
-            "with no row for the open session, the keys start on the selector rather than on some              other session standing in for it"
+            sidebar.ui.activate(&mut sidebar.listed, None),
+            SidebarActivation::Answered
         );
+        let rows = drawn_opening_on(&sidebar, 20, &open);
+        assert_eq!(&rows[11..], ["Settled 11", "Show 1 more"]);
     }
 
     #[test]
-    fn a_sidebar_asked_for_afresh_opens_the_shelf_on_its_first_rows_again() {
-        let mut sidebar = showing(set_aside_shelf(12));
+    fn a_sidebar_asked_for_afresh_keeps_the_shelf_depth() {
+        let mut sidebar = browsing(set_aside_shelf(12));
         // Up off the selector wraps to the affordance at the shelf's foot.
         sidebar.ui.focus_previous(&sidebar.listed);
         let _ = sidebar.ui.activate(&mut sidebar.listed, None);
@@ -3223,8 +3213,8 @@ mod tests {
 
         assert_eq!(
             drawn(&sidebar).last().map(String::as_str),
-            Some("Show 2 more"),
-            "the tail belongs to the listing it was revealed on, so a fresh one opens on the first rows"
+            Some("Settled 11"),
+            "reopening the Sidebar keeps the depth"
         );
     }
 
@@ -3233,10 +3223,10 @@ mod tests {
 
     #[test]
     fn a_wheel_step_passes_whole_slim_rows_until_three_lines_have_gone_by() {
-        let mut sidebar = showing(set_aside_shelf(12));
+        let mut sidebar = browsing(set_aside_shelf(12));
         assert_eq!(
             drawn_within(&sidebar, 5),
-            vec![DIVIDER, "Settled 0", "Settled 1", "Settled 2", "Settled 3"]
+            vec![HEADING, "Settled 0", "Settled 1", "Settled 2", "Settled 3"]
         );
 
         sidebar.wheel(ScrollDirection::Down, WHEEL_SCROLL_ROWS);
@@ -3257,7 +3247,7 @@ mod tests {
 
         assert_eq!(
             drawn_within(&sidebar, 5),
-            vec![DIVIDER, "Settled 0", "Settled 1", "Settled 2", "Settled 3"],
+            vec![HEADING, "Settled 0", "Settled 1", "Settled 2", "Settled 3"],
             "and the step back up passes the same three"
         );
     }
@@ -3286,13 +3276,13 @@ mod tests {
 
     #[test]
     fn the_wheel_stops_at_the_head_of_the_body_and_where_its_last_entry_shows_whole() {
-        let mut sidebar = showing(set_aside_shelf(12));
+        let mut sidebar = browsing(set_aside_shelf(12));
         let _ = drawn_within(&sidebar, 5);
 
         sidebar.wheel(ScrollDirection::Up, WHEEL_SCROLL_ROWS);
         assert_eq!(
             drawn_within(&sidebar, 5),
-            vec![DIVIDER, "Settled 0", "Settled 1", "Settled 2", "Settled 3"],
+            vec![HEADING, "Settled 0", "Settled 1", "Settled 2", "Settled 3"],
             "there is nothing above the head of the body to wheel onto"
         );
 
@@ -3315,7 +3305,7 @@ mod tests {
 
     #[test]
     fn the_wheel_stops_at_what_is_loaded_and_moves_neither_the_keys_nor_row_focus() {
-        let mut sidebar = showing(set_aside_shelf(12));
+        let mut sidebar = browsing(set_aside_shelf(12));
         let _ = drawn_within(&sidebar, 5);
         let focus = sidebar.focus.clone();
 
@@ -3342,7 +3332,7 @@ mod tests {
         let open = SessionReference::new(Outlook::Local, SessionId::new());
         let mut shelf = set_aside_shelf(12);
         identify(&mut shelf, 0, open.session_id);
-        let mut sidebar = showing_on(shelf.clone(), Some(open.session_id));
+        let mut sidebar = browsing_on(shelf.clone(), Some(open.session_id));
         let _ = drawn_opening_on(&sidebar, 5, &open);
         sidebar.wheel(ScrollDirection::Down, WHEEL_SCROLL_ROWS);
         sidebar.wheel(ScrollDirection::Down, WHEEL_SCROLL_ROWS);
@@ -3370,7 +3360,7 @@ mod tests {
         let open = SessionReference::new(Outlook::Local, SessionId::new());
         let mut shelf = set_aside_shelf(12);
         identify(&mut shelf, 0, open.session_id);
-        let mut sidebar = showing_on(shelf, Some(open.session_id));
+        let mut sidebar = browsing_on(shelf, Some(open.session_id));
         let _ = drawn_opening_on(&sidebar, 5, &open);
         sidebar.wheel(ScrollDirection::Down, WHEEL_SCROLL_ROWS);
         sidebar.wheel(ScrollDirection::Down, WHEEL_SCROLL_ROWS);
@@ -3380,7 +3370,7 @@ mod tests {
 
         assert_eq!(
             drawn_opening_on(&sidebar, 5, &open),
-            vec![DIVIDER, "Settled 0", "Settled 1", "Settled 2", "Settled 3"],
+            vec![HEADING, "Settled 0", "Settled 1", "Settled 2", "Settled 3"],
             "the row the keys moved onto is carried back into view, with the two rows above it — \
              as far as the head of the shelf — in view too"
         );
@@ -3393,7 +3383,7 @@ mod tests {
         let mut shelf = set_aside_shelf(12);
         identify(&mut shelf, 0, first.session_id);
         identify(&mut shelf, 1, second.session_id);
-        let mut sidebar = showing_on(shelf, Some(first.session_id));
+        let mut sidebar = browsing_on(shelf, Some(first.session_id));
         // The keys go back to the composer, so the open Session is the anchor.
         sidebar.ui.hand_back_keys(&sidebar.listed);
         let _ = drawn_opening_on(&sidebar, 5, &first);
@@ -3409,23 +3399,23 @@ mod tests {
         );
         assert_eq!(
             drawn_opening_on(&sidebar, 5, &second),
-            vec![DIVIDER, "Settled 0", "Settled 1", "Settled 2", "Settled 3"],
+            vec![HEADING, "Settled 0", "Settled 1", "Settled 2", "Settled 3"],
             "another session opening carries its row back into view, as the keys would carry it"
         );
     }
 
     #[test]
     fn row_focus_walks_the_window_before_the_window_moves_and_keeps_two_rows_below_it() {
-        let mut sidebar = showing(set_aside_shelf(12));
+        let mut sidebar = browsing(set_aside_shelf(12));
         let opening = drawn_within(&sidebar, 5);
         assert_eq!(
             opening,
-            vec![DIVIDER, "Settled 0", "Settled 1", "Settled 2", "Settled 3"]
+            vec![HEADING, "Settled 0", "Settled 1", "Settled 2", "Settled 3"]
         );
 
         // Down off the selector, past the affordance beside it, and onto the
         // shelf.
-        for _ in 0..3 {
+        for _ in 0..4 {
             sidebar.ui.focus_next(&sidebar.listed);
             assert_eq!(
                 drawn_within(&sidebar, 5),
@@ -3451,7 +3441,7 @@ mod tests {
 
     #[test]
     fn walking_back_up_leaves_the_window_standing_until_two_rows_are_left_above_focus() {
-        let mut sidebar = showing(set_aside_shelf(12));
+        let mut sidebar = browsing(set_aside_shelf(12));
         // Up off the selector wraps to the affordance at the shelf's foot.
         sidebar.ui.focus_previous(&sidebar.listed);
         let foot = drawn_within(&sidebar, 5);
@@ -3495,7 +3485,7 @@ mod tests {
         let pressed = SessionReference::new(Outlook::Local, SessionId::new());
         let mut shelf = set_aside_shelf(12);
         identify(&mut shelf, 3, pressed.session_id);
-        let mut sidebar = showing(shelf);
+        let mut sidebar = browsing(shelf);
         let opening = drawn_within(&sidebar, 5);
         assert_eq!(opening.last().map(String::as_str), Some("Settled 3"));
         sidebar.record_geometry(
@@ -3523,7 +3513,7 @@ mod tests {
 
     #[test]
     fn a_wheeled_window_never_trails_blank_lines_past_a_list_that_shrank() {
-        let mut sidebar = showing(set_aside_shelf(12));
+        let mut sidebar = browsing(set_aside_shelf(12));
         let _ = drawn_within(&sidebar, 5);
         for _ in 0..10 {
             sidebar.wheel(ScrollDirection::Down, WHEEL_SCROLL_ROWS);
@@ -3537,14 +3527,14 @@ mod tests {
 
         assert_eq!(
             drawn_within(&sidebar, 5),
-            vec![DIVIDER, "Settled 0", "Settled 1", "Settled 2"],
+            vec![HEADING, "Settled 0", "Settled 1", "Settled 2"],
             "a list shorter than the column is shown whole"
         );
     }
 
     #[test]
     fn the_wheel_answers_over_the_sidebar_and_nowhere_else() {
-        let mut sidebar = showing(set_aside_shelf(12));
+        let mut sidebar = browsing(set_aside_shelf(12));
         let _ = drawn_within(&sidebar, 5);
         sidebar.record_geometry(0..32, Vec::new());
 
@@ -3556,7 +3546,7 @@ mod tests {
             ),
             "a wheel out in the main view is the main view's"
         );
-        assert_eq!(drawn_within(&sidebar, 5)[0], DIVIDER);
+        assert_eq!(drawn_within(&sidebar, 5)[0], HEADING);
 
         assert!(
             sidebar.wheel_at(
@@ -3582,7 +3572,7 @@ mod tests {
         let wanted = SessionReference::new(Outlook::Local, SessionId::new());
         let mut shelf = set_aside_shelf(12);
         identify(&mut shelf, 0, wanted.session_id);
-        let mut sidebar = showing(shelf);
+        let mut sidebar = browsing(shelf);
         let opening = drawn_within(&sidebar, 5);
         sidebar.record_geometry(
             0..32,
@@ -3687,7 +3677,7 @@ mod tests {
         let open = SessionReference::new(Outlook::Local, SessionId::new());
         let mut shelf = set_aside_shelf(12);
         identify(&mut shelf, 0, open.session_id);
-        let mut sidebar = showing_on(shelf, Some(open.session_id));
+        let mut sidebar = browsing_on(shelf, Some(open.session_id));
         let _ = drawn_opening_on(&sidebar, 5, &open);
         sidebar.wheel(ScrollDirection::Down, WHEEL_SCROLL_ROWS);
         sidebar.wheel(ScrollDirection::Down, WHEEL_SCROLL_ROWS);
@@ -3730,13 +3720,13 @@ mod tests {
         );
     }
 
-    /// What stands in for the divider where the Titles the Sidebar draws are
+    /// What stands in for the heading where the Titles the Sidebar draws are
     /// read out in order.
     const BLANK: &str = "<blank>";
-    const DIVIDER: &str = "<divider>";
+    const HEADING: &str = "<heading>";
 
     /// A shelf of Sessions the reader set aside, the first of them the most
-    /// recently ended and so the nearest the divider.
+    /// recently ended and so the nearest the heading.
     fn set_aside_shelf(count: u64) -> Vec<SessionListItem> {
         (0..count)
             .map(|ordinal| {
@@ -3872,6 +3862,16 @@ mod tests {
 
     /// A Sidebar open on the Sessions given, with nothing settling itself, so
     /// the shelf holds what the listing marked settled and no more.
+    fn browsing(sessions: Vec<SessionListItem>) -> Held {
+        browsing_on(sessions, None)
+    }
+
+    fn browsing_on(sessions: Vec<SessionListItem>, open: Option<SessionId>) -> Held {
+        let mut sidebar = showing_on(sessions, open);
+        sidebar.shelf.expanded = true;
+        sidebar
+    }
+
     fn showing(sessions: Vec<SessionListItem>) -> Held {
         showing_on(sessions, None)
     }
@@ -4046,7 +4046,7 @@ mod tests {
                     format!("{} [unreachable]", remote.name)
                 }
                 SidebarEntry::Withheld(remote) => format!("{} [withheld]", remote.name),
-                SidebarEntry::Divider => DIVIDER.to_owned(),
+                SidebarEntry::Heading { .. } => HEADING.to_owned(),
                 SidebarEntry::ShowMore(more) => format!("Show {} more", more.count),
                 SidebarEntry::Scope(scope) => scope.label,
             })

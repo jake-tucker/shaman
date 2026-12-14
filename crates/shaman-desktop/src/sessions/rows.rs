@@ -38,6 +38,7 @@ use shaman_protocol::{
     UnreachableReason,
 };
 
+use super::SidebarItem;
 use super::{
     Entry, is_origin_unreachable, key_of, place, remote_icon, row_key, title,
     unreachable_copy_login_key, unreachable_key, unreachable_login_needed_key,
@@ -82,7 +83,7 @@ pub(super) struct Drawing<'w> {
     /// when a Subagent's Session is open).
     highlighted: Option<SessionReference>,
     /// The readable Sidebar row currently highlighted by keyboard navigation while the Sidebar holds focus.
-    keyboard_highlight: Option<SessionReference>,
+    keyboard_highlight: Option<SidebarItem>,
     /// The Session currently open in the main view (for clearing Done/Failed
     /// Standing on the open Session itself).
     open: Option<&'w SessionReference>,
@@ -102,7 +103,7 @@ impl<'w> Drawing<'w> {
             now: settlement.at().0,
             highlighted: window.model.sidebar_highlight(),
             keyboard_highlight: (window.model.key_surface() == KeySurface::Sidebar)
-                .then(|| window.active_sidebar_highlight())
+                .then(|| window.sidebar_item())
                 .flatten(),
             open: window.model.open().route(),
             hovered: window.sidebar.resting_on.as_ref(),
@@ -195,10 +196,7 @@ impl Said {
                 .highlighted
                 .as_ref()
                 .is_some_and(|highlighted| highlighted == session.reference()),
-            keyboard_highlighted: drawing
-                .keyboard_highlight
-                .as_ref()
-                .is_some_and(|highlighted| highlighted == session.reference()),
+            keyboard_highlighted: matches!(&drawing.keyboard_highlight, Some(SidebarItem::Session(reference)) if reference == session.reference()),
             place: place(drawing.window, session),
             workspace_icon: session
                 .workspace()
@@ -1099,45 +1097,70 @@ fn pressed(said: &Said, built: El, kit: &Kit) -> El {
     }
 }
 
-/// The rule that closes the active rows and names the shelf beneath it.
-pub(super) fn divider(kit: &Kit) -> El {
-    row()
-        .key("settled-divider")
+fn shelf_button(drawing: &Drawing<'_>, item: SidebarItem, content: El, kit: &Kit) -> El {
+    let focused = drawing.keyboard_highlight.as_ref() == Some(&item);
+    let button = kit
+        .interactive(content)
+        .key(item.key())
+        .role("button")
+        .focus_selected(focused)
+        .preserve_focus_on_press(true);
+    if focused {
+        button.border(1.0, kit.c.border_focus)
+    } else {
+        button
+    }
+}
+
+pub(super) fn heading(drawing: &Drawing<'_>, total: usize, kit: &Kit) -> El {
+    let expanded = drawing.window.sidebar.shelf.expanded;
+    let chevron = if expanded {
+        kit.glyph.chevron_down
+    } else {
+        kit.glyph.caret_right
+    };
+    let content = row()
         .w_full()
-        .pl(13.0)
-        .pr(8.0)
-        .pt(10.0)
-        .pb(4.0)
-        .gap(8.0)
+        .h(28.0)
+        .px(10.0)
+        .gap(6.0)
         .center_y()
+        .radius(kit.radius.md)
+        .child(rune::icon(chevron, 12.0).color(kit.c.icon_muted))
         .child(
             text(words::SETTLED)
                 .font(kit.ty.small)
-                .color(kit.c.text_faint),
+                .color(kit.c.text_muted),
         )
-        .child(el().grow(1.0).h(1.0).fill(kit.c.border_base).a11y_hidden())
+        .child(el().grow(1.0))
+        .child(
+            text(total.to_string())
+                .font(kit.ty.small)
+                .color(kit.c.text_faint),
+        );
+    shelf_button(drawing, SidebarItem::Heading, content, kit)
+        .label(format!("{}, {total}", words::SETTLED))
+        .expanded(expanded)
+        .on_press(Window::toggle_settled)
 }
 
 /// The affordance closing a settled shelf with more under it, bringing up `count` more.
-pub(super) fn show_more(count: usize, kit: &Kit) -> El {
+pub(super) fn show_more(drawing: &Drawing<'_>, count: usize, kit: &Kit) -> El {
     let said = words::show_more(count);
-    kit.interactive(
-        row()
-            .key("show-more")
-            .w_full()
-            .h(26.0)
-            .pl(13.0)
-            .center_y()
-            .radius(kit.radius.md)
-            .child(
-                text(said.clone())
-                    .font(kit.ty.small)
-                    .color(kit.c.text_muted),
-            ),
-    )
-    .role("button")
-    .label(said)
-    .on_press(|window: &mut Window| window.show_more_settled())
+    let content = row()
+        .w_full()
+        .h(26.0)
+        .pl(13.0)
+        .center_y()
+        .radius(kit.radius.md)
+        .child(
+            text(said.clone())
+                .font(kit.ty.small)
+                .color(kit.c.text_muted),
+        );
+    shelf_button(drawing, SidebarItem::ShowMore, content, kit)
+        .label(said)
+        .on_press(Window::show_more_settled)
 }
 
 /// The card a one-line active row shows beside it while the pointer rests on it: the whole Title, the Standing's word,

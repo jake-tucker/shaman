@@ -1439,7 +1439,10 @@ pub(super) fn command_for_composer_menu_event(event: InputEvent) -> Option<Comma
 /// moves the list it is over — this one over the Sidebar, and the Transcript
 /// over the main view, which is still the reader's to read while the keys are
 /// here.
-pub(super) fn command_for_sidebar_event(event: InputEvent) -> Option<CommandId> {
+pub(super) fn command_for_sidebar_event(
+    event: InputEvent,
+    focused_shelf: Option<bool>,
+) -> Option<CommandId> {
     let key = match event {
         InputEvent::Key(key) => key,
         InputEvent::Paste(text) => return Some(CommandId::InsertSidebarText(text)),
@@ -1449,7 +1452,12 @@ pub(super) fn command_for_sidebar_event(event: InputEvent) -> Option<CommandId> 
     if key.kind != KeyEventKind::Press {
         return None;
     }
-    match (key.code, key.modifiers) {
+    // On the heading the appropriate arrow invokes the same command as Enter.
+    let code = match (key.code, focused_shelf) {
+        (KeyCode::Left, Some(true)) | (KeyCode::Right, Some(false)) => KeyCode::Enter,
+        (code, _) => code,
+    };
+    match (code, key.modifiers) {
         (KeyCode::Up, KeyModifiers::NONE) | (KeyCode::Char('p'), KeyModifiers::CONTROL) => Some(
             CommandId::InvokeSemantic(SemanticCommandId::SidebarPrevious),
         ),

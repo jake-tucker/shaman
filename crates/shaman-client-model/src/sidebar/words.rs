@@ -27,7 +27,7 @@ pub const UNREADABLE: &str = unreadable!();
 /// What follows the Title of a Session the Client could not read.
 pub const UNREADABLE_MARKER: &str = concat!("[", unreadable!(), "]");
 
-/// What the settled shelf is called: the rule opening it says it, and a row on
+/// What the settled shelf is called: its heading says it, and a row on
 /// it says it of itself.
 pub const SETTLED: &str = "Settled";
 

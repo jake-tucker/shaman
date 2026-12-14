@@ -6962,7 +6962,13 @@ fn sidebar_lines(
         .saturating_add(u16::try_from(lines.len()).unwrap_or_default());
     let mut rails = Vec::new();
     let mut room = capacity;
+    let spare = capacity.saturating_sub(entries.iter().map(SidebarEntry::lines).sum());
     for entry in entries {
+        if matches!(entry, SidebarEntry::Heading { .. }) {
+            lines.extend(std::iter::repeat_n(Line::default(), spare));
+            top = top.saturating_add(u16::try_from(spare).unwrap_or_default());
+            room -= spare;
+        }
         let working = match &entry {
             SidebarEntry::Row(row) if row.standing == Some(SessionStanding::Working) => {
                 match row.shelf {
@@ -7052,7 +7058,21 @@ fn sidebar_entry_lines(
 ) -> Vec<Line<'static>> {
     match entry {
         SidebarEntry::Spacer => vec![Line::default()],
-        SidebarEntry::Divider => vec![sidebar_divider_line(width, theme)],
+        SidebarEntry::Heading {
+            total,
+            expanded,
+            focused,
+        } => {
+            let chevron = if expanded { "▾" } else { "▸" };
+            let label = format!("{chevron} {}", sidebar_words::SETTLED);
+            let right = width.saturating_sub(label.width()).max(2);
+            vec![sidebar_plain_line(
+                &format!("{label}{total:>right$}"),
+                width,
+                sidebar_focus_style(focused, driving, theme),
+                theme.text.subdued,
+            )]
+        }
         SidebarEntry::Unreachable(remote) => {
             sidebar_unreachable_lines(remote, width, driving, theme)
         }
@@ -7216,17 +7236,6 @@ fn sidebar_scope_line(
         } else {
             theme.text.primary
         },
-    )
-}
-
-/// The rule closing the active list and opening the settled shelf, named so a
-/// reader knows what the slim rows below it are.
-fn sidebar_divider_line(width: usize, theme: &Theme) -> Line<'static> {
-    const LABEL: &str = sidebar_words::SETTLED;
-    let rule = "\u{2500}".repeat(width.saturating_sub(LABEL.width() + 1));
-    Line::styled(
-        truncate_to_width(&format!("{LABEL} {rule}"), width),
-        theme.text.subdued,
     )
 }
 

@@ -402,17 +402,19 @@ fn unreachable_remotes_working_rail_holds_steady_until_recovered() {
 }
 
 #[test]
-fn settled_rows_are_one_slim_line_under_the_divider_at_every_density() {
+fn settled_rows_are_one_slim_line_under_the_heading_at_every_density() {
     for scene in ["sidebar-detailed", "sidebar-balanced", "sidebar-compact"] {
-        let rt = posed(scene);
-        let divider = rect(&rt, "settled-divider");
+        let mut rt = posed(scene);
+        press(&mut rt, "settled-heading");
+        settle(&mut rt);
+        let heading = rect(&rt, "settled-heading");
         let rows = settled_rows(&rt);
         assert!(!rows.is_empty(), "{scene}");
         for key in rows {
             let row = rect(&rt, &key);
             assert!(
-                row.y >= divider.bottom(),
-                "{scene}: {key} under the divider"
+                row.y >= heading.bottom(),
+                "{scene}: {key} under the heading"
             );
             assert!(row.h <= 30.0, "{scene}: {key} one slim line: {row:?}");
             assert!(
@@ -582,7 +584,7 @@ fn a_search_narrows_by_title_and_lays_both_shelves_down() {
         .count();
     assert_eq!(shown, 1, "only the Title carrying it");
     assert!(find(&rt, &key_of(&active(&rt)[1])).is_some());
-    assert!(find(&rt, "settled-divider").is_none());
+    assert!(find(&rt, "settled-heading").is_none());
     assert!(find(&rt, "show-more").is_none());
     rt.update(|window, _| window.sidebar.search = rune::TextEdit::new("nothing at all"));
     settle(&mut rt);
@@ -596,6 +598,13 @@ fn the_shelf_opens_on_its_first_rows_and_ends_in_show_n_more() {
     let mut rt = posed("sidebar-detailed");
     // A window tall enough for the whole shelf.
     rt.set_viewport((1280.0, 1600.0), 1.0);
+    settle(&mut rt);
+    assert!(settled_rows(&rt).is_empty());
+    let heading = element(&rt, "settled-heading");
+    assert_eq!(heading.role, "button");
+    assert_eq!(heading.label, Some(format!("Settled, {SIDEBAR_SETTLED}")));
+    assert!(rect(&rt, "session-list").bottom() - rect(&rt, "settled-heading").bottom() < 12.0);
+    press(&mut rt, "settled-heading");
     settle(&mut rt);
     assert_eq!(settled_rows(&rt).len(), SETTLED_SHELF_OPENING);
     let hidden = SIDEBAR_SETTLED - SETTLED_SHELF_OPENING;
@@ -612,6 +621,51 @@ fn the_shelf_opens_on_its_first_rows_and_ends_in_show_n_more() {
     settle(&mut rt);
     assert_eq!(settled_rows(&rt).len(), SIDEBAR_SETTLED);
     assert!(find(&rt, "show-more").is_none(), "the whole shelf is up");
+    press(&mut rt, "settled-heading");
+    settle(&mut rt);
+    assert!(settled_rows(&rt).is_empty());
+    press(&mut rt, "settled-heading");
+    settle(&mut rt);
+    assert_eq!(settled_rows(&rt).len(), SIDEBAR_SETTLED);
+}
+
+#[test]
+fn a_short_window_scrolls_to_the_first_row_when_the_shelf_opens() {
+    let mut rt = posed("sidebar-detailed");
+    rt.set_viewport((1280.0, 570.0), 1.0);
+    settle(&mut rt);
+    press(&mut rt, "settled-heading");
+    settle(&mut rt);
+    let list = rect(&rt, "session-list");
+    assert!(rect(&rt, "settled-heading").y >= list.y);
+    assert!(rect(&rt, &settled_rows(&rt)[0]).bottom() <= list.bottom());
+}
+
+#[test]
+fn the_open_session_has_one_row_even_beyond_the_walked_shelf() {
+    let mut rt = posed("sidebar-detailed");
+    let deep = rt
+        .state
+        .model
+        .sidebar()
+        .settled(rt.state.settlement())
+        .last()
+        .unwrap()
+        .reference()
+        .clone();
+    let key = key_of(&deep);
+    rt.update(move |window, _| window.open_session(deep));
+    settle(&mut rt);
+    assert_eq!(settled_rows(&rt), [key.as_str()]);
+    press(&mut rt, "settled-heading");
+    settle(&mut rt);
+    let rows = settled_rows(&rt);
+    assert_eq!(rows.len(), SETTLED_SHELF_OPENING + 1);
+    assert_eq!(rows.last(), Some(&key));
+    assert_eq!(
+        said(&rt, "show-more"),
+        format!("Show {} more", SIDEBAR_SETTLED - rows.len())
+    );
 }
 
 // ---- The pointer ----
@@ -676,6 +730,8 @@ fn a_secondary_press_on_a_row_offers_open_settle_rename_icon_and_delete() {
 #[test]
 fn a_settled_row_offers_unsettle() {
     let (mut rt, mut replies) = running_posed("sidebar-detailed");
+    press(&mut rt, "settled-heading");
+    settle(&mut rt);
     let first = settled_rows(&rt)[0].clone();
     secondary_press(&mut rt, &first);
     assert_eq!(said(&rt, "row-menu-settle"), words::UNSETTLE);
@@ -713,7 +769,9 @@ fn an_unreadable_row_offers_delete_alone_and_opens_nothing() {
 
 #[test]
 fn a_rows_accessible_name_says_its_standing_in_words() {
-    let rt = posed("sidebar-detailed");
+    let mut rt = posed("sidebar-detailed");
+    press(&mut rt, "settled-heading");
+    settle(&mut rt);
     let label = |at: usize| element(&rt, &key_of(&active(&rt)[at])).label;
     assert_eq!(
         label(1).as_deref(),
@@ -1075,7 +1133,9 @@ fn turning_the_outlook_from_look_into_updates_the_selector_and_lists_the_remotes
 
 #[test]
 fn everywhere_lists_remote_rows_with_their_remotes_name_and_local_rows_without() {
-    let rt = posed("sidebar-everywhere");
+    let mut rt = posed("sidebar-everywhere");
+    press(&mut rt, "settled-heading");
+    settle(&mut rt);
     assert_eq!(text_of(&rt, "sidebar-scope-label"), "Everywhere");
 
     let active_rows = active(&rt);
@@ -1241,22 +1301,22 @@ fn an_unreachable_remote_keeps_its_rows_dimmed_with_a_slim_unreachable_row_and_t
         "this machine's row is not dimmed"
     );
 
-    // Its slim `[unreachable]` row stands at the foot of the active list, above the settled divider.
+    // Its slim `[unreachable]` row stands at the foot of the active list, above the settled heading.
     let unreachable = element(&rt, &unreachable_key("studio"));
     assert!(
         unreachable.rect[3] <= 30.0,
         "slim row: {:?}",
         unreachable.rect
     );
-    let divider = rect(&rt, "settled-divider");
+    let heading = rect(&rt, "settled-heading");
     let last_active = rect(&rt, &key_of(active_rows.last().unwrap()));
     assert!(
         unreachable.rect[1] >= last_active.bottom() - 0.5,
         "at the foot of the active list"
     );
     assert!(
-        unreachable.rect[1] + unreachable.rect[3] <= divider.y + 0.5,
-        "above the settled divider"
+        unreachable.rect[1] + unreachable.rect[3] <= heading.y + 0.5,
+        "above the settled heading"
     );
     assert_eq!(text_of(&rt, "unreachable-studio-name"), "studio");
     assert_eq!(text_of(&rt, "unreachable-studio-marker"), "[unreachable]");
@@ -1860,6 +1920,8 @@ fn hovering_an_unreachable_remote_row_does_not_offer_settle() {
 #[test]
 fn hovering_a_settled_shelf_row_swaps_its_age_to_unsettle_without_opening_on_press() {
     let (mut rt, mut replies) = running_posed("sidebar-detailed");
+    press(&mut rt, "settled-heading");
+    settle(&mut rt);
     let open_before = rt.state.model.open().route().cloned();
     let settled_row = settled_rows(&rt)[0].clone();
     let slot_id = format!("{settled_row}-slot");
@@ -1986,7 +2048,7 @@ fn keyboard_highlight_alone_does_not_swap_the_right_slot_to_settle() {
         let idle = idle.clone();
         move |window, _| {
             window.surface_entered_from_view(FocusedSurface::Sidebar);
-            window.sidebar.highlighted = Some(idle);
+            window.sidebar.highlighted = Some(SidebarItem::Session(idle));
         }
     });
     settle(&mut rt);

@@ -215,7 +215,7 @@ fn attach_window(
 fn trail_sidebar_and_aside_highlight_follow_nested_subagents() {
     let f = nested_tree_fixture();
     let other = fixtures::session();
-    let now = SessionTimestamp(crate::testing::NOW);
+    let now = SessionTimestamp::now();
     let listed = vec![
         fixtures::standing(
             fixtures::listed_at(&f.top, "Build desktop subagents", now),

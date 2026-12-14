@@ -186,7 +186,7 @@ fn a_workspace_whose_sessions_are_all_gone_is_offered_while_the_sidebar_shows_no
     let mut application = connected_application(&here);
     show_sidebar(
         &mut application,
-        vec![rooted("Chart the atlas", &atlas, 20)],
+        vec![rooted("Chart the atlas", &atlas, SessionTimestamp::now().0)],
     );
 
     open_picker_with(
@@ -223,7 +223,10 @@ fn a_repository_discovered_within_a_root_is_offered_and_opens_the_landing_in_it(
     let atlas = workspace_in(root.path(), "atlas");
     let discovered = discovered_repository(&atlas);
     let mut application = connected_application(&here);
-    show_sidebar(&mut application, vec![rooted("Tend the garden", &here, 20)]);
+    show_sidebar(
+        &mut application,
+        vec![rooted("Tend the garden", &here, SessionTimestamp::now().0)],
+    );
 
     open_picker_with(&mut application, vec![discovered.clone()]);
     let rows = picker_rows(&application);
@@ -1607,8 +1610,8 @@ fn the_sidebars_chosen_scope_is_left_where_the_reader_put_it() {
     show_sidebar(
         &mut application,
         vec![
-            rooted("Work where I am", &here, 20),
-            rooted("Work elsewhere", &atlas, 30),
+            rooted("Work where I am", &here, SessionTimestamp::now().0),
+            rooted("Work elsewhere", &atlas, SessionTimestamp::now().0),
         ],
     );
 

@@ -21,6 +21,56 @@ pub const SETTLED_SHELF_OPENING: usize = 10;
 /// back through a long history is not asking over and over.
 pub const SETTLED_SHELF_BATCH: usize = 25;
 
+/// How far one window has browsed in the current scope, even while collapsed.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SettledShelf {
+    pub expanded: bool,
+    batches: usize,
+}
+
+/// The heading counts every row, including those hidden below the next batch.
+pub struct ShelfRows<T> {
+    pub total: usize,
+    pub rows: Vec<T>,
+    pub more: Option<usize>,
+}
+
+impl SettledShelf {
+    pub fn reset_depth(&mut self) {
+        self.batches = 0;
+    }
+
+    pub fn show_more(&mut self) {
+        self.batches = self.batches.saturating_add(1);
+    }
+
+    /// Keep the open row (and, while browsing, any row the keys must stay on)
+    /// beyond the ordinary prefix. Count only *new* rows in the next batch.
+    pub fn project<T>(&self, mut rows: Vec<T>, keep: impl Fn(&T) -> bool) -> ShelfRows<T> {
+        let total = rows.len();
+        let depth = if self.expanded {
+            SETTLED_SHELF_OPENING.saturating_add(self.batches.saturating_mul(SETTLED_SHELF_BATCH))
+        } else {
+            0
+        };
+        let mut index = 0;
+        let mut more = 0;
+        rows.retain(|row| {
+            let visible = index < depth || keep(row);
+            if !visible && index < depth.saturating_add(SETTLED_SHELF_BATCH) {
+                more += 1;
+            }
+            index += 1;
+            visible
+        });
+        ShelfRows {
+            total,
+            rows,
+            more: (self.expanded && more > 0).then_some(more),
+        }
+    }
+}
+
 /// What settles a Session, read at the moment the Sidebar lists one: the
 /// auto-settle Setting against one reading of the clock (see
 /// [`AutoSettle::settles`]). Each pass over the listing takes one reading and
@@ -79,7 +129,7 @@ impl SidebarListing {
 
     /// The Sessions in scope that are set aside, ordered by when the work ended
     /// rather than by when it began, so what wrapped up most recently is
-    /// nearest the divider.
+    /// nearest the heading.
     pub fn settled(&self, settlement: Settlement) -> Vec<&ListedSession> {
         let mut rows = self
             .in_scope()

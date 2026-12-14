@@ -579,3 +579,29 @@ fn a_remote_the_server_says_it_gained_joins_everywhere_and_is_asked_for_its_sess
     assert!(listed.includes_origin(&desk_origin));
     assert!(listed.catalog_origins().contains(&desk_origin));
 }
+
+#[test]
+fn a_collapsed_shelf_keeps_only_the_open_row_and_reopens_at_the_same_depth() {
+    let mut shelf = super::shelves::SettledShelf::default();
+    let draw =
+        |shelf: &super::shelves::SettledShelf| shelf.project((1..=40).collect(), |row| *row == 38);
+    let closed = draw(&shelf);
+    assert_eq!(closed.total, 40);
+    assert_eq!(closed.rows, [38]);
+    assert_eq!(closed.more, None);
+
+    shelf.expanded = true;
+    assert_eq!(draw(&shelf).rows, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 38]);
+    assert_eq!(draw(&shelf).more, Some(25));
+    shelf.show_more();
+    shelf.expanded = false;
+    assert_eq!(draw(&shelf).rows, [38]);
+    shelf.expanded = true;
+    assert_eq!(draw(&shelf).rows.len(), 36);
+    assert_eq!(draw(&shelf).more, Some(4));
+    shelf.show_more();
+    assert_eq!(draw(&shelf).rows, (1..=40).collect::<Vec<_>>());
+    assert_eq!(draw(&shelf).more, None);
+    shelf.reset_depth();
+    assert_eq!(draw(&shelf).rows.len(), 11);
+}

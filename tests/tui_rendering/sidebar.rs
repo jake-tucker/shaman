@@ -3859,11 +3859,8 @@ fn a_workspace_scope_that_leaves_the_open_session_out_highlights_nothing() {
     );
 }
 
-/// How deep a reader's history is on show is their own reading of it. Opening
-/// something below the shelf's cap must not grow or reorder the shelf to say
-/// so.
 #[test]
-fn a_settled_open_session_below_the_shelf_cap_highlights_nothing() {
+fn a_settled_open_session_below_the_cap_stays_visible_even_when_collapsed() {
     let workspace = workspace_dir();
     let open = SessionId::new();
     let mut sessions = set_aside_shelf(workspace.path(), 12);
@@ -3875,19 +3872,17 @@ fn a_settled_open_session_below_the_shelf_cap_highlights_nothing() {
 
     open_session(&mut application, workspace.path(), open);
 
+    assert!(open_sidebar_text(&application).contains("Ended 11"));
     let rows = rendered_application_rows_at(&application, WIDE, 20);
-    assert!(
-        !drawn_in_sidebar(&rows, "Ended 11"),
-        "the shelf shows the ten rows it opens on: {rows:?}"
+    assert!(!drawn_in_sidebar(&rows, "Ended 00"));
+    expand_shelf(&mut application);
+    let rows = rendered_application_rows_at(&application, WIDE, 20);
+    assert_eq!(
+        rendered_row(&rows, "Ended 11"),
+        rendered_row(&rows, "Ended 09") + 1
     );
-    assert!(
-        drawn_in_sidebar(&rows, "Show 2 more"),
-        "and goes on offering both the rows under it: {rows:?}"
-    );
-    assert!(
-        open_sidebar_text(&application).is_empty(),
-        "with no row for the open session, nothing is highlighted"
-    );
+    assert!(drawn_in_sidebar(&rows, "Show 1 more"));
+    assert!(open_sidebar_text(&application).contains("Ended 11"));
 }
 
 /// A Subagent's Session joins no listing, and which top-level Session heads
@@ -3957,9 +3952,9 @@ fn a_listing_that_drops_the_focused_row_moves_the_keys_to_the_nearest_survivor()
 }
 
 #[test]
-fn a_settled_session_stands_below_the_divider_as_one_slim_line() {
+fn a_settled_session_stands_below_the_heading_as_one_slim_line() {
     let workspace = workspace_dir();
-    let application = sidebar_showing(
+    let mut application = sidebar_showing(
         workspace.path(),
         vec![
             listed("Active work", workspace.path(), 2, now()),
@@ -3980,17 +3975,18 @@ fn a_settled_session_stands_below_the_divider_as_one_slim_line() {
         ],
     );
 
+    expand_shelf(&mut application);
     let rows = rendered_application_rows_at(&application, WIDE, 20);
-    let divider = sidebar_divider(&rows);
+    let heading = shelf_heading(&rows);
     assert!(
-        rendered_row(&rows, "Active work") < divider,
-        "the sessions still in flight stand above the divider: {rows:?}"
+        rendered_row(&rows, "Active work") < heading,
+        "the sessions still in flight stand above the heading: {rows:?}"
     );
     let shelf = rendered_row(&rows, "Wrapped up");
     assert_eq!(
         shelf,
-        divider + 1,
-        "the settled shelf opens on the line below the divider: {rows:?}"
+        heading + 1,
+        "the settled shelf opens on the line below the heading: {rows:?}"
     );
     let row = sidebar_column(&rows[shelf]);
     assert!(
@@ -4014,7 +4010,7 @@ fn a_settled_session_stands_below_the_divider_as_one_slim_line() {
 #[test]
 fn a_settled_row_draws_its_icon_leading_the_title() {
     let workspace = workspace_dir();
-    let application = sidebar_showing_icons(
+    let mut application = sidebar_showing_icons(
         workspace.path(),
         vec![set_aside(
             icon_listed("Wrapped up", "md-bug", workspace.path(), 1, hours_ago(3)),
@@ -4022,6 +4018,7 @@ fn a_settled_row_draws_its_icon_leading_the_title() {
         )],
     );
 
+    expand_shelf(&mut application);
     let rows = rendered_application_rows_at(&application, WIDE, 20);
     let shelf = rendered_row(&rows, "Wrapped up");
     let row = sidebar_column(&rows[shelf]);
@@ -4030,13 +4027,14 @@ fn a_settled_row_draws_its_icon_leading_the_title() {
         "a settled row leads with the icon and then the title: {row:?}"
     );
 
-    let hidden = sidebar_showing(
+    let mut hidden = sidebar_showing(
         workspace.path(),
         vec![set_aside(
             icon_listed("Wrapped up", "md-bug", workspace.path(), 1, hours_ago(3)),
             minutes_ago(5),
         )],
     );
+    expand_shelf(&mut hidden);
     let rows = rendered_application_rows_at(&hidden, WIDE, 20);
     let row = sidebar_column(&rows[rendered_row(&rows, "Wrapped up")]);
     assert!(
@@ -4050,7 +4048,7 @@ fn the_settled_shelf_orders_by_when_the_work_ended() {
     let workspace = workspace_dir();
     // Creation order and activity order both disagree with the order the work
     // ended in, so a shelf reading either would be caught out.
-    let application = sidebar_showing(
+    let mut application = sidebar_showing(
         workspace.path(),
         vec![
             settled(
@@ -4077,10 +4075,11 @@ fn the_settled_shelf_orders_by_when_the_work_ended() {
         ],
     );
 
+    expand_shelf(&mut application);
     let rows = rendered_application_rows_at(&application, WIDE, 20);
     assert!(
         rendered_row(&rows, "Ended last") < rendered_row(&rows, "Ended in between"),
-        "the work that wrapped up most recently is nearest the divider: {rows:?}"
+        "the work that wrapped up most recently is nearest the heading: {rows:?}"
     );
     assert!(
         rendered_row(&rows, "Ended in between") < rendered_row(&rows, "Ended first"),
@@ -4107,20 +4106,21 @@ fn a_session_settled_elsewhere_moves_shelves_and_comes_back_when_it_is_unsettled
         })
         .expect("hydrate the sidebar");
     assert!(
-        sidebar_divider_row(&rendered_application_rows_at(&application, WIDE, 20)).is_none(),
+        shelf_heading_row(&rendered_application_rows_at(&application, WIDE, 20)).is_none(),
         "a reader with nothing set aside is shown no shelf to set it on"
     );
 
     settle_elsewhere(&mut application, set_aside, Some(SessionTimestamp(now())));
 
+    expand_shelf(&mut application);
     let rows = rendered_application_rows_at(&application, WIDE, 20);
-    let divider = sidebar_divider(&rows);
+    let heading = shelf_heading(&rows);
     assert!(
-        rendered_row(&rows, "Work still going") < divider,
-        "the session still in flight keeps its place above the divider: {rows:?}"
+        rendered_row(&rows, "Work still going") < heading,
+        "the session still in flight keeps its place above the heading: {rows:?}"
     );
     assert!(
-        divider < rendered_row(&rows, "Work set aside"),
+        heading < rendered_row(&rows, "Work set aside"),
         "the settled session moves onto the shelf below it: {rows:?}"
     );
 
@@ -4128,8 +4128,8 @@ fn a_session_settled_elsewhere_moves_shelves_and_comes_back_when_it_is_unsettled
 
     let rows = rendered_application_rows_at(&application, WIDE, 20);
     assert!(
-        sidebar_divider_row(&rows).is_none(),
-        "unsettling empties the shelf, and an empty shelf takes its divider with it: {rows:?}"
+        shelf_heading_row(&rows).is_none(),
+        "unsettling empties the shelf, and an empty shelf takes its heading with it: {rows:?}"
     );
     assert!(
         rendered_row(&rows, "Work set aside") < rendered_row(&rows, "Work still going"),
@@ -4155,7 +4155,7 @@ fn a_listing_refreshed_with_a_settled_marker_moves_the_session_onto_the_shelf() 
     };
     let mut application = sidebar_showing(workspace.path(), listing(false));
     assert!(
-        sidebar_divider_row(&rendered_application_rows_at(&application, WIDE, 20)).is_none(),
+        shelf_heading_row(&rendered_application_rows_at(&application, WIDE, 20)).is_none(),
         "the session opens on the active list, where an unmarked session belongs"
     );
 
@@ -4169,14 +4169,15 @@ fn a_listing_refreshed_with_a_settled_marker_moves_the_session_onto_the_shelf() 
         })
         .expect("adopt the refreshed listing");
 
+    expand_shelf(&mut application);
     let rows = rendered_application_rows_at(&application, WIDE, 20);
-    let divider = sidebar_divider(&rows);
+    let heading = shelf_heading(&rows);
     assert!(
-        divider < rendered_row(&rows, "Work in question"),
+        heading < rendered_row(&rows, "Work in question"),
         "a listing carrying the marker puts the session on the settled shelf: {rows:?}"
     );
     assert!(
-        rendered_row(&rows, "Steady work") < divider,
+        rendered_row(&rows, "Steady work") < heading,
         "and leaves the session it does not mark on the active list: {rows:?}"
     );
 }
@@ -4196,7 +4197,7 @@ fn a_never_prompted_session_lists_as_active() {
 
     let rows = rendered_application_rows_at(&application, WIDE, 20);
     assert!(
-        rendered_row(&rows, "Never prompted") < sidebar_divider(&rows),
+        rendered_row(&rows, "Never prompted") < shelf_heading(&rows),
         "the session a reader just made is never hidden on the settled shelf: {rows:?}"
     );
 }
@@ -4206,7 +4207,7 @@ fn a_never_prompted_session_lists_as_active() {
 #[test]
 fn a_session_left_alone_past_the_threshold_settles_itself() {
     let workspace = workspace_dir();
-    let application = sidebar_showing(
+    let mut application = sidebar_showing(
         workspace.path(),
         vec![
             listed("Still warm", workspace.path(), 2, hours_ago(1)),
@@ -4214,14 +4215,15 @@ fn a_session_left_alone_past_the_threshold_settles_itself() {
         ],
     );
 
+    expand_shelf(&mut application);
     let rows = rendered_application_rows_at(&application, WIDE, 20);
-    let divider = sidebar_divider(&rows);
+    let heading = shelf_heading(&rows);
     assert!(
-        divider < rendered_row(&rows, "Left alone"),
+        heading < rendered_row(&rows, "Left alone"),
         "a session past the three-day default settles on its own: {rows:?}"
     );
     assert!(
-        rendered_row(&rows, "Still warm") < divider,
+        rendered_row(&rows, "Still warm") < heading,
         "and one the reader touched today stays active: {rows:?}"
     );
 }
@@ -4240,7 +4242,7 @@ fn the_idle_setting_says_how_long_being_left_alone_has_to_be() {
 
     let rows = rendered_application_rows_at(&application, WIDE, 20);
     assert!(
-        rendered_row(&rows, "Left alone") < sidebar_divider(&rows),
+        rendered_row(&rows, "Left alone") < shelf_heading(&rows),
         "three days is not long enough for a reader who asked for seven: {rows:?}"
     );
 }
@@ -4248,7 +4250,7 @@ fn the_idle_setting_says_how_long_being_left_alone_has_to_be() {
 #[test]
 fn turning_auto_settle_off_leaves_only_what_the_reader_settled_on_the_shelf() {
     let workspace = workspace_dir();
-    let application = sidebar_settling(
+    let mut application = sidebar_settling(
         workspace.path(),
         AutoSettle::Off,
         vec![
@@ -4257,14 +4259,15 @@ fn turning_auto_settle_off_leaves_only_what_the_reader_settled_on_the_shelf() {
         ],
     );
 
+    expand_shelf(&mut application);
     let rows = rendered_application_rows_at(&application, WIDE, 20);
-    let divider = sidebar_divider(&rows);
+    let heading = shelf_heading(&rows);
     assert!(
-        rendered_row(&rows, "Left alone") < divider,
+        rendered_row(&rows, "Left alone") < heading,
         "no idle is long enough once the reader has turned settling off: {rows:?}"
     );
     assert!(
-        divider < rendered_row(&rows, "Set aside"),
+        heading < rendered_row(&rows, "Set aside"),
         "and the marker the reader set stands whatever the setting says: {rows:?}"
     );
 }
@@ -4272,14 +4275,15 @@ fn turning_auto_settle_off_leaves_only_what_the_reader_settled_on_the_shelf() {
 #[test]
 fn a_session_the_reader_settled_stays_settled_however_recently_it_moved() {
     let workspace = workspace_dir();
-    let application = sidebar_showing(
+    let mut application = sidebar_showing(
         workspace.path(),
         vec![settled("Set aside", workspace.path(), 1, now(), now())],
     );
 
+    expand_shelf(&mut application);
     let rows = rendered_application_rows_at(&application, WIDE, 20);
     assert!(
-        sidebar_divider(&rows) < rendered_row(&rows, "Set aside"),
+        shelf_heading(&rows) < rendered_row(&rows, "Set aside"),
         "the reader's own say-so is not something an idle threshold overrules: {rows:?}"
     );
 }
@@ -4290,7 +4294,7 @@ fn a_session_the_reader_settled_stays_settled_however_recently_it_moved() {
 #[test]
 fn a_session_that_settled_itself_stands_and_reads_by_its_last_activity() {
     let workspace = workspace_dir();
-    let application = sidebar_showing(
+    let mut application = sidebar_showing(
         workspace.path(),
         vec![
             listed("Left alone", workspace.path(), 2, days_ago(5)),
@@ -4298,11 +4302,12 @@ fn a_session_that_settled_itself_stands_and_reads_by_its_last_activity() {
         ],
     );
 
+    expand_shelf(&mut application);
     let rows = rendered_application_rows_at(&application, WIDE, 20);
     let left_alone = rendered_row(&rows, "Left alone");
     assert!(
         rendered_row(&rows, "Set aside") < left_alone,
-        "the marker's own stamp is more recent, so it stands nearer the divider: {rows:?}"
+        "the marker's own stamp is more recent, so it stands nearer the heading: {rows:?}"
     );
     assert!(
         sidebar_column(&rows[left_alone]).ends_with("5d"),
@@ -4320,9 +4325,10 @@ fn moving_the_auto_settle_settings_reclassifies_the_sidebar_in_place() {
         workspace.path(),
         vec![listed("Left alone", workspace.path(), 1, days_ago(5))],
     );
+    expand_shelf(&mut application);
     let rows = rendered_application_rows_at(&application, WIDE, 20);
     assert!(
-        sidebar_divider(&rows) < rendered_row(&rows, "Left alone"),
+        shelf_heading(&rows) < rendered_row(&rows, "Left alone"),
         "the default threshold settles it: {rows:?}"
     );
 
@@ -4337,8 +4343,8 @@ fn moving_the_auto_settle_settings_reclassifies_the_sidebar_in_place() {
 
     let rows = rendered_application_rows_at(&application, WIDE, 20);
     assert!(
-        sidebar_divider_row(&rows).is_none(),
-        "turning settling off empties the shelf and takes the divider with it: {rows:?}"
+        shelf_heading_row(&rows).is_none(),
+        "turning settling off empties the shelf and takes the heading with it: {rows:?}"
     );
     assert!(
         rows.iter().any(|row| row.contains("Left alone")),
@@ -4360,8 +4366,9 @@ fn a_session_unsettled_after_a_long_idle_comes_back_to_the_active_list() {
             days_ago(30),
         )],
     );
+    expand_shelf(&mut application);
     let rows = rendered_application_rows_at(&application, WIDE, 20);
-    assert!(sidebar_divider(&rows) < rendered_row(&rows, "Long set aside"));
+    assert!(shelf_heading(&rows) < rendered_row(&rows, "Long set aside"));
 
     // The server clears the marker and stamps the Session's last activity with
     // the moment the reader reached for it, which only the listing the Sidebar
@@ -4381,7 +4388,7 @@ fn a_session_unsettled_after_a_long_idle_comes_back_to_the_active_list() {
 
     let rows = rendered_application_rows_at(&application, WIDE, 20);
     assert!(
-        sidebar_divider_row(&rows).is_none(),
+        shelf_heading_row(&rows).is_none(),
         "nothing is left on the shelf the reader emptied: {rows:?}"
     );
     assert!(
@@ -4412,7 +4419,7 @@ fn a_session_shaman_cannot_read_never_settles_however_long_it_has_sat() {
 
     let rows = rendered_application_rows_at(&application, WIDE, 20);
     assert!(
-        rendered_row(&rows, "Unreadable work") < sidebar_divider(&rows),
+        rendered_row(&rows, "Unreadable work") < shelf_heading(&rows),
         "the shelf is for work a reader set down, not for a record Shaman cannot open: {rows:?}"
     );
 }
@@ -4441,14 +4448,15 @@ fn a_monitoring_session_left_alone_past_the_threshold_stays_active_until_its_wat
         ],
     );
 
+    expand_shelf(&mut application);
     let rows = rendered_application_rows_at(&application, WIDE, 20);
-    let divider = sidebar_divider(&rows);
+    let heading = shelf_heading(&rows);
     assert!(
-        rendered_row(&rows, "Waiting on a watch") < divider,
+        rendered_row(&rows, "Waiting on a watch") < heading,
         "a session monitoring past the three-day default stays with the active sessions: {rows:?}"
     );
     assert!(
-        divider < rendered_row(&rows, "Left alone"),
+        heading < rendered_row(&rows, "Left alone"),
         "while one idle just as long settles on its own: {rows:?}"
     );
 
@@ -4456,7 +4464,7 @@ fn a_monitoring_session_left_alone_past_the_threshold_stays_active_until_its_wat
 
     let rows = rendered_application_rows_at(&application, WIDE, 20);
     assert!(
-        sidebar_divider(&rows) < rendered_row(&rows, "Waiting on a watch"),
+        shelf_heading(&rows) < rendered_row(&rows, "Waiting on a watch"),
         "the watch settling leaves the idle to settle it as usual: {rows:?}"
     );
 }
@@ -4467,7 +4475,7 @@ fn a_monitoring_session_left_alone_past_the_threshold_stays_active_until_its_wat
 #[test]
 fn a_working_session_whose_last_activity_is_past_the_threshold_stays_active() {
     let workspace = workspace_dir();
-    let application = sidebar_showing(
+    let mut application = sidebar_showing(
         workspace.path(),
         vec![
             working(
@@ -4478,20 +4486,21 @@ fn a_working_session_whose_last_activity_is_past_the_threshold_stays_active() {
         ],
     );
 
+    expand_shelf(&mut application);
     let rows = rendered_application_rows_at(&application, WIDE, 20);
-    let divider = sidebar_divider(&rows);
+    let heading = shelf_heading(&rows);
     assert!(
-        rendered_row(&rows, "Long silent turn") < divider,
+        rendered_row(&rows, "Long silent turn") < heading,
         "a session still working stays with the active sessions: {rows:?}"
     );
     assert!(
-        divider < rendered_row(&rows, "Left alone"),
+        heading < rendered_row(&rows, "Left alone"),
         "while one idle just as long settles on its own: {rows:?}"
     );
 }
 
 #[test]
-fn the_arrows_walk_across_the_divider_onto_the_settled_shelf() {
+fn the_arrows_reach_and_operate_the_settled_heading() {
     let workspace = workspace_dir();
     let mut application = sidebar_focused(
         workspace.path(),
@@ -4505,10 +4514,14 @@ fn the_arrows_walk_across_the_divider_onto_the_settled_shelf() {
     assert!(selected_sidebar_text(&application).contains("Still going"));
 
     press_sidebar_key(&mut application, KeyCode::Down);
-    assert!(
-        selected_sidebar_text(&application).contains("Set aside"),
-        "the divider is a rule rather than a row, so the arrows step over it onto the shelf"
-    );
+    assert!(selected_sidebar_text(&application).contains("▸ Settled"));
+    press_sidebar_key(&mut application, KeyCode::Right);
+    assert!(selected_sidebar_text(&application).contains("▾ Settled"));
+    press_sidebar_key(&mut application, KeyCode::Left);
+    assert!(selected_sidebar_text(&application).contains("▸ Settled"));
+    press_sidebar_key(&mut application, KeyCode::Enter);
+    press_sidebar_key(&mut application, KeyCode::Down);
+    assert!(selected_sidebar_text(&application).contains("Set aside"));
 
     press_sidebar_key(&mut application, KeyCode::Down);
     assert!(
@@ -4524,25 +4537,51 @@ fn the_arrows_walk_across_the_divider_onto_the_settled_shelf() {
     );
 }
 
+#[test]
+fn opening_the_shelf_at_the_bottom_reveals_its_first_rows_beside_the_heading() {
+    let workspace = workspace_dir();
+    let mut sessions = set_aside_shelf(workspace.path(), 12);
+    sessions.push(listed("Active", workspace.path(), 50, now()));
+    let mut application = sidebar_focused(workspace.path(), sessions);
+    press_sidebar_key(&mut application, KeyCode::Up);
+    let closed = rendered_application_rows_at(&application, WIDE, 8);
+    let row = shelf_heading(&closed);
+    assert_eq!(row, 7);
+    press_at(
+        &mut application,
+        MouseButton::Left,
+        SIDEBAR_CELL,
+        row as u16,
+    );
+    let rows = rendered_application_rows_at(&application, WIDE, 8);
+    assert!(shelf_heading(&rows) < rendered_row(&rows, "Ended 00"));
+    assert!(drawn_in_sidebar(&rows, "Ended 01"));
+}
+
 /// Recent history is what a reader looks back for; the whole of it would
 /// drown the work they are choosing between, so the shelf is bounded and the
 /// tail stands behind an affordance.
 #[test]
 fn the_settled_shelf_shows_ten_rows_and_offers_the_rest() {
     let workspace = workspace_dir();
-    let application = sidebar_showing(workspace.path(), set_aside_shelf(workspace.path(), 12));
+    let mut application = sidebar_showing(workspace.path(), set_aside_shelf(workspace.path(), 12));
 
+    let collapsed = rendered_application_rows_at(&application, WIDE, 20);
+    assert_eq!(shelf_heading(&collapsed), 19);
+    assert!(sidebar_column(&collapsed[19]).ends_with("12"));
+    assert!(!drawn_in_sidebar(&collapsed, "Ended 00"));
+    expand_shelf(&mut application);
     let rows = rendered_application_rows_at(&application, WIDE, 20);
 
-    let divider = sidebar_divider(&rows);
+    let heading = shelf_heading(&rows);
     assert_eq!(
         rendered_row(&rows, "Ended 00"),
-        divider + 1,
+        heading + 1,
         "the shelf opens on the work that ended most recently: {rows:?}"
     );
     assert_eq!(
         rendered_row(&rows, "Ended 09"),
-        divider + 10,
+        heading + 10,
         "and closes ten rows later: {rows:?}"
     );
     assert!(
@@ -4550,7 +4589,7 @@ fn the_settled_shelf_shows_ten_rows_and_offers_the_rest() {
         "the eleventh stands under the affordance rather than on the shelf: {rows:?}"
     );
     assert_eq!(
-        sidebar_column(&rows[divider + 11]),
+        sidebar_column(&rows[heading + 11]),
         "Show 2 more",
         "which offers what is left rather than a batch that is not there: {rows:?}"
     );
@@ -4561,9 +4600,7 @@ fn the_affordance_shows_twenty_five_more_and_repeats_to_the_end_of_the_shelf() {
     let workspace = workspace_dir();
     let mut application = sidebar_focused(workspace.path(), set_aside_shelf(workspace.path(), 40));
 
-    // Opening starts on the selector, and up off the top of the column wraps
-    // to the last entry of all: the affordance closing the shelf.
-    press_sidebar_key(&mut application, KeyCode::Up);
+    focus_show_more(&mut application);
     assert_eq!(
         selected_sidebar_text(&application).trim(),
         "Show 25 more",
@@ -4607,17 +4644,11 @@ fn the_affordance_shows_twenty_five_more_and_repeats_to_the_end_of_the_shelf() {
     );
 }
 
-/// The revealed tail belongs to the listing it was revealed on. A Sidebar
-/// asking for its Sessions afresh opens the shelf on its first rows again
-/// rather than inheriting however deep the reader had walked into some other
-/// body of work.
 #[test]
-fn a_sidebar_asking_for_its_sessions_afresh_opens_the_shelf_on_its_first_rows() {
+fn reopening_the_sidebar_keeps_the_expanded_shelf_and_its_depth() {
     let workspace = workspace_dir();
     let mut application = sidebar_focused(workspace.path(), set_aside_shelf(workspace.path(), 12));
-    // Opening starts on the selector, and up off the top of the column wraps
-    // to the last entry of all: the affordance at the shelf's foot.
-    press_sidebar_key(&mut application, KeyCode::Up);
+    focus_show_more(&mut application);
     press_sidebar_key(&mut application, KeyCode::Enter);
     assert!(
         drawn_in_sidebar(
@@ -4636,14 +4667,8 @@ fn a_sidebar_asking_for_its_sessions_afresh_opens_the_shelf_on_its_first_rows() 
         .expect("hydrate the sidebar it asked for afresh");
 
     let rows = rendered_application_rows_at(&application, WIDE, 20);
-    assert!(
-        !drawn_in_sidebar(&rows, "Ended 11"),
-        "the tail they had revealed went with the listing it was revealed on: {rows:?}"
-    );
-    assert!(
-        drawn_in_sidebar(&rows, "Show 2 more"),
-        "and the shelf offers it again: {rows:?}"
-    );
+    assert!(drawn_in_sidebar(&rows, "Ended 11"));
+    assert!(!drawn_in_sidebar(&rows, "Show 2 more"));
 }
 
 /// Tall enough to draw a whole settled shelf, which is what a test about
@@ -4747,16 +4772,33 @@ fn settle_elsewhere(
         .expect("take the settlement another client made")
 }
 
-/// The row the divider closing the active list is drawn on, where there is a
-/// settled shelf for it to open.
-fn sidebar_divider_row(rows: &[String]) -> Option<usize> {
-    rows.iter()
-        .position(|row| sidebar_column(row).starts_with("Settled ─"))
+/// On an all-settled list, wrap from the selector to the heading. Once
+/// expanded, step back past New and the selector to the end of the shelf.
+fn focus_show_more(application: &mut Application) {
+    press_sidebar_key(application, KeyCode::Up);
+    press_sidebar_key(application, KeyCode::Enter);
+    for _ in 0..3 {
+        press_sidebar_key(application, KeyCode::Up);
+    }
 }
 
-fn sidebar_divider(rows: &[String]) -> usize {
-    sidebar_divider_row(rows)
-        .unwrap_or_else(|| panic!("the divider opens the settled shelf: {rows:?}"))
+fn expand_shelf(application: &mut Application) {
+    assert_eq!(
+        press_line(application, MouseButton::Left, "▸ Settled"),
+        ApplicationTransition::Continue
+    );
+}
+
+/// The row of the settled heading, where the shelf has anything to show.
+fn shelf_heading_row(rows: &[String]) -> Option<usize> {
+    rows.iter().position(|row| {
+        sidebar_column(row).starts_with("▾ Settled") || sidebar_column(row).starts_with("▸ Settled")
+    })
+}
+
+fn shelf_heading(rows: &[String]) -> usize {
+    shelf_heading_row(rows)
+        .unwrap_or_else(|| panic!("the heading opens the settled shelf: {rows:?}"))
 }
 
 /// A listed Session with an id the test can name and a last activity it
@@ -4943,7 +4985,7 @@ fn a_query_replaces_both_shelves_with_one_flat_list_in_shelf_order() {
 
     let rows = rendered_application_rows_at(&application, WIDE, 20);
     assert!(
-        sidebar_divider_row(&rows).is_none(),
+        shelf_heading_row(&rows).is_none(),
         "the results are one list rather than two shelves: {rows:?}"
     );
     assert!(
@@ -5305,16 +5347,12 @@ fn drawn_at(application: &Application, label: &str) -> u16 {
 /// was anchored at, which is the corner the box is drawn from.
 fn open_menu_on(application: &mut Application, title: &str) -> u16 {
     let anchor = drawn_at(application, title);
-    assert!(
-        anchor + MENU_LINES <= PRESS_HEIGHT,
-        "the fixture anchors the menu where the frame has room for the whole box"
-    );
     assert_eq!(
         press_at(application, MouseButton::Right, SIDEBAR_CELL, anchor),
         ApplicationTransition::Continue,
         "asking for a menu asks nothing of the server"
     );
-    anchor
+    anchor.min(PRESS_HEIGHT - MENU_LINES)
 }
 
 /// The lines the menu's box takes: an item apiece, and its two borders.
@@ -5406,6 +5444,7 @@ fn a_left_press_on_the_shelf_affordance_brings_up_more_of_it() {
     let workspace = workspace_dir();
     let mut application = sidebar_showing(workspace.path(), set_aside_shelf(workspace.path(), 12));
 
+    expand_shelf(&mut application);
     assert_eq!(
         press_line(&mut application, MouseButton::Left, "Show 2 more"),
         ApplicationTransition::Continue,
@@ -5446,7 +5485,7 @@ fn a_left_press_off_the_rows_attaches_nothing() {
         "the search box stands for no session"
     );
     assert_eq!(
-        press_line(&mut application, MouseButton::Left, "Settled ─"),
+        press_line(&mut application, MouseButton::Left, "▸ Settled"),
         ApplicationTransition::Continue,
         "nor does the rule closing the active list"
     );
@@ -5517,6 +5556,7 @@ fn a_right_press_on_a_settled_row_offers_unsettle_and_delete() {
         ],
     );
 
+    expand_shelf(&mut application);
     let anchor = open_menu_on(&mut application, "Wrapped up");
 
     let items = menu_items(&application, anchor);
@@ -5634,6 +5674,7 @@ fn the_menu_takes_a_settled_row_back_off_the_shelf() {
         ],
     );
 
+    expand_shelf(&mut application);
     let anchor = open_menu_on(&mut application, "Wrapped up");
 
     assert_eq!(
@@ -6058,11 +6099,12 @@ fn everywhere_asks_each_non_terminal_origin_and_merges_both_shelves_by_reported_
             .expect("take one origin's listing into the merged sidebar");
     }
 
+    expand_shelf(&mut application);
     let rows = rendered_application_rows_at(&application, WIDE, 20);
     assert!(rendered_row(&rows, "Local newest") < rendered_row(&rows, "Studio older"));
-    let divider = sidebar_divider(&rows);
-    assert!(rendered_row(&rows, "Studio older") < divider);
-    assert!(divider < rendered_row(&rows, "Studio history"));
+    let heading = shelf_heading(&rows);
+    assert!(rendered_row(&rows, "Studio older") < heading);
+    assert!(heading < rendered_row(&rows, "Studio history"));
     assert!(drawn_in_sidebar(&rows, "Studio history [studio]"));
     assert!(rendered_row(&rows, "Studio history") < rendered_row(&rows, "Local history"));
 }
@@ -6471,7 +6513,7 @@ fn a_transient_remote_drop_dims_only_its_rows_and_marks_it_unreachable() {
     let rows = crate::tui_rendering::support::buffer_rows(&buffer);
     let unreachable = rendered_row(&rows, "studio [unreachable]");
     assert!(
-        rendered_row(&rows, "Studio work") < unreachable && unreachable < sidebar_divider(&rows),
+        rendered_row(&rows, "Studio work") < unreachable && unreachable < shelf_heading(&rows),
         "the slim unreachable row stands at the foot of the active list: {rows:?}"
     );
     let studio = text_position(&buffer, "Studio work");
@@ -6905,6 +6947,7 @@ fn foreign_row_menu_actions_keep_the_rows_origin_and_delete_still_confirms() {
         }
     );
 
+    expand_shelf(&mut application);
     let settled_anchor = open_menu_on(&mut application, "Foreign settled");
     assert_eq!(
         press_menu_item(&mut application, settled_anchor, 0),
@@ -7042,7 +7085,7 @@ fn everywhere_searches_one_flat_tagged_list_then_a_workspace_returns_to_the_outl
     assert!(!drawn_in_sidebar(&rows, "Other local"));
     assert!(!drawn_in_sidebar(&rows, "Other foreign"));
     assert!(
-        sidebar_divider_row(&rows).is_none(),
+        shelf_heading_row(&rows).is_none(),
         "search is one flat list"
     );
 
@@ -7379,6 +7422,7 @@ fn choosing_a_workspace_narrows_both_shelves() {
     let workspace = workspace_dir();
     let mut application = sidebar_focused(workspace.path(), two_workspaces(workspace.path()));
 
+    expand_shelf(&mut application);
     choose_workspace(&mut application, "notes");
 
     let rows = rendered_application_rows_at(&application, WIDE, 20);
@@ -7401,6 +7445,7 @@ fn choosing_a_workspace_narrows_both_shelves() {
 fn choosing_all_workspaces_widens_the_sidebar_again() {
     let workspace = workspace_dir();
     let mut application = sidebar_focused(workspace.path(), two_workspaces(workspace.path()));
+    expand_shelf(&mut application);
     choose_workspace(&mut application, "notes");
 
     choose_workspace(&mut application, ALL_WORKSPACES);
@@ -8322,7 +8367,7 @@ fn a_session_unsettled_elsewhere_comes_back_when_the_catch_up_lands() {
 
     let request = expect_sidebar_listing(settle_elsewhere(&mut application, set_apart, None));
     assert!(
-        sidebar_divider_row(&rendered_application_rows_at(&application, WIDE, 20)).is_some(),
+        shelf_heading_row(&rendered_application_rows_at(&application, WIDE, 20)).is_some(),
         "the listing in hand still says the work has sat for a month, so the sidebar goes on \
          settling it of its own accord"
     );
@@ -8341,7 +8386,7 @@ fn a_session_unsettled_elsewhere_comes_back_when_the_catch_up_lands() {
 
     let rows = rendered_application_rows_at(&application, WIDE, 20);
     assert!(
-        sidebar_divider_row(&rows).is_none(),
+        shelf_heading_row(&rows).is_none(),
         "the last activity the server moved empties the shelf for good: {rows:?}"
     );
 }
@@ -8391,9 +8436,7 @@ fn a_catch_up_leaves_the_reader_on_the_row_they_were_on() {
 fn a_catch_up_leaves_the_settled_shelf_as_deep_as_the_reader_walked_it() {
     let workspace = workspace_dir();
     let mut application = sidebar_focused(workspace.path(), set_aside_shelf(workspace.path(), 12));
-    // Opening starts on the selector, and up off the top of the column wraps
-    // to the last entry of all: the affordance at the shelf's foot.
-    press_sidebar_key(&mut application, KeyCode::Up);
+    focus_show_more(&mut application);
     press_sidebar_key(&mut application, KeyCode::Enter);
     assert!(
         drawn_in_sidebar(

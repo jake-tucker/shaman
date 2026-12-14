@@ -3739,7 +3739,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         // Every one of the Sidebar's own affordances is acted on from the row
         // the reader is on, so this is what Enter comes to there as well as on
         // a Session, and the account of the command names the rest of them.
-        description: "Open the session the sidebar has selected, show more of the settled shelf, \
+        description: "Open the selected session, toggle the settled shelf, show more rows, \
                       retry an unreachable remote, act on the workspace selector, or open the \
                       landing from the new-session affordance",
         only: None,

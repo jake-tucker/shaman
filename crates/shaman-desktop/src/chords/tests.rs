@@ -527,6 +527,37 @@ fn toggle_sidebar_and_toggle_aside_show_or_hide_and_move_no_keys() {
 }
 
 #[test]
+fn keyboard_navigation_reaches_the_settled_heading_before_its_rows() {
+    let platform = Platform::Mac;
+    let (mut rt, mut replies, _recorded) = attached_window(platform);
+    let now = SessionTimestamp(crate::testing::NOW);
+    let session = fixtures::session();
+    let mut item = fixtures::listed_at(&session, "Done", now);
+    fixtures::summary_of(&mut item).settled_at = Some(now);
+    list_sessions(&mut rt, &mut replies, vec![item]);
+
+    send_chord(&mut rt, platform, 'l', false);
+    settled(&mut rt);
+    assert_eq!(
+        rt.state.sidebar.highlighted,
+        Some(crate::sessions::SidebarItem::Heading)
+    );
+    send_key(&mut rt, RuneKey::Right, BARE);
+    assert!(rt.state.sidebar.shelf.expanded);
+    send_key(&mut rt, RuneKey::Down, BARE);
+    assert_eq!(
+        rt.state.active_sidebar_highlight(),
+        Some(SessionReference::new(Outlook::Local, session.id))
+    );
+    send_key(&mut rt, RuneKey::Up, BARE);
+    send_key(&mut rt, RuneKey::Left, BARE);
+    assert!(!rt.state.sidebar.shelf.expanded);
+    send_key(&mut rt, RuneKey::Enter, BARE);
+    assert!(rt.state.sidebar.shelf.expanded);
+    assert!(is_sidebar_search_focused(&rt));
+}
+
+#[test]
 fn switch_session_focuses_sidebar_search_opens_or_peeks_navigates_and_opens_row_menu() {
     for platform in Platform::ALL {
         let (mut rt, mut replies, _recorded) = attached_window(platform);

@@ -542,7 +542,7 @@ fn sheet_geometry_margin_responsive_stacking_and_modality() {
     let (mut rt, mut replies) = attached_window(Platform::Mac);
     let session = fixtures::session();
     let other = fixtures::session();
-    let now = rt.state.session_clock.now();
+    let now = rt.state.sidebar.clock.now();
     rt.update(|window, _| {
         fixtures::listing(
             window,

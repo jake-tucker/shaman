@@ -9,7 +9,7 @@ use shaman_client_model::keys::KeySurface;
 use shaman_client_model::sidebar::SidebarListingScope;
 use shaman_protocol::{Outlook, Remote, RemoteStatus};
 
-use super::{is_origin_unreachable, key_of, remote_icon, scope_label};
+use super::{SidebarItem, is_origin_unreachable, remote_icon, scope_label};
 use crate::chords::{command_label, list_step, tooltip_with_chord};
 use crate::composer::bare;
 use crate::icons;
@@ -94,7 +94,7 @@ fn remote_unreachable_in_menu(window: &Window, remote: &Remote) -> bool {
 /// The head: the search box, then the selector and the affordance beside it.
 pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
     let active_row = (window.model.key_surface() == KeySurface::Sidebar)
-        .then(|| window.active_sidebar_highlight().map(|r| key_of(&r)))
+        .then(|| window.sidebar_item().map(|item| item.key()))
         .flatten();
     let search = TextInput::new(&window.sidebar.search)
         .label(SEARCH_LABEL)
@@ -177,6 +177,12 @@ fn sidebar_search_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if bare(ev.mods) {
         match ev.key {
+            Key::Left | Key::Right if window.sidebar_item() == Some(SidebarItem::Heading) => {
+                if window.sidebar.shelf.expanded != (ev.key == Key::Right) {
+                    window.toggle_settled(tx);
+                }
+                return true;
+            }
             Key::PageUp => {
                 window.step_sidebar_highlight(-SIDEBAR_PAGE_STEP, tx);
                 return true;

@@ -6,8 +6,7 @@ use rune::{Key, KeyEvent, Mods, Runtime};
 use shaman_client_model::{draft::DraftKey, events::ManagedEvent, sidebar::SidebarListingScope};
 use shaman_client_runtime::RuntimeEvent;
 use shaman_protocol::{
-    ApprovalId, Outlook, RemoteStatus, SessionReference, SessionStandingInputs, SessionTimestamp,
-    TurnStatus,
+    ApprovalId, Outlook, RemoteStatus, SessionReference, SessionStandingInputs, TurnStatus,
 };
 
 use crate::fixtures;
@@ -400,7 +399,7 @@ fn pairing_ended_while_outlook_is_elsewhere_drops_rows_withdraws_notifications_a
             ])),
         );
         // Set Everywhere scope and populate rows on Local and studio, plus a standing Notification on studio.
-        let now = SessionTimestamp(1_700_000_000_000);
+        let now = rt.state.sidebar.clock.now();
         let local_session = fixtures::session();
         let studio_session = fixtures::session();
         let studio_ref = SessionReference::new(studio.clone(), studio_session.id);

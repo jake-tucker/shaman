@@ -14862,7 +14862,7 @@ impl Application {
                 if matches!(self.state.model.composer_mode(), ComposerMode::Leader) {
                     return command_for_leader_event(event);
                 }
-                return command_for_sidebar_event(event);
+                return command_for_sidebar_event(event, self.state.sidebar.focused_shelf());
             }
             // The Aside ranks beside the Sidebar, and holds the keys only
             // while the Sidebar does not.

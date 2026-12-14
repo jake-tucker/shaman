@@ -440,7 +440,11 @@ fn a_settled_row_says_the_number_alone_beside_its_age() {
         SidebarRowDensity::Balanced,
         SidebarRowDensity::Compact,
     ] {
-        let desk = Desk::at(density);
+        let mut desk = Desk::at(density);
+        desk.press("settled-heading");
+        // The last row now sits under the pointer, where Unsettle takes the age's place.
+        desk.rt.pointer_move(0.0, 0.0);
+        desk.settle();
         let settled = row_of(&desk, 5);
         assert_eq!(desk.text(&format!("{settled}-badge-number")), "#97");
         assert!(!desk.shows(&format!("{settled}-badge-checks")));

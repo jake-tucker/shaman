@@ -114,6 +114,11 @@ impl<K> Default for OpenEntry<K> {
 }
 
 impl<K: Clone + PartialEq> OpenEntry<K> {
+    /// The row the last frame drew open, for keys walking that frame's list.
+    pub(super) fn drawn(&self) -> Option<K> {
+        self.drawn.borrow().clone()
+    }
+
     /// Notes a press on the list, which the next frame answers by holding.
     pub(super) fn press(&self) {
         self.pressed.set(true);
@@ -348,7 +353,11 @@ fn rows_between(entries: &[WindowEntry], from: usize, to: usize) -> usize {
 /// The earliest entry a window of `capacity` Rows can open on while still
 /// showing the whole of the entry at `last_shown`. An entry too tall for the
 /// window at all is opened on regardless.
-fn earliest_opening(entries: &[WindowEntry], last_shown: usize, capacity: usize) -> usize {
+pub(super) fn earliest_opening(
+    entries: &[WindowEntry],
+    last_shown: usize,
+    capacity: usize,
+) -> usize {
     let mut used = 0;
     let mut opening = last_shown;
     for (index, entry) in entries.iter().enumerate().take(last_shown + 1).rev() {

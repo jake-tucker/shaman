@@ -278,7 +278,7 @@ fn delete_opens_from_row_menu_primary_d_and_palette_with_keys_starting_on_cancel
             let idle = idle.clone();
             move |w, tx| {
                 w.switch_session(tx);
-                w.sidebar.highlighted = Some(idle);
+                w.sidebar.highlighted = Some(crate::sessions::SidebarItem::Session(idle));
             }
         });
         settle(&mut rt);
@@ -350,7 +350,7 @@ fn working_session_delete_is_dimmed_with_reason_and_dialog_never_opens() {
         move |w, tx| {
             w.sidebar.menu = None;
             w.switch_session(tx);
-            w.sidebar.highlighted = Some(working);
+            w.sidebar.highlighted = Some(crate::sessions::SidebarItem::Session(working));
         }
     });
     settle(&mut rt);

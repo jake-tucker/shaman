@@ -519,6 +519,9 @@ fn a_row_linking_none_says_what_is_not_pushed_and_a_settled_one_its_pull_request
         SidebarRowDensity::Compact,
     ] {
         desk.list(density, vec![settled.clone()]);
+        if desk.frame(WIDE).contains("▸ Settled") {
+            desk.click(WIDE, "▸ Settled");
+        }
         let frame = desk.frame(WIDE);
         assert_shows(&frame, &["↑3"]);
         assert_hides(&frame, &[" Pull request "]);
