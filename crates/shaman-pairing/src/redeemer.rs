@@ -275,6 +275,10 @@ pub struct Redeemer {
     /// Moves on each time a Remote says what this Server may do there, whether
     /// or not that changes what it last said.
     grants_said: Arc<watch::Sender<u64>>,
+    /// How many times each Pairing — keyed by `(server_pin, generation)` — has
+    /// told its Grant over the live stream (`OFFERED_RELAYS_PATH`): a `/health`
+    /// probe begun before a live update cannot overwrite what that stream told.
+    grants_told: Arc<StdMutex<HashMap<(Fingerprint, u64), u64>>>,
     /// Moves on with every change to what the Remotes' records hold — one
     /// paired, renamed, removed, its Icon chosen, its status or its ways
     /// changed — so what lists them to a reader lists them anew.
@@ -336,6 +340,7 @@ impl Redeemer {
             pairing_changes: Arc::new(watch::channel(0).0),
             told_changes: Arc::new(watch::channel(0).0),
             grants_said: Arc::new(watch::channel(0).0),
+            grants_told: Arc::default(),
             listing_changes: Arc::new(watch::channel(0).0),
             pairings_made: Arc::default(),
             identity_epoch: Arc::default(),
@@ -594,6 +599,7 @@ impl Redeemer {
         self.keep_only_offer(invite.server_pin, offer_id);
         for replaced in &replaced {
             self.forget_client(&replaced.remote.name);
+            self.forget_grant_told(replaced);
             self.hooked(|hooks| hooks.forgotten(self, replaced));
         }
         Ok(remote)
@@ -955,6 +961,7 @@ impl Redeemer {
         })?;
         for stored in &removed {
             self.forget_client(&stored.remote.name);
+            self.forget_grant_told(stored);
         }
         if !removed.is_empty() {
             self.note_pairing_change();
@@ -1082,6 +1089,7 @@ impl Redeemer {
             Ok(remotes.remove(index))
         })?;
         self.forget_client(name);
+        self.forget_grant_told(&removed);
         self.note_pairing_change();
         self.hooked(|hooks| hooks.forgotten(self, &removed));
         Ok(())
@@ -1100,6 +1108,22 @@ impl Redeemer {
             .lock()
             .expect("Remote TLS lock is not poisoned")
             .remove(name);
+    }
+
+    fn forget_grant_told(&self, remote: &StoredRemote) {
+        self.grants_told
+            .lock()
+            .expect("Grant told epoch lock is not poisoned")
+            .remove(&(remote.server_pin, remote.generation));
+    }
+
+    fn grant_told_epoch(&self, remote: &StoredRemote) -> u64 {
+        self.grants_told
+            .lock()
+            .expect("Grant told epoch lock is not poisoned")
+            .get(&(remote.server_pin, remote.generation))
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Changes the Remotes' records as `change` says: put back as they were
@@ -1364,6 +1388,9 @@ impl Redeemer {
         let mut asking = Some(client);
         while let Some(client) = asking.take() {
             let answers = client.answers.load(Ordering::SeqCst);
+            if !self.refresh_followed(&mut remote, &held) {
+                return;
+            }
             match self
                 .follow_told(&mut remote, client, &held, &mut interest)
                 .await
@@ -1517,7 +1544,19 @@ impl Redeemer {
         } = stored;
         answered.retain(|way| remote.ways.contains(way));
         let changed = *remote != before;
+        *followed = stored.clone();
         drop((remotes, clients));
+        {
+            let mut told = self
+                .grants_told
+                .lock()
+                .expect("Grant told epoch lock is not poisoned");
+            let epoch = told
+                .entry((followed.server_pin, followed.generation))
+                .or_default();
+            *epoch = epoch.wrapping_add(1);
+        }
+        drop(_changing);
         self.note_grant_said();
         if !changed {
             return true;
@@ -1529,9 +1568,14 @@ impl Redeemer {
         true
     }
 
-    /// Takes up what the Remote `remote` said, answering a probe, of what this
-    /// Server may do there — of the Pairing it was asked under alone.
-    fn take_up_grant(&self, remote: &StoredRemote, grant: Option<PeerGrant>) {
+    /// Takes up what the Remote `remote` said, answering a probe begun at
+    /// `told_before`, of what this Server may do there — of the Pairing it was
+    /// asked under alone, and only where the live stream has not told a newer
+    /// Grant since the probe began.
+    fn take_up_grant(&self, remote: &StoredRemote, grant: Option<PeerGrant>, told_before: u64) {
+        if self.grant_told_epoch(remote) != told_before {
+            return;
+        }
         let mut heard = remote.remote.clone();
         heard.hear_grant(grant.clone());
         let unchanged = self
@@ -1546,6 +1590,9 @@ impl Redeemer {
             });
         if !unchanged {
             let changed = self.change_remotes_done(|remotes| {
+                if self.grant_told_epoch(remote) != told_before {
+                    return;
+                }
                 if let Some(stored) = remotes
                     .iter_mut()
                     .find(|stored| same_pairing(stored, remote))
@@ -1685,6 +1732,28 @@ impl Redeemer {
         }
     }
 
+    /// Refreshes `followed` from the current record for its Pairing, where it
+    /// is still asked through `client`; answers whether it still is.
+    fn refresh_followed(
+        &self,
+        followed: &mut StoredRemote,
+        client: &Weak<PairingHttpClient>,
+    ) -> bool {
+        let clients = self
+            .remote_clients
+            .lock()
+            .expect("Remote client lock is not poisoned");
+        let remotes = self
+            .remotes
+            .read()
+            .expect("Remote record lock is not poisoned");
+        let Some(index) = renamed_followed_at(&clients, &remotes, followed, client) else {
+            return false;
+        };
+        *followed = remotes[index].clone();
+        true
+    }
+
     /// Whether the Remote `followed` is still asked through `client`, under
     /// the Pairing it was followed under, `followed` taking the name it was
     /// renamed to since.
@@ -1760,6 +1829,7 @@ impl Redeemer {
         remote: &StoredRemote,
     ) -> std::result::Result<RemoteHealth, PairingFailure> {
         let client = self.pairing_client(remote).await?;
+        let told_before = self.grant_told_epoch(remote);
         let protocol = self.protocol;
         let asking = || {
             let mut request = Request::get("/health")
@@ -1779,6 +1849,7 @@ impl Redeemer {
                                 self.take_up_grant(
                                     remote,
                                     health.grant.grant_spoken_at(health.protocol_version),
+                                    told_before,
                                 );
                                 RemoteStatus::Available
                             } else {
@@ -4127,5 +4198,115 @@ mod tests {
                 .trim(),
             "[]"
         );
+    }
+
+    /// A `/health` probe started before a live `OFFERED_RELAYS_PATH` Grant
+    /// update arrives cannot overwrite that newer Grant when its older response
+    /// finishes later.
+    #[tokio::test]
+    async fn a_stale_health_probe_cannot_overwrite_a_newer_grant_told_over_the_live_stream() {
+        let data = tempfile::tempdir().unwrap();
+        let says = watch::Sender::new(Some(Granting::grant(Some(&[]))));
+        let probes = Arc::new(AtomicUsize::new(0));
+        let stale_probe_reached = Arc::new(tokio::sync::Notify::new());
+        let release_stale_probe = Arc::new(tokio::sync::Notify::new());
+        let serving = IdentityMaterial::fresh();
+        let way = answering_at(&serving, {
+            let says = says.clone();
+            let probes = Arc::clone(&probes);
+            let stale_probe_reached = Arc::clone(&stale_probe_reached);
+            let release_stale_probe = Arc::clone(&release_stale_probe);
+            move |request| {
+                let says = says.clone();
+                let probes = Arc::clone(&probes);
+                let stale_probe_reached = Arc::clone(&stale_probe_reached);
+                let release_stale_probe = Arc::clone(&release_stale_probe);
+                async move {
+                    let answer = http::Response::builder().header(
+                        PAIRING_PROTOCOL_HEADER,
+                        PairingProtocol::CURRENT.header_value(),
+                    );
+                    if request.uri().path() == OFFERED_RELAYS_PATH {
+                        let telling = stream::unfold(
+                            (says.subscribe(), true),
+                            |(mut says, first)| async move {
+                                if !first {
+                                    says.changed().await.ok()?;
+                                }
+                                let mut told = says.borrow_and_update().clone()?;
+                                told["relays"] = serde_json::json!([]);
+                                let line = http_body::Frame::data(Bytes::from(format!("{told}\n")));
+                                Some((Ok::<_, BoxError>(line), (says, false)))
+                            },
+                        );
+                        return answer
+                            .body(http_body_util::StreamBody::new(telling).boxed_unsync())
+                            .unwrap();
+                    }
+                    let attempt = probes.fetch_add(1, Ordering::SeqCst) + 1;
+                    // Snapshot the older Grant before pausing so the response
+                    // is genuinely stale when released after the live update.
+                    let mut health = says.borrow().clone().unwrap_or_default();
+                    health["protocol_version"] = PairingProtocol::CURRENT.version.into();
+                    if attempt == 2 {
+                        stale_probe_reached.notify_one();
+                        release_stale_probe.notified().await;
+                    }
+                    let health = Full::new(Bytes::from(health.to_string()))
+                        .map_err(|never| match never {})
+                        .boxed_unsync();
+                    answer.body(health).unwrap()
+                }
+            }
+        })
+        .await;
+        let redeemer = holding(redeemer(&data), &serving, way);
+        let reads = Some(PeerCapability::SessionsRead);
+
+        // First waiter probes `/health`, begins live following, and parks on `[]`.
+        let first = waiting(&redeemer, reads);
+        let workstation = redeemer
+            .stored_remote("workstation")
+            .unwrap_or_else(|failure| panic!("{}", failure.message));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while redeemer.grant_told_epoch(&workstation) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("live stream delivered initial Grant");
+
+        // Second waiter starts `/health` while paused; server snapshots `[]`
+        // and holds the response.
+        let second = waiting(&redeemer, reads);
+        tokio::time::timeout(Duration::from_secs(5), stale_probe_reached.notified())
+            .await
+            .expect("second probe reached the server");
+
+        // Live stream delivers the updated Grant (`sessions:read`).
+        let mut told_changes = redeemer.told_changes();
+        says.send_replace(Some(Granting::grant(Some(&["sessions:read"]))));
+        tokio::time::timeout(Duration::from_secs(5), told_changes.changed())
+            .await
+            .expect("live stream updated Grant to sessions:read")
+            .unwrap();
+
+        // Release the stale `/health` response carrying `[]`: it must not
+        // clobber `sessions:read`.
+        release_stale_probe.notify_one();
+        ends(first, "first waiter wakes on live Grant").await;
+        ends(second, "second waiter sees live Grant, not its stale probe").await;
+
+        let held = redeemer
+            .stored_remote("workstation")
+            .unwrap_or_else(|failure| panic!("{}", failure.message))
+            .remote
+            .grant()
+            .expect("Grant held");
+        assert!(
+            held.allows(PeerCapability::SessionsRead),
+            "stale /health response must not overwrite newer live Grant: {held:?}"
+        );
+        redeemer.shutdown().await;
     }
 }
