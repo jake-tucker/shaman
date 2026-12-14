@@ -618,7 +618,14 @@ impl PqDialer {
             .header(header::SEC_WEBSOCKET_KEY, &key)
             .send()
             .await
-            .map_err(|error| DialFailure::Unreachable(unreachable_reason(&error)))?;
+            .map_err(|error| {
+                tracing::warn!(
+                    relay = %address,
+                    cause = %error_chain(&error),
+                    "relay websocket dial failed"
+                );
+                DialFailure::Unreachable(unreachable_reason(&error))
+            })?;
         if response.status() != StatusCode::SWITCHING_PROTOCOLS {
             return Err(DialFailure::Unreachable(format!(
                 "the relay's address answered HTTP {} rather than opening a connection",
@@ -930,6 +937,10 @@ pub(crate) fn pq_relay_http_client(proxied: bool) -> reqwest::Client {
         .use_preconfigured_tls(tls)
         .redirect(reqwest::redirect::Policy::none())
         .http1_only()
+        // Successful upgrades take ownership of the socket, so an idle pool
+        // only ever caches failed non-101 HTTP responses (such as a proxy's
+        // keep-alive 502), pinning retries to a stale IP across DNS changes.
+        .pool_max_idle_per_host(0)
         .tcp_keepalive(SOCKET_KEEPALIVE)
         .tcp_keepalive_interval(SOCKET_KEEPALIVE)
         .tcp_keepalive_retries(SOCKET_KEEPALIVE_PROBES);
@@ -976,6 +987,7 @@ fn pq_relay_http_client_with_overrides(
         .use_preconfigured_tls(tls)
         .redirect(reqwest::redirect::Policy::none())
         .http1_only()
+        .pool_max_idle_per_host(0)
         .tcp_keepalive(SOCKET_KEEPALIVE)
         .tcp_keepalive_interval(SOCKET_KEEPALIVE)
         .tcp_keepalive_retries(SOCKET_KEEPALIVE_PROBES);
@@ -1002,6 +1014,17 @@ fn unreachable_reason(error: &reqwest::Error) -> String {
     } else {
         "could not reach the relay".to_owned()
     }
+}
+
+fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut chain = error.to_string();
+    let mut current = error.source();
+    while let Some(source) = current {
+        chain.push_str(": ");
+        chain.push_str(&source.to_string());
+        current = source.source();
+    }
+    chain
 }
 
 fn untrusted_certificate(error: &(dyn std::error::Error + 'static)) -> bool {
@@ -2010,5 +2033,62 @@ mod tests {
         assert_eq!(final_snap.spawned_workers, 1);
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn failed_keep_alive_upgrade_does_not_reuse_pooled_connection() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_server = Arc::clone(&accepted);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                accepted_server.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    // Keep the TCP connection open across requests like an HTTP/1.1
+                    // keep-alive reverse proxy returning 502 Bad Gateway.
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        if stream
+                            .write_all(
+                                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n",
+                            )
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let dialer = PqDialer::new();
+        let signer = fresh_signer(IdentityKind::SoftwareMlDsa87);
+        let url = format!("http://{addr}");
+
+        for _ in 0..2 {
+            let Err(DialFailure::Unreachable(reason)) =
+                dialer.open(&url, &signer, Duration::from_secs(2)).await
+            else {
+                panic!("502 Bad Gateway must fail as Unreachable");
+            };
+            assert!(reason.contains("502"), "got: {reason}");
+        }
+
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            2,
+            "each retry after a keep-alive 502 must open a fresh TCP connection rather than \
+             reusing a pooled socket"
+        );
+        server.abort();
     }
 }
