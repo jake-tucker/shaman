@@ -10,9 +10,9 @@ use std::sync::{
 };
 
 use futures_util::{SinkExt, StreamExt};
-use rcgen::PublicKeyData;
 use shaman::protocol::{RelayMachine, RelayMachinesAnswer, RemoteStatus, SessionErrorCode, Way};
-use shaman_relay_protocol::{Bytes, ListedLogin, RelayMessage, ServerMessage};
+use shaman_identity::Fingerprint;
+use shaman_relay_protocol::{ListedLogin, RelayMessage, ServerMessage};
 use tokio::time::{Duration, timeout};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -45,9 +45,9 @@ impl TestServer {
         }
     }
 
-    /// The identity key this Server proves itself by.
-    fn key(&self) -> Vec<u8> {
-        self.identity().subject_public_key_info()
+    /// The identity fingerprint this Server proves itself by.
+    fn key(&self) -> shaman_identity::Fingerprint {
+        self.identity().fingerprint()
     }
 
     /// Adds a scripted Relay at `address` and logs in there.
@@ -140,19 +140,17 @@ async fn next_asked(socket: &mut RelaySocket) -> Option<Asked> {
     })
 }
 
-/// A key a Server could hold.
-fn some_key() -> Vec<u8> {
-    rcgen::KeyPair::generate()
-        .expect("make a key")
-        .subject_public_key_info()
+/// A key fingerprint a Server could hold.
+fn some_key() -> shaman_identity::Fingerprint {
+    crate::support::serving_connection::fresh_identity().fingerprint()
 }
 
 fn logins(logins: Vec<ListedLogin>, cut_short: bool) -> RelayMessage {
     RelayMessage::Logins { logins, cut_short }
 }
 
-fn fingerprint(key: &[u8]) -> String {
-    shaman_relay_protocol::fingerprint(key)
+fn fingerprint(key: &shaman_identity::Fingerprint) -> String {
+    key.to_hex()
 }
 
 fn named(machines: &[RelayMachine]) -> Vec<(&str, bool)> {
@@ -528,16 +526,12 @@ async fn a_lying_relay_can_only_mislabel_a_machine() {
     let paired_key = workstation.key();
     let own_key = laptop.key();
     let not_the_machines = some_key();
-    let script = (
-        paired_key.clone(),
-        own_key.clone(),
-        not_the_machines.clone(),
-    );
+    let script = (paired_key, own_key, not_the_machines);
     let lying = listing_relay(move |mut socket| {
-        let (paired_key, own_key, not_the_machines) = script.clone();
+        let (paired_key, own_key, not_the_machines) = script;
         async move {
-            let login = |key: Vec<u8>, hostname: &str, waiting| ListedLogin {
-                key: Bytes(key),
+            let login = |fingerprint: Fingerprint, hostname: &str, waiting| ListedLogin {
+                fingerprint,
                 hostname: hostname.to_owned(),
                 waiting,
             };
@@ -546,15 +540,13 @@ async fn a_lying_relay_can_only_mislabel_a_machine() {
                 &logins(
                     vec![
                         // A key that is not the machine's, under its name.
-                        login(not_the_machines.clone(), "the-workstation", true),
+                        login(not_the_machines, "the-workstation", true),
                         // The very same key again, saying otherwise.
                         login(not_the_machines, "again", false),
                         // The Remote's key, called something else entirely.
                         login(paired_key, "\u{1b}]0;evil\u{7}evil", false),
                         // This Server, listed back to itself.
                         login(own_key, "you", true),
-                        // What no Server could hold.
-                        login(b"not a key".to_vec(), "malformed", true),
                     ],
                     true,
                 ),
@@ -599,9 +591,11 @@ async fn a_lying_relay_can_only_mislabel_a_machine() {
 async fn an_absurd_list_is_bounded_by_what_one_message_holds() {
     let many = listing_relay(|mut socket| async move {
         let key = some_key();
-        let logins = (0..950u16)
-            .map(|number| ListedLogin {
-                key: Bytes(if number < 50 { key.clone() } else { vec![1; 8] }),
+        // Fit inside MAX_MESSAGE_LEN (64 KiB) with 64-hex PQ fingerprints while
+        // still repeating the same fingerprint hundreds of times.
+        let logins = (0..500u16)
+            .map(|_| ListedLogin {
+                fingerprint: key,
                 hostname: String::new(),
                 waiting: false,
             })
@@ -645,14 +639,12 @@ async fn an_absurd_list_is_bounded_by_what_one_message_holds() {
 #[tokio::test]
 async fn an_answer_filling_one_message_exactly_is_read_whole() {
     let key = some_key();
-    let listed_key = key.clone();
     let filling = listing_relay(move |mut socket| {
-        let key = listed_key.clone();
         async move {
             let answer = |padding: usize| {
                 format!(
-                    r#"{{"type":"logins","logins":[{{"key":{},"hostname":"box","waiting":true}}],"later":"{}"}}"#,
-                    serde_json::to_string(&Bytes(key.clone())).unwrap(),
+                    r#"{{"type":"logins","logins":[{{"fingerprint":"{}","hostname":"box","waiting":true}}],"later":"{}"}}"#,
+                    key.to_hex(),
                     "x".repeat(padding)
                 )
             };
@@ -680,22 +672,22 @@ async fn an_answer_filling_one_message_exactly_is_read_whole() {
 #[tokio::test]
 async fn a_hostname_carrying_terminal_escapes_is_drawn_safely() {
     let (one, two) = (some_key(), some_key());
-    let script = (one.clone(), two.clone());
+    let script = (one, two);
     let lying = listing_relay(move |mut socket| {
-        let (one, two) = script.clone();
+        let (one, two) = script;
         async move {
             tell(
                 &mut socket,
                 &logins(
                     vec![
                         ListedLogin {
-                            key: Bytes(one),
+                            fingerprint: one,
                             hostname: "\u{1b}]0;title\u{7}\u{1b}[31mwork\u{202e}\u{200b}\u{0}station\u{1b}[0m"
                                 .to_owned(),
                             waiting: true,
                         },
                         ListedLogin {
-                            key: Bytes(two),
+                            fingerprint: two,
                             hostname: "\u{1b}[31m\u{202e}\u{200b}".to_owned(),
                             waiting: false,
                         },

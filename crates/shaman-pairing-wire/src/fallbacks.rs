@@ -66,7 +66,7 @@ pub(crate) fn readers() -> Vec<Reader> {
         SkillCatalogStatus, SkillPromptDelivery, SoftwareFallbackTier, SourceControlAvailability,
         SourceControlCapability, SubagentReportOutcome, SubagentStretch, SubagentTreeChange,
         TranscriptItem, TurnStatus, UnreachableReason, UsageMetricsKey, WatchKind,
-        WatchOutcomeStatus, Way, WorkEnding, WorkingTreeChange, WorkspaceUnavailability,
+        WatchOutcomeStatus, WorkEnding, WorkingTreeChange, WorkspaceUnavailability,
         WorktreeOutcome,
     };
     readers![
@@ -186,7 +186,6 @@ pub(crate) fn readers() -> Vec<Reader> {
         UsageMetricsKey,
         WatchKind,
         WatchOutcomeStatus,
-        Way,
         WorkEnding,
         WorkingTreeChange,
         WorkspaceUnavailability,

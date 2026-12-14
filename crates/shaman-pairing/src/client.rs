@@ -19,7 +19,7 @@ use std::{
     task::{Context as TaskContext, Poll},
 };
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use bytes::Bytes;
 use futures_util::{
     FutureExt as _,
@@ -35,19 +35,8 @@ use hyper_util::{
     },
     rt::{TokioExecutor, TokioIo, TokioTimer},
 };
-use rcgen::{CertificateParams, DistinguishedName as CertificateDistinguishedName, DnType};
-use rustls::{
-    ClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore, SignatureScheme,
-    client::{
-        WebPkiServerVerifier,
-        danger::{
-            HandshakeSignatureValid as ServerHandshakeSignatureValid, ServerCertVerified,
-            ServerCertVerifier,
-        },
-    },
-    pki_types::{CertificateDer, ServerName, UnixTime},
-};
-use subtle::ConstantTimeEq;
+use rustls::pki_types::ServerName;
+use shaman_identity::{CanonicalIdentity, Fingerprint, SignContext};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::watch,
@@ -58,8 +47,14 @@ use super::{
     BoxError, ByteStream, CONNECTION_WINDOW, EnrollmentRequest, EnrollmentResponse, GivenRelays,
     GivenUpUnlessKept, IdentityMaterial, Keepalive, Liveness, MULTIPLEXED, OFFERED_RELAYS_PATH,
     PairingFailure, Preface, RelayRefusal, SERVING_IDENTITY_NAME, STREAM_WINDOW, STREAMS_AT_ONCE,
-    Wanted, WslTransport, crypto_provider, internal_pairing_failure, no_longer_wanted,
-    public_key_from_certificate, relay_refusal, small_answer,
+    Wanted, WslTransport, internal_pairing_failure,
+    invite_v2::InviteToken,
+    no_longer_wanted,
+    pq::{
+        AuthenticatedServerConnection, PeerAuthFailure, PqPinnedServerVerifier, pq_client_config,
+        pq_tls_connect_with_context,
+    },
+    relay_refusal, small_answer,
 };
 use crate::{
     canonical_relay,
@@ -130,74 +125,6 @@ impl DirectProxies {
 /// A held client a Serving Server is asked through.
 pub type StrongClient = Arc<PairingHttpClient>;
 
-pub struct PinnedServerKey {
-    pub expected: Vec<u8>,
-    pub rejected: Arc<AtomicU64>,
-}
-
-impl std::fmt::Debug for PinnedServerKey {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("PinnedServerKey")
-    }
-}
-
-impl ServerCertVerifier for PinnedServerKey {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> std::result::Result<ServerCertVerified, TlsError> {
-        let actual = public_key_from_certificate(end_entity)?;
-        if bool::from(actual.as_slice().ct_eq(&self.expected)) {
-            Ok(ServerCertVerified::assertion())
-        } else {
-            self.rejected.fetch_add(1, Ordering::AcqRel);
-            Err(TlsError::InvalidCertificate(
-                rustls::CertificateError::UnknownIssuer,
-            ))
-        }
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> std::result::Result<ServerHandshakeSignatureValid, TlsError> {
-        server_signature_verifier(cert)?.verify_tls12_signature(message, cert, dss)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> std::result::Result<ServerHandshakeSignatureValid, TlsError> {
-        server_signature_verifier(cert)?.verify_tls13_signature(message, cert, dss)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        crypto_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
-pub fn server_signature_verifier(
-    certificate: &CertificateDer<'_>,
-) -> std::result::Result<Arc<WebPkiServerVerifier>, TlsError> {
-    let mut roots = RootCertStore::empty();
-    roots
-        .add(certificate.clone().into_owned())
-        .map_err(|error| TlsError::General(error.to_string()))?;
-    WebPkiServerVerifier::builder_with_provider(Arc::new(roots), crypto_provider())
-        .build()
-        .map_err(|error| TlsError::General(error.to_string()))
-}
-
 /// Obtains a connection to the Serving Server `way` reaches, as `dialer`
 /// dials it: the byte stream the Pairing's pinned-key TLS, and everything
 /// asked over it, run over. A direct way is dialled at its address, through
@@ -254,11 +181,7 @@ pub async fn open_connection(
                 .await
         }
         Way::Relay(relay) => match dialer.relays.get() {
-            Some(relays) => {
-                relays
-                    .join(relay.clone(), dialer.server.to_vec(), wanted)
-                    .await
-            }
+            Some(relays) => relays.join(relay.clone(), dialer.server, wanted).await,
             None => Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "this server reaches no relay",
@@ -298,21 +221,21 @@ pub fn direct_dialer() -> HttpConnector {
     dialer
 }
 
-/// Asks the Serving Server whose identity key is `server_key` for
-/// `enrollment` by `ways`, dialled as `dialer` dials them and as every new
-/// dial is ([`PairingHttpClient::carrier`]), until one answers, stating
-/// `protocol` as everything a Peer asks does. Where none does, a way that
-/// presented another key is said first, and then the first Relay way refused
-/// for a reason the user can act on.
+/// Asks the Serving Server whose full 32-byte identity pin is `server_pin` for
+/// `enrollment` by `ways`, carrying `enrollment_token` exclusively in the
+/// freshly authenticated client RFC 9925 unsigned leaf CommonName (never in the
+/// HTTP body). Returns the enrollment response together with the verified
+/// serving [`CanonicalIdentity`] learned from successful authentication.
 pub async fn dial_enrollment(
     ways: &[Way],
-    server_key: &[u8],
+    server_pin: Fingerprint,
+    enrollment_token: &InviteToken,
     identity: &IdentityMaterial,
     dialer: WayDialer,
     protocol: crate::PairingProtocol,
     enrollment: &EnrollmentRequest,
-) -> std::result::Result<EnrollmentResponse, PairingFailure> {
-    let client = paired_http_client(server_key, identity, Some(&enrollment.token), dialer)
+) -> std::result::Result<(EnrollmentResponse, Option<CanonicalIdentity>), PairingFailure> {
+    let client = paired_http_client(server_pin, identity, Some(enrollment_token), dialer)
         .map_err(internal_pairing_failure)?;
     let enrollment = serde_json::to_vec(enrollment).expect("an enrollment request always encodes");
     let asking = || {
@@ -338,8 +261,15 @@ pub async fn dial_enrollment(
     })
     .await;
     match enrolled {
-        Ok((_, enrolled)) => Ok(enrolled),
+        Ok((_, enrolled)) => Ok((enrolled, client.verifier.verified_identity())),
         Err(NoAnswer::Refused(failure)) => Err(failure),
+        Err(NoAnswer::Unreached {
+            unsupported_identity: true,
+            ..
+        }) => Err(PairingFailure::new(
+            SessionErrorCode::PairingAuthenticationFailed,
+            "Update Shaman on this machine to recognise this identity.",
+        )),
         Err(NoAnswer::Unreached {
             other_key: true, ..
         }) => Err(PairingFailure::new(
@@ -359,24 +289,27 @@ pub async fn dial_enrollment(
 
 /// The pinned-key client a Serving Server is asked through. Over each way it
 /// is asked by, it keeps one connection — dialled to a direct way, or joined
-/// at a Relay way's Relay — runs the pinned-key TLS over it, and has it carry
-/// everything asked by that way together, as HTTP/2. Which way carries each
-/// request is chosen as [`PairingHttpClient::carrier`] says.
+/// at a Relay way's Relay — runs the pinned-key PQ mTLS 1.3 over it, and has
+/// it carry everything asked by that way together, as HTTP/2. Which way carries
+/// each request is chosen as [`PairingHttpClient::carrier`] says.
 pub struct PairingHttpClient {
-    /// The pinned-key TLS run over each way's connection, asking the Serving
-    /// Server to carry everything asked by that way together.
+    /// The pinned-key PQ mTLS 1.3 connector run over each way's connection,
+    /// asking the Serving Server to carry everything asked by that way together.
     pub tls: TlsConnector,
+    /// The PQ pinned server verifier tracking wrong-pin rejections, unsupported
+    /// identity failures, and the verified serving [`CanonicalIdentity`].
+    pub verifier: Arc<PqPinnedServerVerifier>,
     pub dialer: WayDialer,
     /// The connection each way asked by so far is asked over.
     pub over_ways: StdMutex<HashMap<Way, Arc<SharedConnection>>>,
-    /// Single in-flight way-race dial coalesced across concurrent callers for
-    /// this remote, preserving the direct/WSL head start racing relay ways.
-    pub in_flight_dial: Arc<StdMutex<Option<InFlightRemoteDial>>>,
+    /// In-flight way-race dials coalesced across concurrent callers sharing the
+    /// same ways snapshot for this remote, preserving the direct/WSL head start
+    /// racing relay ways without aborting concurrent single-way probes.
+    pub in_flight_dial: Arc<StdMutex<Vec<InFlightRemoteDial>>>,
     /// Monotonic identifier for remote-wide coalesced dials.
     pub remote_dials_started: AtomicU64,
     /// How many concurrent callers coalesced onto an in-flight remote dial.
     pub remote_dials_coalesced: AtomicU64,
-    pub server_key_rejections: Arc<AtomicU64>,
     /// Lets go, as the client goes, of every connection still being made for
     /// it, so none is made, and no join asked at a Relay, once nothing is
     /// asked of the Serving Server. What makes a connection listens for it
@@ -416,7 +349,7 @@ pub struct InFlightRemoteDial {
 }
 
 struct WaitingOnRemoteDial {
-    in_flight: Arc<StdMutex<Option<InFlightRemoteDial>>>,
+    in_flight: Arc<StdMutex<Vec<InFlightRemoteDial>>>,
     id: u64,
     waiting: Option<Arc<watch::Sender<()>>>,
 }
@@ -428,11 +361,11 @@ impl Drop for WaitingOnRemoteDial {
             .in_flight
             .lock()
             .expect("in-flight remote dial lock is not poisoned");
-        if current
-            .as_ref()
-            .is_some_and(|flight| flight.id == self.id && flight.waiting.strong_count() == 0)
-            && let Some(flight) = current.take()
+        if let Some(pos) = current
+            .iter()
+            .position(|flight| flight.id == self.id && flight.waiting.strong_count() == 0)
         {
+            let flight = current.remove(pos);
             flight.abort.abort();
         }
     }
@@ -462,10 +395,11 @@ impl PairingHttpClient {
         })
     }
 
-    /// Whether this client was made for the Pairing of `server_key` made
-    /// `generation`th: it pins that key, and was made for that very Pairing.
-    pub fn pins(&self, server_key: &[u8], generation: u64) -> bool {
-        *self.dialer.server == *server_key && self.generation == generation
+    /// Whether this client was made for the Pairing of `server_pin` made
+    /// `generation`th: it pins that full fingerprint, and was made for that
+    /// very Pairing.
+    pub fn pins(&self, server_pin: Fingerprint, generation: u64) -> bool {
+        self.dialer.server == server_pin && self.generation == generation
     }
 }
 
@@ -581,17 +515,26 @@ impl PairingHttpClient {
             .in_flight_dial
             .lock()
             .expect("in-flight remote dial lock is not poisoned");
-        if let Some(flight) = current.as_ref()
-            && flight.ways == ways
-            && let Some(waiting) = flight.waiting.upgrade()
-        {
+        current.retain(|flight| {
+            if flight.waiting.strong_count() == 0 {
+                flight.abort.abort();
+                false
+            } else {
+                true
+            }
+        });
+        if let Some((id, outcome, waiting)) = current.iter().find_map(|flight| {
+            (flight.ways == ways)
+                .then(|| {
+                    flight
+                        .waiting
+                        .upgrade()
+                        .map(|w| (flight.id, flight.outcome.clone(), w))
+                })
+                .flatten()
+        }) {
             self.remote_dials_coalesced.fetch_add(1, Ordering::AcqRel);
-            return (flight.id, flight.outcome.clone(), waiting);
-        }
-        // Cleanly abort any prior in-flight dial for a different ways snapshot
-        // so it is never stranded when `ways` changes mid-dial.
-        if let Some(prev) = current.take() {
-            prev.abort.abort();
+            return (id, outcome, waiting);
         }
         let id = self.remote_dials_started.fetch_add(1, Ordering::AcqRel) + 1;
         let direct_conns: Vec<(Way, Arc<SharedConnection>)> = direct
@@ -648,9 +591,7 @@ impl PairingHttpClient {
                 let mut slot = in_flight
                     .lock()
                     .expect("in-flight remote dial lock is not poisoned");
-                if slot.as_ref().is_some_and(|flight| flight.id == id) {
-                    *slot = None;
-                }
+                slot.retain(|flight| flight.id != id);
             }
             RemoteDialOutcome {
                 winner,
@@ -668,7 +609,7 @@ impl PairingHttpClient {
         }
         .boxed()
         .shared();
-        *current = Some(InFlightRemoteDial {
+        current.push(InFlightRemoteDial {
             id,
             ways: ways.to_vec(),
             outcome: outcome.clone(),
@@ -678,14 +619,14 @@ impl PairingHttpClient {
         (id, outcome, waiting)
     }
 
-    /// Abandons any currently in-flight coalesced remote dial (e.g. during an
+    /// Abandons any currently in-flight coalesced remote dials (e.g. during an
     /// explicit foreground/network check).
     pub fn abandon_in_flight_dial(&self) {
         let mut current = self
             .in_flight_dial
             .lock()
             .expect("in-flight remote dial lock is not poisoned");
-        if let Some(flight) = current.take() {
+        for flight in current.drain(..) {
             flight.abort.abort();
         }
     }
@@ -758,11 +699,12 @@ impl PairingHttpClient {
     }
 
     /// What connects to the Serving Server by `way`, running the pinned-key
-    /// TLS over each connection, for as long as anything is asked of it.
+    /// PQ mTLS 1.3 over each connection, for as long as anything is asked of it.
     pub fn connector(&self, way: &Way) -> WayConnector {
         WayConnector {
             way: way.clone(),
             tls: self.tls.clone(),
+            verifier: self.verifier.clone(),
             dialer: self.dialer.clone(),
             interest: self.interest.subscribe(),
         }
@@ -1228,19 +1170,20 @@ pub async fn make_connection(
 }
 
 /// How a connection to a Serving Server is made by one way: obtained from
-/// the way, with the pinned-key TLS run over it.
+/// the way, with the pinned-key PQ mTLS 1.3 run over it.
 #[derive(Clone)]
 pub struct WayConnector {
     pub way: Way,
     pub tls: TlsConnector,
+    pub verifier: Arc<PqPinnedServerVerifier>,
     pub dialer: WayDialer,
     /// Ends once nothing wants the connection any longer.
     pub interest: watch::Receiver<()>,
 }
 
 impl WayConnector {
-    /// A connection to the Serving Server by the way, the pinned-key TLS
-    /// done over it, made only for as long as it is wanted.
+    /// A connection to the Serving Server by the way, the fresh pinned-key PQ
+    /// mTLS 1.3 handshake done over it, made only for as long as it is wanted.
     pub async fn connect(&self) -> std::io::Result<PairedConnection> {
         let mut interest = self.interest.clone();
         let connecting = async {
@@ -1248,9 +1191,10 @@ impl WayConnector {
                 open_connection(&self.way, &self.dialer, Wanted(self.interest.clone())).await?;
             let server = ServerName::try_from(SERVING_IDENTITY_NAME)
                 .expect("the Serving identity's name is a TLS server name");
+            let sign_ctx = SignContext::local().with_budget(self.dialer.handshake_timeout);
             let paired = tokio::time::timeout(
                 self.dialer.handshake_timeout,
-                self.tls.connect(server, connection),
+                pq_tls_connect_with_context(&self.tls, server, connection, sign_ctx),
             )
             .await
             .map_err(|_| {
@@ -1259,6 +1203,11 @@ impl WayConnector {
                     "the Pairing's TLS handshake did not finish in time",
                 )
             })??;
+            let _auth = AuthenticatedServerConnection::from_client_connection(
+                paired.get_ref().1,
+                &self.dialer.server,
+            )
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::PermissionDenied, err))?;
             Ok(PairedConnection(paired))
         };
         // Letting go is heard first, so a connection whose interest has gone
@@ -1273,14 +1222,14 @@ impl WayConnector {
 
 /// What dials a Serving Server's ways: a direct way through the proxy named
 /// for its address, where one is, and a Relay way through this Server's
-/// Relays, to the Serving Server whose identity key is `server`.
+/// Relays, to the Serving Server whose full 32-byte identity pin is `server`.
 #[derive(Clone)]
 pub struct WayDialer {
     pub proxies: DirectProxies,
     pub relays: GivenRelays,
     /// Host-only Hyper-V / vsock transport used for `Way::Wsl` connections.
     pub wsl: Arc<dyn WslTransport>,
-    pub server: Arc<[u8]>,
+    pub server: Fingerprint,
     /// How long the Pairing's TLS handshake over a connection a way gave may
     /// take before the way is given up, so a Serving Server — or a Relay
     /// carrying a join — that never finishes it holds nothing up.
@@ -1411,9 +1360,11 @@ impl Asked {
 pub enum NoAnswer {
     /// It answered with a refusal.
     Refused(PairingFailure),
-    /// No way reached it: whether one presented a key other than its pinned
-    /// key, and the first Relay way refused for a reason its user can act on.
+    /// No way reached it: whether one presented an unsupported identity kind,
+    /// whether one presented a key other than its pinned key, and the first
+    /// Relay way refused for a reason its user can act on.
     Unreached {
+        unsupported_identity: bool,
         other_key: bool,
         refused: Option<RelayRefusal>,
     },
@@ -1435,7 +1386,7 @@ where
     F: FnMut(std::result::Result<Answer, Unanswered>) -> Fut,
     Fut: Future<Output = WayAttempt<T>>,
 {
-    let rejected_before = client.server_key_rejections.load(Ordering::Acquire);
+    let rejected_before = client.verifier.wrong_pin_rejections();
     let mut asked = Asked::default();
     while let Some((way, carrier)) = client.carrier(ways, &mut asked).await {
         let answer = carrier.send(asking()).await;
@@ -1448,60 +1399,55 @@ where
             WayAttempt::Rejected(failure) => return Err(NoAnswer::Refused(failure)),
         }
     }
+    let unsupported_identity = matches!(
+        client.verifier.last_failure(),
+        Some(PeerAuthFailure::Unsupported(_))
+    );
     Err(NoAnswer::Unreached {
-        other_key: client.server_key_rejections.load(Ordering::Acquire) != rejected_before,
+        unsupported_identity,
+        other_key: client.verifier.wrong_pin_rejections() != rejected_before,
         refused: asked.refused,
     })
 }
 
 pub fn paired_http_client(
-    server_key: &[u8],
+    server_pin: Fingerprint,
     identity: &IdentityMaterial,
-    enrollment_token: Option<&str>,
+    enrollment_token: Option<&InviteToken>,
     dialer: WayDialer,
 ) -> Result<PairingHttpClient> {
-    let certificate = match enrollment_token {
-        Some(token) => enrollment_certificate(identity, token)?,
-        None => identity.certificate.clone(),
-    };
     Ok(PairingHttpClient::asking_over(
-        PinnedTls::new(server_key, identity, certificate)?,
+        PinnedTls::new(server_pin, identity, enrollment_token)?,
         dialer,
     ))
 }
 
-/// The pinned-key TLS a Serving Server is asked through, presenting one
-/// certificate, which is minted once however many connections are made over
-/// it. Each connection's handshake signs anew: a Serving Server resumes no
-/// TLS session (ADR-0108).
+/// The pinned-key PQ mTLS 1.3 configuration a Serving Server is asked through,
+/// presenting an RFC 9925 unsigned leaf. Each connection's handshake signs
+/// anew: no TLS resumption or tickets are permitted (ADR-0108, ADR-0115).
 #[derive(Clone)]
 pub struct PinnedTls {
     pub tls: TlsConnector,
-    /// How many times a Serving Server dialled over it presented a key other
-    /// than the one pinned.
-    pub server_key_rejections: Arc<AtomicU64>,
-    /// The certificate it presents.
-    pub certificate: Vec<u8>,
+    pub verifier: Arc<PqPinnedServerVerifier>,
 }
 
 impl PinnedTls {
-    /// The TLS pinning `server_key`, proving `identity` by `certificate`.
+    /// The PQ mTLS 1.3 configuration pinning `server_pin`, proving `identity`,
+    /// carrying `enrollment_token` in the unsigned client leaf CN when enrolling.
     pub fn new(
-        server_key: &[u8],
+        server_pin: Fingerprint,
         identity: &IdentityMaterial,
-        certificate: Vec<u8>,
+        enrollment_token: Option<&InviteToken>,
     ) -> Result<Self> {
-        let server_key_rejections = Arc::new(AtomicU64::new(0));
-        let tls = pinned_tls_config(
-            server_key,
-            identity,
-            certificate.clone(),
-            server_key_rejections.clone(),
+        let pq = pq_client_config(
+            server_pin,
+            &identity.signer,
+            enrollment_token,
+            vec![MULTIPLEXED.to_vec()],
         )?;
         Ok(Self {
-            tls: TlsConnector::from(Arc::new(tls)),
-            server_key_rejections,
-            certificate,
+            tls: TlsConnector::from(pq.config),
+            verifier: pq.verifier,
         })
     }
 }
@@ -1511,12 +1457,12 @@ impl PairingHttpClient {
     pub fn asking_over(tls: PinnedTls, dialer: WayDialer) -> Self {
         Self {
             tls: tls.tls,
+            verifier: tls.verifier,
             dialer,
             over_ways: StdMutex::default(),
             in_flight_dial: Arc::default(),
             remote_dials_started: AtomicU64::default(),
             remote_dials_coalesced: AtomicU64::default(),
-            server_key_rejections: tls.server_key_rejections,
             interest: watch::Sender::new(()),
             direct_retry: Arc::default(),
             following: watch::Sender::new(Following::Unfollowed),
@@ -1524,45 +1470,6 @@ impl PairingHttpClient {
             generation: 0,
         }
     }
-}
-
-fn pinned_tls_config(
-    server_key: &[u8],
-    identity: &IdentityMaterial,
-    certificate: Vec<u8>,
-    server_key_rejections: Arc<AtomicU64>,
-) -> Result<ClientConfig> {
-    let mut tls = ClientConfig::builder_with_provider(crypto_provider())
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .context("choose Pairing TLS protocol versions")?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(PinnedServerKey {
-            expected: server_key.to_vec(),
-            rejected: server_key_rejections,
-        }))
-        .with_client_cert_resolver(
-            identity
-                .signer
-                .tls_client_identity(certificate)
-                .context("configure Pairing client identity")?,
-        );
-    // The Serving Server is known by its pinned key, not by a name, so none
-    // is said in the clear to whatever carries the connection.
-    tls.enable_sni = false;
-    tls.alpn_protocols = vec![MULTIPLEXED.to_vec()];
-    Ok(tls)
-}
-
-pub fn enrollment_certificate(identity: &IdentityMaterial, token: &str) -> Result<Vec<u8>> {
-    let mut params = CertificateParams::new(Vec::new()).context("describe enrollment identity")?;
-    params.distinguished_name = CertificateDistinguishedName::new();
-    params
-        .distinguished_name
-        .push(DnType::CommonName, format!("shaman-invite-{token}"));
-    identity
-        .signer
-        .self_signed(params)
-        .context("mint enrollment identity certificate")
 }
 
 pub async fn decode_pairing_response(response: Answer) -> PairingFailure {
@@ -1581,7 +1488,6 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     use http_body_util::BodyExt;
-    use rustls::ServerConfig;
     use tokio::net::TcpListener;
     use tokio_rustls::TlsAcceptor;
 
@@ -1607,7 +1513,7 @@ mod tests {
             true
         }
 
-        fn join(&self, _relay: String, _server: Vec<u8>, _wanted: Wanted) -> RelayJoin {
+        fn join(&self, _relay: String, _server: Fingerprint, _wanted: Wanted) -> RelayJoin {
             self.asked.fetch_add(1, Ordering::AcqRel);
             let (near, far) = tokio::io::duplex(64 * 1024);
             self.far_ends.lock().unwrap().push(far);
@@ -1629,7 +1535,7 @@ mod tests {
             proxies: DirectProxies::given("", ""),
             relays: given,
             wsl: Arc::new(crate::UnsupportedWslTransport),
-            server: identity.public_key().into(),
+            server: identity.fingerprint(),
             handshake_timeout: tokio::time::Duration::from_secs(60),
             direct_head_start: tokio::time::Duration::from_millis(250),
             direct_retry_interval: tokio::time::Duration::from_secs(5),
@@ -1638,12 +1544,13 @@ mod tests {
                 timeout: tokio::time::Duration::from_secs(30),
             },
         };
-        let client = paired_http_client(identity.public_key(), &identity, None, dialer).unwrap();
+        let client = paired_http_client(identity.fingerprint(), &identity, None, dialer).unwrap();
         let interest = client.interest.subscribe();
         let way = Way::Relay("https://relay.invalid".to_owned());
         let connector = WayConnector {
             way,
             tls: client.tls.clone(),
+            verifier: client.verifier.clone(),
             dialer: client.dialer.clone(),
             interest,
         };
@@ -1669,21 +1576,30 @@ mod tests {
         );
     }
 
-    /// What accepts the pinned-key TLS a stand-in Serving Server holding
-    /// `identity` runs, agreeing HTTP/2 with whoever asks for it.
+    #[derive(Debug)]
+    struct AllowAnyClient;
+
+    impl crate::pq::ClientEligibility for AllowAnyClient {
+        fn is_eligible(
+            &self,
+            _identity: &CanonicalIdentity,
+            _enrollment_token: Option<&InviteToken>,
+        ) -> bool {
+            true
+        }
+    }
+
+    /// What accepts the pinned-key PQ mTLS 1.3 a stand-in Serving Server
+    /// holding `identity` runs, agreeing HTTP/2 with whoever asks for it.
     fn standing_in(identity: &IdentityMaterial) -> TlsAcceptor {
-        let mut tls = ServerConfig::builder_with_provider(crypto_provider())
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(
-                identity
-                    .signer
-                    .tls_identity(identity.certificate.clone())
-                    .unwrap(),
-            )));
-        tls.alpn_protocols = vec![MULTIPLEXED.to_vec()];
-        TlsAcceptor::from(Arc::new(tls))
+        let pq = crate::pq::pq_server_config(
+            &identity.signer,
+            Arc::new(AllowAnyClient),
+            vec![MULTIPLEXED.to_vec()],
+            true,
+        )
+        .unwrap();
+        TlsAcceptor::from(pq.config)
     }
 
     /// Relays that join this Server, each time, to a stand-in Serving Server
@@ -1704,7 +1620,7 @@ mod tests {
             true
         }
 
-        fn join(&self, _relay: String, _server: Vec<u8>, _wanted: Wanted) -> RelayJoin {
+        fn join(&self, _relay: String, _server: Fingerprint, _wanted: Wanted) -> RelayJoin {
             let (near, far) = tokio::io::duplex(64 * 1024);
             let (tls, hangs_up) = (self.tls.clone(), self.hangs_up);
             tokio::spawn(async move {
@@ -1730,7 +1646,7 @@ mod tests {
             proxies: DirectProxies::given("", ""),
             relays: given,
             wsl: Arc::new(crate::UnsupportedWslTransport),
-            server: identity.public_key().into(),
+            server: identity.fingerprint(),
             handshake_timeout,
             direct_head_start: tokio::time::Duration::from_millis(250),
             direct_retry_interval: tokio::time::Duration::from_secs(5),
@@ -1752,7 +1668,7 @@ mod tests {
             hangs_up: false,
         });
         let dialer = dialling(&identity, relays, tokio::time::Duration::from_millis(100));
-        let client = paired_http_client(identity.public_key(), &identity, None, dialer).unwrap();
+        let client = paired_http_client(identity.fingerprint(), &identity, None, dialer).unwrap();
         let connector = client.connector(&Way::Relay("https://relay.invalid".to_owned()));
 
         let joined = tokio::time::timeout(
@@ -1781,7 +1697,7 @@ mod tests {
             hangs_up: true,
         });
         let dialer = dialling(&identity, relays, tokio::time::Duration::from_secs(3600));
-        let client = paired_http_client(identity.public_key(), &identity, None, dialer).unwrap();
+        let client = paired_http_client(identity.fingerprint(), &identity, None, dialer).unwrap();
         let connector = client.connector(&Way::Relay("https://relay.invalid".to_owned()));
 
         let joined = tokio::time::timeout(
@@ -1923,7 +1839,7 @@ mod tests {
             true
         }
 
-        fn join(&self, _relay: String, _server: Vec<u8>, _wanted: Wanted) -> RelayJoin {
+        fn join(&self, _relay: String, _server: Fingerprint, _wanted: Wanted) -> RelayJoin {
             let (near, far) = tokio::io::duplex(64 * 1024);
             let (tls, far) = (
                 self.tls.clone(),
@@ -1969,7 +1885,7 @@ mod tests {
         });
         let mut dialer = dialling(&identity, relays, tokio::time::Duration::from_secs(5));
         dialer.keepalive = TEST_KEEPALIVE;
-        let client = paired_http_client(identity.public_key(), &identity, None, dialer).unwrap();
+        let client = paired_http_client(identity.fingerprint(), &identity, None, dialer).unwrap();
         let connector = client.connector(&Way::Relay("https://relay.invalid".to_owned()));
         let Carrier { mut sender, .. } = make_connection(connector)
             .await
@@ -2009,7 +1925,7 @@ mod tests {
             true
         }
 
-        fn join(&self, _relay: String, _server: Vec<u8>, _wanted: Wanted) -> RelayJoin {
+        fn join(&self, _relay: String, _server: Fingerprint, _wanted: Wanted) -> RelayJoin {
             self.joined.fetch_add(1, Ordering::AcqRel);
             let (near, far) = tokio::io::duplex(64 * 1024);
             let (tls, far) = (
@@ -2057,7 +1973,7 @@ mod tests {
             interval: tokio::time::Duration::from_secs(60),
             timeout: tokio::time::Duration::from_secs(60),
         };
-        let client = paired_http_client(identity.public_key(), &identity, None, dialer).unwrap();
+        let client = paired_http_client(identity.fingerprint(), &identity, None, dialer).unwrap();
         let way = Way::Relay("https://relay.invalid".to_owned());
         let health = || {
             Request::get("/health")
@@ -2184,13 +2100,13 @@ mod tests {
             proxies: DirectProxies::given("", ""),
             relays: GivenRelays::default(),
             wsl: Arc::new(crate::UnsupportedWslTransport),
-            server: identity.public_key().into(),
+            server: identity.fingerprint(),
             handshake_timeout: tokio::time::Duration::from_secs(5),
             direct_head_start: tokio::time::Duration::from_millis(250),
             direct_retry_interval: tokio::time::Duration::from_secs(5),
             keepalive: TEST_KEEPALIVE,
         };
-        Arc::new(paired_http_client(identity.public_key(), identity, None, dialer).unwrap())
+        Arc::new(paired_http_client(identity.fingerprint(), identity, None, dialer).unwrap())
     }
 
     /// Judges an answer as answered where it says it succeeded, reading it
@@ -2462,7 +2378,7 @@ mod tests {
                 ),
                 relays: GivenRelays::default(),
                 wsl: Arc::new(crate::UnsupportedWslTransport),
-                server: Arc::from(Vec::new()),
+                server: Fingerprint::from_bytes([0u8; 32]),
                 handshake_timeout: tokio::time::Duration::from_secs(10),
                 direct_head_start: tokio::time::Duration::from_millis(250),
                 direct_retry_interval: tokio::time::Duration::from_secs(5),
@@ -2514,7 +2430,7 @@ mod tests {
                 true
             }
 
-            fn join(&self, _: String, _: Vec<u8>, _: Wanted) -> crate::RelayJoin {
+            fn join(&self, _: String, _: Fingerprint, _: Wanted) -> crate::RelayJoin {
                 unreachable!("nothing is dialled")
             }
         }
@@ -2523,7 +2439,7 @@ mod tests {
             proxies: DirectProxies::given("", ""),
             relays: GivenRelays::default(),
             wsl: Arc::new(crate::UnsupportedWslTransport),
-            server: IdentityMaterial::fresh().public_key().into(),
+            server: IdentityMaterial::fresh().fingerprint(),
             handshake_timeout: tokio::time::Duration::from_secs(5),
             direct_head_start: tokio::time::Duration::from_millis(250),
             direct_retry_interval: tokio::time::Duration::from_secs(5),
@@ -2553,7 +2469,7 @@ mod tests {
             proxies: DirectProxies::given("", ""),
             relays: GivenRelays::default(),
             wsl: Arc::new(crate::UnsupportedWslTransport),
-            server: identity.public_key().into(),
+            server: identity.fingerprint(),
             handshake_timeout: tokio::time::Duration::from_secs(5),
             direct_head_start: tokio::time::Duration::from_millis(250),
             direct_retry_interval: tokio::time::Duration::from_secs(5),
@@ -2598,14 +2514,14 @@ mod tests {
             proxies: DirectProxies::given("", ""),
             relays: given,
             wsl: bus.windows_transport(),
-            server: identity.public_key().into(),
+            server: identity.fingerprint(),
             handshake_timeout: tokio::time::Duration::from_secs(5),
             // Large head start ensures the Relay is never asked if WSL answers promptly.
             direct_head_start: tokio::time::Duration::from_secs(5),
             direct_retry_interval: tokio::time::Duration::from_secs(5),
             keepalive: TEST_KEEPALIVE,
         };
-        let client = paired_http_client(identity.public_key(), &identity, None, dialer).unwrap();
+        let client = paired_http_client(identity.fingerprint(), &identity, None, dialer).unwrap();
         let ways = [
             Way::Relay("https://relay.invalid".to_owned()),
             Way::Wsl { port: wsl_port },
@@ -2673,14 +2589,14 @@ mod tests {
             proxies: DirectProxies::given("", ""),
             relays: given,
             wsl: bus.windows_transport(),
-            server: identity.public_key().into(),
+            server: identity.fingerprint(),
             handshake_timeout: tokio::time::Duration::from_secs(5),
             direct_head_start: tokio::time::Duration::from_secs(5),
             direct_retry_interval: tokio::time::Duration::from_secs(5),
             keepalive: TEST_KEEPALIVE,
         };
         let client =
-            Arc::new(paired_http_client(identity.public_key(), &identity, None, dialer).unwrap());
+            Arc::new(paired_http_client(identity.fingerprint(), &identity, None, dialer).unwrap());
         let ways = vec![
             Way::Wsl { port: wsl_port },
             Way::Relay("https://relay.invalid".to_owned()),

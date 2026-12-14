@@ -231,8 +231,9 @@ async fn carry(
                 let carried = &mut noted[index];
                 if let Some(key) = message.get("key").and_then(serde_json::Value::as_str)
                     && let Ok(key) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(key)
+                    && let Ok(identity) = shaman_identity::CanonicalIdentity::from_bytes(&key)
                 {
-                    carried.fingerprint = Some(shaman_pairing::fingerprint(&key));
+                    carried.fingerprint = Some(identity.fingerprint().to_hex());
                 }
                 if let Some(kind) = message.get("type").and_then(serde_json::Value::as_str) {
                     carried.asked.push(kind.to_owned());

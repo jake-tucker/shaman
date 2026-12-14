@@ -24,7 +24,7 @@ use std::{
 };
 
 use shaman_client::SessionCommandTimings;
-use shaman_pairing::{GivenIdentity, IdentityMaterial, PairingProtocol, Redeemer, RedeemerTimings};
+use shaman_pairing::{IdentityMaterial, PairingProtocol, Redeemer, RedeemerTimings};
 use shaman_protocol::AgentSelection;
 use tokio::{
     runtime::Runtime,
@@ -41,7 +41,6 @@ mod conversation;
 mod device;
 mod drafts;
 mod frame;
-mod identity;
 mod intervention;
 mod listing;
 mod models;
@@ -71,7 +70,6 @@ pub use drafts::{Draft, GivenBack};
 pub use frame::{
     Bar, BarKind, CeilingBanner, Composer, QueuedPrompt, Review, ReviewOpens, SessionFrame,
 };
-pub use identity::{KeySigner, SignError};
 pub use intervention::{
     AnswerField, ChoiceCard, DecisionKind, DecisionOffer, GivenAnswer, Intervention,
     PendingApproval, PendingQuestion, PendingQuestionnaire,
@@ -88,12 +86,14 @@ pub use models::{
 pub use notices::Notice;
 pub use pairing::{InviteReading, OfferedWay, PairingOutcome, ReadInvite, ScanWords, TryInstead};
 pub use picker::{WorkspacePicker, WorkspaceRow, WorkspaceSection};
+use pq_identity::{BlobStoreLegacyDeleter, LazyPhoneIdentity};
 pub use pq_identity::{
     LoadedPhoneIdentity, PHONE_IDENTITY_FILE, PHONE_LINGERING_AUTHORITY_WARNING, PhoneBlobStore,
     PhoneCreatedKey, PhoneCustodyError, PhoneEnclaveBridge, PhoneEnclaveError, PhoneEnclaveKey,
     PhoneIdentityCustody, PhoneIdentityRecord, PhoneKeyAlgorithm, PhoneRecoverySummary,
     PhoneStoreError, PreparedPhoneReplacement, UNKNOWN_PHONE_IDENTITY_MESSAGE,
 };
+use pq_migration::{PhoneLegacyMigration, PhoneMigrationOutcome};
 use relays::Relays;
 pub use relays::{DeviceLogin, LoginOffer, RelayRow, RelayRowState};
 use remotes::Remotes;
@@ -193,7 +193,7 @@ pub(crate) struct Inner {
     /// The Agents Sessions were most recently begun with on each Remote, by
     /// its name, as that file holds them, for every Landing to read.
     agents: watch::Sender<BTreeMap<String, Vec<AgentSelection>>>,
-    identity: IdentityMaterial,
+    identity: Arc<LazyPhoneIdentity>,
     device: watch::Sender<ThisDevice>,
     /// Redeems Invites and holds the Remotes they form, in `remotes.json`.
     redeemer: Redeemer,
@@ -230,13 +230,34 @@ pub(crate) struct Inner {
 #[uniffi::export]
 impl ThinClient {
     /// The core kept in `directory`, made where it is absent, proving this
-    /// phone by the key `signer` signs with. What the directory holds of
-    /// another key is discarded first, the name alone staying, and the phone
-    /// is told it must pair again; a key that will not sign discards nothing
-    /// and opens nothing.
+    /// phone by its post-quantum Secure Enclave identity managed through
+    /// `enclave` and `store`.
+    ///
+    /// Automatically retires pre-break legacy P-256 state before any new
+    /// identity use (keeping the device name, clearing legacy remote state and
+    /// drafts, and deleting `legacy_keychain_account` best-effort), defers
+    /// creating a brand-new Secure Enclave identity until first use, and
+    /// refuses damaged saved identities without discarding existing records.
     #[uniffi::constructor]
-    pub fn open(directory: String, signer: Arc<dyn KeySigner>) -> Result<Arc<Self>, OpenError> {
-        Self::open_with(directory, signer, CoreTimings::default())
+    pub fn open(
+        directory: String,
+        enclave: Arc<dyn PhoneEnclaveBridge>,
+        store: Arc<dyn PhoneBlobStore>,
+        legacy_keychain_account: Option<String>,
+    ) -> Result<Arc<Self>, OpenError> {
+        Self::open_with(
+            directory,
+            enclave,
+            store,
+            legacy_keychain_account,
+            CoreTimings::default(),
+        )
+    }
+
+    /// The custody coordinator for this phone's post-quantum identity, usable
+    /// for guarded explicit recovery.
+    pub fn identity_custody(&self) -> Arc<PhoneIdentityCustody> {
+        self.inner.identity.custody().clone()
     }
 
     /// A window of the app, a Client of its own over this core: its Outlook
@@ -512,12 +533,6 @@ impl ThinClient {
         pairing::PROMPT.to_owned()
     }
 
-    /// What the screen where pairing begins says once CLI `--qr` is removed at
-    /// cutover (#1146, ADR-0118).
-    pub fn pairing_prompt_v2(&self) -> String {
-        pairing::PROMPT_V2.to_owned()
-    }
-
     /// What the scanner's screen and the offer to scan say, of which the app
     /// shows whichever the camera calls for.
     pub fn scan_words(&self) -> ScanWords {
@@ -536,23 +551,25 @@ impl ThinClient {
     pub fn read_invite(&self, invite: String) -> InviteReading {
         pairing::read(&self.inner, &invite)
     }
-
-    /// Reads a version 2 `invite` for the confirmation screen, dialling
-    /// nothing, preserving older-machine vs update-app vs malformed guidance
-    /// (ADR-0118, staged for cutover #1146).
-    pub fn read_invite_v2(&self, invite: String) -> InviteReading {
-        pairing::read_invite_v2(&self.inner, &invite)
-    }
 }
 
 impl ThinClient {
     /// [`Self::open`], waiting on what it waits as `timings` say.
     pub fn open_with(
         directory: String,
-        signer: Arc<dyn KeySigner>,
+        enclave: Arc<dyn PhoneEnclaveBridge>,
+        store: Arc<dyn PhoneBlobStore>,
+        legacy_keychain_account: Option<String>,
         timings: CoreTimings,
     ) -> Result<Arc<Self>, OpenError> {
-        Self::open_speaking(directory, signer, timings, PairingProtocol::CURRENT)
+        Self::open_speaking(
+            directory,
+            enclave,
+            store,
+            legacy_keychain_account,
+            timings,
+            PairingProtocol::CURRENT,
+        )
     }
 
     /// [`Self::open_with`], speaking `protocol` to every Server: stating its
@@ -560,13 +577,59 @@ impl ThinClient {
     /// test can stand the phone at any release.
     pub fn open_speaking(
         directory: String,
-        signer: Arc<dyn KeySigner>,
+        enclave: Arc<dyn PhoneEnclaveBridge>,
+        store: Arc<dyn PhoneBlobStore>,
+        legacy_keychain_account: Option<String>,
         timings: CoreTimings,
         protocol: PairingProtocol,
     ) -> Result<Arc<Self>, OpenError> {
-        let signer = identity::taken_up(signer).map_err(OpenError::unusable_key)?;
-        let records = Records::open(PathBuf::from(directory)).map_err(OpenError::from)?;
-        let identity::Reconciled { record, identity } = identity::reconcile(&records, signer)?;
+        let dir = PathBuf::from(&directory);
+        let migration = PhoneLegacyMigration::new(
+            dir.clone(),
+            legacy_keychain_account,
+            Arc::new(BlobStoreLegacyDeleter(store.clone())),
+        )
+        .run()
+        .map_err(|err| OpenError::Failed {
+            message: err.to_string(),
+        })?;
+        match migration {
+            PhoneMigrationOutcome::NoActionNeeded
+            | PhoneMigrationOutcome::AlreadyCurrent { .. }
+            | PhoneMigrationOutcome::Retired(_) => {}
+            PhoneMigrationOutcome::RefusedUnknownFuture { detail } => {
+                return Err(OpenError::Failed { message: detail });
+            }
+            PhoneMigrationOutcome::RefusedDamaged { detail } => {
+                // Distinguish unreadable `thin-client.json` from a damaged
+                // identity record so corrupt records report Failed while a
+                // damaged identity offers guarded recovery without discarding
+                // existing pairings or drafts.
+                let records = Records::open(dir.clone()).map_err(OpenError::from)?;
+                records.read().map_err(OpenError::from)?;
+                return Err(OpenError::KeyRefused { message: detail });
+            }
+        }
+
+        let records = Records::open(dir).map_err(OpenError::from)?;
+        let record = records.read().map_err(OpenError::from)?;
+        let custody = PhoneIdentityCustody::new(directory, enclave, store);
+        let initial = if records.directory().join(PHONE_IDENTITY_FILE).exists() {
+            match custody.load_existing() {
+                Ok(loaded) => Some(loaded),
+                Err(PhoneCustodyError::PermanentLoss { message }) => {
+                    return Err(OpenError::KeyRefused { message });
+                }
+                Err(err) => {
+                    return Err(OpenError::Failed {
+                        message: err.to_string(),
+                    });
+                }
+            }
+        } else {
+            None
+        };
+        let identity = Arc::new(LazyPhoneIdentity::new(custody, initial));
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("shaman-core")
@@ -576,7 +639,7 @@ impl ThinClient {
         let redeemer = Redeemer::new(
             records.directory(),
             protocol,
-            Arc::new(GivenIdentity(identity.clone())),
+            identity.clone(),
             timings.redeemer,
         )
         .map_err(OpenError::from)?
@@ -584,7 +647,7 @@ impl ThinClient {
         let (device, _) = watch::channel(ThisDevice::of(&record, records.directory(), protocol));
         let relays = Relays::open(
             records.directory(),
-            Arc::new(GivenIdentity(identity.clone())),
+            identity.clone(),
             device.subscribe(),
             timings.relays,
             runtime.handle(),
@@ -640,6 +703,31 @@ impl ThinClient {
             ended_unclaimed: Mutex::default(),
             timings,
         });
+        {
+            let weak = Arc::downgrade(&inner);
+            let handle = runtime.handle().clone();
+            inner.identity.set_on_loaded(Arc::new(move || {
+                let Some(inner) = weak.upgrade() else {
+                    return;
+                };
+                if let Ok(record) = inner.record.try_lock() {
+                    inner.device.send_replace(ThisDevice::of(
+                        &record,
+                        inner.records.directory(),
+                        inner.redeemer.protocol(),
+                    ));
+                } else {
+                    handle.spawn(async move {
+                        let record = inner.record.lock().await;
+                        inner.device.send_replace(ThisDevice::of(
+                            &record,
+                            inner.records.directory(),
+                            inner.redeemer.protocol(),
+                        ));
+                    });
+                }
+            }));
+        }
         for name in inner.remotes.names() {
             let inner = inner.clone();
             runtime.spawn(async move { inner.remotes.ask_ways(&name).await });
@@ -704,10 +792,13 @@ impl ThinClient {
         }))
     }
 
-    /// What proves this phone to the Servers it pairs with: what signs with
-    /// its key, and the certificate of the key the core keeps.
-    pub fn identity(&self) -> &IdentityMaterial {
-        &self.inner.identity
+    /// What proves this phone to the Servers it pairs with, creating the
+    /// Secure Enclave identity on first use if absent.
+    pub fn identity(&self) -> Result<IdentityMaterial, PhoneCustodyError> {
+        self.inner
+            .identity
+            .ensure_loaded()
+            .map(|loaded| IdentityMaterial::new(loaded.signer().clone()))
     }
 
     /// How an open Session waits between attempts to read it.
@@ -1397,32 +1488,6 @@ pub enum OpenError {
     KeyRefused { message: String },
 }
 
-impl OpenError {
-    /// The key the app handed in is not one this phone can be proved by.
-    fn unusable_key(error: anyhow::Error) -> Self {
-        Self::KeyRefused {
-            message: format!("This phone's identity key could not be used: {error:#}"),
-        }
-    }
-
-    /// The key would not sign, in the words of whatever holds it.
-    fn unsigned(error: &anyhow::Error) -> Self {
-        Self::KeyRefused {
-            message: format!(
-                "This phone's identity key would not sign: {}",
-                error.root_cause()
-            ),
-        }
-    }
-
-    /// The records could not be kept as they are to be.
-    fn unkept(error: anyhow::Error) -> Self {
-        Self::Failed {
-            message: format!("This phone's records could not be kept: {error:#}"),
-        }
-    }
-}
-
 impl From<anyhow::Error> for OpenError {
     fn from(error: anyhow::Error) -> Self {
         Self::Failed {
@@ -1488,16 +1553,16 @@ impl std::error::Error for ActError {}
 #[cfg(test)]
 mod tests {
     use std::{
-        sync::{
-            atomic::{AtomicU64, Ordering},
-            mpsc,
-        },
+        sync::{atomic::Ordering, mpsc},
         time::Duration,
     };
 
-    use shaman_pairing::signer::{Signer, testing::CallbackSigner};
+    use base64::Engine as _;
+    use shaman_client_model::identity_copy::NO_IDENTITY_CREATED_YET;
+    use shaman_identity::Fingerprint;
 
     use super::*;
+    use crate::pq_identity::test_enclave::{MemoryPhoneBlobStore, SoftwarePhoneEnclave};
 
     /// Every line of the core's source whose literal runs spaces together
     /// within its words, between the line's first and last quote: where a
@@ -1564,50 +1629,35 @@ mod tests {
     /// How long a test waits for the listener to hear something it must.
     const HEARD_WITHIN: Duration = Duration::from_secs(5);
 
-    /// A key held apart from the core, as the app holds a phone's, which
-    /// counts what it signs.
-    struct TestKey(CallbackSigner);
+    /// A phone Secure Enclave + Keychain test double pair.
+    struct TestPhoneHardware {
+        enclave: Arc<SoftwarePhoneEnclave>,
+        store: Arc<MemoryPhoneBlobStore>,
+    }
 
-    impl TestKey {
-        fn new() -> Arc<Self> {
-            Arc::new(Self(CallbackSigner::elsewhere()))
-        }
-
-        /// A key that will not sign, as a chip that refuses its blob.
-        fn refusing() -> Arc<Self> {
-            let public_key = CallbackSigner::elsewhere().public_key();
-            Arc::new(Self(CallbackSigner::new(public_key, |_| {
-                Err(anyhow::anyhow!("the chip will not take the key"))
-            })))
-        }
-
-        fn signed(&self) -> Arc<AtomicU64> {
-            self.0.signed()
-        }
-
-        fn fingerprint(&self) -> String {
-            shaman_pairing::fingerprint(&self.0.public_key())
+    impl TestPhoneHardware {
+        fn new() -> Self {
+            Self {
+                enclave: Arc::new(SoftwarePhoneEnclave::default()),
+                store: Arc::new(MemoryPhoneBlobStore::default()),
+            }
         }
     }
 
-    impl KeySigner for TestKey {
-        fn public_key(&self) -> Vec<u8> {
-            self.0.public_key()
-        }
-
-        fn sign(&self, message: Vec<u8>) -> Result<Vec<u8>, SignError> {
-            self.0.sign(&message).map_err(|refused| SignError::Refused {
-                message: format!("{refused:#}"),
-            })
-        }
+    fn open(
+        directory: &std::path::Path,
+        hw: &TestPhoneHardware,
+    ) -> Result<Arc<ThinClient>, OpenError> {
+        ThinClient::open(
+            directory.to_string_lossy().into_owned(),
+            hw.enclave.clone(),
+            hw.store.clone(),
+            None,
+        )
     }
 
-    fn open(directory: &std::path::Path, key: &Arc<TestKey>) -> Result<Arc<ThinClient>, OpenError> {
-        ThinClient::open(directory.to_string_lossy().into_owned(), key.clone())
-    }
-
-    fn opened(directory: &std::path::Path, key: &Arc<TestKey>) -> Arc<ThinClient> {
-        open(directory, key).expect("open the core")
+    fn opened(directory: &std::path::Path, hw: &TestPhoneHardware) -> Arc<ThinClient> {
+        open(directory, hw).expect("open the core")
     }
 
     /// Runs an act to its end from outside the core's runtime, as Swift does.
@@ -1633,8 +1683,8 @@ mod tests {
     }
 
     /// What "This device" shows at once over the core kept in `directory`.
-    fn shown(directory: &std::path::Path, key: &Arc<TestKey>) -> ThisDevice {
-        let core = opened(directory, key);
+    fn shown(directory: &std::path::Path, hw: &TestPhoneHardware) -> ThisDevice {
+        let core = opened(directory, hw);
         let (_subscription, heard) = listening(&core);
         heard.recv_timeout(HEARD_WITHIN).expect("heard at once")
     }
@@ -1649,8 +1699,7 @@ mod tests {
         names
     }
 
-    /// Records of the key the core was last opened with: a Remote, a
-    /// Relay entry and drafts, in a directory of their own.
+    /// Records of a paired phone: a Remote, a Relay entry and drafts.
     fn keep_records(directory: &std::path::Path) {
         std::fs::write(
             directory.join(shaman_pairing::REMOTES_FILE),
@@ -1672,220 +1721,175 @@ mod tests {
     }
 
     #[test]
-    fn a_new_phone_is_first_offered_as_iphone_with_its_key_and_the_protocol_it_speaks() {
+    fn a_new_phone_defers_identity_creation_until_first_use() {
         let directory = tempfile::tempdir().unwrap();
-        let key = TestKey::new();
-        let device = shown(&directory.path().join("core"), &key);
-        assert_eq!(device.name, "iPhone");
-        assert_eq!(device.fingerprint, key.fingerprint());
-        assert_eq!(device.pair_again, None);
-        assert_eq!(device.protocol_version, shaman_protocol::PROTOCOL_VERSION);
-        assert!(
-            device.name_note.contains("paired from now on"),
-            "{}",
-            device.name_note
-        );
-    }
-
-    #[test]
-    fn the_fingerprint_shown_is_the_one_a_serving_server_knows_this_phone_by() {
-        let directory = tempfile::tempdir().unwrap();
-        let key = TestKey::new();
-        let core = opened(directory.path(), &key);
+        let hw = TestPhoneHardware::new();
+        let core_dir = directory.path().join("core");
+        let core = opened(&core_dir, &hw);
         let (_subscription, heard) = listening(&core);
-        let device = heard.recv_timeout(HEARD_WITHIN).unwrap();
-
-        // A Serving Server knows a Peer by the key of the certificate it
-        // presents, and shows the fingerprint of that key whole.
-        let presented = shaman_pairing::public_key_from_certificate(
-            &core.identity().certificate.clone().into(),
-        )
-        .expect("a certificate of a key");
-        assert_eq!(device.fingerprint, shaman_pairing::fingerprint(&presented));
-        assert_eq!(presented, key.public_key(), "the certificate is of the key");
-        assert_eq!(device.fingerprint.len(), 64, "{}", device.fingerprint);
-    }
-
-    #[test]
-    fn the_core_signs_through_the_signer_once_and_keeps_what_it_signed() {
-        let directory = tempfile::tempdir().unwrap();
-        let key = TestKey::new();
-        let signed = key.signed();
-
-        let core = opened(directory.path(), &key);
-        assert_eq!(signed.load(Ordering::Acquire), 1, "the certificate");
-        act(core.rename_device("Pocket".to_owned())).expect("renamed");
-        drop(core);
-
-        let reopened = shown(directory.path(), &key);
-        assert_eq!(reopened.name, "Pocket");
-        assert_eq!(reopened.fingerprint, key.fingerprint());
-        assert_eq!(
-            signed.load(Ordering::Acquire),
-            1,
-            "a later start, and a rename, sign nothing"
+        let initial = heard.recv_timeout(HEARD_WITHIN).expect("heard at once");
+        assert_eq!(initial.name, "iPhone");
+        assert_eq!(initial.identity_state, LocalPhoneIdentityState::Absent);
+        assert_eq!(initial.identity_status, NO_IDENTITY_CREATED_YET);
+        assert_eq!(initial.fingerprint, "");
+        assert_eq!(initial.pair_again, None);
+        assert_eq!(initial.protocol_version, shaman_protocol::PROTOCOL_VERSION);
+        assert_eq!(hw.enclave.create_calls.load(Ordering::SeqCst), 0);
+        assert!(
+            initial.name_note.contains("paired from now on"),
+            "{}",
+            initial.name_note
         );
+
+        // First use creates the Secure Enclave ML-DSA-87 identity and updates ThisDevice.
+        let identity = core.identity().expect("create on first use");
+        let after = heard
+            .recv_timeout(HEARD_WITHIN)
+            .expect("ThisDevice updates on first use");
+        assert_eq!(after.identity_state, LocalPhoneIdentityState::Present);
+        assert_eq!(after.identity_status, "In the Secure Enclave (ML-DSA-87)");
+        assert_eq!(after.fingerprint, identity.fingerprint().to_hex());
+        assert_eq!(after.fingerprint.len(), 64);
+        assert_eq!(hw.enclave.create_calls.load(Ordering::SeqCst), 1);
+
+        // Reopening reuses the saved identity without creating a new key.
+        drop(core);
+        let reopened = shown(&core_dir, &hw);
+        assert_eq!(reopened.fingerprint, after.fingerprint);
+        assert_eq!(reopened.identity_state, LocalPhoneIdentityState::Present);
+        assert_eq!(hw.enclave.create_calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
-    fn records_without_their_key_are_discarded_drafts_included_and_the_name_stays() {
+    fn legacy_p256_phone_state_migrates_automatically_keeping_name_and_deferring_creation() {
         let directory = tempfile::tempdir().unwrap();
-        let (lost, new) = (TestKey::new(), TestKey::new());
-        let core = opened(directory.path(), &lost);
-        act(core.rename_device("Pocket".to_owned())).expect("renamed");
-        drop(core);
+        let hw = TestPhoneHardware::new();
+        hw.store
+            .insert_raw("legacy-p256-account", b"legacy-p256-blob".to_vec());
+        let legacy_device = serde_json::json!({
+            "name": "Pocket",
+            "key": {
+                "fingerprint": Fingerprint::from_bytes([0x42; 32]).to_hex(),
+                "certificate": base64::engine::general_purpose::STANDARD.encode(b"fake-legacy-cert")
+            },
+            "pair_again": false,
+            "turned": ["desk"],
+            "workspaces": {},
+            "agents": {}
+        });
+        std::fs::write(
+            directory.path().join(device::RECORD_FILE),
+            serde_json::to_vec(&legacy_device).unwrap(),
+        )
+        .unwrap();
         keep_records(directory.path());
 
-        let device = shown(directory.path(), &new);
-        assert_eq!(device.name, "Pocket", "the name stays");
-        assert_eq!(device.fingerprint, new.fingerprint());
-        let said = device.pair_again.expect("says this phone must pair again");
-        assert!(said.contains("Pair with each of them again"), "{said}");
+        let core = ThinClient::open(
+            directory.path().to_string_lossy().into_owned(),
+            hw.enclave.clone(),
+            hw.store.clone(),
+            Some("legacy-p256-account".to_owned()),
+        )
+        .expect("open migrates legacy state");
+        let (_subscription, heard) = listening(&core);
+        let device = heard.recv_timeout(HEARD_WITHIN).unwrap();
+        assert_eq!(device.name, "Pocket", "device name preserved");
+        assert_eq!(device.pair_again, None, "no migration notice on cutover");
+        assert_eq!(device.identity_state, LocalPhoneIdentityState::Absent);
+        assert_eq!(device.identity_status, NO_IDENTITY_CREATED_YET);
+        assert_eq!(hw.enclave.create_calls.load(Ordering::SeqCst), 0);
+        assert!(!hw.store.contains("legacy-p256-account"));
         assert_eq!(held(directory.path()), [device::RECORD_FILE]);
     }
 
     #[test]
-    fn that_this_phone_must_pair_again_is_said_until_dismissed_and_never_after() {
+    fn missing_or_refused_key_preserves_records_and_guarded_recovery_replaces_it() {
         let directory = tempfile::tempdir().unwrap();
-        let (lost, new) = (TestKey::new(), TestKey::new());
-        drop(opened(directory.path(), &lost));
+        let hw = TestPhoneHardware::new();
+        let core = opened(directory.path(), &hw);
+        let old_fp = core.identity().unwrap().fingerprint().to_hex();
+        act(core.rename_device("Pocket".to_owned())).expect("renamed");
+        drop(core);
         keep_records(directory.path());
-        assert!(shown(directory.path(), &new).pair_again.is_some());
-        assert!(
-            shown(directory.path(), &new).pair_again.is_some(),
-            "said again on a later start until it is dismissed"
+
+        // Simulate permanent key loss (missing from Keychain).
+        let fresh_hw = TestPhoneHardware::new();
+        let Err(OpenError::KeyRefused { message }) = open(directory.path(), &fresh_hw) else {
+            panic!("missing Keychain blob beside phone-identity.json must fail as KeyRefused");
+        };
+        assert!(message.contains("missing from the Keychain"), "{message}");
+        // Existing remotes and drafts are preserved untouched until explicit recovery!
+        assert!(directory.path().join(shaman_pairing::REMOTES_FILE).exists());
+        assert!(directory.path().join("drafts.json").exists());
+
+        // Guarded recovery prepares, verifies, clears remote state keeping name, and commits.
+        let custody = PhoneIdentityCustody::new(
+            directory.path().to_string_lossy().into_owned(),
+            fresh_hw.enclave.clone(),
+            fresh_hw.store.clone(),
+        );
+        let prepared = custody.prepare_replacement().expect("prepare replacement");
+        let summary = custody
+            .commit_replacement_with_summary(prepared)
+            .expect("commit replacement");
+        assert_eq!(summary.preserved_device_name, "Pocket");
+        assert!(summary.had_relationships);
+        assert_ne!(summary.loaded.fingerprint(), old_fp);
+
+        // Reopening shows preserved name, new fingerprint, pair_again notice, and no old files.
+        let core = opened(directory.path(), &fresh_hw);
+        let (_subscription, heard) = listening(&core);
+        let device = heard.recv_timeout(HEARD_WITHIN).unwrap();
+        assert_eq!(device.name, "Pocket");
+        assert_eq!(device.fingerprint, summary.loaded.fingerprint());
+        let said = device.pair_again.expect("says this phone must pair again");
+        assert!(said.contains("Pair with each of them again"), "{said}");
+        assert!(device.lingering_authority_warning.is_some());
+        assert_eq!(
+            held(directory.path()),
+            [PHONE_IDENTITY_FILE, device::RECORD_FILE]
         );
 
-        let core = opened(directory.path(), &new);
-        let (_subscription, heard) = listening(&core);
-        assert!(
-            heard
-                .recv_timeout(HEARD_WITHIN)
-                .unwrap()
-                .pair_again
-                .is_some()
-        );
+        // Dismissing pair_again persists across restarts.
         act(core.dismiss_pair_again()).expect("dismissed");
         assert_eq!(heard.recv_timeout(HEARD_WITHIN).unwrap().pair_again, None);
         drop(core);
-
-        assert_eq!(shown(directory.path(), &new).pair_again, None);
+        assert_eq!(shown(directory.path(), &fresh_hw).pair_again, None);
     }
 
     #[test]
-    fn records_of_another_key_that_held_no_server_are_discarded_without_a_word() {
+    fn guarded_recovery_without_prior_remotes_sets_no_pair_again_notice() {
         let directory = tempfile::tempdir().unwrap();
-        drop(opened(directory.path(), &TestKey::new()));
+        let hw = TestPhoneHardware::new();
+        let core = opened(directory.path(), &hw);
+        let _ = core.identity().unwrap();
+        drop(core);
         std::fs::write(directory.path().join(shaman_pairing::REMOTES_FILE), b"[]").unwrap();
         std::fs::write(directory.path().join("drafts.json"), b"{}").unwrap();
 
-        let device = shown(directory.path(), &TestKey::new());
-        assert_eq!(device.pair_again, None);
-        assert_eq!(held(directory.path()), [device::RECORD_FILE]);
-    }
-
-    #[test]
-    fn a_key_without_records_is_reused() {
-        let directory = tempfile::tempdir().unwrap();
-        let core = directory.path().join("core");
-        let key = TestKey::new();
-        drop(opened(&core, &key));
-        // The app deleted and installed again: its directory went, and the
-        // Keychain kept the key.
-        std::fs::remove_dir_all(&core).unwrap();
-
-        let device = shown(&core, &key);
-        assert_eq!(device.fingerprint, key.fingerprint());
-        assert_eq!(device.pair_again, None, "nothing was lost to pair again");
-    }
-
-    #[test]
-    fn a_key_that_will_not_sign_is_refused_in_its_words_and_discards_nothing() {
-        let directory = tempfile::tempdir().unwrap();
-        drop(opened(directory.path(), &TestKey::new()));
-        keep_records(directory.path());
-        let before = std::fs::read(directory.path().join(device::RECORD_FILE)).unwrap();
-
-        let refused = open(directory.path(), &TestKey::refusing())
-            .err()
-            .expect("opened over a key that will not sign");
-        assert_eq!(
-            refused,
-            OpenError::KeyRefused {
-                message: "This phone's identity key would not sign: the chip will not take the key"
-                    .to_owned()
-            }
-        );
-        assert_eq!(
-            std::fs::read(directory.path().join(device::RECORD_FILE)).unwrap(),
-            before
-        );
-        assert!(directory.path().join(shaman_pairing::REMOTES_FILE).exists());
-        assert!(directory.path().join("drafts.json").exists());
-    }
-
-    #[test]
-    fn a_key_of_another_kind_is_refused() {
-        struct NotAKey;
-        impl KeySigner for NotAKey {
-            fn public_key(&self) -> Vec<u8> {
-                b"not a key".to_vec()
-            }
-            fn sign(&self, _: Vec<u8>) -> Result<Vec<u8>, SignError> {
-                unreachable!("nothing is signed")
-            }
-        }
-        let directory = tempfile::tempdir().unwrap();
-        let Err(OpenError::KeyRefused { message }) = ThinClient::open(
+        let fresh_hw = TestPhoneHardware::new();
+        let custody = PhoneIdentityCustody::new(
             directory.path().to_string_lossy().into_owned(),
-            Arc::new(NotAKey),
-        ) else {
-            panic!("opened over no key");
-        };
-        assert!(
-            message.starts_with("This phone's identity key could not be used: "),
-            "{message}"
+            fresh_hw.enclave.clone(),
+            fresh_hw.store.clone(),
         );
-        assert!(message.contains("P-256"), "{message}");
-    }
+        let prepared = custody.prepare_replacement().unwrap();
+        let summary = custody.commit_replacement_with_summary(prepared).unwrap();
+        assert!(!summary.had_relationships);
 
-    #[test]
-    fn a_kept_certificate_not_of_the_key_is_signed_again_and_kept_in_its_place() {
-        let directory = tempfile::tempdir().unwrap();
-        let key = TestKey::new();
-        let signed = key.signed();
-        drop(opened(directory.path(), &key));
-
-        // The certificate kept beside the key's fingerprint is another key's.
-        let elsewhere = tempfile::tempdir().unwrap();
-        let other = opened(elsewhere.path(), &TestKey::new());
-        let path = directory.path().join(device::RECORD_FILE);
-        let mut kept: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        kept["key"]["certificate"] = base64::Engine::encode(
-            &base64::engine::general_purpose::STANDARD,
-            &other.identity().certificate,
-        )
-        .into();
-        std::fs::write(&path, serde_json::to_vec(&kept).unwrap()).unwrap();
-
-        let core = opened(directory.path(), &key);
-        let presented = shaman_pairing::public_key_from_certificate(
-            &core.identity().certificate.clone().into(),
-        )
-        .unwrap();
-        assert_eq!(presented, key.public_key(), "the certificate is of the key");
-        assert_eq!(signed.load(Ordering::Acquire), 2, "signed again");
-        drop(core);
-        drop(opened(directory.path(), &key));
-        assert_eq!(signed.load(Ordering::Acquire), 2, "and kept");
+        let device = shown(directory.path(), &fresh_hw);
+        assert_eq!(device.pair_again, None);
+        assert_eq!(
+            held(directory.path()),
+            [PHONE_IDENTITY_FILE, device::RECORD_FILE]
+        );
     }
 
     #[test]
     fn a_rename_is_heard_and_kept_from_one_run_to_the_next() {
         let directory = tempfile::tempdir().unwrap();
-        let key = TestKey::new();
-        let core = opened(directory.path(), &key);
+        let hw = TestPhoneHardware::new();
+        let core = opened(directory.path(), &hw);
         let (_subscription, heard) = listening(&core);
         assert_eq!(heard.recv_timeout(HEARD_WITHIN).unwrap().name, "iPhone");
 
@@ -1897,14 +1901,14 @@ mod tests {
         );
         drop(core);
 
-        assert_eq!(shown(directory.path(), &key).name, "Pocket phone");
+        assert_eq!(shown(directory.path(), &hw).name, "Pocket phone");
     }
 
     #[test]
     fn a_name_the_serving_side_would_not_keep_is_refused_in_its_words_and_changes_nothing() {
         let directory = tempfile::tempdir().unwrap();
-        let key = TestKey::new();
-        let core = opened(directory.path(), &key);
+        let hw = TestPhoneHardware::new();
+        let core = opened(directory.path(), &hw);
         let (_subscription, heard) = listening(&core);
         heard.recv_timeout(HEARD_WITHIN).unwrap();
 
@@ -1923,13 +1927,14 @@ mod tests {
             "nothing changed to be heard"
         );
         drop(core);
-        assert_eq!(shown(directory.path(), &key).name, "iPhone");
+        assert_eq!(shown(directory.path(), &hw).name, "iPhone");
     }
 
     #[test]
     fn a_cancelled_listener_hears_no_more() {
         let directory = tempfile::tempdir().unwrap();
-        let core = opened(directory.path(), &TestKey::new());
+        let hw = TestPhoneHardware::new();
+        let core = opened(directory.path(), &hw);
         let (subscription, heard) = listening(&core);
         heard.recv_timeout(HEARD_WITHIN).unwrap();
         subscription.cancel();
@@ -1941,9 +1946,12 @@ mod tests {
     #[test]
     fn an_act_its_server_does_not_answer_fails_as_unreachable_within_its_bound() {
         let directory = tempfile::tempdir().unwrap();
+        let hw = TestPhoneHardware::new();
         let core = ThinClient::open_with(
             directory.path().to_string_lossy().into_owned(),
-            TestKey::new(),
+            hw.enclave,
+            hw.store,
+            None,
             CoreTimings {
                 act_bound: Duration::from_millis(20),
                 ..CoreTimings::default()
@@ -1965,12 +1973,14 @@ mod tests {
     /// change.
     fn writing_drafts_after(
         directory: &std::path::Path,
-        key: &Arc<TestKey>,
+        hw: &TestPhoneHardware,
         after: Duration,
     ) -> Arc<ThinClient> {
         ThinClient::open_with(
             directory.to_string_lossy().into_owned(),
-            key.clone(),
+            hw.enclave.clone(),
+            hw.store.clone(),
+            None,
             CoreTimings {
                 draft_written_after: after,
                 ..CoreTimings::default()
@@ -1993,8 +2003,8 @@ mod tests {
     #[test]
     fn a_draft_is_there_after_the_app_is_ended_a_moment_after_typing_stops() {
         let directory = tempfile::tempdir().unwrap();
-        let key = TestKey::new();
-        let core = writing_drafts_after(directory.path(), &key, Duration::from_millis(20));
+        let hw = TestPhoneHardware::new();
+        let core = writing_drafts_after(directory.path(), &hw, Duration::from_millis(20));
         core.clone()
             .window(None)
             .set_draft(landing(), "Tidy".to_owned(), 0);
@@ -2009,7 +2019,7 @@ mod tests {
         }
         ended(core);
 
-        let core = opened(directory.path(), &key);
+        let core = opened(directory.path(), &hw);
         assert_eq!(
             core.clone().window(None).draft(landing()),
             Draft {
@@ -2024,13 +2034,13 @@ mod tests {
     #[test]
     fn a_draft_is_written_as_the_app_leaves_the_front_and_not_before_typing_stops() {
         let directory = tempfile::tempdir().unwrap();
-        let key = TestKey::new();
-        let core = writing_drafts_after(directory.path(), &key, Duration::from_secs(3_600));
+        let hw = TestPhoneHardware::new();
+        let core = writing_drafts_after(directory.path(), &hw, Duration::from_secs(3_600));
         core.clone()
             .window(None)
             .set_draft(landing(), "still typing".to_owned(), 0);
         ended(core);
-        let core = writing_drafts_after(directory.path(), &key, Duration::from_secs(3_600));
+        let core = writing_drafts_after(directory.path(), &hw, Duration::from_secs(3_600));
         assert_eq!(
             core.clone().window(None).draft(landing()).text,
             "",
@@ -2043,7 +2053,7 @@ mod tests {
         core.left_front();
         ended(core);
         assert_eq!(
-            opened(directory.path(), &key)
+            opened(directory.path(), &hw)
                 .window(None)
                 .draft(landing())
                 .text,
@@ -2055,7 +2065,8 @@ mod tests {
     fn hold(core: &ThinClient, names: &[&str]) {
         let held = names
             .iter()
-            .map(|name| shaman_pairing::StoredRemote {
+            .enumerate()
+            .map(|(idx, name)| shaman_pairing::StoredRemote {
                 remote: shaman_protocol::Remote {
                     name: (*name).to_owned(),
                     fingerprint: format!("{name}-key"),
@@ -2066,7 +2077,7 @@ mod tests {
                     posture_ceiling: None,
                     identity: None,
                 },
-                public_key: name.as_bytes().to_vec(),
+                server_pin: Fingerprint::from_bytes([(idx as u8).wrapping_add(1); 32]),
                 answered: Vec::new(),
                 generation: 1,
                 offer: None,
@@ -2084,8 +2095,8 @@ mod tests {
     #[test]
     fn a_turn_shows_only_once_it_is_kept_whatever_else_shows_the_windows_again() {
         let directory = tempfile::tempdir().unwrap();
-        let key = TestKey::new();
-        let core = opened(directory.path(), &key);
+        let hw = TestPhoneHardware::new();
+        let core = opened(directory.path(), &hw);
         hold(&core, &["desk", "lab"]);
         let at = |remote: &str| Outlook::Remote {
             name: remote.to_owned(),
@@ -2127,7 +2138,8 @@ mod tests {
     #[test]
     fn a_turn_yet_to_be_kept_leaves_a_window_showing_no_remote_that_is_gone() {
         let directory = tempfile::tempdir().unwrap();
-        let core = opened(directory.path(), &TestKey::new());
+        let hw = TestPhoneHardware::new();
+        let core = opened(directory.path(), &hw);
         hold(&core, &["desk", "lab"]);
         let window = core.inner.remotes.window();
         let (_, _unkept) = core.inner.remotes.turn(&window, "lab", None);
@@ -2144,9 +2156,9 @@ mod tests {
     #[test]
     fn a_draft_written_for_a_remote_not_held_is_dropped_as_the_core_opens() {
         let directory = tempfile::tempdir().unwrap();
-        let key = TestKey::new();
+        let hw = TestPhoneHardware::new();
         let session = format!("desk-key/{}", shaman_protocol::SessionId::new());
-        drop(opened(directory.path(), &key));
+        drop(opened(directory.path(), &hw));
         let keep = |landing_for: serde_json::Value| {
             std::fs::write(
                 directory.path().join(drafts::DRAFTS_FILE),
@@ -2160,7 +2172,7 @@ mod tests {
         };
 
         keep(serde_json::json!({"text": "a new one", "remote": "desk-key"}));
-        let core = opened(directory.path(), &key);
+        let core = opened(directory.path(), &hw);
         assert_eq!(
             core.clone().window(None).draft(session.clone()),
             Draft::default()
@@ -2173,7 +2185,7 @@ mod tests {
         drop(core);
 
         keep(serde_json::json!({"text": "a new one"}));
-        let core = opened(directory.path(), &key);
+        let core = opened(directory.path(), &hw);
         assert_eq!(
             core.clone().window(None).draft(landing()).text,
             "a new one",
@@ -2182,24 +2194,34 @@ mod tests {
     }
 
     #[test]
-    fn a_draft_kept_under_a_lost_key_is_not_there_under_the_new_one() {
+    fn a_draft_kept_under_a_recovered_identity_is_cleared_on_recovery() {
         let directory = tempfile::tempdir().unwrap();
-        let (lost, new) = (TestKey::new(), TestKey::new());
-        let core = opened(directory.path(), &lost);
+        let hw = TestPhoneHardware::new();
+        let core = opened(directory.path(), &hw);
+        let _ = core.identity().unwrap();
         core.clone()
             .window(None)
             .set_draft(landing(), "half a thought".to_owned(), 0);
         core.left_front();
         drop(core);
         assert_eq!(
-            opened(directory.path(), &lost)
+            opened(directory.path(), &hw)
                 .window(None)
                 .draft(landing())
                 .text,
             "half a thought"
         );
 
-        let core = opened(directory.path(), &new);
+        let fresh_hw = TestPhoneHardware::new();
+        let custody = PhoneIdentityCustody::new(
+            directory.path().to_string_lossy().into_owned(),
+            fresh_hw.enclave.clone(),
+            fresh_hw.store.clone(),
+        );
+        let prepared = custody.prepare_replacement().unwrap();
+        custody.commit_replacement(prepared).unwrap();
+
+        let core = opened(directory.path(), &fresh_hw);
         assert_eq!(core.clone().window(None).draft(landing()), Draft::default());
         assert!(!directory.path().join(drafts::DRAFTS_FILE).exists());
     }
@@ -2209,7 +2231,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join(device::RECORD_FILE);
         std::fs::write(&path, b"{ not json").unwrap();
-        let Err(OpenError::Failed { message }) = open(directory.path(), &TestKey::new()) else {
+        let hw = TestPhoneHardware::new();
+        let Err(OpenError::Failed { message }) = open(directory.path(), &hw) else {
             panic!("opened over records it cannot read, or said the key was refused");
         };
         assert!(

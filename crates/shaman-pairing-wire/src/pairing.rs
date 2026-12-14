@@ -10,9 +10,9 @@
 
 use serde_json::Value;
 use shaman_pairing::{
-    EnrollmentRequest, EnrollmentResponse, InvitePayload, OFFERED_RELAYS_PATH, OfferAnswer,
-    OfferWord, OfferedRelays, PAIRING_FLOOR_HEADER, PAIRING_PROTOCOL_HEADER,
-    PAIRING_WITHDRAWAL_PATH, PairingHealth,
+    EnrollmentRequest, EnrollmentResponse, OFFERED_RELAYS_PATH, OfferAnswer, OfferWord,
+    OfferedRelays, PAIRING_FLOOR_HEADER, PAIRING_PROTOCOL_HEADER, PAIRING_WITHDRAWAL_PATH,
+    PairingHealth,
 };
 use shaman_protocol::{
     ACT_HEADER, ATTACHMENT_CONTENT_TYPES, AUTHOR_HEADER, ActId, AdmitPromptRequest, AgentSelection,
@@ -69,8 +69,7 @@ pub const SCHEMA_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/pairing-wire
 pub fn pairing_wire() -> Value {
     let mut wire = WireSchema::new(PROTOCOL_VERSION, PROTOCOL_FLOOR);
     headers(&mut wire);
-    wire.message::<InvitePayload>("invite")
-        .message::<SessionError>("refusal");
+    wire.message::<SessionError>("refusal");
     listener(&mut wire);
     workspaces(&mut wire);
     issues(&mut wire);

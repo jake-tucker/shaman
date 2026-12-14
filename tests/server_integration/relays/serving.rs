@@ -12,7 +12,6 @@ use std::{
 };
 
 use hyper::StatusCode;
-use rcgen::{KeyPair, PublicKeyData};
 use shaman::{
     managed_client::{ManagedClient, ManagedClientConfig, ManagedEvent},
     protocol::{
@@ -21,6 +20,8 @@ use shaman::{
     },
     server::ServerTimings,
 };
+use shaman_identity::{Fingerprint, IdentitySigner};
+use shaman_pairing::invite_v2::{InviteToken, parse_invite_v2};
 use shaman_relay_protocol::{Bytes, Refusal, RelayMessage, ServerMessage};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream},
@@ -32,7 +33,9 @@ use super::{TestRelay, TestServer, account, greet, heard, scripted_relay, tell};
 use crate::support::{
     PROGRESS_DEADLINE,
     relay_voice::{RelayVoice, carried},
-    serving_connection::{client_certificate, identity_in, pinned_tls},
+    serving_connection::{
+        connect_raw_tls, fresh_identity, identity_in, identity_seed_path_in, pinned_tls,
+    },
 };
 
 pub(super) use crate::support::serving_connection::{Multiplexed, paired_tls};
@@ -113,7 +116,7 @@ impl TestServer {
     }
 
     /// The identity key this Server pairs and proves itself by.
-    pub(super) fn identity(&self) -> KeyPair {
+    pub(super) fn identity(&self) -> IdentitySigner {
         identity_in(self.config.data_dir())
     }
 
@@ -186,7 +189,7 @@ impl ServingThrough {
             .voice()
             .joined(
                 &self.laptop.identity(),
-                &self.workstation.identity().subject_public_key_info(),
+                self.workstation.identity().fingerprint(),
             )
             .await
     }
@@ -201,18 +204,10 @@ impl ServingThrough {
 /// connection does.
 async fn direct_tls<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
-    key: &KeyPair,
-    server: &KeyPair,
+    key: &IdentitySigner,
+    server: &IdentitySigner,
 ) -> std::io::Result<tokio_rustls::client::TlsStream<S>> {
-    pinned_tls(
-        stream,
-        key,
-        client_certificate("paired-test-client"),
-        server.subject_public_key_info(),
-        &[&rustls::version::TLS13],
-        &[],
-    )
-    .await
+    pinned_tls(stream, key, None, server.fingerprint(), &[]).await
 }
 
 /// Asks the Serving Server at the far end of `stream` for its health over
@@ -305,11 +300,7 @@ async fn serving_through_a_relay_is_off_until_chosen_and_holding_a_login_opens_n
     );
     relay.route.wait_for_connections(2).await;
     assert_eq!(
-        relay
-            .voice()
-            .join(&key, &server.subject_public_key_info())
-            .await
-            .err(),
+        relay.voice().join(&key, server.fingerprint()).await.err(),
         Some(Refusal::NotWaiting),
         "a Serving Server holding a Login at a Relay does not wait there for that alone"
     );
@@ -329,10 +320,7 @@ async fn serving_through_a_relay_is_off_until_chosen_and_holding_a_login_opens_n
     );
     let mut stream = Multiplexed::over(
         paired_tls(
-            relay
-                .voice()
-                .joined(&key, &server.subject_public_key_info())
-                .await,
+            relay.voice().joined(&key, server.fingerprint()).await,
             &key,
             &server,
         )
@@ -346,24 +334,18 @@ async fn serving_through_a_relay_is_off_until_chosen_and_holding_a_login_opens_n
     workstation.serve_through(&relay, false).await;
     relay
         .voice()
-        .no_longer_waiting(&key, &server.subject_public_key_info())
+        .no_longer_waiting(&key, server.fingerprint())
         .await;
     workstation.serve_through(&relay, true).await;
-    relay
-        .voice()
-        .joined(&key, &server.subject_public_key_info())
-        .await;
+    relay.voice().joined(&key, server.fingerprint()).await;
 
     workstation.stop_serving().await;
     relay
         .voice()
-        .no_longer_waiting(&key, &server.subject_public_key_info())
+        .no_longer_waiting(&key, server.fingerprint())
         .await;
     workstation.serve().await;
-    relay
-        .voice()
-        .joined(&key, &server.subject_public_key_info())
-        .await;
+    relay.voice().joined(&key, server.fingerprint()).await;
 
     workstation.restart().await;
     workstation.serve().await;
@@ -373,10 +355,7 @@ async fn serving_through_a_relay_is_off_until_chosen_and_holding_a_login_opens_n
     );
     let mut stream = Multiplexed::over(
         paired_tls(
-            relay
-                .voice()
-                .joined(&key, &server.subject_public_key_info())
-                .await,
+            relay.voice().joined(&key, server.fingerprint()).await,
             &key,
             &server,
         )
@@ -421,7 +400,7 @@ async fn a_paired_key_completes_a_health_check_through_the_relay_and_an_unknown_
     let status = stream.health().await.expect("the connection is kept");
     assert_eq!(status, StatusCode::OK);
 
-    let stranger = KeyPair::generate().unwrap();
+    let stranger = fresh_identity();
     serving
         .relay
         .voice()
@@ -430,7 +409,7 @@ async fn a_paired_key_completes_a_health_check_through_the_relay_and_an_unknown_
     let carried = serving
         .relay
         .voice()
-        .joined(&stranger, &workstation.subject_public_key_info())
+        .joined(&stranger, workstation.fingerprint())
         .await;
     assert!(
         refused_in_handshake(paired_tls(carried, &stranger, &workstation).await).await,
@@ -446,10 +425,7 @@ async fn a_paired_key_completes_a_health_check_through_the_relay_and_an_unknown_
         serving
             .relay
             .voice()
-            .join(
-                &other_account.identity(),
-                &workstation.subject_public_key_info()
-            )
+            .join(&other_account.identity(), workstation.fingerprint())
             .await
             .err(),
         Some(Refusal::DifferentAccounts)
@@ -458,10 +434,7 @@ async fn a_paired_key_completes_a_health_check_through_the_relay_and_an_unknown_
         serving
             .relay
             .voice()
-            .join(
-                &laptop,
-                &KeyPair::generate().unwrap().subject_public_key_info()
-            )
+            .join(&laptop, fresh_identity().fingerprint())
             .await
             .err(),
         Some(Refusal::UnknownServer)
@@ -470,7 +443,7 @@ async fn a_paired_key_completes_a_health_check_through_the_relay_and_an_unknown_
         serving
             .relay
             .voice()
-            .join(&workstation, &laptop.subject_public_key_info())
+            .join(&workstation, laptop.fingerprint())
             .await
             .err(),
         Some(Refusal::NotWaiting),
@@ -486,15 +459,27 @@ async fn a_carried_connection_meets_the_acceptor_the_listener_feeds() {
     let serving = ServingThrough::start("relay-carried-acceptor").await;
     let (laptop, workstation) = (serving.laptop.identity(), serving.workstation.identity());
 
-    let tls12 = pinned_tls(
-        serving.join().await,
-        &laptop,
-        client_certificate("paired-test-client"),
-        workstation.subject_public_key_info(),
-        &[&rustls::version::TLS12],
-        &[b"h2"],
-    )
-    .await;
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed(vec!["tls12-client".to_owned()]).unwrap();
+    let mut tls12_config =
+        rustls::ClientConfig::builder_with_provider(Arc::new(shaman_tls::testing::ring_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(
+                crate::support::serving_connection::pinned_server_verifier(
+                    workstation.fingerprint(),
+                ),
+            )
+            .with_client_auth_cert(
+                vec![cert.der().clone()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der()),
+                ),
+            )
+            .unwrap();
+    tls12_config.alpn_protocols = vec![b"h2".to_vec()];
+    let tls12 = connect_raw_tls(serving.join().await, Arc::new(tls12_config)).await;
     assert!(
         refused_in_handshake(tls12).await,
         "TLS 1.2 is refused through the Relay as on the listener"
@@ -511,28 +496,22 @@ async fn a_carried_connection_meets_the_acceptor_the_listener_feeds() {
         .await
         .unwrap();
     let token = invite_token(&invite.invite);
-    let redeeming = KeyPair::generate().unwrap();
+    let redeeming = fresh_identity();
     serving
         .relay
         .voice()
         .log_in(&serving.relay.provider, &redeeming, "583231", "octocat")
         .await;
-    let mut certificate = rcgen::CertificateParams::new(Vec::new()).unwrap();
-    certificate.distinguished_name = rcgen::DistinguishedName::new();
-    certificate
-        .distinguished_name
-        .push(rcgen::DnType::CommonName, format!("shaman-invite-{token}"));
     let mut enrolling = Multiplexed::over(
         pinned_tls(
             serving
                 .relay
                 .voice()
-                .joined(&redeeming, &workstation.subject_public_key_info())
+                .joined(&redeeming, workstation.fingerprint())
                 .await,
             &redeeming,
-            certificate,
-            workstation.subject_public_key_info(),
-            &[&rustls::version::TLS13],
+            Some(&token),
+            workstation.fingerprint(),
             &[b"h2"],
         )
         .await
@@ -540,9 +519,9 @@ async fn a_carried_connection_meets_the_acceptor_the_listener_feeds() {
     )
     .await
     .unwrap();
-    enrolling.enroll(&token, "prepare").await;
-    enrolling.enroll(&token, "commit").await;
-    let fingerprint = shaman_relay_protocol::fingerprint(&redeeming.subject_public_key_info());
+    enrolling.enroll("prepare").await;
+    enrolling.enroll("commit").await;
+    let fingerprint = redeeming.fingerprint().to_hex();
     let peers = serving.workstation.client.list_peers().await.unwrap();
     assert!(
         peers.iter().any(|peer| peer.id == fingerprint),
@@ -553,7 +532,7 @@ async fn a_carried_connection_meets_the_acceptor_the_listener_feeds() {
             serving
                 .relay
                 .voice()
-                .joined(&redeeming, &workstation.subject_public_key_info())
+                .joined(&redeeming, workstation.fingerprint())
                 .await,
             &redeeming,
             &workstation,
@@ -568,7 +547,7 @@ async fn a_carried_connection_meets_the_acceptor_the_listener_feeds() {
     // A revoked key is answered through the Relay as on the listener: let
     // through as a tombstone, so its Server tells revocation from a dropped
     // connection, and refused what it asks.
-    let laptop_peer = shaman_relay_protocol::fingerprint(&laptop.subject_public_key_info());
+    let laptop_peer = laptop.fingerprint().to_hex();
     serving
         .workstation
         .client
@@ -608,9 +587,8 @@ async fn a_connection_a_relay_carries_is_taken_only_to_speak_http2() {
         let tls = pinned_tls(
             serving.join().await,
             &laptop,
-            client_certificate("paired-test-client"),
-            workstation.subject_public_key_info(),
-            &[&rustls::version::TLS13],
+            None,
+            workstation.fingerprint(),
             protocols,
         )
         .await;
@@ -681,15 +659,8 @@ async fn a_carried_connection_that_never_begins_http2_is_let_go_within_the_hands
 }
 
 /// The token an Invite carries.
-fn invite_token(invite: &str) -> String {
-    use base64::Engine as _;
-    let payload: serde_json::Value = serde_json::from_slice(
-        &base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(invite.strip_prefix("shaman-v1-").unwrap())
-            .unwrap(),
-    )
-    .unwrap();
-    payload["t"].as_str().unwrap().to_owned()
+fn invite_token(invite: &str) -> InviteToken {
+    parse_invite_v2(invite).unwrap().token
 }
 
 #[tokio::test]
@@ -706,12 +677,12 @@ async fn removing_a_peer_closes_its_relay_carried_connections_as_it_closes_its_l
     assert_eq!(carried.health().await.unwrap(), StatusCode::OK);
     let mut direct = crate::server_integration::open_paired_health_connection(
         serving.workstation.serving_address(),
-        &serving.laptop.config.data_dir().join("server-identity.pk8"),
-        workstation.subject_public_key_info(),
+        &identity_seed_path_in(serving.laptop.config.data_dir()),
+        workstation.fingerprint(),
     )
     .await;
 
-    let peer = shaman_relay_protocol::fingerprint(&laptop.subject_public_key_info());
+    let peer = laptop.fingerprint().to_hex();
     serving.workstation.client.remove_peer(&peer).await.unwrap();
     assert!(
         carried.ended().await,
@@ -768,7 +739,7 @@ struct HeldTakeUp {
 }
 
 impl HeldTakeUp {
-    async fn start(serving_key: Vec<u8>) -> Self {
+    async fn start(serving_key: Fingerprint) -> Self {
         let accepting = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
         let (taken, taken_rx) = oneshot::channel();
@@ -785,7 +756,6 @@ impl HeldTakeUp {
                     taken.clone(),
                     waits.clone(),
                 );
-                let serving_key = serving_key.clone();
                 async move {
                     if !greet(&mut socket, &relay).await {
                         return;
@@ -836,10 +806,9 @@ impl HeldTakeUp {
                             tell(&mut socket, &RelayMessage::Joined).await;
                             let tls = pinned_tls(
                                 carried(socket),
-                                &KeyPair::generate().unwrap(),
-                                client_certificate("held-take-up"),
+                                &fresh_identity(),
+                                None,
                                 serving_key,
-                                &[&rustls::version::TLS13],
                                 &[b"h2"],
                             )
                             .await;
@@ -887,7 +856,7 @@ where
 {
     let server = TestServer::start(channel).await;
     server.serve().await;
-    let held = HeldTakeUp::start(server.identity().subject_public_key_info()).await;
+    let held = HeldTakeUp::start(server.identity().fingerprint()).await;
     server.client.add_relay(held.address.clone()).await.unwrap();
     server
         .client
@@ -998,7 +967,7 @@ async fn turning_the_listener_off_and_on_closes_what_was_dialled_and_leaves_what
     )
     .await;
     let (laptop, workstation) = (serving.laptop.identity(), serving.workstation.identity());
-    let laptop_key = serving.laptop.config.data_dir().join("server-identity.pk8");
+    let laptop_key = identity_seed_path_in(serving.laptop.config.data_dir());
     // The listener opens again where it was, where the laptop, paired with
     // it there alone, finds it.
     let listened = serving.workstation.serving_address();
@@ -1024,7 +993,7 @@ async fn turning_the_listener_off_and_on_closes_what_was_dialled_and_leaves_what
     let mut direct = crate::server_integration::open_paired_health_connection(
         listened,
         &laptop_key,
-        workstation.subject_public_key_info(),
+        workstation.fingerprint(),
     )
     .await;
     let relay_connections = serving.relay.route.opened_connections();
@@ -1112,7 +1081,7 @@ async fn turning_the_listener_off_and_on_closes_what_was_dialled_and_leaves_what
     crate::server_integration::open_paired_health_connection(
         listened,
         &laptop_key,
-        workstation.subject_public_key_info(),
+        workstation.fingerprint(),
     )
     .await;
     serving
@@ -1323,6 +1292,170 @@ async fn a_server_tells_its_own_clients_the_key_its_remotes_know_it_by() {
     assert_eq!(told, known_by);
 
     drop(attached);
+    laptop.shutdown().await;
+    workstation.shutdown().await;
+}
+
+/// Mixed post-quantum identity strategies (`HardwareMlDsa65` and
+/// `HybridMlDsa65EcdsaP256Sha512`) enroll and communicate over both direct and
+/// relay-carried PQ mTLS 1.3 connections against a live `SoftwareMlDsa87`
+/// Serving Server (#1146, Spec #1130).
+#[tokio::test]
+async fn mixed_post_quantum_strategies_enroll_and_speak_over_direct_and_relay_connections() {
+    use shaman_identity::IdentityKind;
+
+    let serving = ServingThrough::start("relay-mixed-pq-strategies").await;
+    let workstation = serving.workstation.identity();
+    let direct_addr = serving.workstation.serving_address();
+
+    for kind in [
+        IdentityKind::HardwareMlDsa65,
+        IdentityKind::HybridMlDsa65EcdsaP256Sha512,
+    ] {
+        let peer = shaman_identity::testing::fresh_signer(kind);
+        serving
+            .relay
+            .voice()
+            .log_in(&serving.relay.provider, &peer, "583231", "octocat")
+            .await;
+
+        let invite = serving
+            .workstation
+            .client
+            .issue_invite(IssueInviteRequest::offering(vec![
+                Way::Direct(direct_addr),
+                Way::Relay(serving.relay.address()),
+            ]))
+            .await
+            .expect("issue v2 invite for mixed-strategy peer");
+        assert!(invite.invite.starts_with("shaman-v2-"));
+        let token = invite_token(&invite.invite);
+
+        // Enroll over a relay-carried PQ mTLS 1.3 connection.
+        let mut enrolling = Multiplexed::over(
+            pinned_tls(
+                serving
+                    .relay
+                    .voice()
+                    .joined(&peer, workstation.fingerprint())
+                    .await,
+                &peer,
+                Some(&token),
+                workstation.fingerprint(),
+                &[b"h2"],
+            )
+            .await
+            .expect("mixed-strategy peer opens PQ mTLS through the Relay"),
+        )
+        .await
+        .expect("open HTTP/2 over relay-carried PQ mTLS");
+        enrolling.enroll("prepare").await;
+        enrolling.enroll("commit").await;
+
+        // Verify paired health over a relay-carried connection.
+        let mut carried = Multiplexed::over(
+            paired_tls(
+                serving
+                    .relay
+                    .voice()
+                    .joined(&peer, workstation.fingerprint())
+                    .await,
+                &peer,
+                &workstation,
+            )
+            .await
+            .expect("mixed-strategy peer reconnects through the Relay"),
+        )
+        .await
+        .expect("open HTTP/2 over relay-carried PQ mTLS");
+        assert_eq!(carried.health().await.unwrap(), StatusCode::OK);
+
+        // Verify paired health over a direct listener connection too.
+        let tcp = tokio::net::TcpStream::connect(direct_addr).await.unwrap();
+        let mut direct = direct_tls(tcp, &peer, &workstation)
+            .await
+            .expect("mixed-strategy peer opens direct PQ mTLS");
+        let status = health(&mut direct).await.unwrap();
+        assert!(
+            status.contains("200 OK"),
+            "{kind:?} direct health: {status}"
+        );
+    }
+
+    serving.shutdown().await;
+}
+
+/// With `interactive_pairing` disabled (the default), interactive endpoints
+/// refuse requests while full `shaman-v2-` invites continue working end-to-end.
+/// Pre-cutover legacy identity and trust files are retired automatically before
+/// serving creates a fresh PQ identity that survives restart (#1146).
+#[tokio::test]
+async fn disabled_interactive_pairing_still_allows_v2_invites_and_legacy_files_migrate_on_startup()
+{
+    let workstation = TestServer::start("pq-cutover-default-interactive").await;
+    let laptop = TestServer::start("pq-cutover-default-interactive-laptop").await;
+
+    // Seed pre-cutover legacy files in workstation's data directory and restart
+    // so startup migration runs before any Serving or identity use.
+    let data_dir = workstation.config.data_dir().to_path_buf();
+    let legacy_pk8 = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+        .expect("generate real pre-cutover P-256 PKCS#8 key")
+        .serialize_der();
+    std::fs::write(data_dir.join("server-identity.pk8"), legacy_pk8).unwrap();
+    std::fs::write(
+        data_dir.join("peers.json"),
+        r#"[{"id":"old","public_key":"AAEC","capabilities":[],"posture_ceiling":"ask"}]"#,
+    )
+    .unwrap();
+    std::fs::write(
+        data_dir.join("remotes.json"),
+        r#"[{"name":"old","public_key":"AAEC","ways":[]}]"#,
+    )
+    .unwrap();
+    let mut workstation = workstation;
+    workstation.restart().await;
+
+    assert!(
+        !data_dir.join("server-identity.pk8").exists(),
+        "legacy server-identity.pk8 retired automatically on startup"
+    );
+    assert!(workstation.client.list_peers().await.unwrap().is_empty());
+    assert!(workstation.client.list_remotes().await.unwrap().is_empty());
+
+    // Default interactive_pairing is false and refuses interactive endpoints.
+    let status = workstation
+        .client
+        .interactive_pairing_status()
+        .await
+        .expect("read interactive pairing status");
+    assert!(!status.enabled, "interactive_pairing defaults to false");
+    let refused = workstation
+        .client
+        .open_interactive_desktop(
+            shaman::protocol::interactive_pairing::OpenInteractiveDesktopRequest {
+                owner_id: uuid::Uuid::new_v4(),
+                invite: "shaman-v2-unused".to_owned().into(),
+                offered_relays: vec!["https://relay.example".to_owned()],
+            },
+        )
+        .await;
+    assert!(
+        refused.is_err(),
+        "interactive desktop endpoint refuses when disabled"
+    );
+
+    // Full shaman-v2- invites still work end-to-end while interactive_pairing is off.
+    workstation.serve().await;
+    let fp_before = workstation.identity().fingerprint();
+    workstation.pair(&laptop).await;
+    assert_eq!(workstation.client.list_peers().await.unwrap().len(), 1);
+    assert_eq!(laptop.client.list_remotes().await.unwrap().len(), 1);
+
+    // Restart preserves the migrated PQ identity and paired peer.
+    workstation.restart().await;
+    assert_eq!(workstation.identity().fingerprint(), fp_before);
+    assert_eq!(workstation.client.list_peers().await.unwrap().len(), 1);
+
     laptop.shutdown().await;
     workstation.shutdown().await;
 }

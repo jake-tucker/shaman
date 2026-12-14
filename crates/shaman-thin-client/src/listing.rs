@@ -2118,7 +2118,14 @@ impl Listings {
                 posture_ceiling: answered.grant.as_ref().map(PeerGrant::posture_ceiling),
                 identity: None,
             },
-            public_key: answered.fingerprint.as_bytes().to_vec(),
+            server_pin: shaman_identity::Fingerprint::from_hex(&answered.fingerprint)
+                .unwrap_or_else(|_| {
+                    let mut bytes = [0u8; 32];
+                    let src = answered.fingerprint.as_bytes();
+                    let len = src.len().min(32);
+                    bytes[..len].copy_from_slice(&src[..len]);
+                    shaman_identity::Fingerprint::from_bytes(bytes)
+                }),
             answered: Vec::new(),
             generation: 0,
             offer: None,

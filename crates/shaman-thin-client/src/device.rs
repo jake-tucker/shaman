@@ -12,12 +12,9 @@ use shaman_client_model::identity_copy::NO_IDENTITY_CREATED_YET;
 use shaman_identity::{FORMAT_V1, Fingerprint};
 use shaman_protocol::AgentSelection;
 
-use crate::{
-    identity::KeptKey,
-    pq_identity::{
-        PHONE_IDENTITY_FILE, PHONE_LINGERING_AUTHORITY_WARNING, PhoneIdentityRecord,
-        PhoneKeyAlgorithm, UNKNOWN_PHONE_IDENTITY_MESSAGE,
-    },
+use crate::pq_identity::{
+    PHONE_IDENTITY_FILE, PHONE_LINGERING_AUTHORITY_WARNING, PhoneIdentityRecord, PhoneKeyAlgorithm,
+    UNKNOWN_PHONE_IDENTITY_MESSAGE,
 };
 
 /// The thin Client's own file in its directory, beside the records it keeps
@@ -103,13 +100,8 @@ impl ThisDevice {
 /// Secure Enclave or Keychain.
 fn inspect_phone_identity(
     directory: &Path,
-    record: &DeviceRecord,
+    _record: &DeviceRecord,
 ) -> (LocalPhoneIdentityState, String, String) {
-    let fallback_fp = record
-        .key
-        .as_ref()
-        .map(|key| key.fingerprint.clone())
-        .unwrap_or_default();
     let pq_path = directory.join(PHONE_IDENTITY_FILE);
     match std::fs::read(&pq_path) {
         Ok(bytes) => {
@@ -117,7 +109,7 @@ fn inspect_phone_identity(
                 return (
                     LocalPhoneIdentityState::Unreadable,
                     "Saved identity record cannot be read.".to_owned(),
-                    fallback_fp,
+                    String::new(),
                 );
             };
             if let Some(format) = value.get("format").and_then(serde_json::Value::as_u64)
@@ -126,7 +118,7 @@ fn inspect_phone_identity(
                 return (
                     LocalPhoneIdentityState::Unsupported,
                     UNKNOWN_PHONE_IDENTITY_MESSAGE.to_owned(),
-                    fallback_fp,
+                    String::new(),
                 );
             }
             if let Some(strategy) = value.get("strategy").and_then(serde_json::Value::as_str)
@@ -135,7 +127,7 @@ fn inspect_phone_identity(
                 return (
                     LocalPhoneIdentityState::Unsupported,
                     UNKNOWN_PHONE_IDENTITY_MESSAGE.to_owned(),
-                    fallback_fp,
+                    String::new(),
                 );
             }
             if let Some(alg) = value.get("algorithm").and_then(serde_json::Value::as_str)
@@ -144,14 +136,14 @@ fn inspect_phone_identity(
                 return (
                     LocalPhoneIdentityState::Unsupported,
                     UNKNOWN_PHONE_IDENTITY_MESSAGE.to_owned(),
-                    fallback_fp,
+                    String::new(),
                 );
             }
             let Ok(pq) = serde_json::from_value::<PhoneIdentityRecord>(value) else {
                 return (
                     LocalPhoneIdentityState::Unreadable,
                     "Saved identity record cannot be read.".to_owned(),
-                    fallback_fp,
+                    String::new(),
                 );
             };
             if pq.keychain_account.trim().is_empty()
@@ -174,25 +166,15 @@ fn inspect_phone_identity(
                 pq.fingerprint,
             )
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if let Some(key) = &record.key {
-                (
-                    LocalPhoneIdentityState::Present,
-                    "In the Secure Enclave".to_owned(),
-                    key.fingerprint.clone(),
-                )
-            } else {
-                (
-                    LocalPhoneIdentityState::Absent,
-                    NO_IDENTITY_CREATED_YET.to_owned(),
-                    String::new(),
-                )
-            }
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (
+            LocalPhoneIdentityState::Absent,
+            NO_IDENTITY_CREATED_YET.to_owned(),
+            String::new(),
+        ),
         Err(_) => (
             LocalPhoneIdentityState::Unreadable,
             "Saved identity record cannot be read.".to_owned(),
-            fallback_fp,
+            String::new(),
         ),
     }
 }
@@ -203,9 +185,6 @@ pub(crate) struct DeviceRecord {
     /// The name, as the Serving side would keep it.
     #[serde(default = "first_name")]
     pub name: String,
-    /// The key every other record is of, where one has been taken up.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub key: Option<KeptKey>,
     /// Whether the phone is yet to be told it must pair again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pair_again: bool,
@@ -239,7 +218,6 @@ impl DeviceRecord {
     pub fn named(name: String) -> Self {
         Self {
             name,
-            key: None,
             pair_again: false,
             turned: Vec::new(),
             workspaces: BTreeMap::new(),

@@ -15,14 +15,14 @@ use std::{
 use diesel::{Connection, RunQueryDsl, SqliteConnection, connection::SimpleConnection};
 use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
 use futures_util::{SinkExt, StreamExt};
-use rcgen::{KeyPair, PublicKeyData, SigningKey};
+use shaman_identity::{IdentityKind, IdentitySigner, testing::fresh_signer};
 use shaman_relay::{
     Admission, AdmissionRule, Clock, Identity, REMOVALS_CUT_AT_ONCE, RelayConfig, RunningRelay,
     SCRIPTED_VERIFICATION_URI, ScriptedProvider, Store,
 };
 use shaman_relay_protocol::{
     Account, Bytes, Cap, Refusal, RelayMessage, SERVER_FINGERPRINT_HEADER, SPOKEN, ServerMessage,
-    proof_message,
+    sign_proof,
 };
 use tokio::{net::TcpStream, time::timeout};
 use tokio_tungstenite::{
@@ -292,13 +292,13 @@ fn json(output: &Output) -> serde_json::Value {
     serde_json::from_str(&printed(output)).expect("the command prints JSON")
 }
 
-fn key() -> KeyPair {
-    KeyPair::generate().expect("generate an identity key as a Server does")
+fn key() -> IdentitySigner {
+    fresh_signer(IdentityKind::SoftwareMlDsa87)
 }
 
 /// The fingerprint a Server's identity key is known by.
-fn fingerprint(key: &KeyPair) -> String {
-    shaman_relay_protocol::fingerprint(&key.subject_public_key_info())
+fn fingerprint(key: &IdentitySigner) -> String {
+    key.fingerprint().to_hex()
 }
 
 /// The time `minutes` past [`BEGINNING`], as the command line writes it.
@@ -314,7 +314,7 @@ struct Client {
 impl Client {
     /// Connects as the Server whose identity key is `key`, naming its
     /// fingerprint as a Server does.
-    async fn connect(relay: &Relay, key: &KeyPair) -> Self {
+    async fn connect(relay: &Relay, key: &IdentitySigner) -> Self {
         let mut request = format!("ws://{}/connect", relay.running.address())
             .into_client_request()
             .unwrap();
@@ -377,25 +377,25 @@ impl Client {
     }
 
     /// Says hello as `key` and proves it: what the Relay answers.
-    async fn prove(&mut self, key: &KeyPair) -> RelayMessage {
+    async fn prove(&mut self, key: &IdentitySigner) -> RelayMessage {
         self.say(&ServerMessage::Hello {
             versions: SPOKEN.to_vec(),
-            key: Bytes(key.subject_public_key_info()),
+            identity: Bytes(key.identity().as_bytes().to_vec()),
         })
         .await;
-        let RelayMessage::Challenge { nonce, .. } = self.hear().await else {
+        let RelayMessage::Challenge { version, nonce, .. } = self.hear().await else {
             panic!("the Relay challenges a Server that says hello");
         };
-        let message = proof_message(PUBLIC_ADDRESS, &nonce.0, &key.subject_public_key_info());
+        let signature = sign_proof(key, version, PUBLIC_ADDRESS, &nonce.0).unwrap();
         self.say(&ServerMessage::Proof {
-            signature: Bytes(key.sign(&message).unwrap()),
+            signature: Bytes(signature),
         })
         .await;
         self.hear().await
     }
 
     /// The Login `key` holds, as a connection proving it is told.
-    async fn login_of(relay: &Relay, key: &KeyPair) -> Option<Account> {
+    async fn login_of(relay: &Relay, key: &IdentitySigner) -> Option<Account> {
         let mut client = Self::connect(relay, key).await;
         match client.prove(key).await {
             RelayMessage::Proven { login } => login,
@@ -405,7 +405,7 @@ impl Client {
 
     /// Proves `key`, whose Login stands, on a connection that then stands
     /// idle on it.
-    async fn proven(relay: &Relay, key: &KeyPair) -> Self {
+    async fn proven(relay: &Relay, key: &IdentitySigner) -> Self {
         let mut client = Self::connect(relay, key).await;
         assert!(matches!(
             client.prove(key).await,
@@ -415,7 +415,7 @@ impl Client {
     }
 
     /// Logs in as `key`, reporting `hostname`, as the identity `who`.
-    async fn logged_in(relay: &Relay, key: &KeyPair, who: (&str, &str), hostname: &str) {
+    async fn logged_in(relay: &Relay, key: &IdentitySigner, who: (&str, &str), hostname: &str) {
         assert_eq!(
             Self::logging_in(relay, key, who, hostname).await,
             RelayMessage::LoginDone {
@@ -431,7 +431,7 @@ impl Client {
     /// Relay says the login ended.
     async fn logging_in(
         relay: &Relay,
-        key: &KeyPair,
+        key: &IdentitySigner,
         who: (&str, &str),
         hostname: &str,
     ) -> RelayMessage {
@@ -467,7 +467,7 @@ impl Client {
 
     /// Proves `key`, whose Login stands, and waits to be reached on this
     /// connection.
-    async fn waiting(relay: &Relay, key: &KeyPair) -> Self {
+    async fn waiting(relay: &Relay, key: &IdentitySigner) -> Self {
         let mut client = Self::proven(relay, key).await;
         client.say(&ServerMessage::Wait).await;
         assert_eq!(client.hear().await, RelayMessage::Waiting);
@@ -476,12 +476,12 @@ impl Client {
 
     /// Proves `key` and asks to be joined to the Server whose identity key
     /// is `server`, without hearing the answer.
-    async fn ask_to_join(relay: &Relay, key: &KeyPair, server: &KeyPair) -> Self {
+    async fn ask_to_join(relay: &Relay, key: &IdentitySigner, server: &IdentitySigner) -> Self {
         let mut client = Self::connect(relay, key).await;
         client.prove(key).await;
         client
             .say(&ServerMessage::Join {
-                server: Bytes(server.subject_public_key_info()),
+                server: server.fingerprint(),
             })
             .await;
         client
@@ -498,7 +498,7 @@ impl Client {
 
     /// Takes up the join named `join` as `key`, on a connection of its own:
     /// what the Relay answers.
-    async fn take_up(relay: &Relay, key: &KeyPair, join: Bytes) -> (Self, RelayMessage) {
+    async fn take_up(relay: &Relay, key: &IdentitySigner, join: Bytes) -> (Self, RelayMessage) {
         let mut client = Self::connect(relay, key).await;
         client.prove(key).await;
         client.say(&ServerMessage::Accept { join }).await;
@@ -542,8 +542,8 @@ fn refusal(answer: &RelayMessage) -> Option<&Refusal> {
 async fn join_on(
     relay: &Relay,
     waiting: &mut Client,
-    serving: &KeyPair,
-    joining: &KeyPair,
+    serving: &IdentitySigner,
+    joining: &IdentitySigner,
 ) -> (Client, Client) {
     let mut asking = Client::ask_to_join(relay, joining, serving).await;
     let join = waiting.reached().await;
@@ -559,7 +559,11 @@ async fn join_on(
 
 /// Joins `joining` to `serving` as [`join_on`] does, on a connection of
 /// `serving`'s own that waits to be reached.
-async fn joined(relay: &Relay, serving: &KeyPair, joining: &KeyPair) -> (Client, Client) {
+async fn joined(
+    relay: &Relay,
+    serving: &IdentitySigner,
+    joining: &IdentitySigner,
+) -> (Client, Client) {
     let mut waiting = Client::waiting(relay, serving).await;
     join_on(relay, &mut waiting, serving, joining).await
 }
@@ -590,7 +594,7 @@ async fn the_command_line_lists_accounts_and_logins_as_a_table_and_as_json() {
          github    583231  octocat   2       no\n\
          github    9919    hubot     1       yes\n"
     );
-    let row = |key: &KeyPair, hostname: &str, (id, username): (&str, &str), formed: u64| {
+    let row = |key: &IdentitySigner, hostname: &str, (id, username): (&str, &str), formed: u64| {
         format!(
             "{:<64}  {hostname:<11}  github    {id:<6}  {username:<8}  {}\n",
             fingerprint(key),
@@ -628,18 +632,19 @@ async fn the_command_line_lists_accounts_and_logins_as_a_table_and_as_json() {
             },
         ])
     );
-    let login = |key: &KeyPair, hostname: &str, (subject, username): (&str, &str), formed: u64| {
-        serde_json::json!({
-            "fingerprint": fingerprint(key),
-            "hostname": hostname,
-            "formed_at": minutes_in(formed),
-            "account": {
-                "provider": "github",
-                "subject": subject,
-                "username": username,
-            },
-        })
-    };
+    let login =
+        |key: &IdentitySigner, hostname: &str, (subject, username): (&str, &str), formed: u64| {
+            serde_json::json!({
+                "fingerprint": fingerprint(key),
+                "hostname": hostname,
+                "formed_at": minutes_in(formed),
+                "account": {
+                    "provider": "github",
+                    "subject": subject,
+                    "username": username,
+                },
+            })
+        };
     assert_eq!(
         json(&operate(&database, &["logins", "list", "--json"]).await),
         serde_json::json!([

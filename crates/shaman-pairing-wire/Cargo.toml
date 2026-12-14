@@ -17,3 +17,5 @@ serde_json = { version = "1.0.143", features = ["preserve_order"] }
 
 [dev-dependencies]
 serde = { version = "1.0.219", features = ["derive"] }
+shaman-identity = { path = "../shaman-identity" }
+shaman-tls = { path = "../shaman-tls" }

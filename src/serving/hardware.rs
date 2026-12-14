@@ -1,77 +1,31 @@
-//! Hardware a server's identity key can be kept in, where it cannot be
-//! read out or copied to another machine (ADR-0096, ADR-0097): the Secure
-//! Enclave on macOS, and a TPM 2.0 on Windows and Linux. A
-//! [`HardwareKeyStore`] makes, opens and deletes such keys, answering each
-//! with an [`IdentitySigner`] whose key's private bytes never enter this
-//! process, and a [`HardwareKeyRef`] — what the Server's marker records to
-//! open it again.
+//! Post-quantum hardware and platform identity custody backends (ADR-0096,
+//! ADR-0097, ADR-0115, ADR-0116): Secure Enclave + login keychain on macOS,
+//! TPM 2.0 + CNG KSP / DPAPI on Windows, and TPM 2.0 + Secret Service on
+//! Linux.
 
-#[cfg(test)]
-use std::{collections::HashMap, sync::Mutex};
-use std::{fmt, sync::Arc, time::Duration};
+use std::{fmt, sync::Arc};
 
-#[cfg(test)]
-use anyhow::anyhow;
 use serde::{Deserialize, Serialize};
 
-use crate::secret_store::{BoundedCalls, ItemId};
-use crate::signer::IdentitySigner;
+use crate::secret_store::{ItemId, PLATFORM_STORE, SecretStore, Stored};
 
-// The Secure Enclave's store is tested on every platform, over a stand-in
-// for the chip.
-#[cfg(any(target_os = "macos", test))]
-mod macos;
 #[cfg(any(target_os = "macos", test))]
 pub(crate) mod macos_pq;
 mod signer;
-// So is a TPM's, over a stand-in for CNG.
+// Windows TPM / CNG backend, tested on every platform over a stand-in.
 #[cfg(any(windows, test))]
 mod windows;
 #[cfg(windows)]
-#[allow(unused_imports)] // Staged behind internal interfaces until cutover (#1146).
 pub(crate) use windows::platform_windows_identity_backend;
-// And a Linux TPM's, over a stand-in for the TPM.
+// Linux TPM backend, tested on every platform over a stand-in.
 #[cfg(any(target_os = "linux", test))]
 mod linux;
 #[cfg(target_os = "linux")]
-#[allow(unused_imports)] // Staged behind internal interfaces until cutover (#1146).
 pub(crate) use linux::platform_linux_identity_backend;
 
-#[cfg(test)]
-pub(crate) use signer::{HandleFailure, HardwareSigner, SigningHandle};
 pub(crate) use signer::{HardwareSigning, IDENTITY_SIGN_TIMEOUT};
 
-/// Hardware that keeps P-256 keys it never gives up, signing with them on
-/// request.
-pub(crate) trait HardwareKeyStore: Send + Sync {
-    /// The hardware, as its user knows it: "Secure Enclave", "TPM 2.0".
-    fn backend_name(&self) -> &'static str;
-
-    /// Whether a key could be made or opened now: a light check, which
-    /// changes nothing and shows its user nothing.
-    fn probe(&self) -> HardwareProbe;
-
-    /// Makes a new key, which never leaves the hardware, labelled `label`
-    /// wherever the platform shows its user what it keeps: what the marker
-    /// records of it, and what signs with it.
-    fn create(&self, label: &str) -> Result<(HardwareKeyRef, IdentitySigner), HardwareError>;
-
-    /// What signs with the key `key_ref` names.
-    fn open(&self, key_ref: &HardwareKeyRef) -> Result<IdentitySigner, HardwareError>;
-
-    /// Deletes the key `key_ref` names, where the platform keeps anything of
-    /// it outside the marker.
-    fn delete(&self, key_ref: &HardwareKeyRef) -> Result<(), HardwareError>;
-}
-
 /// Whether hardware could make or open a key now.
-#[cfg_attr(
-    not(any(test, target_os = "macos", windows, target_os = "linux")),
-    expect(
-        dead_code,
-        reason = "Shaman keeps no key in any other platform's hardware"
-    )
-)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum HardwareProbe {
     /// It could.
@@ -84,45 +38,6 @@ pub(crate) enum HardwareProbe {
     /// The hardware did not answer, as said: it may yet, so this is no
     /// reason to keep a key in software instead.
     Transient(String),
-}
-
-/// What the marker records of a key kept in hardware, to open it again.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(tag = "kept_in", rename_all = "snake_case", deny_unknown_fields)]
-pub(crate) enum HardwareKeyRef {
-    /// In this Mac's Secure Enclave, the key's opaque blob kept in the login
-    /// keychain as the item `item`.
-    MacosSecureEnclave { item: ItemId },
-    /// In this PC's TPM, as the CurrentUser CNG key named for `item`.
-    WindowsTpm { item: ItemId },
-    /// Wrapped by this machine's TPM under `parent_srk`, as the blobs
-    /// `TPM2_Create` answered, which only that TPM can load.
-    LinuxTpm {
-        parent_srk: LinuxTpmParentSrk,
-        #[serde(with = "base64_bytes")]
-        private_blob: Vec<u8>,
-        #[serde(with = "base64_bytes")]
-        public_blob: Vec<u8>,
-    },
-}
-
-impl HardwareKeyRef {
-    /// Whether the hardware it names is of the platform this Server runs on.
-    pub(crate) fn native_here(&self) -> bool {
-        match self {
-            Self::MacosSecureEnclave { .. } => cfg!(target_os = "macos"),
-            Self::WindowsTpm { .. } => cfg!(windows),
-            Self::LinuxTpm { .. } => cfg!(target_os = "linux"),
-        }
-    }
-
-    /// The hardware it names, as its user knows it.
-    pub(crate) fn backend_name(&self) -> &'static str {
-        match self {
-            Self::MacosSecureEnclave { .. } => SECURE_ENCLAVE,
-            Self::WindowsTpm { .. } | Self::LinuxTpm { .. } => TPM,
-        }
-    }
 }
 
 /// The storage root key a Linux TPM key was wrapped under.
@@ -159,17 +74,12 @@ pub(crate) mod base64_bytes {
 /// The Secure Enclave, as its user knows it.
 const SECURE_ENCLAVE: &str = "Secure Enclave";
 /// A TPM 2.0, as its user knows it.
+#[cfg_attr(not(any(windows, target_os = "linux", test)), allow(dead_code))]
 const TPM: &str = "TPM 2.0";
 
 /// What stands in the way of keeping a key in hardware: never read as
 /// words, but by kind.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "each platform's backend gives only its own hardware's causes"
-    )
-)]
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum HardwareCause {
     /// This build of Shaman keeps no key in this platform's hardware.
@@ -202,6 +112,7 @@ pub(crate) enum HardwareCause {
 
 impl HardwareCause {
     /// What stands in the way, as its user is told.
+    #[cfg_attr(not(any(windows, target_os = "linux", test)), allow(dead_code))]
     pub(crate) fn told(&self) -> String {
         match self {
             Self::NoBackend => "this build of Shaman keeps no keys in this platform's hardware \
@@ -236,6 +147,7 @@ impl HardwareCause {
     }
 
     /// What its user can do about it.
+    #[cfg_attr(not(any(windows, target_os = "linux", test)), allow(dead_code))]
     pub(crate) fn remediation(&self) -> &'static str {
         match self {
             Self::NoBackend => "Keep this server's identity in software instead.",
@@ -271,6 +183,7 @@ impl HardwareCause {
 
 /// What a user can do about a machine with no hardware to keep a key in.
 #[cfg(target_os = "macos")]
+#[cfg_attr(not(test), allow(dead_code))]
 const NO_HARDWARE_HINT: &str = "A Mac with Apple silicon has a Secure Enclave; an Intel Mac or a \
                                 virtual machine has none.";
 #[cfg(windows)]
@@ -298,6 +211,7 @@ pub(crate) fn linux_no_hardware_hint(in_wsl: bool) -> &'static str {
     }
 }
 
+#[cfg_attr(not(any(windows, target_os = "linux", test)), allow(dead_code))]
 fn no_hardware_hint() -> &'static str {
     #[cfg(target_os = "linux")]
     {
@@ -322,13 +236,7 @@ pub(crate) fn platform_hardware() -> &'static str {
 
 /// Why a key the marker names is gone for good, or the hardware refuses it
 /// for good: nothing short of a new identity puts it right.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "each platform's backend gives only its own hardware's reasons"
-    )
-)]
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PermanentLossReason {
     /// The Secure Enclave refuses the key, as one from another Mac
@@ -352,6 +260,7 @@ pub(crate) enum PermanentLossReason {
 
 impl PermanentLossReason {
     /// Why, as its user is told.
+    #[cfg_attr(not(any(windows, target_os = "linux", test)), allow(dead_code))]
     pub(crate) fn told(self) -> &'static str {
         match self {
             Self::MacosChipRefusal => {
@@ -376,6 +285,7 @@ impl PermanentLossReason {
 
 /// Why hardware did not do as it was asked, by kind, so nothing reads its
 /// words to tell what to do.
+#[cfg_attr(not(any(windows, target_os = "linux", test)), allow(dead_code))]
 #[derive(Debug)]
 pub(crate) enum HardwareError {
     /// No hardware this Server can use is there.
@@ -404,146 +314,246 @@ impl fmt::Display for HardwareError {
 
 impl std::error::Error for HardwareError {}
 
-/// The hardware of the platform this Server runs on: the Secure Enclave on
-/// macOS, and the TPM 2.0 on Windows and Linux. No other platform's is kept
-/// in, so there it counts as unavailable, a key its marker names there
-/// included.
-pub(crate) fn platform_hardware_key_store(signing: HardwareSigning) -> Arc<dyn HardwareKeyStore> {
+/// The post-quantum [`IdentityBackend`](super::identity_custody::IdentityBackend)
+/// of the platform this Server runs on: Secure Enclave + login keychain on
+/// macOS, CNG / TPM + DPAPI on Windows, TPM 2.0 + Secret Service on Linux, and
+/// software-only elsewhere.
+pub(crate) fn platform_identity_backend(
+    signing: HardwareSigning,
+    store: Arc<dyn SecretStore>,
+) -> Arc<dyn super::identity_custody::IdentityBackend> {
     #[cfg(target_os = "macos")]
-    return macos::platform_secure_enclave(signing);
+    {
+        let _ = store;
+        macos_pq::platform_macos_identity_backend(signing)
+    }
     #[cfg(windows)]
-    return windows::platform_windows_tpm(signing);
+    {
+        let _ = store;
+        platform_windows_identity_backend(signing)
+    }
     #[cfg(target_os = "linux")]
-    return linux::platform_linux_tpm(signing);
+    {
+        platform_linux_identity_backend(signing, store)
+    }
     #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
     {
         let _ = signing;
-        Arc::new(NoHardwareKeyStore)
+        Arc::new(SoftwareOnlyIdentityBackend::new(store))
     }
 }
 
-/// Hardware a Server does not use: none is available, and a key its marker
-/// names in another platform's hardware is refused for good.
-pub(crate) struct NoHardwareKeyStore;
+/// Software-only post-quantum [`IdentityBackend`](super::identity_custody::IdentityBackend)
+/// used for `SHAMAN_IDENTITY_STORE=file` / debug builds / tests and platforms
+/// without hardware custody. Never touches platform hardware.
+pub(crate) struct SoftwareOnlyIdentityBackend {
+    store: Arc<dyn SecretStore>,
+}
 
-impl NoHardwareKeyStore {
-    /// Why `key_ref` cannot be reached.
-    fn unreachable(key_ref: &HardwareKeyRef) -> HardwareError {
-        if key_ref.native_here() {
-            HardwareError::Unavailable(HardwareCause::NoBackend)
-        } else {
-            HardwareError::PermanentRefusal(PermanentLossReason::PlatformMismatch)
-        }
+impl SoftwareOnlyIdentityBackend {
+    pub(crate) fn new(store: Arc<dyn SecretStore>) -> Self {
+        Self { store }
     }
 }
 
-impl HardwareKeyStore for NoHardwareKeyStore {
-    fn backend_name(&self) -> &'static str {
-        platform_hardware()
+impl super::identity_custody::IdentityBackend for SoftwareOnlyIdentityBackend {
+    fn platform_names(&self) -> super::identity_selection::PlatformStorageNames {
+        super::identity_selection::PlatformStorageNames::default()
     }
 
-    fn probe(&self) -> HardwareProbe {
-        HardwareProbe::Unavailable(HardwareCause::NoBackend)
-    }
-
-    fn create(&self, _label: &str) -> Result<(HardwareKeyRef, IdentitySigner), HardwareError> {
-        Err(HardwareError::Unavailable(HardwareCause::NoBackend))
-    }
-
-    fn open(&self, key_ref: &HardwareKeyRef) -> Result<IdentitySigner, HardwareError> {
-        Err(Self::unreachable(key_ref))
-    }
-
-    fn delete(&self, key_ref: &HardwareKeyRef) -> Result<(), HardwareError> {
-        Err(Self::unreachable(key_ref))
-    }
-}
-
-/// Hardware each call to which is given up on once it has taken longer than
-/// its timeout, as [`BoundedCalls`] gives calls up, so a wedged TPM driver or
-/// TPM Base Services holds up neither a Server's start nor `/serve`. A probe
-/// given up on finds the hardware not answering, and any other call fails
-/// transiently; a key made by a call given up on is deleted once made, as no
-/// marker will name it.
-pub(crate) struct BoundedHardwareStore {
-    store: Arc<dyn HardwareKeyStore>,
-    calls: BoundedCalls,
-}
-
-impl BoundedHardwareStore {
-    /// `store`, each call to which is given up on after `timeout`.
-    pub(crate) fn new(store: Arc<dyn HardwareKeyStore>, timeout: Duration) -> Self {
-        Self {
-            store,
-            calls: BoundedCalls::new(timeout),
-        }
-    }
-
-    /// What `call` answers of the store, as [`BoundedCalls::call`] answers.
-    fn call<T: Send + 'static>(
+    fn probe_capability(
         &self,
-        call: impl FnOnce(&dyn HardwareKeyStore) -> Result<T, HardwareError> + Send + 'static,
-        abandoned: impl FnOnce(&dyn HardwareKeyStore, Result<T, HardwareError>) + Send + 'static,
-    ) -> Result<T, HardwareError> {
-        self.calls
-            .call(
-                &self.store,
-                "shaman-hardware-key-store",
-                move |store| call(store),
-                move |store, answered| abandoned(store, answered),
-            )
-            .map_err(HardwareError::Transient)?
+        target: super::identity_selection::ProbeTarget,
+        _ctx: &mut super::identity_custody::ProbeStepContext<'_>,
+    ) -> super::identity_selection::CapabilityProbeResult {
+        use super::identity_selection::{CapabilityProbeResult, ProbeTarget, UnsupportedReason};
+        match target {
+            ProbeTarget::HardwareMlDsa87 | ProbeTarget::HardwareMlDsa65 | ProbeTarget::Hybrid => {
+                CapabilityProbeResult::ConfirmedUnsupported {
+                    reason: UnsupportedReason::NoHardware,
+                    detail: "hardware identity custody is not enabled for this backend".to_owned(),
+                    remedy: None,
+                }
+            }
+            ProbeTarget::SoftwareSystem => match self.store.get(&ItemId::random()) {
+                Ok(_) => CapabilityProbeResult::Available {
+                    storage_label: PLATFORM_STORE.to_owned(),
+                },
+                Err(_) => CapabilityProbeResult::ConfirmedUnsupported {
+                    reason: UnsupportedReason::NoPlatformStore,
+                    detail: "platform credential store unavailable".to_owned(),
+                    remedy: None,
+                },
+            },
+        }
+    }
+
+    fn create(
+        &self,
+        target: super::identity_custody::BackendCreateTarget,
+        label: &str,
+    ) -> Result<super::identity_custody::BackendCreatedKey, super::identity_custody::BackendError>
+    {
+        use super::{
+            identity_custody::{BackendCreateTarget, BackendCreatedKey, BackendError},
+            identity_marker::StorageReference,
+            identity_selection::CustodyBlockCause,
+        };
+        use shaman_identity::{
+            IdentitySigner, ScheduledSigner, SigningSchedulerConfig, SoftwareMlDsa87Signer,
+        };
+
+        if target != BackendCreateTarget::SoftwareSystem {
+            return Err(BackendError::Unsupported {
+                detail: "hardware identity custody is not enabled for this backend".to_owned(),
+            });
+        }
+        let (software, seed) =
+            SoftwareMlDsa87Signer::generate().map_err(|err| BackendError::Blocked {
+                cause: CustodyBlockCause::Transient,
+                detail: err.to_string(),
+                remediation: "Retry identity creation.".to_owned(),
+            })?;
+        let item = ItemId::random();
+        self.store
+            .put(&item, label, &*seed)
+            .map_err(|err| BackendError::Blocked {
+                cause: CustodyBlockCause::Transient,
+                detail: format!(
+                    "could not store software identity key in {PLATFORM_STORE}: {err:#}"
+                ),
+                remediation: "Check the platform credential store or allow the file tier."
+                    .to_owned(),
+            })?;
+        let signer = IdentitySigner::new(ScheduledSigner::new_software(
+            software,
+            SigningSchedulerConfig::default(),
+        ));
+        let storage = {
+            #[cfg(target_os = "macos")]
+            {
+                StorageReference::MacosKeychain { item }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                StorageReference::LinuxSecretService { item }
+            }
+        };
+        Ok(BackendCreatedKey { storage, signer })
+    }
+
+    fn open(
+        &self,
+        kind: shaman_identity::IdentityKind,
+        storage: &super::identity_marker::StorageReference,
+    ) -> Result<shaman_identity::IdentitySigner, super::identity_custody::BackendError> {
+        use super::{
+            identity_custody::{BackendError, PermanentLossCause},
+            identity_marker::StorageReference,
+            identity_selection::CustodyBlockCause,
+        };
+        use shaman_identity::{
+            IdentityKind, IdentitySigner, ML_DSA_SEED_LEN, ScheduledSigner, SigningSchedulerConfig,
+            SoftwareMlDsa87Signer,
+        };
+
+        if kind != IdentityKind::SoftwareMlDsa87 {
+            return Err(BackendError::Unsupported {
+                detail: format!("software-only backend cannot open {kind:?}"),
+            });
+        }
+        let item = match storage {
+            StorageReference::MacosKeychain { item }
+            | StorageReference::LinuxSecretService { item } => item,
+            _ => {
+                return Err(BackendError::Unsupported {
+                    detail: "software-only backend only opens system-store software keys"
+                        .to_owned(),
+                });
+            }
+        };
+        match self.store.get(item) {
+            Ok(Stored::Found(bytes)) => {
+                let seed: [u8; ML_DSA_SEED_LEN] =
+                    bytes
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| BackendError::Permanent {
+                            cause: PermanentLossCause::CorruptMaterial,
+                            detail: "stored ML-DSA-87 seed has unexpected length".to_owned(),
+                        })?;
+                let software = SoftwareMlDsa87Signer::from_seed(&seed);
+                Ok(IdentitySigner::new(ScheduledSigner::new_software(
+                    software,
+                    SigningSchedulerConfig::default(),
+                )))
+            }
+            Ok(Stored::NoSuchItem) => Err(BackendError::Permanent {
+                cause: PermanentLossCause::KeyErased,
+                detail: format!("identity key item was deleted from {PLATFORM_STORE}"),
+            }),
+            Err(err) => Err(BackendError::Blocked {
+                cause: CustodyBlockCause::StoreLocked,
+                detail: format!(
+                    "the platform credential store ({PLATFORM_STORE}) did not answer: {err:#}; \
+                     no new key was made"
+                ),
+                remediation: "Unlock the platform credential store and retry.".to_owned(),
+            }),
+        }
+    }
+
+    fn delete_external(
+        &self,
+        storage: &super::identity_marker::StorageReference,
+    ) -> Result<(), super::identity_custody::BackendError> {
+        use super::identity_marker::StorageReference;
+        if let StorageReference::MacosKeychain { item }
+        | StorageReference::LinuxSecretService { item } = storage
+        {
+            let _ = self.store.delete(item);
+        }
+        Ok(())
     }
 }
 
-impl HardwareKeyStore for BoundedHardwareStore {
-    fn backend_name(&self) -> &'static str {
-        self.store.backend_name()
-    }
+/// Best-effort deleter for retired pre-cutover legacy external keys (ADR-0117).
+/// Intentionally has no open or sign capability.
+pub(crate) struct PlatformLegacyExternalKeyDeleter {
+    store: Arc<dyn SecretStore>,
+}
 
-    fn probe(&self) -> HardwareProbe {
-        self.calls
-            .call(
-                &self.store,
-                "shaman-hardware-key-store",
-                |store| store.probe(),
-                |_, _| {},
-            )
-            .unwrap_or_else(|unanswered| HardwareProbe::Transient(format!("{unanswered:#}")))
+impl PlatformLegacyExternalKeyDeleter {
+    pub(crate) fn for_this_machine(store: Arc<dyn SecretStore>) -> Self {
+        Self { store }
     }
+}
 
-    fn create(&self, label: &str) -> Result<(HardwareKeyRef, IdentitySigner), HardwareError> {
-        let label = label.to_owned();
-        self.call(
-            move |store| store.create(&label),
-            |store, made| {
-                if let Ok((key_ref, signer)) = made {
-                    // Its handle closed first, so the platform deletes it
-                    // whole.
-                    drop(signer);
-                    match store.delete(&key_ref) {
-                        Ok(()) => tracing::info!(
-                            "a hardware-backed key made after its use was given up on is deleted"
-                        ),
-                        Err(left) => tracing::warn!(
-                            "a hardware-backed key made after its use was given up on is left in \
-                             {}: {left:#}",
-                            store.backend_name()
-                        ),
-                    }
+impl super::legacy_migration::LegacyExternalKeyDeleter for PlatformLegacyExternalKeyDeleter {
+    fn delete_legacy_key(
+        &self,
+        key_ref: super::legacy_migration::LegacyExternalKeyRef,
+    ) -> anyhow::Result<()> {
+        use super::legacy_migration::LegacyExternalKeyRef;
+        match key_ref {
+            LegacyExternalKeyRef::SystemStore { item }
+            | LegacyExternalKeyRef::MacosSecureEnclave { item } => {
+                self.store.delete(&item)?;
+                Ok(())
+            }
+            LegacyExternalKeyRef::WindowsTpm { item } => {
+                #[cfg(windows)]
+                {
+                    windows::delete_legacy_windows_tpm_key(&item)
+                        .map_err(|err| anyhow::anyhow!("{err}"))
                 }
-            },
-        )
-    }
-
-    fn open(&self, key_ref: &HardwareKeyRef) -> Result<IdentitySigner, HardwareError> {
-        let key_ref = key_ref.clone();
-        self.call(move |store| store.open(&key_ref), |_, _| {})
-    }
-
-    fn delete(&self, key_ref: &HardwareKeyRef) -> Result<(), HardwareError> {
-        let key_ref = key_ref.clone();
-        self.call(move |store| store.delete(&key_ref), |_, _| {})
+                #[cfg(not(windows))]
+                {
+                    let _ = item;
+                    Ok(())
+                }
+            }
+        }
     }
 }
 
@@ -563,332 +573,319 @@ pub(crate) fn assert_lowercase_domain_terms(said: &str) {
     }
 }
 
-/// How a [`FakeHardwareKeyStore`] fails a call: a new error each time it is
-/// asked.
+/// Deterministic in-memory post-quantum [`IdentityBackend`] for unit tests of
+/// `IdentityKey`, `IdentityAdmin`, and `ServingController`.
 #[cfg(test)]
-pub(crate) type FakeFailure = fn() -> HardwareError;
-
-/// Hardware held in memory for tests, its keys software keys signing
-/// through a real [`HardwareSigner`], which can be made to answer as
-/// hardware that is missing, blocked, refusing or slow would.
-#[cfg(test)]
-pub(crate) struct FakeHardwareKeyStore {
-    /// The kind of key it makes, as its key refs name it.
-    makes: FakeKind,
-    signing: HardwareSigning,
-    state: Arc<Mutex<FakeHardware>>,
-    /// What the next call waits on, where it is to wait.
-    stalled: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
-}
-
-/// Which platform's key refs a [`FakeHardwareKeyStore`] makes.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum FakeKind {
-    MacosSecureEnclave,
-    WindowsTpm,
-    LinuxTpm,
+pub(crate) struct FakePqBackend {
+    state: std::sync::Mutex<FakePqState>,
+    store: Option<Arc<dyn SecretStore>>,
 }
 
 #[cfg(test)]
-#[derive(Default)]
-struct FakeHardware {
-    probe: Option<HardwareProbe>,
-    failing_create: Option<FakeFailure>,
-    failing_open: Option<FakeFailure>,
-    failing_delete: Option<FakeFailure>,
-    /// How many more signatures each key opened or made from now on makes
-    /// before it refuses for good.
-    refusing_after: Option<usize>,
-    keys: HashMap<ItemId, Vec<u8>>,
-    /// How many handles are open on each key, held by a signer's thread.
-    open_handles: HashMap<ItemId, usize>,
-    /// How many deletes came while a handle was open on the key.
-    deleted_while_open: usize,
-    calls: FakeCalls,
-}
-
-/// How many of each call a [`FakeHardwareKeyStore`] has been asked.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct FakeCalls {
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct FakePqCalls {
     pub(crate) probes: usize,
-    pub(crate) creates: usize,
-    pub(crate) opens: usize,
-    pub(crate) deletes: usize,
 }
 
 #[cfg(test)]
-impl FakeHardwareKeyStore {
-    /// Hardware that makes keys of the kind `makes`, and is available.
-    pub(crate) fn new(makes: FakeKind) -> Self {
+struct FakePqState {
+    probe: HardwareProbe,
+    keys: std::collections::HashMap<ItemId, [u8; shaman_identity::ML_DSA_SEED_LEN]>,
+    fail_open: Option<fn() -> HardwareError>,
+    refuse_signing_after: Option<usize>,
+    calls: FakePqCalls,
+}
+
+#[cfg(test)]
+impl FakePqBackend {
+    pub(crate) fn new() -> Self {
         Self {
-            makes,
-            signing: HardwareSigning {
-                sign_timeout: Duration::from_secs(10),
-                busy_backoff: Duration::from_millis(1),
-            },
-            state: Arc::default(),
-            stalled: Mutex::default(),
+            state: std::sync::Mutex::new(FakePqState {
+                probe: HardwareProbe::Available,
+                keys: std::collections::HashMap::new(),
+                fail_open: None,
+                refuse_signing_after: None,
+                calls: FakePqCalls::default(),
+            }),
+            store: None,
         }
     }
 
-    fn state(&self) -> std::sync::MutexGuard<'_, FakeHardware> {
-        self.state.lock().expect("fake hardware is not poisoned")
+    pub(crate) fn with_store(mut self, store: Arc<dyn SecretStore>) -> Self {
+        self.store = Some(store);
+        self
     }
 
-    /// Makes every probe answer `probe`, and every create fail to match
-    /// where it is not `Available`.
     pub(crate) fn set_probe(&self, probe: HardwareProbe) {
-        self.state().probe = Some(probe);
+        self.state.lock().unwrap().probe = probe;
     }
 
-    /// Fails every create with what `failure` makes, until given `None`.
-    pub(crate) fn fail_create(&self, failure: Option<FakeFailure>) {
-        self.state().failing_create = failure;
+    pub(crate) fn fail_open(&self, failure: Option<fn() -> HardwareError>) {
+        self.state.lock().unwrap().fail_open = failure;
     }
 
-    /// Fails every open with what `failure` makes, until given `None`.
-    pub(crate) fn fail_open(&self, failure: Option<FakeFailure>) {
-        self.state().failing_open = failure;
+    pub(crate) fn refuse_signing_after(&self, remaining: Option<usize>) {
+        self.state.lock().unwrap().refuse_signing_after = remaining;
     }
 
-    /// Fails every delete with what `failure` makes, until given `None`.
-    pub(crate) fn fail_delete(&self, failure: Option<FakeFailure>) {
-        self.state().failing_delete = failure;
-    }
-
-    /// Has each key made or opened from now on sign `signatures` times and
-    /// then refuse for good, as a chip whose TPM was cleared does: none at
-    /// all, as a Secure Enclave refuses a blob of another Mac's at its first
-    /// signature.
-    pub(crate) fn refuse_signing_after(&self, signatures: Option<usize>) {
-        self.state().refusing_after = signatures;
-    }
-
-    /// Leaves the next call unanswered until what this answers is dropped.
-    pub(crate) fn stall_next(&self) -> std::sync::mpsc::Sender<()> {
-        let (released, release) = std::sync::mpsc::channel();
-        *self.stalled.lock().unwrap() = Some(release);
-        released
-    }
-
-    /// How many of each call it has been asked.
-    pub(crate) fn calls(&self) -> FakeCalls {
-        self.state().calls
-    }
-
-    /// How many probes, creates, opens and deletes it has been asked, all
-    /// told: none, for a server that never touched its hardware.
-    pub(crate) fn touched(&self) -> usize {
-        let calls = self.calls();
-        calls.probes + calls.creates + calls.opens + calls.deletes
-    }
-
-    /// How many deletes came while a handle was open on the key, as a
-    /// platform may refuse, or half carry out: none, where each key is
-    /// deleted only once what signed with it is dropped.
-    pub(crate) fn deleted_while_open(&self) -> usize {
-        self.state().deleted_while_open
-    }
-
-    /// How many keys it keeps.
     pub(crate) fn key_count(&self) -> usize {
-        self.state().keys.len()
+        self.state.lock().unwrap().keys.len()
     }
 
-    /// Forgets every key it keeps, as a cleared TPM does.
-    pub(crate) fn clear(&self) {
-        self.state().keys.clear();
+    pub(crate) fn calls(&self) -> FakePqCalls {
+        self.state.lock().unwrap().calls
     }
 
-    /// Waits out a stall set up for the next call.
-    fn answering(&self) {
-        let stalled = self.stalled.lock().unwrap().take();
-        if let Some(stalled) = stalled {
-            let _ = stalled.recv();
-        }
-    }
-
-    /// The item a key ref of this fake names.
-    fn item_of(key_ref: &HardwareKeyRef) -> Option<ItemId> {
-        match key_ref {
-            HardwareKeyRef::MacosSecureEnclave { item } | HardwareKeyRef::WindowsTpm { item } => {
-                Some(*item)
-            }
-            HardwareKeyRef::LinuxTpm { private_blob, .. } => {
-                serde_json::from_slice(private_blob).ok()
-            }
-        }
-    }
-
-    /// What signs with the PKCS#8 key `key`.
-    fn signer(
+    fn make_signer(
         &self,
-        item: ItemId,
-        key: Vec<u8>,
-        refusing_after: Option<usize>,
-    ) -> Result<IdentitySigner, HardwareError> {
-        let state = Arc::clone(&self.state);
-        let signer = HardwareSigner::spawn(
-            move || {
-                let key = crate::signer::SoftwareSigner::from_pkcs8(&key)
-                    .map_err(HardwareError::Transient)?;
-                let public_key = crate::signer::Signer::public_key(&key);
-                *state.lock().unwrap().open_handles.entry(item).or_default() += 1;
-                Ok((
-                    public_key,
-                    FakeHandle {
-                        key,
-                        refusing_after,
-                        item,
-                        state,
+        seed: [u8; shaman_identity::ML_DSA_SEED_LEN],
+    ) -> shaman_identity::IdentitySigner {
+        use shaman_identity::{
+            AttemptGuard, CanonicalIdentity, HardwareSigningJob, IdentitySigner, JobFailure,
+            ScheduledSigner, SigningSchedulerConfig, SoftwareMlDsa87Signer,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FakeHardwareJob {
+            software: SoftwareMlDsa87Signer,
+            refuse_after: Option<usize>,
+            signed: AtomicUsize,
+        }
+
+        impl HardwareSigningJob for FakeHardwareJob {
+            fn sign_attempt(
+                &mut self,
+                message: &[u8],
+                guard: &AttemptGuard,
+            ) -> Result<Vec<u8>, JobFailure> {
+                guard.check()?;
+                let n = self.signed.fetch_add(1, Ordering::SeqCst);
+                if self.refuse_after.is_some_and(|limit| n >= limit) {
+                    return Err(JobFailure::Permanent(
+                        "fake hardware refused key permanently".to_owned(),
+                    ));
+                }
+                self.software
+                    .sign_pure(message)
+                    .map(|sig| sig.to_vec())
+                    .map_err(JobFailure::from)
+            }
+
+            fn reopen(&mut self) -> Result<(), JobFailure> {
+                Ok(())
+            }
+        }
+
+        let software = SoftwareMlDsa87Signer::from_seed(&seed);
+        let identity = CanonicalIdentity::hardware_ml_dsa_87(software.public_key_bytes());
+        let refuse_after = self.state.lock().unwrap().refuse_signing_after;
+        let job = FakeHardwareJob {
+            software,
+            refuse_after,
+            signed: AtomicUsize::new(0),
+        };
+        let scheduled = ScheduledSigner::try_spawn_hardware(
+            move || Ok((identity, job)),
+            SigningSchedulerConfig::default(),
+            |err| err,
+        )
+        .expect("spawn fake PQ hardware signer");
+        IdentitySigner::new(scheduled)
+    }
+}
+
+#[cfg(test)]
+impl super::identity_custody::IdentityBackend for FakePqBackend {
+    fn platform_names(&self) -> super::identity_selection::PlatformStorageNames {
+        super::identity_selection::PlatformStorageNames::default()
+    }
+
+    fn is_supported_storage_platform(
+        &self,
+        storage: &super::identity_marker::StorageReference,
+    ) -> bool {
+        matches!(
+            storage,
+            super::identity_marker::StorageReference::MacosSecureEnclave { .. }
+                | super::identity_marker::StorageReference::SoftwareFile { .. }
+        )
+    }
+
+    fn probe_capability(
+        &self,
+        target: super::identity_selection::ProbeTarget,
+        _ctx: &mut super::identity_custody::ProbeStepContext<'_>,
+    ) -> super::identity_selection::CapabilityProbeResult {
+        use super::identity_selection::{
+            CapabilityProbeResult, CustodyBlockCause, ProbeTarget, UnsupportedReason,
+        };
+        match target {
+            ProbeTarget::HardwareMlDsa87 => {
+                let mut state = self.state.lock().unwrap();
+                state.calls.probes += 1;
+                match &state.probe {
+                    HardwareProbe::Available => CapabilityProbeResult::Available {
+                        storage_label: platform_hardware().to_owned(),
                     },
-                ))
+                    HardwareProbe::FixableBlock(cause) => {
+                        let mapped = match cause {
+                            HardwareCause::LinuxTpmPermissionDenied => {
+                                CustodyBlockCause::PermissionDenied
+                            }
+                            HardwareCause::MacosKeychainLocked
+                            | HardwareCause::MacosKeychainItemMissing
+                            | HardwareCause::MacosEnclaveAuthLocked => {
+                                CustodyBlockCause::StoreLocked
+                            }
+                            HardwareCause::TpmLockout => CustodyBlockCause::TpmLockout,
+                            HardwareCause::WindowsNetworkLogon => CustodyBlockCause::NetworkLogon,
+                            HardwareCause::WindowsSilentContext
+                            | HardwareCause::NoBackend
+                            | HardwareCause::NoHardware(_) => CustodyBlockCause::Transient,
+                            HardwareCause::TpmBusy => CustodyBlockCause::Busy,
+                        };
+                        CapabilityProbeResult::Blocked {
+                            cause: mapped,
+                            detail: cause.told(),
+                            remediation: cause.remediation().to_owned(),
+                        }
+                    }
+                    HardwareProbe::Unavailable(cause) => {
+                        CapabilityProbeResult::ConfirmedUnsupported {
+                            reason: UnsupportedReason::NoHardware,
+                            detail: cause.told(),
+                            remedy: Some(cause.remediation().to_owned()),
+                        }
+                    }
+                    HardwareProbe::Transient(detail) => CapabilityProbeResult::Blocked {
+                        cause: CustodyBlockCause::Transient,
+                        detail: detail.clone(),
+                        remediation: "Try again shortly.".to_owned(),
+                    },
+                }
+            }
+            ProbeTarget::HardwareMlDsa65 | ProbeTarget::Hybrid => {
+                CapabilityProbeResult::ConfirmedUnsupported {
+                    reason: UnsupportedReason::NoHardware,
+                    detail: "not configured on fake backend".to_owned(),
+                    remedy: None,
+                }
+            }
+            ProbeTarget::SoftwareSystem => {
+                if let Some(store) = &self.store {
+                    match store.get(&ItemId::random()) {
+                        Ok(_) => CapabilityProbeResult::Available {
+                            storage_label: PLATFORM_STORE.to_owned(),
+                        },
+                        Err(_) => CapabilityProbeResult::ConfirmedUnsupported {
+                            reason: UnsupportedReason::NoPlatformStore,
+                            detail: "platform credential store unavailable".to_owned(),
+                            remedy: None,
+                        },
+                    }
+                } else {
+                    CapabilityProbeResult::ConfirmedUnsupported {
+                        reason: UnsupportedReason::NoPlatformStore,
+                        detail: "no platform credential store configured on fake backend"
+                            .to_owned(),
+                        remedy: None,
+                    }
+                }
+            }
+        }
+    }
+
+    fn create(
+        &self,
+        target: super::identity_custody::BackendCreateTarget,
+        _label: &str,
+    ) -> Result<super::identity_custody::BackendCreatedKey, super::identity_custody::BackendError>
+    {
+        use super::{
+            identity_custody::{BackendCreateTarget, BackendCreatedKey, BackendError},
+            identity_marker::StorageReference,
+        };
+        use shaman_identity::generate_ml_dsa_seed;
+
+        if target != BackendCreateTarget::HardwareMlDsa87 {
+            return Err(BackendError::Unsupported {
+                detail: format!("fake backend does not create {target:?}"),
+            });
+        }
+        let seed = generate_ml_dsa_seed().expect("generate ML-DSA seed");
+        let item = ItemId::random();
+        self.state.lock().unwrap().keys.insert(item, *seed);
+        let signer = self.make_signer(*seed);
+        let checksum = blake3::hash(seed.as_slice()).to_hex().to_string();
+        Ok(BackendCreatedKey {
+            storage: StorageReference::MacosSecureEnclave {
+                item,
+                envelope_checksum: checksum,
             },
-            self.signing,
-        )?;
-        IdentitySigner::new(signer).map_err(HardwareError::Transient)
-    }
-}
-
-/// A fake hardware key's handle, on its signing thread.
-#[cfg(test)]
-struct FakeHandle {
-    key: crate::signer::SoftwareSigner,
-    refusing_after: Option<usize>,
-    item: ItemId,
-    state: Arc<Mutex<FakeHardware>>,
-}
-
-#[cfg(test)]
-impl Drop for FakeHandle {
-    fn drop(&mut self) {
-        if let Some(open) = self.state.lock().unwrap().open_handles.get_mut(&self.item) {
-            *open -= 1;
-        }
-    }
-}
-
-#[cfg(test)]
-impl SigningHandle for FakeHandle {
-    fn sign(&mut self, message: &[u8]) -> Result<Vec<u8>, HandleFailure> {
-        match self.refusing_after.as_mut() {
-            Some(0) => {
-                return Err(HandleFailure::Failed(HardwareError::PermanentRefusal(
-                    PermanentLossReason::LinuxTpmIntegrity,
-                )));
-            }
-            Some(left) => *left -= 1,
-            None => {}
-        }
-        crate::signer::Signer::sign(&self.key, message)
-            .map_err(|error| HandleFailure::Failed(HardwareError::Transient(error)))
+            signer,
+        })
     }
 
-    fn reopen(&mut self) -> Result<(), HardwareError> {
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-impl HardwareKeyStore for FakeHardwareKeyStore {
-    fn backend_name(&self) -> &'static str {
-        match self.makes {
-            FakeKind::MacosSecureEnclave => SECURE_ENCLAVE,
-            FakeKind::WindowsTpm | FakeKind::LinuxTpm => TPM,
-        }
-    }
-
-    fn probe(&self) -> HardwareProbe {
-        self.answering();
-        let mut state = self.state();
-        state.calls.probes += 1;
-        state.probe.clone().unwrap_or(HardwareProbe::Available)
-    }
-
-    fn create(&self, _label: &str) -> Result<(HardwareKeyRef, IdentitySigner), HardwareError> {
-        self.answering();
-        let (key, refusing_after, item) = {
-            let mut state = self.state();
-            state.calls.creates += 1;
-            if let Some(failure) = state.failing_create {
-                return Err(failure());
-            }
-            match state.probe.clone() {
-                Some(HardwareProbe::FixableBlock(cause)) => {
-                    return Err(HardwareError::FixableBlock(cause));
-                }
-                Some(HardwareProbe::Unavailable(cause)) => {
-                    return Err(HardwareError::Unavailable(cause));
-                }
-                Some(HardwareProbe::Transient(detail)) => {
-                    return Err(HardwareError::Transient(anyhow!(detail)));
-                }
-                Some(HardwareProbe::Available) | None => {}
-            }
-            let key = rcgen::KeyPair::generate()
-                .map_err(|error| HardwareError::Transient(anyhow!(error)))?
-                .serialize_der();
-            let item = ItemId::random();
-            state.keys.insert(item, key.clone());
-            (key, state.refusing_after, item)
+    fn open(
+        &self,
+        _kind: shaman_identity::IdentityKind,
+        storage: &super::identity_marker::StorageReference,
+    ) -> Result<shaman_identity::IdentitySigner, super::identity_custody::BackendError> {
+        use super::{
+            identity_custody::{BackendError, PermanentLossCause},
+            identity_marker::StorageReference,
+            identity_selection::CustodyBlockCause,
         };
-        let key_ref = match self.makes {
-            FakeKind::MacosSecureEnclave => HardwareKeyRef::MacosSecureEnclave { item },
-            FakeKind::WindowsTpm => HardwareKeyRef::WindowsTpm { item },
-            FakeKind::LinuxTpm => HardwareKeyRef::LinuxTpm {
-                parent_srk: LinuxTpmParentSrk::TransientOwnerEccP256,
-                private_blob: serde_json::to_vec(&item).expect("an item encodes"),
-                public_blob: b"fake public".to_vec(),
-            },
-        };
-        Ok((key_ref, self.signer(item, key, refusing_after)?))
-    }
 
-    fn open(&self, key_ref: &HardwareKeyRef) -> Result<IdentitySigner, HardwareError> {
-        self.answering();
-        let (item, key, refusing_after) = {
-            let mut state = self.state();
-            state.calls.opens += 1;
-            if let Some(failure) = state.failing_open {
-                return Err(failure());
-            }
-            let kept = Self::item_of(key_ref)
-                .and_then(|item| Some((item, state.keys.get(&item).cloned()?)));
-            let Some((item, key)) = kept else {
-                return Err(match key_ref {
-                    HardwareKeyRef::MacosSecureEnclave { .. } => {
-                        HardwareError::FixableBlock(HardwareCause::MacosKeychainItemMissing)
-                    }
-                    HardwareKeyRef::WindowsTpm { .. } => {
-                        HardwareError::PermanentRefusal(PermanentLossReason::WindowsKeyLost)
-                    }
-                    HardwareKeyRef::LinuxTpm { .. } => {
-                        HardwareError::PermanentRefusal(PermanentLossReason::LinuxTpmIntegrity)
-                    }
-                });
-            };
-            (item, key, state.refusing_after)
-        };
-        self.signer(item, key, refusing_after)
-    }
-
-    fn delete(&self, key_ref: &HardwareKeyRef) -> Result<(), HardwareError> {
-        self.answering();
-        let mut state = self.state();
-        state.calls.deletes += 1;
-        if let Some(failure) = state.failing_delete {
-            return Err(failure());
+        let fail_open = self.state.lock().unwrap().fail_open;
+        if let Some(failure) = fail_open {
+            return Err(match failure() {
+                HardwareError::PermanentRefusal(reason) => BackendError::Permanent {
+                    cause: PermanentLossCause::HardwareRefusal,
+                    detail: reason.told().to_owned(),
+                },
+                HardwareError::FixableBlock(cause) => BackendError::Blocked {
+                    cause: CustodyBlockCause::Transient,
+                    detail: cause.told(),
+                    remediation: cause.remediation().to_owned(),
+                },
+                HardwareError::Unavailable(cause) => BackendError::Unsupported {
+                    detail: cause.told(),
+                },
+                HardwareError::Transient(err) => BackendError::Blocked {
+                    cause: CustodyBlockCause::Transient,
+                    detail: err.to_string(),
+                    remediation: "Try again shortly.".to_owned(),
+                },
+            });
         }
-        if let Some(item) = Self::item_of(key_ref) {
-            if state.open_handles.get(&item).is_some_and(|open| *open > 0) {
-                state.deleted_while_open += 1;
-                return Err(HardwareError::Transient(anyhow!(
-                    "a handle is open on the key still"
-                )));
-            }
-            state.keys.remove(&item);
+        let StorageReference::MacosSecureEnclave { item, .. } = storage else {
+            return Err(BackendError::Permanent {
+                cause: PermanentLossCause::PlatformMismatch,
+                detail: "storage reference is not for fake hardware".to_owned(),
+            });
+        };
+        let seed = self
+            .state
+            .lock()
+            .unwrap()
+            .keys
+            .get(item)
+            .copied()
+            .ok_or_else(|| BackendError::Permanent {
+                cause: PermanentLossCause::KeyErased,
+                detail: "fake hardware no longer keeps the key".to_owned(),
+            })?;
+        Ok(self.make_signer(seed))
+    }
+
+    fn delete_external(
+        &self,
+        storage: &super::identity_marker::StorageReference,
+    ) -> Result<(), super::identity_custody::BackendError> {
+        use super::identity_marker::StorageReference;
+        if let StorageReference::MacosSecureEnclave { item, .. } = storage {
+            self.state.lock().unwrap().keys.remove(item);
         }
         Ok(())
     }
@@ -896,143 +893,7 @@ impl HardwareKeyStore for FakeHardwareKeyStore {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
-
-    /// Each hardware key ref is kept flat, by the hardware that keeps it,
-    /// a Linux TPM's blobs as base64; a ref of any other shape, or with a
-    /// field more, is refused.
-    #[test]
-    fn hardware_key_refs_are_kept_flat_and_strictly() {
-        let item = ItemId::random();
-        for (key_ref, kept) in [
-            (
-                HardwareKeyRef::MacosSecureEnclave { item },
-                json!({ "kept_in": "macos_secure_enclave", "item": item.to_string() }),
-            ),
-            (
-                HardwareKeyRef::WindowsTpm { item },
-                json!({ "kept_in": "windows_tpm", "item": item.to_string() }),
-            ),
-            (
-                HardwareKeyRef::LinuxTpm {
-                    parent_srk: LinuxTpmParentSrk::Persistent0x81000001,
-                    private_blob: vec![0, 1, 2, 250],
-                    public_blob: b"public".to_vec(),
-                },
-                json!({
-                    "kept_in": "linux_tpm",
-                    "parent_srk": "persistent_0x81000001",
-                    "private_blob": "AAEC+g==",
-                    "public_blob": "cHVibGlj",
-                }),
-            ),
-        ] {
-            assert_eq!(serde_json::to_value(&key_ref).unwrap(), kept);
-            assert_eq!(
-                serde_json::from_value::<HardwareKeyRef>(kept.clone()).unwrap(),
-                key_ref
-            );
-            let mut more = kept;
-            more["later"] = json!(true);
-            assert!(serde_json::from_value::<HardwareKeyRef>(more).is_err());
-        }
-        assert_eq!(
-            serde_json::to_value(LinuxTpmParentSrk::TransientOwnerEccP256).unwrap(),
-            json!("transient_owner_ecc_p256")
-        );
-    }
-
-    /// With no hardware kept in, none is available, and a key ref naming
-    /// another platform's hardware is refused for good, as one of this
-    /// platform's is not.
-    #[test]
-    fn no_hardware_is_unavailable_and_refuses_another_platforms_keys_for_good() {
-        let store = NoHardwareKeyStore;
-        assert_eq!(
-            store.probe(),
-            HardwareProbe::Unavailable(HardwareCause::NoBackend)
-        );
-        assert!(matches!(
-            store.create("label"),
-            Err(HardwareError::Unavailable(HardwareCause::NoBackend))
-        ));
-        let item = ItemId::random();
-        for key_ref in [
-            HardwareKeyRef::MacosSecureEnclave { item },
-            HardwareKeyRef::WindowsTpm { item },
-            HardwareKeyRef::LinuxTpm {
-                parent_srk: LinuxTpmParentSrk::TransientOwnerEccP256,
-                private_blob: vec![1],
-                public_blob: vec![2],
-            },
-        ] {
-            let opened = store.open(&key_ref).err().unwrap();
-            if key_ref.native_here() {
-                assert!(matches!(
-                    opened,
-                    HardwareError::Unavailable(HardwareCause::NoBackend)
-                ));
-            } else {
-                assert!(matches!(
-                    opened,
-                    HardwareError::PermanentRefusal(PermanentLossReason::PlatformMismatch)
-                ));
-            }
-        }
-    }
-
-    /// Bounded hardware answers as the hardware it bounds does, while that
-    /// answers in time.
-    #[test]
-    fn bounded_hardware_answers_as_its_hardware_does() {
-        let fake = Arc::new(FakeHardwareKeyStore::new(FakeKind::WindowsTpm));
-        let store = BoundedHardwareStore::new(fake.clone(), Duration::from_secs(10));
-        assert_eq!(store.backend_name(), "TPM 2.0");
-        assert_eq!(store.probe(), HardwareProbe::Available);
-        let (key_ref, signer) = store.create("label").unwrap();
-        signer.sign(b"message").unwrap();
-        let opened = store.open(&key_ref).unwrap();
-        assert_eq!(opened.public_key(), signer.public_key());
-        assert!(
-            store.delete(&key_ref).is_err(),
-            "the fake refuses to delete a key a handle is open on"
-        );
-        drop((signer, opened));
-        store.delete(&key_ref).unwrap();
-        assert_eq!(fake.deleted_while_open(), 1);
-        assert!(matches!(
-            store.open(&key_ref),
-            Err(HardwareError::PermanentRefusal(
-                PermanentLossReason::WindowsKeyLost
-            ))
-        ));
-        fake.set_probe(HardwareProbe::FixableBlock(HardwareCause::TpmLockout));
-        assert_eq!(
-            store.probe(),
-            HardwareProbe::FixableBlock(HardwareCause::TpmLockout)
-        );
-
-        fake.fail_create(Some(|| {
-            HardwareError::FixableBlock(HardwareCause::WindowsNetworkLogon)
-        }));
-        assert!(matches!(
-            store.create("label"),
-            Err(HardwareError::FixableBlock(
-                HardwareCause::WindowsNetworkLogon
-            ))
-        ));
-        fake.fail_delete(Some(|| {
-            HardwareError::PermanentRefusal(PermanentLossReason::WindowsKeyLost)
-        }));
-        assert!(matches!(
-            store.delete(&key_ref),
-            Err(HardwareError::PermanentRefusal(
-                PermanentLossReason::WindowsKeyLost
-            ))
-        ));
-    }
 
     /// Whatever stands in the way of keeping a key in hardware, its user is
     /// told what and what to do about it, in plain words: an operator
@@ -1097,51 +958,5 @@ mod tests {
             );
             assert_lowercase_domain_terms(reason.told());
         }
-    }
-
-    /// Hardware that does not answer in time is given up on: a probe, and
-    /// anything else, fails transiently. A key it makes
-    /// once its create has been given up on is deleted, as no marker will
-    /// name it.
-    #[test]
-    fn hardware_that_does_not_answer_in_time_is_given_up_on() {
-        let fake = Arc::new(FakeHardwareKeyStore::new(FakeKind::MacosSecureEnclave));
-        let store = BoundedHardwareStore::new(fake.clone(), Duration::from_millis(20));
-
-        let stalled = fake.stall_next();
-        let HardwareProbe::Transient(detail) = store.probe() else {
-            panic!("a probe given up on fails transiently");
-        };
-        assert_eq!(detail, "it did not answer within 20ms");
-        drop(stalled);
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while fake.calls().probes == 0 {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the probe given up on is answered"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
-
-        let stalled = fake.stall_next();
-        let Err(HardwareError::Transient(error)) = store.create("label") else {
-            panic!("a create given up on fails transiently");
-        };
-        assert_eq!(error.to_string(), "it did not answer within 20ms");
-        drop(stalled);
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while fake.calls().deletes == 0 {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the key made is deleted"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        assert_eq!(fake.key_count(), 0);
-        assert_eq!(
-            fake.deleted_while_open(),
-            0,
-            "the key is deleted once its handle is closed"
-        );
     }
 }

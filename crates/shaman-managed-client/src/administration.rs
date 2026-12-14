@@ -122,26 +122,6 @@ impl Administration {
         .await
     }
 
-    pub async fn new_short_code(&self) -> Result<crate::protocol::IssuedShortCode> {
-        self.post_without_body(
-            &["pairing", "invites", "short-code"],
-            "New short code command",
-        )
-        .await
-    }
-
-    pub async fn fetch_short_invite(
-        &self,
-        request: crate::protocol::FetchShortInviteRequest,
-    ) -> Result<crate::protocol::DeliveredInvite> {
-        self.post(
-            &["pairing", "invites", "delivery"],
-            &request,
-            "Short Invite delivery command",
-        )
-        .await
-    }
-
     /// Reads whether `interactive_pairing` is currently enabled on this Server.
     pub async fn interactive_pairing_status(&self) -> Result<InteractivePairingStatus> {
         self.get(

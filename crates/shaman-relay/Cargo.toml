@@ -12,6 +12,7 @@ anyhow = "1.0.99"
 async-trait = "0.1"
 axum = { version = "0.8.4", features = ["ws"] }
 base64 = "0.22.1"
+blake3 = "1.8.2"
 clap = { version = "4.5.46", features = ["derive", "env"] }
 diesel = { version = "2", features = ["returning_clauses_for_sqlite_3_35", "sqlite"] }
 diesel_migrations = "2"

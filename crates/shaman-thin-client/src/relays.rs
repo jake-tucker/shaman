@@ -612,7 +612,12 @@ impl RelayWays for Joining {
         standing(&self.client, relay) != Standing::NoLogin
     }
 
-    fn join(&self, relay: String, server: Vec<u8>, wanted: Wanted) -> RelayJoin {
+    fn join(
+        &self,
+        relay: String,
+        server: shaman_identity::Fingerprint,
+        wanted: Wanted,
+    ) -> RelayJoin {
         let client = self.client.clone();
         Box::pin(async move {
             let joined = client.joiner().join(&relay, server, &wanted).await;

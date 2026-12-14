@@ -874,7 +874,6 @@ fn moving_to_hardware_from_an_invite_lists_the_peers_anew() {
                 invite: "shaman-v1-example".to_owned().into(),
                 serial: 1,
                 ways: vec![Way::Direct("10.0.0.8:7777".parse().unwrap())],
-                short_code: None,
             },
         })
         .unwrap();

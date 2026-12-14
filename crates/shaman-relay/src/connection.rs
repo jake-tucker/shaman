@@ -24,25 +24,22 @@ use axum::{
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use ring::rand::{SecureRandom, SystemRandom};
 use shaman_relay_protocol::{
-    self as protocol, Bytes, Cap, MAX_MESSAGE_LEN, NONCE_LEN, Refusal, RelayMessage, ServerMessage,
-    Side, Version,
+    self as protocol, Cap, MAX_MESSAGE_LEN, NONCE_LEN, Refusal, Side, Version,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{
-    Clock, Peer, ProtocolMode,
-    admission::{self, Admission, Checks, Verdict, Verdicts},
-    caps::{
-        Idle, IdlePlace, Joined, LoginPlace, Logins, Place, ProofVerifier, RelayWorkloadCounters,
-    },
+    Clock, Peer,
+    admission::{Admission, Checks, Verdicts},
+    caps::{Idle, Joined, Logins, Place, ProofVerifier, RelayWorkloadCounters},
     connection_log::{ConnectionLog, Entry, Party, Room},
     connection_v2,
     forwarded::{self, TrustedProxy},
     identity::{IdentityProvider, LoginRefusal},
-    joiner::{Asking, Joiner, NotAsked, Waiting},
-    listing::{self, LOGINS_READ_AT_ONCE},
+    joiner::Joiner,
+    listing,
     standing::{Cut, Held, Holdings, Released},
-    store::{Parties, Recorded, Store},
+    store::{Parties, Store},
 };
 
 /// The most characters of the hostname a Server reports that the Relay keeps
@@ -129,10 +126,7 @@ pub(crate) struct Relay {
     pub(crate) logins_per_account: NonZeroU32,
     /// The connections joined for each Account, held to their cap.
     pub(crate) joined: Joined,
-    /// Which single protocol generation this Relay instance speaks (never dual
-    /// acceptance).
-    pub(crate) protocol_mode: ProtocolMode,
-    /// Bounded post-upgrade identity proof verifier (used on `unstable-2`).
+    /// Bounded post-upgrade identity proof verifier (`unstable-2`).
     pub(crate) verifier: ProofVerifier,
     /// Secret-free relay workload counters separated from endpoint signing.
     pub(crate) workload: Arc<RelayWorkloadCounters>,
@@ -231,12 +225,7 @@ pub(crate) async fn connect(
             // conversation allows from here.
             begun.begin();
             async move {
-                match relay.protocol_mode {
-                    ProtocolMode::Unstable1 => converse(socket, relay, address, named).await,
-                    ProtocolMode::Unstable2 => {
-                        connection_v2::converse(socket, relay, address, named).await
-                    }
-                }
+                connection_v2::converse(socket, relay, address, named).await;
             }
         })
 }
@@ -251,611 +240,12 @@ fn named_fingerprint(headers: &HeaderMap) -> Option<String> {
     }
 }
 
-/// Converses with the Server whose connection comes from `address`, which
-/// named the fingerprint `named` as it opened it.
-async fn converse(socket: WebSocket, relay: Arc<Relay>, address: IpAddr, named: Option<String>) {
-    let mut channel = Channel {
-        socket,
-        send_timeout: relay.send_timeout,
-        keepalive: relay.keepalive,
-        address,
-        closed: false,
-    };
-    let mut stopping = relay.stopping.clone();
-    // A connection that ends says so, if the Server takes it in time; a
-    // stopping Relay lets every connection go at once, however full it is,
-    // saying goodbye or not — the joins it carries among them.
-    tokio::select! {
-        _ = stopping.wait_for(|stopping| *stopping) => {}
-        () = async move {
-            match serve(&mut channel, &relay, named.as_deref()).await {
-                Ok(Some(handover)) => hand_over(channel, handover).await,
-                Ok(None) | Err(Ended) => {
-                    channel.close(None).await;
-                }
-            }
-        } => {}
-    }
-}
-
-/// Hands the connection a Server took a join up on to the Server that asked
-/// for the join, which carries it from then on; where that Server has gone
-/// meanwhile, the join is refused.
-async fn hand_over(
-    channel: Channel,
-    Handover {
-        taker,
-        parties,
-        held,
-    }: Handover,
-) {
-    if let Err(Accepted { mut channel, .. }) = taker.send(Accepted {
-        channel,
-        parties,
-        held,
-    }) {
-        let _ = channel
-            .send(&refused(
-                Refusal::Unexpected,
-                "the Server that asked for this join has gone",
-            ))
-            .await;
-        channel.close(None).await;
-    }
-}
-
-/// Hears the Server prove itself, then answers what it asks until it goes:
-/// what takes over the connection where the Server takes a join up on it.
-/// `named` is the fingerprint it named as it opened the connection.
-async fn serve(
-    channel: &mut Channel,
-    relay: &Relay,
-    named: Option<&str>,
-) -> Result<Option<Handover>, Ended> {
-    let (offered, key) = match greeting(channel, relay).await? {
-        ServerMessage::Hello { versions, key } => (versions, key.0),
-        _ => {
-            return channel
-                .refuse(Refusal::Unexpected, "a Server begins by saying hello")
-                .await;
-        }
-    };
-    let version = match protocol::agree(&offered, &relay.versions) {
-        Ok(version) => version,
-        Err(behind) => {
-            let message = mismatch(&offered, &relay.versions, behind);
-            return channel
-                .refuse(
-                    Refusal::VersionNotSupported {
-                        versions: relay.versions.clone(),
-                        behind,
-                    },
-                    message,
-                )
-                .await;
-        }
-    };
-    if !protocol::supports_key(&key) {
-        return channel
-            .refuse(
-                Refusal::UnsupportedKey,
-                "the Server's identity key is of a kind this Relay cannot check",
-            )
-            .await;
-    }
-    // A Relay spread over Accounts sends a connection on by the fingerprint
-    // it named before the key is proven, so every Relay holds the Server to
-    // having named its own (ADR-0090).
-    match named {
-        None => {
-            return channel
-                .refuse(
-                    Refusal::Unexpected,
-                    "this Server did not name its identity key's fingerprint as it opened the \
-                     connection, as this Relay needs every Server to: update Shaman on this \
-                     machine",
-                )
-                .await;
-        }
-        Some(named) if named != protocol::fingerprint(&key) => {
-            return channel
-                .refuse(
-                    Refusal::Unexpected,
-                    "the fingerprint this Server named as it opened the connection is not that \
-                     of the identity key it said hello with",
-                )
-                .await;
-        }
-        Some(_) => {}
-    }
-    let nonce = fresh_nonce();
-    channel
-        .send(&RelayMessage::Challenge {
-            version,
-            nonce: Bytes(nonce.to_vec()),
-            relay: relay.public_address.clone(),
-        })
-        .await?;
-    let signature = match greeting(channel, relay).await? {
-        ServerMessage::Proof { signature } => signature.0,
-        _ => {
-            return channel
-                .refuse(
-                    Refusal::Unexpected,
-                    "a Server proves its key before asking anything",
-                )
-                .await;
-        }
-    };
-    if protocol::verify_proof(&relay.public_address, &key, &nonce, &signature).is_err() {
-        let message = format!(
-            "the proof is not a signature by the key the Server named over this challenge for \
-             this Relay, known as {}",
-            relay.public_address
-        );
-        return channel.refuse(Refusal::WrongProof, message).await;
-    }
-    // The connection stands on the Server's Login while the Login stands,
-    // and is cut the moment it stops.
-    let (login, mut held) = {
-        let standing = relay.standing.lock().await;
-        match relay.store.standing(&key, relay.fresh_since()).await {
-            Ok(Some((account, _))) if standing.undecided(account) => {
-                drop(standing);
-                return channel
-                    .refuse(
-                        Refusal::Unavailable,
-                        "this Relay could not tell, as it started, whether its rules still admit \
-                         the Account this Server is logged in under, and refuses it until it can; \
-                         try again shortly",
-                    )
-                    .await;
-            }
-            Ok(login) => {
-                let login = login.filter(|(account, _)| !standing.has_lapsed(*account));
-                let held = login.as_ref().map(|(account, _)| {
-                    relay.holdings.hold(&standing, vec![key.clone()], *account)
-                });
-                (login.map(|(_, login)| login), held)
-            }
-            Err(error) => {
-                drop(standing);
-                return unreadable(channel, error).await;
-            }
-        }
-    };
-    channel.send(&RelayMessage::Proven { login }).await?;
-    // Proven, the connection is idle until its Server asks something of it,
-    // and is idle again each time what it asked is done with, held to the
-    // Server's cap on idle connections whenever it stays idle past a moment.
-    loop {
-        let stands = held.is_some();
-        let asked = tokio::select! {
-            asked = asked_while_idle(channel, relay, &key, stands) => asked?,
-            why = cut(&mut held) => return cut_off(channel, why).await,
-        };
-        match asked {
-            ServerMessage::BeginLogin { hostname } => {
-                log_in(channel, relay, &key, label(&hostname), &mut held).await?;
-            }
-            ServerMessage::Forget => {
-                let forgotten = {
-                    let standing = relay.standing.lock().await;
-                    let forgotten = relay.store.forget(&key).await;
-                    relay.cut(&standing, std::slice::from_ref(&key), Cut::Refused);
-                    forgotten
-                };
-                if let Err(error) = forgotten {
-                    return unreadable(channel, error).await;
-                }
-                channel.send(&RelayMessage::Forgotten).await?;
-                return Ok(None);
-            }
-            ServerMessage::Wait => {
-                let waiting = {
-                    let standing = relay.standing.lock().await;
-                    relay
-                        .store
-                        .account_of(&key, relay.fresh_since())
-                        .await
-                        .map(|account| {
-                            account
-                                .filter(|account| standing.stands(*account))
-                                .map(|account| {
-                                    (
-                                        relay.joiner.wait(key.clone()),
-                                        relay.holdings.hold(&standing, vec![key.clone()], account),
-                                    )
-                                })
-                        })
-                };
-                match waiting {
-                    Ok(Some((waiting, held))) => return wait(channel, waiting, held).await,
-                    Ok(None) => channel.send(&login_needed()).await?,
-                    Err(error) => return unreadable(channel, error).await,
-                }
-            }
-            ServerMessage::Join { server } => {
-                if join(channel, relay, &key, &server.0).await? {
-                    return Ok(None);
-                }
-            }
-            ServerMessage::Accept { join } => match take_up(relay, &join.0, &key).await {
-                Ok(Some(handover)) => return Ok(Some(handover)),
-                Ok(None) => {
-                    channel
-                        .send(&refused(
-                            Refusal::Unexpected,
-                            "no join by that name awaits this Server",
-                        ))
-                        .await?;
-                }
-                Err(error) => return unreadable(channel, error).await,
-            },
-            ServerMessage::ListLogins => match logins_listed(relay, &key).await {
-                Ok(Some(listed)) => channel.send(&listed).await?,
-                Ok(None) => channel.send(&login_needed()).await?,
-                Err(error) => return unreadable(channel, error).await,
-            },
-            ServerMessage::Hello { .. } | ServerMessage::Proof { .. } => {
-                channel
-                    .send(&refused(
-                        Refusal::Unexpected,
-                        "the Server has already proven its key",
-                    ))
-                    .await?;
-            }
-            ServerMessage::Unrecognized => {
-                channel
-                    .send(&refused(
-                        Refusal::Unexpected,
-                        "the Relay does not recognize what the Server asked",
-                    ))
-                    .await?;
-            }
-        }
-    }
-}
-
-/// What the Relay answers the Server whose key is `key` asking which other
-/// Logins stand under its Account, where its Login stands as it asks: the
-/// Account is read afresh for each asking, under the standing lock, so nothing
-/// the connection was told as it proved itself, and no Login that has lapsed,
-/// moved or been removed since, answers for it.
-async fn logins_listed(relay: &Relay, key: &[u8]) -> anyhow::Result<Option<RelayMessage>> {
-    let standing = relay.standing.lock().await;
-    let Some(account) = relay
-        .store
-        .account_of(key, relay.fresh_since())
-        .await?
-        .filter(|account| standing.stands(*account))
-    else {
-        return Ok(None);
-    };
-    // One more than is read at once says there are more than that.
-    let mut logins = relay
-        .store
-        .logins_under(account, key, LOGINS_READ_AT_ONCE + 1)
-        .await?;
-    let more = logins.len() > LOGINS_READ_AT_ONCE;
-    logins.truncate(LOGINS_READ_AT_ONCE);
-    Ok(Some(listing::answer(logins, more, |key| {
-        relay.joiner.waits(key)
-    })))
-}
-
-/// A place for the connection of the Server whose key is `key` among its
-/// idle connections, where its Login stands on it, as `stands` says, or where
-/// it does not: refusing it, and ending the connection, where the Server
-/// holds as many as it may.
-async fn idle_place(
-    channel: &mut Channel,
-    relay: &Relay,
-    key: &[u8],
-    stands: bool,
-) -> Result<IdlePlace, Ended> {
-    match relay.idle.take(key, stands) {
-        Some(place) => Ok(place),
-        None => {
-            let limit = relay.idle.limit(stands);
-            let message = if stands {
-                format!(
-                    "this Server holds {limit} idle connections at this Relay, as many as it may; \
-                     it is let have another once one ends or is put to use"
-                )
-            } else {
-                format!(
-                    "this Server holds {limit} idle connections at this Relay, as many as a \
-                     Server holding no Login there may; it is let have another once one ends or \
-                     is put to use"
-                )
-            };
-            channel.refuse(Refusal::Unavailable, message).await
-        }
-    }
-}
-
-/// The next thing the Server whose key is `key` asks on a connection idle
-/// until it does, where its Login stands on the connection, as `stands` says,
-/// or where it does not. The connection counts among the Server's idle
-/// connections only once it has stayed idle past the Relay's idle grace —
-/// within which a Server asks what it came for — so a burst of connections
-/// each put to use at once is never refused; from then on it holds its place
-/// until the Server asks, and is refused and ended where the Server holds as
-/// many as it may. One whose Login does not stand on it is let go once it has
-/// asked nothing for the Relay's idle timeout for connections holding no
-/// Login.
-async fn asked_while_idle(
-    channel: &mut Channel,
-    relay: &Relay,
-    key: &[u8],
-    stands: bool,
-) -> Result<ServerMessage, Ended> {
-    let let_go_at =
-        (!stands).then(|| tokio::time::Instant::now() + relay.idle_timeout_without_login);
-    if let Ok(asked) = tokio::time::timeout(relay.idle_grace, asked_by(channel, let_go_at)).await {
-        return asked;
-    }
-    let _place = idle_place(channel, relay, key, stands).await?;
-    asked_by(channel, let_go_at).await
-}
-
-/// The next thing the Server asks on `channel`, by `let_go_at` where it is
-/// given, or the connection is let go.
-async fn asked_by(
-    channel: &mut Channel,
-    let_go_at: Option<tokio::time::Instant>,
-) -> Result<ServerMessage, Ended> {
-    match let_go_at {
-        Some(at) => tokio::time::timeout_at(at, channel.receive())
-            .await
-            .unwrap_or(Err(Ended)),
-        None => channel.receive().await,
-    }
-}
-
-/// Has a Server wait on this connection to be reached, as `waiting`, telling
-/// it of each join asked of it, until the connection ends or its Login stops
-/// standing, which `held` says. A waiting connection does nothing else.
-async fn wait(
-    channel: &mut Channel,
-    mut waiting: Waiting<Accepted>,
-    mut held: Held,
-) -> Result<Option<Handover>, Ended> {
-    channel.send(&RelayMessage::Waiting).await?;
-    loop {
-        tokio::select! {
-            why = held.cut() => return cut_off(channel, why).await,
-            reach = waiting.reaches.recv() => {
-                let Some(join) = reach else {
-                    return Ok(None);
-                };
-                channel.send(&RelayMessage::Reach { join: Bytes(join) }).await?;
-            }
-            spoken = channel.receive() => {
-                spoken?;
-                channel
-                    .send(&refused(
-                        Refusal::Unexpected,
-                        "a waiting Server asks nothing on the connection it waits on",
-                    ))
-                    .await?;
-            }
-        }
-    }
-}
-
-/// Joins the Server whose key is `key` to the one whose key is `server`,
-/// where both Logins stand under one Account, that Account has fewer
-/// connections joined than its cap allows, that one waits to be reached, and
-/// the connection log has room to record the join: once it takes the join
-/// up, carries the bytes between the two connections until either ends,
-/// answering whether it did. A refused Server may ask again.
-async fn join(
-    channel: &mut Channel,
-    relay: &Relay,
-    key: &[u8],
-    server: &[u8],
-) -> Result<bool, Ended> {
-    let not_waiting = |message| refused(Refusal::NotWaiting, message);
-    // The join's place against its Account's cap, and room for its line in
-    // the connection log, are held from just before the join is asked — so
-    // no two joins take the last place, and a join made is always recorded —
-    // and are given back before anything is refused, so no refusal a Server
-    // leaves unread holds them.
-    let asked = {
-        let standing = relay.standing.lock().await;
-        match one_account(relay, &standing, key, server).await {
-            Ok(Ok(account)) => Ok(ask(relay, &standing, key, server, account)),
-            Ok(Err(refusal)) => Ok(Err(refusal)),
-            Err(error) => Err(error),
-        }
-    };
-    let (mut asking, reserved) = match asked {
-        Ok(Ok(asked)) => asked,
-        Ok(Err(refusal)) => return channel.send(&refusal).await.map(|()| false),
-        Err(error) => return unreadable(channel, error).await,
-    };
-    let taken_up = tokio::select! {
-        taken_up = tokio::time::timeout(relay.join_timeout, &mut asking.taken_up) => taken_up,
-        spoken = channel.receive() => {
-            spoken?;
-            drop(reserved);
-            return channel
-                .refuse(Refusal::Unexpected, "a Server waits for its join to be made")
-                .await;
-        }
-    };
-    drop(asking);
-    let Accepted {
-        channel: mut serving,
-        parties,
-        mut held,
-    } = match taken_up {
-        Ok(Ok(accepted)) => accepted,
-        // Given up: a Login it was between changed, or no longer stood under
-        // its Account as the Server named took it up.
-        Ok(Err(_)) => {
-            drop(reserved);
-            let refusal = {
-                let standing = relay.standing.lock().await;
-                one_account(relay, &standing, key, server).await
-            };
-            let refusal = match refusal {
-                Ok(Err(refusal)) => refusal,
-                Ok(Ok(_)) => not_waiting("the Server named did not take the join up"),
-                Err(error) => return unreadable(channel, error).await,
-            };
-            return channel.send(&refusal).await.map(|()| false);
-        }
-        Err(_) => {
-            drop(reserved);
-            return channel
-                .send(&not_waiting(
-                    "the Server named did not take the join up in time",
-                ))
-                .await
-                .map(|()| false);
-        }
-    };
-    if serving.send(&RelayMessage::Joined).await.is_err() {
-        drop(reserved);
-        return channel
-            .send(&not_waiting("the Server named went as it took the join up"))
-            .await
-            .map(|()| false);
-    }
-    // The join is made: from here it is owed its line in the connection log,
-    // however it ends, and holds its place until it has.
-    let Reserved { place, room } = reserved;
-    let entry = relay
-        .connection_log
-        .begin(room, parties, channel.address, serving.address);
-    channel.send(&RelayMessage::Joined).await?;
-    let cut = async {
-        held.cut().await;
-    };
-    carry(channel, serving, relay.send_timeout, entry, cut).await;
-    drop(place);
-    Ok(true)
-}
-
 /// What a join holds from just before it is asked until it ends, however it
 /// ends: its place against its Account's cap of joined connections, and room
 /// for its line in the connection log.
 pub(crate) struct Reserved {
     pub(crate) place: Place,
     pub(crate) room: Room,
-}
-
-/// Asks the Server whose key is `server`, for the one whose key is `key`, to
-/// take up a join between their Logins under `account`, while the standing
-/// lock is held, as `standing` shows: where the Account has a place for it
-/// against its cap, and the connection log room for its line, both of which
-/// the join holds from then on.
-fn ask(
-    relay: &Relay,
-    standing: &Verdicts,
-    key: &[u8],
-    server: &[u8],
-    account: i64,
-) -> Result<(Asking<Accepted>, Reserved), RelayMessage> {
-    let not_waiting = |message| refused(Refusal::NotWaiting, message);
-    let Some(place) = relay.joined.take(standing, account) else {
-        return Err(joins_capped(relay.joined.limit()));
-    };
-    let Some(room) = relay.connection_log.room() else {
-        return Err(refused(
-            Refusal::Unavailable,
-            "this Relay cannot record another joined connection just now, so it joins none; ask \
-             again later",
-        ));
-    };
-    let asking = relay
-        .joiner
-        .ask(server, key, account)
-        .map_err(|not_asked| match not_asked {
-            NotAsked::NotWaiting => {
-                not_waiting("the Server named is not waiting to be reached at this Relay")
-            }
-            NotAsked::Busy => {
-                not_waiting("the Server named has as many joins asked of it as it may; ask again")
-            }
-        })?;
-    Ok((asking, Reserved { place, room }))
-}
-
-/// The Account the Logins of the Server whose key is `key` and the one whose
-/// key is `server` both stand under, or why the Relay would join them under
-/// none, while the standing lock is held, as `standing` shows.
-async fn one_account(
-    relay: &Relay,
-    standing: &Verdicts,
-    key: &[u8],
-    server: &[u8],
-) -> anyhow::Result<Result<i64, RelayMessage>> {
-    let fresh_since = relay.fresh_since();
-    let stands = |account: &i64| standing.stands(*account);
-    let Some(joining) = relay
-        .store
-        .account_of(key, fresh_since)
-        .await?
-        .filter(stands)
-    else {
-        return Ok(Err(login_needed()));
-    };
-    Ok(
-        match relay
-            .store
-            .account_of(server, fresh_since)
-            .await?
-            .filter(stands)
-        {
-            None => Err(refused(
-                Refusal::UnknownServer,
-                "this Relay knows no Server by the identity key named",
-            )),
-            Some(serving) if serving != joining => Err(refused(
-                Refusal::DifferentAccounts,
-                "the Server named is logged in under another Account, and this Relay joins only \
-             Servers logged in under the same one",
-            )),
-            Some(account) => Ok(account),
-        },
-    )
-}
-
-/// Takes up the join named `name` for the Server whose key is `key`, where it
-/// was asked of that Server and both Logins it is between still stand under
-/// the Account it was asked under: what hands the taker's connection on to
-/// the Server that asked for it, with those Logins as they stand, and the
-/// join held as standing on them from then on.
-async fn take_up(relay: &Relay, name: &[u8], key: &[u8]) -> anyhow::Result<Option<Handover>> {
-    let standing = relay.standing.lock().await;
-    let Some(taken_up) = relay.joiner.take_up(name, key) else {
-        return Ok(None);
-    };
-    if !standing.stands(taken_up.account) {
-        return Ok(None);
-    }
-    let parties = relay
-        .store
-        .parties(
-            &taken_up.asker_key,
-            key,
-            taken_up.account,
-            relay.fresh_since(),
-        )
-        .await?;
-    Ok(parties.map(|parties| Handover {
-        taker: taken_up.taker,
-        parties,
-        held: relay.holdings.hold(
-            &standing,
-            vec![taken_up.asker_key, key.to_vec()],
-            taken_up.account,
-        ),
-    }))
 }
 
 /// Carries the bytes of two joined connections between them, each binary
@@ -964,316 +354,12 @@ fn quiet_for(keepalive: Duration) -> tokio::time::Interval {
     quiet
 }
 
-/// Logs in the Server whose key is `key` through the Relay's identity
-/// provider, telling it where its user goes to log in and then how the login
-/// ended: forming its Login only where the Relay's rules admit who logged in,
-/// asked as the login ends. A Server that goes, or speaks, before it ends
-/// abandons it. The connection, as `held` says, stands on the Login formed.
-async fn log_in(
-    channel: &mut Channel,
-    relay: &Relay,
-    key: &[u8],
-    hostname: String,
-    held: &mut Option<Held>,
-) -> Result<(), Ended> {
-    let Some(mut place) = relay.logins.begin(key) else {
-        return channel
-            .send(&refused(
-                Refusal::LoginUnavailable,
-                "this Relay has as many logins under way at once as it takes; log in again in a \
-                 minute",
-            ))
-            .await;
-    };
-    let login = match attending(channel, &mut place, relay.provider.begin_login()).await? {
-        Ok(login) => login,
-        Err(refusal) => {
-            drop(place);
-            return channel.send(&login_refused(refusal)).await;
-        }
-    };
-    channel
-        .send(&RelayMessage::LoginStarted {
-            verification_uri: login.verification_uri.clone(),
-            user_code: login.user_code.clone(),
-            expires_in_seconds: u64::try_from(login.expires_in.as_millis().div_ceil(1000))
-                .unwrap_or(u64::MAX),
-        })
-        .await?;
-    let outcome = attending(
-        channel,
-        &mut place,
-        tokio::time::timeout(login.expires_in, relay.provider.finish_login(&login)),
-    )
-    .await?
-    .unwrap_or(Err(LoginRefusal::Expired));
-    let identity = match outcome {
-        Ok(identity) => identity,
-        Err(refusal) => {
-            drop(place);
-            return channel.send(&login_refused(refusal)).await;
-        }
-    };
-    let provider = relay.provider.name();
-    // The rules are asked with nothing held, and what they find takes effect
-    // under the standing lock only where no asking begun later has found
-    // otherwise since.
-    let check = relay.checks.begin(provider, &identity.subject);
-    let verdict = attending(
-        channel,
-        &mut place,
-        relay
-            .admission
-            .decide(provider, &identity, relay.admission_timeout),
-    )
-    .await?;
-    // The login has ended, however it is told: its place is free for
-    // another from here.
-    drop(place);
-    match verdict {
-        Verdict::Admitted => {}
-        // A refusal is news of the identity's Account as well: it lapses at
-        // once, as it would at the Relay's next check.
-        Verdict::NotAdmitted => {
-            return match admission::refuse(relay, &check).await {
-                Ok(()) => {
-                    channel
-                        .send(&not_admitted(provider, &identity.username))
-                        .await
-                }
-                Err(error) => unreadable(channel, error).await,
-            };
-        }
-        Verdict::Undecided(why) => {
-            tracing::warn!("a login was refused, as the admission rules could not tell: {why}");
-            return channel
-                .send(&refused(
-                    Refusal::LoginUnavailable,
-                    "the Relay could not tell just now whether it admits you; log in again later",
-                ))
-                .await;
-        }
-    }
-    let username = identity.username.clone();
-    let formed = {
-        let mut standing = relay.standing.lock().await;
-        if standing.may_admit(&check) {
-            let recorded = relay
-                .store
-                .record_login(
-                    provider,
-                    identity,
-                    key,
-                    hostname,
-                    relay.clock.now(),
-                    relay.logins_per_account,
-                )
-                .await;
-            if let Ok(Some(recorded)) = &recorded {
-                standing.admitted(&check);
-                // Logged in as afresh, the Account is restored, whatever
-                // lapse of it the Relay has yet to record.
-                standing.restored(recorded.id);
-                relay.joiner.give_up_joins_of(key);
-                // A Login moved to another Account carries nothing that stood
-                // on it under the one before.
-                if recorded.moved() {
-                    relay.cut(&standing, &[key.to_vec()], Cut::Moved);
-                }
-                *held = Some(
-                    relay
-                        .holdings
-                        .hold(&standing, vec![key.to_vec()], recorded.id),
-                );
-            }
-            recorded.map(|recorded| recorded.map_or(Formed::AtCap, Formed::Recorded))
-        } else {
-            Ok(Formed::Outranked)
-        }
-    };
-    match formed {
-        Ok(Formed::Recorded(recorded)) => {
-            channel
-                .send(&RelayMessage::LoginDone {
-                    account: recorded.account,
-                })
-                .await
-        }
-        Ok(Formed::AtCap) => {
-            channel
-                .send(&logins_capped(
-                    provider,
-                    &username,
-                    relay.logins_per_account,
-                ))
-                .await
-        }
-        Ok(Formed::Outranked) => channel.send(&not_admitted(provider, &username)).await,
-        Err(error) => unreadable(channel, error).await,
-    }
-}
-
-/// What `work`, a step of a Server's login the Relay waits on its identity
-/// provider for, comes to — while the connection is kept as it would be
-/// otherwise: pinged each keepalive interval it is quiet, so a reverse proxy
-/// that closes idle connections keeps it however slowly the provider
-/// answers. A Server that goes, or speaks, before it is done abandons the
-/// login, and one that begins another login, as `place` says, gives this one
-/// up.
-async fn attending<T>(
-    channel: &mut Channel,
-    place: &mut LoginPlace,
-    work: impl Future<Output = T>,
-) -> Result<T, Ended> {
-    tokio::select! {
-        done = work => Ok(done),
-        spoken = channel.receive() => {
-            spoken?;
-            channel
-                .refuse(Refusal::Unexpected, "a Server waits for its login to end")
-                .await
-        }
-        () = place.given_up() => {
-            channel
-                .refuse(
-                    Refusal::LoginUnavailable,
-                    "this login was given up for a later login this Server began, since a \
-                     Server logs in on one connection at a time",
-                )
-                .await
-        }
-    }
-}
-
-/// How a login the rules admitted ended.
-enum Formed {
-    /// Its Login was formed, as recorded.
-    Recorded(Recorded),
-    /// Its Account holds as many Logins as it may, so none was formed, and
-    /// nothing standing was touched.
-    AtCap,
-    /// An asking of the rules begun after this one found they do not admit
-    /// the identity, which outranks what this one found.
-    Outranked,
-}
-
-/// Ends the connection on a failure to read or write the Relay's records,
-/// which the operator learns of from the Relay's log.
-async fn unreadable<T>(channel: &mut Channel, error: anyhow::Error) -> Result<T, Ended> {
-    tracing::error!("the Relay's records could not be used: {error:#}");
-    channel
-        .refuse(
-            Refusal::LoginUnavailable,
-            "the Relay could not use its records; its operator can see why in its log",
-        )
-        .await
-}
-
-/// What a Server says while proving itself, within the Relay's greeting
-/// timeout.
-async fn greeting(channel: &mut Channel, relay: &Relay) -> Result<ServerMessage, Ended> {
-    tokio::time::timeout(relay.greeting_timeout, channel.receive())
-        .await
-        .unwrap_or(Err(Ended))
-}
-
-fn login_refused(refusal: LoginRefusal) -> RelayMessage {
-    match refusal {
-        LoginRefusal::Denied => refused(Refusal::LoginDenied, "the login was refused"),
-        LoginRefusal::Expired => refused(
-            Refusal::LoginExpired,
-            "nobody finished the login before it expired",
-        ),
-        LoginRefusal::Unavailable(reason) => {
-            // Its operator may have something to put right: an identity
-            // provider's app misconfigured, say, or unreachable.
-            tracing::warn!("a login could not be made through the identity provider: {reason}");
-            refused(
-                Refusal::LoginUnavailable,
-                format!("the Relay cannot log anyone in just now: {reason}"),
-            )
-        }
-    }
-}
-
-fn login_needed() -> RelayMessage {
-    refused(
-        Refusal::LoginNeeded,
-        "this Server holds no Login at this Relay that stands; log in to it",
-    )
-}
-
-/// The refusal of a login by `username`, at `provider`, whose Account holds
-/// as many Logins as `cap` allows.
-fn logins_capped(provider: &str, username: &str, cap: NonZeroU32) -> RelayMessage {
-    refused(
-        Refusal::CapReached {
-            cap: Cap::Logins,
-            limit: u64::from(cap.get()),
-        },
-        format!(
-            "this Relay allows {cap} Logins under each Account, and {username} ({provider}) \
-             holds them all; a Server of theirs must forget its Login, or this Relay's \
-             operator remove one or raise the cap, before another logs in"
-        ),
-    )
-}
-
-/// The refusal of a join for an Account that has as many connections joined
-/// at once as `cap` allows.
-fn joins_capped(cap: NonZeroU32) -> RelayMessage {
-    refused(
-        Refusal::CapReached {
-            cap: Cap::JoinedConnections,
-            limit: u64::from(cap.get()),
-        },
-        format!(
-            "this Relay joins up to {cap} connections at once for each Account, and this \
-             Server's has that many; ask again once one ends, or ask this Relay's operator to \
-             raise the cap"
-        ),
-    )
-}
-
-/// What a connection standing on a Login that stops standing is told as it
-/// is cut.
-pub(crate) const STOPPED_STANDING: &str =
-    "this Server's Login at this Relay no longer stands; log in to it again";
-
-fn not_admitted(provider: &str, username: &str) -> RelayMessage {
-    refused(
-        Refusal::NotAdmitted,
-        format!(
-            "this Relay's rules do not admit {username} ({provider}); only its operator can \
-             change that"
-        ),
-    )
-}
-
 /// Returns once `held` has been cut, saying why, where the connection stands
 /// on a Login; never, where it stands on none.
 pub(crate) async fn cut(held: &mut Option<Held>) -> Cut {
     match held {
         Some(held) => held.cut().await,
         None => std::future::pending().await,
-    }
-}
-
-/// Ends a connection that stood on a Login, cut for `why`: telling its Server
-/// the Login needs renewing, where it stands no longer, or saying nothing,
-/// where it now stands under another Account, so the Server connects again
-/// and is told which.
-async fn cut_off(channel: &mut Channel, why: Cut) -> Result<Option<Handover>, Ended> {
-    match why {
-        Cut::Refused => channel.refuse(Refusal::LoginNeeded, STOPPED_STANDING).await,
-        Cut::Moved => Ok(None),
-    }
-}
-
-fn refused(refusal: Refusal, message: impl Into<String>) -> RelayMessage {
-    RelayMessage::Refused {
-        refusal,
-        message: message.into(),
     }
 }
 
@@ -1376,27 +462,6 @@ pub(crate) fn mismatch_v2(offered: &[Version], spoken: &[Version], behind: Side)
     }
 }
 
-/// Says which side of a version mismatch is behind, and so which to upgrade.
-pub(crate) fn mismatch(offered: &[Version], spoken: &[Version], behind: Side) -> String {
-    let named = |versions: &[Version]| {
-        versions
-            .iter()
-            .max()
-            .map_or_else(|| "none".to_owned(), Version::to_string)
-    };
-    let (offered, spoken) = (named(offered), named(spoken));
-    match behind {
-        Side::Server => format!(
-            "this Relay speaks Relay protocol {spoken} and the Server {offered}: the Server is \
-             behind, so upgrade Shaman on it"
-        ),
-        Side::Relay => format!(
-            "this Relay speaks Relay protocol {spoken} and the Server {offered}: the Relay is \
-             behind, so its operator must upgrade it"
-        ),
-    }
-}
-
 /// The hostname a Server reported, as the label its Login keeps: what a
 /// reader can see of it, within [`MAX_HOSTNAME_CHARS`].
 pub(crate) fn label(hostname: &str) -> String {
@@ -1458,11 +523,6 @@ impl<S: Socket> Channel<S> {
         self.address
     }
 
-    async fn send(&mut self, message: &RelayMessage) -> Result<(), Ended> {
-        let text = serde_json::to_string(message).expect("a Relay message always encodes");
-        self.deliver(Message::Text(text.into())).await
-    }
-
     pub(crate) async fn send_v2(
         &mut self,
         message: &protocol::v2::RelayMessage,
@@ -1505,16 +565,6 @@ impl<S: Socket> Channel<S> {
         }
     }
 
-    /// Refuses what the Server asked and ends the connection.
-    async fn refuse<T>(
-        &mut self,
-        refusal: Refusal,
-        message: impl Into<String>,
-    ) -> Result<T, Ended> {
-        self.send(&refused(refusal, message)).await?;
-        Err(Ended)
-    }
-
     pub(crate) async fn refuse_v2<T>(
         &mut self,
         refusal: Refusal,
@@ -1522,34 +572,6 @@ impl<S: Socket> Channel<S> {
     ) -> Result<T, Ended> {
         self.send_v2(&refused_v2(refusal, message)).await?;
         Err(Ended)
-    }
-
-    /// The next thing the Server says, pinging it each keepalive interval it
-    /// says nothing in, so a reverse proxy that closes idle connections keeps
-    /// one the Server waits on — to be reached, or for its login to end. A
-    /// frame that is no message of this protocol is answered as one the Relay
-    /// does not recognize.
-    async fn receive(&mut self) -> Result<ServerMessage, Ended> {
-        let mut quiet = quiet_for(self.keepalive);
-        loop {
-            let frame = tokio::select! {
-                frame = self.socket.next() => frame,
-                _ = quiet.tick() => {
-                    self.deliver(Message::Ping(Default::default())).await?;
-                    continue;
-                }
-            };
-            match frame {
-                Some(Ok(Message::Text(text))) => {
-                    return Ok(
-                        serde_json::from_str(text.as_str()).unwrap_or(ServerMessage::Unrecognized)
-                    );
-                }
-                Some(Ok(Message::Binary(_))) => return Ok(ServerMessage::Unrecognized),
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                Some(Ok(Message::Close(_)) | Err(_)) | None => return Err(Ended),
-            }
-        }
     }
 
     pub(crate) async fn receive_v2(&mut self) -> Result<protocol::v2::ServerMessage, Ended> {
@@ -1927,23 +949,23 @@ mod tests {
 
     #[test]
     fn a_mismatch_says_which_side_is_behind() {
-        let behind_server = mismatch(
+        let behind_server = mismatch_v2(
             &[Version::Unstable(1)],
             &[Version::Unstable(2)],
             Side::Server,
         );
         assert!(
-            behind_server.contains("the Server is behind"),
+            behind_server.contains("the server is behind"),
             "{behind_server}"
         );
         assert!(behind_server.contains("unstable-1") && behind_server.contains("unstable-2"));
-        let behind_relay = mismatch(
+        let behind_relay = mismatch_v2(
             &[Version::Unstable(3)],
             &[Version::Unstable(2)],
             Side::Relay,
         );
         assert!(
-            behind_relay.contains("the Relay is behind"),
+            behind_relay.contains("the relay is behind"),
             "{behind_relay}"
         );
     }

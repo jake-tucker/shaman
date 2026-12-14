@@ -28,9 +28,7 @@ use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
 
 use super::{
-    HardwareCause, HardwareError, HardwareKeyRef, HardwareKeyStore, HardwareProbe, HardwareSigning,
-    PermanentLossReason, TPM,
-    signer::{HandleFailure, HardwareSigner, SigningHandle},
+    HardwareCause, HardwareError, HardwareSigning, PermanentLossReason, TPM, signer::HandleFailure,
 };
 use crate::{
     secret_store::ItemId,
@@ -46,7 +44,6 @@ use crate::{
         },
         p256_der::{ecdsa_der_from_rs, p256_spki_from_xy},
     },
-    signer::IdentitySigner,
 };
 
 /// What a CNG call answers: `ERROR_SUCCESS`, or why it failed, as an
@@ -672,21 +669,6 @@ impl<N: NCrypt> KeyHandle<N> {
         self.0.ncrypt.finalize_key(self.0.raw, NCRYPT_SILENT_FLAG)
     }
 
-    /// The key, as a DER SubjectPublicKeyInfo.
-    fn public_key(&self) -> Result<[u8; 91], HardwareError> {
-        let blob_type = Wide::new(ECC_PUBLIC_BLOB);
-        let ncrypt = self.0.ncrypt;
-        let length = ncrypt
-            .export_key(self.0.raw, &blob_type, None, NCRYPT_SILENT_FLAG)
-            .map_err(failed(Doing::ExportKey))?;
-        let mut blob = vec![0; length];
-        let written = ncrypt
-            .export_key(self.0.raw, &blob_type, Some(&mut blob), NCRYPT_SILENT_FLAG)
-            .map_err(failed(Doing::ExportKey))?;
-        blob.truncate(written);
-        spki_from_ecc_public_blob(&blob).map_err(HardwareError::Transient)
-    }
-
     /// The key's ASN.1 DER ECDSA signature of the SHA-256 digest of
     /// `message`.
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, HandleFailure> {
@@ -722,193 +704,6 @@ impl<N: NCrypt> KeyHandle<N> {
 struct OpenedKey<N: NCrypt> {
     key: KeyHandle<N>,
     _provider: ProviderHandle<N>,
-}
-
-/// The user's key named `name`, opened, and its public key.
-fn open_named<N: NCrypt>(
-    ncrypt: &'static N,
-    name: &str,
-) -> Result<(OpenedKey<N>, [u8; 91]), HardwareError> {
-    let provider = ProviderHandle::open(ncrypt).map_err(failed(Doing::OpenProvider))?;
-    let key = provider.open_key(name).map_err(failed(Doing::OpenKey))?;
-    let public_key = key.public_key()?;
-    Ok((
-        OpenedKey {
-            key,
-            _provider: provider,
-        },
-        public_key,
-    ))
-}
-
-/// A new key of the user's named `name`, opened, and its public key: or why
-/// not, nothing of it kept.
-fn create_named<N: NCrypt>(
-    ncrypt: &'static N,
-    name: &str,
-) -> Result<(OpenedKey<N>, [u8; 91]), HardwareError> {
-    let provider = ProviderHandle::open(ncrypt).map_err(failed(Doing::OpenProvider))?;
-    let key = provider.create_key(name).map_err(failed(Doing::MakeKey))?;
-    let made = key
-        .finalize()
-        .map_err(failed(Doing::MakeKey))
-        .and_then(|()| key.public_key());
-    match made {
-        Ok(public_key) => Ok((
-            OpenedKey {
-                key,
-                _provider: provider,
-            },
-            public_key,
-        )),
-        Err(refused) => {
-            // Kept or not, nothing will use it.
-            if let Err(left) = key.delete() {
-                tracing::info!(
-                    "a TPM 2.0 key made but never used may be left, as {name}: CNG answered {left}"
-                );
-            }
-            Err(refused)
-        }
-    }
-}
-
-/// A key, as its signing thread holds it: opened again by its name where
-/// CNG answers that its handle no longer reaches it.
-struct CngHandle<N: NCrypt> {
-    opened: OpenedKey<N>,
-    ncrypt: &'static N,
-    name: String,
-    public_key: [u8; 91],
-}
-
-impl<N: NCrypt> SigningHandle for CngHandle<N> {
-    fn sign(&mut self, message: &[u8]) -> Result<Vec<u8>, HandleFailure> {
-        self.opened.key.sign(message)
-    }
-
-    fn reopen(&mut self) -> Result<(), HardwareError> {
-        let (opened, public_key) = open_named(self.ncrypt, &self.name)?;
-        if public_key != self.public_key {
-            return Err(HardwareError::PermanentRefusal(
-                PermanentLossReason::FingerprintMismatch,
-            ));
-        }
-        // The stale handles are freed as they are replaced.
-        self.opened = opened;
-        Ok(())
-    }
-}
-
-/// The item a Windows TPM key is named for, of the key `key_ref` names: a
-/// key of another platform's hardware is refused for good.
-fn item_of(key_ref: &HardwareKeyRef) -> Result<&ItemId, HardwareError> {
-    match key_ref {
-        HardwareKeyRef::WindowsTpm { item } => Ok(item),
-        HardwareKeyRef::MacosSecureEnclave { .. } | HardwareKeyRef::LinuxTpm { .. } => Err(
-            HardwareError::PermanentRefusal(PermanentLossReason::PlatformMismatch),
-        ),
-    }
-}
-
-/// What makes or opens a key by its name, and gives its public key.
-type OpensKey<N> = fn(&'static N, &str) -> Result<(OpenedKey<N>, [u8; 91]), HardwareError>;
-
-/// This PC's TPM 2.0, through CNG's Platform Crypto Provider: the hardware
-/// a Server on Windows keeps its identity key in.
-pub(crate) struct WindowsTpmKeyStore<N: NCrypt> {
-    ncrypt: &'static N,
-    signing: HardwareSigning,
-}
-
-impl<N: NCrypt> WindowsTpmKeyStore<N> {
-    /// The TPM 2.0 `ncrypt` reaches, its keys signing as `signing` says.
-    pub(crate) fn new(ncrypt: &'static N, signing: HardwareSigning) -> Self {
-        Self { ncrypt, signing }
-    }
-
-    /// What signs with the key named `name`, as `open` makes or opens it on
-    /// its signing thread: [`create_named`] or [`open_named`].
-    fn signer(&self, name: String, open: OpensKey<N>) -> Result<HardwareSigner, HardwareError> {
-        let ncrypt = self.ncrypt;
-        HardwareSigner::spawn(
-            move || {
-                let (opened, public_key) = open(ncrypt, &name)?;
-                let handle = CngHandle {
-                    opened,
-                    ncrypt,
-                    name,
-                    public_key,
-                };
-                Ok((public_key.to_vec(), handle))
-            },
-            self.signing,
-        )
-    }
-
-    /// Deletes the key named `name`, which may be gone already.
-    fn delete_named(&self, name: &str) -> Result<(), HardwareError> {
-        let provider = ProviderHandle::open(self.ncrypt).map_err(failed(Doing::OpenProvider))?;
-        match provider.open_key(name) {
-            Ok(key) => key.delete().map_err(failed(Doing::DeleteKey)),
-            Err(NTE_BAD_KEYSET | NTE_NO_KEY) => Ok(()),
-            // A key the TPM refuses (`TPM_20_E_INTEGRITY`, as after
-            // `Clear-Tpm`) cannot be opened, so CNG cannot delete it: its
-            // file under PCPKSP is left. That is answered as the refusal it
-            // is rather than as a key gone, so whatever deletes it (a reset
-            // giving the key up) logs what is left. The file is a blob no
-            // TPM will load again, so leaving it costs only its space.
-            Err(status) => Err(failed(Doing::OpenKey)(status)),
-        }
-    }
-}
-
-impl<N: NCrypt> HardwareKeyStore for WindowsTpmKeyStore<N> {
-    fn backend_name(&self) -> &'static str {
-        TPM
-    }
-
-    fn probe(&self) -> HardwareProbe {
-        let probed = ProviderHandle::open(self.ncrypt)
-            .map_err(failed(Doing::OpenProvider))
-            .and_then(|provider| provider.supports_p256().map_err(failed(Doing::ProbeP256)));
-        match probed {
-            Ok(()) => HardwareProbe::Available,
-            Err(HardwareError::Unavailable(cause)) => HardwareProbe::Unavailable(cause),
-            Err(HardwareError::FixableBlock(cause)) => HardwareProbe::FixableBlock(cause),
-            Err(other) => HardwareProbe::Transient(other.to_string()),
-        }
-    }
-
-    /// CNG shows its user no label for a key, so `label` is kept nowhere:
-    /// the key's name says whose it is.
-    fn create(&self, _label: &str) -> Result<(HardwareKeyRef, IdentitySigner), HardwareError> {
-        let item = ItemId::random();
-        let name = key_name(&item);
-        let signer = self.signer(name.clone(), create_named)?;
-        // A signer refused is dropped, its handle closed, before the key is
-        // deleted.
-        match IdentitySigner::new(signer) {
-            Ok(signer) => Ok((HardwareKeyRef::WindowsTpm { item }, signer)),
-            Err(refused) => {
-                if let Err(left) = self.delete_named(&name) {
-                    tracing::warn!(
-                        "a TPM 2.0 key made but never used is left, as {name}: {left:#}"
-                    );
-                }
-                Err(HardwareError::Transient(refused))
-            }
-        }
-    }
-
-    fn open(&self, key_ref: &HardwareKeyRef) -> Result<IdentitySigner, HardwareError> {
-        let name = key_name(item_of(key_ref)?);
-        IdentitySigner::new(self.signer(name, open_named)?).map_err(HardwareError::Transient)
-    }
-
-    fn delete(&self, key_ref: &HardwareKeyRef) -> Result<(), HardwareError> {
-        self.delete_named(&key_name(item_of(key_ref)?))
-    }
 }
 
 /// CNG itself, through `ncrypt.dll`.
@@ -1170,11 +965,17 @@ impl NCrypt for WindowsNCrypt {
     }
 }
 
-/// The TPM 2.0 of the PC this Server runs on.
+/// Best-effort deletion of a retired pre-cutover Windows TPM P-256 CNG key
+/// during automatic legacy migration (ADR-0117).
 #[cfg(windows)]
-pub(crate) fn platform_windows_tpm(signing: HardwareSigning) -> Arc<dyn HardwareKeyStore> {
+pub(crate) fn delete_legacy_windows_tpm_key(item: &ItemId) -> Result<(), HardwareError> {
     static NCRYPT: WindowsNCrypt = WindowsNCrypt;
-    Arc::new(WindowsTpmKeyStore::new(&NCRYPT, signing))
+    let provider = ProviderHandle::open(&NCRYPT).map_err(failed(Doing::OpenProvider))?;
+    match provider.open_key(&key_name(item)) {
+        Ok(key) => key.delete().map_err(failed(Doing::DeleteKey)),
+        Err(NTE_BAD_KEYSET | NTE_NO_KEY) => Ok(()),
+        Err(status) => Err(failed(Doing::OpenKey)(status)),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3750,10 +3551,7 @@ impl<N: NCrypt, D: Dpapi> IdentityBackend for WindowsIdentityBackend<N, D> {
 /// The post-quantum Windows [`IdentityBackend`] backed by CNG (Platform Crypto
 /// Provider for TPM P-256 + Microsoft Software Key Storage Provider for
 /// ML-DSA where supported) and current-user DPAPI otherwise.
-///
-/// Staged behind internal interfaces until cutover (#1146).
 #[cfg(windows)]
-#[allow(dead_code)]
 pub(crate) fn platform_windows_identity_backend(
     signing: HardwareSigning,
 ) -> Arc<dyn IdentityBackend> {
@@ -4265,15 +4063,6 @@ mod tests {
             self.state().kept.len()
         }
 
-        /// How many calls of the kind `call` it has been asked.
-        fn calls(&self, call: Call) -> usize {
-            self.state()
-                .calls
-                .iter()
-                .filter(|made| **made == call)
-                .count()
-        }
-
         /// Total CNG calls recorded.
         fn total_calls(&self) -> usize {
             self.state().calls.len()
@@ -4317,21 +4106,9 @@ mod tests {
             state.stale.extend(matching);
         }
 
-        /// Forgets every key it keeps in Platform Crypto Provider, as a
-        /// cleared TPM does.
-        fn clear(&self) {
-            self.clear_provider(ProviderKind::Platform);
-        }
-
         /// Forgets every key kept in `provider`.
         fn clear_provider(&self, provider: ProviderKind) {
             self.state().kept.retain(|(p, _), _| *p != provider);
-        }
-
-        /// Has `NCryptCreatePersistedKey` refuse the silent flag
-        /// (`NTE_BAD_FLAGS`).
-        fn refuse_silent_create(&self) {
-            self.state().refusing_silent_create = true;
         }
 
         /// Keeps another P-256 key by each name kept in Platform Crypto Provider.
@@ -4943,329 +4720,6 @@ mod tests {
             handle_failure(status(0x8028_0921)),
             HandleFailure::Failed(HardwareError::FixableBlock(HardwareCause::TpmLockout))
         ));
-    }
-
-    /// A store over a fake CNG, its keys signing as tests do.
-    fn store_over(ncrypt: &'static FakeNCrypt) -> WindowsTpmKeyStore<FakeNCrypt> {
-        WindowsTpmKeyStore::new(
-            ncrypt,
-            HardwareSigning {
-                sign_timeout: std::time::Duration::from_secs(10),
-                busy_backoff: std::time::Duration::from_millis(1),
-            },
-        )
-    }
-
-    /// The item a key ref names.
-    fn item_named(key_ref: &HardwareKeyRef) -> ItemId {
-        let HardwareKeyRef::WindowsTpm { item } = key_ref else {
-            panic!("a Windows TPM key ref: {key_ref:?}");
-        };
-        *item
-    }
-
-    /// Asserts that `signature` is `public_key`'s ECDSA-P256-SHA256 signature
-    /// of `message`.
-    fn assert_fake_signed(public_key: &[u8], message: &[u8], signature: &[u8]) {
-        ring::signature::UnparsedPublicKey::new(
-            &ring::signature::ECDSA_P256_SHA256_ASN1,
-            &public_key[26..],
-        )
-        .verify(message, signature)
-        .expect("the signature verifies under the key");
-    }
-
-    /// The hardware error a signature failed with.
-    fn refused(error: &anyhow::Error) -> &HardwareError {
-        error
-            .chain()
-            .find_map(|cause| cause.downcast_ref::<HardwareError>())
-            .unwrap_or_else(|| panic!("a hardware error: {error:#}"))
-    }
-
-    /// A probe opens the Platform Crypto Provider and asks whether it makes
-    /// P-256 keys, and frees what it opened, making nothing: a PC with no
-    /// TPM 2.0, or a TPM 1.2, has none to keep a key in, a network logon is
-    /// for its user to put right, and anything else may pass.
-    #[test]
-    fn a_probe_asks_the_provider_for_p256_keys_and_makes_nothing() {
-        let ncrypt = FakeNCrypt::leaked();
-        let store = store_over(ncrypt);
-        assert_eq!(store.backend_name(), "TPM 2.0");
-        assert_eq!(store.probe(), HardwareProbe::Available);
-        assert_eq!(ncrypt.flags(), [(Call::IsAlgSupported, 0)]);
-
-        ncrypt.fail_next(Call::OpenStorageProvider, NTE_DEVICE_NOT_READY);
-        let HardwareProbe::Unavailable(HardwareCause::NoHardware(detail)) = store.probe() else {
-            panic!("a PC with no TPM 2.0 has none");
-        };
-        assert!(
-            detail.contains("NTE_DEVICE_NOT_READY (0x80090030)"),
-            "{detail}"
-        );
-        ncrypt.fail_next(Call::IsAlgSupported, NTE_NOT_SUPPORTED);
-        assert!(matches!(
-            store.probe(),
-            HardwareProbe::Unavailable(HardwareCause::NoHardware(_))
-        ));
-        ncrypt.fail_next(Call::OpenStorageProvider, ERROR_NO_SUCH_LOGON_SESSION);
-        assert_eq!(
-            store.probe(),
-            HardwareProbe::FixableBlock(HardwareCause::WindowsNetworkLogon)
-        );
-        ncrypt.fail_next(Call::IsAlgSupported, SecurityStatus::of(0x8009_0001));
-        assert!(matches!(store.probe(), HardwareProbe::Transient(_)));
-
-        assert_eq!(ncrypt.open_handles(), 0, "every provider opened is freed");
-        assert_eq!(ncrypt.bad_frees(), 0);
-        for made in [
-            Call::CreatePersistedKey,
-            Call::FinalizeKey,
-            Call::OpenKey,
-            Call::DeleteKey,
-        ] {
-            assert_eq!(ncrypt.calls(made), 0, "{made:?}");
-        }
-    }
-
-    /// A key made is the CurrentUser's, made silently and never over
-    /// another, named for the item its key ref names; what signs with it
-    /// signs a message's SHA-256 digest, in DER, and the key ref opens it
-    /// again as the same key. Every handle is freed once nothing signs with
-    /// the key.
-    #[test]
-    fn a_key_made_is_the_current_users_named_for_its_item_and_opens_again() {
-        let ncrypt = FakeNCrypt::leaked();
-        let store = store_over(ncrypt);
-        let (key_ref, signer) = store.create("Shaman Server identity key").unwrap();
-        let item = item_named(&key_ref);
-        assert_eq!(ncrypt.kept(), [format!("ai.shaman.server-identity/{item}")]);
-
-        let public_key = signer.public_key().to_vec();
-        assert_eq!(public_key.len(), 91);
-        let signature = signer.sign(b"message").unwrap();
-        assert_fake_signed(&public_key, b"message", &signature);
-
-        let opened = store.open(&key_ref).unwrap();
-        assert_eq!(opened.public_key(), public_key);
-        assert_fake_signed(&public_key, b"again", &opened.sign(b"again").unwrap());
-
-        let (other, _) = store.create("Shaman Server identity key").unwrap();
-        assert_ne!(
-            item_named(&other),
-            item,
-            "each key is named for an item of its own"
-        );
-
-        drop((signer, opened));
-        store.delete(&key_ref).unwrap();
-        assert_eq!(ncrypt.open_handles(), 0, "every handle is freed");
-        assert_eq!(ncrypt.bad_frees(), 0);
-        assert_eq!(ncrypt.calls(Call::DeleteKey), 1);
-        for (call, flags) in ncrypt.flags() {
-            if call == Call::IsAlgSupported {
-                continue;
-            }
-            assert_eq!(
-                flags & NCRYPT_SILENT_FLAG,
-                NCRYPT_SILENT_FLAG,
-                "{call:?} is silent"
-            );
-            assert_eq!(
-                flags & (NCRYPT_MACHINE_KEY_FLAG | NCRYPT_OVERWRITE_KEY_FLAG),
-                0,
-                "{call:?} makes no machine key, and replaces none"
-            );
-        }
-    }
-
-    /// A provider that refuses the silent flag to make a key with, as
-    /// Windows documents none for it, is asked once more without; the key
-    /// is finalized silently all the same. Any other refusal is not asked
-    /// again.
-    #[test]
-    fn a_provider_refusing_to_make_a_key_silently_is_asked_without() {
-        let ncrypt = FakeNCrypt::leaked();
-        let store = store_over(ncrypt);
-        ncrypt.refuse_silent_create();
-        let (_, signer) = store.create("label").unwrap();
-        let made = ncrypt
-            .flags()
-            .into_iter()
-            .filter(|(call, _)| matches!(call, Call::CreatePersistedKey | Call::FinalizeKey))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            made,
-            [
-                (Call::CreatePersistedKey, NCRYPT_SILENT_FLAG),
-                (Call::CreatePersistedKey, 0),
-                (Call::FinalizeKey, NCRYPT_SILENT_FLAG),
-            ]
-        );
-        drop(signer);
-
-        let ncrypt = FakeNCrypt::leaked();
-        let store = store_over(ncrypt);
-        ncrypt.fail_next(Call::CreatePersistedKey, TPM_20_E_LOCKOUT);
-        assert!(matches!(
-            store.create("label"),
-            Err(HardwareError::FixableBlock(HardwareCause::TpmLockout))
-        ));
-        assert_eq!(ncrypt.calls(Call::CreatePersistedKey), 1);
-        assert_eq!(ncrypt.open_handles(), 0);
-    }
-
-    /// A key opened again, its handle stale, that is not the key it was,
-    /// as one another program made by its name is, is refused for good:
-    /// nothing signs with another key in its place.
-    #[test]
-    fn a_key_opened_again_as_another_is_refused_for_good() {
-        let ncrypt = FakeNCrypt::leaked();
-        let store = store_over(ncrypt);
-        let (_, signer) = store.create("label").unwrap();
-        ncrypt.replace_keys();
-        ncrypt.invalidate_handles();
-        assert!(matches!(
-            refused(&signer.sign(b"message").unwrap_err()),
-            HardwareError::PermanentRefusal(PermanentLossReason::FingerprintMismatch)
-        ));
-        assert_eq!(ncrypt.calls(Call::OpenKey), 1);
-        drop(signer);
-        assert_eq!(ncrypt.open_handles(), 0);
-        assert_eq!(ncrypt.bad_frees(), 0);
-    }
-
-    /// A key CNG makes but does not finalize, or whose public key it does
-    /// not give, is never answered, and nothing of it is kept; why is told
-    /// by kind.
-    #[test]
-    fn a_key_made_but_never_answered_is_not_kept() {
-        let ncrypt = FakeNCrypt::leaked();
-        let store = store_over(ncrypt);
-        ncrypt.fail_next(Call::FinalizeKey, TPM_20_E_LOCKOUT);
-        assert!(matches!(
-            store.create("label"),
-            Err(HardwareError::FixableBlock(HardwareCause::TpmLockout))
-        ));
-        ncrypt.fail_next(Call::ExportKey, SecurityStatus::of(0x8009_0001));
-        assert!(matches!(
-            store.create("label"),
-            Err(HardwareError::Transient(_))
-        ));
-        ncrypt.fail_next(Call::CreatePersistedKey, NTE_SILENT_CONTEXT);
-        assert!(matches!(
-            store.create("label"),
-            Err(HardwareError::FixableBlock(
-                HardwareCause::WindowsSilentContext
-            ))
-        ));
-        assert!(ncrypt.kept().is_empty(), "nothing is kept");
-        assert_eq!(ncrypt.open_handles(), 0);
-        assert_eq!(ncrypt.bad_frees(), 0);
-    }
-
-    /// A key whose handle no longer reaches it, as after the machine slept
-    /// or TPM Base Services restarted, is opened again once by its name,
-    /// within the signature; stale again at once, the signature fails and
-    /// may pass. The stale handles are freed as they are replaced.
-    #[test]
-    fn a_stale_handle_is_opened_again_once_by_the_keys_name() {
-        let ncrypt = FakeNCrypt::leaked();
-        let store = store_over(ncrypt);
-        let (_, signer) = store.create("label").unwrap();
-        let public_key = signer.public_key().to_vec();
-
-        ncrypt.invalidate_handles();
-        assert_fake_signed(&public_key, b"message", &signer.sign(b"message").unwrap());
-        assert_eq!(ncrypt.calls(Call::OpenKey), 1, "opened again once");
-        assert_eq!(ncrypt.open_handles(), 2, "the fresh provider and key alone");
-
-        ncrypt.fail_next(Call::SignHash, TBS_E_SERVICE_NOT_RUNNING);
-        ncrypt.fail_next(Call::SignHash, TBS_E_INVALID_CONTEXT);
-        assert!(matches!(
-            refused(&signer.sign(b"message").unwrap_err()),
-            HardwareError::Transient(_)
-        ));
-        assert_eq!(ncrypt.calls(Call::OpenKey), 2);
-
-        ncrypt.fail_next(Call::SignHash, TPM_20_E_RETRY);
-        signer.sign(b"a busy TPM is asked again").unwrap();
-        assert_eq!(
-            ncrypt.calls(Call::OpenKey),
-            2,
-            "a busy TPM is not opened again"
-        );
-
-        drop(signer);
-        assert_eq!(ncrypt.open_handles(), 0);
-        assert_eq!(ncrypt.bad_frees(), 0);
-    }
-
-    /// A key deleted, or kept by a TPM since cleared, is lost for good, as
-    /// it is when it was opened and then refused; deleting a key CNG no
-    /// longer keeps is done already, and a delete CNG refuses fails as
-    /// said. A key of another platform's hardware is refused for good.
-    #[test]
-    fn a_deleted_or_cleared_key_is_lost_for_good() {
-        let ncrypt = FakeNCrypt::leaked();
-        let store = store_over(ncrypt);
-        let (key_ref, signer) = store.create("label").unwrap();
-        drop(signer);
-        store.delete(&key_ref).unwrap();
-        assert!(ncrypt.kept().is_empty());
-        assert!(matches!(
-            store.open(&key_ref).err().unwrap(),
-            HardwareError::PermanentRefusal(PermanentLossReason::WindowsKeyLost)
-        ));
-        store.delete(&key_ref).unwrap();
-
-        let (key_ref, signer) = store.create("label").unwrap();
-        ncrypt.clear();
-        ncrypt.fail_next(Call::SignHash, TPM_20_E_INTEGRITY);
-        assert!(matches!(
-            refused(&signer.sign(b"message").unwrap_err()),
-            HardwareError::PermanentRefusal(PermanentLossReason::WindowsKeyLost)
-        ));
-        assert!(matches!(
-            store.open(&key_ref).err().unwrap(),
-            HardwareError::PermanentRefusal(PermanentLossReason::WindowsKeyLost)
-        ));
-        drop(signer);
-
-        let (key_ref, signer) = store.create("label").unwrap();
-        drop(signer);
-        ncrypt.fail_next(Call::DeleteKey, ERROR_NO_SUCH_LOGON_SESSION);
-        assert!(matches!(
-            store.delete(&key_ref),
-            Err(HardwareError::FixableBlock(
-                HardwareCause::WindowsNetworkLogon
-            ))
-        ));
-        assert_eq!(ncrypt.kept().len(), 1, "the key is kept still");
-
-        for foreign in [
-            HardwareKeyRef::MacosSecureEnclave {
-                item: ItemId::random(),
-            },
-            HardwareKeyRef::LinuxTpm {
-                parent_srk: super::super::LinuxTpmParentSrk::TransientOwnerEccP256,
-                private_blob: vec![1],
-                public_blob: vec![2],
-            },
-        ] {
-            assert!(matches!(
-                store.open(&foreign).err().unwrap(),
-                HardwareError::PermanentRefusal(PermanentLossReason::PlatformMismatch)
-            ));
-            assert!(matches!(
-                store.delete(&foreign),
-                Err(HardwareError::PermanentRefusal(
-                    PermanentLossReason::PlatformMismatch
-                ))
-            ));
-        }
-        assert_eq!(ncrypt.open_handles(), 0);
-        assert_eq!(ncrypt.bad_frees(), 0);
     }
 
     /// A public key blob is read as a P-256 point alone: one of another
@@ -6246,10 +5700,12 @@ mod tests {
 
         // Verify signatures over independent messages (ordinary + relay proof wire format).
         let relay_msg = shaman_relay_protocol::proof_message(
+            shaman_relay_protocol::Version::Unstable(2),
             "https://relay.example.com",
             &[0x5Au8; 32],
-            loaded.identity().as_bytes(),
-        );
+            loaded.identity(),
+        )
+        .expect("v2 relay proof message");
         for msg in [b"restart-check-1".as_slice(), b"", relay_msg.as_slice()] {
             let sig = loaded.signer.sign(msg).unwrap();
             assert_eq!(loaded.identity().verify(msg, &sig), Ok(()));
@@ -7901,92 +7357,6 @@ mod tests {
             backend
                 .delete_external(&storage)
                 .expect("delete throwaway hybrid");
-        }
-
-        /// A probe of this PC's TPM 2.0 answers, changing nothing: on a CI
-        /// runner, which has none, CNG answers `NTE_DEVICE_NOT_READY` at
-        /// once (#982).
-        #[test]
-        fn windows_tpm_probe_answers_cleanly_and_finds_none_in_ci() {
-            let store = WindowsTpmKeyStore::new(&NCRYPT, HardwareSigning::default());
-            let probed = store.probe();
-            if std::env::var("CI").is_ok_and(|ci| ci == "true") {
-                let answered =
-                    ProviderHandle::open(&NCRYPT).and_then(|provider| provider.supports_p256());
-                assert_eq!(answered, Err(NTE_DEVICE_NOT_READY));
-                assert!(
-                    matches!(
-                        probed,
-                        HardwareProbe::Unavailable(HardwareCause::NoHardware(_))
-                    ),
-                    "{probed:?}"
-                );
-            } else {
-                // A developer's PC may answer anything: a TPM, none, or one
-                // a network logon over SSH cannot reach.
-                eprintln!("this PC's TPM 2.0 probes as {probed:?}");
-            }
-        }
-
-        /// A key ref, its key deleted from this user's TPM once this is
-        /// dropped, however the test holding it ends.
-        struct Throwaway {
-            store: Arc<dyn HardwareKeyStore>,
-            key_ref: HardwareKeyRef,
-        }
-
-        impl Drop for Throwaway {
-            fn drop(&mut self) {
-                if let Err(error) = self.store.delete(&self.key_ref) {
-                    eprintln!(
-                        "the throwaway TPM 2.0 key {:?} is left: {error}",
-                        self.key_ref
-                    );
-                }
-            }
-        }
-
-        /// The hardware a Server on Windows is given makes a throwaway key
-        /// in this PC's TPM 2.0, signs with it as `ring` verifies, opens it
-        /// again, and deletes it, after which CNG keeps no key by its name.
-        /// It touches this user's TPM, so it runs only by hand, on a PC with
-        /// one: `cargo nextest run --lib --run-ignored only -E
-        /// 'test(windows_tpm_store_makes)'`.
-        #[test]
-        #[ignore = "touches this user's TPM 2.0 via CNG"]
-        fn windows_tpm_store_makes_opens_signs_and_deletes_a_key() {
-            let store = crate::serving::platform_hardware_key_store(HardwareSigning::default());
-            assert_eq!(store.probe(), HardwareProbe::Available);
-            let (key_ref, signer) = store.create("smoke test").unwrap();
-            let throwaway = Throwaway {
-                store: Arc::clone(&store),
-                key_ref: key_ref.clone(),
-            };
-            let public_key = signer.public_key().to_vec();
-            assert_eq!(public_key.len(), 91);
-            ring::signature::UnparsedPublicKey::new(
-                &ring::signature::ECDSA_P256_SHA256_ASN1,
-                &public_key[26..],
-            )
-            .verify(b"message", &signer.sign(b"message").unwrap())
-            .expect("the signature verifies under the key");
-            drop(signer);
-
-            let opened = store.open(&key_ref).unwrap();
-            assert_eq!(opened.public_key(), public_key);
-            crate::pairing::IdentityMaterial::minted(opened).unwrap();
-
-            store.delete(&key_ref).unwrap();
-            let reopened = ProviderHandle::open(&NCRYPT)
-                .unwrap()
-                .open_key(&key_name(&item_named(&key_ref)))
-                .err();
-            assert_eq!(reopened, Some(NTE_BAD_KEYSET));
-            assert!(matches!(
-                store.open(&key_ref).err().unwrap(),
-                HardwareError::PermanentRefusal(PermanentLossReason::WindowsKeyLost)
-            ));
-            drop(throwaway);
         }
     }
 }

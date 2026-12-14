@@ -1,9 +1,8 @@
-//! Every connection the Serving side takes is judged by [`PinnedPeers`] in a
-//! full TLS handshake, dialled to its listener or carried by a Relay
-//! (ADR-0108): a dialer keeping every session ticket it is given is given
-//! none, so no key let in before is let in again on the strength of that.
-//!
-//! [`PinnedPeers`]: super::PinnedPeers
+//! Every connection the Serving side takes is judged by [`ServingClientEligibility`]
+//! in a fresh post-quantum TLS 1.3 handshake (`X25519MLKEM768`), dialled to its
+//! listener or carried by a Relay (ADR-0108, ADR-0115): a dialer keeping every
+//! session ticket it is given is given none, so no key let in before is let in
+//! again on the strength of that.
 
 use std::{
     net::Ipv4Addr,
@@ -19,20 +18,18 @@ use axum::{
     body::Body,
     http::{Method, Request, StatusCode},
 };
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use hyper::client::conn::http2;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls::{
-    AlertDescription, ClientConfig, DigitallySignedStruct, Error as TlsError, HandshakeKind,
-    NamedGroup, SignatureScheme,
+    AlertDescription, Error as TlsError, HandshakeKind, NamedGroup,
     client::{
         ClientSessionMemoryCache, ClientSessionStore, Resumption, Tls12ClientSessionValue,
         Tls13ClientSessionValue,
-        danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     },
-    crypto::{verify_tls12_signature, verify_tls13_signature},
-    pki_types::{CertificateDer, ServerName, UnixTime},
+    pki_types::ServerName,
 };
+use shaman_identity::Fingerprint;
+use shaman_pairing::{invite_v2::InviteToken, pq::tls::pq_client_config};
 use tokio::{io::AsyncReadExt as _, net::TcpStream};
 use tokio_rustls::{TlsConnector, client::TlsStream};
 
@@ -40,8 +37,7 @@ use super::{IdentityKey, REVOKED_PEERS_FILE, ServingController};
 use crate::{
     pairing::{
         ByteStream, EnrollmentPhase, EnrollmentRequest, IdentityMaterial, MULTIPLEXED,
-        PAIRING_PROTOCOL_HEADER, PAIRING_WITHDRAWAL_PATH, SERVING_IDENTITY_NAME, crypto_provider,
-        fingerprint, parse_invite, public_key_from_certificate,
+        PAIRING_PROTOCOL_HEADER, PAIRING_WITHDRAWAL_PATH, SERVING_IDENTITY_NAME, parse_invite,
     },
     protocol::{IssueInviteRequest, PROTOCOL_VERSION, ServingSettings, Way},
 };
@@ -105,55 +101,11 @@ impl ClientSessionStore for Tickets {
     }
 }
 
-/// Takes a Serving Server by its key alone, as a redeeming Server does.
-#[derive(Debug)]
-struct ServingKey(Vec<u8>);
-
-impl ServerCertVerifier for ServingKey {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, TlsError> {
-        assert_eq!(public_key_from_certificate(end_entity)?, self.0);
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, TlsError> {
-        let algorithms = crypto_provider().signature_verification_algorithms;
-        verify_tls12_signature(message, cert, dss, &algorithms)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, TlsError> {
-        let algorithms = crypto_provider().signature_verification_algorithms;
-        verify_tls13_signature(message, cert, dss, &algorithms)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        crypto_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
 /// A Server under test, Serving at a loopback listener and taking what a
 /// Relay carries.
 struct Serving {
     controller: ServingController,
-    key: Vec<u8>,
+    pin: Fingerprint,
 }
 
 impl Serving {
@@ -170,12 +122,12 @@ impl Serving {
             })
             .await
             .unwrap();
-        let key = controller.identity_key().public_key().await.unwrap();
-        Self { controller, key }
+        let pin = controller.identity_key().fingerprint_pin().await.unwrap();
+        Self { controller, pin }
     }
 
     /// The token of an Invite it issues.
-    async fn invites(&self) -> String {
+    async fn invites(&self) -> InviteToken {
         let invite = self
             .controller
             .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(
@@ -185,15 +137,15 @@ impl Serving {
             .unwrap_or_else(|failure| panic!("{}", failure.message))
             .invite;
         let parsed = parse_invite(&invite).unwrap_or_else(|failure| panic!("{}", failure.message));
-        URL_SAFE_NO_PAD.encode(parsed.token)
+        parsed.token
     }
 
     /// Enrolls `identity` by a fresh Invite: the dialer that did, presenting
-    /// the Invite's certificate, and the token it spent.
-    async fn enrolls(&self, by: Reached, identity: &IdentityMaterial) -> (Dialer<'_>, String) {
+    /// the Invite's unsigned leaf, and the token it spent.
+    async fn enrolls(&self, by: Reached, identity: &IdentityMaterial) -> (Dialer<'_>, InviteToken) {
         let token = self.invites().await;
         let invited = Dialer::of_invite(self, by, identity, &token);
-        assert_eq!(invited.enrolls(&token).await, StatusCode::OK, "{by:?}");
+        assert_eq!(invited.enrolls().await, StatusCode::OK, "{by:?}");
         (invited, token)
     }
 
@@ -216,7 +168,7 @@ impl Serving {
     }
 }
 
-/// A dialer presenting one certificate by one way, over one TLS
+/// A dialer presenting one unsigned leaf by one way, over one PQ TLS 1.3
 /// configuration that keeps whatever tickets it is given from one connection
 /// to the next.
 struct Dialer<'serving> {
@@ -231,20 +183,20 @@ impl<'serving> Dialer<'serving> {
         serving: &'serving Serving,
         by: Reached,
         identity: &IdentityMaterial,
-        certificate: Vec<u8>,
+        enrollment_token: Option<&InviteToken>,
     ) -> Self {
         let tickets = Arc::new(Tickets {
             kept: ClientSessionMemoryCache::new(32),
             given: AtomicUsize::new(0),
         });
-        let mut tls = ClientConfig::builder_with_provider(crypto_provider())
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(ServingKey(serving.key.clone())))
-            .with_client_cert_resolver(identity.signer.tls_client_identity(certificate).unwrap());
-        tls.alpn_protocols = vec![MULTIPLEXED.to_vec()];
-        tls.enable_sni = false;
+        let base = pq_client_config(
+            serving.pin,
+            &identity.signer,
+            enrollment_token,
+            vec![MULTIPLEXED.to_vec()],
+        )
+        .unwrap();
+        let mut tls = (*base.config).clone();
         tls.resumption = Resumption::store(tickets.clone());
         Self {
             serving,
@@ -254,26 +206,20 @@ impl<'serving> Dialer<'serving> {
         }
     }
 
-    /// One presenting `identity`'s own certificate, as an enrolled Peer does.
+    /// One presenting `identity`'s own unsigned leaf, as an enrolled Peer does.
     fn of_peer(serving: &'serving Serving, by: Reached, identity: &IdentityMaterial) -> Self {
-        Self::presenting(serving, by, identity, identity.certificate.clone())
+        Self::presenting(serving, by, identity, None)
     }
 
-    /// One presenting the certificate `identity` redeems the Invite of
+    /// One presenting the unsigned leaf `identity` redeems the Invite of
     /// `token` by.
     fn of_invite(
         serving: &'serving Serving,
         by: Reached,
         identity: &IdentityMaterial,
-        token: &str,
+        token: &InviteToken,
     ) -> Self {
-        let mut params = rcgen::CertificateParams::new(Vec::new()).unwrap();
-        params.distinguished_name = rcgen::DistinguishedName::new();
-        params
-            .distinguished_name
-            .push(rcgen::DnType::CommonName, format!("shaman-invite-{token}"));
-        let certificate = identity.signer.self_signed(params).unwrap();
-        Self::presenting(serving, by, identity, certificate)
+        Self::presenting(serving, by, identity, Some(token))
     }
 
     async fn dial(&self) -> std::io::Result<TlsStream<Box<dyn ByteStream>>> {
@@ -286,6 +232,16 @@ impl<'serving> Dialer<'serving> {
             stream.get_ref().1.handshake_kind(),
             Some(HandshakeKind::Full),
             "{:?}: no connection resumes another",
+            self.by
+        );
+        assert_eq!(
+            stream
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|g| g.name()),
+            Some(NamedGroup::X25519MLKEM768),
+            "{:?}: every connection uses X25519MLKEM768",
             self.by
         );
         Ok(stream)
@@ -328,9 +284,8 @@ impl<'serving> Dialer<'serving> {
         .await
     }
 
-    async fn enrolls(&self, token: &str) -> StatusCode {
+    async fn enrolls(&self) -> StatusCode {
         let body = serde_json::to_vec(&EnrollmentRequest {
-            token: token.to_owned(),
             protocol_version: PROTOCOL_VERSION,
             phase: EnrollmentPhase::Commit,
             hostname: Some("laptop".to_owned()),
@@ -341,7 +296,7 @@ impl<'serving> Dialer<'serving> {
             .await
     }
 
-    /// Dials, and is refused in the handshake, for the certificate presented.
+    /// Dials, and is refused in the handshake, for the leaf presented.
     /// A TLS 1.3 client has done its part of the handshake by the time that
     /// is judged, so it learns of the refusal as it first reads.
     async fn is_refused_in_the_handshake(&self) {
@@ -402,14 +357,14 @@ async fn neither_serving_tls_configuration_keeps_sessions_or_gives_tickets() {
         "http://127.0.0.1:9",
     );
 
-    let tls = controller.serving_tls(IdentityMaterial::fresh()).unwrap();
+    let tls = controller.serving_tls(&IdentityMaterial::fresh()).unwrap();
 
-    for (by, tls) in [
-        (Reached::Listener, tls.listener),
-        (Reached::Relay, tls.carried),
+    for (by, config) in [
+        (Reached::Listener, tls.listener.config().clone()),
+        (Reached::Relay, tls.carried_config),
     ] {
-        assert!(!tls.config().session_storage.can_cache(), "{by:?}");
-        assert_eq!(tls.config().send_tls13_tickets, 0, "{by:?}");
+        assert!(!config.session_storage.can_cache(), "{by:?}");
+        assert_eq!(config.send_tls13_tickets, 0, "{by:?}");
     }
 }
 
@@ -434,7 +389,7 @@ async fn a_withdrawn_peer_is_refused_in_the_handshake_though_it_keeps_tickets() 
     }
 }
 
-/// The certificate an Invite was redeemed by opens nothing once the Pairing
+/// The leaf an Invite was redeemed by opens nothing once the Pairing
 /// it formed is over, full handshake or not: the key it names spent the
 /// token. A machine that comes to the same Invite too late is let in as far
 /// as being told it is spent.
@@ -448,7 +403,7 @@ async fn a_spent_invites_certificate_is_refused_in_the_handshake_once_its_peer_w
         assert_eq!(
             invited.health().await,
             StatusCode::OK,
-            "its key is an enrolled Peer's, whatever certificate names it"
+            "its key is an enrolled Peer's, whatever leaf names it"
         );
         let peer = Dialer::of_peer(&serving, by, &identity);
         assert_eq!(peer.withdraws().await, StatusCode::NO_CONTENT);
@@ -456,7 +411,7 @@ async fn a_spent_invites_certificate_is_refused_in_the_handshake_once_its_peer_w
         invited.is_refused_in_the_handshake().await;
 
         let late = Dialer::of_invite(&serving, by, &IdentityMaterial::fresh(), &token);
-        assert_eq!(late.enrolls(&token).await, StatusCode::GONE);
+        assert_eq!(late.enrolls().await, StatusCode::GONE);
 
         serving.controller.shutdown().await;
     }
@@ -496,7 +451,7 @@ async fn a_removed_peer_is_told_401_over_a_full_handshake_though_it_keeps_ticket
         let peer = Dialer::of_peer(&serving, by, &identity);
         assert_eq!(peer.health().await, StatusCode::OK);
 
-        let id = fingerprint(identity.public_key());
+        let id = identity.fingerprint().to_hex();
         serving
             .controller
             .remove_peer(&id)

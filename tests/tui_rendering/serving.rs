@@ -8,8 +8,8 @@ use crate::support::qr_code::{
 };
 use crate::tui_rendering::support::{
     begin_invite, buffer_rows, deliver_listener, deliver_peers, deliver_settings, offering,
-    open_at, ready_health, rendered_application_buffer, rendered_application_rows,
-    rendered_application_rows_at, type_terminal_text,
+    open_at, rendered_application_buffer, rendered_application_rows, rendered_application_rows_at,
+    type_terminal_text,
 };
 use crossterm::event::{Event as InputEvent, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{buffer::Buffer, style::Color};
@@ -17,8 +17,7 @@ use shaman::{
     managed_client::ManagedEvent,
     protocol::{
         AppearanceMode, AppearanceSettings, EffectiveSettings, InviteStanding, InviteState,
-        IssuedInvite, IssuedShortCode, LandingPage, ListenerState, Peer, PeerGrantPreset,
-        SettingsSnapshot, ShortCode, ShortCodeStanding, ShortCodeState, Way,
+        IssuedInvite, LandingPage, ListenerState, Peer, PeerGrantPreset, SettingsSnapshot, Way,
     },
     tui::{Application, ApplicationEvent, ApplicationTransition, SemanticCommandId},
 };
@@ -63,7 +62,7 @@ fn serving_shows_a_fresh_copyable_invite_and_removes_enrolled_peers() {
         panic!("Enter issues an invite");
     };
 
-    let invite = "shaman-v1-example".to_owned();
+    let invite = "shaman-v2-example".to_owned();
     application
         .handle_event(ApplicationEvent::InviteIssued {
             request,
@@ -74,7 +73,6 @@ fn serving_shows_a_fresh_copyable_invite_and_removes_enrolled_peers() {
                     Ipv4Addr::new(10, 0, 0, 8),
                     7777,
                 )))],
-                short_code: None,
             },
         })
         .expect("show the fresh invite");
@@ -286,7 +284,7 @@ fn serve_lists_scroll_to_keep_the_focused_candidate_and_peer_fully_visible() {
             identity: None,
         })
         .collect::<Vec<_>>();
-    let long_invite = format!("shaman-v1-{}", "a".repeat(150));
+    let long_invite = format!("shaman-v2-{}", "a".repeat(150));
     application
         .handle_event(ApplicationEvent::InviteIssued {
             request,
@@ -297,7 +295,6 @@ fn serve_lists_scroll_to_keep_the_focused_candidate_and_peer_fully_visible() {
                     Ipv4Addr::new(10, 0, 0, 20),
                     7777,
                 )))],
-                short_code: None,
             },
         })
         .expect("show the invite");
@@ -332,17 +329,8 @@ fn serve_lists_scroll_to_keep_the_focused_candidate_and_peer_fully_visible() {
 
 /// `/serve` showing an Invite offering a Relay and direct way, its code the one
 /// given.
-fn showing_a_code(code: &str, serial: u64) -> Application {
-    showing_a_code_beside(code, serial, Vec::new())
-}
-
-/// The same, with `peers` enrolled.
-fn showing_a_code_beside(code: &str, serial: u64, peers: Vec<Peer>) -> Application {
-    showing_a_code_with("shaman-v1-long-string", code, serial, peers)
-}
-
-/// The same, the code beside `invite`.
-fn showing_a_code_with(invite: &str, code: &str, serial: u64, peers: Vec<Peer>) -> Application {
+/// `/serve` showing `invite` alongside `peers`.
+fn showing_an_invite_beside(invite: &str, peers: Vec<Peer>) -> Application {
     let mut application = Application::default();
     let mut settings = EffectiveSettings::default();
     settings.serving.enabled = true;
@@ -372,313 +360,15 @@ fn showing_a_code_with(invite: &str, code: &str, serial: u64, peers: Vec<Peer>) 
                 invite: invite.into(),
                 serial: 1,
                 ways: vec![Way::Relay("https://relay.example.com".to_owned())],
-                short_code: Some(IssuedShortCode {
-                    code: ShortCode::parse(code).unwrap(),
-                    serial,
-                }),
             },
         })
         .expect("show the invite");
     deliver_peers(&mut application, peers);
-    told_code(&mut application, serial, ShortCodeState::Live);
     application
 }
 
-fn told_code(application: &mut Application, serial: u64, state: ShortCodeState) {
-    application
-        .handle_event(ApplicationEvent::Managed(ManagedEvent::ShortCode(
-            ShortCodeStanding { serial, state },
-        )))
-        .expect("take how the code stands");
-}
-
-#[test]
-fn an_invite_offering_a_relay_shows_its_code_in_two_groups_beside_the_long_string() {
-    let application = showing_a_code("K7QF-2MXP", 1);
-    let text = rendered_application_rows(&application).join("\n");
-    assert!(text.contains("K7QF-2MXP"), "{text}");
-    assert!(text.contains("shaman-v1-long-string"), "{text}");
-    assert!(text.contains("/pair"), "where it is typed: {text}");
-    assert!(text.contains("n new code"), "{text}");
-}
-
-#[test]
-fn a_code_stays_whole_on_a_narrow_terminal() {
-    let application = showing_a_code("K7QF-2MXP", 1);
-    for (width, height) in [(30, 14), (40, 12), (80, 12)] {
-        let rows = rendered_application_rows_at(&application, width, height).join("\n");
-        assert!(rows.contains("K7QF-2MXP"), "at {width}x{height}: {rows}");
-    }
-}
-
-#[test]
-fn each_of_the_long_string_and_the_code_is_copied_by_its_own_key() {
-    let mut application = showing_a_code("K7QF-2MXP", 1);
-    assert_eq!(
-        press_with(&mut application, KeyCode::Char('c'), KeyModifiers::CONTROL),
-        ApplicationTransition::CopyToClipboard("shaman-v1-long-string".to_owned().into()),
-        "the key it always was"
-    );
-    assert_eq!(
-        press(&mut application, KeyCode::Char('c')),
-        ApplicationTransition::CopyToClipboard("K7QF-2MXP".to_owned().into())
-    );
-}
-
-#[test]
-fn a_wrong_code_tried_is_told_where_it_is_shown_and_one_key_gets_a_new_one() {
-    let mut application = showing_a_code("K7QF-2MXP", 1);
-    told_code(&mut application, 1, ShortCodeState::WrongCodeTried);
-    let text = rendered_application_rows(&application).join("\n");
-    assert!(text.contains("A wrong code was tried"), "{text}");
-    assert!(text.contains("stays good"), "{text}");
-    assert!(!text.contains("K7QF-2MXP"), "a dead code goes: {text}");
-
-    let ApplicationTransition::IssueShortCode(request) =
-        press(&mut application, KeyCode::Char('n'))
-    else {
-        panic!("n asks for a new code");
-    };
-    application
-        .handle_event(ApplicationEvent::ShortCodeIssued {
-            request,
-            code: IssuedShortCode {
-                code: ShortCode::parse("H4RW-9TNB").unwrap(),
-                serial: 2,
-            },
-        })
-        .expect("show the new code");
-    told_code(&mut application, 2, ShortCodeState::Live);
-    let text = rendered_application_rows(&application).join("\n");
-    assert!(text.contains("H4RW-9TNB"), "{text}");
-    assert!(
-        text.contains("shaman-v1-long-string"),
-        "the same invite: {text}"
-    );
-    assert!(!text.contains("wrong code was tried"), "{text}");
-}
-
-#[test]
-fn an_attempt_left_unfinished_is_told_as_it_is_rather_than_as_a_wrong_code() {
-    let mut application = showing_a_code("K7QF-2MXP", 1);
-    told_code(&mut application, 1, ShortCodeState::LeftUnfinished);
-    let text = rendered_application_rows(&application).join("\n");
-    assert!(text.contains("never finished"), "{text}");
-    assert!(!text.contains("wrong code"), "{text}");
-}
-
-#[test]
-fn a_code_delivered_expired_or_replaced_says_so_in_place_of_the_code() {
-    let mut application = showing_a_code("K7QF-2MXP", 1);
-    told_code(&mut application, 1, ShortCodeState::Delivered);
-    let text = rendered_application_rows(&application).join("\n");
-    assert!(text.contains("was used"), "{text}");
-    assert!(!text.contains("K7QF-2MXP"), "{text}");
-
-    let mut application = showing_a_code("K7QF-2MXP", 1);
-    told_code(&mut application, 1, ShortCodeState::Ended);
-    let text = rendered_application_rows(&application).join("\n");
-    assert!(text.contains("ended with its invite"), "{text}");
-    assert!(!text.contains("K7QF-2MXP"), "{text}");
-    assert_eq!(
-        press(&mut application, KeyCode::Char('n')),
-        ApplicationTransition::Continue,
-        "no new code is had for an invite that has ended"
-    );
-
-    // Another Client issued an Invite since.
-    let mut application = showing_a_code("K7QF-2MXP", 1);
-    told_code(&mut application, 2, ShortCodeState::Live);
-    let text = rendered_application_rows(&application).join("\n");
-    assert!(text.contains("replaced"), "{text}");
-    assert!(!text.contains("K7QF-2MXP"), "{text}");
-    assert_eq!(
-        press(&mut application, KeyCode::Char('n')),
-        ApplicationTransition::Continue,
-        "a new code would be for that invite, which this reader was not shown"
-    );
-}
-
-/// What came of the code stays legible: a delivered Invite redeemed is not an
-/// Invite that lapsed.
-#[test]
-fn a_code_whose_invite_was_redeemed_says_so_rather_than_that_it_ended() {
-    let mut application = showing_a_code("K7QF-2MXP", 1);
-    told_code(&mut application, 1, ShortCodeState::Delivered);
-    told_code(&mut application, 1, ShortCodeState::Spent);
-    let text = rendered_application_rows(&application).join("\n");
-    assert!(text.contains("was redeemed"), "{text}");
-    assert!(!text.contains("ended with its invite"), "{text}");
-    assert_eq!(
-        press(&mut application, KeyCode::Char('n')),
-        ApplicationTransition::Continue
-    );
-}
-
-#[test]
-fn no_new_code_is_offered_while_the_last_is_being_tried() {
-    let mut application = showing_a_code("K7QF-2MXP", 1);
-    told_code(&mut application, 1, ShortCodeState::UnderWay);
-    let text = rendered_application_rows(&application).join("\n");
-    assert!(text.contains("being tried now"), "{text}");
-    assert!(!text.contains("n new code"), "{text}");
-    assert_eq!(
-        press(&mut application, KeyCode::Char('n')),
-        ApplicationTransition::Continue
-    );
-}
-
-/// A key that puts down an armed removal does only that.
-#[test]
-fn n_with_a_removal_armed_cancels_the_removal_and_keeps_the_code() {
-    let mut application = showing_a_code_beside(
-        "K7QF-2MXP",
-        1,
-        vec![Peer {
-            id: "peer-laptop".to_owned(),
-            fingerprint: "laptop-fingerprint".to_owned(),
-            name: "laptop".to_owned(),
-            behind: false,
-            connected: false,
-            paired_at: None,
-            last_seen_at: None,
-            grant: Default::default(),
-            identity: None,
-        }],
-    );
-    press(&mut application, KeyCode::Char('x'));
-    assert!(
-        rendered_application_rows(&application)
-            .join("\n")
-            .contains("x confirm removal")
-    );
-    assert_eq!(
-        press(&mut application, KeyCode::Char('n')),
-        ApplicationTransition::Continue
-    );
-    let text = rendered_application_rows(&application).join("\n");
-    assert!(!text.contains("x confirm removal"), "{text}");
-    assert!(text.contains("K7QF-2MXP"), "{text}");
-}
-
-/// Enter in the picker replaces what stands, so it says so before that is done.
-#[test]
-fn reopening_serve_with_an_invite_standing_says_enter_replaces_it() {
-    let mut application = showing_a_code("K7QF-2MXP", 1);
-    press(&mut application, KeyCode::Esc);
-    let request = begin_invite(&mut application);
-    application
-        .handle_event(ApplicationEvent::ServingPrepared {
-            request,
-            settings: None,
-            candidates: vec![Way::Direct(SocketAddr::from((
-                Ipv4Addr::new(10, 0, 0, 8),
-                7777,
-            )))],
-        })
-        .expect("load serving candidates");
-    let text = rendered_application_rows(&application).join("\n");
-    assert!(text.contains("still stands"), "{text}");
-
-    told_code(&mut application, 1, ShortCodeState::Ended);
-    let text = rendered_application_rows(&application).join("\n");
-    assert!(
-        !text.contains("Enter replaces it"),
-        "nothing stands: {text}"
-    );
-}
-
-/// A burn is told while something can be done about it: a Client attaching once
-/// the Invite has ended hears only that it ended.
-#[test]
-fn a_client_attaching_after_a_burns_invite_ended_is_told_nothing_of_it() {
-    let mut application = Application::default();
-    told_code(&mut application, 3, ShortCodeState::Ended);
-    let text = rendered_application_rows(&application).join("\n");
-    assert!(!text.contains("A wrong code was tried"), "{text}");
-}
-
-#[test]
-fn a_new_code_refused_says_why_where_the_code_is_shown() {
-    let mut application = showing_a_code("K7QF-2MXP", 1);
-    let ApplicationTransition::IssueShortCode(request) =
-        press(&mut application, KeyCode::Char('n'))
-    else {
-        panic!("n asks for a new code");
-    };
-    application
-        .handle_event(ApplicationEvent::ShortCodeIssuanceFailed {
-            request,
-            error: "the invite this code came with has ended".to_owned(),
-        })
-        .expect("say why");
-    let text = rendered_application_rows(&application).join("\n");
-    assert!(text.contains("has ended"), "{text}");
-}
-
-/// A reader who has closed `/serve` hears of it wherever they are, and the
-/// picker says it again on opening, until a new code replaces it.
-#[test]
-fn a_wrong_code_tried_reaches_a_reader_who_closed_serve_and_stands_there_when_they_reopen() {
-    let mut application = showing_a_code("K7QF-2MXP", 1);
-    press(&mut application, KeyCode::Esc);
-    told_code(&mut application, 1, ShortCodeState::WrongCodeTried);
-    let text = rendered_application_rows(&application).join("\n");
-    assert!(
-        text.contains("A wrong code was tried"),
-        "a notice, with no overlay open: {text}"
-    );
-    assert!(text.contains("/serve for a new one"), "{text}");
-
-    let request = begin_invite(&mut application);
-    application
-        .handle_event(ApplicationEvent::ServingPrepared {
-            request,
-            settings: None,
-            candidates: vec![Way::Direct(SocketAddr::from((
-                Ipv4Addr::new(10, 0, 0, 8),
-                7777,
-            )))],
-        })
-        .expect("load serving candidates");
-    let text = rendered_application_rows(&application).join("\n");
-    assert!(
-        text.contains("A wrong code was tried on the last short code"),
-        "{text}"
-    );
-    let wide = rendered_application_rows_at(&application, 120, 30).join("\n");
-    assert!(
-        wide.contains("a new one offering a relay"),
-        "since with no relay ticked it would not: {wide}"
-    );
-
-    let ApplicationTransition::IssueInvite { request, .. } =
-        press(&mut application, KeyCode::Enter)
-    else {
-        panic!("Enter issues an invite");
-    };
-    application
-        .handle_event(ApplicationEvent::InviteIssued {
-            request,
-            invite: IssuedInvite {
-                invite: "shaman-v1-next".into(),
-                serial: 1,
-                ways: vec![Way::Relay("https://relay.example.com".to_owned())],
-                short_code: Some(IssuedShortCode {
-                    code: ShortCode::parse("H4RW-9TNB").unwrap(),
-                    serial: 2,
-                }),
-            },
-        })
-        .expect("show the invite");
-    told_code(&mut application, 2, ShortCodeState::Live);
-    let text = rendered_application_rows(&application).join("\n");
-    assert!(text.contains("H4RW-9TNB"), "{text}");
-    assert!(!text.contains("A wrong code was tried"), "{text}");
-}
-
-/// `/serve` showing an Invite offering this machine's address alone, which has no
-/// code to hint at what became of it, as serial `serial` of its Server's.
+/// `/serve` showing an Invite offering this machine's address alone, as serial
+/// `serial` of its Server's.
 fn showing_a_direct_invite(serial: u64) -> Application {
     let mut application = Application::default();
     let mut settings = EffectiveSettings::default();
@@ -704,10 +394,9 @@ fn showing_a_direct_invite(serial: u64) -> Application {
         .handle_event(ApplicationEvent::InviteIssued {
             request,
             invite: IssuedInvite {
-                invite: "shaman-v1-direct-string".into(),
+                invite: "shaman-v2-direct-string".into(),
                 serial,
                 ways: vec![way],
-                short_code: None,
             },
         })
         .expect("show the invite");
@@ -743,13 +432,13 @@ fn an_invite_that_ended_is_said_to_and_can_be_neither_read_nor_copied() {
         let mut application = showing_a_direct_invite(7);
         let shown = rendered_application_rows(&application).join("\n");
         assert!(shown.contains("Fresh invite"), "{shown}");
-        assert!(shown.contains("shaman-v1-direct-string"), "{shown}");
+        assert!(shown.contains("shaman-v2-direct-string"), "{shown}");
         assert!(shown.contains("Ctrl+C copy invite"), "{shown}");
 
         told_invite(&mut application, serial, state);
         let shown = rendered_application_rows(&application).join(" ");
         assert!(!shown.contains("Fresh invite"), "{state:?}: {shown}");
-        assert!(!shown.contains("shaman-v1-direct-string"), "{shown}");
+        assert!(!shown.contains("shaman-v2-direct-string"), "{shown}");
         assert!(shown.contains("This invite no longer works"), "{shown}");
         assert!(shown.contains(why), "{shown}");
         assert!(
@@ -773,7 +462,7 @@ fn an_invite_is_ended_only_by_what_is_said_of_it_or_of_a_later_one() {
     told_invite(&mut application, 6, InviteState::Expired);
     told_invite(&mut application, 7, InviteState::Standing);
     let shown = rendered_application_rows(&application).join("\n");
-    assert!(shown.contains("shaman-v1-direct-string"), "{shown}");
+    assert!(shown.contains("shaman-v2-direct-string"), "{shown}");
     assert!(matches!(
         press_with(&mut application, KeyCode::Char('c'), KeyModifiers::CONTROL),
         ApplicationTransition::CopyToClipboard(_)
@@ -808,20 +497,19 @@ fn an_invite_said_to_have_ended_before_it_was_shown_is_shown_ended() {
         .handle_event(ApplicationEvent::InviteIssued {
             request,
             invite: IssuedInvite {
-                invite: "shaman-v1-direct-string".into(),
+                invite: "shaman-v2-direct-string".into(),
                 serial: 8,
                 ways: vec![way],
-                short_code: None,
             },
         })
         .expect("show the invite");
     let shown = rendered_application_rows(&application).join(" ");
     assert!(shown.contains("This invite no longer works"), "{shown}");
-    assert!(!shown.contains("shaman-v1-direct-string"), "{shown}");
+    assert!(!shown.contains("shaman-v2-direct-string"), "{shown}");
 }
 
-/// Reopening `/serve` says an Invite stands however it was issued, having no code
-/// to say it by, since Enter replaces it; and not once it has ended.
+/// Reopening `/serve` says an Invite stands however it was issued, since Enter
+/// replaces it; and not once it has ended.
 #[test]
 fn reopening_serve_says_an_invite_with_no_code_stands() {
     let reopened = |state| {
@@ -850,55 +538,6 @@ fn reopening_serve_says_an_invite_with_no_code_stands() {
     assert!(!shown.contains("still stands"), "{shown}");
 }
 
-/// A code shown beside an Invite that ended goes with it, whatever the code's own
-/// standing has yet to say.
-#[test]
-fn a_code_goes_with_its_invite_however_the_news_arrives() {
-    let mut application = showing_a_code("K7QF-2MXP", 1);
-    told_invite(&mut application, 2, InviteState::Standing);
-    let shown = rendered_application_rows(&application).join(" ");
-    assert!(!shown.contains("K7QF-2MXP"), "{shown}");
-    assert!(!shown.contains("shaman-v1-long-string"), "{shown}");
-    assert!(shown.contains("This invite no longer works"), "{shown}");
-    assert_eq!(
-        press(&mut application, KeyCode::Char('c')),
-        ApplicationTransition::Continue,
-        "no code to copy"
-    );
-    assert_eq!(
-        press(&mut application, KeyCode::Char('n')),
-        ApplicationTransition::Continue,
-        "no new code for an invite that has ended"
-    );
-}
-
-/// An attempt on a code reaches the Client as how the code stands, and so
-/// every Client of the Server, whichever issued it.
-#[test]
-fn a_client_that_issued_nothing_is_told_of_an_attempt_too() {
-    let mut application = Application::default();
-    told_code(&mut application, 3, ShortCodeState::WrongCodeTried);
-    let text = rendered_application_rows(&application).join("\n");
-    assert!(text.contains("A wrong code was tried"), "{text}");
-}
-
-/// A code is held in memory alone, so a Server replaced has none: the reader is
-/// told, rather than go on reading off a code that can no longer be tried.
-#[test]
-fn a_server_replaced_under_a_code_shown_takes_the_code_away_saying_why() {
-    let mut application = showing_a_code("K7QF-2MXP", 1);
-    for instance in [1, 2] {
-        application
-            .handle_event(ApplicationEvent::Managed(ManagedEvent::Connected(
-                ready_health(uuid::Uuid::from_u128(instance), 1),
-            )))
-            .expect("connect");
-    }
-    let text = rendered_application_rows(&application).join("\n");
-    assert!(!text.contains("K7QF-2MXP"), "{text}");
-    assert!(text.contains("restarted"), "{text}");
-}
-
 /// A Peer this Server refused as too old stays enrolled, and is listed as
 /// the side to update, in words that say nothing of versions.
 #[test]
@@ -914,9 +553,8 @@ fn a_peer_refused_as_too_old_is_listed_as_the_side_to_update() {
         grant: Default::default(),
         identity: None,
     };
-    let application = showing_a_code_beside(
-        "K7QF-2MXP",
-        1,
+    let application = showing_an_invite_beside(
+        "shaman-v2-long-string",
         vec![peer("laptop", true), peer("phone", false)],
     );
 
@@ -992,7 +630,6 @@ fn showing_an_invite(invite_text: &str, theme: Option<(&str, AppearanceMode)>) -
                 invite: invite_text.into(),
                 serial: 7,
                 ways: vec![way],
-                short_code: None,
             },
         })
         .expect("show the invite");
@@ -1246,8 +883,6 @@ fn every_key_is_shown_beside_a_live_code_and_peers_at_any_size() {
     let hints = [
         "Ctrl+C copy invite",
         "q QR code",
-        "c copy code",
-        "n new code",
         "Enter edit access",
         "i issue invite",
         "x remove",
@@ -1259,13 +894,13 @@ fn every_key_is_shown_beside_a_live_code_and_peers_at_any_size() {
             .collect::<Vec<_>>()
     };
     for (invite, peers, (width, height)) in [
-        ("shaman-v1-long-string", peers(1), (80, 24)),
+        ("shaman-v2-long-string", peers(1), (80, 24)),
         (LONG_INVITE, peers(1), (80, 24)),
         (LONG_INVITE, peers(4), (80, 24)),
         (LONG_INVITE, peers(3), (140, 40)),
         (LONG_INVITE, peers(6), (200, 60)),
     ] {
-        let application = showing_a_code_with(invite, "K7QF-2MXP", 1, peers);
+        let application = showing_an_invite_beside(invite, peers);
         let rows = rendered_application_rows_at(&application, width, height);
         let text = rows.join("\n");
         for hint in hints {
@@ -1274,7 +909,6 @@ fn every_key_is_shown_beside_a_live_code_and_peers_at_any_size() {
                 "{hint} at {width}x{height}: {text}"
             );
         }
-        assert!(text.contains("K7QF-2MXP"), "{text}");
         assert!(
             text.contains("› machine-0"),
             "the peer the keys are on: {text}"

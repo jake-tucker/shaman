@@ -9,10 +9,12 @@
 //! thing not cleaned: an address that needed cleaning is not where they should
 //! go, so the login offering it is refused.
 
+#[cfg(test)]
 use shaman_relay_protocol::{
     Account, ListedLogin, MAX_LISTED_HOSTNAME_CHARS, Refusal, RelayMessage,
 };
 
+#[cfg(test)]
 use crate::shown_text::{shown, unseen};
 
 /// The most characters of a Relay's own account of itself that are kept, past
@@ -20,15 +22,20 @@ use crate::shown_text::{shown, unseen};
 pub(super) const MAX_REASON_CHARS: usize = 512;
 /// The most characters of an identity's name at its provider: an address is
 /// the longest name one goes by.
+#[cfg(test)]
 const MAX_USERNAME_CHARS: usize = 254;
+#[cfg(test)]
 const MAX_PROVIDER_CHARS: usize = 64;
 /// The most characters of a code a reader is to type on another device.
+#[cfg(test)]
 const MAX_USER_CODE_CHARS: usize = 64;
 /// The most bytes of an address a reader is to visit.
+#[cfg(test)]
 const MAX_LOGIN_ADDRESS_LEN: usize = 2048;
 
 /// What a frame of `text` from a Relay says, held to the intake rule, where it
 /// is a message this Server recognizes.
+#[cfg(test)]
 pub(super) fn told(text: &str) -> Option<RelayMessage> {
     match serde_json::from_str(text) {
         Ok(RelayMessage::Unrecognized) | Err(_) => None,
@@ -36,6 +43,7 @@ pub(super) fn told(text: &str) -> Option<RelayMessage> {
     }
 }
 
+#[cfg(test)]
 fn taken_in(message: RelayMessage) -> RelayMessage {
     match message {
         RelayMessage::Proven { login } => RelayMessage::Proven {
@@ -94,6 +102,7 @@ fn taken_in(message: RelayMessage) -> RelayMessage {
     }
 }
 
+#[cfg(test)]
 fn account(Account { provider, username }: Account) -> Account {
     Account {
         provider: named_or(shown(&provider, MAX_PROVIDER_CHARS), "unknown"),
@@ -101,6 +110,7 @@ fn account(Account { provider, username }: Account) -> Account {
     }
 }
 
+#[cfg(test)]
 fn named_or(text: String, otherwise: &str) -> String {
     if text.is_empty() {
         otherwise.to_owned()
@@ -113,6 +123,7 @@ fn named_or(text: String, otherwise: &str) -> String {
 /// of a host naming no credentials and holding nothing a reader could not see.
 /// A host in another script is shown in the form that cannot pass for another
 /// host; any other is left exactly as the Relay gave it.
+#[cfg(test)]
 fn login_address(address: &str) -> Option<String> {
     if address.len() > MAX_LOGIN_ADDRESS_LEN
         || address
@@ -137,8 +148,6 @@ fn login_address(address: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use shaman_relay_protocol::Bytes;
-
     use super::*;
 
     const HOSTILE: &str = "\u{1b}]52;c;cHduZWQ=\u{7}\u{1b}[2J";
@@ -182,9 +191,10 @@ mod tests {
 
     #[test]
     fn a_list_is_held_to_the_rule_and_its_keys_are_left_to_be_judged() {
+        let fp = shaman_identity::Fingerprint::from_bytes([0x11; 32]);
         let wire = serde_json::to_string(&RelayMessage::Logins {
             logins: vec![ListedLogin {
-                key: Bytes(vec![1, 2, 3]),
+                fingerprint: fp,
                 hostname: format!("{HOSTILE}laptop  Remote already{HOSTILE}"),
                 waiting: true,
             }],
@@ -195,7 +205,7 @@ mod tests {
             told(&wire),
             Some(RelayMessage::Logins {
                 logins: vec![ListedLogin {
-                    key: Bytes(vec![1, 2, 3]),
+                    fingerprint: fp,
                     hostname: "laptop Remote already".to_owned(),
                     waiting: true,
                 }],

@@ -717,20 +717,6 @@ impl ManagedClient {
         self.administration().offer_invite(request).await
     }
 
-    /// A fresh short code for the Invite that stands, leaving that Invite as
-    /// it is.
-    pub async fn new_short_code(&self) -> Result<crate::protocol::IssuedShortCode> {
-        self.administration().new_short_code().await
-    }
-
-    /// Asks a machine chosen from a Relay's list for its Invite by its code.
-    pub async fn fetch_short_invite(
-        &self,
-        request: crate::protocol::FetchShortInviteRequest,
-    ) -> Result<crate::protocol::DeliveredInvite> {
-        self.administration().fetch_short_invite(request).await
-    }
-
     /// Reads whether `interactive_pairing` is currently enabled on this Server.
     pub async fn interactive_pairing_status(
         &self,

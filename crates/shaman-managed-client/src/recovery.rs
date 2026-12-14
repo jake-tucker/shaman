@@ -761,7 +761,11 @@ mod tests {
     #[test]
     fn default_recovery_backoff_doubles_from_fifty_millis_and_caps_at_five_seconds() {
         let mut waits = Vec::new();
-        let mut backoff = RecoveryBackoff::new(INITIAL_RECOVERY_BACKOFF, MAX_RECOVERY_BACKOFF);
+        let mut backoff = RecoveryBackoff::with_fraction_bps(
+            INITIAL_RECOVERY_BACKOFF,
+            MAX_RECOVERY_BACKOFF,
+            10_000,
+        );
         waits.extend((0..10).map(|_| backoff.next()));
         assert_eq!(
             waits,

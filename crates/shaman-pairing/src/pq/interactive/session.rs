@@ -1020,8 +1020,54 @@ impl DesktopInteractiveCoordinator {
         let acceptor = TlsAcceptor::from(tls.config);
         let accepted =
             tokio::time::timeout(self.timings.network_deadline, acceptor.accept(stream)).await;
+        self.finish_accepted_handshake(signer, relay, &tls.verifier, accepted)
+            .await
+    }
+
+    /// Completes a pre-parsed TLS `ClientHello` (`tokio_rustls::StartHandshake`)
+    /// that offered `shaman-interactive/1` ALPN onto the isolated interactive
+    /// verification channel, rejecting unopened/disabled/wrong-relay arrivals
+    /// BEFORE invoking the server's PQ signer.
+    pub async fn accept_lazy_handshake<S>(
+        &self,
+        signer: &IdentitySigner,
+        relay: CanonicalRelayAddress,
+        start: tokio_rustls::StartHandshake<S>,
+    ) -> DesktopConnectionOutcome
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        if let Err(reason) = self.check_pre_handshake_admission(&relay) {
+            return DesktopConnectionOutcome::RejectedWithoutSpending(reason);
+        }
+        let policy = self.pre_proof_policy(relay.clone());
+        let Ok(tls) = interactive_server_config(signer, policy) else {
+            return DesktopConnectionOutcome::RejectedWithoutSpending(
+                DesktopRejectReason::HandshakeFailed,
+            );
+        };
+        let accepted =
+            tokio::time::timeout(self.timings.network_deadline, start.into_stream(tls.config))
+                .await;
+        self.finish_accepted_handshake(signer, relay, &tls.verifier, accepted)
+            .await
+    }
+
+    async fn finish_accepted_handshake<S>(
+        &self,
+        signer: &IdentitySigner,
+        relay: CanonicalRelayAddress,
+        verifier: &super::channel::InteractiveClientVerifier,
+        accepted: Result<
+            std::io::Result<tokio_rustls::server::TlsStream<S>>,
+            tokio::time::error::Elapsed,
+        >,
+    ) -> DesktopConnectionOutcome
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let Ok(Ok(tls_stream)) = accepted else {
-            let reason = match tls.verifier.last_failure() {
+            let reason = match verifier.last_failure() {
                 Some(InteractiveAuthFailure::SelfPairingNotAllowed) => {
                     DesktopRejectReason::SelfPairingNotAllowed
                 }

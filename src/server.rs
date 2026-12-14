@@ -43,16 +43,15 @@ use crate::protocol::{
     ResolveWorkspaceRequest, RuntimeDescriptor, SERVER_SHUTDOWN_EVENT, SERVING_LISTENER_EVENT,
     SESSION_CATALOG_SNAPSHOT_EVENT, SESSION_CATALOG_UPDATED_EVENT, SESSION_ERROR_CODE_HEADER,
     SESSION_READING_PATH, SESSION_SNAPSHOT_EVENT, SESSION_UPDATED_EVENT, SETTINGS_SNAPSHOT_EVENT,
-    SHORT_CODE_EVENT, SKILL_CATALOG_UPDATED_EVENT, SUBAGENT_TREE_SNAPSHOT_EVENT,
-    SUBAGENT_TREE_UPDATED_EVENT, ServerIdentity, ServerShutdown, SessionCatalogRevision,
-    SessionChange, SessionError, SessionErrorCode, SessionId, SessionReadingQuery, SessionRevision,
-    SessionTitleProposal, SessionTitleProposalOffer, SessionUpdate, SetRemoteIconRequest,
-    SetSessionIconRequest, SetSessionTitleRequest, SetWorkspaceDescriptionRequest,
-    SetWorkspaceIconRequest, SettingMutation, SettingsSnapshot, SettleSessionRequest,
-    ShortCodeStanding, ShutdownReason, SkillCatalog, SkillCatalogRequest, SubagentTreeRevision,
-    SubagentTreeUpdate, TurnId, UpdateAgentSelectionRequest, UpdateApprovalPostureRequest,
-    UsageMetricsQuery, ViewSessionRequest, WORKSPACE_LISTING_EVENT, WorkspaceListing,
-    WorkspaceListingRevision,
+    SKILL_CATALOG_UPDATED_EVENT, SUBAGENT_TREE_SNAPSHOT_EVENT, SUBAGENT_TREE_UPDATED_EVENT,
+    ServerIdentity, ServerShutdown, SessionCatalogRevision, SessionChange, SessionError,
+    SessionErrorCode, SessionId, SessionReadingQuery, SessionRevision, SessionTitleProposal,
+    SessionTitleProposalOffer, SessionUpdate, SetRemoteIconRequest, SetSessionIconRequest,
+    SetSessionTitleRequest, SetWorkspaceDescriptionRequest, SetWorkspaceIconRequest,
+    SettingMutation, SettingsSnapshot, SettleSessionRequest, ShutdownReason, SkillCatalog,
+    SkillCatalogRequest, SubagentTreeRevision, SubagentTreeUpdate, TurnId,
+    UpdateAgentSelectionRequest, UpdateApprovalPostureRequest, UsageMetricsQuery,
+    ViewSessionRequest, WORKSPACE_LISTING_EVENT, WorkspaceListing, WorkspaceListingRevision,
 };
 use crate::provider::{
     ContextBreakdownError, ProviderOrchestrator, ProviderRegistry, ProviderRuntime,
@@ -309,13 +308,6 @@ pub struct ServerTimings {
     /// this Server opens to a Remote, through a Relay among them — so a
     /// dialer, a Serving Server or a Relay that never does holds nothing up.
     pub serving_handshake_timeout: Duration,
-    /// How long a connection opening with the exchange that delivers an Invite
-    /// by its short code may take to say the rest of its opening, spending
-    /// nothing. A redeemer sends it in one write, so this is a moment.
-    pub short_invite_reading_timeout: Duration,
-    /// How long such an exchange may then take a step of, on either side of it,
-    /// before it is closed. One that took the code has had its guess.
-    pub short_invite_timeout: Duration,
     /// How long, on each new dial of a Remote, its direct ways are tried
     /// alone before its Relay ways are started beside them, where no direct
     /// way has answered by then and not every one has failed: short enough
@@ -569,8 +561,6 @@ impl Default for ServerTimings {
             remote_follow_limits: RemoteFollowLimits::default(),
             remote_requests_at_once: crate::pairing::AWAITED_AT_ONCE,
             serving_handshake_timeout: redeemer.handshake_timeout,
-            short_invite_reading_timeout: Duration::from_secs(2),
-            short_invite_timeout: Duration::from_secs(10),
             direct_head_start: redeemer.direct_head_start,
             direct_retry_interval: redeemer.direct_retry_interval,
             remote_report_read_interval: Duration::from_millis(250),
@@ -736,13 +726,17 @@ impl ServerTimings {
     /// identity handling without mutating process environment variables.
     #[doc(hidden)]
     pub fn with_tpm_less_release_identity_for_tests(mut self) -> Self {
+        let store: Arc<dyn crate::secret_store::SecretStore> =
+            Arc::new(crate::secret_store::NoSecretStore);
         self.identity_test_override = Some(TestIdentityOverride {
             keeping: crate::serving::IdentityKeeping {
-                store: Arc::new(crate::secret_store::NoSecretStore),
-                hardware: Arc::new(crate::serving::NoHardwareKeyStore),
+                backend: Arc::new(crate::serving::SoftwareOnlyIdentityBackend::new(
+                    store.clone(),
+                )),
+                store,
                 selection: crate::serving::Selection::ReleaseBuild,
+                strategy: None,
                 channel: "release".to_owned(),
-                store_timeout: self.identity_store_timeout,
             },
             release_build: true,
         });
@@ -859,20 +853,6 @@ impl ServerTimings {
     /// default.
     pub fn with_pair_back_retry_interval(mut self, interval: Duration) -> Self {
         self.pair_back_retry_interval = interval;
-        self
-    }
-
-    /// Bounds how long a short Invite's exchange may take a step of before it is
-    /// closed.
-    pub fn with_short_invite_timeout(mut self, timeout: Duration) -> Self {
-        self.short_invite_timeout = timeout;
-        self
-    }
-
-    /// Bounds how long a connection opening with a short Invite's exchange may
-    /// take to say the rest of its opening.
-    pub fn with_short_invite_reading_timeout(mut self, timeout: Duration) -> Self {
-        self.short_invite_reading_timeout = timeout;
         self
     }
 
@@ -2179,7 +2159,7 @@ async fn started(
         .with_clock(timings.clock.clone());
     #[cfg(shaman_updater_test_override)]
     crate::updater::test_seam::fault_once_elected(config.data_dir()).await;
-    let persisted_sessions = repository
+    let mut persisted_sessions = repository
         .load_sessions()
         .await
         .context("load persisted Sessions")?;
@@ -2236,6 +2216,63 @@ async fn started(
                 crate::runtime::this_build_ships(),
             )
         };
+    // Automatically retire pre-cutover legacy P-256 trust, peer-owned subagent
+    // trees, outstanding remote delegations, and legacy consent BEFORE creating
+    // or loading any post-quantum identity or opening Serving/Relay stores
+    // (ADR-0117, Spec #1130).
+    if matches!(
+        crate::serving::legacy_migration::inspect_server_legacy_state(config.data_dir())?,
+        crate::serving::legacy_migration::ServerLegacyInspection::Legacy(_)
+    ) {
+        let (migration_writer, migration_storage) = StorageWriter::spawn(repository.clone());
+        let migration_sessions = SessionStore::new_with_cache_declarations(
+            persisted_sessions,
+            migration_storage,
+            Vec::new(),
+            workspaces.clone(),
+            None,
+        );
+        let ended_remote_ids = Arc::new(std::sync::Mutex::new(Vec::<SessionId>::new()));
+        let ended_for_settler = Arc::clone(&ended_remote_ids);
+        let teardown = Arc::new(
+            crate::serving::legacy_migration::SessionStoreTrustTeardown::new(
+                migration_sessions,
+                || Ok(()),
+            )
+            .with_ended_remote_delegation_settler(move |ended| {
+                ended_for_settler
+                    .lock()
+                    .expect("ended remote delegations lock not poisoned")
+                    .extend_from_slice(ended);
+                Ok(())
+            }),
+        );
+        let deleter = Arc::new(
+            crate::serving::PlatformLegacyExternalKeyDeleter::for_this_machine(
+                identity_keeping.store.clone(),
+            ),
+        );
+        crate::serving::legacy_migration::ServerLegacyMigration::new(
+            config.data_dir().to_path_buf(),
+            teardown,
+            deleter,
+        )
+        .run()
+        .context("retire pre-cutover legacy server identity state")?;
+        let _ = migration_writer.shutdown().await;
+        let ended_ids = std::mem::take(
+            &mut *ended_remote_ids
+                .lock()
+                .expect("ended remote delegations lock not poisoned"),
+        );
+        for ended_id in ended_ids {
+            let _ = repository.forget_remote_subagent(ended_id).await;
+        }
+        persisted_sessions = repository
+            .load_sessions()
+            .await
+            .context("reload Sessions after legacy identity retirement")?;
+    }
     let identity = crate::serving::IdentityKey::kept_in(config.data_dir(), identity_keeping);
     let keepalive = crate::pairing::Keepalive {
         interval: timings.pairing_keepalive_interval,
@@ -2276,10 +2313,6 @@ async fn started(
     )?
     .with_channel(config.channel())
     .with_handshake_timeout(timings.serving_handshake_timeout)
-    .with_short_invite_timeouts(
-        timings.short_invite_reading_timeout,
-        timings.short_invite_timeout,
-    )
     .with_pair_back_timings(
         timings.pair_back_invite_ttl,
         timings.pair_back_retry_interval,
@@ -2884,7 +2917,8 @@ async fn started(
             &hook.0,
             serving.subscribe_interactive_pairing(),
         ),
-        None => crate::serving::pq_interactive::InteractivePairingBridge::new_unattached(
+        None => crate::serving::pq_interactive::InteractivePairingBridge::live(
+            serving.clone(),
             serving.subscribe_interactive_pairing(),
         ),
     };
@@ -3253,7 +3287,6 @@ async fn events(State(state): State<AppState>, headers: HeaderMap) -> Response {
         state.relays.subscribe(),
         ServingEvents {
             listener: state.serving.listener(),
-            short_code: state.serving.short_code_standing(),
             invite: state.serving.invite_standing(),
             offers: state.serving.offers(),
             remotes: state.serving.redeemer().clone(),
@@ -3273,7 +3306,6 @@ async fn events(State(state): State<AppState>, headers: HeaderMap) -> Response {
 /// What the event stream tells a Client of how Serving stands.
 struct ServingEvents {
     listener: watch::Receiver<ListenerState>,
-    short_code: watch::Receiver<ShortCodeStanding>,
     invite: watch::Receiver<crate::protocol::InviteStanding>,
     offers: watch::Receiver<crate::protocol::PairBackOffers>,
     /// The Remotes this Server is paired with, which its Clients are told of
@@ -3307,7 +3339,6 @@ struct EventStreamState {
     pushed_catalog: ModelCatalog,
     relays: watch::Receiver<RelayListing>,
     listener: watch::Receiver<ListenerState>,
-    short_code: watch::Receiver<ShortCodeStanding>,
     invite: watch::Receiver<crate::protocol::InviteStanding>,
     offers: watch::Receiver<crate::protocol::PairBackOffers>,
     onboarded: watch::Receiver<bool>,
@@ -3340,13 +3371,6 @@ fn relays_event(listing: &RelayListing) -> Event {
         .event(RELAYS_EVENT)
         .json_data(listing)
         .expect("Relay listings always serialize")
-}
-
-fn short_code_event(standing: &ShortCodeStanding) -> Event {
-    Event::default()
-        .event(SHORT_CODE_EVENT)
-        .json_data(standing)
-        .expect("how a short code stands always serializes")
 }
 
 fn invite_standing_event(standing: &crate::protocol::InviteStanding) -> Event {
@@ -3421,7 +3445,6 @@ fn event_stream(
     mut relays: watch::Receiver<RelayListing>,
     ServingEvents {
         mut listener,
-        mut short_code,
         mut invite,
         mut offers,
         remotes,
@@ -3452,13 +3475,6 @@ fn event_stream(
     // How the Serving listener stands comes last, and then each change of
     // it, so a Client offers this machine's addresses only while it listens.
     let listening = serving_listener_event(&listener.borrow_and_update());
-    // How its short code stands follows, once one has been issued, and never
-    // the code: a Client attaching after a wrong code was tried still hears of
-    // it.
-    let short_code_standing = {
-        let standing = short_code.borrow_and_update();
-        (standing.serial > 0).then(|| short_code_event(&standing))
-    };
     // How its latest Invite stands too, for a Client that comes back to one it
     // was showing to hear what became of it while it was away.
     let invite_standing = {
@@ -3522,9 +3538,6 @@ fn event_stream(
         Ok::<_, std::convert::Infallible>(listening)
     }))
     .chain(stream::iter(
-        short_code_standing.map(Ok::<_, std::convert::Infallible>),
-    ))
-    .chain(stream::iter(
         invite_standing.map(Ok::<_, std::convert::Infallible>),
     ))
     .chain(stream::iter(
@@ -3551,7 +3564,6 @@ fn event_stream(
         pushed_catalog,
         relays,
         listener,
-        short_code,
         invite,
         offers,
         onboarded,
@@ -3637,13 +3649,6 @@ fn event_stream(
                         return None;
                     }
                     let event = offers_event(&state.offers.borrow_and_update());
-                    return Some((Ok::<_, std::convert::Infallible>(event), state));
-                }
-                changed = state.short_code.changed() => {
-                    if changed.is_err() {
-                        return None;
-                    }
-                    let event = short_code_event(&state.short_code.borrow_and_update());
                     return Some((Ok::<_, std::convert::Infallible>(event), state));
                 }
                 changed = state.invite.changed() => {
@@ -3831,36 +3836,6 @@ async fn preview_invite(State(state): State<AppState>, request: Request) -> Resp
     match state.serving.preview_invite(&request.invite) {
         Ok(preview) => Json(preview).into_response(),
         Err(error) => pairing_error_response(error),
-    }
-}
-
-/// A fresh short code for the Invite that stands, in place of its last.
-async fn new_short_code(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !is_authenticated(&headers, &state.descriptor.token) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    match state.serving.new_short_code() {
-        Ok(issued) => Json(issued).into_response(),
-        Err(error) => pairing_error_response(error),
-    }
-}
-
-/// Asks a machine chosen from a Relay's list for its Invite by the code a
-/// reader typed.
-async fn fetch_short_invite(State(state): State<AppState>, request: Request) -> Response {
-    let request = match decode_session_command::<crate::protocol::FetchShortInviteRequest>(
-        &state,
-        request,
-        "Short Invite delivery",
-    )
-    .await
-    {
-        Ok(request) => request,
-        Err(response) => return response,
-    };
-    match state.serving.fetch_short_invite(request).await {
-        Ok(delivered) => Json(delivered).into_response(),
-        Err(error) => own_pairing_error_response(&state, error),
     }
 }
 
@@ -4499,8 +4474,6 @@ fn served_routes(state: Option<&AppState>) -> Routes<AppState> {
         .post("/v1/settings", mutate_setting)
         .post("/v1/pairing/invites", issue_invite)
         .post("/v1/pairing/invites/preview", preview_invite)
-        .post("/v1/pairing/invites/short-code", new_short_code)
-        .post("/v1/pairing/invites/delivery", fetch_short_invite)
         .get("/v1/pairing/remotes", list_remotes)
         .post("/v1/pairing/remotes", redeem_invite)
         .post("/v1/pairing/remotes/{name}/health", probe_remote)
@@ -7401,7 +7374,7 @@ mod tests {
     impl MadeLater {
         fn make(&self) -> String {
             let material = crate::pairing::IdentityMaterial::fresh();
-            let fingerprint = shaman_pairing::fingerprint(material.public_key());
+            let fingerprint = material.fingerprint().to_hex();
             *self.0.lock().expect("the identity lock is not poisoned") = Some(material);
             fingerprint
         }
@@ -7429,7 +7402,7 @@ mod tests {
                 .lock()
                 .expect("the identity lock is not poisoned")
                 .as_ref()
-                .map(|material| shaman_pairing::fingerprint(material.public_key())))
+                .map(|material| material.fingerprint().to_hex()))
         }
     }
 
@@ -7453,7 +7426,6 @@ mod tests {
             relays: Vec::new(),
         });
         let (listener, _) = watch::channel(ListenerState::Off);
-        let (short_code, _) = watch::channel(ShortCodeStanding::default());
         let (invite, _) = watch::channel(crate::protocol::InviteStanding::default());
         let (offers, _) = watch::channel(crate::protocol::PairBackOffers::default());
         let (onboarded, _) = watch::channel(true);
@@ -7485,7 +7457,6 @@ mod tests {
             relays.subscribe(),
             ServingEvents {
                 listener: listener.subscribe(),
-                short_code: short_code.subscribe(),
                 invite: invite.subscribe(),
                 offers: offers.subscribe(),
                 remotes,
@@ -7578,7 +7549,6 @@ mod tests {
             relays: Vec::new(),
         });
         let (listener, _) = watch::channel(ListenerState::Off);
-        let (short_code, _) = watch::channel(ShortCodeStanding::default());
         let (invite, _) = watch::channel(crate::protocol::InviteStanding::default());
         let (offers, _) = watch::channel(crate::protocol::PairBackOffers::default());
         let (onboarded, _) = watch::channel(true);
@@ -7611,7 +7581,6 @@ mod tests {
             relays.subscribe(),
             ServingEvents {
                 listener: listener.subscribe(),
-                short_code: short_code.subscribe(),
                 invite: invite.subscribe(),
                 offers: offers.subscribe(),
                 remotes: remotes.clone(),
@@ -7632,7 +7601,6 @@ mod tests {
             relays.subscribe(),
             ServingEvents {
                 listener: listener.subscribe(),
-                short_code: short_code.subscribe(),
                 invite: invite.subscribe(),
                 offers: offers.subscribe(),
                 remotes: remotes.clone(),
@@ -8092,7 +8060,7 @@ mod tests {
             config.data_dir().join("peers.json"),
             serde_json::json!([{
                 "id": peer.fingerprint,
-                "public_key": [1, 2, 3],
+                "pin": peer.fingerprint,
                 "name": peer.name,
                 "capabilities": peer.grant.capabilities(),
                 "posture_ceiling": "unrestricted",
@@ -8271,10 +8239,10 @@ mod tests {
             .expect("configure server")
             .with_data_dir(data_dir.path());
         std::fs::create_dir_all(config.data_dir()).expect("create the Server's data directory");
-        let stored = |peer: &ForwardedPeer, key: u8| {
+        let stored = |peer: &ForwardedPeer| {
             serde_json::json!({
                 "id": peer.fingerprint,
-                "public_key": [key],
+                "pin": peer.fingerprint,
                 "name": peer.name,
                 "capabilities": peer.grant.capabilities(),
                 "posture_ceiling": "unrestricted",
@@ -8282,7 +8250,7 @@ mod tests {
         };
         std::fs::write(
             config.data_dir().join("peers.json"),
-            serde_json::json!([stored(&blind, 1), stored(&sighted, 2)]).to_string(),
+            serde_json::json!([stored(&blind), stored(&sighted)]).to_string(),
         )
         .expect("write the Peers");
         let server = start(

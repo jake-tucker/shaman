@@ -1383,7 +1383,6 @@ mod tests {
 
         let relay = start(
             RelayConfig::new((Ipv4Addr::LOCALHOST, 0).into(), &db, &public_address)
-                .with_unstable_2()
                 .with_connection_log(std::io::sink())
                 .with_admission(Admission::by([provider.clone() as Arc<dyn AdmissionRule>])),
             provider.clone(),
@@ -1512,7 +1511,6 @@ mod tests {
                 &db,
                 &public_address,
             )
-            .with_unstable_2()
             .with_connection_log(std::io::sink())
             .with_admission(Admission::by([provider.clone() as Arc<dyn AdmissionRule>]))
             .with_tls(files),
@@ -1644,6 +1642,7 @@ mod tests {
         // 1. Against an unstable-1 relay, PqDialer reports Side::Relay behind without signing.
         let v1_relay = start(
             RelayConfig::new((Ipv4Addr::LOCALHOST, 0).into(), &db, &public_address)
+                .with_protocol_versions(vec![relay_protocol::Version::Unstable(1)])
                 .with_connection_log(std::io::sink())
                 .with_admission(Admission::by([provider.clone() as Arc<dyn AdmissionRule>])),
             provider,

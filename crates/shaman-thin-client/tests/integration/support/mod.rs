@@ -35,17 +35,15 @@ use shaman::{
     server::{self, ServerConfig, ServerTimings},
 };
 use shaman_client::SessionCommandTimings;
-use shaman_pairing::{
-    Keepalive, PairingProtocol, RedeemerTimings,
-    signer::{Signer as _, testing::CallbackSigner},
-};
+use shaman_pairing::{Keepalive, PairingProtocol, RedeemerTimings};
 use shaman_thin_client::{
     ActivityDetail, ActsListener, ConversationChange, ConversationItem, ConversationListener,
     CoreTimings, DetailListener, DeviceListener, DeviceLogin, DeviceLoginListener, FrameListener,
-    KeySigner, Landing, LandingListener, Listing, ListingListener, Notice, NoticeListener,
-    OpenSession, Outlook, OutlookListener, Servers, ServersListener, SessionFrame, SignError,
-    SubagentTree, Subscription, ThinClient, ThinClientWindow, ThisDevice, TreeListener, TurnWork,
-    WorkListener, WorkspacePicker, WorkspacesListener,
+    Landing, LandingListener, Listing, ListingListener, Notice, NoticeListener, OpenSession,
+    Outlook, OutlookListener, PhoneBlobStore, PhoneCreatedKey, PhoneEnclaveBridge,
+    PhoneEnclaveError, PhoneEnclaveKey, PhoneKeyAlgorithm, PhoneStoreError, Servers,
+    ServersListener, SessionFrame, SubagentTree, Subscription, ThinClient, ThinClientWindow,
+    ThisDevice, TreeListener, TurnWork, WorkListener, WorkspacePicker, WorkspacesListener,
 };
 use tokio::{
     net::TcpListener,
@@ -607,10 +605,14 @@ impl ServingServer {
     /// The fingerprint of this Server's identity key, as an Invite of its
     /// carries the key.
     pub fn fingerprint(&self) -> String {
-        let key = std::fs::read(self.config.data_dir().join("server-identity.pk8"))
-            .expect("read the Server's identity key");
-        let key = rcgen_key(&key);
-        shaman_pairing::fingerprint(&key)
+        let raw = std::fs::read(self.config.data_dir().join("server-identity.json"))
+            .expect("read the Server's identity marker");
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&raw).expect("parse the Server's identity marker");
+        parsed["fingerprint"]
+            .as_str()
+            .expect("fingerprint in identity.json")
+            .to_owned()
     }
 
     /// Logs this Server in at `relay` as the user `username`, as its own
@@ -813,13 +815,6 @@ async fn attach(state: &tempfile::TempDir, channel: &str) -> ManagedClient {
     )
     .await
     .expect("attach the Client")
-}
-
-/// The public key of the PKCS #8 key `pkcs8`, as a Pairing pins it.
-fn rcgen_key(pkcs8: &[u8]) -> Vec<u8> {
-    shaman_pairing::signer::SoftwareSigner::from_pkcs8(pkcs8)
-        .expect("take up the Server's identity key")
-        .public_key()
 }
 
 /// A way to a Server the test holds shut, so that what dials it connects and
@@ -1059,24 +1054,130 @@ async fn carry(
     tokio::join!(said, answered);
 }
 
-/// A key held apart from the core, as the app holds a phone's.
-pub struct TestKey(CallbackSigner);
+/// In-memory Keychain blob store for integration tests.
+#[derive(Default)]
+struct TestBlobStore {
+    items: Mutex<std::collections::HashMap<String, Vec<u8>>>,
+}
 
-impl TestKey {
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self(CallbackSigner::elsewhere()))
+impl PhoneBlobStore for TestBlobStore {
+    fn read_blob(&self, item_account: String) -> Result<Option<Vec<u8>>, PhoneStoreError> {
+        Ok(self
+            .items
+            .lock()
+            .expect("blob store")
+            .get(&item_account)
+            .cloned())
+    }
+
+    fn write_blob(
+        &self,
+        item_account: String,
+        envelope_bytes: Vec<u8>,
+    ) -> Result<(), PhoneStoreError> {
+        self.items
+            .lock()
+            .expect("blob store")
+            .insert(item_account, envelope_bytes);
+        Ok(())
+    }
+
+    fn delete_blob(&self, item_account: String) -> Result<(), PhoneStoreError> {
+        self.items.lock().expect("blob store").remove(&item_account);
+        Ok(())
     }
 }
 
-impl KeySigner for TestKey {
-    fn public_key(&self) -> Vec<u8> {
-        self.0.public_key()
+enum TestKeyMaterial {
+    MlDsa87(Box<shaman_identity::SoftwareMlDsa87Signer>),
+    MlDsa65(Box<shaman_identity::SoftwareMlDsa65Signer>),
+}
+
+struct TestEnclaveKey {
+    material: TestKeyMaterial,
+    signed: Arc<AtomicU64>,
+}
+
+impl PhoneEnclaveKey for TestEnclaveKey {
+    fn raw_public_key(&self) -> Vec<u8> {
+        match &self.material {
+            TestKeyMaterial::MlDsa87(signer) => signer.public_key_bytes().to_vec(),
+            TestKeyMaterial::MlDsa65(signer) => signer.public_key_bytes().to_vec(),
+        }
     }
 
-    fn sign(&self, message: Vec<u8>) -> Result<Vec<u8>, SignError> {
-        self.0.sign(&message).map_err(|refused| SignError::Refused {
-            message: format!("{refused:#}"),
+    fn sign(&self, message: Vec<u8>) -> Result<Vec<u8>, PhoneEnclaveError> {
+        self.signed.fetch_add(1, Ordering::AcqRel);
+        let result = match &self.material {
+            TestKeyMaterial::MlDsa87(signer) => signer.sign_pure(&message).map(|sig| sig.to_vec()),
+            TestKeyMaterial::MlDsa65(signer) => signer.sign_pure(&message).map(|sig| sig.to_vec()),
+        };
+        result.map_err(|err| PhoneEnclaveError::Other {
+            message: err.to_string(),
         })
+    }
+}
+
+/// Software Secure Enclave test double held apart from the core, as iOS holds a phone's.
+#[derive(Default)]
+struct TestEnclave {
+    signed: Arc<AtomicU64>,
+}
+
+impl PhoneEnclaveBridge for TestEnclave {
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    fn supports_algorithm(&self, _algorithm: PhoneKeyAlgorithm) -> bool {
+        true
+    }
+
+    fn create_key(
+        &self,
+        algorithm: PhoneKeyAlgorithm,
+    ) -> Result<PhoneCreatedKey, PhoneEnclaveError> {
+        let seed =
+            shaman_identity::generate_ml_dsa_seed().map_err(|err| PhoneEnclaveError::Other {
+                message: err.to_string(),
+            })?;
+        let raw_public_key = match algorithm {
+            PhoneKeyAlgorithm::MlDsa87 => shaman_identity::SoftwareMlDsa87Signer::from_seed(&seed)
+                .public_key_bytes()
+                .to_vec(),
+            PhoneKeyAlgorithm::MlDsa65 => shaman_identity::SoftwareMlDsa65Signer::from_seed(&seed)
+                .public_key_bytes()
+                .to_vec(),
+        };
+        Ok(PhoneCreatedKey {
+            raw_blob: seed.to_vec(),
+            raw_public_key,
+        })
+    }
+
+    fn open_key(
+        &self,
+        algorithm: PhoneKeyAlgorithm,
+        raw_blob: Vec<u8>,
+    ) -> Result<Arc<dyn PhoneEnclaveKey>, PhoneEnclaveError> {
+        let seed: [u8; shaman_identity::ML_DSA_SEED_LEN] =
+            raw_blob
+                .try_into()
+                .map_err(|_| PhoneEnclaveError::PermanentChipRefusal {
+                    message: "corrupted test enclave blob".to_owned(),
+                })?;
+        let material = match algorithm {
+            PhoneKeyAlgorithm::MlDsa87 => TestKeyMaterial::MlDsa87(Box::new(
+                shaman_identity::SoftwareMlDsa87Signer::from_seed(&seed),
+            )),
+            PhoneKeyAlgorithm::MlDsa65 => TestKeyMaterial::MlDsa65(Box::new(
+                shaman_identity::SoftwareMlDsa65Signer::from_seed(&seed),
+            )),
+        };
+        Ok(Arc::new(TestEnclaveKey {
+            material,
+            signed: self.signed.clone(),
+        }))
     }
 }
 
@@ -1085,7 +1186,8 @@ impl KeySigner for TestKey {
 /// one window.
 pub struct Phone {
     directory: tempfile::TempDir,
-    key: Arc<TestKey>,
+    enclave: Arc<TestEnclave>,
+    store: Arc<TestBlobStore>,
     timings: CoreTimings,
     protocol: PairingProtocol,
     pub core: Arc<ThinClient>,
@@ -1122,11 +1224,13 @@ impl Phone {
     /// every Server: an app of another release.
     pub fn speaking(timings: CoreTimings, protocol: PairingProtocol) -> Self {
         let directory = tempfile::tempdir().expect("create the phone's directory");
-        let key = TestKey::new();
-        let core = open(&directory, &key, timings, protocol);
+        let enclave = Arc::new(TestEnclave::default());
+        let store = Arc::new(TestBlobStore::default());
+        let core = open(&directory, &enclave, &store, timings, protocol);
         Self {
             directory,
-            key,
+            enclave,
+            store,
             timings,
             protocol,
             first: Some(Window::of(&core)),
@@ -1171,7 +1275,8 @@ impl Phone {
     pub fn relaunched_after(self, change: impl FnOnce(&std::path::Path)) -> Self {
         let Self {
             directory,
-            key,
+            enclave,
+            store,
             timings,
             protocol,
             core,
@@ -1180,10 +1285,11 @@ impl Phone {
         drop(first);
         drop(core);
         change(directory.path());
-        let core = open(&directory, &key, timings, protocol);
+        let core = open(&directory, &enclave, &store, timings, protocol);
         Self {
             directory,
-            key,
+            enclave,
+            store,
             timings,
             protocol,
             first: Some(Window::of(&core)),
@@ -1193,12 +1299,16 @@ impl Phone {
 
     /// How many times this phone's key has signed.
     pub fn signed(&self) -> u64 {
-        self.key.0.signed().load(Ordering::Acquire)
+        self.enclave.signed.load(Ordering::Acquire)
     }
 
     /// The fingerprint a Serving Server knows this phone by.
     pub fn fingerprint(&self) -> String {
-        shaman_pairing::fingerprint(&self.key.public_key())
+        self.core
+            .identity()
+            .expect("phone identity")
+            .fingerprint()
+            .to_hex()
     }
 
     pub async fn device(&self) -> ThisDevice {
@@ -1689,13 +1799,16 @@ impl ConversationListener for Held {
 
 fn open(
     directory: &tempfile::TempDir,
-    key: &Arc<TestKey>,
+    enclave: &Arc<TestEnclave>,
+    store: &Arc<TestBlobStore>,
     timings: CoreTimings,
     protocol: PairingProtocol,
 ) -> Arc<ThinClient> {
     ThinClient::open_speaking(
         directory.path().to_string_lossy().into_owned(),
-        key.clone(),
+        enclave.clone(),
+        store.clone(),
+        None,
         timings,
         protocol,
     )

@@ -212,11 +212,79 @@ pub(crate) type InteractiveDialFn = Arc<
 
 /// Loopback administration bridge binding [`PqInteractiveServing`] and the
 /// Server's live `interactive_pairing` setting watch channel to the loopback
+/// [`InviteLiveness`] adapter backed directly by a live [`super::ServingController`].
+#[derive(Clone)]
+struct ServingControllerInviteLiveness {
+    serving: super::ServingController,
+}
+
+impl fmt::Debug for ServingControllerInviteLiveness {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServingControllerInviteLiveness").finish()
+    }
+}
+
+impl InviteLiveness for ServingControllerInviteLiveness {
+    fn outstanding_expiry(&self, token: &InviteToken, now: Instant) -> Option<Instant> {
+        self.serving
+            .outstanding_invite_expiry(token, now.into_std())
+            .map(Instant::from_std)
+    }
+
+    fn subscribe(&self) -> watch::Receiver<u64> {
+        self.serving.subscribe_invite_changes()
+    }
+}
+
+struct LiveInteractiveBacking {
+    serving: super::ServingController,
+    coordinator: StdMutex<Option<(Fingerprint, DesktopInteractiveCoordinator)>>,
+}
+
+struct ByteStreamAdapter(Box<dyn crate::pairing::ByteStream>);
+
+impl tokio::io::AsyncRead for ByteStreamAdapter {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.0).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for ByteStreamAdapter {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        Pin::new(&mut *self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.0).poll_shutdown(cx)
+    }
+}
+
+/// Server-level bridge connecting [`PqInteractiveServing`] (or live
+/// [`super::ServingController`]) to the loopback
 /// HTTP+SSE routes in `server::interactive_pairing`.
 #[derive(Clone)]
 pub(crate) struct InteractivePairingBridge {
     gate: watch::Receiver<bool>,
     pq: Option<PqInteractiveServing>,
+    live: Option<Arc<LiveInteractiveBacking>>,
     timings: InteractiveTimings,
     rng: Arc<dyn InteractiveRng>,
     dial_stream: Option<InteractiveDialFn>,
@@ -339,12 +407,17 @@ impl InteractiveOpenFailure {
 }
 
 impl InteractivePairingBridge {
-    /// Default pre-cutover bridge: enforces `interactive_pairing` opt-in gate
-    /// immediately without opening any attempts.
-    pub(crate) fn new_unattached(gate: watch::Receiver<bool>) -> Self {
+    /// Builds a live production bridge wired to `serving` (lazily obtaining the
+    /// Server's PQ identity, live invite ledger liveness, and Relay dialling
+    /// only when `interactive_pairing` is enabled and an attempt is opened).
+    pub(crate) fn live(serving: super::ServingController, gate: watch::Receiver<bool>) -> Self {
         Self {
             gate,
             pq: None,
+            live: Some(Arc::new(LiveInteractiveBacking {
+                serving,
+                coordinator: StdMutex::new(None),
+            })),
             timings: InteractiveTimings::default(),
             rng: Arc::new(OsInteractiveRng::default()),
             dial_stream: None,
@@ -367,6 +440,7 @@ impl InteractivePairingBridge {
         Self {
             gate,
             pq: Some(pq),
+            live: None,
             timings: hook.timings,
             rng: hook.rng.clone(),
             dial_stream: hook.dial_stream.clone(),
@@ -374,21 +448,72 @@ impl InteractivePairingBridge {
         }
     }
 
+    fn live_coordinator_if_attached(&self) -> Option<DesktopInteractiveCoordinator> {
+        if let Some(pq) = &self.pq {
+            return Some(pq.coordinator().clone());
+        }
+        self.live.as_ref().and_then(|live| {
+            live.coordinator
+                .lock()
+                .expect("live interactive coordinator lock is not poisoned")
+                .as_ref()
+                .map(|(_, coord)| coord.clone())
+        })
+    }
+
+    async fn ensure_live_desktop_coordinator(
+        &self,
+    ) -> Result<DesktopInteractiveCoordinator, InteractiveOpenFailure> {
+        if let Some(pq) = &self.pq {
+            return Ok(pq.coordinator().clone());
+        }
+        let Some(live) = &self.live else {
+            return Err(InteractiveOpenFailure::NotAvailable);
+        };
+        let signer = live
+            .serving
+            .identity_key()
+            .signer()
+            .await
+            .map_err(|_| InteractiveOpenFailure::NotAvailable)?;
+        let pin = signer.fingerprint();
+        let mut guard = live
+            .coordinator
+            .lock()
+            .expect("live interactive coordinator lock is not poisoned");
+        if let Some((existing_pin, coord)) = guard.as_ref()
+            && *existing_pin == pin
+        {
+            return Ok(coord.clone());
+        }
+        let liveness = Arc::new(ServingControllerInviteLiveness {
+            serving: live.serving.clone(),
+        });
+        let coordinator = DesktopInteractiveCoordinator::with_timings_and_rng(
+            pin,
+            self.gate.clone(),
+            liveness,
+            self.timings,
+            self.rng.clone(),
+        );
+        live.serving.attach_interactive(coordinator.clone());
+        *guard = Some((pin, coordinator.clone()));
+        Ok(coordinator)
+    }
+
     pub(crate) fn is_enabled(&self) -> bool {
         *self.gate.borrow()
     }
 
     /// Explicitly opens ONE Desktop (`D`) attempt owned by `request.owner_id`.
-    pub(crate) fn open_desktop(
+    pub(crate) async fn open_desktop(
         &self,
         request: OpenInteractiveDesktopRequest,
     ) -> Result<DesktopAttemptHandle, InteractiveOpenFailure> {
         if !self.is_enabled() {
             return Err(InteractiveOpenFailure::FeatureDisabled);
         }
-        let Some(pq) = &self.pq else {
-            return Err(InteractiveOpenFailure::NotAvailable);
-        };
+        let coordinator = self.ensure_live_desktop_coordinator().await?;
         let mut offered = BTreeSet::new();
         for addr in request.offered_relays {
             let parsed = CanonicalRelayAddress::parse(addr).map_err(|_| {
@@ -403,22 +528,23 @@ impl InteractivePairingBridge {
                 "interactive pairing requires at least one offered relay".to_owned(),
             ));
         }
-        pq.open_attempt(
-            UiOwnerId::from_uuid(request.owner_id),
-            WipedString::new(request.invite.0),
-            offered,
-        )
-        .map_err(|err| match err {
-            OpenAttemptError::FeatureDisabled => InteractiveOpenFailure::FeatureDisabled,
-            OpenAttemptError::AttemptAlreadyOpen => InteractiveOpenFailure::AttemptAlreadyOpen,
-            OpenAttemptError::InvalidInvite => {
-                InteractiveOpenFailure::InvalidInput(err.to_string())
-            }
-            OpenAttemptError::NoOfferedRelay => {
-                InteractiveOpenFailure::InvalidInput(err.to_string())
-            }
-            OpenAttemptError::InviteNotLive => InteractiveOpenFailure::InviteNotLive,
-        })
+        coordinator
+            .open_attempt(DesktopAttemptSpec {
+                owner: UiOwnerId::from_uuid(request.owner_id),
+                invite_text: WipedString::new(request.invite.0),
+                offered_relays: offered,
+            })
+            .map_err(|err| match err {
+                OpenAttemptError::FeatureDisabled => InteractiveOpenFailure::FeatureDisabled,
+                OpenAttemptError::AttemptAlreadyOpen => InteractiveOpenFailure::AttemptAlreadyOpen,
+                OpenAttemptError::InvalidInvite => {
+                    InteractiveOpenFailure::InvalidInput(err.to_string())
+                }
+                OpenAttemptError::NoOfferedRelay => {
+                    InteractiveOpenFailure::InvalidInput(err.to_string())
+                }
+                OpenAttemptError::InviteNotLive => InteractiveOpenFailure::InviteNotLive,
+            })
     }
 
     /// Submits `L -> D` code on `D` enforcing owning `owner_id`.
@@ -426,13 +552,12 @@ impl InteractivePairingBridge {
         &self,
         request: SubmitInteractiveCodeRequest,
     ) -> InteractiveDesktopSubmitAnswer {
-        let Some(pq) = &self.pq else {
+        let Some(coordinator) = self.live_coordinator_if_attached() else {
             return InteractiveDesktopSubmitAnswer::Err {
                 error: InteractiveCodeSubmitError::NotAwaitingCode,
             };
         };
-        match pq
-            .coordinator()
+        match coordinator
             .submit_code_as(
                 UiOwnerId::from_uuid(request.owner_id),
                 request.code.canonical(),
@@ -457,13 +582,12 @@ impl InteractivePairingBridge {
         &self,
         request: CancelInteractiveRequest,
     ) -> InteractiveDesktopCancelAnswer {
-        let Some(pq) = &self.pq else {
+        let Some(coordinator) = self.live_coordinator_if_attached() else {
             return InteractiveDesktopCancelAnswer::Err {
                 error: InteractiveCodeSubmitError::NotAwaitingCode,
             };
         };
-        match pq
-            .coordinator()
+        match coordinator
             .cancel_as(UiOwnerId::from_uuid(request.owner_id))
             .await
         {
@@ -485,19 +609,13 @@ impl InteractivePairingBridge {
     }
 
     /// Starts ONE locked Laptop (`L`) interactive exchange owned by `request.owner_id`.
-    pub(crate) fn start_laptop(
+    pub(crate) async fn start_laptop(
         &self,
         request: StartInteractiveLaptopRequest,
     ) -> Result<ActiveLaptopStreamHandle, InteractiveOpenFailure> {
         if !self.is_enabled() {
             return Err(InteractiveOpenFailure::FeatureDisabled);
         }
-        let Some(pq) = &self.pq else {
-            return Err(InteractiveOpenFailure::NotAvailable);
-        };
-        let Some(dial_stream) = self.dial_stream.clone() else {
-            return Err(InteractiveOpenFailure::NotAvailable);
-        };
         let expected_pin = Fingerprint::from_hex(&request.expected_serving_pin).map_err(|_| {
             InteractiveOpenFailure::InvalidInput(
                 "selected server does not have a valid full identity fingerprint".to_owned(),
@@ -510,23 +628,67 @@ impl InteractivePairingBridge {
                 )
             })?;
 
-        let (handle, runner) = pq
-            .prepare_laptop_attempt(
-                UiOwnerId::from_uuid(request.owner_id),
-                expected_pin,
-                selected_relay.clone(),
-                self.timings,
-                self.rng.clone(),
+        let (signer, reaches_here, dial_stream): (
+            shaman_identity::IdentitySigner,
+            bool,
+            InteractiveDialFn,
+        ) = if let Some(pq) = &self.pq {
+            let Some(dial) = self.dial_stream.clone() else {
+                return Err(InteractiveOpenFailure::NotAvailable);
+            };
+            (
+                pq.core().signer().clone(),
+                pq.core().peer_by_pin(&expected_pin).is_some(),
+                dial,
             )
-            .map_err(|err| match err {
-                LaptopStartError::FeatureDisabled => InteractiveOpenFailure::FeatureDisabled,
-                LaptopStartError::SelfPairingNotAllowed => {
-                    InteractiveOpenFailure::SelfPairingNotAllowed
-                }
-                LaptopStartError::TlsConfigFailed => {
-                    InteractiveOpenFailure::InvalidInput(err.to_string())
-                }
-            })?;
+        } else if let Some(live) = &self.live {
+            let signer = live
+                .serving
+                .identity_key()
+                .signer()
+                .await
+                .map_err(|_| InteractiveOpenFailure::NotAvailable)?;
+            let Some(relays) = live.serving.relays().get().cloned() else {
+                return Err(InteractiveOpenFailure::NotAvailable);
+            };
+            let reaches_here = live.serving.is_enrolled_peer(expected_pin);
+            let dial: InteractiveDialFn = Arc::new(move |pin, relay| {
+                let relays = relays.clone();
+                Box::pin(async move {
+                    let (_tx, rx) = watch::channel(());
+                    let stream = relays
+                        .join(relay.as_str().to_owned(), pin, crate::pairing::Wanted(rx))
+                        .await
+                        .map_err(|err| err.to_string())?;
+                    Ok(Box::new(ByteStreamAdapter(stream)) as Box<dyn InteractiveStream>)
+                })
+            });
+            (signer, reaches_here, dial)
+        } else {
+            return Err(InteractiveOpenFailure::NotAvailable);
+        };
+
+        let (handle, runner) = prepare_laptop_attempt(
+            signer.fingerprint(),
+            LaptopInteractiveSpec {
+                owner: UiOwnerId::from_uuid(request.owner_id),
+                expected_serving_pin: expected_pin,
+                selected_relay: selected_relay.clone(),
+                reaches_here,
+                gate: self.gate.clone(),
+                timings: self.timings,
+                rng: self.rng.clone(),
+            },
+        )
+        .map_err(|err| match err {
+            LaptopStartError::FeatureDisabled => InteractiveOpenFailure::FeatureDisabled,
+            LaptopStartError::SelfPairingNotAllowed => {
+                InteractiveOpenFailure::SelfPairingNotAllowed
+            }
+            LaptopStartError::TlsConfigFailed => {
+                InteractiveOpenFailure::InvalidInput(err.to_string())
+            }
+        })?;
 
         let handle = Arc::new(handle);
         {
@@ -545,7 +707,6 @@ impl InteractivePairingBridge {
         }
 
         let (delivered_tx, delivered_rx) = oneshot::channel();
-        let signer = pq.core().signer().clone();
         let task = tokio::spawn(async move {
             let outcome = runner
                 .run_with_dialer(&signer, || dial_stream(expected_pin, selected_relay))

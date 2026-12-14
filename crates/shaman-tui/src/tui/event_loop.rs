@@ -1941,26 +1941,6 @@ impl RunLoop {
             PairingResult::EverywhereRemoteListingFailed { request, error } => {
                 ApplicationEvent::EverywhereRemoteListingFailed { request, error }
             }
-            PairingResult::ShortInviteDelivered { request, delivered } => {
-                ApplicationEvent::ShortInviteDelivered { request, delivered }
-            }
-            PairingResult::ShortInviteFailed {
-                request,
-                error,
-                code_gone,
-                identity_problem,
-            } => ApplicationEvent::ShortInviteFailed {
-                request,
-                error,
-                code_gone,
-                identity_problem,
-            },
-            PairingResult::ShortCodeIssued { request, code } => {
-                ApplicationEvent::ShortCodeIssued { request, code }
-            }
-            PairingResult::ShortCodeIssuanceFailed { request, error } => {
-                ApplicationEvent::ShortCodeIssuanceFailed { request, error }
-            }
             PairingResult::InteractiveDesktopUpdated { owner_id, state } => {
                 ApplicationEvent::InteractiveDesktopUpdated { owner_id, state }
             }

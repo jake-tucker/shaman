@@ -438,6 +438,19 @@ where
     PqTlsHandshake::new(acceptor.accept(io), context).await
 }
 
+/// Finishes a pre-parsed [`tokio_rustls::StartHandshake`] while threading
+/// `context` into synchronous PQ signing without blocking the Tokio event loop.
+pub async fn pq_tls_finish_handshake_with_context<IO>(
+    start: tokio_rustls::StartHandshake<IO>,
+    config: Arc<ServerConfig>,
+    context: SignContext,
+) -> io::Result<tokio_rustls::server::TlsStream<IO>>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    PqTlsHandshake::new(start.into_stream(config), context).await
+}
+
 /// Connects a post-quantum mutual TLS 1.3 client while threading `context`
 /// (origin, enclosing deadline, and drop-triggered cancellation) into
 /// synchronous `rustls::sign::Signer::sign` without blocking the Tokio event

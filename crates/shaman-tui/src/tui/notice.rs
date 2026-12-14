@@ -52,12 +52,12 @@ use unicode_width::UnicodeWidthStr;
 use shaman_client_model::notice::{ModelNotice, NoticeSeverity};
 
 use crate::{
-    protocol::{SettingsDiagnostic, SettingsDiagnosticSeverity, ShortCodeState},
+    protocol::{SettingsDiagnostic, SettingsDiagnosticSeverity},
     shown_text::shown,
     theme::{Theme, ThemeDiagnostic},
 };
 
-use super::{clipboard::PasteId, serve_overlay::attempt_said, slots::truncate_to_width};
+use super::{clipboard::PasteId, slots::truncate_to_width};
 
 /// Leads the Notice so severity reads before the words do.
 const ERROR_GLYPH: &str = "×";
@@ -70,9 +70,6 @@ const LOG_POINTER: &str = "see the log";
 
 /// Where a reader told a Relay needs a login goes to log in there.
 pub(super) const RELAY_LOGIN_POINTER: &str = "/relay to log in";
-
-/// Where a reader told a short code is dead goes for a new one.
-const NEW_CODE_POINTER: &str = "/serve for a new one";
 
 /// Where the Notice of an offer to pair back has its reader answer it.
 const ANSWER_OFFER_POINTER: &str = "/connect to answer";
@@ -173,20 +170,6 @@ impl ApplicationNotice {
             },
             SettingsDiagnosticSeverity::Warning,
             format!("Login needed at {address}"),
-        );
-    }
-
-    /// Reports that an attempt used up the short code numbered `serial`. Each
-    /// code is its own condition, and it says so whichever Client's reader
-    /// issued it, since an attempt they did not make is worth their seeing.
-    pub(super) fn receive_short_code_burned(&mut self, serial: u64, state: ShortCodeState) {
-        let Some(attempt) = attempt_said(state) else {
-            return;
-        };
-        self.raise(
-            NoticeIdentity::ShortCodeBurned(serial),
-            SettingsDiagnosticSeverity::Warning,
-            format!("{attempt}; short code dead"),
         );
     }
 
@@ -482,8 +465,6 @@ pub(super) enum NoticeIdentity {
         address: String,
         lapse: Uuid,
     },
-    /// An attempt used up the short code so numbered.
-    ShortCodeBurned(u64),
     /// A Peer offered to be reached, by this offer.
     PairBackOffered(Uuid),
     /// The Remote so named is newer than this Client, and sent a change it
@@ -807,7 +788,6 @@ impl Notice {
             !matches!(
                 identity,
                 NoticeIdentity::RelayLoginNeeded { .. }
-                    | NoticeIdentity::ShortCodeBurned(_)
                     | NoticeIdentity::PairBackOffered(_)
                     | NoticeIdentity::NewerRemote(_)
                     | NoticeIdentity::InstallFailed(_)
@@ -817,16 +797,12 @@ impl Notice {
             )
         });
         let relay = !self.relays_needing_login().is_empty();
-        let code = self
-            .identities()
-            .any(|identity| matches!(identity, NoticeIdentity::ShortCodeBurned(_)));
         let offer = self
             .identities()
             .any(|identity| matches!(identity, NoticeIdentity::PairBackOffered(_)));
         [
             logged.then_some(LOG_POINTER),
             relay.then_some(RELAY_LOGIN_POINTER),
-            code.then_some(NEW_CODE_POINTER),
             offer.then_some(ANSWER_OFFER_POINTER),
         ]
         .into_iter()

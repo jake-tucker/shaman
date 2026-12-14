@@ -228,7 +228,6 @@ fn an_invite_is_begun_by_a_key_of_its_own_and_gives_what_is_chosen() {
                 invite: "shaman-v1-example".into(),
                 serial: 1,
                 ways: vec![way],
-                short_code: None,
             },
         })
         .expect("show the invite");

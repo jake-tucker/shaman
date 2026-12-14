@@ -33,9 +33,8 @@ use std::{
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use shaman_relay_protocol::{
-    self as relay_protocol, Bytes, Cap, Refusal, RelayMessage, ServerMessage,
-};
+use shaman_identity::Fingerprint;
+use shaman_relay_protocol::{self as relay_protocol, Cap, Refusal, RelayMessage, ServerMessage};
 use tokio::{
     sync::{Mutex as AsyncMutex, Notify, watch},
     task::JoinHandle,
@@ -59,8 +58,9 @@ pub mod v2;
 
 pub use carried::CarriedStream;
 use carried::Carrying;
-use dial::Dialer;
-pub use dial::{Conversation, DialFailure, Ending};
+pub use dial::{DialFailure, Ending};
+pub use v2::PqConversation as Conversation;
+use v2::PqDialer as Dialer;
 
 /// The file under its directory a Relay client keeps its entries in.
 pub const RELAYS_FILE: &str = "relays.json";
@@ -442,8 +442,22 @@ impl<H: RelayHooks> RelayJoiner<H> {
         &self,
         address: &str,
     ) -> std::result::Result<(Conversation, Option<relay_protocol::Account>), DialFailure> {
+        if !canonical_relay(address) {
+            return Err(DialFailure::Refused(format!(
+                "{}; {ADDED_AGAIN}",
+                undiallable(address)
+            )));
+        }
+        let material =
+            self.identity
+                .material()
+                .await
+                .map_err(|failure| DialFailure::IdentityUnavailable {
+                    message: failure.message,
+                    problem: failure.identity_problem,
+                })?;
         self.dialer
-            .open(address, self.identity.as_ref(), self.timings.answer_timeout)
+            .open(address, &material.signer, self.timings.answer_timeout)
             .await
     }
 
@@ -453,21 +467,21 @@ impl<H: RelayHooks> RelayJoiner<H> {
         conversation.carried(self.carrying.stop())
     }
 
-    /// The identity key, as the DER SubjectPublicKeyInfo a Relay knows it by.
-    pub async fn public_key(&self) -> std::result::Result<Vec<u8>, PairingFailure> {
-        Ok(self.identity.material().await?.public_key().to_vec())
+    /// This machine's full 32-byte BLAKE3-256 identity fingerprint pin.
+    pub async fn fingerprint(&self) -> std::result::Result<Fingerprint, PairingFailure> {
+        Ok(self.identity.material().await?.fingerprint())
     }
 
     /// Joins this side, at the Relay at `relay`, to the Serving Server whose
-    /// identity key is `server`, proving the key there, each step within the
-    /// answer timeout: what the join then carries. A Login must stand at the
-    /// Relay as it asks, and still stand as the join is made, or nothing is
-    /// carried; and the join is asked only while the connection is still
-    /// `wanted`.
+    /// full 32-byte identity pin is `server`, proving the key there, each step
+    /// within the answer timeout: what the join then carries. A Login must
+    /// stand at the Relay as it asks, and still stand as the join is made, or
+    /// nothing is carried; and the join is asked only while the connection is
+    /// still `wanted`.
     pub async fn join(
         &self,
         relay: &str,
-        server: Vec<u8>,
+        server: Fingerprint,
         wanted: &Wanted,
     ) -> std::io::Result<CarriedStream> {
         let Some(entry) = self.login_at(relay, None) else {
@@ -484,9 +498,7 @@ impl<H: RelayHooks> RelayJoiner<H> {
             Some(_) if !wanted.still() => Some(no_longer_wanted()),
             Some(account) => {
                 if conversation
-                    .say(&ServerMessage::Join {
-                        server: Bytes(server),
-                    })
+                    .say(&ServerMessage::Join { server })
                     .await
                     .is_err()
                 {
@@ -558,7 +570,7 @@ impl<H: RelayHooks> RelayWays for RelayJoiner<H> {
         self.lock().iter().any(|held| held.stored.address == relay)
     }
 
-    fn join(&self, relay: String, server: Vec<u8>, wanted: Wanted) -> RelayJoin {
+    fn join(&self, relay: String, server: Fingerprint, wanted: Wanted) -> RelayJoin {
         let joining = self.clone();
         Box::pin(async move {
             let carried = joining.join(&relay, server, &wanted).await?;
@@ -652,9 +664,9 @@ impl<H: RelayHooks> RelayClient<H> {
         self.joiner.carry(conversation)
     }
 
-    /// See [`RelayJoiner::public_key`].
-    pub async fn public_key(&self) -> std::result::Result<Vec<u8>, PairingFailure> {
-        self.joiner.public_key().await
+    /// See [`RelayJoiner::fingerprint`].
+    pub async fn fingerprint(&self) -> std::result::Result<Fingerprint, PairingFailure> {
+        self.joiner.fingerprint().await
     }
 
     /// Ends every join a Relay carries, and every one carried from now on,
@@ -1656,12 +1668,12 @@ mod tests {
 
         let interest = watch::Sender::new(());
         let wanted = Wanted::while_held(&interest);
-        let server_key = server.public_key().await.ok().unwrap();
+        let server_pin = server.fingerprint().await.ok().unwrap();
         // Asked as a redeemer dialling a Relay way asks it.
         let ways: Arc<dyn RelayWays> = Arc::new(phone.joiner());
         assert!(ways.chosen(&relay.address));
         assert_eq!(ways.served_through(&relay.address), None);
-        let joining = tokio::spawn(ways.join(relay.address.clone(), server_key, wanted));
+        let joining = tokio::spawn(ways.join(relay.address.clone(), server_pin, wanted));
         let Some(RelayMessage::Reach { join }) =
             tokio::time::timeout(STALLED, waiting.hear()).await.unwrap()
         else {
@@ -1804,7 +1816,7 @@ mod tests {
     async fn a_connection_names_the_fingerprint_of_the_key_it_proves_as_it_opens() {
         let directory = tempfile::tempdir().unwrap();
         let material = IdentityMaterial::fresh();
-        let fingerprint = relay_protocol::fingerprint(material.signer.public_key());
+        let fingerprint = material.fingerprint().to_hex();
         let relays = RelayClient::new(
             directory.path(),
             Arc::new(GivenIdentity(material)),
@@ -2077,7 +2089,7 @@ mod tests {
                     };
                     let challenge = said(RelayMessage::Challenge {
                         version: SPOKEN[0],
-                        nonce: Bytes(vec![0; relay_protocol::NONCE_LEN]),
+                        nonce: relay_protocol::Bytes(vec![0; relay_protocol::NONCE_LEN]),
                         relay,
                     });
                     if socket.send(challenge).await.is_err() {
@@ -2147,8 +2159,11 @@ mod tests {
         let interest = tokio::sync::watch::Sender::new(());
         let wanted = Wanted::while_held(&interest);
         let address = relay.address.clone();
-        let joined =
-            tokio::spawn(async move { joining.join(&address, vec![7; 32], &wanted).await });
+        let joined = tokio::spawn(async move {
+            joining
+                .join(&address, Fingerprint::from_bytes([7; 32]), &wanted)
+                .await
+        });
 
         tokio::time::timeout(STALLED, relay.proving.notified())
             .await

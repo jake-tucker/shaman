@@ -21,8 +21,6 @@
 //!   false`), deletes the legacy Keychain key best-effort, and defers creation
 //!   of the new PQ phone identity to first use.
 
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -53,9 +51,11 @@ pub trait LegacyPhoneKeyDeleter: Send + Sync {
 }
 
 /// No-op legacy phone key deleter.
+#[cfg(test)]
 #[derive(Default)]
 pub struct NoopLegacyPhoneKeyDeleter;
 
+#[cfg(test)]
 impl LegacyPhoneKeyDeleter for NoopLegacyPhoneKeyDeleter {
     fn delete_legacy_key(&self, _account: Option<&str>) -> Result<(), String> {
         Ok(())
@@ -73,6 +73,7 @@ pub enum PhoneMigrationStep {
     RemoveJournal,
 }
 
+#[cfg(test)]
 impl PhoneMigrationStep {
     pub const ALL_IN_ORDER: [Self; 5] = [
         Self::WriteJournal,
@@ -422,6 +423,7 @@ impl PhoneLegacyMigration {
         }
     }
 
+    #[cfg(test)]
     pub fn with_step_hook(mut self, hook: Arc<dyn PhoneMigrationStepHook>) -> Self {
         self.hook = hook;
         self
@@ -755,7 +757,9 @@ mod tests {
         let records = Records::open(dir.path().to_path_buf()).unwrap();
         let cleaned = records.read().unwrap();
         assert_eq!(cleaned.name, "Jake's iPhone");
-        assert!(cleaned.key.is_none());
+        let raw_device: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.path().join(RECORD_FILE)).unwrap()).unwrap();
+        assert!(raw_device.get("key").is_none());
         assert!(
             !cleaned.pair_again,
             "automatic cutover shows no migration notice"
@@ -932,7 +936,10 @@ mod tests {
                     .read()
                     .unwrap();
                 assert_eq!(cleaned.name, "Travel iPhone");
-                assert!(cleaned.key.is_none());
+                let raw_device: serde_json::Value =
+                    serde_json::from_slice(&fs::read(dir.path().join(RECORD_FILE)).unwrap())
+                        .unwrap();
+                assert!(raw_device.get("key").is_none());
                 assert!(!cleaned.pair_again);
                 assert_eq!(
                     *deleter.calls.lock().unwrap(),

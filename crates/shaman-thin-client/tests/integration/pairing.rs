@@ -9,7 +9,6 @@ use std::{
     time::Duration,
 };
 
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use shaman::protocol::Way;
 use shaman_thin_client::{
     BeginsIn, InviteReading, Outlook, PairingOutcome, ScanWords, TryInstead, WayState,
@@ -60,11 +59,19 @@ async fn a_pasted_invite_is_read_for_the_confirmation_screen_dialling_nothing() 
 #[test]
 fn a_malformed_invite_reads_as_its_parse_error() {
     let phone = Phone::new();
-    let InviteReading::Unreadable { message } = phone.core.read_invite("shaman-v1-@@@".to_owned())
+    let InviteReading::Unreadable { message } = phone.core.read_invite("shaman-v2-@@@".to_owned())
     else {
         panic!("a malformed Invite was read");
     };
     assert!(message.contains("Invite"), "{message}");
+    let InviteReading::Unreadable { message } = phone.core.read_invite("shaman-v1-@@@".to_owned())
+    else {
+        panic!("a legacy Invite was read");
+    };
+    assert_eq!(
+        message,
+        "Update Shaman on the other machine and create a new invite."
+    );
     let InviteReading::Unreadable { message } = phone.core.read_invite("hello".to_owned()) else {
         panic!("a malformed Invite was read");
     };
@@ -111,8 +118,8 @@ fn where_pairing_begins_says_to_scan_the_servers_code_or_paste_its_invite() {
     let phone = Phone::new();
     assert_eq!(
         phone.core.pairing_prompt(),
-        "On the server, run /serve in Shaman and press q, or run `shaman serve invite --qr`, \
-         then scan the code it draws or paste the invite here."
+        "On the server, run /serve in Shaman and press q to show a QR code, or run `shaman serve \
+         invite` to copy the invite, then scan the code or paste the invite here."
     );
     phone.shutdown();
 }
@@ -472,7 +479,10 @@ async fn a_link_local_way_is_shown_and_never_dialled() {
 
     let read = readable(phone.core.read_invite(invite.clone()));
     assert_eq!(read.ways.len(), 2, "every offered way is shown");
-    assert_eq!(read.ways[0].address, link_local.to_string());
+    assert_eq!(
+        read.ways[0].address,
+        format!("[fe80::1]:{}", server.serving_address().port())
+    );
     assert_eq!(
         read.ways[0].note.as_deref(),
         Some("not dialled from a phone")
@@ -507,14 +517,11 @@ async fn an_invite_offering_only_a_link_local_way_offers_to_scan_again() {
         .invite(vec![Way::Direct(server.serving_address())])
         .await;
     // The same Invite, offering a link-local way in place of the one it did.
-    let encoded = invite.strip_prefix("shaman-v1-").expect("a v1 Invite");
-    let mut payload: serde_json::Value =
-        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded).unwrap()).unwrap();
-    payload["w"] = serde_json::json!([{ "direct": "[fe80::1%1]:7000" }]);
-    let invite = format!(
-        "shaman-v1-{}",
-        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap())
-    );
+    let mut parsed = shaman_pairing::invite_v2::parse_invite_v2(&invite).expect("a v2 Invite");
+    parsed.ways = vec![Way::Direct("[fe80::1%1]:7000".parse().unwrap())];
+    let invite = shaman_pairing::invite_v2::encode_invite_v2(&parsed)
+        .expect("re-encode invite")
+        .0;
     let phone = Phone::new();
     let read = readable(phone.core.read_invite(invite.clone()));
     assert_eq!(read.ways.len(), 1, "{:?}", read.ways);
@@ -637,10 +644,15 @@ async fn a_pairing_made_whose_record_cannot_be_kept_is_shown_paired_and_kept_by_
         .invite(vec![Way::Direct(server.serving_address())])
         .await;
     let phone = Phone::new();
+    // Ensure the phone's identity already exists before blocking writes to
+    // `thin-client.json` so pairing proceeds to the record-write step.
+    let _ = phone.fingerprint();
     // The thin Client's own file cannot be replaced: a directory stands in
     // its place.
     let record = phone.directory().join("thin-client.json");
-    std::fs::remove_file(&record).unwrap();
+    if record.exists() {
+        std::fs::remove_file(&record).unwrap();
+    }
     std::fs::create_dir(&record).unwrap();
     std::fs::write(record.join("in the way"), b"").unwrap();
 
@@ -829,23 +841,16 @@ async fn a_pairing_under_way_is_not_shown_and_one_whose_commit_fails_leaves_what
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_invite_from_a_newer_shaman_says_to_update_the_app_read_or_confirmed() {
+    const UNKNOWN_ONLY_V2: &str = "shaman-v2-GMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZUIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRALMZ2XI5LSMUWW63TMPEDAGAICAPEAO4LVNFRS25RS";
     let server = ServingServer::start("thin-newer-invite").await;
     let invite = server
         .invite(vec![Way::Direct(server.serving_address())])
         .await;
-    let encoded = invite.strip_prefix("shaman-v1-").expect("a v1 Invite");
-    let mut payload: serde_json::Value =
-        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded).unwrap()).unwrap();
-    // Offering only a kind of way a newer Shaman knows.
-    payload["w"] = serde_json::json!([{ "carrier_pigeon": "loft 7" }]);
-    let only_newer_ways = format!(
-        "shaman-v1-{}",
-        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap())
-    );
+    let encoded = invite.strip_prefix("shaman-v2-").expect("a v2 Invite");
     let phone = Phone::new();
     let words = "That invite is from a newer Shaman than this app can pair with; update the app";
 
-    for newer in [format!("shaman-v2-{encoded}"), only_newer_ways] {
+    for newer in [format!("shaman-v3-{encoded}"), UNKNOWN_ONLY_V2.to_owned()] {
         let InviteReading::Unreadable { message } = phone.core.read_invite(newer.clone()) else {
             panic!("an Invite from a newer Shaman was read");
         };
@@ -867,8 +872,8 @@ async fn an_invite_from_a_newer_shaman_says_to_update_the_app_read_or_confirmed(
     server.shutdown().await;
 }
 
-/// Staged v2 scan/paste/preview through `ThinClient::read_invite_v2` and
-/// `ThinClient::pairing_prompt_v2`: recognizes all three synthetic fixtures,
+/// Active v2 scan/paste/preview through `ThinClient::read_invite` and
+/// `ThinClient::pairing_prompt`: recognizes all three synthetic fixtures,
 /// reads full 64-hex pins and ways, distinguishes v1 ("update the other
 /// machine") from future/unknown-only-ways ("update the app") and malformed,
 /// and removes stale `--qr` scanner hints.
@@ -881,13 +886,13 @@ fn v2_scan_and_paste_read_synthetic_fixtures_and_distinguish_v1_from_future() {
 
     let phone = Phone::new();
 
-    // Prompt for post-cutover drops `--qr` while naming `/serve` and `shaman serve invite`.
-    let prompt_v2 = phone.core.pairing_prompt_v2();
-    assert!(prompt_v2.contains("/serve"), "{prompt_v2}");
-    assert!(prompt_v2.contains("shaman serve invite"), "{prompt_v2}");
-    assert!(!prompt_v2.contains("--qr"), "{prompt_v2}");
+    // Prompt drops `--qr` while naming `/serve` and `shaman serve invite`.
+    let prompt = phone.core.pairing_prompt();
+    assert!(prompt.contains("/serve"), "{prompt}");
+    assert!(prompt.contains("shaman serve invite"), "{prompt}");
+    assert!(!prompt.contains("--qr"), "{prompt}");
 
-    // All three synthetic fixtures are recognized by `is_invite` and decoded by `read_invite_v2`.
+    // All three synthetic fixtures are recognized by `is_invite` and decoded by `read_invite`.
     let expected_pin = shaman_pairing::invite_v2::parse_invite_v2(LAN_RELAY)
         .unwrap()
         .serving_pin
@@ -900,7 +905,7 @@ fn v2_scan_and_paste_read_synthetic_fixtures_and_distinguish_v1_from_future() {
         (MULTI, "office-workstation", 5),
     ] {
         assert!(phone.core.is_invite(fixture.to_owned()), "{fixture}");
-        let read = readable(phone.core.read_invite_v2(format!("  {fixture}\n")));
+        let read = readable(phone.core.read_invite(format!("  {fixture}\n")));
         assert_eq!(read.hostname, expected_host);
         assert_eq!(read.remote_name, expected_host);
         assert_eq!(read.fingerprint, expected_pin);
@@ -910,9 +915,7 @@ fn v2_scan_and_paste_read_synthetic_fixtures_and_distinguish_v1_from_future() {
     // v1 invites stop the scanner and instruct updating the other machine.
     assert!(phone.core.is_invite("shaman-v1-eyJ3IjpbXX0".to_owned()));
     assert_eq!(
-        phone
-            .core
-            .read_invite_v2("shaman-v1-eyJ3IjpbXX0".to_owned()),
+        phone.core.read_invite("shaman-v1-eyJ3IjpbXX0".to_owned()),
         InviteReading::Unreadable {
             message: "Update Shaman on the other machine and create a new invite.".to_owned(),
         }
@@ -924,7 +927,7 @@ fn v2_scan_and_paste_read_synthetic_fixtures_and_distinguish_v1_from_future() {
     for future in ["shaman-v3-AAAA", UNKNOWN_ONLY_V2] {
         assert!(phone.core.is_invite(future.to_owned()), "{future}");
         assert_eq!(
-            phone.core.read_invite_v2(future.to_owned()),
+            phone.core.read_invite(future.to_owned()),
             InviteReading::Unreadable {
                 message: update_app.to_owned(),
             }
@@ -940,7 +943,7 @@ fn v2_scan_and_paste_read_synthetic_fixtures_and_distinguish_v1_from_future() {
         ),
     ] {
         assert_eq!(
-            phone.core.read_invite_v2(bad.to_owned()),
+            phone.core.read_invite(bad.to_owned()),
             InviteReading::Unreadable {
                 message: expected.to_owned(),
             }
@@ -948,7 +951,7 @@ fn v2_scan_and_paste_read_synthetic_fixtures_and_distinguish_v1_from_future() {
     }
     let InviteReading::Unreadable { message } = phone
         .core
-        .read_invite_v2(format!("shaman-v2-{}", "A".repeat(40_000)))
+        .read_invite(format!("shaman-v2-{}", "A".repeat(40_000)))
     else {
         panic!("oversize invite must fail");
     };

@@ -9,7 +9,9 @@
 
 use std::collections::HashMap;
 
-use super::{Arc, PeerRecords, StdMutex, StoredPeer, fingerprint, watch};
+use shaman_identity::Fingerprint;
+
+use super::{Arc, PeerRecords, StdMutex, StoredPeer, watch};
 use crate::protocol::{Peer, SessionTimestamp};
 
 #[derive(Clone)]
@@ -68,10 +70,10 @@ impl PeerRecords {
             .expect("Peer connection lock is not poisoned")
     }
 
-    /// Takes that the holder of `public_key` connected, until what this
+    /// Takes that the holder of `pin` connected, until what this
     /// answers is let go.
-    pub(super) fn connected(&self, public_key: &[u8]) -> PeerConnection {
-        let id = fingerprint(public_key);
+    pub(super) fn connected(&self, pin: Fingerprint) -> PeerConnection {
+        let id = pin.to_hex();
         let first = {
             let mut connections = self.connections();
             let held = connections.entry(id.clone()).or_default();

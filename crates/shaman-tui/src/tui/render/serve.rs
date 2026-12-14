@@ -299,26 +299,6 @@ fn invite_lines(state: &TuiState, width: u16, theme: &Theme) -> Vec<Line<'static
             )
         }
     };
-    // The code comes first, however long the long string wraps on a narrow
-    // terminal, since it is what a reader reads off the screen.
-    if let Some(shown_code) = overlay.shown_code(&state.short_code) {
-        if let Some(code) = &shown_code.code {
-            lines.extend(wrapped_lines(
-                &format!("Short code {code}"),
-                width,
-                bold(theme.text.primary),
-            ));
-        }
-        lines.extend(wrapped_lines(
-            &shown_code.said,
-            width,
-            if shown_code.attempt_failed {
-                theme.feedback.error
-            } else {
-                theme.text.subdued
-            },
-        ));
-    }
     // An Invite that has ended is not on the screen to be read or selected.
     lines.extend(wrapped_lines(
         ended.map_or(invite.invite.0.as_str(), |ended| ended.said()),
@@ -346,7 +326,6 @@ fn peers_keys(state: &TuiState, armed: bool, width: u16, theme: &Theme) -> Vec<L
     }
     let serving = state.settings().serving.enabled;
     let live = overlay.invite().is_some() && overlay.invite_ended().is_none();
-    let code = overlay.shown_code(&state.short_code);
     let keys = [
         (peers.len() > 1, "↑↓ choose peer"),
         (!peers.is_empty(), "Enter edit access"),
@@ -358,11 +337,6 @@ fn peers_keys(state: &TuiState, armed: bool, width: u16, theme: &Theme) -> Vec<L
             overlay.can_open_interactive(state.settings().interactive_pairing),
             "p interactive pairing",
         ),
-        (
-            code.as_ref().is_some_and(|code| code.code.is_some()),
-            "c copy code",
-        ),
-        (code.is_some_and(|code| code.renewable), "n new code"),
         (
             state.local_identity_fingerprint().is_some(),
             if state.serve_fingerprint_revealed {

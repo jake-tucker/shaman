@@ -47,19 +47,19 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
     service::TowerToHyperService,
 };
-use rustls::{
-    DigitallySignedStruct, DistinguishedName, Error as TlsError, RootCertStore, ServerConfig,
-    SignatureScheme,
-    client::danger::HandshakeSignatureValid as ServerHandshakeSignatureValid,
-    pki_types::{CertificateDer, UnixTime},
-    server::danger::ClientCertVerifier,
-    server::{
-        ClientHello, NoServerSessionStorage, ResolvesServerCert, WebPkiClientVerifier,
-        danger::ClientCertVerified,
-    },
-    sign::CertifiedKey,
-};
+use rustls::ServerConfig;
 use serde::{Deserialize, Serialize};
+use shaman_identity::{
+    CanonicalIdentity, Fingerprint, IdentityAlgorithm, IdentityStrategy, SignContext,
+};
+use shaman_pairing::{
+    invite_v2::{InviteToken, InviteV2, encode_invite_v2},
+    pq::{
+        AuthenticatedPeerConnection, ClientEligibility,
+        interactive::{CanonicalRelayAddress, DesktopInteractiveCoordinator, INTERACTIVE_ALPN},
+        pq_server_config, pq_tls_accept_with_context, pq_tls_finish_handshake_with_context,
+    },
+};
 use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
@@ -73,22 +73,21 @@ use crate::{
     pairing::{
         Behind, ByteStream, CONNECTION_WINDOW, Carried, EnrollmentPhase, EnrollmentRequest,
         EnrollmentResponse, FORWARDED_AUTHOR_PROOF_HEADER, FORWARDED_PEER_HEADER, ForwardedPeer,
-        GivenRelays, IdentityMaterial, InvitePayload, Keepalive, Liveness, MAX_INVITE_KEY,
-        MAX_PEER_NAME_CHARS, MULTIPLEXED, OFFERED_RELAYS_PATH, OfferedRelays,
-        PAIRING_ANSWER_BUDGET, PAIRING_PROTOCOL_HEADER, PAIRING_WITHDRAWAL_PATH, PEER_API_PREFIX,
-        PairingFailure, PairingHealth, PairingProtocol, ParsedInvite, Preface, Redeemer, RelayWays,
-        STREAM_WINDOW, STREAMS_IN_ALL, VmId, Wanted, WslListener, WslTransport, author_header,
-        compression, crypto_provider, decode_token, fingerprint, internal_pairing_failure,
-        machine_hostname, new_token, parse_invite, passed_on, platform_wsl_transport,
-        public_key_from_certificate, read_records, relay_refusal, remove_hop_by_hop_headers,
-        shown_peer_name, undelivered_or_lost, ways_are_unique_and_nonempty, write_private_json,
+        GivenRelays, IdentityMaterial, Keepalive, Liveness, MAX_PEER_NAME_CHARS, MULTIPLEXED,
+        OFFERED_RELAYS_PATH, OfferedRelays, PAIRING_ANSWER_BUDGET, PAIRING_PROTOCOL_HEADER,
+        PAIRING_WITHDRAWAL_PATH, PEER_API_PREFIX, PairingFailure, PairingHealth, PairingProtocol,
+        ParsedInvite, Preface, Redeemer, RelayWays, STREAM_WINDOW, STREAMS_IN_ALL, VmId,
+        WslListener, WslTransport, author_header, compression, internal_pairing_failure,
+        machine_hostname, new_token, parse_invite, passed_on, platform_wsl_transport, read_records,
+        remove_hop_by_hop_headers, shown_peer_name, undelivered_or_lost,
+        ways_are_unique_and_nonempty, write_private_json,
     },
     protocol::{
-        ACT_HEADER, AUTHOR_HEADER, ActId, Author, DeliveredInvite, FOR_AGENT_HEADER,
-        FetchShortInviteRequest, INVITE_OPENING, InvitePreview, InviteStanding, InviteState,
-        IssueInviteRequest, IssuedInvite, IssuedShortCode, ListenerState, Peer, PeerCapability,
-        PeerGrant, PeerGrantPreset, PeersRemoved, PostureCeiling, ServingSettings, SessionError,
-        SessionErrorCode, SessionTimestamp, ShortCodeStanding, StatedGrant, UpdatePeerRequest, Way,
+        ACT_HEADER, AUTHOR_HEADER, ActId, Author, FOR_AGENT_HEADER, IdentityAlgorithmTag,
+        IdentityStrategyTag, InvitePreview, InviteStanding, InviteState, IssueInviteRequest,
+        IssuedInvite, ListenerState, Peer, PeerCapability, PeerGrant, PeerGrantPreset,
+        PeersRemoved, PostureCeiling, SavedIdentityDetails, ServingSettings, SessionError,
+        SessionErrorCode, SessionTimestamp, StatedGrant, UpdatePeerRequest, Way,
     },
 };
 
@@ -122,25 +121,22 @@ pub(crate) mod pq_interactive;
 pub(crate) mod pq_replacement;
 #[cfg(test)]
 mod session_resumption;
-mod short_invite;
 pub(crate) mod wsl;
 
 use pair_back::{OFFER_PATH, PairBack, StoredHeldOffer, take_offer_word};
 use peer_access::{PeerAccess, PeerRouteClass, lacking, peer_route_class, takes_an_author};
 use peer_activity::PeerActivity;
 pub(crate) use peer_activity::PeerListing;
-use short_invite::{Attempt, Dead, Opening, Parties, RefusedAtOnce, ShortCodes};
 pub(crate) use wsl::{WslListenerState, WslPortScope, WslServingState};
 
 use crate::shown_text::{fingerprint_prefixes, folded, short_fingerprint, shown};
 #[cfg(test)]
 pub(crate) use hardware::{
-    FakeHardwareKeyStore, FakeKind, HardwareCause, HardwareError, PermanentLossReason,
-    assert_lowercase_domain_terms,
+    FakePqBackend, HardwareCause, HardwareError, PermanentLossReason, assert_lowercase_domain_terms,
 };
 pub(crate) use hardware::{
-    HardwareProbe, HardwareSigning, IDENTITY_SIGN_TIMEOUT, NoHardwareKeyStore,
-    platform_hardware_key_store,
+    HardwareProbe, IDENTITY_SIGN_TIMEOUT, PlatformLegacyExternalKeyDeleter,
+    SoftwareOnlyIdentityBackend, platform_hardware,
 };
 pub(crate) use identity::{
     IDENTITY_STORE_TIMEOUT, IdentityBacking, IdentityKeeping, IdentityKey, IdentityKeyUnavailable,
@@ -200,8 +196,8 @@ pub(crate) struct ServingController {
     wsl_state: Arc<StdMutex<WslServingState>>,
     /// Hyper-V / vsock transport seam (injectable in cross-platform tests).
     wsl_transport: Arc<dyn WslTransport>,
-    /// Public keys of Peers that have connected over `ArrivedFrom::Wsl`.
-    wsl_peers: Arc<StdMutex<HashSet<Vec<u8>>>>,
+    /// Full 32-byte identity pins of Peers that have connected over `ArrivedFrom::Wsl`.
+    wsl_peers: Arc<StdMutex<HashSet<Fingerprint>>>,
     /// Whether the Server is Serving — accepting paired Servers at all, by
     /// whichever ways it is reached — and so whether it waits at the Relays
     /// it Serves through, and the stretch of Serving it is in.
@@ -218,8 +214,9 @@ pub(crate) struct ServingController {
     /// still answers.
     keepalive: Keepalive,
     invites: Arc<StdMutex<InviteLedger>>,
-    /// The short codes of those Invites, and the exchange that delivers them.
-    short_codes: ShortCodes,
+    /// Optional live experimental interactive pairing coordinator receiving
+    /// `shaman-interactive/1` ALPN connections carried over Relays.
+    interactive: Arc<StdMutex<Option<DesktopInteractiveCoordinator>>>,
     protocol: PairingProtocol,
     identity: IdentityKey,
     peers: PeerRecords,
@@ -323,36 +320,32 @@ impl crate::sessions::PeerCeilings for HeldCeilings {
 }
 
 impl PeerRecords {
-    /// The Peer enrolled with `public_key`, by its key fingerprint, the name
-    /// it is known by and what it may do, where one is: the one way a key is
-    /// judged one of the Peers', compared in constant time.
-    fn enrolled(&self, public_key: &[u8]) -> Option<ForwardedPeer> {
-        self.find(public_key, |peer| ForwardedPeer {
+    /// The Peer enrolled with `pin`, by its key fingerprint, the name
+    /// it is known by and what it may do, where one is: compared in constant time.
+    fn enrolled(&self, pin: Fingerprint) -> Option<ForwardedPeer> {
+        self.find(pin, |peer| ForwardedPeer {
             fingerprint: peer.id.clone(),
             name: peer.name(),
             grant: peer.grant(),
         })
     }
 
-    fn find<T>(&self, public_key: &[u8], read: impl FnOnce(&StoredPeer) -> T) -> Option<T> {
-        self.read()
-            .iter()
-            .find(|peer| bool::from(peer.public_key.as_slice().ct_eq(public_key)))
-            .map(read)
+    fn find<T>(&self, pin: Fingerprint, read: impl FnOnce(&StoredPeer) -> T) -> Option<T> {
+        self.read().iter().find(|peer| peer.pin == pin).map(read)
     }
 
-    /// What resolves once the Peer enrolled with `public_key` no longer holds
+    /// What resolves once the Peer enrolled with `pin` no longer holds
     /// each of `capabilities`, or is enrolled no longer.
     fn disallowed(
         &self,
-        public_key: Vec<u8>,
+        pin: Fingerprint,
         capabilities: Vec<PeerCapability>,
     ) -> impl Future<Output = ()> + Send + 'static {
         let peers = self.clone();
         // Listening from before it is first judged, so no change is missed.
         let mut changes = self.changes.subscribe();
         async move {
-            while peers.find(&public_key, |peer| {
+            while peers.find(pin, |peer| {
                 let grant = peer.grant();
                 capabilities
                     .iter()
@@ -366,19 +359,18 @@ impl PeerRecords {
         }
     }
 
-    /// What resolves once the Peer enrolled with `public_key` comes to hold
+    /// What resolves once the Peer enrolled with `pin` comes to hold
     /// `capability` where it did not now, or no longer holds it where it did,
     /// or is enrolled no longer: so a stream told by it is ended either way,
     /// and read again as the Peer now stands.
     fn turned(
         &self,
-        public_key: Vec<u8>,
+        pin: Fingerprint,
         capability: PeerCapability,
     ) -> impl Future<Output = ()> + Send + 'static {
         let peers = self.clone();
         let mut changes = self.changes.subscribe();
-        let held =
-            move |peers: &Self| peers.find(&public_key, |peer| peer.grant().allows(capability));
+        let held = move |peers: &Self| peers.find(pin, |peer| peer.grant().allows(capability));
         let opened = held(&peers);
         async move {
             while opened.is_some() && held(&peers) == opened {
@@ -694,18 +686,34 @@ impl ServingListener {
     }
 }
 
-#[derive(Default)]
 struct InviteLedger {
     issued: Vec<IssuedToken>,
     /// How the latest Invite issued to be shown stands. One bound to one key
     /// never moves it.
     standing: Arc<watch::Sender<InviteStanding>>,
+    /// Bumped whenever the ledger's live invite set changes (for interactive
+    /// pairing invite liveness watches).
+    changes: Arc<watch::Sender<u64>>,
+}
+
+impl Default for InviteLedger {
+    fn default() -> Self {
+        Self {
+            issued: Vec::new(),
+            standing: Arc::new(watch::Sender::new(InviteStanding::default())),
+            changes: Arc::new(watch::Sender::new(0)),
+        }
+    }
 }
 
 impl InviteLedger {
+    fn notify_changed(&self) {
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
     /// Takes that an Invite to be shown is issued, lasting until `expires_at`,
     /// answering which it is. Its serial goes on from wherever a run before this
-    /// one got to, as a short code's does.
+    /// one got to.
     fn issuing(&self, expires_at: tokio::time::Instant) -> u64 {
         let since_epoch = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -716,16 +724,21 @@ impl InviteLedger {
             state: InviteState::Standing,
             redeemed_by: None,
         });
+        self.notify_changed();
         let standing = self.standing.clone();
+        let changes = self.changes.clone();
         tokio::spawn(async move {
             tokio::time::sleep_until(expires_at).await;
-            standing.send_if_modified(|standing| {
+            let expired = standing.send_if_modified(|standing| {
                 let news = standing.serial == serial && standing.state == InviteState::Standing;
                 if news {
                     standing.state = InviteState::Expired;
                 }
                 news
             });
+            if expired {
+                changes.send_modify(|n| *n = n.wrapping_add(1));
+            }
         });
         serial
     }
@@ -733,12 +746,15 @@ impl InviteLedger {
     /// Takes that the latest Invite ended as `state` says, where it stood,
     /// answering whether it did.
     fn ended(&self, state: InviteState) -> bool {
-        self.end(state, None)
+        let ended = self.end(state, None);
+        self.notify_changed();
+        ended
     }
 
     /// Takes that `peer` redeemed the latest Invite, where it stood.
     fn redeemed(&self, peer: Peer) {
         self.end(InviteState::Spent, Some(peer));
+        self.notify_changed();
     }
 
     fn end(&self, state: InviteState, redeemed_by: Option<Peer>) -> bool {
@@ -754,43 +770,40 @@ impl InviteLedger {
 }
 
 struct IssuedToken {
-    token: [u8; 32],
+    token: InviteToken,
     expires_at: tokio::time::Instant,
     state: TokenState,
-    /// The one key that may redeem it, where it is issued for an offer to pair
-    /// back: shown nowhere, so it stands outside superseding altogether
-    /// (ADR-0066).
-    bound_to: Option<Vec<u8>>,
+    /// The one full 32-byte identity pin that may redeem it, where it is issued
+    /// for an offer to pair back: shown nowhere, so it stands outside
+    /// superseding altogether (ADR-0066).
+    bound_to: Option<Fingerprint>,
     /// What whoever redeems it may do here.
     grant: PeerGrant,
 }
 
 impl IssuedToken {
-    /// Whether `key` may redeem this token: any that holds it, unless it is
-    /// bound to another. A key it is not bound to is told nothing of it.
-    fn admits(&self, key: &[u8]) -> bool {
-        self.bound_to
-            .as_deref()
-            .is_none_or(|bound_to| bool::from(bound_to.ct_eq(key)))
+    /// Whether `pin` may redeem this token: any that holds it, unless it is
+    /// bound to another.
+    fn admits(&self, pin: Fingerprint) -> bool {
+        self.bound_to.is_none_or(|bound_to| bound_to == pin)
     }
 
-    /// Whether `key` may finish its TLS handshake on this token alone: one
-    /// that may redeem it, or comes too late and is to be told why. The key
+    /// Whether `pin` may finish its TLS handshake on this token alone: one
+    /// that may redeem it, or comes too late and is to be told why. The pin
     /// that spent it has had what the token gives, so it is let in as a Peer
     /// or not at all.
-    fn admits_to_handshake(&self, key: &[u8]) -> bool {
-        let spent_it =
-            matches!(&self.state, TokenState::Spent { by } if bool::from(by.as_slice().ct_eq(key)));
-        self.admits(key) && !spent_it
+    fn admits_to_handshake(&self, pin: Fingerprint) -> bool {
+        let spent_it = matches!(self.state, TokenState::Spent { by } if by == pin);
+        self.admits(pin) && !spent_it
     }
 }
 
 enum TokenState {
     Outstanding,
     Superseded,
-    /// Redeemed, by the key `by`.
+    /// Redeemed, by the identity pin `by`.
     Spent {
-        by: Vec<u8>,
+        by: Fingerprint,
     },
 }
 
@@ -798,7 +811,8 @@ enum TokenState {
 #[serde(deny_unknown_fields)]
 struct StoredPeer {
     id: String,
-    public_key: Vec<u8>,
+    #[serde(with = "shaman_relay_protocol::v2::fingerprint_hex")]
+    pin: Fingerprint,
     /// The name the Peer gave itself when it redeemed its Invite.
     #[serde(default)]
     name: String,
@@ -1060,7 +1074,9 @@ struct ServingState {
 
 #[derive(Clone, Debug)]
 struct ServingConnectionInfo {
-    peer_key: Option<Vec<u8>>,
+    peer_pin: Option<Fingerprint>,
+    peer_identity: Option<CanonicalIdentity>,
+    enrollment_token: Option<InviteToken>,
     arrived_via_wsl: bool,
 }
 
@@ -1133,7 +1149,7 @@ impl ServingController {
             peers
                 .iter()
                 .filter(|peer| peer.arrived_via_wsl)
-                .map(|peer| peer.public_key.clone())
+                .map(|peer| peer.pin)
                 .collect::<HashSet<_>>(),
         ));
         let serving = watch::channel(ServingStretch::default()).0;
@@ -1185,11 +1201,8 @@ impl ServingController {
                 interval: defaults.pairing_keepalive_interval,
                 timeout: defaults.pairing_keepalive_timeout,
             },
-            short_codes: ShortCodes::new(
-                defaults.short_invite_reading_timeout,
-                defaults.short_invite_timeout,
-            ),
             invites,
+            interactive: Arc::default(),
             protocol: redeemer.protocol(),
             identity,
             peers,
@@ -1197,7 +1210,7 @@ impl ServingController {
             redeemer,
             revocations: Arc::new(RwLock::new(revocations)),
             awaiting_revocation: Arc::default(),
-            forwarded_author_proof: URL_SAFE_NO_PAD.encode(new_token()).into(),
+            forwarded_author_proof: URL_SAFE_NO_PAD.encode(new_token().as_bytes()).into(),
             offered_relays,
             pair_back,
             offers_loopback: false,
@@ -1453,6 +1466,11 @@ impl ServingController {
         &self.redeemer
     }
 
+    /// This Server's shared Relays handle.
+    pub(crate) fn relays(&self) -> GivenRelays {
+        self.relays.clone()
+    }
+
     /// Bounds how long a connection of a Pairing may take to finish its TLS
     /// handshake before it is dropped.
     pub(crate) fn with_handshake_timeout(mut self, timeout: tokio::time::Duration) -> Self {
@@ -1460,16 +1478,49 @@ impl ServingController {
         self
     }
 
-    /// Bounds how long a connection opening with the exchange delivering an
-    /// Invite by its short code may take to say the rest of its opening, and how
-    /// long the exchange may then take a step of, on either side of it.
-    pub(crate) fn with_short_invite_timeouts(
-        mut self,
-        reading: tokio::time::Duration,
-        exchange: tokio::time::Duration,
-    ) -> Self {
-        self.short_codes = self.short_codes.within(reading, exchange);
-        self
+    /// Attaches the live experimental interactive pairing coordinator so
+    /// Relay-carried `shaman-interactive/1` ALPN connections are routed onto
+    /// the isolated verification channel.
+    pub(crate) fn attach_interactive(&self, coordinator: DesktopInteractiveCoordinator) {
+        *self
+            .interactive
+            .lock()
+            .expect("interactive pairing coordinator lock is not poisoned") = Some(coordinator);
+    }
+
+    /// Returns the expiry instant if `token` is an outstanding (not spent, not
+    /// superseded, not expired) ordinary Invite on this Server.
+    pub(crate) fn outstanding_invite_expiry(
+        &self,
+        token: &InviteToken,
+        now: std::time::Instant,
+    ) -> Option<std::time::Instant> {
+        let invites = self
+            .invites
+            .lock()
+            .expect("Invite ledger lock is not poisoned");
+        let tokio_now = tokio::time::Instant::now();
+        invites.issued.iter().find_map(|issued| {
+            if issued.token == *token
+                && issued.bound_to.is_none()
+                && matches!(issued.state, TokenState::Outstanding)
+                && issued.expires_at > tokio_now
+            {
+                let remaining = issued.expires_at.saturating_duration_since(tokio_now);
+                Some(now + remaining)
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Subscribes to invite ledger changes (issue, spend, supersede, discard, expire).
+    pub(crate) fn subscribe_invite_changes(&self) -> watch::Receiver<u64> {
+        self.invites
+            .lock()
+            .expect("Invite ledger lock is not poisoned")
+            .changes
+            .subscribe()
     }
 
     /// Sets how this Server makes sure the other on a Pairing's connection
@@ -1553,17 +1604,11 @@ impl ServingController {
         let token = new_token();
         let invite = invite_text(&ways, &identity, &token)?;
         let expires_at = tokio::time::Instant::now() + self.invite_ttl;
-        let (short_code, serial) = {
-            // Held throughout, so nothing redeems an Invite between its code
-            // coming to be and its token being one the ledger knows.
+        let serial = {
             let mut invites = self
                 .invites
                 .lock()
                 .expect("Invite ledger lock is not poisoned");
-            let short_code = self
-                .short_codes
-                .issued(token, expires_at, &invite, &ways)
-                .map_err(|error| internal_pairing_failure(anyhow::Error::new(error)))?;
             for issued in &mut invites.issued {
                 if matches!(issued.state, TokenState::Outstanding) && issued.bound_to.is_none() {
                     issued.state = TokenState::Superseded;
@@ -1576,23 +1621,14 @@ impl ServingController {
                 bound_to: None,
                 grant: grant.clone(),
             });
-            (short_code, invites.issuing(expires_at))
+            invites.issuing(expires_at)
         };
         let issued = IssuedInvite {
             invite: invite.into(),
             serial,
             ways,
-            short_code,
         };
         Ok((issued, grant))
-    }
-
-    /// A fresh short code for the Invite that stands, in place of whatever
-    /// became of the last one. That Invite goes on as it was, its long string
-    /// and its lifetime untouched, so a hostile party burning a code costs a
-    /// reader the code and nothing else.
-    pub(crate) fn new_short_code(&self) -> std::result::Result<IssuedShortCode, PairingFailure> {
-        self.short_codes.replace()
     }
 
     /// How this Server's latest Invite to be shown stands, moving on as that
@@ -1603,91 +1639,6 @@ impl ServingController {
             .expect("Invite ledger lock is not poisoned")
             .standing
             .subscribe()
-    }
-
-    /// How this Server's latest short code stands, moving on as that changes.
-    pub(crate) fn short_code_standing(&self) -> watch::Receiver<ShortCodeStanding> {
-        self.short_codes.standing()
-    }
-
-    /// Asks the machine listed under `request.server_key` for its Invite by the
-    /// code a reader typed: an ordinary Invite to preview and redeem, which
-    /// forms nothing by being delivered.
-    ///
-    /// This is one attempt, and no more than one guess, for each time a reader
-    /// asks. Relay ways are tried in order only up to the point a guess could
-    /// be made: past one whose join failed, before anything of the exchange
-    /// was said, and past one that said at once that it took no guess. From the
-    /// moment any other answer comes, or none does, it ends here whatever came
-    /// of it, and is never tried again of itself: a Relay standing in for the
-    /// machine gets one guess each time, so nothing here gives it another.
-    pub(crate) async fn fetch_short_invite(
-        &self,
-        request: FetchShortInviteRequest,
-    ) -> std::result::Result<DeliveredInvite, PairingFailure> {
-        let listed = URL_SAFE_NO_PAD
-            .decode(&request.server_key)
-            .ok()
-            .filter(|key| !key.is_empty() && key.len() <= MAX_INVITE_KEY)
-            .ok_or_else(|| {
-                PairingFailure::new(
-                    SessionErrorCode::InvalidInvite,
-                    "the machine's key is malformed",
-                )
-            })?;
-        let Some(relays) = self.relays.get() else {
-            return Err(PairingFailure::new(
-                SessionErrorCode::PairingConnectionFailed,
-                "this server reaches no relay",
-            ));
-        };
-        let own_key = self.identity.public_key().await.map_err(identity_failure)?;
-        let (interest, wanted) = watch::channel(());
-        let mut refused_at_once = None;
-        let mut join_failure = None;
-        for relay in &request.relays {
-            let mut stream = match relays
-                .join(relay.clone(), listed.clone(), Wanted(wanted.clone()))
-                .await
-            {
-                Ok(stream) => stream,
-                Err(error) => {
-                    join_failure.get_or_insert(error);
-                    continue;
-                }
-            };
-            let attempt = short_invite::redeem(
-                &mut stream,
-                &request.code,
-                Parties {
-                    way: relay,
-                    redeeming: &own_key,
-                    serving: &listed,
-                },
-                self.short_codes.timeout(),
-            )
-            .await;
-            match attempt {
-                Attempt::Delivered(invite) => {
-                    return delivered(&invite, &listed, self.is_enrolled_peer(&listed));
-                }
-                Attempt::Dead(why) => return Err(code_dead(why)),
-                Attempt::Refused(refused) => {
-                    // An answer no guess went into: it says the same whoever
-                    // said it, so nothing is lost by going on to the next.
-                    refused_at_once.get_or_insert(refused);
-                }
-            }
-        }
-        drop(interest);
-        Err(match (refused_at_once, join_failure) {
-            (Some(refused), _) => code_refused(refused),
-            (None, Some(error)) => join_failed(&error),
-            (None, None) => PairingFailure::new(
-                SessionErrorCode::PairingConnectionFailed,
-                "no Relay was named to reach the machine through",
-            ),
-        })
     }
 
     /// `way` as an Invite offers it: a direct way as it is, where the
@@ -1777,7 +1728,7 @@ impl ServingController {
         invite: &str,
     ) -> std::result::Result<InvitePreview, PairingFailure> {
         let invite = parse_invite(invite)?;
-        let reaches_here = self.is_enrolled_peer(&invite.server_key);
+        let reaches_here = self.is_enrolled_peer(invite.server_pin);
         Ok(previewed(invite, reaches_here))
     }
 
@@ -1938,8 +1889,8 @@ impl ServingController {
 
     /// Drops the calling Peer's own record. Withdrawal is not revocation: the
     /// Peer leaves no tombstone, so its user may pair again with a new Invite.
-    fn withdraw_peer(&self, public_key: &[u8]) -> std::result::Result<(), PairingFailure> {
-        let id = fingerprint(public_key);
+    fn withdraw_peer(&self, pin: Fingerprint) -> std::result::Result<(), PairingFailure> {
+        let id = pin.to_hex();
         self.change_peers(|peers| {
             let Some(index) = peers.iter().position(|peer| peer.id == id) else {
                 return Err(PairingFailure::new(
@@ -2059,8 +2010,8 @@ impl ServingController {
     /// of Serving for the Relays to wait in.
     async fn start_serving(&self, settings: ServingSettings) -> Result<ActiveServing> {
         let identity = self.identity().await?;
-        let own_key = Arc::<[u8]>::from(identity.public_key());
-        let tls = self.serving_tls(identity)?;
+        let signer = identity.signer.clone();
+        let tls = self.serving_tls(&identity)?;
         let connections = Arc::new(RevocableConnections::default());
         let (dialled, dialled_arrivals) = mpsc::channel(DIALLED_ARRIVALS_QUEUED);
         let (carried, carried_arrivals) = mpsc::channel(CARRIED_ARRIVALS_QUEUED);
@@ -2070,7 +2021,7 @@ impl ServingController {
                 carried_to(carried_arrivals),
             )),
             tls,
-            own_key,
+            signer,
             connections.clone(),
             self.clone(),
         ));
@@ -2326,39 +2277,31 @@ impl ServingController {
         self.identity.material().await
     }
 
-    /// The pinned-key TLS the Serving side runs over each connection it
-    /// accepts, by where the connection came from, proving `identity`.
-    fn serving_tls(&self, identity: IdentityMaterial) -> Result<ServingTls> {
-        let certified = identity
-            .signer
-            .tls_identity(identity.certificate)
-            .context("configure Serving TLS identity")?;
-        let tls = |identity: Arc<dyn ResolvesServerCert>, protocols: &[&[u8]]| {
-            let mut tls = ServerConfig::builder_with_provider(crypto_provider())
-                .with_protocol_versions(&[&rustls::version::TLS13])
-                .context("choose Serving TLS protocol versions")?
-                .with_client_cert_verifier(Arc::new(PinnedPeers {
-                    peers: self.peers.records.clone(),
-                    invites: self.invites.clone(),
-                    revocations: self.revocations.clone(),
-                }))
-                .with_cert_resolver(identity);
-            tls.alpn_protocols = protocols.iter().map(|protocol| protocol.to_vec()).collect();
-            // A resumed handshake never asks `PinnedPeers`, so it would let in
-            // a key withdrawn since: none is ever resumed (ADR-0108).
-            tls.session_storage = Arc::new(NoServerSessionStorage {});
-            tls.send_tls13_tickets = 0;
-            anyhow::Ok(TlsAcceptor::from(Arc::new(tls)))
-        };
+    /// The post-quantum mutual TLS 1.3 configuration the Serving side runs
+    /// over each connection it accepts, proving `identity`.
+    fn serving_tls(&self, identity: &IdentityMaterial) -> Result<ServingTls> {
+        let eligibility: Arc<dyn ClientEligibility> = Arc::new(ServingClientEligibility {
+            peers: self.peers.records.clone(),
+            invites: self.invites.clone(),
+            revocations: self.revocations.clone(),
+        });
+        let listener = pq_server_config(
+            &identity.signer,
+            eligibility.clone(),
+            vec![MULTIPLEXED.to_vec(), b"http/1.1".to_vec()],
+            false,
+        )
+        .context("configure Serving PQ TLS listener")?;
+        let carried = pq_server_config(
+            &identity.signer,
+            eligibility,
+            vec![MULTIPLEXED.to_vec()],
+            true,
+        )
+        .context("configure Serving PQ TLS carried acceptor")?;
         Ok(ServingTls {
-            // A connection dialled to the listener that asks for HTTP/2, as
-            // a redeeming Server's does, is carried together; one that asks
-            // for nothing speaks HTTP/1.1.
-            listener: tls(
-                Arc::new(rustls::sign::SingleCertAndKey::from(certified.clone())),
-                &[MULTIPLEXED, b"http/1.1"],
-            )?,
-            carried: tls(Arc::new(MultiplexedOnly(certified)), &[MULTIPLEXED])?,
+            listener: TlsAcceptor::from(listener.config),
+            carried_config: carried.config,
         })
     }
 
@@ -2394,13 +2337,13 @@ impl ServingController {
         write_private_json(&self.data_dir.join(REVOKED_PEERS_FILE), &revoked)
     }
 
-    fn is_enrolled_peer(&self, public_key: &[u8]) -> bool {
-        self.enrolled_peer(public_key).is_some()
+    pub(crate) fn is_enrolled_peer(&self, pin: Fingerprint) -> bool {
+        self.enrolled_peer(pin).is_some()
     }
 
-    /// The Peer enrolled with `public_key`, as [`PeerRecords::enrolled`] says.
-    fn enrolled_peer(&self, public_key: &[u8]) -> Option<ForwardedPeer> {
-        self.peers.enrolled(public_key)
+    /// The Peer enrolled with `pin`, as [`PeerRecords::enrolled`] says.
+    fn enrolled_peer(&self, pin: Fingerprint) -> Option<ForwardedPeer> {
+        self.peers.enrolled(pin)
     }
 
     /// Refuses what the Peer `id` asks, carrying `headers`, before doing any
@@ -2490,40 +2433,45 @@ impl ServingController {
         self.discard_invites_of(&mut invites);
     }
 
-    /// Discards every Invite `invites` holds and the short code of the latest,
-    /// answering whether that one could still be redeemed.
+    /// Discards every Invite `invites` holds, answering whether the latest
+    /// could still be redeemed.
     fn discard_invites_of(&self, invites: &mut InviteLedger) -> bool {
         invites.issued.clear();
-        let stood = invites.ended(InviteState::Discarded);
-        self.short_codes.discarded();
-        stood
+        invites.ended(InviteState::Discarded)
     }
 
     fn enroll(
         &self,
         request: EnrollmentRequest,
-        public_key: Vec<u8>,
+        pin: Fingerprint,
+        peer_identity: Option<CanonicalIdentity>,
+        enrollment_token: Option<InviteToken>,
         arrived_via_wsl: bool,
     ) -> std::result::Result<PeerGrant, PairingFailure> {
         if !self.protocol.speaks_with(request.protocol_version) {
             return Err(Behind::Peer.pairing_refused());
         }
-        let token = decode_token(&request.token)?;
-        // A Remote of this very key already reaches back, so no offer is held.
+        let Some(token) = enrollment_token else {
+            return Err(PairingFailure::new(
+                SessionErrorCode::InviteSpent,
+                "Invite token is missing from client authentication",
+            ));
+        };
+        // A Remote of this very pin already reaches back, so no offer is held.
         let offer = request
             .offer
-            .filter(|_| !self.redeemer.holds_remote_of(&public_key))
+            .filter(|_| !self.redeemer.holds_remote_of(pin))
             .map(StoredHeldOffer::taken);
         let mut invites = self
             .invites
             .lock()
             .expect("Invite ledger lock is not poisoned");
-        // A key a token is not bound to is told what any unknown token is, and
-        // changes nothing of it: only the key it names can spend it.
+        // A pin a token is not bound to is told what any unknown token is, and
+        // changes nothing of it: only the pin it names can spend it.
         let Some(issued) = invites
             .issued
             .iter_mut()
-            .find(|issued| bool::from(issued.token.ct_eq(&token)) && issued.admits(&public_key))
+            .find(|issued| issued.token == token && issued.admits(pin))
         else {
             return Err(PairingFailure::new(
                 SessionErrorCode::InviteSpent,
@@ -2557,7 +2505,8 @@ impl ServingController {
         }
 
         let grant = issued.grant.clone();
-        let id = fingerprint(&public_key);
+        let id = pin.to_hex();
+        let identity_details = peer_identity.as_ref().map(saved_identity_details);
         let now = SessionTimestamp::now();
         let (paired, held_before) = self.change_peers(|peers| {
             let others = peers
@@ -2577,7 +2526,7 @@ impl ServingController {
             let held_before = peers.iter().find(|peer| peer.id == id).cloned();
             let enrolled = StoredPeer {
                 id: id.clone(),
-                public_key: public_key.clone(),
+                pin,
                 name,
                 offer,
                 arrived_via_wsl,
@@ -2585,7 +2534,7 @@ impl ServingController {
                 posture_ceiling: grant.posture_ceiling(),
                 paired_at: Some(now),
                 last_seen_at: Some(now),
-                identity: None,
+                identity: identity_details,
                 grant_edits: held_before.as_ref().map_or(0, |peer| peer.grant_edits + 1),
             };
             let paired = enrolled.listed(false, self.peers.is_connected(&id));
@@ -2599,19 +2548,13 @@ impl ServingController {
             self.wsl_peers
                 .lock()
                 .expect("WSL peers lock is not poisoned")
-                .insert(public_key.clone());
+                .insert(pin);
         }
         if let Some(held_before) = held_before {
             self.grant_replaced(&id, &held_before, &grant);
         }
         // It enrolled speaking with this Server, so it is behind no longer.
         self.peers.note_behind(&id, false);
-        // A key's revocation stands until it is revoked, so the connections
-        // that answer to it — those kept across a withdrawal among them —
-        // answer to it however often the key enrolls again; only a removed
-        // key's tombstone gives way to a fresh one. The connections awaiting
-        // the key's next revocation answer to it from now on, used since or
-        // not.
         let mut revocations = self
             .revocations
             .write()
@@ -2639,12 +2582,11 @@ impl ServingController {
         if let Err(error) = self.persist_revoked_peer_ids() {
             tracing::warn!("could not persist revoked Peer tombstones: {error:#}");
         }
-        issued.state = TokenState::Spent { by: public_key };
-        // A token bound to one key never had a short code, and a code that
-        // stands for another Invite stays as it was.
+        issued.state = TokenState::Spent { by: pin };
         if issued.bound_to.is_none() {
-            self.short_codes.redeemed(&issued.token);
             invites.redeemed(paired);
+        } else {
+            invites.notify_changed();
         }
         Ok(grant)
     }
@@ -2716,36 +2658,30 @@ fn edited(
     granted(held, &asked)
 }
 
-/// The Invite a short code delivered, where its key is the one listed for the
-/// machine chosen. Both sides bound that key into the exchange, so an honest
-/// pair always agree on this: where they do not, whoever delivered it knew the
-/// code, and the list is what was wrong.
-fn delivered(
-    invite: &str,
-    listed: &[u8],
-    reaches_here: bool,
-) -> std::result::Result<DeliveredInvite, PairingFailure> {
-    let parsed = parse_invite(invite)?;
-    if parsed.server_key != listed {
-        return Err(PairingFailure::new(
-            SessionErrorCode::ShortCodeKeyMismatch,
-            "The Invite delivered names another key than the one listed for this machine, so it \
-             was refused: the Relay's list was wrong or was lying. Pair by pasting an Invite \
-             instead, and check its fingerprint on the other machine",
-        ));
+fn saved_identity_details(identity: &CanonicalIdentity) -> SavedIdentityDetails {
+    let strategy = match identity.strategy() {
+        IdentityStrategy::Hardware => IdentityStrategyTag::Hardware,
+        IdentityStrategy::Hybrid => IdentityStrategyTag::Hybrid,
+        IdentityStrategy::Software => IdentityStrategyTag::Software,
+    };
+    let algorithm = match identity.algorithm() {
+        IdentityAlgorithm::MlDsa87 => IdentityAlgorithmTag::MlDsa87,
+        IdentityAlgorithm::MlDsa65 => IdentityAlgorithmTag::MlDsa65,
+        IdentityAlgorithm::MlDsa65EcdsaP256Sha512 => IdentityAlgorithmTag::MlDsa65EcdsaP256Sha512,
+    };
+    SavedIdentityDetails {
+        strategy,
+        algorithm,
+        unknown_attempt: false,
     }
-    Ok(DeliveredInvite {
-        invite: invite.into(),
-        preview: previewed(parsed, reaches_here),
-    })
 }
 
 /// What a reader is shown of `invite`, however it reached them, before trusting
-/// it. Its hostname is whatever its issuer wrote, believed no more for having been
-/// delivered by a code, and what could only mislead is taken out of it; where
-/// nothing is left it goes by its fingerprint, as a machine a Relay lists does.
+/// it. Its hostname is whatever its issuer wrote, and what could only mislead
+/// is taken out of it; where nothing is left it goes by its fingerprint, as a
+/// machine a Relay lists does.
 fn previewed(invite: ParsedInvite, reaches_here: bool) -> InvitePreview {
-    let fingerprint = fingerprint(&invite.server_key);
+    let fingerprint = invite.server_pin.to_hex();
     let hostname = shown(&invite.hostname, MAX_PEER_NAME_CHARS);
     InvitePreview {
         hostname: if hostname.is_empty() {
@@ -2757,57 +2693,6 @@ fn previewed(invite: ParsedInvite, reaches_here: bool) -> InvitePreview {
         reaches_here,
         ways: invite.ways,
     }
-}
-
-/// What a reader is told of an attempt whose guess is gone. It tells them not to
-/// type that code again, since a party standing in for the machine gets a guess
-/// each time they do, and the machine would never see those (ADR-0065).
-fn code_dead(why: Dead) -> PairingFailure {
-    const AFTER: &str = "If the other machine still shows this code as waiting, nothing tried it \
-                         there, so the Relay may be at fault";
-    let said = match why {
-        Dead::Failed => "That code did not work, so it is dead",
-        Dead::Unfinished => "The attempt did not finish, so count that code as dead",
-    };
-    PairingFailure::new(
-        SessionErrorCode::ShortCodeDead,
-        format!(
-            "{said}. Do not type it again: get a new one from /serve there, or `shaman serve \
-             invite`. {AFTER}"
-        ),
-    )
-}
-
-/// What a reader is told where the code was refused with no guess made.
-fn code_refused(refused: RefusedAtOnce) -> PairingFailure {
-    match refused {
-        RefusedAtOnce::NoCode => PairingFailure::new(
-            SessionErrorCode::ShortCodeNotLive,
-            "No code is live on that machine for this Relay. Issue an Invite there offering it, \
-             with /serve or `shaman serve invite`. If that machine shows a code all the same, its \
-             Invite does not offer this Relay, and a code works only over a Relay its Invite \
-             offers: issue one that does, or log in here at one it does",
-        ),
-        RefusedAtOnce::Version | RefusedAtOnce::Malformed => PairingFailure::new(
-            SessionErrorCode::UnsupportedInviteVersion,
-            "That machine's Shaman does not take this code, which is not used. Pair by pasting an \
-             Invite instead",
-        ),
-    }
-}
-
-/// What a reader is told where no Relay would join this Server to the machine,
-/// so nothing of the code was tried.
-fn join_failed(error: &std::io::Error) -> PairingFailure {
-    if let Some(refusal) = relay_refusal(error) {
-        return PairingFailure::refused(refusal.clone());
-    }
-    PairingFailure::new(
-        SessionErrorCode::PairingConnectionFailed,
-        format!(
-            "Could not reach that machine through its Relays, so the code was not tried: {error}"
-        ),
-    )
 }
 
 /// Binds the Serving listener. An IPv6 bind clears `IPV6_V6ONLY` first so the
@@ -2931,15 +2816,15 @@ fn tell(listening: &watch::Sender<ListenerState>, state: ListenerState) {
 async fn serve(
     arrivals: Arrivals,
     tls: ServingTls,
-    own_key: Arc<[u8]>,
+    signer: shaman_identity::IdentitySigner,
     connections: Arc<RevocableConnections>,
     controller: ServingController,
 ) {
     let mut acceptor = PairingAcceptor {
         arrivals: arrivals.fuse(),
         tls,
-        short_codes: controller.short_codes.clone(),
-        own_key,
+        signer,
+        interactive: controller.interactive.clone(),
         handshake_timeout: controller.handshake_timeout,
         handshakes: tokio::task::JoinSet::new(),
         revocations: controller.revocations.clone(),
@@ -3000,10 +2885,7 @@ async fn serve_connection(
     let Some(multiplexed) = stream.multiplexed() else {
         return;
     };
-    let _connected = connection
-        .peer_key
-        .as_deref()
-        .map(|key| peers.connected(key));
+    let _connected = connection.peer_pin.map(|pin| peers.connected(pin));
     let app = app.layer(axum::Extension(ConnectInfo(connection)));
     // However the connection ends — closed, revoked, failing, or given up —
     // there is nothing more to do with it.
@@ -3050,9 +2932,9 @@ async fn forward_peer_api(
     AxumPath(_path): AxumPath<String>,
     mut request: Request<Body>,
 ) -> Response {
-    let Some((peer_key, peer)) = connection.peer_key.and_then(|key| {
-        let peer = state.controller.enrolled_peer(&key)?;
-        Some((key, peer))
+    let Some((peer_pin, peer)) = connection.peer_pin.and_then(|pin| {
+        let peer = state.controller.enrolled_peer(pin)?;
+        Some((pin, peer))
     }) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
@@ -3178,7 +3060,7 @@ async fn forward_peer_api(
             state
                 .controller
                 .peers
-                .disallowed(peer_key.clone(), access.capabilities()),
+                .disallowed(peer_pin, access.capabilities()),
         ),
     };
     // A stream told otherwise as the Peer may read GitHub here or not is
@@ -3188,7 +3070,7 @@ async fn forward_peer_api(
         let turned = state
             .controller
             .peers
-            .turned(peer_key, PeerCapability::ForgeRead);
+            .turned(peer_pin, PeerCapability::ForgeRead);
         disallowed.map(|disallowed| {
             futures_util::future::select(Box::pin(disallowed), Box::pin(turned))
                 .map(drop)
@@ -3318,14 +3200,10 @@ where
 /// The HTTP status a Server answers `failure` with.
 pub(crate) fn failure_status(failure: &PairingFailure) -> StatusCode {
     match failure.code {
-        SessionErrorCode::InviteExpired
-        | SessionErrorCode::InviteSpent
-        | SessionErrorCode::ShortCodeDead => StatusCode::GONE,
-        SessionErrorCode::InviteSuperseded
-        | SessionErrorCode::RemoteNameConflict
-        | SessionErrorCode::ShortCodeNotLive
-        | SessionErrorCode::ShortCodeBeingTried => StatusCode::CONFLICT,
-        SessionErrorCode::ShortCodeKeyMismatch => StatusCode::BAD_GATEWAY,
+        SessionErrorCode::InviteExpired | SessionErrorCode::InviteSpent => StatusCode::GONE,
+        SessionErrorCode::InviteSuperseded | SessionErrorCode::RemoteNameConflict => {
+            StatusCode::CONFLICT
+        }
         SessionErrorCode::PairingConnectionFailed
         | SessionErrorCode::PairingAuthenticationFailed
         | SessionErrorCode::PairingOutcomeUnknown => StatusCode::BAD_GATEWAY,
@@ -3424,9 +3302,8 @@ async fn serving_health(
     headers: HeaderMap,
 ) -> Response {
     let Some(peer) = connection
-        .peer_key
-        .as_deref()
-        .and_then(|key| state.controller.enrolled_peer(key))
+        .peer_pin
+        .and_then(|pin| state.controller.enrolled_peer(pin))
     else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
@@ -3512,16 +3389,19 @@ async fn enroll_peer(
     ConnectInfo(connection): ConnectInfo<ServingConnectionInfo>,
     Json(request): Json<EnrollmentRequest>,
 ) -> Response {
-    let Some(public_key) = connection.peer_key else {
+    let Some(peer_pin) = connection.peer_pin else {
         return failure_response(PairingFailure::new(
             SessionErrorCode::PairingAuthenticationFailed,
             "Invite redemption requires proof of the connector's key",
         ));
     };
-    match state
-        .controller
-        .enroll(request, public_key, connection.arrived_via_wsl)
-    {
+    match state.controller.enroll(
+        request,
+        peer_pin,
+        connection.peer_identity,
+        connection.enrollment_token,
+        connection.arrived_via_wsl,
+    ) {
         Ok(grant) => Json(EnrollmentResponse {
             hostname: state.hostname,
             protocol_version: state.protocol.version,
@@ -3539,13 +3419,13 @@ async fn withdraw_peer(
     State(state): State<ServingState>,
     ConnectInfo(connection): ConnectInfo<ServingConnectionInfo>,
 ) -> Response {
-    let Some(public_key) = connection
-        .peer_key
-        .filter(|key| state.controller.is_enrolled_peer(key))
+    let Some(peer_pin) = connection
+        .peer_pin
+        .filter(|pin| state.controller.is_enrolled_peer(*pin))
     else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    match state.controller.withdraw_peer(&public_key) {
+    match state.controller.withdraw_peer(peer_pin) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => failure_response(error),
     }
@@ -3564,9 +3444,9 @@ async fn tell_offered_relays(
     ConnectInfo(connection): ConnectInfo<ServingConnectionInfo>,
     headers: HeaderMap,
 ) -> Response {
-    let Some((peer_key, id)) = connection.peer_key.and_then(|key| {
-        let id = state.controller.enrolled_peer(&key)?.fingerprint;
-        Some((key, id))
+    let Some((peer_pin, id)) = connection.peer_pin.and_then(|pin| {
+        let id = state.controller.enrolled_peer(pin)?.fingerprint;
+        Some((pin, id))
     }) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
@@ -3577,8 +3457,8 @@ async fn tell_offered_relays(
     let offers = state.controller.pair_back.tellings();
     let peers = state.controller.peer_changes();
     let telling = stream::unfold(
-        (offered, offers, peers, state.controller, peer_key, None),
-        |(mut offered, mut offers, mut peers, controller, peer_key, mut last)| async move {
+        (offered, offers, peers, state.controller, peer_pin, None),
+        |(mut offered, mut offers, mut peers, controller, peer_pin, mut last)| async move {
             loop {
                 if last.is_some() {
                     tokio::select! {
@@ -3591,10 +3471,10 @@ async fn tell_offered_relays(
                 // A Peer removed or withdrawn since is told nothing more.
                 let (grant, grant_edits) = controller
                     .peers
-                    .find(&peer_key, |peer| (peer.grant(), peer.grant_edits))?;
+                    .find(peer_pin, |peer| (peer.grant(), peer.grant_edits))?;
                 let telling = OfferedRelays {
                     relays: offered.borrow_and_update().clone(),
-                    offer: controller.pair_back.told_offer(&peer_key),
+                    offer: controller.pair_back.told_offer(peer_pin),
                     grant: grant.into(),
                 };
                 offers.borrow_and_update();
@@ -3610,7 +3490,7 @@ async fn tell_offered_relays(
                 let mut told = said;
                 told.push(b'\n');
                 let told = Ok::<_, std::convert::Infallible>(Bytes::from(told));
-                return Some((told, (offered, offers, peers, controller, peer_key, last)));
+                return Some((told, (offered, offers, peers, controller, peer_pin, last)));
             }
         },
     );
@@ -3773,40 +3653,14 @@ async fn listen_wsl(
     }
 }
 
-/// The pinned-key TLS the Serving side runs over the connections it accepts.
+/// The pinned-key PQ mTLS 1.3 the Serving side runs over the connections it accepts.
 #[derive(Clone)]
 struct ServingTls {
-    /// Over one dialled to its listener.
+    /// Over one dialled to its listener (direct TCP or WSL).
     listener: TlsAcceptor,
-    /// Over one a Relay carried: see [`MultiplexedOnly`].
-    carried: TlsAcceptor,
-}
-
-impl ServingTls {
-    fn over(&self, from: &ArrivedFrom) -> &TlsAcceptor {
-        match from {
-            ArrivedFrom::Direct(_) | ArrivedFrom::Wsl { .. } => &self.listener,
-            ArrivedFrom::Relay(_) => &self.carried,
-        }
-    }
-}
-
-/// The Serving side's identity, shown in the handshake of a connection a
-/// Relay carried only where it asks to carry everything together over
-/// HTTP/2, as a Relay way's connection always does: every joined stream is
-/// then judged end to end by its keepalive ([`Keepalive`]), and one
-/// that would speak anything else is refused there and then, before the
-/// Serving side proves anything to it.
-#[derive(Debug)]
-struct MultiplexedOnly(Arc<CertifiedKey>);
-
-impl ResolvesServerCert for MultiplexedOnly {
-    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        let multiplexed = client_hello
-            .alpn()
-            .is_some_and(|mut protocols| protocols.any(|protocol| protocol == MULTIPLEXED));
-        multiplexed.then(|| self.0.clone())
-    }
+    /// Over one a Relay carried: requires `h2` ALPN (after routing
+    /// `shaman-interactive/1` onto the isolated interactive channel).
+    carried_config: Arc<ServerConfig>,
 }
 
 /// How one connection's TLS handshake with the Serving side ended: done,
@@ -3820,27 +3674,22 @@ type Handshake = std::result::Result<
 /// closes it beside its Peer's revocation and Serving stopping.
 type HandshakeEnded = (Handshake, ArrivedFrom, Option<Arc<ConnectionRevocation>>);
 
-/// The Serving side's pinned-key acceptor, whatever source a connection
+/// The Serving side's pinned-key PQ acceptor, whatever source a connection
 /// arrives from: each finishes its TLS handshake on its own, within its
-/// handshake timeout, so one that never does — a dialer that says nothing,
-/// or whose answers never reach it — holds up no other. The handshakes under
-/// way end with the acceptor.
+/// handshake timeout, so one that never does holds up no other.
 struct PairingAcceptor {
     arrivals: stream::Fuse<Arrivals>,
     tls: ServingTls,
-    /// The door for a connection a Relay carried that opens with a short
-    /// Invite's exchange rather than TLS, and this Server's own key to it.
-    short_codes: ShortCodes,
-    own_key: Arc<[u8]>,
+    signer: shaman_identity::IdentitySigner,
+    interactive: Arc<StdMutex<Option<DesktopInteractiveCoordinator>>>,
     /// How long each connection may take to finish its handshake.
     handshake_timeout: tokio::time::Duration,
     /// Each under way, with where its connection came from and what closes
-    /// it beside its Peer's revocation and Serving stopping; or nothing, where
-    /// it opened with the exchange, which is over by then.
+    /// it beside its Peer's revocation and Serving stopping.
     handshakes: tokio::task::JoinSet<Option<HandshakeEnded>>,
     revocations: Arc<RwLock<HashMap<String, Arc<ConnectionRevocation>>>>,
     awaiting_revocation: AwaitingRevocation,
-    wsl_peers: Arc<StdMutex<HashSet<Vec<u8>>>>,
+    wsl_peers: Arc<StdMutex<HashSet<Fingerprint>>>,
     connections: Arc<RevocableConnections>,
 }
 
@@ -3898,44 +3747,71 @@ impl PairingAcceptor {
             let room = self.handshakes.len() < SERVING_HANDSHAKES_AT_ONCE;
             tokio::select! {
                 Some(arrival) = self.arrivals.next(), if room => {
-                    let acceptor = self.tls.over(&arrival.from).clone();
+                    let tls = self.tls.clone();
                     let handshake_timeout = self.handshake_timeout;
-                    let short_codes = self.short_codes.clone();
-                    let own_key = self.own_key.clone();
+                    let signer = self.signer.clone();
+                    let interactive = self.interactive.clone();
                     self.handshakes.spawn(async move {
                         let by = tokio::time::Instant::now() + handshake_timeout;
-                        // Reading what a carried connection opens with is part
-                        // of its handshake's time: one dialled to the listener
-                        // has only ever had TLS to speak.
-                        let stream = match &arrival.from {
-                            ArrivedFrom::Direct(_) | ArrivedFrom::Wsl { .. } => arrival.stream,
-                            ArrivedFrom::Relay(way) => match short_invite::opening(arrival.stream, by).await {
-                                Opening::Tls(stream) => stream,
-                                Opening::Exchange(stream) => {
-                                    short_codes.answer(stream, way, &own_key).await;
+                        let sign_ctx = SignContext::inbound().with_budget(handshake_timeout);
+                        let handshake = match &arrival.from {
+                            ArrivedFrom::Direct(_) | ArrivedFrom::Wsl { .. } => {
+                                let accept = pq_tls_accept_with_context(
+                                    &tls.listener,
+                                    arrival.stream,
+                                    sign_ctx,
+                                );
+                                match &arrival.closes_with {
+                                    Some(closing) => tokio::select! {
+                                        handshake = tokio::time::timeout_at(by, accept) => handshake,
+                                        () = closing.revoked() => Ok(Err(std::io::Error::new(
+                                            std::io::ErrorKind::ConnectionAborted,
+                                            "the Serving listener stopped",
+                                        ))),
+                                    },
+                                    None => tokio::time::timeout_at(by, accept).await,
+                                }
+                            }
+                            ArrivedFrom::Relay(way) => {
+                                // Peek TLS ClientHello ALPN to isolate `shaman-interactive/1`
+                                // from ordinary `h2` Serving traffic before any PQ signing.
+                                let lazy = tokio_rustls::LazyConfigAcceptor::new(
+                                    rustls::server::Acceptor::default(),
+                                    arrival.stream,
+                                );
+                                let start = match tokio::time::timeout_at(by, lazy).await {
+                                    Ok(Ok(start)) => start,
+                                    Ok(Err(err)) => return Some((Ok(Err(err)), arrival.from, arrival.closes_with)),
+                                    Err(elapsed) => return Some((Err(elapsed), arrival.from, arrival.closes_with)),
+                                };
+                                let wants_interactive = start
+                                    .client_hello()
+                                    .alpn()
+                                    .is_some_and(|mut protocols| {
+                                        protocols.any(|protocol| protocol == INTERACTIVE_ALPN)
+                                    });
+                                if wants_interactive {
+                                    let coordinator = interactive
+                                        .lock()
+                                        .expect("interactive coordinator lock is not poisoned")
+                                        .clone();
+                                    if let (Some(coordinator), Ok(relay_addr)) =
+                                        (coordinator, CanonicalRelayAddress::parse(&**way))
+                                    {
+                                        let _ = coordinator
+                                            .accept_lazy_handshake(&signer, relay_addr, start)
+                                            .await;
+                                    }
                                     return None;
                                 }
-                                Opening::Nothing => {
-                                    tracing::debug!(
-                                        peer = %arrival.from,
-                                        "a connection opened with nothing"
-                                    );
-                                    return None;
-                                }
-                            },
-                        };
-                        let handshake = tokio::time::timeout_at(by, acceptor.accept(stream));
-                        // One dialled to a listener that stops meanwhile is let
-                        // go there and then, as that listener's are.
-                        let handshake = match &arrival.closes_with {
-                            Some(closing) => tokio::select! {
-                                handshake = handshake => handshake,
-                                () = closing.revoked() => Ok(Err(std::io::Error::new(
-                                    std::io::ErrorKind::ConnectionAborted,
-                                    "the Serving listener stopped",
-                                ))),
-                            },
-                            None => handshake.await,
+                                let remaining = by.saturating_duration_since(tokio::time::Instant::now());
+                                let finish = pq_tls_finish_handshake_with_context(
+                                    start,
+                                    tls.carried_config.clone(),
+                                    SignContext::inbound().with_budget(remaining),
+                                );
+                                tokio::time::timeout_at(by, finish).await
+                            }
                         };
                         Some((handshake, arrival.from, arrival.closes_with))
                     });
@@ -3967,20 +3843,24 @@ impl PairingAcceptor {
         if let Some(closes_with) = closes_with {
             closes_with.revokes_with_it(&connection_revocation);
         }
-        let peer_key = stream
-            .get_ref()
-            .1
-            .peer_certificates()
-            .and_then(|certificates| certificates.first())
-            .and_then(|certificate| public_key_from_certificate(certificate).ok());
         let arrived_via_wsl = matches!(from, ArrivedFrom::Wsl { .. });
-        if arrived_via_wsl && let Some(key) = &peer_key {
+        let auth = AuthenticatedPeerConnection::from_server_connection(
+            stream.get_ref().1,
+            arrived_via_wsl,
+        )
+        .ok();
+        let peer_pin = auth.as_ref().map(AuthenticatedPeerConnection::fingerprint);
+        let enrollment_token = auth
+            .as_ref()
+            .and_then(|conn| conn.enrollment_token().cloned());
+        let peer_identity = auth.map(|conn| conn.identity().clone());
+        if arrived_via_wsl && let Some(pin) = peer_pin {
             self.wsl_peers
                 .lock()
                 .expect("WSL peers lock is not poisoned")
-                .insert(key.clone());
+                .insert(pin);
         }
-        if let Some(peer_id) = peer_key.as_deref().map(fingerprint) {
+        if let Some(peer_id) = peer_pin.map(|pin| pin.to_hex()) {
             self.answer_to_peer(peer_id, &connection_revocation);
         }
         (
@@ -3990,7 +3870,9 @@ impl PairingAcceptor {
                 connection_revocation,
             },
             ServingConnectionInfo {
-                peer_key,
+                peer_pin,
+                peer_identity,
+                enrollment_token,
                 arrived_via_wsl,
             },
         )
@@ -4190,129 +4072,72 @@ impl AsyncWrite for RevocableTlsStream {
     }
 }
 
-struct PinnedPeers {
+struct ServingClientEligibility {
     peers: Arc<RwLock<Vec<StoredPeer>>>,
     invites: Arc<StdMutex<InviteLedger>>,
     revocations: Arc<RwLock<HashMap<String, Arc<ConnectionRevocation>>>>,
 }
 
-impl std::fmt::Debug for PinnedPeers {
+impl std::fmt::Debug for ServingClientEligibility {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("PinnedPeers")
+        formatter.write_str("ServingClientEligibility")
     }
 }
 
-impl ClientCertVerifier for PinnedPeers {
-    fn offer_client_auth(&self) -> bool {
-        true
-    }
-
-    fn client_auth_mandatory(&self) -> bool {
-        false
-    }
-
-    fn root_hint_subjects(&self) -> &[DistinguishedName] {
-        &[]
-    }
-
-    fn verify_client_cert(
+impl ClientEligibility for ServingClientEligibility {
+    fn is_eligible(
         &self,
-        end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _now: UnixTime,
-    ) -> std::result::Result<ClientCertVerified, TlsError> {
-        let key = public_key_from_certificate(end_entity)?;
-        let invited = enrollment_token_from_certificate(end_entity).is_some_and(|token| {
+        identity: &CanonicalIdentity,
+        enrollment_token: Option<&InviteToken>,
+    ) -> bool {
+        let pin = identity.fingerprint();
+        let invited = enrollment_token.is_some_and(|token| {
             self.invites
                 .lock()
                 .expect("Invite ledger lock is not poisoned")
                 .issued
                 .iter()
-                .any(|issued| {
-                    bool::from(issued.token.ct_eq(&token)) && issued.admits_to_handshake(&key)
-                })
+                .any(|issued| issued.token == *token && issued.admits_to_handshake(pin))
         });
         // Read after the Invites: enrolling records the Peer before it spends
-        // the token, so the key doing so is always found by one or the other.
+        // the token, so the identity doing so is always found by one or the other.
         let known = self
             .peers
             .read()
             .expect("Peer record lock is not poisoned")
             .iter()
-            .any(|peer| bool::from(peer.public_key.as_slice().ct_eq(&key)));
-        // A just-revoked key remains pinned only as a tombstone, allowing the
+            .any(|peer| peer.pin == pin);
+        // A just-revoked pin remains pinned only as a tombstone, allowing the
         // authenticated Serving endpoint to answer 401 on the next health
         // check. That makes revocation distinguishable from a network drop;
-        // ordinary unknown keys still fail during mutual TLS.
+        // ordinary unknown identities still fail during mutual TLS before proof.
         let revoked = self
             .revocations
             .read()
             .expect("Peer revocation lock is not poisoned")
-            .get(&fingerprint(&key))
+            .get(&pin.to_hex())
             .is_some_and(|revocation| revocation.revoked.load(Ordering::Acquire));
-        if known || invited || revoked {
-            Ok(ClientCertVerified::assertion())
-        } else {
-            Err(TlsError::InvalidCertificate(
-                rustls::CertificateError::UnknownIssuer,
-            ))
-        }
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> std::result::Result<ServerHandshakeSignatureValid, TlsError> {
-        client_signature_verifier(cert)?.verify_tls12_signature(message, cert, dss)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> std::result::Result<ServerHandshakeSignatureValid, TlsError> {
-        client_signature_verifier(cert)?.verify_tls13_signature(message, cert, dss)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        crypto_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
+        known || invited || revoked
     }
 }
 
-fn client_signature_verifier(
-    certificate: &CertificateDer<'_>,
-) -> std::result::Result<Arc<dyn ClientCertVerifier>, TlsError> {
-    let mut roots = RootCertStore::empty();
-    roots
-        .add(certificate.clone().into_owned())
-        .map_err(|error| TlsError::General(error.to_string()))?;
-    WebPkiClientVerifier::builder_with_provider(Arc::new(roots), crypto_provider())
-        .allow_unauthenticated()
-        .build()
-        .map_err(|error| TlsError::General(error.to_string()))
-}
-
-/// The Invite offering `ways`, naming `identity`'s key and carrying `token`.
+/// The version 2 `shaman-v2-` Invite offering `ways`, pinning `identity`'s
+/// full 32-byte fingerprint and carrying `token`.
 fn invite_text(
     ways: &[Way],
     identity: &IdentityMaterial,
-    token: &[u8; 32],
+    token: &InviteToken,
 ) -> std::result::Result<String, PairingFailure> {
-    let payload = InvitePayload {
-        ways: ways.to_vec(),
-        server_key: URL_SAFE_NO_PAD.encode(identity.public_key()),
-        token: URL_SAFE_NO_PAD.encode(token),
+    let encoded = encode_invite_v2(&InviteV2 {
+        serving_pin: identity.fingerprint(),
+        token: token.clone(),
         hostname: machine_hostname(),
-    };
-    let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).map_err(|_| {
-        internal_pairing_failure(anyhow::anyhow!("could not encode Invite payload"))
-    })?);
-    Ok(format!("{INVITE_OPENING}1-{encoded}"))
+        ways: ways.to_vec(),
+    })
+    .map_err(|err| {
+        internal_pairing_failure(anyhow::anyhow!("could not encode v2 Invite: {err}"))
+    })?;
+    Ok(encoded.0)
 }
 
 /// The failure of a Pairing operation that needed this Server's identity
@@ -4329,18 +4154,6 @@ fn identity_failure(error: anyhow::Error) -> PairingFailure {
     }
 }
 
-fn enrollment_token_from_certificate(certificate: &CertificateDer<'_>) -> Option<[u8; 32]> {
-    let (_, certificate) = x509_parser::parse_x509_certificate(certificate.as_ref()).ok()?;
-    let encoded = certificate
-        .subject()
-        .iter_common_name()
-        .next()?
-        .as_str()
-        .ok()?
-        .strip_prefix("shaman-invite-")?;
-    URL_SAFE_NO_PAD.decode(encoded).ok()?.try_into().ok()
-}
-
 #[cfg(test)]
 mod tests {
     use std::{path::Path, sync::atomic::AtomicBool};
@@ -4353,12 +4166,12 @@ mod tests {
         protocol::{RedeemInviteRequest, RemoteStatus},
     };
 
-    /// A Peer enrolled with `public_key`, holding all there is to hold.
-    fn enrolled(id: &str, public_key: &[u8], name: &str) -> StoredPeer {
+    /// A Peer enrolled with `pin`, holding all there is to hold.
+    fn enrolled(id: &str, pin: Fingerprint, name: &str) -> StoredPeer {
         let grant = PeerGrantPreset::Full.grant();
         StoredPeer {
             id: id.to_owned(),
-            public_key: public_key.to_vec(),
+            pin,
             name: name.to_owned(),
             offer: None,
             arrived_via_wsl: false,
@@ -4369,6 +4182,10 @@ mod tests {
             identity: None,
             grant_edits: 0,
         }
+    }
+
+    fn test_pin(seed: &[u8]) -> Fingerprint {
+        Fingerprint::from_bytes(*blake3::hash(seed).as_bytes())
     }
 
     /// A transport that, once shut, takes nothing in and gives nothing out,
@@ -5542,11 +5359,11 @@ mod tests {
         let (base_url, mut arrived, events) = answering_local_api().await;
         let controller =
             ServingController::for_tests(data.path(), IdentityKey::new(data.path()), base_url);
-        let public_key = b"the peer's public key".to_vec();
+        let pin = test_pin(b"the peer's public key");
         controller
             .peers
             .write()
-            .push(enrolled("ab12cd34ef567890", &public_key, "laptop"));
+            .push(enrolled("ab12cd34ef567890", pin, "laptop"));
         let state = ServingState {
             controller,
             hostname: "workstation".to_owned(),
@@ -5563,7 +5380,9 @@ mod tests {
             forward_peer_api(
                 State(state.clone()),
                 ConnectInfo(ServingConnectionInfo {
-                    peer_key: Some(public_key.clone()),
+                    peer_pin: Some(pin),
+                    peer_identity: None,
+                    enrollment_token: None,
                     arrived_via_wsl: false,
                 }),
                 AxumPath(path.to_owned()),
@@ -5664,7 +5483,10 @@ mod tests {
     #[test]
     fn the_peers_records_are_read_while_a_change_to_them_is_stored() {
         let data = tempfile::tempdir().unwrap();
-        let peer = |key: &[u8]| enrolled(&fingerprint(key), key, "");
+        let peer = |key: &[u8]| {
+            let pin = test_pin(key);
+            enrolled(&pin.to_hex(), pin, "")
+        };
         let records = PeerRecords {
             file: data.path().join(PEERS_FILE),
             records: Arc::new(RwLock::new(vec![peer(b"first")])),
@@ -5746,37 +5568,37 @@ mod tests {
             floor: crate::protocol::PROTOCOL_FLOOR - 1,
         }
         .stated();
-        let keys = [
-            b"removed".to_vec(),
-            b"withdrawn".to_vec(),
-            b"enrolled".to_vec(),
+        let pins = [
+            test_pin(b"removed"),
+            test_pin(b"withdrawn"),
+            test_pin(b"enrolled"),
         ];
-        for key in &keys {
+        for pin in pins {
             controller
                 .peers
                 .write()
-                .push(enrolled(&fingerprint(key), key, ""));
+                .push(enrolled(&pin.to_hex(), pin, ""));
             let refused = controller
-                .peer_speaks(&fingerprint(key), &older)
+                .peer_speaks(&pin.to_hex(), &older)
                 .expect_err("an older Peer is refused");
             assert_eq!(refused.code, SessionErrorCode::PairingPeerBehind);
         }
         assert!(controller.list_peers().iter().all(|peer| peer.behind));
 
         controller
-            .remove_peer(&fingerprint(&keys[0]))
+            .remove_peer(&pins[0].to_hex())
             .unwrap_or_else(|failure| panic!("{}", failure.message));
         controller
-            .withdraw_peer(&keys[1])
+            .withdraw_peer(pins[1])
             .unwrap_or_else(|failure| panic!("{}", failure.message));
-        let token = [7_u8; 32];
+        let token = InviteToken::from_bytes([7_u8; 32]);
         controller
             .invites
             .lock()
             .expect("Invite ledger lock is not poisoned")
             .issued
             .push(IssuedToken {
-                token,
+                token: token.clone(),
                 expires_at: tokio::time::Instant::now() + tokio::time::Duration::from_secs(60),
                 state: TokenState::Outstanding,
                 bound_to: None,
@@ -5785,13 +5607,14 @@ mod tests {
         controller
             .enroll(
                 EnrollmentRequest {
-                    token: URL_SAFE_NO_PAD.encode(token),
                     protocol_version: PairingProtocol::CURRENT.version,
                     phase: EnrollmentPhase::Commit,
                     hostname: Some("laptop".to_owned()),
                     offer: None,
                 },
-                keys[2].clone(),
+                pins[2],
+                None,
+                Some(token),
                 false,
             )
             .unwrap_or_else(|failure| panic!("{}", failure.message));
@@ -5823,8 +5646,8 @@ mod tests {
             IdentityKey::new(data.path()),
             "http://127.0.0.1:9",
         );
-        let key = b"the laptop's key".to_vec();
-        let id = fingerprint(&key);
+        let pin = test_pin(b"the laptop's key");
+        let id = pin.to_hex();
         let held = controller.posture_ceilings();
         let mut lowered = controller.lowered_ceilings();
         let enroll = |ceiling: PostureCeiling| {
@@ -5835,7 +5658,7 @@ mod tests {
                 .expect("Invite ledger lock is not poisoned")
                 .issued
                 .push(IssuedToken {
-                    token,
+                    token: token.clone(),
                     expires_at: tokio::time::Instant::now() + tokio::time::Duration::from_secs(60),
                     state: TokenState::Outstanding,
                     bound_to: None,
@@ -5844,13 +5667,14 @@ mod tests {
             controller
                 .enroll(
                     EnrollmentRequest {
-                        token: URL_SAFE_NO_PAD.encode(token),
                         protocol_version: PairingProtocol::CURRENT.version,
                         phase: EnrollmentPhase::Commit,
                         hostname: Some("laptop".to_owned()),
                         offer: None,
                     },
-                    key.clone(),
+                    pin,
+                    None,
+                    Some(token),
                     false,
                 )
                 .unwrap_or_else(|failure| panic!("{}", failure.message));
@@ -5940,11 +5764,11 @@ mod tests {
         let (base_url, mut arrived) = recording_local_api().await;
         let controller =
             ServingController::for_tests(data.path(), IdentityKey::new(data.path()), base_url);
-        let public_key = b"the peer's public key".to_vec();
+        let pin = test_pin(b"the peer's public key");
         controller
             .peers
             .write()
-            .push(enrolled("ab12cd34ef567890", &public_key, "laptop"));
+            .push(enrolled("ab12cd34ef567890", pin, "laptop"));
         let state = ServingState {
             controller: controller.clone(),
             hostname: "workstation".to_owned(),
@@ -5973,7 +5797,9 @@ mod tests {
             let response = forward_peer_api(
                 State(state.clone()),
                 ConnectInfo(ServingConnectionInfo {
-                    peer_key: Some(public_key.clone()),
+                    peer_pin: Some(pin),
+                    peer_identity: None,
+                    enrollment_token: None,
                     arrived_via_wsl: false,
                 }),
                 AxumPath(path.to_owned()),
@@ -6027,9 +5853,9 @@ mod tests {
         let data = tempfile::tempdir().expect("create a data directory");
         let controller =
             ServingController::for_tests(data.path(), IdentityKey::new(data.path()), base_url);
-        let key = b"the peer's public key".to_vec();
+        let pin = test_pin(b"the peer's public key");
         let id = "ab12cd34ef567890";
-        controller.peers.write().push(enrolled(id, &key, "laptop"));
+        controller.peers.write().push(enrolled(id, pin, "laptop"));
         let hold = |capabilities: Vec<PeerCapability>| {
             let edited = controller.update_peer(id, &UpdatePeerRequest::holding(capabilities));
             assert!(edited.is_ok());
@@ -6070,7 +5896,9 @@ mod tests {
                     protocol: PairingProtocol::CURRENT,
                 }),
                 ConnectInfo(ServingConnectionInfo {
-                    peer_key: Some(key.clone()),
+                    peer_pin: Some(pin),
+                    peer_identity: None,
+                    enrollment_token: None,
                     arrived_via_wsl: false,
                 }),
                 AxumPath(path.clone()),
@@ -6133,9 +5961,9 @@ mod tests {
         let data = tempfile::tempdir().expect("create a data directory");
         let controller =
             ServingController::for_tests(data.path(), IdentityKey::new(data.path()), base_url);
-        let key = b"the peer's public key".to_vec();
+        let pin = test_pin(b"the peer's public key");
         let id = "ab12cd34ef567890";
-        controller.peers.write().push(enrolled(id, &key, "laptop"));
+        controller.peers.write().push(enrolled(id, pin, "laptop"));
         let hold = |capabilities: Vec<PeerCapability>| {
             let edited = controller.update_peer(id, &UpdatePeerRequest::holding(capabilities));
             assert!(edited.is_ok());
@@ -6148,7 +5976,9 @@ mod tests {
                     protocol: PairingProtocol::CURRENT,
                 }),
                 ConnectInfo(ServingConnectionInfo {
-                    peer_key: Some(key.clone()),
+                    peer_pin: Some(pin),
+                    peer_identity: None,
+                    enrollment_token: None,
                     arrived_via_wsl: false,
                 }),
                 AxumPath(path.clone()),
@@ -6220,9 +6050,9 @@ mod tests {
             IdentityKey::new(directory.path()),
             "http://127.0.0.1:9",
         );
-        let key = b"the laptop's key".to_vec();
-        let id = fingerprint(&key);
-        controller.peers.write().push(enrolled(&id, &key, "laptop"));
+        let pin = test_pin(b"the laptop's key");
+        let id = pin.to_hex();
+        controller.peers.write().push(enrolled(&id, pin, "laptop"));
         let mut headers = HeaderMap::new();
         headers.insert(
             PAIRING_PROTOCOL_HEADER,
@@ -6235,7 +6065,9 @@ mod tests {
                 protocol: PairingProtocol::CURRENT,
             }),
             ConnectInfo(ServingConnectionInfo {
-                peer_key: Some(key),
+                peer_pin: Some(pin),
+                peer_identity: None,
+                enrollment_token: None,
                 arrived_via_wsl: false,
             }),
             headers,
@@ -6274,11 +6106,11 @@ mod tests {
         let (base_url, mut arrived) = recording_local_api().await;
         let controller =
             ServingController::for_tests(data.path(), IdentityKey::new(data.path()), base_url);
-        let public_key = b"the peer's public key".to_vec();
+        let pin = test_pin(b"the peer's public key");
         controller
             .peers
             .write()
-            .push(enrolled("ab12cd34ef567890", &public_key, "laptop"));
+            .push(enrolled("ab12cd34ef567890", pin, "laptop"));
         let state = ServingState {
             controller,
             hostname: "workstation".to_owned(),
@@ -6296,7 +6128,9 @@ mod tests {
         let response = forward_peer_api(
             State(state),
             ConnectInfo(ServingConnectionInfo {
-                peer_key: Some(public_key),
+                peer_pin: Some(pin),
+                peer_identity: None,
+                enrollment_token: None,
                 arrived_via_wsl: false,
             }),
             AxumPath(path.to_owned()),
@@ -6328,11 +6162,11 @@ mod tests {
         let (base_url, mut arrived) = recording_local_api().await;
         let controller =
             ServingController::for_tests(data.path(), IdentityKey::new(data.path()), base_url);
-        let public_key = b"the peer's public key".to_vec();
+        let pin = test_pin(b"the peer's public key");
         controller
             .peers
             .write()
-            .push(enrolled("ab12cd34ef567890", &public_key, "laptop"));
+            .push(enrolled("ab12cd34ef567890", pin, "laptop"));
         let state = ServingState {
             controller,
             hostname: "workstation".to_owned(),
@@ -6348,7 +6182,9 @@ mod tests {
             forward_peer_api(
                 State(state.clone()),
                 ConnectInfo(ServingConnectionInfo {
-                    peer_key: Some(public_key.clone()),
+                    peer_pin: Some(pin),
+                    peer_identity: None,
+                    enrollment_token: None,
                     arrived_via_wsl: false,
                 }),
                 AxumPath(path.to_owned()),
@@ -6383,23 +6219,25 @@ mod tests {
     #[tokio::test]
     async fn a_refusal_for_a_key_refused_for_good_carries_the_problem_and_no_blast_radius() {
         let data = tempfile::tempdir().unwrap();
-        let hardware = Arc::new(FakeHardwareKeyStore::new(FakeKind::LinuxTpm));
+        let hardware = Arc::new(FakePqBackend::new());
         let identity = || {
             IdentityKey::kept_in(
                 data.path(),
                 IdentityKeeping {
                     store: Arc::new(crate::secret_store::FakeSecretStore::default()),
-                    hardware: hardware.clone(),
+                    backend: hardware.clone(),
                     selection: Selection::chosen(crate::runtime::IdentityStoreChoice::Hardware),
+                    strategy: None,
                     channel: "test".to_owned(),
-                    store_timeout: tokio::time::Duration::from_secs(10),
                 },
             )
         };
-        identity().public_key().await.unwrap();
+        identity().fingerprint_pin().await.unwrap();
+        let pin1 = test_pin(b"peer-1").to_hex();
+        let pin2 = test_pin(b"peer-2").to_hex();
         std::fs::write(
             data.path().join(PEERS_FILE),
-            r#"[{"id":"one","public_key":[1]},{"id":"two","public_key":[2]}]"#,
+            format!(r#"[{{"id":"one","pin":"{pin1}"}},{{"id":"two","pin":"{pin2}"}}]"#),
         )
         .unwrap();
         std::fs::write(
@@ -6442,7 +6280,10 @@ mod tests {
             problem.disposition,
             crate::protocol::IdentityProblemDisposition::ConfirmedPermanentLoss
         );
-        assert_eq!(problem.hardware_backend.as_deref(), Some("TPM 2.0"));
+        assert_eq!(
+            problem.hardware_backend.as_deref(),
+            Some(hardware::platform_hardware())
+        );
         assert!(!problem.remediation.is_empty());
         assert_eq!(
             problem.blast_radius, None,
@@ -6464,17 +6305,19 @@ mod tests {
                 IdentityKey::kept_in(
                     data.path(),
                     IdentityKeeping {
+                        backend: std::sync::Arc::new(SoftwareOnlyIdentityBackend::new(
+                            store.clone(),
+                        )),
                         store: store.clone(),
-                        hardware: std::sync::Arc::new(crate::serving::NoHardwareKeyStore),
                         selection: Selection::chosen(crate::runtime::IdentityStoreChoice::System),
+                        strategy: None,
                         channel: "test".to_owned(),
-                        store_timeout: tokio::time::Duration::from_secs(10),
                     },
                 ),
                 "http://127.0.0.1:9".to_owned(),
             )
         };
-        controller().identity_key().public_key().await.unwrap();
+        controller().identity_key().fingerprint_pin().await.unwrap();
         let settings = ServingSettings {
             enabled: true,
             listener: true,
@@ -6523,25 +6366,23 @@ mod tests {
         serving.shutdown().await;
     }
 
-    /// An Invite as a machine's hostname would come to be written, any of whose
-    /// hostnames a hostile party could have put there.
+    /// An Invite (`shaman-v2-`) carrying a hostname that a hostile party could
+    /// have put there.
     fn invite_from(hostname: &str) -> String {
-        let payload = InvitePayload {
+        let invite = shaman_pairing::invite_v2::InviteV2 {
             ways: vec![Way::Relay("https://relay.example.com".to_owned())],
-            server_key: URL_SAFE_NO_PAD.encode(b"a key"),
-            token: URL_SAFE_NO_PAD.encode([7_u8; 32]),
+            serving_pin: test_pin(b"a key"),
+            token: InviteToken::from_bytes([7_u8; 32]),
             hostname: hostname.to_owned(),
         };
-        format!(
-            "{INVITE_OPENING}1-{}",
-            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap())
-        )
+        shaman_pairing::invite_v2::encode_invite_v2(&invite)
+            .expect("encode v2 invite")
+            .0
     }
 
-    /// A pasted Invite and one delivered by a code are shown alike, believing the
-    /// hostname no more for either. Nothing that was previewed before is refused
-    /// now, what could only mislead a reader is taken out of what is shown, and
-    /// what is left can name a Remote, as the preview's name offers to.
+    /// A pasted Invite does not trust the hostname string it carries: what
+    /// could only mislead a reader is stripped from what is shown, and what
+    /// is left is always a valid Remote name.
     #[tokio::test]
     async fn an_invites_hostname_is_shown_safely_however_it_came_and_refuses_nothing_more() {
         let data = tempfile::tempdir().unwrap();
@@ -6566,9 +6407,6 @@ mod tests {
             assert_eq!(pasted.hostname, shown_as);
             validate_remote_name(&pasted.hostname)
                 .unwrap_or_else(|failure| panic!("{hostname:?}: {}", failure.message));
-            let delivered = delivered(&invite, b"a key", false)
-                .unwrap_or_else(|failure| panic!("{hostname:?}: {}", failure.message));
-            assert_eq!(delivered.preview, pasted, "one path");
         }
 
         // Nothing of it can be shown, so it goes by its fingerprint.
@@ -6582,9 +6420,20 @@ mod tests {
         );
         assert!(validate_remote_name(&unseen.hostname).is_ok());
 
-        // What the Invite's own form refuses, it still refuses.
-        assert!(serving.preview_invite(&invite_from("a\nb")).is_err());
-        assert!(serving.preview_invite(&invite_from(" outer ")).is_err());
+        // Hostnames containing control characters or outer whitespace are
+        // refused by v2 invite encoding/parsing.
+        for rejected in ["a\nb", " outer "] {
+            let bad = shaman_pairing::invite_v2::InviteV2 {
+                ways: vec![Way::Relay("https://relay.example.com".to_owned())],
+                serving_pin: test_pin(b"a key"),
+                token: InviteToken::from_bytes([7_u8; 32]),
+                hostname: rejected.to_owned(),
+            };
+            assert!(
+                shaman_pairing::invite_v2::encode_invite_v2(&bad).is_err(),
+                "{rejected:?} must be refused"
+            );
+        }
     }
 
     /// Redeeming an Invite while the platform credential store this
@@ -6624,17 +6473,24 @@ mod tests {
                 IdentityKey::kept_in(
                     redeeming_data.path(),
                     IdentityKeeping {
+                        backend: std::sync::Arc::new(SoftwareOnlyIdentityBackend::new(
+                            store.clone(),
+                        )),
                         store: store.clone(),
-                        hardware: std::sync::Arc::new(crate::serving::NoHardwareKeyStore),
                         selection: Selection::chosen(crate::runtime::IdentityStoreChoice::System),
+                        strategy: None,
                         channel: "test".to_owned(),
-                        store_timeout: tokio::time::Duration::from_secs(10),
                     },
                 ),
                 "http://127.0.0.1:9".to_owned(),
             )
         };
-        let own = fingerprint(&redeeming().identity_key().public_key().await.unwrap());
+        let own = redeeming()
+            .identity_key()
+            .fingerprint_pin()
+            .await
+            .unwrap()
+            .to_hex();
 
         store.set_available(false);
         let redeeming = redeeming();
@@ -6680,7 +6536,7 @@ mod tests {
         assert_eq!(
             peers
                 .iter()
-                .map(|peer| fingerprint(&peer.public_key))
+                .map(|peer| peer.pin.to_hex())
                 .collect::<Vec<_>>(),
             [own],
             "the Serving Server pins the key the redeeming one kept all along"
@@ -6692,28 +6548,38 @@ mod tests {
 
     /// A Pairing is made, and then asked over, by two Servers neither of
     /// which holds its identity key's bytes: each signs by calling back to
-    /// a thread that holds its key, as a phone's core calls its app. The
-    /// redeeming one proves its key in the enrollment certificate and then
-    /// in its identity certificate, and the Serving one proves its own to
-    /// each.
+    /// a closure that holds its key, as a phone's core calls its app. Both
+    /// prove their identities across the PQ mTLS 1.3 handshakes.
     #[tokio::test]
     async fn a_pairing_is_made_and_asked_over_by_servers_that_sign_through_callbacks() {
-        use crate::signer::{IdentitySigner, testing::CallbackSigner};
+        use shaman_identity::{CallbackSigner, IdentitySigner, Signer as _, SoftwareMlDsa87Signer};
+        use std::sync::atomic::AtomicUsize;
+
+        let make_callback = || {
+            let (inner, _seed) = SoftwareMlDsa87Signer::generate().unwrap();
+            let identity = inner.identity().clone();
+            let count = Arc::new(AtomicUsize::new(0));
+            let count_for_cb = Arc::clone(&count);
+            let signer = IdentitySigner::new(CallbackSigner::new(identity, move |message| {
+                count_for_cb.fetch_add(1, Ordering::AcqRel);
+                inner.sign_pure(message).map(|sig| sig.to_vec())
+            }));
+            (signer, count)
+        };
 
         let (serving_data, redeeming_data) =
             (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let controller = |data: &Path, signer: CallbackSigner| {
+        let controller = |data: &Path, signer: IdentitySigner| {
             ServingController::for_tests(
                 data,
-                IdentityKey::given(data, IdentitySigner::new(signer).unwrap()).unwrap(),
+                IdentityKey::given(data, signer).unwrap(),
                 "http://127.0.0.1:9".to_owned(),
             )
         };
-        let (serving_signs, redeeming_signs) =
-            (CallbackSigner::elsewhere(), CallbackSigner::elsewhere());
-        let (serving_signed, redeeming_signed) = (serving_signs.signed(), redeeming_signs.signed());
-        let serving = controller(serving_data.path(), serving_signs);
-        let redeeming = controller(redeeming_data.path(), redeeming_signs);
+        let (serving_signer, serving_signed) = make_callback();
+        let (redeeming_signer, redeeming_signed) = make_callback();
+        let serving = controller(serving_data.path(), serving_signer);
+        let redeeming = controller(redeeming_data.path(), redeeming_signer);
         serving
             .adopt(ServingSettings {
                 enabled: true,
@@ -6757,21 +6623,20 @@ mod tests {
             remote.fingerprint,
             serving.redeemer().own_fingerprint().unwrap()
         );
-        let own = redeeming.identity_key().public_key().await.unwrap();
+        let own = redeeming.identity_key().fingerprint_pin().await.unwrap();
         assert_eq!(
             serving
                 .peers
                 .read()
                 .iter()
-                .map(|peer| peer.public_key.clone())
+                .map(|peer| peer.pin)
                 .collect::<Vec<_>>(),
             [own],
             "the Serving Server pins the key the callback signs with"
         );
         assert!(
-            redeeming_signed.load(Ordering::Acquire) >= redeeming_before + 3,
-            "the redeeming Server signs its enrollment certificate and both handshakes through \
-             its callback"
+            redeeming_signed.load(Ordering::Acquire) >= redeeming_before + 2,
+            "the redeeming Server signs both handshakes through its callback"
         );
         assert!(
             serving_signed.load(Ordering::Acquire) >= serving_before + 2,

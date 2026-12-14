@@ -18,8 +18,6 @@
 //!   drafts, and the device name until explicit recovery prepares and verifies a
 //!   replacement successfully, then keeps the device name and clears remotes,
 //!   relay logins, and drafts before committing the new record.
-//!
-//! Staged behind internal interfaces until cutover (#1146).
 
 use std::{
     fmt, fs, io,
@@ -35,9 +33,13 @@ use shaman_identity::{
     SelfCheckError, SignContext, SignError as IdentitySignError, SignMetricsSnapshot, Signer,
     SigningSchedulerConfig, current_sign_context, generate_ml_dsa_seed,
 };
-use shaman_pairing::relay::RELAYS_FILE;
+use shaman_pairing::{Identity, IdentityMaterial, PairingFailure, relay::RELAYS_FILE};
+use shaman_protocol::SessionErrorCode;
 
-use crate::device::{DeviceRecord, RECORD_FILE, Records};
+use crate::{
+    device::{DeviceRecord, RECORD_FILE, Records},
+    pq_migration::LegacyPhoneKeyDeleter,
+};
 
 /// Persisted post-quantum phone identity record in the core's directory.
 pub const PHONE_IDENTITY_FILE: &str = "phone-identity.json";
@@ -503,10 +505,154 @@ impl LoadedPhoneIdentity {
         })
     }
 
-    /// Internal accessor for Rust callers (`shaman-thin-client` cutover #1146).
-    #[allow(dead_code)]
+    /// Internal accessor for Rust callers in `shaman-thin-client`.
     pub(crate) fn signer(&self) -> &IdentitySigner {
         &self.signer
+    }
+}
+
+/// Best-effort deleter for the pre-cutover legacy Keychain item, backed by the
+/// same [`PhoneBlobStore`] without ever opening or signing with the legacy key.
+pub(crate) struct BlobStoreLegacyDeleter(pub(crate) Arc<dyn PhoneBlobStore>);
+
+impl LegacyPhoneKeyDeleter for BlobStoreLegacyDeleter {
+    fn delete_legacy_key(&self, account: Option<&str>) -> Result<(), String> {
+        let Some(account) = account.filter(|value| !value.is_empty()) else {
+            return Ok(());
+        };
+        self.0
+            .delete_blob(account.to_owned())
+            .map_err(|err| err.to_string())
+    }
+}
+
+type LoadedCallback = Arc<dyn Fn() + Send + Sync>;
+
+/// Deferred phone identity provider for [`shaman_pairing::Redeemer`] and
+/// [`crate::relays::Relays`].
+///
+/// Defers Secure Enclave key creation to first use (pairing, relay login, or
+/// remote redial) while caching the verified handle once opened or created.
+pub(crate) struct LazyPhoneIdentity {
+    custody: Arc<PhoneIdentityCustody>,
+    loaded: Arc<Mutex<Option<Arc<LoadedPhoneIdentity>>>>,
+    on_loaded: Arc<Mutex<Option<LoadedCallback>>>,
+}
+
+impl LazyPhoneIdentity {
+    pub(crate) fn new(
+        custody: Arc<PhoneIdentityCustody>,
+        initial: Option<Arc<LoadedPhoneIdentity>>,
+    ) -> Self {
+        Self {
+            custody,
+            loaded: Arc::new(Mutex::new(initial)),
+            on_loaded: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub(crate) fn set_on_loaded(&self, callback: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .on_loaded
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(callback);
+    }
+
+    pub(crate) fn custody(&self) -> &Arc<PhoneIdentityCustody> {
+        &self.custody
+    }
+
+    pub(crate) fn ensure_loaded(&self) -> Result<Arc<LoadedPhoneIdentity>, PhoneCustodyError> {
+        if let Some(existing) = self
+            .loaded
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .as_ref()
+            .filter(|loaded| !loaded.is_invalidated())
+            .cloned()
+        {
+            return Ok(existing);
+        }
+        let loaded = self.custody.load_or_create()?;
+        *self
+            .loaded
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(loaded.clone());
+        self.notify_loaded();
+        Ok(loaded)
+    }
+
+    fn notify_loaded(&self) {
+        let callback = self
+            .on_loaded
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        if let Some(callback) = callback {
+            callback();
+        }
+    }
+}
+
+impl Identity for LazyPhoneIdentity {
+    fn material(
+        &self,
+    ) -> futures_util::future::BoxFuture<'_, Result<IdentityMaterial, PairingFailure>> {
+        if let Some(existing) = self
+            .loaded
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .as_ref()
+            .filter(|loaded| !loaded.is_invalidated())
+            .cloned()
+        {
+            let material = IdentityMaterial::new(existing.signer().clone());
+            return Box::pin(async move { Ok(material) });
+        }
+        let custody = self.custody.clone();
+        let loaded_slot = self.loaded.clone();
+        let on_loaded = self.on_loaded.clone();
+        Box::pin(async move {
+            let loaded = tokio::task::spawn_blocking(move || custody.load_or_create())
+                .await
+                .map_err(|err| {
+                    PairingFailure::new(
+                        SessionErrorCode::IdentityKeyUnavailable,
+                        format!("Phone identity task failed: {err}"),
+                    )
+                })?
+                .map_err(|err| {
+                    PairingFailure::new(SessionErrorCode::IdentityKeyUnavailable, err.to_string())
+                })?;
+            let material = IdentityMaterial::new(loaded.signer().clone());
+            *loaded_slot
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()) = Some(loaded);
+            if let Some(callback) = on_loaded
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone()
+            {
+                callback();
+            }
+            Ok(material)
+        })
+    }
+
+    fn fingerprint(&self) -> anyhow::Result<Option<String>> {
+        if let Some(existing) = self
+            .loaded
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .as_ref()
+        {
+            return Ok(Some(existing.fingerprint()));
+        }
+        match self.custody.read_record() {
+            Ok(Some((record, _))) => Ok(Some(record.fingerprint)),
+            Ok(None) => Ok(None),
+            Err(err) => Err(anyhow::anyhow!("{err}")),
+        }
     }
 }
 
@@ -1302,6 +1448,177 @@ fn error_from_self_check(err: SelfCheckError) -> PhoneCustodyError {
                 "This phone's identity key failed its local signature check: {verify_err}"
             ),
         },
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_enclave {
+    use std::{
+        collections::HashMap,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    use shaman_identity::{
+        ML_DSA_SEED_LEN, SoftwareMlDsa65Signer, SoftwareMlDsa87Signer, generate_ml_dsa_seed,
+    };
+
+    use super::*;
+
+    /// In-memory Keychain blob store for unit tests.
+    #[derive(Default)]
+    pub(crate) struct MemoryPhoneBlobStore {
+        items: Mutex<HashMap<String, Vec<u8>>>,
+        pub(crate) deleted_accounts: Mutex<Vec<String>>,
+    }
+
+    impl MemoryPhoneBlobStore {
+        pub(crate) fn insert_raw(&self, account: &str, bytes: Vec<u8>) {
+            self.items.lock().unwrap().insert(account.to_owned(), bytes);
+        }
+
+        pub(crate) fn contains(&self, account: &str) -> bool {
+            self.items.lock().unwrap().contains_key(account)
+        }
+    }
+
+    impl PhoneBlobStore for MemoryPhoneBlobStore {
+        fn read_blob(&self, item_account: String) -> Result<Option<Vec<u8>>, PhoneStoreError> {
+            Ok(self.items.lock().unwrap().get(&item_account).cloned())
+        }
+
+        fn write_blob(
+            &self,
+            item_account: String,
+            envelope_bytes: Vec<u8>,
+        ) -> Result<(), PhoneStoreError> {
+            self.items
+                .lock()
+                .unwrap()
+                .insert(item_account, envelope_bytes);
+            Ok(())
+        }
+
+        fn delete_blob(&self, item_account: String) -> Result<(), PhoneStoreError> {
+            self.deleted_accounts
+                .lock()
+                .unwrap()
+                .push(item_account.clone());
+            self.items.lock().unwrap().remove(&item_account);
+            Ok(())
+        }
+    }
+
+    enum SoftwareKeyMaterial {
+        MlDsa87(Box<SoftwareMlDsa87Signer>),
+        MlDsa65(Box<SoftwareMlDsa65Signer>),
+    }
+
+    struct SoftwareEnclaveKey {
+        material: SoftwareKeyMaterial,
+        sign_calls: Arc<AtomicUsize>,
+        refuse_sign: Arc<Mutex<Option<PhoneEnclaveError>>>,
+    }
+
+    impl PhoneEnclaveKey for SoftwareEnclaveKey {
+        fn raw_public_key(&self) -> Vec<u8> {
+            match &self.material {
+                SoftwareKeyMaterial::MlDsa87(signer) => signer.public_key_bytes().to_vec(),
+                SoftwareKeyMaterial::MlDsa65(signer) => signer.public_key_bytes().to_vec(),
+            }
+        }
+
+        fn sign(&self, message: Vec<u8>) -> Result<Vec<u8>, PhoneEnclaveError> {
+            self.sign_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(err) = self.refuse_sign.lock().unwrap().clone() {
+                return Err(err);
+            }
+            let result = match &self.material {
+                SoftwareKeyMaterial::MlDsa87(signer) => {
+                    signer.sign_pure(&message).map(|sig| sig.to_vec())
+                }
+                SoftwareKeyMaterial::MlDsa65(signer) => {
+                    signer.sign_pure(&message).map(|sig| sig.to_vec())
+                }
+            };
+            result.map_err(|err| PhoneEnclaveError::Other {
+                message: err.to_string(),
+            })
+        }
+    }
+
+    /// Cross-platform software Secure Enclave test double.
+    #[derive(Default)]
+    pub(crate) struct SoftwarePhoneEnclave {
+        pub(crate) create_calls: AtomicUsize,
+        pub(crate) open_calls: AtomicUsize,
+        pub(crate) sign_calls: Arc<AtomicUsize>,
+        pub(crate) fail_open: Mutex<Option<PhoneEnclaveError>>,
+        pub(crate) fail_sign: Arc<Mutex<Option<PhoneEnclaveError>>>,
+    }
+
+    impl PhoneEnclaveBridge for SoftwarePhoneEnclave {
+        fn is_available(&self) -> bool {
+            true
+        }
+
+        fn supports_algorithm(&self, _algorithm: PhoneKeyAlgorithm) -> bool {
+            true
+        }
+
+        fn create_key(
+            &self,
+            algorithm: PhoneKeyAlgorithm,
+        ) -> Result<PhoneCreatedKey, PhoneEnclaveError> {
+            self.create_calls.fetch_add(1, Ordering::SeqCst);
+            let seed = generate_ml_dsa_seed().map_err(|err| PhoneEnclaveError::Other {
+                message: err.to_string(),
+            })?;
+            let raw_public_key = match algorithm {
+                PhoneKeyAlgorithm::MlDsa87 => SoftwareMlDsa87Signer::from_seed(&seed)
+                    .public_key_bytes()
+                    .to_vec(),
+                PhoneKeyAlgorithm::MlDsa65 => SoftwareMlDsa65Signer::from_seed(&seed)
+                    .public_key_bytes()
+                    .to_vec(),
+            };
+            Ok(PhoneCreatedKey {
+                raw_blob: seed.to_vec(),
+                raw_public_key,
+            })
+        }
+
+        fn open_key(
+            &self,
+            algorithm: PhoneKeyAlgorithm,
+            raw_blob: Vec<u8>,
+        ) -> Result<Arc<dyn PhoneEnclaveKey>, PhoneEnclaveError> {
+            self.open_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(err) = self.fail_open.lock().unwrap().clone() {
+                return Err(err);
+            }
+            let seed: [u8; ML_DSA_SEED_LEN] =
+                raw_blob
+                    .try_into()
+                    .map_err(|_| PhoneEnclaveError::PermanentChipRefusal {
+                        message: "corrupted Secure Enclave key blob".to_owned(),
+                    })?;
+            let material = match algorithm {
+                PhoneKeyAlgorithm::MlDsa87 => {
+                    SoftwareKeyMaterial::MlDsa87(Box::new(SoftwareMlDsa87Signer::from_seed(&seed)))
+                }
+                PhoneKeyAlgorithm::MlDsa65 => {
+                    SoftwareKeyMaterial::MlDsa65(Box::new(SoftwareMlDsa65Signer::from_seed(&seed)))
+                }
+            };
+            Ok(Arc::new(SoftwareEnclaveKey {
+                material,
+                sign_calls: self.sign_calls.clone(),
+                refuse_sign: self.fail_sign.clone(),
+            }))
+        }
     }
 }
 

@@ -8,7 +8,6 @@
 
 use std::{path::Path, sync::Arc, time::Duration};
 
-use rcgen::PublicKeyData as _;
 use shaman::protocol::{
     Activity, AdmitPromptRequest, AgentId, AgentIdentity, AgentSelection, Approval, ApprovalId,
     ApprovalSubject, CreateSessionRequest, Decision, ExecutionDirectory, InitialPrompt,
@@ -23,11 +22,11 @@ use shaman_client::{
     PairingTransport, SessionCatalogEvent, SessionCatalogSubscription, SessionCommandTimings,
     SessionCommands, SessionEvent, SessionSubscription, Transport as _,
 };
+use shaman_identity::IdentitySigner;
 use shaman_pairing::{
     GivenIdentity, Identity, IdentityMaterial, Keepalive, PairingProtocol, Redeemer,
     RedeemerTimings,
     relay::{LoginStanding, RelayClient, RelayClientTimings, Unattached},
-    signer::{IdentitySigner, SoftwareSigner},
 };
 use tokio::time::timeout;
 
@@ -72,7 +71,7 @@ fn client_timings() -> RedeemerTimings {
 struct NoServer {
     directory: tempfile::TempDir,
     /// The identity key, as a test speaks to a Relay with it.
-    key: rcgen::KeyPair,
+    key: IdentitySigner,
     redeemer: Redeemer,
     relays: RelayClient<Unattached>,
 }
@@ -95,12 +94,9 @@ impl NoServer {
 
     fn built(protocol: PairingProtocol, plain: bool) -> Self {
         let directory = tempfile::tempdir().expect("create the Client's directory");
-        let key = rcgen::KeyPair::generate().expect("make the identity key");
-        let signer = SoftwareSigner::from_pkcs8(&key.serialize_der()).expect("take up the key");
-        let identity: Arc<dyn Identity> = Arc::new(GivenIdentity(
-            IdentityMaterial::minted(IdentitySigner::new(signer).expect("sign with the key"))
-                .expect("mint the key's certificate"),
-        ));
+        let key = crate::support::serving_connection::fresh_identity();
+        let identity: Arc<dyn Identity> =
+            Arc::new(GivenIdentity(IdentityMaterial::new(key.clone())));
         let relays = RelayClient::new(
             directory.path(),
             identity.clone(),
@@ -177,7 +173,7 @@ impl NoServer {
 
     /// The fingerprint the Serving Server lists this Client's Peer record by.
     fn fingerprint(&self) -> String {
-        shaman_relay_protocol::fingerprint(&self.key.subject_public_key_info())
+        self.key.fingerprint().to_hex()
     }
 
     async fn shutdown(self) {
@@ -492,10 +488,7 @@ async fn a_client_with_no_server_redeems_reads_and_acts_on_a_remote_through_a_re
     // at the Relay.
     relay
         .voice()
-        .joined(
-            &client.key,
-            &workstation.identity().subject_public_key_info(),
-        )
+        .joined(&client.key, workstation.identity().fingerprint())
         .await;
     let invite = workstation.invite(vec![Way::Relay(relay.address())]).await;
 
@@ -939,7 +932,13 @@ async fn a_cut_way_reads_unreachable_until_it_answers_and_try_now_skips_the_back
     let SessionCatalogEvent::Recovering(recovering) = next_catalog_event(&mut catalog).await else {
         panic!("the catalog reads the Remote as out of reach");
     };
-    assert_eq!(recovering.retry_in, HOUR);
+    assert!(
+        recovering.retry_in >= HOUR / 2 && recovering.retry_in <= HOUR,
+        "expected equal-jittered backoff in [{:?}, {:?}], got {:?}",
+        HOUR / 2,
+        HOUR,
+        recovering.retry_in
+    );
     let refused = commands
         .list_sessions(None)
         .await

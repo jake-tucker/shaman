@@ -68,8 +68,6 @@ pub enum IdentityUse {
     Serve,
     /// `/serve` issuing an Invite of the ways chosen.
     IssueInvite,
-    /// `/pair` fetching an Invite by the short code typed.
-    FetchShortInvite,
     /// `/pair` or `/connect` redeeming an Invite.
     Redeem,
     /// `/relay` logging in at the Relay at this address.

@@ -26,11 +26,11 @@ use std::{
 };
 
 use anyhow::Context as _;
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
 use http::{Request, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
 use serde::{Deserialize, Serialize};
+use shaman_identity::{CanonicalIdentity, Fingerprint, IdentityAlgorithm, IdentityStrategy};
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -46,36 +46,54 @@ use super::{
         dial_enrollment, first_answer,
     },
     compression::{self, Gunzipped},
-    fingerprint, internal_pairing_failure, machine_hostname, parse_invite, passed_on,
-    platform_wsl_transport, read_records, remove_hop_by_hop_headers, small_answer, stated_version,
-    undelivered_or_lost, validate_remote_name, write_private_json,
+    internal_pairing_failure, machine_hostname, parse_invite, passed_on, platform_wsl_transport,
+    read_records, remove_hop_by_hop_headers, small_answer, stated_version, undelivered_or_lost,
+    validate_remote_name, write_private_json,
 };
 use crate::protocol::{
-    AUTHOR_HEADER, Author, MAX_TOLD_RELAY_LEN, MAX_TOLD_RELAYS, PeerCapability, PeerGrant,
-    RedeemInviteRequest, Remote, RemoteHealth, RemoteRemoval, RemoteStatus, SessionError,
-    SessionErrorCode, SessionTimestamp, Way,
+    AUTHOR_HEADER, Author, IdentityAlgorithmTag, IdentityStrategyTag, MAX_TOLD_RELAY_LEN,
+    MAX_TOLD_RELAYS, PeerCapability, PeerGrant, RedeemInviteRequest, Remote, RemoteHealth,
+    RemoteRemoval, RemoteStatus, SavedIdentityDetails, SessionError, SessionErrorCode,
+    SessionTimestamp, Way,
 };
 
 /// The file under its directory a redeemer keeps its Remotes' records in.
 pub const REMOTES_FILE: &str = "remotes.json";
 
+/// Converts a verified post-quantum [`CanonicalIdentity`] into saved offline
+/// display details (ADR-0115).
+fn saved_identity_details(identity: &CanonicalIdentity) -> SavedIdentityDetails {
+    SavedIdentityDetails {
+        strategy: match identity.strategy() {
+            IdentityStrategy::Hardware => IdentityStrategyTag::Hardware,
+            IdentityStrategy::Hybrid => IdentityStrategyTag::Hybrid,
+            IdentityStrategy::Software => IdentityStrategyTag::Software,
+        },
+        algorithm: match identity.algorithm() {
+            IdentityAlgorithm::MlDsa87 => IdentityAlgorithmTag::MlDsa87,
+            IdentityAlgorithm::MlDsa65 => IdentityAlgorithmTag::MlDsa65,
+            IdentityAlgorithm::MlDsa65EcdsaP256Sha512 => {
+                IdentityAlgorithmTag::MlDsa65EcdsaP256Sha512
+            }
+        },
+        unknown_attempt: false,
+    }
+}
+
 /// A Remote this Server is removing, from asking it to withdraw until its
 /// record has gone, however that ends.
 struct Withdrawing<'a> {
-    withdrawing: &'a StdMutex<HashSet<Vec<u8>>>,
-    key: Vec<u8>,
+    withdrawing: &'a StdMutex<HashSet<Fingerprint>>,
+    pin: Fingerprint,
 }
 
 impl<'a> Withdrawing<'a> {
-    fn begin(withdrawing: &'a StdMutex<HashSet<Vec<u8>>>, key: &[u8]) -> Self {
+    fn begin(withdrawing: &'a StdMutex<HashSet<Fingerprint>>, pin: Fingerprint) -> Self {
         withdrawing
             .lock()
             .expect("withdrawing Remote lock is not poisoned")
-            .insert(key.to_vec());
-        Self {
-            withdrawing,
-            key: key.to_vec(),
-        }
+            .insert(pin);
+        Self { withdrawing, pin }
     }
 }
 
@@ -84,7 +102,7 @@ impl Drop for Withdrawing<'_> {
         self.withdrawing
             .lock()
             .expect("withdrawing Remote lock is not poisoned")
-            .remove(&self.key);
+            .remove(&self.pin);
     }
 }
 
@@ -161,13 +179,13 @@ pub enum WayStanding {
 /// none. A thin Client offers nothing, so no redemption it makes asks to: it
 /// attaches hooks only to hear that a Remote refused its key.
 pub trait RedeemerHooks: Send + Sync {
-    /// The offer to make the Serving Server whose key is `server_key`, asked
+    /// The offer to make the Serving Server whose full pin is `server_pin`, asked
     /// as a redemption that asks to make one begins, before anything is
     /// dialled; refused where none can be made.
     fn offer(
         &self,
         redeemer: &Redeemer,
-        server_key: &[u8],
+        server_pin: Fingerprint,
         ways: &[Way],
     ) -> std::result::Result<StoredMadeOffer, PairingFailure>;
 
@@ -185,13 +203,13 @@ pub trait RedeemerHooks: Send + Sync {
         offer: Option<ToldOffer>,
     );
 
-    /// The Remote whose key is `key` refused this Server's key, proving its
-    /// own: it ended the Pairing from its side.
-    fn refused(&self, redeemer: &Redeemer, key: &[u8]);
+    /// The Remote whose full pin is `pin` refused this Server's identity, proving
+    /// its own: it ended the Pairing from its side.
+    fn refused(&self, redeemer: &Redeemer, pin: Fingerprint);
 
-    /// The Remote whose key is `key` dropped this Server's Peer record as its
+    /// The Remote whose full pin is `pin` dropped this Server's Peer record as its
     /// user removed it here.
-    fn withdrawn(&self, redeemer: &Redeemer, key: &[u8]);
+    fn withdrawn(&self, redeemer: &Redeemer, pin: Fingerprint);
 
     /// The record `remote` is gone, and its Pairing with it.
     fn forgotten(&self, redeemer: &Redeemer, remote: &StoredRemote);
@@ -211,9 +229,11 @@ pub struct ConnectionsChecked {
     pub abandoned: usize,
 }
 
-/// The pinned-key TLS kept for one Remote, and the Pairing it was made for.
+/// The pinned-key PQ mTLS 1.3 config kept for one Remote, and the Pairing and
+/// local identity fingerprint it was made for.
 struct KeptTls {
-    public_key: Vec<u8>,
+    server_pin: Fingerprint,
+    identity_pin: Fingerprint,
     generation: u64,
     tls: PinnedTls,
 }
@@ -273,7 +293,7 @@ pub struct Redeemer {
     /// The keys of the Remotes this Server is removing: asked to withdraw,
     /// their records yet to go. What such a Remote refuses meanwhile is its
     /// having done as asked, and never its removing this Server.
-    withdrawing: Arc<StdMutex<HashSet<Vec<u8>>>>,
+    withdrawing: Arc<StdMutex<HashSet<Fingerprint>>>,
     /// What awaits each Remote's answer, by the Remote's name, for as long as
     /// anything does.
     awaiting: Arc<StdMutex<HashMap<String, Weak<Awaiting>>>>,
@@ -421,7 +441,7 @@ impl Redeemer {
         if self.is_withdrawing(remote) {
             return;
         }
-        self.hooked(|hooks| hooks.refused(self, &remote.public_key));
+        self.hooked(|hooks| hooks.refused(self, remote.server_pin));
     }
 
     /// Whether this Server is removing `remote`, having asked it to withdraw,
@@ -432,7 +452,7 @@ impl Redeemer {
             .withdrawing
             .lock()
             .expect("withdrawing Remote lock is not poisoned")
-            .contains(&remote.public_key);
+            .contains(&remote.server_pin);
         removing
             || !self
                 .remotes
@@ -482,31 +502,31 @@ impl Redeemer {
         redemption: Redemption,
     ) -> std::result::Result<Remote, PairingFailure> {
         let ways = ordered_ways(&invite.ways, &request.ways)?;
-        let replaced = redemption.replacing.then_some(invite.server_key.as_slice());
+        let replaced = redemption.replacing.then_some(invite.server_pin);
         if let Some(name) = request.name.as_deref() {
             validate_remote_name(name)?;
             self.ensure_remote_name_free(name, replaced)?;
         }
         let offer = request
             .pair_back
-            .then(|| self.new_offer(&invite.server_key, &ways))
+            .then(|| self.new_offer(invite.server_pin, &ways))
             .transpose()?;
         // Taken before the key is, so a key given up from here on ends this
         // redemption rather than leaving a record made under it.
         let epoch = self.identity_epoch.load(Ordering::Acquire);
         let identity = self.identity.material().await?;
         let prepare = EnrollmentRequest {
-            token: URL_SAFE_NO_PAD.encode(invite.token),
             protocol_version: self.protocol.version,
             phase: EnrollmentPhase::Prepare,
             hostname: None,
             offer: None,
         };
-        let enrolled = dial_enrollment(
+        let (enrolled, prepared_identity) = dial_enrollment(
             &ways,
-            &invite.server_key,
+            invite.server_pin,
+            &invite.token,
             &identity,
-            self.way_dialer(&invite.server_key),
+            self.way_dialer(invite.server_pin),
             self.protocol,
             &prepare,
         )
@@ -520,13 +540,13 @@ impl Redeemer {
         self.ensure_remote_name_free(&name, replaced)?;
         let mut remote = Remote {
             name: name.clone(),
-            fingerprint: fingerprint(&invite.server_key),
+            fingerprint: invite.server_pin.to_hex(),
             ways,
             status: RemoteStatus::Available,
             icon: None,
             capabilities: None,
             posture_ceiling: None,
-            identity: None,
+            identity: prepared_identity.as_ref().map(saved_identity_details),
         };
         remote.hear_grant(grant);
         // Stored ahead of the commit that makes it, so a crash can leave this
@@ -535,21 +555,20 @@ impl Redeemer {
         // replaces stands until then, so a holder that drops what is
         // uncommitted as it opens is left as it was before.
         let offer_id = offer.as_ref().map(|offer| offer.id);
-        let generation =
-            self.persist_remote(&remote, &invite.server_key, offer, replaced, epoch)?;
+        let generation = self.persist_remote(&remote, invite.server_pin, offer, replaced, epoch)?;
 
         let commit = EnrollmentRequest {
-            token: URL_SAFE_NO_PAD.encode(invite.token),
             protocol_version: self.protocol.version,
             phase: EnrollmentPhase::Commit,
             hostname: Some(redemption.peer_name.unwrap_or_else(machine_hostname)),
             offer: offer_id,
         };
-        let enrolled = match dial_enrollment(
+        let (enrolled, committed_identity) = match dial_enrollment(
             &remote.ways,
-            &invite.server_key,
+            invite.server_pin,
+            &invite.token,
             &identity,
-            self.way_dialer(&invite.server_key),
+            self.way_dialer(invite.server_pin),
             self.protocol,
             &commit,
         )
@@ -563,11 +582,16 @@ impl Redeemer {
         };
         let grant = enrolled.grant.grant_spoken_at(enrolled.protocol_version);
         remote.hear_grant(grant.clone());
+        let saved_identity = committed_identity
+            .as_ref()
+            .or(prepared_identity.as_ref())
+            .map(saved_identity_details);
+        remote.identity = saved_identity;
         // The Pairing is made: whatever its records say from here on, it
         // stands, and is answered as made — unless the key it was made under
         // was given up meanwhile, which took its record with it.
-        let replaced = self.committed(generation, replaced, epoch, grant)?;
-        self.keep_only_offer(&invite.server_key, offer_id);
+        let replaced = self.committed(generation, replaced, epoch, grant, saved_identity)?;
+        self.keep_only_offer(invite.server_pin, offer_id);
         for replaced in &replaced {
             self.forget_client(&replaced.remote.name);
             self.hooked(|hooks| hooks.forgotten(self, replaced));
@@ -851,11 +875,11 @@ impl Redeemer {
     /// here and the first time it is awaited.
     fn pairing_ended(&self, remote: &StoredRemote) -> PairingEnded {
         let redeemer = self.clone();
-        let key = remote.public_key.clone();
+        let pin = remote.server_pin;
         let generation = remote.generation;
         let mut changes = self.pairing_changes();
         Box::pin(async move {
-            while redeemer.pairing_stands(&key, generation) {
+            while redeemer.pairing_stands(pin, generation) {
                 if changes.changed().await.is_err() {
                     std::future::pending::<()>().await;
                 }
@@ -863,14 +887,14 @@ impl Redeemer {
         })
     }
 
-    /// Whether the Pairing of the key `key` made as `generation` still
+    /// Whether the Pairing of `pin` made as `generation` still
     /// stands, under whatever name.
-    fn pairing_stands(&self, key: &[u8], generation: u64) -> bool {
+    fn pairing_stands(&self, pin: Fingerprint, generation: u64) -> bool {
         self.remotes
             .read()
             .expect("Remote record lock is not poisoned")
             .iter()
-            .any(|stored| stored.public_key == key && stored.generation == generation)
+            .any(|stored| stored.server_pin == pin && stored.generation == generation)
     }
 
     /// Ends a Pairing from the redeeming side. The Remote is asked to drop its
@@ -883,11 +907,11 @@ impl Redeemer {
         name: &str,
     ) -> std::result::Result<RemoteRemoval, PairingFailure> {
         let remote = self.stored_remote(name)?;
-        let _withdrawing = Withdrawing::begin(&self.withdrawing, &remote.public_key);
+        let _withdrawing = Withdrawing::begin(&self.withdrawing, remote.server_pin);
         let acknowledged = self.ask_remote_to_withdraw(&remote).await;
         self.delete_remote(name)?;
         if acknowledged {
-            self.hooked(|hooks| hooks.withdrawn(self, &remote.public_key));
+            self.hooked(|hooks| hooks.withdrawn(self, remote.server_pin));
         }
         Ok(RemoteRemoval {
             name: name.to_owned(),
@@ -1195,14 +1219,14 @@ impl Redeemer {
             .context("this Server has yet to make its identity key")
     }
 
-    /// What dials the ways of the Serving Server whose identity key is
-    /// `server_key`.
-    fn way_dialer(&self, server_key: &[u8]) -> WayDialer {
+    /// What dials the ways of the Serving Server whose full 32-byte identity pin
+    /// is `server_pin`.
+    fn way_dialer(&self, server_pin: Fingerprint) -> WayDialer {
         WayDialer {
             proxies: self.direct_proxies.clone(),
             relays: self.relays.clone(),
             wsl: self.wsl_transport.clone(),
-            server: server_key.into(),
+            server: server_pin,
             handshake_timeout: self.timings.handshake_timeout,
             direct_head_start: self.timings.direct_head_start,
             direct_retry_interval: self.timings.direct_retry_interval,
@@ -1218,20 +1242,18 @@ impl Redeemer {
     }
 
     /// Refuses `name` where a Remote holds it, unless that Remote is of the
-    /// key `replaced`, which a new Pairing is to replace.
+    /// pin `replaced`, which a new Pairing is to replace.
     fn ensure_remote_name_free(
         &self,
         name: &str,
-        replaced: Option<&[u8]>,
+        replaced: Option<Fingerprint>,
     ) -> std::result::Result<(), PairingFailure> {
         if self
             .remotes
             .read()
             .expect("Remote record lock is not poisoned")
             .iter()
-            .any(|stored| {
-                stored.remote.name == name && Some(stored.public_key.as_slice()) != replaced
-            })
+            .any(|stored| stored.remote.name == name && Some(stored.server_pin) != replaced)
         {
             return Err(remote_name_conflict(name));
         }
@@ -1837,7 +1859,7 @@ impl Redeemer {
         if let Some(client) = clients
             .get(&remote.remote.name)
             .and_then(Weak::upgrade)
-            .filter(|client| client.pins(&remote.public_key, remote.generation))
+            .filter(|client| client.pins(remote.server_pin, remote.generation))
         {
             return Ok(client);
         }
@@ -1846,15 +1868,15 @@ impl Redeemer {
             .map_err(internal_pairing_failure)?;
         let client = Arc::new(PairingHttpClient {
             generation: remote.generation,
-            ..PairingHttpClient::asking_over(tls, self.way_dialer(&remote.public_key))
+            ..PairingHttpClient::asking_over(tls, self.way_dialer(remote.server_pin))
         });
         clients.insert(remote.remote.name.clone(), Arc::downgrade(&client));
         Ok(client)
     }
 
-    /// The pinned-key TLS the Remote `remote` is asked through, proving
-    /// `identity`: the one kept for that very Pairing and certificate, and
-    /// otherwise one made afresh and kept in its place.
+    /// The pinned-key PQ mTLS 1.3 config the Remote `remote` is asked through,
+    /// proving `identity`: the one kept for that very Pairing and local
+    /// identity, and otherwise one made afresh and kept in its place.
     fn pinned_tls(
         &self,
         remote: &StoredRemote,
@@ -1864,18 +1886,20 @@ impl Redeemer {
             .remote_tls
             .lock()
             .expect("Remote TLS lock is not poisoned");
+        let identity_pin = identity.fingerprint();
         if let Some(held) = kept.get(&remote.remote.name).filter(|held| {
-            held.public_key == remote.public_key
+            held.server_pin == remote.server_pin
                 && held.generation == remote.generation
-                && held.tls.certificate == identity.certificate
+                && held.identity_pin == identity_pin
         }) {
             return Ok(held.tls.clone());
         }
-        let tls = PinnedTls::new(&remote.public_key, identity, identity.certificate.clone())?;
+        let tls = PinnedTls::new(remote.server_pin, identity, None)?;
         kept.insert(
             remote.remote.name.clone(),
             KeptTls {
-                public_key: remote.public_key.clone(),
+                server_pin: remote.server_pin,
+                identity_pin,
                 generation: remote.generation,
                 tls: tls.clone(),
             },
@@ -1974,30 +1998,31 @@ impl Redeemer {
         Ok(http::Response::from_parts(parts, RemoteBody::whole(body)))
     }
 
-    /// Stores `remote`, paired under `public_key`, as uncommitted, beside
-    /// any Remote of the key `replaced`, which may hold its name until the
+    /// Stores `remote`, paired under `server_pin`, as uncommitted, beside
+    /// any Remote of the pin `replaced`, which may hold its name until the
     /// commit lands: the generation it is stored under.
     fn persist_remote(
         &self,
         remote: &Remote,
-        public_key: &[u8],
+        server_pin: Fingerprint,
         offer: Option<StoredMadeOffer>,
-        replaced: Option<&[u8]>,
+        replaced: Option<Fingerprint>,
         epoch: u64,
     ) -> std::result::Result<u64, PairingFailure> {
         let generation = self.change_remotes(|remotes| {
             if self.identity_epoch.load(Ordering::Acquire) != epoch {
                 return Err(identity_given_up());
             }
-            if remotes.iter().any(|known| {
-                known.remote.name == remote.name && Some(known.public_key.as_slice()) != replaced
-            }) {
+            if remotes
+                .iter()
+                .any(|known| known.remote.name == remote.name && Some(known.server_pin) != replaced)
+            {
                 return Err(remote_name_conflict(&remote.name));
             }
             let generation = self.pairings_made.fetch_add(1, Ordering::AcqRel) + 1;
             remotes.push(StoredRemote {
                 remote: remote.clone(),
-                public_key: public_key.to_vec(),
+                server_pin,
                 answered: Vec::new(),
                 generation,
                 offer,
@@ -2010,14 +2035,15 @@ impl Redeemer {
     }
 
     /// Marks the Remote stored under `generation` committed, this Server
-    /// holding `grant` there, and drops every other Remote of the key
+    /// holding `grant` there, and drops every other Remote of the pin
     /// `replaced`, where it is given: what was dropped.
     fn committed(
         &self,
         generation: u64,
-        replaced: Option<&[u8]>,
+        replaced: Option<Fingerprint>,
         epoch: u64,
         grant: Option<PeerGrant>,
+        saved_identity: Option<SavedIdentityDetails>,
     ) -> std::result::Result<Vec<StoredRemote>, PairingFailure> {
         let mut dropped = Vec::new();
         let mut given_up = false;
@@ -2029,8 +2055,7 @@ impl Redeemer {
                 return;
             }
             remotes.retain(|known| {
-                let kept =
-                    known.generation == generation || Some(known.public_key.as_slice()) != replaced;
+                let kept = known.generation == generation || Some(known.server_pin) != replaced;
                 if !kept {
                     dropped.push(known.clone());
                 }
@@ -2042,6 +2067,9 @@ impl Redeemer {
             {
                 made.uncommitted = false;
                 made.remote.hear_grant(grant);
+                if saved_identity.is_some() {
+                    made.remote.identity = saved_identity;
+                }
             }
         });
         if given_up {
@@ -2068,18 +2096,18 @@ impl Redeemer {
     // What the offer to pair back reads and writes of the records, the
     // offers on them being plain data to the redeemer.
 
-    /// A new offer to the Serving Server whose key is `server_key`, as the
+    /// A new offer to the Serving Server whose full pin is `server_pin`, as the
     /// hooks make one: none can be where nothing is attached.
     fn new_offer(
         &self,
-        server_key: &[u8],
+        server_pin: Fingerprint,
         ways: &[Way],
     ) -> std::result::Result<StoredMadeOffer, PairingFailure> {
         let mut offered = Err(PairingFailure::new(
             SessionErrorCode::PairBackNotOfferable,
             "This machine does not offer to be reached",
         ));
-        self.hooked(|hooks| offered = hooks.offer(self, server_key, ways));
+        self.hooked(|hooks| offered = hooks.offer(self, server_pin, ways));
         offered
     }
 
@@ -2091,31 +2119,31 @@ impl Redeemer {
             .clone()
     }
 
-    /// The offers recorded on whichever Remotes have the key `key`.
-    pub fn offers_made_to(&self, key: &[u8]) -> Vec<StoredMadeOffer> {
+    /// The offers recorded on whichever Remotes have `pin`.
+    pub fn offers_made_to(&self, pin: Fingerprint) -> Vec<StoredMadeOffer> {
         self.remotes
             .read()
             .expect("Remote record lock is not poisoned")
             .iter()
-            .filter(|stored| stored.public_key == key)
+            .filter(|stored| stored.server_pin == pin)
             .filter_map(|stored| stored.offer.clone())
             .collect()
     }
 
-    /// Whether a Remote of the key `key` is paired.
-    pub fn holds_remote_of(&self, key: &[u8]) -> bool {
+    /// Whether a Remote with full pin `pin` is paired.
+    pub fn holds_remote_of(&self, pin: Fingerprint) -> bool {
         self.remotes
             .read()
             .expect("Remote record lock is not poisoned")
             .iter()
-            .any(|stored| stored.public_key == key)
+            .any(|stored| stored.server_pin == pin)
     }
 
-    /// Ends every offer recorded under `key` except any under `keep`,
+    /// Ends every offer recorded under `pin` except any under `keep`,
     /// answering whether that could be stored.
-    pub fn keep_only_offer(&self, key: &[u8], keep: Option<Uuid>) -> bool {
+    pub fn keep_only_offer(&self, pin: Fingerprint, keep: Option<Uuid>) -> bool {
         let kept = self.change_remotes(|remotes| {
-            for stored in remotes.iter_mut().filter(|stored| stored.public_key == key) {
+            for stored in remotes.iter_mut().filter(|stored| stored.server_pin == pin) {
                 if stored
                     .offer
                     .as_ref()
@@ -2145,17 +2173,17 @@ impl Redeemer {
             .and_then(Weak::upgrade)
     }
 
-    /// Forgets, as a Server starts, the Remote `name` of the key `key`, where
+    /// Forgets, as a Server starts, the Remote `name` of `pin`, where
     /// one is: what a redemption its stopping caught midway may have left.
     /// Nothing is attached yet to hear of it, and a failure to store it says
     /// why, file and all, as a Server that cannot start tells its user.
-    pub fn take_back(&self, key: &[u8], name: &str) -> anyhow::Result<()> {
+    pub fn take_back(&self, pin: Fingerprint, name: &str) -> anyhow::Result<()> {
         let mut remotes = self
             .remotes
             .write()
             .expect("Remote record lock is not poisoned");
         let before = remotes.len();
-        remotes.retain(|stored| stored.public_key != key || stored.remote.name != name);
+        remotes.retain(|stored| stored.server_pin != pin || stored.remote.name != name);
         if remotes.len() != before {
             write_private_json(&self.data_dir.join(REMOTES_FILE), &*remotes)?;
         }
@@ -2225,7 +2253,9 @@ impl ToldStore {
 pub struct StoredRemote {
     #[serde(flatten)]
     pub remote: Remote,
-    pub public_key: Vec<u8>,
+    /// Full 32-byte BLAKE3-256 serving identity pin (64 lowercase hex digits on disk).
+    #[serde(with = "shaman_relay_protocol::v2::fingerprint_hex")]
+    pub server_pin: Fingerprint,
     /// The ways that have answered, the latest first: each kind of way is
     /// dialled in this order ahead of the rest of its kind.
     #[serde(default)]
@@ -2388,7 +2418,7 @@ pub fn followed_at(
     let pinned = Weak::ptr_eq(current, client)
         && current
             .upgrade()
-            .is_some_and(|current| current.pins(&followed.public_key, followed.generation));
+            .is_some_and(|current| current.pins(followed.server_pin, followed.generation));
     if !pinned {
         return None;
     }
@@ -2408,7 +2438,7 @@ fn renamed_followed_at(
     client: &Weak<PairingHttpClient>,
 ) -> Option<usize> {
     if let Some(now) = remotes.iter().find(|stored| {
-        stored.public_key == followed.public_key && stored.generation == followed.generation
+        stored.server_pin == followed.server_pin && stored.generation == followed.generation
     }) {
         now.remote.name.clone_into(&mut followed.remote.name);
     }
@@ -2419,7 +2449,7 @@ fn renamed_followed_at(
 /// name, with one key, and made at one time.
 pub fn same_pairing(stored: &StoredRemote, other: &StoredRemote) -> bool {
     stored.remote.name == other.remote.name
-        && stored.public_key == other.public_key
+        && stored.server_pin == other.server_pin
         && stored.generation == other.generation
 }
 
@@ -2456,6 +2486,13 @@ where
     match first_answer(client, &ways, asking, judging).await {
         Ok(answered) => Ok(answered),
         Err(NoAnswer::Refused(failure)) => Err(failure),
+        Err(NoAnswer::Unreached {
+            unsupported_identity: true,
+            ..
+        }) => Err(PairingFailure::new(
+            SessionErrorCode::PairingAuthenticationFailed,
+            "Update Shaman on this machine to recognise this identity.",
+        )),
         Err(NoAnswer::Unreached {
             other_key: true, ..
         }) => Err(PairingFailure::new(
@@ -2683,6 +2720,19 @@ mod tests {
         *,
     };
 
+    #[derive(Debug)]
+    struct AllowAnyClient;
+
+    impl crate::pq::ClientEligibility for AllowAnyClient {
+        fn is_eligible(
+            &self,
+            _identity: &shaman_identity::CanonicalIdentity,
+            _enrollment_token: Option<&crate::invite_v2::InviteToken>,
+        ) -> bool {
+            true
+        }
+    }
+
     /// A stand-in Serving Server holding `identity`, at a direct way of its own,
     /// that answers each request as `answer` does.
     async fn answering_at<A, F, B>(identity: &IdentityMaterial, answer: A) -> Way
@@ -2691,18 +2741,14 @@ mod tests {
         F: Future<Output = http::Response<B>> + Send + 'static,
         B: http_body::Body<Data = Bytes, Error: Into<BoxError>> + Send + 'static,
     {
-        let mut tls = rustls::ServerConfig::builder_with_provider(super::super::crypto_provider())
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(
-                identity
-                    .signer
-                    .tls_identity(identity.certificate.clone())
-                    .unwrap(),
-            )));
-        tls.alpn_protocols = vec![super::super::MULTIPLEXED.to_vec()];
-        let tls = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+        let pq = crate::pq::pq_server_config(
+            &identity.signer,
+            Arc::new(AllowAnyClient),
+            vec![super::super::MULTIPLEXED.to_vec()],
+            true,
+        )
+        .unwrap();
+        let tls = tokio_rustls::TlsAcceptor::from(pq.config);
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
@@ -2789,12 +2835,21 @@ mod tests {
         .await
     }
 
-    /// A Remote of the key `key`, named `name`, as a redeemer keeps one.
-    fn stored(name: &str, key: &[u8]) -> StoredRemote {
+    /// A synthetic deterministic Fingerprint derived from a label for unit tests.
+    fn test_pin(label: &str) -> Fingerprint {
+        let mut bytes = [0u8; 32];
+        let src = label.as_bytes();
+        let len = src.len().min(32);
+        bytes[..len].copy_from_slice(&src[..len]);
+        Fingerprint::from_bytes(bytes)
+    }
+
+    /// A Remote of the pin `server_pin`, named `name`, as a redeemer keeps one.
+    fn stored(name: &str, server_pin: Fingerprint) -> StoredRemote {
         StoredRemote {
             remote: Remote {
                 name: name.to_owned(),
-                fingerprint: fingerprint(key),
+                fingerprint: server_pin.to_hex(),
                 ways: vec![Way::Direct(SocketAddr::from(([192, 0, 2, 1], 7000)))],
                 status: RemoteStatus::Available,
                 icon: None,
@@ -2802,7 +2857,7 @@ mod tests {
                 posture_ceiling: None,
                 identity: None,
             },
-            public_key: key.to_vec(),
+            server_pin,
             answered: Vec::new(),
             generation: 0,
             offer: None,
@@ -2811,12 +2866,12 @@ mod tests {
     }
 
     /// The Remotes a redeemer keeps in `data` before a redemption: the one of
-    /// `serving`'s key between two others, its bytes as kept.
+    /// `serving`'s pin between two others, its bytes as kept.
     fn kept_around(data: &tempfile::TempDir, serving: &IdentityMaterial) -> Vec<u8> {
         let remotes = vec![
-            stored("laptop", IdentityMaterial::fresh().public_key()),
-            stored("desk", serving.public_key()),
-            stored("studio", IdentityMaterial::fresh().public_key()),
+            stored("laptop", IdentityMaterial::fresh().fingerprint()),
+            stored("desk", serving.fingerprint()),
+            stored("studio", IdentityMaterial::fresh().fingerprint()),
         ];
         let path = data.path().join(REMOTES_FILE);
         write_private_json(&path, &remotes).unwrap();
@@ -2827,8 +2882,8 @@ mod tests {
     fn invited(serving: &IdentityMaterial, way: Way) -> ParsedInvite {
         ParsedInvite {
             ways: vec![way],
-            server_key: serving.public_key().to_vec(),
-            token: [7; 32],
+            server_pin: serving.fingerprint(),
+            token: crate::invite_v2::InviteToken::from_bytes([7; 32]),
             hostname: "workstation".to_owned(),
         }
     }
@@ -2888,7 +2943,7 @@ mod tests {
         fn offer(
             &self,
             _redeemer: &Redeemer,
-            _server_key: &[u8],
+            _server_pin: Fingerprint,
             _ways: &[Way],
         ) -> std::result::Result<StoredMadeOffer, PairingFailure> {
             unreachable!("no offer is asked to be made")
@@ -2910,9 +2965,9 @@ mod tests {
         ) {
         }
 
-        fn refused(&self, _redeemer: &Redeemer, _key: &[u8]) {}
+        fn refused(&self, _redeemer: &Redeemer, _pin: Fingerprint) {}
 
-        fn withdrawn(&self, _redeemer: &Redeemer, _key: &[u8]) {}
+        fn withdrawn(&self, _redeemer: &Redeemer, _pin: Fingerprint) {}
 
         fn forgotten(&self, _redeemer: &Redeemer, remote: &StoredRemote) {
             self.0
@@ -3091,7 +3146,7 @@ mod tests {
                 posture_ceiling: None,
                 identity: None,
             },
-            public_key: status.as_bytes().to_vec(),
+            server_pin: test_pin(status),
             answered: Vec::new(),
             generation: 0,
             offer: None,
@@ -3136,14 +3191,14 @@ mod tests {
                 .expect("the records are read meanwhile")
         };
         let added = redeemer.change_remotes(|remotes| {
-            remotes.push(stored("desk", b"desk-key"));
+            remotes.push(stored("desk", test_pin("desk-key")));
             assert_eq!(names(&redeemer), 0, "the change has yet to be stored");
             Ok(())
         });
         assert!(added.is_ok());
         assert_eq!(names(&redeemer), 1);
         let dropped = redeemer.change_remotes_done(|remotes| {
-            remotes.push(stored("lab", b"lab-key"));
+            remotes.push(stored("lab", test_pin("lab-key")));
             assert_eq!(names(&redeemer), 1);
         });
         assert!(dropped);
@@ -3154,7 +3209,7 @@ mod tests {
                 scope.spawn(move || {
                     let name = format!("remote-{at}");
                     let added = redeemer.change_remotes(|remotes| {
-                        remotes.push(stored(&name, name.as_bytes()));
+                        remotes.push(stored(&name, test_pin(&name)));
                         Ok(())
                     });
                     assert!(added.is_ok());
@@ -3170,9 +3225,11 @@ mod tests {
     fn a_remote_renamed_keeps_its_place_and_key_and_refuses_a_name_held_or_ruled_out() {
         let data = tempfile::tempdir().expect("create a data directory");
         let redeemer = redeemer(&data);
+        let desk_pin = test_pin("desk-key");
+        let lab_pin = test_pin("lab-key");
         redeemer
             .change_remotes(|remotes| {
-                remotes.extend([stored("desk", b"desk-key"), stored("lab", b"lab-key")]);
+                remotes.extend([stored("desk", desk_pin), stored("lab", lab_pin)]);
                 Ok(())
             })
             .unwrap_or_else(|failure| panic!("{}", failure.message));
@@ -3186,13 +3243,10 @@ mod tests {
             redeemer
                 .records()
                 .into_iter()
-                .map(|stored| (stored.remote.name, stored.public_key))
+                .map(|stored| (stored.remote.name, stored.server_pin))
                 .collect::<Vec<_>>()
         };
-        let renamed = vec![
-            ("study".to_owned(), b"desk-key".to_vec()),
-            ("lab".to_owned(), b"lab-key".to_vec()),
-        ];
+        let renamed = vec![("study".to_owned(), desk_pin), ("lab".to_owned(), lab_pin)];
         assert_eq!(names(&redeemer), renamed);
         assert_ne!(*changes.borrow(), before, "followers hear of it");
         assert_eq!(names(&self::redeemer(&data)), renamed, "and it is stored");
@@ -3376,7 +3430,7 @@ mod tests {
                 posture_ceiling: None,
                 identity: None,
             },
-            public_key: Vec::new(),
+            server_pin: test_pin("workstation"),
             answered: Vec::new(),
             generation: 0,
             offer: None,
@@ -3384,7 +3438,7 @@ mod tests {
         };
         let client = Arc::new(
             paired_http_client(
-                &remote.public_key,
+                remote.server_pin,
                 &controller
                     .identity
                     .material()
@@ -3392,7 +3446,7 @@ mod tests {
                     .ok()
                     .expect("make an identity"),
                 None,
-                controller.way_dialer(&remote.public_key),
+                controller.way_dialer(remote.server_pin),
             )
             .expect("make a client for the Remote"),
         );
@@ -3535,15 +3589,16 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let dialer = redeemer(&data)
             .with_direct_proxies(DirectProxies::given("", ""))
-            .way_dialer(serving.public_key());
+            .way_dialer(serving.fingerprint());
+        let enrollment_token = crate::invite_v2::InviteToken::from_bytes([9; 32]);
         let _ = dial_enrollment(
             &[way],
-            serving.public_key(),
+            serving.fingerprint(),
+            &enrollment_token,
             &IdentityMaterial::fresh(),
             dialer,
             older,
             &EnrollmentRequest {
-                token: "token".to_owned(),
                 protocol_version: older.version,
                 phase: EnrollmentPhase::Prepare,
                 hostname: None,
@@ -3562,17 +3617,17 @@ mod tests {
         );
     }
 
-    /// `redeemer` holding the Remote "workstation", proving `serving`'s key
+    /// `redeemer` holding the Remote "workstation", proving `serving`'s pin
     /// at `way`.
     fn holding(redeemer: Redeemer, serving: &IdentityMaterial, way: Way) -> Redeemer {
         let redeemer = redeemer.with_direct_proxies(DirectProxies::given("", ""));
-        let key = serving.public_key().to_vec();
+        let server_pin = serving.fingerprint();
         redeemer
             .change_remotes(|remotes| {
                 remotes.push(StoredRemote {
                     remote: Remote {
                         name: "workstation".to_owned(),
-                        fingerprint: fingerprint(&key),
+                        fingerprint: server_pin.to_hex(),
                         ways: vec![way],
                         status: RemoteStatus::Available,
                         icon: None,
@@ -3580,7 +3635,7 @@ mod tests {
                         posture_ceiling: None,
                         identity: None,
                     },
-                    public_key: key,
+                    server_pin,
                     answered: Vec::new(),
                     generation: 0,
                     offer: None,
@@ -3828,7 +3883,7 @@ mod tests {
         fn offer(
             &self,
             _redeemer: &Redeemer,
-            _server_key: &[u8],
+            _server_pin: Fingerprint,
             _ways: &[Way],
         ) -> std::result::Result<StoredMadeOffer, PairingFailure> {
             unreachable!("no offer is asked to be made")
@@ -3845,11 +3900,11 @@ mod tests {
         ) {
         }
 
-        fn refused(&self, _redeemer: &Redeemer, _key: &[u8]) {
+        fn refused(&self, _redeemer: &Redeemer, _pin: Fingerprint) {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
 
-        fn withdrawn(&self, _redeemer: &Redeemer, _key: &[u8]) {}
+        fn withdrawn(&self, _redeemer: &Redeemer, _pin: Fingerprint) {}
 
         fn forgotten(&self, _redeemer: &Redeemer, _remote: &StoredRemote) {}
 
@@ -4033,13 +4088,13 @@ mod tests {
         )
         .unwrap()
         .with_direct_proxies(DirectProxies::given("", ""));
-        let key = IdentityMaterial::fresh().public_key().to_vec();
+        let server_pin = IdentityMaterial::fresh().fingerprint();
         redeemer
             .change_remotes(|remotes| {
                 remotes.push(StoredRemote {
                     remote: Remote {
                         name: "silent".to_owned(),
-                        fingerprint: fingerprint(&key),
+                        fingerprint: server_pin.to_hex(),
                         ways: vec![way],
                         status: RemoteStatus::Available,
                         icon: None,
@@ -4047,7 +4102,7 @@ mod tests {
                         posture_ceiling: None,
                         identity: None,
                     },
-                    public_key: key,
+                    server_pin,
                     answered: Vec::new(),
                     generation: 0,
                     offer: None,

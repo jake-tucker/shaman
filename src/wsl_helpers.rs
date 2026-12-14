@@ -367,7 +367,7 @@ async fn run_wsl_redeem_io(
 ) -> Result<()> {
     let payload: WslRedeemInput = read_stdin_json(stdin, "WSL redeem parameters")?;
     let parsed = validate_wsl_only_invite(&payload.invite)?;
-    let invite_fingerprint = crate::pairing::fingerprint(&parsed.server_key);
+    let invite_fingerprint = parsed.server_pin.to_hex();
     let reached = ReachedServer::connect(config).await?;
     let existing_remotes = reached.admin().list_remotes().await?;
     let target_name = choose_wsl_redeem_name(

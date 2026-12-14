@@ -68,7 +68,6 @@ fn fast_config(
     provider: &Arc<ScriptedProvider>,
 ) -> RelayConfig {
     RelayConfig::new(loopback(), db, public_address)
-        .with_unstable_2()
         .with_connection_log(std::io::sink())
         .with_admission(admit_provider(provider))
         .with_greeting_timeout(Duration::from_secs(5))
@@ -560,7 +559,7 @@ async fn altered_hints_changed_declaration_mutated_fields_replay_legacy_and_prot
         let spki = KeyPair::generate_for(alg)
             .unwrap()
             .subject_public_key_info();
-        let fp = protocol::fingerprint(&spki);
+        let fp = blake3::hash(&spki).to_hex().to_string();
         let mut ws = connect_ws(addr, Some(&fp)).await;
         send_v2(
             &mut ws,
@@ -582,11 +581,7 @@ async fn altered_hints_changed_declaration_mutated_fields_replay_legacy_and_prot
     // 6. Protocol refusal: unstable-1 client -> Side::Server behind; unstable-3 -> Side::Relay behind.
     {
         let mut ws = connect_ws(addr, Some(&hw87.fingerprint().to_hex())).await;
-        let v1_hello = serde_json::to_string(&protocol::ServerMessage::Hello {
-            versions: vec![Version::Unstable(1)],
-            key: Bytes(vec![0x30, 0x59]),
-        })
-        .unwrap();
+        let v1_hello = r#"{"type":"hello","versions":["unstable-1"],"key":"MFk"}"#;
         ws.send(Message::Text(v1_hello.into())).await.unwrap();
         assert!(matches!(
             recv_v2(&mut ws).await,
@@ -871,82 +866,64 @@ async fn startup_idempotently_purges_legacy_logins_and_preserves_accounts_and_ca
     let public_address = "https://relay.example.com";
     let provider = scripted_github();
 
-    // Step 1: Run a pre-cutover unstable-1 relay with cap = 2, fill both slots with legacy P-256 logins,
-    // and remove one via operator command while stopped to leave a legacy removal record too.
-    let v1_relay = start(
-        RelayConfig::new(loopback(), &db, public_address)
-            .with_connection_log(std::io::sink())
-            .with_admission(admit_provider(&provider))
-            .with_logins_per_account(NonZeroU32::new(2).unwrap()),
-        provider.clone(),
-    )
-    .await
-    .unwrap();
-    let v1_addr = v1_relay.address();
-    let legacy_key_1 = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-    let legacy_key_2 = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-    for (key, host) in [(&legacy_key_1, "old-1"), (&legacy_key_2, "old-2")] {
-        let spki = key.subject_public_key_info();
-        let fp = protocol::fingerprint(&spki);
-        let mut ws = connect_ws(v1_addr, Some(&fp)).await;
-        let hello = serde_json::to_string(&protocol::ServerMessage::Hello {
-            versions: protocol::SPOKEN.to_vec(),
-            key: Bytes(spki.clone()),
-        })
+    // Step 1: Seed a pre-cutover SQLite database with an Account, two legacy P-256
+    // logins (filling cap = 2), and remove one via operator command while stopped to
+    // leave a legacy removal record too.
+    {
+        use diesel::{Connection as _, RunQueryDsl as _, SqliteConnection};
+        // Opening Store runs all migrations on the fresh DB.
+        let store = shaman_relay::Store::open(&db).unwrap();
+        drop(store);
+        let mut conn = SqliteConnection::establish(db.to_str().unwrap()).unwrap();
+        let legacy_key_1 = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .unwrap()
+            .subject_public_key_info();
+        let legacy_key_2 = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .unwrap()
+            .subject_public_key_info();
+        let fp1 = blake3::hash(&legacy_key_1).to_hex().to_string();
+        let fp2 = blake3::hash(&legacy_key_2).to_hex().to_string();
+        diesel::sql_query(
+            "INSERT INTO accounts (id, created_at, logged_in_at, lapsed_at) VALUES (1, 100, 100, NULL)",
+        )
+        .execute(&mut conn)
         .unwrap();
-        ws.send(Message::Text(hello.into())).await.unwrap();
-        let Message::Text(ch) = ws.next().await.unwrap().unwrap() else {
-            panic!("expected challenge");
-        };
-        let protocol::RelayMessage::Challenge { nonce, relay, .. } =
-            serde_json::from_str(&ch).unwrap()
-        else {
-            panic!("expected v1 Challenge");
-        };
-        let sig = rcgen::SigningKey::sign(key, &protocol::proof_message(&relay, &nonce.0, &spki))
+        diesel::sql_query(
+            "INSERT INTO identities (provider, subject, username, account_id) VALUES ('github', '42', 'octocat', 1)",
+        )
+        .execute(&mut conn)
+        .unwrap();
+        for (spki, fp, host) in [
+            (&legacy_key_1, &fp1, "old-1"),
+            (&legacy_key_2, &fp2, "old-2"),
+        ] {
+            diesel::sql_query(
+                "INSERT INTO logins (server_key, fingerprint, account_id, hostname, formed_at) VALUES (?, ?, 1, ?, 100)",
+            )
+            .bind::<diesel::sql_types::Binary, _>(spki.as_slice())
+            .bind::<diesel::sql_types::Text, _>(fp.as_str())
+            .bind::<diesel::sql_types::Text, _>(host)
+            .execute(&mut conn)
             .unwrap();
-        let proof = serde_json::to_string(&protocol::ServerMessage::Proof {
-            signature: Bytes(sig),
-        })
-        .unwrap();
-        ws.send(Message::Text(proof.into())).await.unwrap();
-        let _ = ws.next().await.unwrap().unwrap(); // Proven
-        let begin = serde_json::to_string(&protocol::ServerMessage::BeginLogin {
-            hostname: host.to_owned(),
-        })
-        .unwrap();
-        ws.send(Message::Text(begin.into())).await.unwrap();
-        let Message::Text(started) = ws.next().await.unwrap().unwrap() else {
-            panic!("expected LoginStarted");
-        };
-        let protocol::RelayMessage::LoginStarted { user_code, .. } =
-            serde_json::from_str(&started).unwrap()
-        else {
-            panic!("expected v1 LoginStarted");
-        };
-        assert!(provider.approve(&user_code, octo()));
-        let _ = ws.next().await.unwrap().unwrap(); // LoginDone
-        let _ = ws.close(None).await;
-    }
-    let account_id_before = v1_relay.store().accounts().await.unwrap()[0].id;
-    assert_eq!(v1_relay.store().logins().await.unwrap().len(), 2);
-    v1_relay.shutdown().await.unwrap();
+        }
+        drop(conn);
 
-    // Remove one legacy login while stopped so a legacy row exists in `removed_logins` too.
-    let fp1 = protocol::fingerprint(&legacy_key_1.subject_public_key_info());
-    let (mut out, mut err) = (Vec::new(), Vec::new());
-    let outcome = operate(
-        &db,
-        OperatorCommand::Logins(shaman_relay::LoginsCommand::Remove {
-            fingerprint: fp1,
-            confirmation: Default::default(),
-        }),
-        &mut out,
-        &mut err,
-    )
-    .await
-    .unwrap();
-    assert_eq!(outcome, Outcome::Done);
+        // Remove one legacy login while stopped so a legacy row exists in `removed_logins` too.
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let outcome = operate(
+            &db,
+            OperatorCommand::Logins(shaman_relay::LoginsCommand::Remove {
+                fingerprint: fp1,
+                confirmation: Default::default(),
+            }),
+            &mut out,
+            &mut err,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, Outcome::Done);
+    }
+    let account_id_before = 1i64;
 
     // Step 2: Upgrade to unstable-2 on the same database (cap still 2, absent legacy machine never returns).
     let v2_relay = start(

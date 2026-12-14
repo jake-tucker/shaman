@@ -438,25 +438,24 @@ fn the_docs_show_the_commands_and_the_statuses_that_are_tested() {
 }
 
 #[tokio::test]
-async fn a_short_code_comes_on_standard_output_with_json_and_is_left_out_of_a_piped_standard_error()
-{
+async fn an_invite_comes_on_standard_output_with_json_and_never_reaches_the_log() {
     let relay = TestRelay::start().await;
     let address = relay.address();
-    let machine = Machine::new("short-code");
+    let machine = Machine::new("invite-json");
     machine.log_in(&relay, &address).await;
     machine
         .succeed(&["relay", "serve-through", &address, "on"])
         .await;
 
-    // The code is as secret as the Invite, and a provisioning script's standard
-    // error is what its log keeps.
     let plain = machine
         .succeed(&["serve", "invite", "--no-addresses"])
         .await;
-    let told = said(&plain.stderr);
-    assert!(
-        told.contains("short code") && told.contains("--json"),
-        "says it has one, and how to have it: {told}"
+    let plain_out = said(&plain.stdout);
+    assert!(plain_out.starts_with("shaman-v2-"), "{plain_out}");
+    assert_eq!(
+        plain_out.lines().count(),
+        1,
+        "the invite alone: {plain_out:?}"
     );
 
     let issued = machine
@@ -467,52 +466,28 @@ async fn a_short_code_comes_on_standard_output_with_json_and_is_left_out_of_a_pi
     fields.sort();
     assert_eq!(
         fields,
-        vec![
-            "capabilities",
-            "invite",
-            "posture_ceiling",
-            "short_code",
-            "ways"
-        ],
+        vec!["capabilities", "invite", "posture_ceiling", "ways"],
         "{invite}"
     );
     assert_eq!(ways_of(&invite), vec![format!("relay {address}")]);
-    let code = invite["short_code"].as_str().expect("a short code");
-    assert_eq!(code.len(), 9, "two groups: {code}");
-    assert!(!said(&issued.stderr).contains(code));
+    let invite_text = invite["invite"].as_str().expect("the invite string");
+    assert!(invite_text.starts_with("shaman-v2-"), "{invite_text}");
     let logs = machine.logs();
-    assert!(!logs.contains(code), "a code reaches no Log");
-    assert!(!logs.contains(invite["invite"].as_str().unwrap()));
+    assert!(!logs.contains(invite_text));
 }
 
-/// `--qr` leaves standard output the Invite alone, and its code holds the Invite
-/// as well, so a piped standard error has it left out, as a short code is.
+/// CLI `--qr` was retired at cutover (ADR-0118); QR display belongs to `/serve` in the TUI.
 #[tokio::test]
-async fn a_qr_code_leaves_standard_output_the_invite_alone_and_a_piped_standard_error_without_it() {
-    let relay = TestRelay::start().await;
-    let address = relay.address();
-    let machine = Machine::new("qr-code");
-    machine.log_in(&relay, &address).await;
-    machine
-        .succeed(&["relay", "serve-through", &address, "on"])
+async fn the_retired_cli_qr_flag_is_rejected() {
+    let machine = Machine::new("retired-qr");
+    let refused = machine
+        .run(&["serve", "invite", "--no-addresses", "--qr"])
         .await;
-
-    let issued = machine
-        .succeed(&["serve", "invite", "--no-addresses", "--qr"])
-        .await;
-    let invite = said(&issued.stdout);
-    assert!(invite.starts_with("shaman-v1-"), "{invite}");
-    assert_eq!(invite.lines().count(), 1, "the invite alone: {invite:?}");
     assert!(
-        invite.ends_with('\n') && !invite.contains('\x1b'),
-        "{invite:?}"
+        !refused.status.success(),
+        "--qr must be rejected after cutover"
     );
-    let told = said(&issued.stderr);
-    assert!(
-        told.contains("QR code is left out") && told.contains("not a terminal"),
-        "{told}"
-    );
-    assert!(!told.contains('\x1b') && !told.contains('▀'), "{told}");
+    assert_eq!(said(&refused.stdout), "");
 }
 
 #[tokio::test]
@@ -1237,7 +1212,10 @@ async fn an_invite_offers_every_way_unless_told_otherwise() {
                 .all(|way| way.starts_with("direct ")),
             "{no_relays}"
         );
-        assert_eq!(no_relays["short_code"], Value::Null, "no joined connection");
+        assert!(
+            no_relays.get("short_code").is_none(),
+            "short_code retired at cutover: {no_relays}"
+        );
     }
 }
 
@@ -1473,8 +1451,8 @@ async fn an_identity_key_that_cannot_be_read_fails_as_it_does_everywhere() {
     machine.succeed(&["server", "stop"]).await;
 
     let data_dir = machine.servers.state_dir().join(machine.channel);
-    std::fs::remove_file(data_dir.join("server-identity.pk8"))
-        .expect("take the key away from under its marker");
+    let seed_path = crate::support::serving_connection::identity_seed_path_in(&data_dir);
+    std::fs::remove_file(&seed_path).expect("take the key away from under its marker");
     assert!(data_dir.join("server-identity.json").exists());
 
     // Listening where another machine could, so nothing refuses it beforehand.
@@ -1482,7 +1460,7 @@ async fn an_identity_key_that_cannot_be_read_fails_as_it_does_everywhere() {
     let refused = machine.exits(FAILED, &["serve", "invite"]).await;
     assert_eq!(said(&refused.stdout), "");
     let told = said(&refused.stderr);
-    assert!(told.contains("identity key"), "{told}");
+    assert!(told.contains("identity seed file"), "{told}");
     assert!(!told.contains("Serving is now on"), "{told}");
 
     // With Serving off to begin with, what is asked for is not taken for done.
@@ -1491,7 +1469,7 @@ async fn an_identity_key_that_cannot_be_read_fails_as_it_does_everywhere() {
     let refused = machine.exits(FAILED, &["serve", "invite"]).await;
     assert_eq!(said(&refused.stdout), "");
     let told = said(&refused.stderr);
-    assert!(told.contains("identity key"), "{told}");
+    assert!(told.contains("identity seed file"), "{told}");
     assert!(told.contains("could not start"), "{told}");
     assert!(!told.contains("Serving is now on"), "{told}");
 
@@ -1500,10 +1478,7 @@ async fn an_identity_key_that_cannot_be_read_fails_as_it_does_everywhere() {
         !shown.contains("identity key"),
         "reading it needs no key: {shown}"
     );
-    assert!(
-        !data_dir.join("server-identity.pk8").exists(),
-        "no key is made in its place"
-    );
+    assert!(!seed_path.exists(), "no key is made in its place");
 }
 
 #[tokio::test]
@@ -1917,10 +1892,6 @@ async fn a_client_is_told_of_an_invite_replaced_or_expired_by_any_hand() {
         .issue_invite(issue(vec![at.clone()]))
         .await
         .unwrap();
-    assert!(
-        first.short_code.is_none(),
-        "offering no Relay, it has no code"
-    );
     let told = told_invite(&mut server, |told| told.serial == first.serial).await;
     assert_eq!(told.state, InviteState::Standing);
     assert_eq!(
@@ -2018,18 +1989,27 @@ async fn commands_needing_a_key_refused_for_good_say_how_to_start_again() {
     machine.succeed(&["relay", "add", &other_address]).await;
     machine.succeed(&["server", "stop"]).await;
     let data_dir = machine.servers.state_dir().join(machine.channel);
-    std::fs::remove_file(data_dir.join("server-identity.pk8")).expect("a key was made in the file");
-    let foreign = if cfg!(windows) {
-        "macos_secure_enclave"
+    let seed_path = crate::support::serving_connection::identity_seed_path_in(&data_dir);
+    std::fs::remove_file(&seed_path).expect("a key was made in the file");
+    let foreign_storage = if cfg!(target_os = "macos") {
+        json!({
+            "kind": "windows_software_ksp",
+            "item": "6f9619ff-8b86-d011-b42d-00c04fc964ff"
+        })
     } else {
-        "windows_tpm"
+        json!({
+            "kind": "macos_keychain",
+            "item": "6f9619ff-8b86-d011-b42d-00c04fc964ff"
+        })
     };
     std::fs::write(
         data_dir.join("server-identity.json"),
         json!({
-            "kept_in": foreign,
-            "item": "6f9619ff-8b86-d011-b42d-00c04fc964ff",
-            "fingerprint": "copied",
+            "format": 1,
+            "strategy": "software",
+            "algorithm": "ml_dsa_87",
+            "fingerprint": "a".repeat(64),
+            "storage": foreign_storage,
         })
         .to_string(),
     )
@@ -2041,11 +2021,12 @@ async fn commands_needing_a_key_refused_for_good_say_how_to_start_again() {
     let told = said(&refused.stderr);
     assert_eq!(said(&refused.stdout), "", "no invite is printed");
     assert!(
-        told.contains("Error: This server's identity key is kept in")
-            && told.contains(
-                "To start again with a new identity, ending 0 peers, 0 remotes and 1 relay \
+        told.contains(
+            "Error: The identity record references hardware or storage from another platform"
+        ) && told.contains(
+            "To start again with a new identity, ending 0 peers, 0 remotes and 1 relay \
                  login: `shaman server identity reset --yes`"
-            ),
+        ),
         "{told}"
     );
 

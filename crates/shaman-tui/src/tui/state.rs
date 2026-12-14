@@ -705,8 +705,6 @@ pub struct TuiState {
     /// How the Server's Serving listener stands, as it last pushed it, which
     /// is what `/serve` offers this machine's addresses by.
     pub(super) serving_listener: ListenerState,
-    /// How the Server's latest short code stands, as it last said.
-    pub(super) short_code: crate::protocol::ShortCodeStanding,
     /// How the Client's own Server's latest Invite stands, as it last said.
     pub(super) invite_standing: crate::protocol::InviteStanding,
     /// The offers to pair back the Client's own Server holds and has made, as
@@ -884,7 +882,6 @@ impl TuiState {
             access_moved: AccessMoved::default(),
             outlook_unresolved: false,
             serving_listener: ListenerState::default(),
-            short_code: crate::protocol::ShortCodeStanding::default(),
             invite_standing: crate::protocol::InviteStanding::default(),
             offers: crate::protocol::PairBackOffers::default(),
             relay_overlay: RelayOverlay::default(),
@@ -2178,14 +2175,6 @@ impl TuiState {
         self.offers = offers;
     }
 
-    fn receive_short_code(&mut self, standing: crate::protocol::ShortCodeStanding) {
-        if standing.state.burned() {
-            self.application_notice
-                .receive_short_code_burned(standing.serial, standing.state);
-        }
-        self.short_code = standing;
-    }
-
     /// Takes the Client's own Server's Relays as it pushed them. The `/relay`
     /// list follows them, open or not, and each lapse of a Relay's Login the
     /// Server asks a Notice of — one that stood and has come to be refused —
@@ -2606,7 +2595,6 @@ impl TuiState {
                     // resolutions and Move pickers waiting on it are let go
                     // of. The reader stays where they were, with what they
                     // had selected and open.
-                    self.short_code = crate::protocol::ShortCodeStanding::default();
                     self.invite_standing = crate::protocol::InviteStanding::default();
                     self.serve_overlay.server_replaced();
                     self.questionnaires.discard_origin(&Outlook::Local);
@@ -2682,7 +2670,6 @@ impl TuiState {
             ManagedEvent::IdentityStanding(_) => self
                 .application_notice
                 .receive_identity_notices(self.model.notices().active()),
-            ManagedEvent::ShortCode(standing) => self.receive_short_code(standing),
             ManagedEvent::InviteStanding(standing) => {
                 self.serve_overlay.hear_invite_standing(&standing);
                 self.invite_standing = standing;
@@ -4408,29 +4395,6 @@ pub enum ApplicationEvent {
         request: ConnectRequest,
         machines: crate::protocol::RelayMachines,
     },
-    /// What a machine's code delivered.
-    ShortInviteDelivered {
-        request: ConnectRequest,
-        delivered: crate::protocol::DeliveredInvite,
-    },
-    /// Why a machine's code delivered nothing, and whether no use is left in
-    /// the code typed: `code_gone`, its one try used or no such code live.
-    ShortInviteFailed {
-        request: ConnectRequest,
-        error: String,
-        code_gone: bool,
-        /// Why the Server's identity key could not be got, where that is why.
-        identity_problem: Option<Box<crate::protocol::IdentityKeyProblem>>,
-    },
-    /// The new short code for the Invite shown.
-    ShortCodeIssued {
-        request: ServeRequest,
-        code: crate::protocol::IssuedShortCode,
-    },
-    ShortCodeIssuanceFailed {
-        request: ServeRequest,
-        error: String,
-    },
     /// Live state update from `D`'s interactive pairing SSE stream.
     InteractiveDesktopUpdated {
         owner_id: uuid::Uuid,
@@ -5264,17 +5228,6 @@ pub enum ApplicationTransition {
     /// Ask the local Server for paired Remotes without opening or refreshing
     /// the Connect overlay.
     ListEverywhereRemotes(EverywhereListRequest),
-    /// Ask a machine chosen from those found for its Invite by the code typed,
-    /// and answer with [`ApplicationEvent::ShortInviteDelivered`] or
-    /// [`ApplicationEvent::ShortInviteFailed`], either naming `request`.
-    FetchShortInvite {
-        request: ConnectRequest,
-        fetch: crate::protocol::FetchShortInviteRequest,
-    },
-    /// Ask for a new short code for the Invite shown, and answer with
-    /// [`ApplicationEvent::ShortCodeIssued`] or
-    /// [`ApplicationEvent::ShortCodeIssuanceFailed`], either naming the request.
-    IssueShortCode(ServeRequest),
     /// Explicitly open ONE interactive pairing attempt on `D` and stream state
     /// updates back to `/serve`.
     OpenInteractiveDesktop(crate::protocol::interactive_pairing::OpenInteractiveDesktopRequest),
@@ -6460,36 +6413,6 @@ impl Application {
                     }
                     SessionListSurface::Notifications => {}
                 }
-                Ok(ApplicationTransition::Continue)
-            }
-            ApplicationEvent::ShortInviteDelivered { request, delivered } => {
-                self.state
-                    .connect_overlay
-                    .short_invite_delivered(request, delivered);
-                Ok(ApplicationTransition::Continue)
-            }
-            ApplicationEvent::ShortInviteFailed {
-                request,
-                error,
-                code_gone,
-                identity_problem,
-            } => {
-                let awaited = self.state.connect_overlay.awaits_fetch(request);
-                self.state
-                    .connect_overlay
-                    .short_invite_failed(request, error, code_gone);
-                if awaited {
-                    self.state
-                        .open_identity_problem(identity_problem, IdentityUse::FetchShortInvite);
-                }
-                Ok(ApplicationTransition::Continue)
-            }
-            ApplicationEvent::ShortCodeIssued { request, code } => {
-                self.state.serve_overlay.show_new_code(request, code);
-                Ok(ApplicationTransition::Continue)
-            }
-            ApplicationEvent::ShortCodeIssuanceFailed { request, error } => {
-                self.state.serve_overlay.new_code_refused(request, error);
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::InteractiveDesktopUpdated { owner_id, state } => {
@@ -7702,13 +7625,6 @@ impl Application {
     /// problem is put right: the reader lands where they were going.
     fn use_identity_again(&mut self, interrupted: IdentityUse) -> ApplicationTransition {
         match interrupted {
-            IdentityUse::FetchShortInvite => self
-                .state
-                .connect_overlay
-                .begin_fetching()
-                .map_or(ApplicationTransition::Continue, |(request, fetch)| {
-                    ApplicationTransition::FetchShortInvite { request, fetch }
-                }),
             // The view stands beneath already, and reads nothing of the key.
             IdentityUse::OpenServe => ApplicationTransition::Continue,
             IdentityUse::Serve => ApplicationTransition::BeginServing {
@@ -11628,9 +11544,6 @@ impl Application {
                 } else if self.state.connect_overlay.choose_machine() {
                     return Ok(ApplicationTransition::Continue);
                 }
-                if let Some((request, fetch)) = self.state.connect_overlay.begin_fetching() {
-                    return Ok(ApplicationTransition::FetchShortInvite { request, fetch });
-                }
                 if let Some((request, redemption)) = self
                     .state
                     .connect_overlay
@@ -11966,23 +11879,6 @@ impl Application {
                     ApplicationTransition::CopyToClipboard,
                 ))
             }
-            SemanticCommandId::ServeCopyShortCode => Ok(self
-                .state
-                .serve_overlay
-                .copy_code_text(&self.state.short_code)
-                .map(Into::into)
-                .map_or(
-                    ApplicationTransition::Continue,
-                    ApplicationTransition::CopyToClipboard,
-                )),
-            SemanticCommandId::ServeNewShortCode => Ok(self
-                .state
-                .serve_overlay
-                .begin_renewing(&self.state.short_code)
-                .map_or(
-                    ApplicationTransition::Continue,
-                    ApplicationTransition::IssueShortCode,
-                )),
             SemanticCommandId::ServeRemovePeer => {
                 let removed = self
                     .state

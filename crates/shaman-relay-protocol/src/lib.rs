@@ -43,11 +43,18 @@ use std::{fmt, str::FromStr};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 
-mod proof;
 pub mod v2;
 
-pub use proof::{NONCE_LEN, ProofError, fingerprint, proof_message, supports_key, verify_proof};
 pub use shaman_relay_address::{RelayAddressError, canonical_address, on_loopback, parse_address};
+pub use v2::{
+    CanonicalIdentity, DecodeError, Fingerprint, IdentityAlgorithm, IdentityKind, IdentitySigner,
+    IdentityStrategy, ListedLogin, MAX_IDENTITY_LEN, MAX_SIGNATURE_LEN, PROOF_CONTEXT, ProofError,
+    RelayMessage, ServerMessage, SignProofError, TranscriptError, VERSION, decode_identity,
+    fingerprint, proof_message, sign_proof, verify_proof, verify_proof_for_identity,
+};
+
+/// Length in bytes of a fresh per-connection Relay challenge nonce.
+pub const NONCE_LEN: usize = 32;
 
 /// Where beneath a Relay's address a Server opens its WebSocket.
 pub const ENDPOINT_PATH: &str = "/connect";
@@ -68,8 +75,9 @@ pub const MAX_MESSAGE_LEN: usize = 64 * 1024;
 /// by, and a Server reads of what a Relay lists.
 pub const MAX_LISTED_HOSTNAME_CHARS: usize = 64;
 
-/// The versions of this protocol this build speaks.
-pub const SPOKEN: &[Version] = &[Version::Unstable(1)];
+/// The versions of this protocol this build speaks: exact `unstable-2` only,
+/// with no fallback to `unstable-1` (ADR-0115, ADR-0117).
+pub const SPOKEN: &[Version] = v2::SPOKEN;
 
 /// A version of this protocol.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -204,141 +212,6 @@ impl<'de> Deserialize<'de> for Bytes {
             .map(Self)
             .map_err(|_| D::Error::custom("bytes are not unpadded URL-safe base64"))
     }
-}
-
-/// What a Server says to a Relay.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ServerMessage {
-    /// The first thing a Server says: the versions it speaks, and its identity
-    /// key — the DER SubjectPublicKeyInfo its Pairings pin — which it proves
-    /// next.
-    Hello {
-        #[serde(deserialize_with = "recognized_versions")]
-        versions: Vec<Version>,
-        key: Bytes,
-    },
-    /// The answer to a [`RelayMessage::Challenge`]: the Server's signature,
-    /// made with its identity key, over [`proof_message`].
-    Proof { signature: Bytes },
-    /// Begins a login for this Server's key, naming the Server by its
-    /// machine's hostname for the Relay to label the Login with.
-    BeginLogin { hostname: String },
-    /// Asks the Relay to forget this Server's Login.
-    Forget,
-    /// Waits on this connection to be reached: the Server Serves through the
-    /// Relay, and is told of each join asked of it until the connection ends.
-    Wait,
-    /// Asks to be joined to the Serving Server whose identity key is
-    /// `server`, the DER SubjectPublicKeyInfo its Pairings pin.
-    Join { server: Bytes },
-    /// Takes up the join the Relay named `join` as it told this Server of it:
-    /// this connection carries that join from then on.
-    Accept { join: Bytes },
-    /// Asks which other Logins stand under the Account this Server's Login
-    /// stands under. It opens nothing and disturbs nothing, and a connection
-    /// waiting to be reached does not take it.
-    ListLogins,
-    /// A message of a later version this build does not know.
-    #[serde(other)]
-    Unrecognized,
-}
-
-/// What a Relay says to a Server.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum RelayMessage {
-    /// The version the Relay chose, the nonce the Server proves its key over,
-    /// and the Relay's own canonical address, which the proof names. A Server
-    /// answers only a challenge naming the address it knows the Relay at.
-    Challenge {
-        version: Version,
-        nonce: Bytes,
-        relay: String,
-    },
-    /// The Server proved its key. `login` is the Account its Login stands
-    /// under, where it holds one that stands.
-    Proven {
-        #[serde(default)]
-        login: Option<Account>,
-    },
-    /// A login has begun: the Server's user visits `verification_uri` on any
-    /// device and enters `user_code` there before `expires_in_seconds` pass.
-    LoginStarted {
-        verification_uri: String,
-        user_code: String,
-        expires_in_seconds: u64,
-    },
-    /// The login is done, and the Server's Login stands under `account`.
-    LoginDone { account: Account },
-    /// The Relay has forgotten the Server's Login.
-    Forgotten,
-    /// The Server now waits on this connection to be reached.
-    Waiting,
-    /// Another Server asks to be joined to this waiting one: it takes the
-    /// join up by naming `join` on a fresh connection it opens and proves its
-    /// key on.
-    Reach { join: Bytes },
-    /// The join is made: from here on this connection carries bytes alone,
-    /// each binary frame passed to the other Server as it was sent, until
-    /// either side closes.
-    Joined,
-    /// The other Logins standing under the Account the Server's Login stands
-    /// under, the Server's own left out. `cut_short` says there are more than
-    /// one message holds, or than the Relay reads at once.
-    Logins {
-        #[serde(deserialize_with = "recognized_logins")]
-        logins: Vec<ListedLogin>,
-        #[serde(default)]
-        cut_short: bool,
-    },
-    /// What the Server asked is refused, for `refusal`; `message` says so to
-    /// a reader.
-    Refused { refusal: Refusal, message: String },
-    /// A message of a later version this build does not know.
-    #[serde(other)]
-    Unrecognized,
-}
-
-/// A Login a Relay lists. None of it is to be believed: it says where to look,
-/// and nothing listed changes what is believed of any key.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct ListedLogin {
-    /// The identity key the Login is tied to, by the Relay's word: the DER
-    /// SubjectPublicKeyInfo a join names a Server by.
-    pub key: Bytes,
-    /// The hostname its Server reported as it logged in, within
-    /// [`MAX_LISTED_HOSTNAME_CHARS`]. It is whatever that Server said, so it
-    /// is made safe before a reader is shown it.
-    #[serde(default)]
-    pub hostname: String,
-    /// Whether its Server waits to be reached at the Relay now. A connection
-    /// that has died unannounced waits until the Relay finds that out.
-    #[serde(default)]
-    pub waiting: bool,
-}
-
-/// A Login a Relay lists, or something in its place this build cannot read: a
-/// later release's, or a Relay's mistake.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum ListedEntry {
-    Login(ListedLogin),
-    Unreadable(serde::de::IgnoredAny),
-}
-
-/// The Logins named in a list, what this build cannot read of it left out, so
-/// one entry no Login could be costs a Server no more than that entry.
-fn recognized_logins<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Vec<ListedLogin>, D::Error> {
-    Ok(Vec::<ListedEntry>::deserialize(deserializer)?
-        .into_iter()
-        .filter_map(|entry| match entry {
-            ListedEntry::Login(login) => Some(login),
-            ListedEntry::Unreadable(_) => None,
-        })
-        .collect())
 }
 
 /// The Account a Login stands under, as a Relay names it to the Server: by
@@ -501,14 +374,14 @@ mod tests {
     #[test]
     fn what_either_side_says_tolerates_fields_it_does_not_recognize() {
         let hello: ServerMessage = serde_json::from_str(
-            r#"{"type":"hello","versions":["unstable-1"],"key":"AAEC","later":{"field":1}}"#,
+            r#"{"type":"hello","versions":["unstable-2"],"key":"AAEC","later":{"field":1}}"#,
         )
         .expect("an unknown field is ignored");
         assert_eq!(
             hello,
             ServerMessage::Hello {
-                versions: vec![Version::Unstable(1)],
-                key: Bytes(vec![0, 1, 2]),
+                versions: vec![Version::Unstable(2)],
+                identity: Bytes(vec![0, 1, 2]),
             }
         );
         let refused: RelayMessage = serde_json::from_str(
@@ -613,27 +486,29 @@ mod tests {
 
     #[test]
     fn a_list_tolerates_what_it_does_not_recognize_entry_by_entry() {
-        let answer: RelayMessage = serde_json::from_str(
-            r#"{"type":"logins","later":1,"logins":[
-                {"key":"AAEC","hostname":"workstation","waiting":true,"seen":"never"},
-                {"key":"not base64!","hostname":"broken","waiting":true},
-                {"hostname":"no key"},
+        let fp1 = Fingerprint::from_bytes([0x11; 32]);
+        let fp2 = Fingerprint::from_bytes([0x22; 32]);
+        let answer: RelayMessage = serde_json::from_str(&format!(
+            r#"{{"type":"logins","later":1,"logins":[
+                {{"fingerprint":"{fp1}","hostname":"workstation","waiting":true,"seen":"never"}},
+                {{"fingerprint":"not-hex!","hostname":"broken","waiting":true}},
+                {{"hostname":"no fingerprint"}},
                 7,
-                {"key":"AwQF"}
-            ]}"#,
-        )
+                {{"fingerprint":"{fp2}"}}
+            ]}}"#
+        ))
         .expect("what cannot be read of a list costs only that");
         assert_eq!(
             answer,
             RelayMessage::Logins {
                 logins: vec![
                     ListedLogin {
-                        key: Bytes(vec![0, 1, 2]),
+                        fingerprint: fp1,
                         hostname: "workstation".to_owned(),
                         waiting: true,
                     },
                     ListedLogin {
-                        key: Bytes(vec![3, 4, 5]),
+                        fingerprint: fp2,
                         hostname: String::new(),
                         waiting: false,
                     },
@@ -703,17 +578,18 @@ mod tests {
             hello,
             ServerMessage::Hello {
                 versions: vec![Version::Unstable(2), Version::Stable(7)],
-                key: Bytes(Vec::new()),
+                identity: Bytes(Vec::new()),
             }
         );
     }
 
     #[test]
     fn messages_survive_the_wire_unchanged() {
+        let fp = Fingerprint::from_bytes([0x44; 32]);
         for message in [
             ServerMessage::Hello {
                 versions: SPOKEN.to_vec(),
-                key: Bytes(vec![9; 91]),
+                identity: Bytes(vec![9; 91]),
             },
             ServerMessage::Proof {
                 signature: Bytes(vec![1; 70]),
@@ -723,9 +599,7 @@ mod tests {
             },
             ServerMessage::Forget,
             ServerMessage::Wait,
-            ServerMessage::Join {
-                server: Bytes(vec![4; 91]),
-            },
+            ServerMessage::Join { server: fp },
             ServerMessage::Accept {
                 join: Bytes(vec![5; 32]),
             },
@@ -739,7 +613,7 @@ mod tests {
         }
         for message in [
             RelayMessage::Challenge {
-                version: Version::Unstable(1),
+                version: Version::Unstable(2),
                 nonce: Bytes(vec![7; NONCE_LEN]),
                 relay: "https://relay.example.com".to_owned(),
             },
@@ -763,7 +637,7 @@ mod tests {
             RelayMessage::Joined,
             RelayMessage::Logins {
                 logins: vec![ListedLogin {
-                    key: Bytes(vec![6; 91]),
+                    fingerprint: fp,
                     hostname: "workstation".to_owned(),
                     waiting: true,
                 }],

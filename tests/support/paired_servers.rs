@@ -208,7 +208,7 @@ impl HostedServer {
     }
 
     /// The key it Serves by and is a Peer by, once it has done either.
-    pub fn identity(&self) -> rcgen::KeyPair {
+    pub fn identity(&self) -> shaman_identity::IdentitySigner {
         identity_in(self.config.data_dir())
     }
 

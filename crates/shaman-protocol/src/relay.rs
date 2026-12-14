@@ -280,24 +280,22 @@ pub enum RelayMachinesAnswer {
     NotListed,
 }
 
-/// A machine a Relay listed. Nothing here has been checked but that the key
-/// could be one: a hostname is whatever that machine said, and a key the
-/// Relay's word.
+/// A machine a Relay listed. Nothing here has been verified beyond the
+/// Relay's word: a hostname is whatever that machine reported, and the full
+/// fingerprint is a routing hint only (ADR-0115).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RelayMachine {
-    /// The identity key the Relay ties its Login to, as unpadded URL-safe
-    /// base64: what a join there would name it by.
-    pub key: String,
-    /// That key's fingerprint, by which it is known here.
+    /// Full 64-character lowercase hex BLAKE3-256 fingerprint pin of the
+    /// listed machine's identity.
     pub fingerprint: String,
     /// What can safely be shown of the hostname it reported, or of its
     /// fingerprint where nothing of that can be.
     pub hostname: String,
     /// Whether it waits to be reached at the Relay now.
     pub waiting: bool,
-    /// The name of the Remote this Server is paired with by that key, where
-    /// it is. Matching opens nothing, so a Relay lying about a key has a
+    /// The name of the Remote this Server is paired with by that fingerprint,
+    /// where it is. Matching opens nothing, so a Relay lying about a pin has a
     /// machine named as something it is not, and no more.
     pub remote: Option<String>,
 }
