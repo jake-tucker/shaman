@@ -1122,6 +1122,7 @@ impl PhoneEnclaveKey for TestEnclaveKey {
 #[derive(Default)]
 struct TestEnclave {
     signed: Arc<AtomicU64>,
+    only_65: bool,
 }
 
 impl PhoneEnclaveBridge for TestEnclave {
@@ -1129,8 +1130,8 @@ impl PhoneEnclaveBridge for TestEnclave {
         true
     }
 
-    fn supports_algorithm(&self, _algorithm: PhoneKeyAlgorithm) -> bool {
-        true
+    fn supports_algorithm(&self, algorithm: PhoneKeyAlgorithm) -> bool {
+        !self.only_65 || algorithm == PhoneKeyAlgorithm::MlDsa65
     }
 
     fn create_key(
@@ -1213,6 +1214,29 @@ pub struct Window {
 impl Phone {
     pub fn new() -> Self {
         Self::with(timings())
+    }
+
+    /// A phone whose Secure Enclave bridge confirms lack of ML-DSA-87 support
+    /// and selects Secure Enclave ML-DSA-65 instead.
+    pub fn new_ml_dsa_65() -> Self {
+        let directory = tempfile::tempdir().expect("create the phone's directory");
+        let enclave = Arc::new(TestEnclave {
+            only_65: true,
+            ..TestEnclave::default()
+        });
+        let store = Arc::new(TestBlobStore::default());
+        let timings = timings();
+        let protocol = PairingProtocol::CURRENT;
+        let core = open(&directory, &enclave, &store, timings, protocol);
+        Self {
+            directory,
+            enclave,
+            store,
+            timings,
+            protocol,
+            first: Some(Window::of(&core)),
+            core,
+        }
     }
 
     /// A phone whose core waits as `timings` say.

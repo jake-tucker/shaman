@@ -9,6 +9,7 @@ use std::{
     fmt,
     net::SocketAddr,
     sync::{Arc, RwLock},
+    time::Duration,
 };
 
 use anyhow::{Context, Result};
@@ -23,7 +24,10 @@ use shaman_identity::{
     SignContext,
 };
 use shaman_protocol::{PeerGrant, SessionError, SessionErrorCode, Way};
-use tokio::net::TcpStream;
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
+};
 use tokio_rustls::{TlsConnector, client::TlsStream};
 use uuid::Uuid;
 
@@ -35,6 +39,7 @@ use crate::{
     EnrollmentPhase, EnrollmentResponse, MULTIPLEXED, PAIRING_ANSWER_BUDGET,
     PAIRING_WITHDRAWAL_PATH, PairingFailure, PairingHealth, PairingProtocol, SERVING_IDENTITY_NAME,
     invite_v2::{InviteToken, InviteV2},
+    relay::v2::{CarriedStream, PqDialer, Stop},
     small_answer,
 };
 
@@ -317,6 +322,99 @@ pub async fn dial_direct_pq_tls_with_context(
     ),
     PqDialError,
 > {
+    let tcp = TcpStream::connect(addr)
+        .await
+        .with_context(|| format!("connect TCP to {addr}"))
+        .map_err(PqDialError::Transport)?;
+    connect_pq_tls_over_stream(tcp, expected_pin, signer, enrollment_token, sign_context).await
+}
+
+/// Opens a fresh `unstable-2` carried connection through `relay_address` and
+/// completes end-to-end PQ mTLS 1.3 pinning `expected_pin`.
+pub async fn dial_carried_pq_tls(
+    dialer: &PqDialer,
+    relay_address: &str,
+    expected_pin: Fingerprint,
+    signer: &IdentitySigner,
+    enrollment_token: Option<&InviteToken>,
+    answer_timeout: Duration,
+    stop: Arc<Stop>,
+) -> std::result::Result<
+    (
+        TlsStream<CarriedStream>,
+        AuthenticatedServerConnection,
+        PqClientTls,
+    ),
+    PqDialError,
+> {
+    dial_carried_pq_tls_with_context(
+        dialer,
+        relay_address,
+        expected_pin,
+        signer,
+        enrollment_token,
+        answer_timeout,
+        stop,
+        SignContext::local(),
+    )
+    .await
+}
+
+/// Opens a fresh `unstable-2` carried connection through `relay_address` and
+/// completes end-to-end PQ mTLS 1.3 with an explicit [`SignContext`].
+#[allow(clippy::too_many_arguments)]
+pub async fn dial_carried_pq_tls_with_context(
+    dialer: &PqDialer,
+    relay_address: &str,
+    expected_pin: Fingerprint,
+    signer: &IdentitySigner,
+    enrollment_token: Option<&InviteToken>,
+    answer_timeout: Duration,
+    stop: Arc<Stop>,
+    sign_context: SignContext,
+) -> std::result::Result<
+    (
+        TlsStream<CarriedStream>,
+        AuthenticatedServerConnection,
+        PqClientTls,
+    ),
+    PqDialError,
+> {
+    let carried = dialer
+        .join_with_context(
+            relay_address,
+            signer,
+            expected_pin,
+            answer_timeout,
+            stop,
+            sign_context.clone(),
+        )
+        .await
+        .map_err(|err| {
+            PqDialError::Transport(anyhow::anyhow!(
+                "carried relay join via {relay_address} failed: {err:?}"
+            ))
+        })?;
+    connect_pq_tls_over_stream(
+        carried,
+        expected_pin,
+        signer,
+        enrollment_token,
+        sign_context,
+    )
+    .await
+}
+
+async fn connect_pq_tls_over_stream<S>(
+    transport: S,
+    expected_pin: Fingerprint,
+    signer: &IdentitySigner,
+    enrollment_token: Option<&InviteToken>,
+    sign_context: SignContext,
+) -> std::result::Result<(TlsStream<S>, AuthenticatedServerConnection, PqClientTls), PqDialError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let client_tls = pq_client_config(
         expected_pin,
         signer,
@@ -324,24 +422,20 @@ pub async fn dial_direct_pq_tls_with_context(
         vec![MULTIPLEXED.to_vec()],
     )
     .map_err(PqDialError::Transport)?;
-    let tcp = TcpStream::connect(addr)
-        .await
-        .with_context(|| format!("connect TCP to {addr}"))
-        .map_err(PqDialError::Transport)?;
     let server_name = ServerName::try_from(SERVING_IDENTITY_NAME)
         .expect("SERVING_IDENTITY_NAME is a valid TLS server name");
     let connector = TlsConnector::from(client_tls.config.clone());
-    let stream = match pq_tls_connect_with_context(&connector, server_name, tcp, sign_context).await
-    {
-        Ok(stream) => stream,
-        Err(err) => {
-            let source = anyhow::Error::new(err).context("PQ mTLS 1.3 handshake failed");
-            return Err(match client_tls.verifier.last_failure() {
-                Some(failure) => PqDialError::Auth { failure, source },
-                None => PqDialError::Transport(source),
-            });
-        }
-    };
+    let stream =
+        match pq_tls_connect_with_context(&connector, server_name, transport, sign_context).await {
+            Ok(stream) => stream,
+            Err(err) => {
+                let source = anyhow::Error::new(err).context("PQ mTLS 1.3 handshake failed");
+                return Err(match client_tls.verifier.last_failure() {
+                    Some(failure) => PqDialError::Auth { failure, source },
+                    None => PqDialError::Transport(source),
+                });
+            }
+        };
     let authenticated =
         AuthenticatedServerConnection::from_client_connection(stream.get_ref().1, &expected_pin)
             .map_err(|err| {
@@ -376,6 +470,18 @@ pub struct PqDirectTarget<'a> {
     pub enrollment_token: Option<&'a InviteToken>,
 }
 
+/// Relay dialler, canonical relay address, expected serving pin, local signer,
+/// and optional enrolment token for a fresh carried PQ mTLS 1.3 connection.
+pub struct PqCarriedTarget<'a> {
+    pub dialer: &'a PqDialer,
+    pub relay_address: &'a str,
+    pub expected_pin: Fingerprint,
+    pub signer: &'a IdentitySigner,
+    pub enrollment_token: Option<&'a InviteToken>,
+    pub answer_timeout: Duration,
+    pub stop: Arc<Stop>,
+}
+
 /// Sends a single HTTP/2 request over a brand-new direct PQ mTLS 1.3
 /// connection, bounding the response body to [`PAIRING_ANSWER_BUDGET`] before
 /// buffering, then closes the connection.
@@ -393,6 +499,43 @@ pub async fn send_fresh_direct_request(
         target.enrollment_token,
     )
     .await?;
+    send_fresh_pq_http2_request(stream, server, protocol, method, path, body).await
+}
+
+/// Sends a single HTTP/2 request over a brand-new carried (`unstable-2` relay)
+/// PQ mTLS 1.3 connection, bounding the response body to
+/// [`PAIRING_ANSWER_BUDGET`] before buffering, then closes the connection.
+pub async fn send_fresh_carried_request(
+    target: PqCarriedTarget<'_>,
+    protocol: PairingProtocol,
+    method: Method,
+    path: &str,
+    body: Bytes,
+) -> std::result::Result<PqHttpOutcome, PqDialError> {
+    let (stream, server, _tls) = dial_carried_pq_tls(
+        target.dialer,
+        target.relay_address,
+        target.expected_pin,
+        target.signer,
+        target.enrollment_token,
+        target.answer_timeout,
+        target.stop,
+    )
+    .await?;
+    send_fresh_pq_http2_request(stream, server, protocol, method, path, body).await
+}
+
+async fn send_fresh_pq_http2_request<S>(
+    stream: TlsStream<S>,
+    server: AuthenticatedServerConnection,
+    protocol: PairingProtocol,
+    method: Method,
+    path: &str,
+    body: Bytes,
+) -> std::result::Result<PqHttpOutcome, PqDialError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (mut sender, connection) = http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
         .await
         .context("HTTP/2 handshake over PQ mTLS")
@@ -529,6 +672,158 @@ pub async fn dial_health_direct(
     Ok((outcome.status, health, outcome.server))
 }
 
+/// Sends a single `Prepare` request over a fresh carried (`unstable-2` relay)
+/// PQ mTLS 1.3 connection.
+#[allow(clippy::too_many_arguments)]
+pub async fn dial_enroll_prepare_carried(
+    dialer: &PqDialer,
+    relay_address: &str,
+    invite: &InviteV2,
+    signer: &IdentitySigner,
+    protocol: PairingProtocol,
+    answer_timeout: Duration,
+    stop: Arc<Stop>,
+) -> std::result::Result<(EnrollmentResponse, AuthenticatedServerConnection), PairingFailure> {
+    let req = EnrollmentRequestV2 {
+        protocol_version: protocol.version,
+        phase: EnrollmentPhase::Prepare,
+        hostname: None,
+        offer: None,
+    };
+    send_enrollment_phase_carried(
+        dialer,
+        relay_address,
+        invite,
+        signer,
+        protocol,
+        answer_timeout,
+        stop,
+        &req,
+    )
+    .await
+}
+
+/// Sends a single `Commit` request over a fresh carried (`unstable-2` relay)
+/// PQ mTLS 1.3 connection.
+#[allow(clippy::too_many_arguments)]
+pub async fn dial_enroll_commit_carried(
+    dialer: &PqDialer,
+    relay_address: &str,
+    invite: &InviteV2,
+    signer: &IdentitySigner,
+    protocol: PairingProtocol,
+    hostname: Option<String>,
+    offer: Option<Uuid>,
+    answer_timeout: Duration,
+    stop: Arc<Stop>,
+) -> std::result::Result<(EnrollmentResponse, AuthenticatedServerConnection), PairingFailure> {
+    let req = EnrollmentRequestV2 {
+        protocol_version: protocol.version,
+        phase: EnrollmentPhase::Commit,
+        hostname,
+        offer,
+    };
+    send_enrollment_phase_carried(
+        dialer,
+        relay_address,
+        invite,
+        signer,
+        protocol,
+        answer_timeout,
+        stop,
+        &req,
+    )
+    .await
+}
+
+/// Performs full v2 Prepare + Commit over two separate freshly authenticated
+/// carried (`unstable-2` relay) PQ mTLS 1.3 connections, taking the token
+/// exclusively via the client leaf CN (no HTTP token).
+#[allow(clippy::too_many_arguments)]
+pub async fn redeem_invite_v2_carried(
+    dialer: &PqDialer,
+    relay_address: &str,
+    invite: &InviteV2,
+    signer: &IdentitySigner,
+    protocol: PairingProtocol,
+    peer_name: Option<String>,
+    offer: Option<Uuid>,
+    answer_timeout: Duration,
+    stop: Arc<Stop>,
+) -> std::result::Result<PqRedemptionOutcome, PairingFailure> {
+    let (prepare, prepare_server) = dial_enroll_prepare_carried(
+        dialer,
+        relay_address,
+        invite,
+        signer,
+        protocol,
+        answer_timeout,
+        Arc::clone(&stop),
+    )
+    .await?;
+    let (commit, commit_server) = dial_enroll_commit_carried(
+        dialer,
+        relay_address,
+        invite,
+        signer,
+        protocol,
+        peer_name,
+        offer,
+        answer_timeout,
+        stop,
+    )
+    .await?;
+    debug_assert_eq!(prepare_server.fingerprint(), commit_server.fingerprint());
+    Ok(PqRedemptionOutcome {
+        prepare,
+        commit,
+        server_identity: commit_server.identity().clone(),
+    })
+}
+
+/// Sends `GET /health` over a fresh non-enrolment carried (`unstable-2` relay)
+/// PQ mTLS 1.3 connection.
+#[allow(clippy::too_many_arguments)]
+pub async fn dial_health_carried(
+    dialer: &PqDialer,
+    relay_address: &str,
+    expected_pin: Fingerprint,
+    signer: &IdentitySigner,
+    protocol: PairingProtocol,
+    answer_timeout: Duration,
+    stop: Arc<Stop>,
+) -> std::result::Result<
+    (
+        StatusCode,
+        Option<PairingHealth>,
+        AuthenticatedServerConnection,
+    ),
+    PqDialError,
+> {
+    let outcome = send_fresh_carried_request(
+        PqCarriedTarget {
+            dialer,
+            relay_address,
+            expected_pin,
+            signer,
+            enrollment_token: None,
+            answer_timeout,
+            stop,
+        },
+        protocol,
+        Method::GET,
+        "/health",
+        Bytes::new(),
+    )
+    .await?;
+    let health = if outcome.status.is_success() {
+        serde_json::from_slice(&outcome.body).ok()
+    } else {
+        None
+    };
+    Ok((outcome.status, health, outcome.server))
+}
+
 /// Sends `POST /v1/pairing/withdrawal` over a fresh non-enrolment direct PQ
 /// mTLS 1.3 connection.
 pub async fn dial_withdrawal_direct(
@@ -574,7 +869,44 @@ async fn send_enrollment_phase_direct(
         body,
     )
     .await
-    .map_err(|err| match err {
+    .map_err(map_dial_error_to_pairing_failure)?;
+    decode_enrollment_http_outcome(outcome).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_enrollment_phase_carried(
+    dialer: &PqDialer,
+    relay_address: &str,
+    invite: &InviteV2,
+    signer: &IdentitySigner,
+    protocol: PairingProtocol,
+    answer_timeout: Duration,
+    stop: Arc<Stop>,
+    request: &EnrollmentRequestV2,
+) -> std::result::Result<(EnrollmentResponse, AuthenticatedServerConnection), PairingFailure> {
+    let body = Bytes::from(serde_json::to_vec(request).expect("EnrollmentRequestV2 encodes"));
+    let outcome = send_fresh_carried_request(
+        PqCarriedTarget {
+            dialer,
+            relay_address,
+            expected_pin: invite.serving_pin,
+            signer,
+            enrollment_token: Some(&invite.token),
+            answer_timeout,
+            stop,
+        },
+        protocol,
+        Method::POST,
+        ENROLL_PATH,
+        body,
+    )
+    .await
+    .map_err(map_dial_error_to_pairing_failure)?;
+    decode_enrollment_http_outcome(outcome).await
+}
+
+fn map_dial_error_to_pairing_failure(err: PqDialError) -> PairingFailure {
+    match err {
         PqDialError::Auth { failure, .. } => match failure {
             PeerAuthFailure::Unsupported(_) => PairingFailure::new(
                 SessionErrorCode::PairingPeerBehind,
@@ -601,8 +933,12 @@ async fn send_enrollment_phase_direct(
             SessionErrorCode::PairingConnectionFailed,
             "Could not complete post-quantum enrolment request",
         ),
-    })?;
+    }
+}
 
+async fn decode_enrollment_http_outcome(
+    outcome: PqHttpOutcome,
+) -> std::result::Result<(EnrollmentResponse, AuthenticatedServerConnection), PairingFailure> {
     if outcome.status.is_success() {
         let response = http::Response::builder()
             .status(outcome.status)

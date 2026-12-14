@@ -6312,6 +6312,7 @@ version = "0.1.0"
 dependencies = [
  "ring",
  "serde_json",
+ "shaman-identity",
 ]
 
 [[package]]

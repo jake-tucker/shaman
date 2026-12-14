@@ -407,8 +407,30 @@ impl PqDialer {
         answer_timeout: Duration,
         stop: Arc<Stop>,
     ) -> Result<CarriedStream, JoinFailureV2> {
+        self.join_with_context(
+            address,
+            signer,
+            server,
+            answer_timeout,
+            stop,
+            SignContext::local(),
+        )
+        .await
+    }
+
+    /// Joins `signer` to the waiting server identified by its full 32-byte
+    /// fingerprint `server` at `address` with an explicit [`SignContext`].
+    pub async fn join_with_context(
+        &self,
+        address: &str,
+        signer: &IdentitySigner,
+        server: Fingerprint,
+        answer_timeout: Duration,
+        stop: Arc<Stop>,
+        sign_context: SignContext,
+    ) -> Result<CarriedStream, JoinFailureV2> {
         let (mut conversation, login) = self
-            .open(address, signer, answer_timeout)
+            .open_with_context(address, signer, answer_timeout, sign_context)
             .await
             .map_err(JoinFailureV2::Dial)?;
         if login.is_none() {

@@ -83,7 +83,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: shellcheck scripts/install.sh scripts/test-install.sh
+      - run: shellcheck scripts/install.sh scripts/test-install.sh scripts/pq-physical-validation.sh
       - name: Lint the release signing wizard
         run: shellcheck scripts/release-signing-wizard.sh
       - name: Install desktop-file-utils
@@ -248,32 +248,52 @@ jobs:
         # Build the test harnesses and skip linking the examples. Clippy checks all targets above.
         run: cargo nextest run --locked --tests --no-fail-fast --target "$TARGET"
 
+      # Explicitly require all 16 direct and carried (unstable-2 relay) strategy pair & reconnect
+      # combinations plus all unstable-2 relay proof tests on every platform.
+      - name: Verify post-quantum 16-combination matrix and relay proofs
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: |
+          cargo nextest run --locked --tests --no-fail-fast --target "$TARGET" --no-tests=fail \
+            -E 'test(all_16_ordered_strategies) | test(all_16_ordered_strategy_pairs) | (package(shaman-relay) & binary(unstable_2))'
+
+      # Explicitly require Windows Software KSP, DPAPI, and no-TPM probe checks on both Windows
+      # architectures (x86_64 and aarch64) alongside fake CNG custody tests run in Test above.
+      - name: Verify Windows KSP, DPAPI, and no-TPM probe
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && runner.os == 'Windows' }}
+        run: |
+          cargo nextest run --locked --lib --no-fail-fast --target "$TARGET" --no-tests=fail \
+            -E 'package(shaman) & (test(windows_dpapi) | test(windows_software_ksp) | test(windows_pq_backend_probe))'
+
       # The Linux TPM's tests are ignored where they run by default, as they need swtpm on PATH (ADR-0097); each starts an
-      # swtpm of its own over a state directory of its own, which nothing outlives, so they run side by side.
+      # swtpm of its own over a state directory of its own, which nothing outlives, so they run side by side. Runs on both
+      # x86_64 (ubuntu-24.04) and aarch64 (ubuntu-24.04-arm), covering sealing under the TPM parent, restart, wrong-parent
+      # refusal, corrupt blobs, and wipe recovery.
       - name: Test Linux TPM (swtpm)
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && runner.os == 'Linux' }}
-        run: cargo nextest run --locked --tests --no-fail-fast --target "$TARGET" --run-ignored only -E 'test(swtpm)'
+        run: cargo nextest run --locked --tests --no-fail-fast --target "$TARGET" --no-tests=fail --run-ignored only -E 'test(swtpm)'
 
       # The Secure Enclave's tests are ignored where they run by default, as a Mac may have no chip to run them on
-      # (ADR-0097); each makes its keys afresh and keeps nothing in any keychain. Hosted macos-15 runners are virtual
-      # machines on Apple silicon, and whether they offer the chip is unverified until this step first runs in CI. One
-      # that does not fails at once, saying so, rather than leave the tests proving nothing.
+      # (ADR-0097); each makes its keys afresh and keeps nothing in any keychain. Hosted macos-15 runners retain pre-26
+      # Mac hybrid (SE P-256 + ML-DSA-65) coverage while skipping ML-DSA native enclave checks on confirmed lack of OS
+      # support. Required macos-26 ML-DSA-87 and ML-DSA-65 probing runs in `macos-26-enclave-probe` below.
       - name: Build the Secure Enclave tests
         id: build-enclave-tests
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && runner.os == 'macOS' }}
         run: cargo nextest run --locked --tests --target "$TARGET" --no-run
 
-      - name: Test the Secure Enclave
+      - name: Test the Secure Enclave (pre-26 Mac hybrid coverage)
         if: ${{ !cancelled() && steps.build-enclave-tests.outcome == 'success' && runner.os == 'macOS' }}
         run: |
           set -euo pipefail
+          sw_vers
+          xcrun --show-sdk-version
           # Built by the step above, so a failure here is the one test's: that the chip is there.
-          if ! cargo nextest run --locked --tests --target "$TARGET" --run-ignored only \
+          if ! cargo nextest run --locked --tests --target "$TARGET" --no-tests=fail --run-ignored only \
             -E 'package(shaman-macos-enclave) & test(=enclave::tests::secure_enclave_is_available)'; then
             echo "::error::SecureEnclave.isAvailable is false on this runner, so no test of the Secure Enclave can run."
             exit 1
           fi
-          cargo nextest run --locked --tests --no-fail-fast --target "$TARGET" --run-ignored only -E 'test(secure_enclave)'
+          cargo nextest run --locked --tests --no-fail-fast --target "$TARGET" --no-tests=fail --run-ignored only -E 'test(secure_enclave)'
 
       - name: Test install.sh on macOS
         if: runner.os == 'macOS'
@@ -284,6 +304,57 @@ jobs:
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-install.ps1
           pwsh -NoProfile -File scripts/test-install.ps1
+
+  # Required macOS 26 Secure Enclave capability probe for BOTH ML-DSA-87 and ML-DSA-65 (Spec #1130, Decision #1129,
+  # Issue #1147). Reports each algorithm's capability and runs create, envelope persistence, reopen, sign, and
+  # independent verification wherever supported; skips ONLY confirmed lack of support and surfaces lost support for
+  # investigation. Unexpected errors fail the job. Virtual runner results provide API/integration evidence only and
+  # never substitute for physical Apple silicon release validation.
+  macos-26-enclave-probe:
+    name: macOS 26 Secure Enclave probe
+    if: ${{ !inputs.tag }}
+    runs-on: macos-26
+    permissions:
+      contents: read
+    env:
+      TARGET: aarch64-apple-darwin
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the toolchain
+        run: *toolchain
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: macos-26-enclave-probe
+          cache-on-failure: true
+
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        with:
+          tool: cargo-nextest
+
+      - name: Probe macOS 26 Secure Enclave (P-256, ML-DSA-87, ML-DSA-65)
+        run: |
+          set -euo pipefail
+          sw_vers
+          xcrun --show-sdk-version
+          cargo run --locked --target "$TARGET" --example pq_apple_harness -- --mode probe
+
+      - name: Test Secure Enclave ML-DSA-87, ML-DSA-65, hybrid, and wrong-initializer isolation
+        run: |
+          set -euo pipefail
+          if ! cargo nextest run --locked --tests --target "$TARGET" --no-tests=fail --run-ignored only \
+            -E 'package(shaman-macos-enclave) & test(=enclave::tests::secure_enclave_is_available)'; then
+            echo "::error::SecureEnclave.isAvailable is false on macos-26 runner."
+            exit 1
+          fi
+          cargo nextest run --locked --tests --no-fail-fast --target "$TARGET" --no-tests=fail --run-ignored only \
+            -E 'test(secure_enclave)'
 
   build:
     name: Build ${{ matrix.target }}

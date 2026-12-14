@@ -219,6 +219,69 @@ async fn pairing_names_both_sides_turns_the_outlook_and_survives_a_relaunch() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn pairing_and_relaunch_succeed_with_ml_dsa_65_phone_identity() {
+    let server = ServingServer::start("thin-pair-65").await;
+    let invite = server
+        .invite(vec![Way::Direct(server.serving_address())])
+        .await;
+    let phone = Phone::new_ml_dsa_65();
+
+    let paired = phone
+        .window
+        .confirm_pairing(invite, DESK.to_owned(), "Pocket-65".to_owned())
+        .await;
+    assert_eq!(
+        paired,
+        PairingOutcome::Paired {
+            name: DESK.to_owned()
+        }
+    );
+
+    let device = phone.device().await;
+    assert_eq!(device.name, "Pocket-65");
+    assert_eq!(device.identity_status, "In the Secure Enclave (ML-DSA-65)");
+    assert_eq!(device.fingerprint.len(), 64);
+
+    let peers = server.peers().await;
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].name, "Pocket-65");
+    assert_eq!(peers[0].fingerprint, phone.fingerprint());
+    let peer_identity = peers[0]
+        .identity
+        .as_ref()
+        .expect("server records phone ML-DSA-65 identity details");
+    assert_eq!(
+        peer_identity.strategy,
+        shaman::protocol::IdentityStrategyTag::Hardware
+    );
+    assert_eq!(
+        peer_identity.algorithm,
+        shaman::protocol::IdentityAlgorithmTag::MlDsa65
+    );
+
+    let phone = phone.relaunched();
+    let relaunched_device = phone.device().await;
+    assert_eq!(relaunched_device.fingerprint, device.fingerprint);
+    assert_eq!(
+        relaunched_device.identity_status,
+        "In the Secure Enclave (ML-DSA-65)"
+    );
+    let servers = phone
+        .servers_until(|servers| {
+            servers
+                .remotes
+                .first()
+                .is_some_and(|remote| remote.ways[0].state == WayState::Answering)
+        })
+        .await;
+    assert_eq!(servers.remotes.len(), 1);
+    assert_eq!(servers.remotes[0].name, DESK);
+
+    phone.shutdown();
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn pairing_keeps_dialling_until_a_way_answers() {
     let server = ServingServer::start("thin-keeps-dialling").await;
     let gate = Gate::held(server.serving_address()).await;

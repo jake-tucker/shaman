@@ -24,10 +24,13 @@ pub use admission::{
 };
 
 pub use enrolment::{
-    ENROLL_PATH, EnrollmentRequestV2, PqDialError, PqDirectTarget, PqHttpOutcome,
-    PqRedemptionOutcome, PqRemoteStore, PqStoredRemote, dial_direct_pq_tls,
-    dial_direct_pq_tls_with_context, dial_enroll_commit_direct, dial_enroll_prepare_direct,
-    dial_health_direct, dial_withdrawal_direct, redeem_invite_v2_direct, send_fresh_direct_request,
+    ENROLL_PATH, EnrollmentRequestV2, PqCarriedTarget, PqDialError, PqDirectTarget, PqHttpOutcome,
+    PqRedemptionOutcome, PqRemoteStore, PqStoredRemote, dial_carried_pq_tls,
+    dial_carried_pq_tls_with_context, dial_direct_pq_tls, dial_direct_pq_tls_with_context,
+    dial_enroll_commit_carried, dial_enroll_commit_direct, dial_enroll_prepare_carried,
+    dial_enroll_prepare_direct, dial_health_carried, dial_health_direct, dial_withdrawal_direct,
+    redeem_invite_v2_carried, redeem_invite_v2_direct, send_fresh_carried_request,
+    send_fresh_direct_request,
 };
 pub use leaf::{
     ID_ALG_UNSIGNED_OID_STR, ID_RDNA_UNSIGNED_OID_STR, LeafError, LeafRole,

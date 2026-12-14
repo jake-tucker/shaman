@@ -11,7 +11,12 @@ on:
     paths:
       - "ios/**"
       - "assets/icon/AppIcon.icon/**"
+      - "crates/shaman-identity/**"
+      - "crates/shaman-pairing/**"
+      - "crates/shaman-protocol/**"
+      - "crates/shaman-relay-protocol/**"
       - "crates/shaman-thin-client/**"
+      - "crates/shaman-tls/**"
       - "scripts/build-ios-core.sh"
       - "scripts/ios-simulator.sh"
       - "scripts/ios-test.sh"
