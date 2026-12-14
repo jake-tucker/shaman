@@ -31,6 +31,11 @@ pub const UNREADABLE_MARKER: &str = concat!("[", unreadable!(), "]");
 /// it says it of itself.
 pub const SETTLED: &str = "Settled";
 
+/// The accessible name includes the count even when the shelf is closed.
+pub fn settled_label(total: usize) -> String {
+    format!("{SETTLED}, {total}")
+}
+
 /// What the context menu's items say: to open a row's Session, move it to the
 /// shelf it is not on, rename it, choose its Icon, or delete it.
 pub const OPEN: &str = "Open";

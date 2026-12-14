@@ -113,6 +113,12 @@ impl ClientModel {
         Some(open.clone())
     }
 
+    /// A manual Settle may name the open session itself or the sidebar row
+    /// heading the tree being viewed. A catalog update alone never leaves it.
+    pub fn leaves_on_settlement(&self, session: &SessionReference) -> bool {
+        self.open.route() == Some(session) || self.sidebar_highlight().as_ref() == Some(session)
+    }
+
     /// The Session that directly spawned the open Subagent's Session, on
     /// whichever Server it lives: where the followed tree holds the open
     /// Session, the spawner its entry names there — so stepping back walks
@@ -1237,6 +1243,19 @@ mod tests {
             assert_eq!(bar.posture.as_deref(), Some("Accept edits (capped)"));
             assert_eq!(bar.why_posture_capped.as_deref(), Some(capped_by));
         }
+    }
+
+    #[test]
+    fn settling_the_highlighted_parent_leaves_its_open_subagent_for_the_landing() {
+        let (mut model, p, r, _) = local_tree_with_remote_subagents();
+        let remote = SessionReference::new(studio(), r);
+        open_attached(&mut model, remote, remote_subagent_snapshot(r, p));
+        let parent = SessionReference::new(Outlook::Local, p);
+        assert_eq!(model.sidebar_highlight().as_ref(), Some(&parent));
+        model
+            .apply(ClientEvent::SessionSettled { session: parent })
+            .unwrap();
+        assert!(model.open().route().is_none());
     }
 
     #[test]

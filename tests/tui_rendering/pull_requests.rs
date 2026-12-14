@@ -496,32 +496,30 @@ fn a_row_of_one_line_leaves_the_rest_to_a_card_at_the_foot() {
 
 #[test]
 fn a_row_linking_none_says_what_is_not_pushed_and_a_settled_one_its_pull_request() {
-    let mut desk = Desk::open();
-    let mut status = tree(desk.checkout.repository.clone(), &[]);
-    status.ahead_count = 3;
-    desk.stands(status);
-    let mut settled = listed_session(
-        shaman::protocol::SessionId::new(),
-        "An older thing",
-        desk.holder.path(),
-        NOW,
-        NOW,
-    );
-    if let SessionListItem::Readable(summary) = &mut settled {
-        summary.settled_at = Some(SessionTimestamp(NOW));
-        let mut merged = link(138, "An older thing");
-        merged.snapshot.as_mut().unwrap().state = PullRequestState::Merged;
-        summary.linked_pull_requests = vec![merged];
-    }
     for density in [
         SidebarRowDensity::Detailed,
         SidebarRowDensity::Balanced,
         SidebarRowDensity::Compact,
     ] {
-        desk.list(density, vec![settled.clone()]);
-        if desk.frame(WIDE).contains("▸ Settled") {
-            desk.click(WIDE, "▸ Settled");
+        let mut desk = Desk::open();
+        let mut status = tree(desk.checkout.repository.clone(), &[]);
+        status.ahead_count = 3;
+        desk.stands(status);
+        let mut settled = listed_session(
+            shaman::protocol::SessionId::new(),
+            "An older thing",
+            desk.holder.path(),
+            NOW,
+            NOW,
+        );
+        if let SessionListItem::Readable(summary) = &mut settled {
+            summary.settled_at = Some(SessionTimestamp(NOW));
+            let mut merged = link(138, "An older thing");
+            merged.snapshot.as_mut().unwrap().state = PullRequestState::Merged;
+            summary.linked_pull_requests = vec![merged];
         }
+        desk.list(density, vec![settled]);
+        desk.click(WIDE, "▸ Settled");
         let frame = desk.frame(WIDE);
         assert_shows(&frame, &["↑3"]);
         assert_hides(&frame, &[" Pull request "]);

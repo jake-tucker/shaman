@@ -630,7 +630,7 @@ fn the_shelf_opens_on_its_first_rows_and_ends_in_show_n_more() {
 }
 
 #[test]
-fn a_short_window_scrolls_to_the_first_row_when_the_shelf_opens() {
+fn a_short_window_scrolls_to_the_first_two_rows_when_the_shelf_opens() {
     let mut rt = posed("sidebar-detailed");
     rt.set_viewport((1280.0, 570.0), 1.0);
     settle(&mut rt);
@@ -638,7 +638,7 @@ fn a_short_window_scrolls_to_the_first_row_when_the_shelf_opens() {
     settle(&mut rt);
     let list = rect(&rt, "session-list");
     assert!(rect(&rt, "settled-heading").y >= list.y);
-    assert!(rect(&rt, &settled_rows(&rt)[0]).bottom() <= list.bottom());
+    assert!(rect(&rt, &settled_rows(&rt)[1]).bottom() <= list.bottom());
 }
 
 #[test]

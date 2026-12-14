@@ -543,7 +543,7 @@ fn keyboard_navigation_reaches_the_settled_heading_before_its_rows() {
         Some(crate::sessions::SidebarItem::Heading)
     );
     send_key(&mut rt, RuneKey::Right, BARE);
-    assert!(rt.state.sidebar.shelf.expanded);
+    assert!(rt.state.sidebar.shelf.expanded());
     send_key(&mut rt, RuneKey::Down, BARE);
     assert_eq!(
         rt.state.active_sidebar_highlight(),
@@ -551,9 +551,9 @@ fn keyboard_navigation_reaches_the_settled_heading_before_its_rows() {
     );
     send_key(&mut rt, RuneKey::Up, BARE);
     send_key(&mut rt, RuneKey::Left, BARE);
-    assert!(!rt.state.sidebar.shelf.expanded);
+    assert!(!rt.state.sidebar.shelf.expanded());
     send_key(&mut rt, RuneKey::Enter, BARE);
-    assert!(rt.state.sidebar.shelf.expanded);
+    assert!(rt.state.sidebar.shelf.expanded());
     assert!(is_sidebar_search_focused(&rt));
 }
 

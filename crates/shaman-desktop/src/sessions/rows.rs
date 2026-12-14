@@ -103,7 +103,7 @@ impl<'w> Drawing<'w> {
             now: settlement.at().0,
             highlighted: window.model.sidebar_highlight(),
             keyboard_highlight: (window.model.key_surface() == KeySurface::Sidebar)
-                .then(|| window.sidebar_item())
+                .then(|| window.focused_sidebar_item())
                 .flatten(),
             open: window.model.open().route(),
             hovered: window.sidebar.resting_on.as_ref(),
@@ -1113,7 +1113,7 @@ fn shelf_button(drawing: &Drawing<'_>, item: SidebarItem, content: El, kit: &Kit
 }
 
 pub(super) fn heading(drawing: &Drawing<'_>, total: usize, kit: &Kit) -> El {
-    let expanded = drawing.window.sidebar.shelf.expanded;
+    let expanded = drawing.window.sidebar.shelf.expanded();
     let chevron = if expanded {
         kit.glyph.chevron_down
     } else {
@@ -1139,7 +1139,7 @@ pub(super) fn heading(drawing: &Drawing<'_>, total: usize, kit: &Kit) -> El {
                 .color(kit.c.text_faint),
         );
     shelf_button(drawing, SidebarItem::Heading, content, kit)
-        .label(format!("{}, {total}", words::SETTLED))
+        .label(words::settled_label(total))
         .expanded(expanded)
         .on_press(Window::toggle_settled)
 }

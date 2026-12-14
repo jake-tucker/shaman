@@ -472,7 +472,7 @@ impl Window {
             .collect()
     }
 
-    fn sidebar_item_in(&self, items: &[SidebarItem]) -> Option<SidebarItem> {
+    fn focused_sidebar_item_in(&self, items: &[SidebarItem]) -> Option<SidebarItem> {
         self.sidebar
             .highlighted
             .clone()
@@ -486,25 +486,27 @@ impl Window {
             .or_else(|| items.first().cloned())
     }
 
-    fn sidebar_item(&self) -> Option<SidebarItem> {
-        self.sidebar_item_in(&self.sidebar_items())
+    fn focused_sidebar_item(&self) -> Option<SidebarItem> {
+        self.focused_sidebar_item_in(&self.sidebar_items())
     }
 
     /// Only a session can be acted on by a session command such as Delete.
     pub(crate) fn active_sidebar_highlight(&self) -> Option<SessionReference> {
-        match self.sidebar_item()? {
+        match self.focused_sidebar_item()? {
             SidebarItem::Session(session) => Some(session),
             _ => None,
         }
     }
 
+    /// Begin keyboard navigation from the open session or the first available item.
     pub(crate) fn seed_sidebar_highlight(&mut self) {
-        self.sidebar.highlighted = self.sidebar_item();
+        self.sidebar.highlighted = self.focused_sidebar_item();
     }
 
+    /// Move through the controls and readable rows in their drawn order.
     fn step_sidebar_highlight(&mut self, delta: isize, tx: &mut Tx) {
         let items = self.sidebar_items();
-        let Some(current) = self.sidebar_item_in(&items) else {
+        let Some(current) = self.focused_sidebar_item_in(&items) else {
             self.sidebar.highlighted = None;
             return;
         };
@@ -518,8 +520,8 @@ impl Window {
         self.sidebar.highlighted = Some(target);
     }
 
-    fn open_highlighted_sidebar_row(&mut self, tx: &mut Tx) -> bool {
-        match self.sidebar_item() {
+    fn activate_sidebar_item(&mut self, tx: &mut Tx) -> bool {
+        match self.focused_sidebar_item() {
             None => return false,
             Some(SidebarItem::Heading) => self.toggle_settled(tx),
             Some(SidebarItem::ShowMore) => self.show_more_settled(tx),
@@ -534,13 +536,20 @@ impl Window {
     }
 
     fn toggle_settled(&mut self, tx: &mut Tx) {
-        let expanded = !self.sidebar.shelf.expanded;
-        self.sidebar.shelf.expanded = expanded;
+        self.sidebar.shelf.toggle();
         if self.model.key_surface() == shaman_client_model::keys::KeySurface::Sidebar {
             self.sidebar.highlighted = Some(SidebarItem::Heading);
         }
-        if expanded && let Some(first) = self.model.sidebar().settled(self.settlement()).first() {
-            tx.scroll_into_view_in("session-list", key_of(first.reference()));
+        if self.sidebar.shelf.expanded()
+            && let Some(row) = self
+                .model
+                .sidebar()
+                .settled(self.settlement())
+                .into_iter()
+                .take(2)
+                .next_back()
+        {
+            tx.scroll_into_view_in("session-list", key_of(row.reference()));
         }
     }
 

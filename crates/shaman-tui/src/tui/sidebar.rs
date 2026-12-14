@@ -1642,8 +1642,8 @@ impl Sidebar {
             }
             SidebarFocus::Withheld(outlook) => return SidebarActivation::TurnOutlook(outlook),
             SidebarFocus::Heading => {
-                self.shelf.expanded = !self.shelf.expanded;
-                self.reveal_shelf.set(self.shelf.expanded);
+                self.shelf.toggle();
+                self.reveal_shelf.set(self.shelf.expanded());
                 return SidebarActivation::Answered;
             }
             SidebarFocus::ShowMore => {
@@ -1738,9 +1738,10 @@ impl Sidebar {
         self.attaching = None;
         self.deleting = None;
         self.menu = None;
-        if listed.adopt_outlook(outlook, self.column.is_revealed()) {
+        if listed.listing().outlook() != &outlook {
             self.shelf.reset_depth();
         }
+        listed.adopt_outlook(outlook, self.column.is_revealed());
     }
 
     /// Turns the listing after a cross-Origin Session row was chosen. An
@@ -1771,8 +1772,8 @@ impl Sidebar {
     }
 
     /// Whether the shelf is expanded, only while its heading holds row focus.
-    pub(super) fn focused_shelf(&self) -> Option<bool> {
-        (self.focus == Some(SidebarFocus::Heading)).then_some(self.shelf.expanded)
+    pub(super) fn focused_shelf_expanded(&self) -> Option<bool> {
+        (self.focus == Some(SidebarFocus::Heading)).then_some(self.shelf.expanded())
     }
 
     /// Brings up the next of the settled shelf. Where that was the whole of
@@ -1979,7 +1980,7 @@ impl Sidebar {
                 BodyEntry::Spacer => SidebarEntry::Spacer,
                 BodyEntry::Heading(total) => SidebarEntry::Heading {
                     total,
-                    expanded: self.shelf.expanded,
+                    expanded: self.shelf.expanded(),
                     focused: self.focus == Some(SidebarFocus::Heading),
                 },
                 BodyEntry::Unreachable(outlook) => SidebarEntry::Unreachable(SidebarUnreachable {
@@ -2104,7 +2105,7 @@ impl Sidebar {
             body.extend(in_place_of_sessions(listed.listing().outlook()));
         }
         let shelf = self.shelf.project(listed.settled(settlement), |row| {
-            Some(row.reference()) == open || (self.shelf.expanded &&
+            Some(row.reference()) == open || (self.shelf.expanded() &&
                 matches!(&self.focus, Some(SidebarFocus::Session(reference)) if reference == row.reference()))
         });
         if shelf.total > 0 {
@@ -2933,7 +2934,7 @@ mod tests {
     #[test]
     fn the_settled_stand_below_the_heading_in_the_order_their_work_ended() {
         let mut sidebar = Held::new(root());
-        sidebar.shelf.expanded = true;
+        sidebar.shelf.toggle();
         sidebar
             .ui
             .adopt_settings(&mut sidebar.listed, &settling_nothing());
@@ -2972,7 +2973,7 @@ mod tests {
     #[test]
     fn a_session_settles_itself_the_moment_its_idle_reaches_the_threshold() {
         let mut sidebar = Held::new(root());
-        sidebar.shelf.expanded = true;
+        sidebar.shelf.toggle();
         sidebar.ui.adopt_settings(
             &mut sidebar.listed,
             &under(SidebarSettings {
@@ -3005,7 +3006,7 @@ mod tests {
     #[test]
     fn a_column_windows_in_lines_because_the_two_shelves_are_not_one_height() {
         let mut sidebar = Held::new(root());
-        sidebar.shelf.expanded = true;
+        sidebar.shelf.toggle();
         sidebar
             .ui
             .adopt_settings(&mut sidebar.listed, &settling_nothing());
@@ -3146,7 +3147,7 @@ mod tests {
         let shallower = whole[2..].to_vec();
 
         let (mut sidebar, request) = driven();
-        sidebar.shelf.expanded = true;
+        sidebar.shelf.toggle();
         let deep = SessionReference::new(Outlook::Local, deep);
         sidebar
             .ui
@@ -3192,6 +3193,21 @@ mod tests {
         );
         let rows = drawn_opening_on(&sidebar, 20, &open);
         assert_eq!(&rows[11..], ["Settled 11", "Show 1 more"]);
+    }
+
+    #[test]
+    fn changing_the_outlook_while_hidden_resets_only_the_depth() {
+        let mut sidebar = browsing(set_aside_shelf(12));
+        sidebar.ui.focus_previous(&sidebar.listed);
+        let _ = sidebar.ui.activate(&mut sidebar.listed, None);
+        assert_eq!(drawn(&sidebar).len(), 13);
+        sidebar.ui.toggle(&mut sidebar.listed, None);
+        sidebar
+            .ui
+            .adopt_outlook(&mut sidebar.listed, Outlook::Remote("studio".into()));
+        let page = sidebar.ui.shelf.project((0..12).collect(), |_| false);
+        assert_eq!(page.rows.len(), 10);
+        assert_eq!(page.more, Some(2));
     }
 
     #[test]
@@ -3860,18 +3876,18 @@ mod tests {
         assert!(!sidebar.ui.shows_live_work(&sidebar.listed, None));
     }
 
-    /// A Sidebar open on the Sessions given, with nothing settling itself, so
-    /// the shelf holds what the listing marked settled and no more.
+    /// A Sidebar with its shelf expanded for tests browsing settled rows.
     fn browsing(sessions: Vec<SessionListItem>) -> Held {
         browsing_on(sessions, None)
     }
 
     fn browsing_on(sessions: Vec<SessionListItem>, open: Option<SessionId>) -> Held {
         let mut sidebar = showing_on(sessions, open);
-        sidebar.shelf.expanded = true;
+        sidebar.shelf.toggle();
         sidebar
     }
 
+    /// A Sidebar with its default collapsed shelf and auto-settle off.
     fn showing(sessions: Vec<SessionListItem>) -> Held {
         showing_on(sessions, None)
     }

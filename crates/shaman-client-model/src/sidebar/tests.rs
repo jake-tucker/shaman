@@ -590,13 +590,13 @@ fn a_collapsed_shelf_keeps_only_the_open_row_and_reopens_at_the_same_depth() {
     assert_eq!(closed.rows, [38]);
     assert_eq!(closed.more, None);
 
-    shelf.expanded = true;
+    shelf.toggle();
     assert_eq!(draw(&shelf).rows, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 38]);
     assert_eq!(draw(&shelf).more, Some(25));
     shelf.show_more();
-    shelf.expanded = false;
+    shelf.toggle();
     assert_eq!(draw(&shelf).rows, [38]);
-    shelf.expanded = true;
+    shelf.toggle();
     assert_eq!(draw(&shelf).rows.len(), 36);
     assert_eq!(draw(&shelf).more, Some(4));
     shelf.show_more();

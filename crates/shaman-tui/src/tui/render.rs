@@ -6878,7 +6878,7 @@ fn render_sidebar_menu(frame: &mut Frame<'_>, state: &TuiState, theme: &Theme) {
 
 /// The Sidebar's whole body: the search box, then what the server last
 /// refused, then the Workspace selector, then the active Sessions, then the
-/// divider and the settled ones — as many of them as the column is tall — or
+/// shelf heading and its visible settled rows, or
 /// the one line that stands in for a list there is nothing to draw.
 ///
 /// Reports the geometry the body came out at alongside the lines themselves,

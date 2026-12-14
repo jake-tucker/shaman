@@ -24,7 +24,7 @@ pub const SETTLED_SHELF_BATCH: usize = 25;
 /// How far one window has browsed in the current scope, even while collapsed.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SettledShelf {
-    pub expanded: bool,
+    expanded: bool,
     batches: usize,
 }
 
@@ -36,6 +36,15 @@ pub struct ShelfRows<T> {
 }
 
 impl SettledShelf {
+    pub fn expanded(&self) -> bool {
+        self.expanded
+    }
+
+    /// Change the disclosure, keeping the depth for the next opening.
+    pub fn toggle(&mut self) {
+        self.expanded = !self.expanded;
+    }
+
     pub fn reset_depth(&mut self) {
         self.batches = 0;
     }

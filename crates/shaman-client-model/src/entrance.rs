@@ -231,8 +231,8 @@ pub enum ClientEvent {
         error: String,
     },
     /// `session` was settled as this Client asked: where it is the Session
-    /// the main view is on, open or on its way, the Client leaves it for a
-    /// new Session, as beginning anew does.
+    /// the main view is on, or the one heading its tree, the Client leaves
+    /// it for a new Session, as beginning anew does.
     SessionSettled { session: SessionReference },
     /// Cancelling `prompt_id` in `session` failed (for instance, the Prompt
     /// was already delivered or its Server could not be reached).
@@ -1123,7 +1123,7 @@ impl ClientModel {
             }
             ClientEvent::SessionSettled { session } => {
                 let session = self.remotes().resolve_reference(&session);
-                if self.open().route() != Some(&session) {
+                if !self.leaves_on_settlement(&session) {
                     return Ok(Applied::default());
                 }
                 let (left, released) = self.open_landing();

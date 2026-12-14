@@ -1441,7 +1441,7 @@ pub(super) fn command_for_composer_menu_event(event: InputEvent) -> Option<Comma
 /// here.
 pub(super) fn command_for_sidebar_event(
     event: InputEvent,
-    focused_shelf: Option<bool>,
+    focused_shelf_expanded: Option<bool>,
 ) -> Option<CommandId> {
     let key = match event {
         InputEvent::Key(key) => key,
@@ -1453,11 +1453,14 @@ pub(super) fn command_for_sidebar_event(
         return None;
     }
     // On the heading the appropriate arrow invokes the same command as Enter.
-    let code = match (key.code, focused_shelf) {
-        (KeyCode::Left, Some(true)) | (KeyCode::Right, Some(false)) => KeyCode::Enter,
-        (code, _) => code,
-    };
-    match (code, key.modifiers) {
+    if matches!(
+        (key.code, key.modifiers, focused_shelf_expanded),
+        (KeyCode::Left, KeyModifiers::NONE, Some(true))
+            | (KeyCode::Right, KeyModifiers::NONE, Some(false))
+    ) {
+        return Some(CommandId::InvokeSemantic(SemanticCommandId::SidebarAttach));
+    }
+    match (key.code, key.modifiers) {
         (KeyCode::Up, KeyModifiers::NONE) | (KeyCode::Char('p'), KeyModifiers::CONTROL) => Some(
             CommandId::InvokeSemantic(SemanticCommandId::SidebarPrevious),
         ),

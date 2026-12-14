@@ -1474,7 +1474,7 @@ impl RunLoop {
             // surfaces of its own beside the model's, so it begins one as the
             // reader would.
             RuntimeEvent::SessionSettled { session } => {
-                if self.application.session_route().as_ref() == Some(&session) {
+                if self.application.state.model.leaves_on_settlement(&session) {
                     self.needs_redraw = true;
                     self.apply(
                         ApplicationEvent::Command(CommandId::InvokeSemantic(

@@ -14862,7 +14862,10 @@ impl Application {
                 if matches!(self.state.model.composer_mode(), ComposerMode::Leader) {
                     return command_for_leader_event(event);
                 }
-                return command_for_sidebar_event(event, self.state.sidebar.focused_shelf());
+                return command_for_sidebar_event(
+                    event,
+                    self.state.sidebar.focused_shelf_expanded(),
+                );
             }
             // The Aside ranks beside the Sidebar, and holds the keys only
             // while the Sidebar does not.
@@ -15018,6 +15021,7 @@ impl Application {
     }
 
     /// The Session the main view is on, open or on its way.
+    #[cfg(test)]
     pub(super) fn session_route(&self) -> Option<SessionReference> {
         self.state.model.open().route().cloned()
     }

@@ -209,6 +209,10 @@ pub(crate) const SCENES: &[Scene] = &[
     ("sidebar-detailed", |w| {
         sidebar(w, SidebarRowDensity::Detailed);
     }),
+    ("sidebar-expanded", |w| {
+        sidebar(w, SidebarRowDensity::Detailed);
+        w.sidebar.shelf.toggle();
+    }),
     ("sidebar-balanced", |w| {
         sidebar(w, SidebarRowDensity::Balanced);
     }),

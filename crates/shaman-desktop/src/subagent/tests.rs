@@ -183,6 +183,8 @@ fn attach_window(
     let mut rt = opened().rt;
     let mut replies = running(&mut rt);
     rt.update(move |w, _| {
+        w.sidebar.clock =
+            sessions::Clock::Held(std::rc::Rc::new(std::cell::Cell::new(crate::testing::NOW)));
         fixtures::listing(w, listed);
     });
     rt.frame(0.0);
@@ -215,7 +217,7 @@ fn attach_window(
 fn trail_sidebar_and_aside_highlight_follow_nested_subagents() {
     let f = nested_tree_fixture();
     let other = fixtures::session();
-    let now = SessionTimestamp::now();
+    let now = SessionTimestamp(crate::testing::NOW);
     let listed = vec![
         fixtures::standing(
             fixtures::listed_at(&f.top, "Build desktop subagents", now),
