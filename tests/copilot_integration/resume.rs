@@ -5,8 +5,9 @@
 use std::{path::Path, sync::Arc};
 
 use crate::copilot_integration::support::{
-    ScriptedCopilot, agent_messages, connect_in, conversation_arms, forgotten_session_arm,
-    resumable_conversation_fixture, send_arm, settled_session_on,
+    ScriptedCopilot, agent_messages, connect_in, conversation_arms, conversation_arms_with_version,
+    forgotten_session_arm, resumable_conversation_fixture, resume_session_arm, send_arm,
+    settled_session_on, skills_reload_arm,
 };
 use serde_json::Value;
 use shaman::{
@@ -269,6 +270,11 @@ async fn a_reopened_session_resumes_its_persisted_copilot_session_after_a_restar
             serde_json::json!({"enabled": true}),
             "{method} turns tool search on rather than leaving it to the CLI's rollout"
         );
+        assert_eq!(
+            request["params"]["tools"]["programmaticToolCalling"],
+            serde_json::json!({"enabled": true}),
+            "{method} opts in to run_program"
+        );
     }
     assert_eq!(
         session_parameter(&requests, "session.create"),
@@ -276,6 +282,33 @@ async fn a_reopened_session_resumes_its_persisted_copilot_session_after_a_restar
         "the resume names the Copilot Session the Shaman Session was created under"
     );
 
+    restarted.shutdown().await;
+}
+
+#[tokio::test]
+async fn older_clis_receive_no_programmatic_tool_calling_option() {
+    let copilot = ScriptedCopilot::new(&format!(
+        "{}{}{}{}",
+        conversation_arms_with_version("1.0.122"),
+        resume_session_arm(),
+        skills_reload_arm(),
+        send_arm(STREAMED_MESSAGE),
+    ));
+    let mut restarted = RestartedSession::establish(&copilot, "copilot-before-run-program").await;
+    let settled = restarted.continue_with("Continue").await;
+    assert_eq!(settled.turns[1].status, TurnStatus::Completed);
+    let requests = copilot.requests();
+    for method in ["session.create", "session.resume"] {
+        let request = requests
+            .iter()
+            .find(|request| request["method"] == method)
+            .unwrap();
+        assert!(
+            request["params"]["tools"]
+                .get("programmaticToolCalling")
+                .is_none()
+        );
+    }
     restarted.shutdown().await;
 }
 

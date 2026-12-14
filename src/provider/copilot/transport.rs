@@ -32,13 +32,13 @@ use crate::{
     provider::{
         ProviderError, ProviderFuture,
         harness::{HarnessConnector, HarnessInvalidator, HarnessLink, ProcessStdio},
-        version::SuggestedCliVersion,
+        version::{SuggestedCliVersion, cli_version_at_least},
     },
 };
 
 /// The CLI this build was verified against, which is also the one the SDK it is built on pins.
 const COPILOT_SUGGESTED_VERSION: SuggestedCliVersion =
-    SuggestedCliVersion::new("Copilot CLI", 1, 0, 114);
+    SuggestedCliVersion::new("Copilot CLI", 1, 0, 125);
 
 /// Builds the Copilot client over each freshly launched harness process.
 pub(super) struct CopilotConnector {
@@ -79,7 +79,7 @@ impl HarnessConnector for CopilotConnector {
             ending: Arc::new(StdMutex::new(None)),
             invalidator,
             event_drain,
-            warning: Arc::new(OnceLock::new()),
+            cli_version: Arc::new(OnceLock::new()),
             pricing: CopilotPricing::default(),
             fusion_tiers: FusionTierNames::default(),
         })
@@ -103,19 +103,10 @@ impl HarnessConnector for CopilotConnector {
                 })?;
             // `status.get` is advisory rather than part of the protocol handshake. A CLI old
             // enough not to answer it remains governed by the SDK's hard protocol check above;
-            // Shaman simply has no package-version guidance to add.
-            let warning = connection
-                .client
-                .get_status()
-                .await
-                .ok()
-                .and_then(|status| {
-                    COPILOT_SUGGESTED_VERSION
-                        .warning_for(&status.version)
-                        .ok()
-                        .flatten()
-                });
-            let _ = connection.warning.set(warning);
+            // Shaman skips guidance and options that require a known package version.
+            if let Ok(status) = connection.client.get_status().await {
+                let _ = connection.cli_version.set(status.version);
+            }
             Ok(())
         })
     }
@@ -185,8 +176,8 @@ pub(super) struct CopilotConnection {
     ending: Arc<StdMutex<Option<ConnectionEnd>>>,
     invalidator: HarnessInvalidator,
     event_drain: CopilotEventDrain,
-    /// Non-blocking package-version guidance learned once when this process handshakes.
-    warning: Arc<OnceLock<Option<String>>>,
+    /// The package version reported by this process, if available.
+    cli_version: Arc<OnceLock<String>>,
     /// The prices most recently published by this harness generation. Session
     /// projections share it so a catalog refresh changes only future recorded
     /// Costs; Turns already stamped by the store remain frozen.
@@ -207,7 +198,18 @@ enum ConnectionEnd {
 
 impl CopilotConnection {
     pub(super) fn compatibility_warning(&self) -> Option<String> {
-        self.warning.get().cloned().flatten()
+        COPILOT_SUGGESTED_VERSION
+            .warning_for(self.cli_version.get()?)
+            .ok()
+            .flatten()
+    }
+
+    /// Earlier CLIs speak the same protocol but reject the entire session request
+    /// if it contains `tools.programmaticToolCalling`, even when set to false.
+    pub(super) fn supports_programmatic_tool_calling(&self) -> bool {
+        self.cli_version
+            .get()
+            .is_some_and(|version| cli_version_at_least(version, 1, 0, 123))
     }
 
     /// The Models Copilot offers the signed-in user right now.

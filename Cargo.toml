@@ -220,7 +220,7 @@ zip = { version = "9.8.1", default-features = false, features = ["deflate-flate2
 # from (ADR 0014). Pure Rust; without its defaults it compiles no input-encoding detection.
 yaml-rust2 = { version = "0.11.1", default-features = false }
 jsonc-parser = { version = "0.33.1", features = ["cst", "serde"] }
-copilot-sdk = { version = "2.0.1", default-features = false }
+copilot-sdk = { version = "2.0.12", default-features = false }
 # The reader's local time zone, which the Usage Metrics calendar cuts days at: `tz-system` reads the system zone on
 # every platform, `tzdb-zoneinfo` the system tzdb on Unix, and `tzdb-bundle-platform` bundles the tzdb on Windows, which
 # keeps none. The `time` crate's local offset is unreliable in a multithreaded process.
@@ -263,7 +263,7 @@ shaman-macos-enclave = { path = "crates/shaman-macos-enclave" }
 shaman-build-id = { path = "crates/shaman-build-id" }
 # The Copilot fixtures answer the SDK's own protocol handshake, so they read the version it speaks
 # from the crate rather than pinning a literal that silently rots on an upgrade.
-copilot-sdk = { version = "2.0.1", default-features = false }
+copilot-sdk = { version = "2.0.12", default-features = false }
 portable-pty = "0.9.0"
 # The Claude fixtures verify the spawn-time session identifier is a well-formed UUID.
 uuid = "1.18.1"

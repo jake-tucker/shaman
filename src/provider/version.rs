@@ -58,6 +58,17 @@ struct CliVersion {
     prerelease: bool,
 }
 
+/// Only opt in to a version-dependent feature when the CLI reports a known supporting release.
+pub(super) fn cli_version_at_least(reported: &str, major: u64, minor: u64, patch: u64) -> bool {
+    let minimum = CliVersion {
+        major,
+        minor,
+        patch,
+        prerelease: false,
+    };
+    CliVersion::parse(reported.trim()).is_some_and(|version| !version.is_below(minimum))
+}
+
 impl CliVersion {
     fn parse(reported: &str) -> Option<Self> {
         let (without_build, build) = reported

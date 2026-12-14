@@ -36,6 +36,7 @@ pub(super) fn broker_mcp_servers(handoff: &BrokerHandoff) -> IndexMap<String, Mc
     IndexMap::from_iter([(
         BROKER_SERVER_NAME.to_owned(),
         McpServerConfig::Http(McpHttpServerConfig {
+            defer_tools: None,
             tools: None,
             timeout: Some(i64::from(BROKER_CALL_TIMEOUT_MS)),
             url: handoff.endpoint().as_str().to_owned(),

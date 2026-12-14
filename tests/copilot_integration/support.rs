@@ -134,7 +134,7 @@ pub fn connect_arm() -> String {
 }
 
 /// The Copilot CLI version this build suggests, matching the live CLI it was verified against.
-pub const COPILOT_SUGGESTED_VERSION: &str = "1.0.114";
+pub const COPILOT_SUGGESTED_VERSION: &str = "1.0.125";
 
 /// Answers both startup version requests with a compatible protocol and `version` as the CLI
 /// package version.
@@ -692,9 +692,13 @@ fn fixture_path(path: &std::path::Path) -> &str {
 /// catalog, Session creation, and the Model the Session runs under — for a test that adds arms of
 /// its own beside them.
 pub fn conversation_arms() -> String {
+    conversation_arms_with_version(COPILOT_SUGGESTED_VERSION)
+}
+
+pub fn conversation_arms_with_version(version: &str) -> String {
     format!(
         "{}{}{}{}{}{}{}{}",
-        connect_arm(),
+        connect_arm_with_version(version),
         signed_in_arm(),
         models_arm(COPILOT_MODELS),
         create_session_arm(),

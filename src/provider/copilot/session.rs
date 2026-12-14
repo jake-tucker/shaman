@@ -23,8 +23,9 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use copilot_sdk::{
-    Attachment, CreateSessionOptions, DeliveryMode, MessageOptions, ResumeSessionOptions,
-    SessionId as CopilotSessionId, SetModelOptions, ToolSearchConfig,
+    Attachment, CreateSessionOptions, DeliveryMode, MessageOptions, ProgrammaticToolCallingConfig,
+    ResumeSessionOptions, SessionId as CopilotSessionId, SessionToolOptions, SetModelOptions,
+    ToolSearchConfig,
     rpc::{CurrentModel, HistoryCompactRequest, HistoryCompactRequestTrigger, TasksCancelRequest},
     session::Session as NativeSession,
     session_events::{AutoTier, ContextTier},
@@ -71,15 +72,6 @@ pub(super) const INTERRUPT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Deserialize, Serialize)]
 struct CopilotResumeState {
     session_id: CopilotSessionId,
-}
-
-/// Tool search turned on outright rather than left to the CLI's default. Left unset, whether a turn
-/// defers MCP tools behind `tool_search_tool` falls to rollout flags the CLI resolves per Model, and
-/// a Session that resolves them off loads every discovered MCP server's tool definitions up front:
-/// tens of thousands of tokens where the CLI on its own spends a few hundred. Enabling it still
-/// leaves a Model that cannot search tools to load them eagerly.
-fn enabled_tool_search() -> ToolSearchConfig {
-    ToolSearchConfig::new().with_enabled(true)
 }
 
 /// What a failure switching the Session's Model is reported under.
@@ -130,6 +122,19 @@ pub(super) async fn start_copilot_session(
     let broker = request.broker.as_ref().map(broker_mcp_servers);
     let broker_calls = request.broker.as_ref().map(|broker| broker.calls().clone());
     let broker_note = request.broker.as_ref().map(broker_system_message);
+    // Pin tool search so rollout flags don't cause every MCP tool definition to load
+    // up front. Models without search still load tools eagerly. The runtime also needs
+    // the `run_program` opt-in again after a cold resume.
+    let session_tools = |tools: SessionToolOptions| {
+        let tools = tools.with_search(ToolSearchConfig::new().with_enabled(true));
+        if handle.connection().supports_programmatic_tool_calling() {
+            tools.with_programmatic_tool_calling(
+                ProgrammaticToolCallingConfig::new().with_enabled(true),
+            )
+        } else {
+            tools
+        }
+    };
     let (context, copilot_session_id, native) = match known_session_id(request.resume_state)? {
         // A restored Shaman Session keeps the identifier its Copilot Session was created under,
         // because that is what Copilot filed the work under. A resume that fails is not an
@@ -149,7 +154,7 @@ pub(super) async fn start_copilot_session(
                 })
                 .with_enable_config_discovery(true)
                 .with_skills(|skills| skills.with_enabled(true))
-                .with_tools(|tools| tools.with_search(enabled_tool_search()))
+                .with_tools(session_tools)
                 .with_permissions(|permissions| permissions.with_on_request(approvals.clone()))
                 .with_interaction(|interaction| {
                     interaction.with_on_user_input_request(questionnaires.clone())
@@ -181,7 +186,7 @@ pub(super) async fn start_copilot_session(
                 })
                 .with_enable_config_discovery(true)
                 .with_skills(|skills| skills.with_enabled(true))
-                .with_tools(|tools| tools.with_search(enabled_tool_search()))
+                .with_tools(session_tools)
                 .with_permissions(|permissions| permissions.with_on_request(approvals.clone()))
                 .with_interaction(|interaction| {
                     interaction.with_on_user_input_request(questionnaires.clone())
