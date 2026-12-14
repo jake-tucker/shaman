@@ -78,6 +78,9 @@ struct ColumnsScreen: View {
     .ignoresSafeArea()
     .reads(stack.pose)
     .task { await model.follow(restoring: restoring) }
+    .onChange(of: stack.openSession, initial: true) { _, route in
+      core.highlightSession(route?.within ?? route?.session)
+    }
     .onChange(of: kept, initial: true) { _, kept in keep(kept) }
   }
 }

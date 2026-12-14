@@ -39,6 +39,20 @@ final class SidebarTests: TurningTestCase {
   }
 
   @MainActor
+  func testSettlingTheOpenSessionFromTheSidebarRestsTheMainView() {
+    let app = launched("paired", ["--open", "workstation-key/1"], turned: true)
+    let title = "Draw the invite as a QR code in /serve"
+    titled(title, in: app)
+    columnsStand(app)
+    let active = element("listing.active", holding: title, in: app)
+    app.scrolled(to: active, over: listing(in: app)).swipeLeft()
+    app.buttons["Settle"].tap()
+    XCTAssertTrue(active.waitForNonExistence(timeout: 10))
+    XCTAssertTrue(app.staticTexts["session.title"].waitForNonExistence(timeout: 10))
+    columnsStand(app, title: "landing.title")
+  }
+
+  @MainActor
   func testASessionGoneRestsTheMainViewAtTheNewSessionScreen() {
     let app = launched("paired", ["--open", "workstation-key/7"], turned: true)
     titled("Tidy zsh startup time", in: app)

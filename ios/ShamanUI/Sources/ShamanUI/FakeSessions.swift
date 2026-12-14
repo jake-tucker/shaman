@@ -2,6 +2,12 @@
   import Foundation
   import ShamanCore
 
+  struct FakeShelf: Sendable {
+    var expanded = false
+    var depth = FakeSession.shelfOpening
+    var open: String?
+  }
+
   /// One Session the fake's Remotes hold, from the listing's prototype, and how the fake makes the listing of them as
   /// the core would: merged across the Remotes held, the most recently begun first, active above the shelf, naming the
   /// Origin only where more than one Remote is held.
@@ -26,11 +32,11 @@
     static let shelfBatch = 25
 
     /// The listing `sessions` make on the Remotes `remotes`, of which those `unanswered` have yet to answer and those
-    /// `unreachable` read Unreachable for the reason each says, with as many as `onShow` of the shelf's rows on show,
+    /// `unreachable` read Unreachable for the reason each says, with the window's shelf,
     /// narrowed to `scope` and searched for `query`, each letting the phone do what `access` says.
     static func listing(
       of sessions: [FakeSession], on remotes: [String], unanswered: [String],
-      unreachable: [String: UnreachableHint] = [:], showing onShow: Int, scope: FakeScope = .everywhere,
+      unreachable: [String: UnreachableHint] = [:], shelf: FakeShelf, scope: FakeScope = .everywhere,
       query: String = "", access: [String: FakeAccess] = [:], now: Date
     ) -> Listing {
       let scope = scope.within(remotes, sessions: sessions)
@@ -71,7 +77,12 @@
           case (nil, .remote(let remote)): "No sessions on \(remote)"
           }
       }
-      let hidden = settled.count - min(onShow, settled.count)
+      let depth = shelf.expanded ? shelf.depth : 0
+      var visible = Array(settled.prefix(depth))
+      if let open = settled.dropFirst(depth).first(where: { $0.session == shelf.open }) {
+        visible.append(open)
+      }
+      let more = settled.dropFirst(depth).prefix(shelfBatch).filter { $0.session != shelf.open }.count
       return Listing(
         title: scope.title(originNamed: originNamed),
         scope: scope.reference,
@@ -85,8 +96,10 @@
             remote: FakeCore.fingerprint(of: $0), words: "\(originNamed ? $0 : "Server") [access paused]")
         },
         settledHeader: "Settled",
-        settled: found == nil ? Array(settled.prefix(onShow)) : [],
-        showMore: found == nil && hidden > 0 ? "Show \(min(hidden, shelfBatch)) more" : nil,
+        settledCount: UInt64(settled.count),
+        settledExpanded: shelf.expanded,
+        settled: found == nil ? visible : [],
+        showMore: found == nil && shelf.expanded && more > 0 ? "Show \(more) more" : nil,
         found: found,
         empty: empty)
     }

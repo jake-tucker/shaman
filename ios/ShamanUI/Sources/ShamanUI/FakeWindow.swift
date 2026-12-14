@@ -19,7 +19,7 @@
     /// What its listing is narrowed to and searched for, and how many of the shelf's rows are on show, while it lives.
     private let scope = Mutex(FakeScope.everywhere)
     private let query = Mutex("")
-    private let onShow = Mutex(FakeSession.shelfOpening)
+    private let shelf = Mutex(FakeShelf())
     /// What its Landing says of a beginning left while it may have begun.
     private let landingNote = Mutex<String?>(nil)
     /// What its Workspace Picker is searched for, until it is opened again.
@@ -143,13 +143,26 @@
       listingListeners.stream(now: currentListing())
     }
 
+    public func toggleSettled() {
+      shelf.withLock { $0.expanded.toggle() }
+      tellListing()
+    }
+
+    public func highlightSession(_ session: String?) {
+      shelf.withLock { $0.open = session }
+      tellListing()
+    }
+
     public func showMoreSettled() {
-      onShow.withLock { $0 += FakeSession.shelfBatch }
+      shelf.withLock { $0.depth += FakeSession.shelfBatch }
       tellListing()
     }
 
     public func narrowListing(_ reference: String) async throws(ActError) {
       let chosen = FakeScope(reference).within(fake.heldNames(), sessions: fake.listed())
+      if scope.withLock({ $0 != chosen }) {
+        shelf.withLock { $0.depth = FakeSession.shelfOpening }
+      }
       scope.withLock { $0 = chosen }
       if let remote = chosen.remote {
         if case .workspace(_, let workspace) = chosen {
@@ -199,7 +212,7 @@
 
     /// The listing as this window narrows it.
     private func currentListing() -> Listing {
-      fake.listing(showing: onShow.withLock { $0 }, scope: scope.withLock { $0 }, query: query.withLock { $0 })
+      fake.listing(shelf: shelf.withLock { $0 }, scope: scope.withLock { $0 }, query: query.withLock { $0 })
     }
 
     // MARK: The Landing

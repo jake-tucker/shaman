@@ -163,6 +163,7 @@ async fn settling_puts_a_row_on_the_shelf_and_unsettling_brings_it_back() {
         .settle(mapped.session.clone())
         .await
         .expect("settled");
+    phone.window.toggle_settled();
     let listing = phone
         .listing_until(|listing| !listing.settled.is_empty())
         .await;
@@ -175,12 +176,23 @@ async fn settling_puts_a_row_on_the_shelf_and_unsettling_brings_it_back() {
     assert_eq!(shelved.unsettle.as_deref(), Some("Unsettle"));
     assert_eq!(listing.show_more, None);
 
-    // Another reader of the Server sees it set aside too.
+    // A new window starts collapsed. Opening the session still gives it a row.
     let phone = phone.relaunched();
+    let listing = phone
+        .listing_until(|listing| listing.settled_count == 1)
+        .await;
+    assert!(!listing.settled_expanded);
+    assert!(listing.settled.is_empty());
+    phone.window.highlight_session(Some(mapped.session.clone()));
     let listing = phone
         .listing_until(|listing| !listing.settled.is_empty())
         .await;
+    assert!(!listing.settled_expanded);
     assert_eq!(listing.settled[0].title, "Map the workspace");
+    phone.window.highlight_session(None);
+    phone
+        .listing_until(|listing| listing.settled.is_empty())
+        .await;
 
     phone
         .core
@@ -231,6 +243,7 @@ async fn a_session_settled_by_being_left_alone_is_brought_back_and_stays_back() 
         .await;
 
     // Nothing sets it aside: it settles by being left alone.
+    phone.window.toggle_settled();
     let listing = phone
         .listing_until(|listing| !listing.settled.is_empty())
         .await;

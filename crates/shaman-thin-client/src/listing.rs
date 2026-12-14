@@ -47,7 +47,10 @@ use shaman_client::{
     NotReached, PairingTransport, RecoveryBackoff, SessionCatalogEvent, SessionCommandTimings,
     SessionCommands, Transport as _, TryNow,
 };
-use shaman_client_model::remote_access::RemoteAccess;
+use shaman_client_model::{
+    remote_access::RemoteAccess,
+    sidebar::{shelves::SettledShelf, words},
+};
 use shaman_pairing::{Redeemer, StoredRemote};
 use shaman_protocol::{
     CheckoutKind, CheckoutRevision, CheckoutSummary, NewSessionAgent, PeerCapability, PeerGrant,
@@ -75,11 +78,12 @@ use crate::{
 /// change, and a test shortens.
 pub(crate) const SETTLE_AFTER: Duration = Duration::from_secs(3 * 24 * 60 * 60);
 
-/// The settled rows the shelf opens on, as the Sidebar's does.
-const SHELF_OPENING: usize = 10;
-
-/// The settled rows one "Show more" brings up, as the Sidebar's does.
-const SHELF_BATCH: usize = 25;
+/// The shelf and the top-level Session the window has open, if any.
+#[derive(Default)]
+pub(crate) struct Shelf {
+    state: SettledShelf,
+    open: Option<String>,
+}
 
 /// The listing, as the screen shown when no Session is open draws it.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -110,6 +114,8 @@ pub struct Listing {
     pub withheld: Vec<WithheldRow>,
     /// What the shelf of settled Sessions is headed.
     pub settled_header: String,
+    pub settled_count: u64,
+    pub settled_expanded: bool,
     /// The settled Sessions on show, the most recently ended first; none
     /// while a search is typed.
     pub settled: Vec<SettledRow>,
@@ -684,14 +690,14 @@ impl Answered {
 }
 
 /// The listing every held Remote's last answer makes, as of `now`, narrowed
-/// as `narrowing` says, with the shelf showing as many as `on_show` of its
-/// rows and a Session settling once left alone for `settle_after`; and the
+/// as `narrowing` says, with the shelf as the window left it and a
+/// Session settling once left alone for `settle_after`; and the
 /// next moment after `now` a Session in it settles so, when it must be made
 /// again.
 pub(crate) fn present(
     remotes: &[Answered],
     now: SessionTimestamp,
-    on_show: usize,
+    shelf: &Shelf,
     settle_after: Duration,
     narrowing: &Narrowing,
 ) -> (Listing, Option<SessionTimestamp>) {
@@ -799,7 +805,9 @@ pub(crate) fn present(
         ),
     });
     let searching = found.is_some();
-    let hidden = settled.len().saturating_sub(on_show);
+    let shown = shelf
+        .state
+        .project(settled, |row| shelf.open.as_ref() == Some(&row.session));
     let listing = Listing {
         waiting: (!unanswered.is_empty()).then(|| reaching(&unanswered, origin_named)),
         unreachable,
@@ -810,14 +818,15 @@ pub(crate) fn present(
         search_prompt: "Search by title".to_owned(),
         empty,
         active: if searching { Vec::new() } else { active },
-        settled_header: "Settled".to_owned(),
-        show_more: (!searching && hidden > 0)
-            .then(|| format!("Show {} more", hidden.min(SHELF_BATCH))),
-        settled: if searching {
-            Vec::new()
+        settled_header: words::SETTLED.to_owned(),
+        settled_count: shown.total as u64,
+        settled_expanded: shelf.state.expanded,
+        show_more: if searching {
+            None
         } else {
-            settled.into_iter().take(on_show).collect()
+            shown.more.map(words::show_more)
         },
+        settled: if searching { Vec::new() } else { shown.rows },
         found,
     };
     (listing, next_settling)
@@ -1291,8 +1300,7 @@ struct State {
 /// shelf is up, while the window lives, and the listing that makes.
 struct View {
     id: u64,
-    /// How many of the shelf's rows are on show.
-    on_show: usize,
+    shelf: Shelf,
     narrowing: Narrowing,
     shown: watch::Sender<Listing>,
 }
@@ -1366,20 +1374,20 @@ impl Listings {
     }
 
     /// A window's view of the listing, at Everywhere, searched for nothing
-    /// and with the shelf opening on its first rows, until it goes.
+    /// and with the shelf collapsed.
     pub fn view(&self) -> ListingView {
         let id = self.shared.counted.fetch_add(1, Ordering::Relaxed);
         let (listing, _) = present(
             &self.shared.answered(),
             SessionTimestamp::now(),
-            SHELF_OPENING,
+            &Shelf::default(),
             self.shared.settle_after,
             &Narrowing::default(),
         );
         let shown = watch::Sender::new(listing);
         self.shared.lock().views.push(View {
             id,
-            on_show: SHELF_OPENING,
+            shelf: Shelf::default(),
             narrowing: Narrowing::default(),
             shown: shown.clone(),
         });
@@ -1988,9 +1996,17 @@ impl ListingView {
         self.listings.shared.render();
     }
 
+    pub fn toggle_settled(&self) {
+        self.change(|view| view.shelf.state.expanded = !view.shelf.state.expanded);
+    }
+
+    pub fn highlight(&self, open: Option<String>) {
+        self.change(|view| view.shelf.open = open);
+    }
+
     /// Brings up the next of the shelf's settled rows.
     pub fn show_more(&self) {
-        self.change(|view| view.on_show += SHELF_BATCH);
+        self.change(|view| view.shelf.state.show_more());
     }
 
     /// Narrows the listing to the scope `reference` names, or to Everywhere
@@ -2487,10 +2503,19 @@ impl Shared {
             let mut next = None;
             for view in &mut state.views {
                 view.narrowing.judge(&answered);
+                if view.shown.borrow().scope
+                    != view
+                        .narrowing
+                        .scope
+                        .within(&answered, view.narrowing.unjudged)
+                        .reference()
+                {
+                    view.shelf.state.reset_depth();
+                }
                 let (listing, settling) = present(
                     &answered,
                     now,
-                    view.on_show,
+                    &view.shelf,
                     self.settle_after,
                     &view.narrowing,
                 );

@@ -376,8 +376,11 @@ private func openLiveCore(
 
   @Test func anActThatSucceedsClearsAFailureStanding() async {
     let model = ListingModel(core: FakeWindow(.paired), failureStands: .seconds(3600))
-    await model.settle("a session no longer listed")
-    await model.settle("workstation-key/1")
+    var confirmed = false
+    await model.settle("a session no longer listed") { confirmed = true }
+    #expect(!confirmed)
+    await model.settle("workstation-key/1") { confirmed = true }
+    #expect(confirmed)
     #expect(model.failure == nil)
   }
 

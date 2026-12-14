@@ -692,13 +692,12 @@
       sessions.withLock { $0 }
     }
 
-    /// The listing of every held Remote's Sessions, as the core would make it for a window showing `showing` of the
-    /// shelf's rows, narrowed to `scope` and searched for `query`.
-    func listing(showing: Int, scope: FakeScope, query: String) -> Listing {
+    /// The listing of every held Remote's Sessions, as the core would make it for a window's shelf, narrowed to `scope` and searched for `query`.
+    func listing(shelf: FakeShelf, scope: FakeScope, query: String) -> Listing {
       let remotes = held.withLock { $0.map(\.name) }
       var listing = FakeSession.listing(
         of: sessions.withLock { $0 }, on: remotes, unanswered: unanswered,
-        unreachable: unreachable.withLock { $0 }.merging(behind) { held, _ in held }, showing: showing,
+        unreachable: unreachable.withLock { $0 }.merging(behind) { held, _ in held }, shelf: shelf,
         scope: scope, query: query, access: limits.withLock { $0 }, now: Date())
       // A Remote renamed is named so where a row names its Origin.
       for (was, now) in renamed.withLock({ $0 }) {

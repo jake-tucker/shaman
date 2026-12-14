@@ -116,6 +116,10 @@ public protocol WindowCore: AnyObject, Sendable {
   /// Every Remote's Sessions in one listing, active above the settled, now and on every change.
   func listing() -> AsyncStream<Listing>
 
+  /// Toggle this window's settled shelf, and keep the current tree's row visible in it.
+  func toggleSettled()
+  func highlightSession(_ session: String?)
+
   /// Brings up the next of the settled shelf's rows.
   func showMoreSettled()
 

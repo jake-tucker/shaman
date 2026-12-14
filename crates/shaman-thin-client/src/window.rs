@@ -590,6 +590,16 @@ impl ThinClientWindow {
         )
     }
 
+    /// Expands or collapses this window's settled shelf.
+    pub fn toggle_settled(&self) {
+        self.window.view.toggle_settled();
+    }
+
+    /// The top-level Session the main view is for, including while in its tree.
+    pub fn highlight_session(&self, session: Option<String>) {
+        self.window.view.highlight(session);
+    }
+
     /// Brings up the next of the settled shelf's rows in this window, while
     /// it lives.
     pub fn show_more_settled(&self) {

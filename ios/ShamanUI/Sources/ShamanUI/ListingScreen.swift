@@ -20,14 +20,34 @@ struct ListingScreen: View {
   /// What the search field holds, which the core is handed as it changes and keeps no longer than the core runs.
   @State private var query = ""
 
+  @State private var shelfSpace: CGFloat = 0
+
   var body: some View {
-    List {
-      if let listing = model.listing {
-        rows(listing)
+    ScrollViewReader { scroll in
+      List {
+        if let listing = model.listing {
+          rows(listing)
+        }
+      }
+      .listStyle(.plain)
+      .accessibilityIdentifier("listing.list")
+      .onScrollGeometryChange(for: CGFloat.self) { geometry in
+        let insets = geometry.contentInsets
+        return floor(geometry.containerSize.height - insets.top - insets.bottom - geometry.contentSize.height)
+      } action: { _, spare in
+        // Only the spare height goes above the heading. A long shelf scrolls with the active rows.
+        guard let listing = model.listing, listing.found == nil, listing.settledCount > 0 else {
+          shelfSpace = 0
+          return
+        }
+        shelfSpace = max(0, shelfSpace + spare)
+      }
+      .onChange(of: model.listing?.settledExpanded) { before, expanded in
+        if before == false, expanded == true, let first = model.listing?.settled.first {
+          scroll.scrollTo(first.session)
+        }
       }
     }
-    .listStyle(.plain)
-    .accessibilityIdentifier("listing.list")
     .overlay {
       if let empty = model.listing?.empty {
         ContentUnavailableView {
@@ -128,17 +148,32 @@ struct ListingScreen: View {
       unreachableRows(listing)
       withheldRows(listing)
     }
-    if !listing.settled.isEmpty {
-      Section {
-        ForEach(listing.settled, id: \.session) { row in settled(row) }
-        if let showMore = listing.showMore {
-          Button(showMore) { model.showMore() }
-            .font(.footnote)
-            .accessibilityIdentifier("listing.showMore")
+    if listing.settledCount > 0 {
+      Button {
+        core.toggleSettled()
+      } label: {
+        HStack {
+          Image(systemName: listing.settledExpanded ? "chevron.down" : "chevron.right")
+          Text(verbatim: listing.settledHeader)
+          Spacer()
+          Text(verbatim: "\(listing.settledCount)").monospacedDigit()
         }
-      } header: {
-        Text(verbatim: listing.settledHeader)
-          .accessibilityIdentifier("listing.settledHeader")
+        .font(.subheadline.weight(.medium))
+        .foregroundStyle(.secondary)
+        .frame(minHeight: 44)
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel("\(listing.settledHeader), \(listing.settledCount)")
+      .accessibilityValue(listing.settledExpanded ? "Expanded" : "Collapsed")
+      .accessibilityIdentifier("listing.settledHeader")
+      .padding(.top, shelfSpace)
+      .listRowInsets(.vertical, 0)
+      ForEach(listing.settled, id: \.session) { row in settled(row) }
+      if let showMore = listing.showMore {
+        Button(showMore) { model.showMore() }
+          .font(.footnote)
+          .accessibilityIdentifier("listing.showMore")
       }
     }
   }
@@ -204,8 +239,18 @@ struct ListingScreen: View {
     .accessibilityIdentifier("listing.active")
     .swipeActions(edge: .trailing) {
       if let settle = row.settle {
-        Button(settle) { Task { await model.settle(row.session) } }
-          .tint(.indigo)
+        Button(settle) {
+          let open = stack.openSession
+          Task {
+            await model.settle(row.session) {
+              // A late answer must not close a newer route, even to the same session.
+              if let open, open.session == row.session, stack.openSession == open {
+                stack.leave(open)
+              }
+            }
+          }
+        }
+        .tint(.indigo)
       }
     }
   }
@@ -314,8 +359,11 @@ final class ListingModel {
     }
   }
 
-  func settle(_ session: String) async {
-    await act { () async throws(ActError) in try await core.device.settle(session) }
+  func settle(_ session: String, confirmed: () -> Void = {}) async {
+    await act { () async throws(ActError) in
+      try await core.device.settle(session)
+      confirmed()
+    }
   }
 
   func unsettle(_ session: String) async {

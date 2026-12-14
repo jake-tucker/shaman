@@ -81,10 +81,11 @@ final class ListingTests: XCTestCase {
 
     let settled = row("settled", titled: title, in: app)
     XCTAssertTrue(active.waitForNonExistence(timeout: 10), "gone from the active rows")
-    // The shelf stands beneath every active row, further down than the listing draws at first.
+    let header = app.scrolled(to: app.buttons["listing.settledHeader"], at: 0.1)
+    XCTAssertEqual(header.label, "Settled, 13")
+    XCTAssertFalse(settled.exists)
+    header.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.5)).tap()
     XCTAssertTrue(app.scrolled(to: settled).isHittable, "settled onto the shelf")
-    XCTAssertTrue(app.staticTexts["listing.settledHeader"].exists)
-    XCTAssertEqual(app.staticTexts["listing.settledHeader"].label, "Settled")
     attach("A row settled onto the shelf")
 
     // Clear of the bottom bar, so the action the swipe reveals takes the tap.
@@ -107,6 +108,11 @@ final class ListingTests: XCTestCase {
   func testTheShelfShowsItsFirstRowsAndTheRestBehindShowMore() {
     let app = launched("paired")
     XCTAssertTrue(rows("active", in: app).firstMatch.waitForExistence(timeout: 10))
+    let header = app.scrolled(to: app.buttons["listing.settledHeader"], at: 0.1)
+    XCTAssertEqual(header.label, "Settled, 12")
+    XCTAssertEqual(header.value as? String, "Collapsed")
+    XCTAssertFalse(app.buttons["listing.showMore"].exists)
+    header.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.5)).tap()
     // By its words, as at the foot of the listing on a closed Duo the capsule floats over the row, which the user found
     // fine on the phone, and takes a tap in its middle.
     let showMore = app.scrolled(to: app.buttons["listing.showMore"], at: 0.1)
@@ -236,7 +242,7 @@ final class ListingTests: XCTestCase {
       "active rows keep their shape")
     let stale = row("settled", titled: "Prune the stale worktrees", in: app)
     XCTAssertTrue(app.scrolled(to: stale).exists, "the whole shelf is searched, past Show more")
-    XCTAssertFalse(app.staticTexts["listing.settledHeader"].exists, "the shelves stand down")
+    XCTAssertFalse(app.buttons["listing.settledHeader"].exists, "the shelves stand down")
     XCTAssertFalse(app.buttons["listing.showMore"].exists)
     attach("A search, one flat list")
 

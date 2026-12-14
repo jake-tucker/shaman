@@ -136,6 +136,14 @@ final class LiveWindow: WindowCore {
     listened { send in window.watchListing(listener: Forwarder(send)) }
   }
 
+  public func toggleSettled() {
+    window.toggleSettled()
+  }
+
+  public func highlightSession(_ session: String?) {
+    window.highlightSession(session: session)
+  }
+
   public func showMoreSettled() {
     window.showMoreSettled()
   }

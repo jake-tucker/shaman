@@ -82,12 +82,18 @@ pub(crate) fn remote(name: &str, sessions: Vec<SessionSummary>) -> Answered {
     }
 }
 
+fn expanded() -> Shelf {
+    let mut shelf = Shelf::default();
+    shelf.state.expanded = true;
+    shelf
+}
+
 fn read(remotes: &[Answered]) -> Listing {
     narrowed(remotes, &Narrowing::default())
 }
 
 fn narrowed(remotes: &[Answered], narrowing: &Narrowing) -> Listing {
-    present(remotes, NOW, SHELF_OPENING, SETTLE_AFTER, narrowing).0
+    present(remotes, NOW, &expanded(), SETTLE_AFTER, narrowing).0
 }
 
 fn titles(rows: &[ActiveRow]) -> Vec<&str> {
@@ -146,7 +152,7 @@ fn a_session_settles_when_set_aside_or_after_three_idle_days() {
             vec![set_aside, left, nearly, working, never_moved],
         )],
         NOW,
-        SHELF_OPENING,
+        &expanded(),
         SETTLE_AFTER,
         &Narrowing::default(),
     );
@@ -199,34 +205,26 @@ fn the_shelf_opens_on_its_first_rows_and_shows_more_a_batch_at_a_time() {
         .collect::<Vec<_>>();
     let desk = [remote("desk", settled)];
 
-    let (opened, _) = present(
-        &desk,
-        NOW,
-        SHELF_OPENING,
-        SETTLE_AFTER,
-        &Narrowing::default(),
-    );
+    let mut shelf = Shelf::default();
+    let read = |shelf: &Shelf| present(&desk, NOW, shelf, SETTLE_AFTER, &Narrowing::default()).0;
+    let closed = read(&shelf);
+    assert_eq!(closed.settled_count, 37);
+    assert!(!closed.settled_expanded);
+    assert!(closed.settled.is_empty());
+    assert_eq!(closed.show_more, None);
+    shelf.state.expanded = true;
+    let opened = read(&shelf);
     assert_eq!(opened.settled.len(), 10);
     assert_eq!(opened.settled[0].title, "Settled 0");
     assert_eq!(opened.show_more.as_deref(), Some("Show 25 more"));
 
-    let (more, _) = present(
-        &desk,
-        NOW,
-        SHELF_OPENING + SHELF_BATCH,
-        SETTLE_AFTER,
-        &Narrowing::default(),
-    );
+    shelf.state.show_more();
+    let more = read(&shelf);
     assert_eq!(more.settled.len(), 35);
     assert_eq!(more.show_more.as_deref(), Some("Show 2 more"));
 
-    let (whole, _) = present(
-        &desk,
-        NOW,
-        SHELF_OPENING + 2 * SHELF_BATCH,
-        SETTLE_AFTER,
-        &Narrowing::default(),
-    );
+    shelf.state.show_more();
+    let whole = read(&shelf);
     assert_eq!(whole.settled.len(), 37);
     assert_eq!(whole.show_more, None);
 }
@@ -497,7 +495,7 @@ fn a_shorter_settling_settles_sooner() {
     let (listing, next) = present(
         &[remote("desk", vec![quiet])],
         NOW,
-        SHELF_OPENING,
+        &expanded(),
         Duration::from_secs(1),
         &Narrowing::default(),
     );
@@ -574,6 +572,7 @@ fn a_listing_with_a_session_left_alone_long_ago_is_not_made_again_and_again() {
     working.session.working_since = Some(SessionTimestamp(now.0 - 1));
     listings.hold(remote("desk", vec![idle, working]));
 
+    view.toggle_settled();
     let made = listings.renders();
     std::thread::sleep(Duration::from_millis(200));
     assert!(
@@ -623,12 +622,20 @@ fn a_session_left_alone_settles_onto_the_shelf_as_it_comes_to_be() {
         .block_on(async {
             tokio::time::timeout(
                 Duration::from_secs(5),
-                listing.wait_for(|listing| !listing.settled.is_empty()),
+                listing.wait_for(|listing| listing.active.is_empty()),
             )
             .await
         })
         .expect("settled in time")
         .expect("the listing stands");
+    assert!(
+        listing.borrow().settled.is_empty(),
+        "settling keeps the shelf collapsed"
+    );
+    assert!(
+        listing.borrow().empty.is_none(),
+        "a collapsed shelf still has work"
+    );
 }
 
 /// A listing's answer: `sessions` as a Server lists them.
