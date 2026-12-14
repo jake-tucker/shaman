@@ -519,8 +519,7 @@ The Relay writes one JSON line to standard output for each connection it joins, 
 
 It names the Account, and for each Server — `joining` asked to be joined, `serving` Serves through the Relay — its
 identity key's fingerprint, the hostname it reported as it logged in, its network address, and the bytes it sent
-that the Relay passed on. It never holds anything a connection carried, which the Relay cannot read, a short code's
-exchange included. The Relay keeps no history of connections in its database: ship standard output wherever you keep
+that the Relay passed on. It never holds anything a connection carried, which the Relay cannot read. The Relay keeps no history of connections in its database: ship standard output wherever you keep
 logs. Its own diagnostics go to standard error; `RUST_LOG` sets how much it says there (`info` unless set).
 
 The address is the Server's own only where [`trusted_proxies`](configuration.md#trusted_proxies) names the reverse
@@ -648,7 +647,7 @@ Moving from `unstable-1` to `unstable-2` is a **one-time coordinated breaking cu
 5. **Verify post-upgrade capacity bounds:** `unstable-2` bounds concurrent post-upgrade identity proof verification separately from HTTPS handshake and connection caps (default `64` active verifications and `64` queued, shedding excess arrivals immediately rather than queuing without bound; final sizing is confirmed from distributed physical measurements before release).
 6. **Removing surviving old records after a compromise:** no old identity can vouch for a replacement, live rotation attempts withdrawal and login removal for at most 2 seconds, and offline rotation or reset contacts nobody. After a suspected compromise or offline reset, remove surviving old logins on the relay with `shaman-relay logins remove <fingerprint-prefix>` and remove surviving peer entries on remote servers with `shaman serve peers remove <peer>` (or `/serve`).
 
-Note that freezing Relay protocol v1 ([#505](https://github.com/jake-tucker/shaman/issues/505)) remains separate and waits on both this work and [#1064](https://github.com/jake-tucker/shaman/issues/1064) (dynamic addressing, NAT traversal, and QUIC transport).
+Note that freezing relay protocol v1 ([#505](https://github.com/jake-tucker/shaman/issues/505)) remains separate and waits on both this work and [#1064](https://github.com/jake-tucker/shaman/issues/1064) (dynamic addressing, NAT traversal, and QUIC transport).
 
 ## Using the Relay from Shaman
 
@@ -702,7 +701,7 @@ Beneath the ways is what whoever redeems it may do here, **Operate · routine** 
 editor a peer's access is changed in, and Enter there keeps what you chose for this Invite.
 
 Every invite is a single one-use `shaman-v2-` string carrying the serving server's full fingerprint, a random 32-byte
-token, its suggested hostname, and the offered ways (`c` copies it). The old SPAKE2 short-code exchange (ADR-0065) has
+token, its suggested hostname, and the offered ways (`Ctrl+C` copies it). The old SPAKE2 short-code exchange (ADR-0065) has
 been retired. An invite expires after ten minutes, is replaced by the next invite, and ends once spent or when the
 server restarts.
 
@@ -769,9 +768,9 @@ On relay.example.com
 - **Serving**: waiting at the relay right now. When `interactive_pairing` is enabled on both servers, Enter starts
   experimental two-code interactive pairing over that relay; otherwise paste a `shaman-v2-` invite in the invite field
   (see [Pairing through the Relay](#pairing-through-the-relay)).
-- **not Serving**: logged in but not waiting, which may mean Serving is off, it does not Serve through this Relay, or
+- **not Serving**: logged in but not waiting, which may mean serving is off, it does not serve through this relay, or
   the machine is simply off. It cannot be chosen to pair, and Enter says what to do: put that right on it, then `Ctrl+R`
-  here and type its code.
+  here to refresh.
 - **Remote already**: its key matches a Pairing this Server holds, and it is shown by the Remote's name. Enter says
   so.
 
@@ -961,7 +960,7 @@ do what `/relay` and `/serve` do and differ only in how they say it:
 ```
 shaman relay list [--json]
 shaman relay add <address>
-shaman relay login <address>
+shaman relay login <address> [--identity hardware|hybrid|software]
 shaman relay serve-through <address> on|off
 shaman relay remove <address>
 shaman serve invite [--no-addresses] [--no-relays] [--relay <address>]... [--json]
@@ -1003,8 +1002,7 @@ does, so keep to one install. `SHAMAN_CONFIG_DIR` matters only where a command s
 
 **What goes where.** What was asked for goes to standard output, and only that: the listing, the Invite, the peer as it
 was changed, or the line saying where to log in. Everything else goes to standard error, including that Serving was
-turned on, what Serving through a Relay does, and why something was left out. Nothing carries colour but an Invite's QR
-code.
+turned on, what serving through a relay does, and why something was left out. Nothing carries colour.
 
 - **`relay add`** writes the address the one way a Relay's is written, as `/relay` does. Adding one held already, or
   pinned, is success, because running a script twice is normal.
@@ -1040,7 +1038,7 @@ code.
   connects, asks anything, and goes. When one paired is not recorded for those paired before Shaman kept it.
 - **`serve peers remove <peer>`** ends that peer's Pairing at once, and does not ask: what it holds open is cut, and
   what its Agents have running here is stopped and deleted. `--all --yes` ends every Pairing a peer has here the same
-  way, all of them or none, and discards an Invite that could still be redeemed, its short code with it, even where
+  way, all of them or none, and discards any invite that could still be redeemed, even where
   there is no peer; a Server with none is success, as running it twice is. Serving stays on. Without `--yes` it does
   nothing and exits 2. The Pairings this Server made the other way, to the machines it reaches, are left as they are,
   and so is an offer to pair back it made one of them: both are removed in `/connect`.
@@ -1093,6 +1091,7 @@ each take several, or may be repeated, so name the peer ahead of them.
 | 3 | `relay remove` removed the relay here, but the relay did not answer, so it may still hold a login for this server until its operator removes it |
 | 4 | `relay login` was refused: by you at the identity provider, or by the relay, whose operator is the one to ask |
 | 5 | `relay login` ended with no one refusing it: it expired or the relay stopped answering, and trying again may help |
+| 6 | Creating a software-only server identity requires explicit local consent on this machine; standard error names the command |
 | 130 | `relay login` was interrupted by Ctrl+C, which leaves the login under way |
 
 SIGTERM and SIGHUP end a command by the signal, with no status of these, and leave a login under way at the server as well.
@@ -1184,9 +1183,9 @@ says what is known and what is not.
 
 Every pairing and relay login rests on this server's post-quantum identity key (ADR-0115, ADR-0116). `shaman server
 status` says where it is kept and which algorithm it uses, asking no store or hardware anything (for example, `In the
-Secure Enclave (ML-DSA-87)`, `Hybrid (TPM 2.0 P-256 + …)`, `In an owner-only file (ML-DSA-87)`, or `not created yet`),
-showing a persistent protection warning only for software alone. These commands manage it against the running server, or
-on its data directory where none runs, starting none:
+Secure Enclave (ML-DSA-87)`, `Split between the TPM and …`, `In an owner-only file alone (ML-DSA-87)`, or `No identity
+created yet`), showing a persistent protection warning only for software alone. These commands manage it against the
+running server, or on its data directory where none runs, starting none:
 
 ```
 shaman server identity [status [--json]]
