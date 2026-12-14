@@ -39,7 +39,7 @@ On relay protocol `unstable-2`, every Shaman server and thin client requires **T
 5. **Relay capacity and verification bounds:**
    - Existing connection and account defaults remain unchanged (`256` concurrent HTTPS handshakes, `8,192` connections at once, `256` joined connections per account, `64` logins per account, `16` pending joins per destination).
    - `unstable-2` adds a separate bounded post-upgrade proof verification pool (default `64` active verifications and `64` queued, shedding excess arrivals immediately rather than queuing without bound). Final relay verification sizing will be confirmed from distributed physical benchmark measurements before release.
-   - Freezing Relay protocol v1 ([#505](https://github.com/jake-tucker/shaman/issues/505)) remains separate and waits on both this work and [#1064](https://github.com/jake-tucker/shaman/issues/1064) (dynamic addressing, NAT traversal, and QUIC transport).
+   - Freezing relay protocol v1 ([#505](https://github.com/jake-tucker/shaman/issues/505)) remains separate and waits on both this work and [#1064](https://github.com/jake-tucker/shaman/issues/1064) (dynamic addressing, NAT traversal, and QUIC transport).
 
 ### 3. Upgrade every Shaman server and the iPhone app in the same release window
 
@@ -114,7 +114,7 @@ If you suspect a machine, phone, or key was compromised (or after an offline res
      ```sh
      shaman serve peers remove <peer-or-fingerprint>
      ```
-   - Or revoke all peers on that server at once:
+   - Or remove all peers on that server at once:
      ```sh
      shaman serve peers remove --all --yes
      ```
@@ -142,7 +142,7 @@ Removing an old peer preserves historical session attribution and ADR-0107 heard
 - **SPAKE2 short codes retired:** the old `ADR-0065` short-code exchange is removed outright.
 - **Experimental interactive pairing (`shaman-interactive/1`, ADR-0118):**
   - Declared behind server setting `interactive_pairing` in Experimental, **off by default**, immediate, and read-only to sidekicks.
-  - Requires explicit local opt-in on **both** attended servers sharing a relay (`D` in `/serve` or interactive `shaman serve pair`, `L` in `/pair`). Enabling the setting opens nothing; disabling it immediately aborts pending exchanges without disturbing ordinary invites or pairings.
+  - Requires explicit local opt-in on **both** attended servers sharing a relay (the serving machine in `/serve` or interactive `shaman serve pair`, and the connecting machine in `/pair`). Enabling the setting opens nothing; disabling it immediately aborts pending exchanges without disturbing ordinary invites or pairings.
   - Uses an isolated fresh mutual TLS 1.3 (`X25519MLKEM768`) channel with ALPN `shaman-interactive/1` and two directional 40-bit codes transferred directly between the two trusted screens.
   - **Review status:** both endpoints know both codes, and tests alone do not prove the directional security bounds. Satisfactory independent cryptographic review of the completed code and UI gates graduation from Experimental; pending or inconclusive review keeps it opt-in; a demonstrated practical attack disables it until fixed.
 

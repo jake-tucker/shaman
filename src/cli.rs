@@ -59,7 +59,7 @@ pub const INTERRUPTED: u8 = 130;
 
 /// How the commands exit and what each status means: the one source for their
 /// help and for `docs/relay/README.md`, which a test holds to these words.
-pub const EXIT_STATUSES: [(u8, &str); 7] = [
+pub const EXIT_STATUSES: [(u8, &str); 8] = [
     (SUCCESS, "It did as asked, or that already held"),
     (FAILED, "It could not, saying why on standard error"),
     (
@@ -80,6 +80,11 @@ pub const EXIT_STATUSES: [(u8, &str); 7] = [
         LOGIN_LAPSED,
         "`relay login` ended with no one refusing it: it expired or the relay stopped answering, \
          and trying again may help",
+    ),
+    (
+        IDENTITY_CONSENT_REQUIRED,
+        "Creating a software-only server identity requires explicit local consent on this \
+         machine; standard error names the command",
     ),
     (
         INTERRUPTED,
