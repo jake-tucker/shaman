@@ -14,7 +14,6 @@ use std::{
 
 use eventsource_stream::Eventsource as _;
 use futures_util::{SinkExt, StreamExt};
-use rcgen::PublicKeyData;
 use shaman::{
     managed_client::ManagedEvent,
     protocol::{
@@ -83,10 +82,7 @@ impl TestServer {
     async fn waiting_at(&self, relay: &TestRelay, asker: &TestServer) {
         relay
             .voice()
-            .joined(
-                &asker.identity(),
-                &self.identity().subject_public_key_info(),
-            )
+            .joined(&asker.identity(), self.identity().fingerprint())
             .await;
     }
 
@@ -353,10 +349,7 @@ async fn a_server_serving_with_its_listener_off_is_paired_and_reached_through_it
     workstation.stop_serving().await;
     relay
         .voice()
-        .no_longer_waiting(
-            &laptop.identity(),
-            &workstation.identity().subject_public_key_info(),
-        )
+        .no_longer_waiting(&laptop.identity(), workstation.identity().fingerprint())
         .await;
     laptop.wait_for_remote(RemoteStatus::Unavailable).await;
     nothing_listens_at(unheld).await;
@@ -2161,11 +2154,11 @@ async fn intercept(
                 let Some(Ok(message)) = said else { return };
                 match &message {
                     Message::Text(text) => match serde_json::from_str::<ServerMessage>(text.as_str()) {
-                        Ok(ServerMessage::Hello { key, .. })
+                        Ok(ServerMessage::Hello { identity, .. })
                             if interception.armed.load(Ordering::Acquire) =>
                         {
-                            laptops = key.0 == keys.laptop;
-                            workstations = key.0 == keys.workstation;
+                            laptops = identity.0 == keys.laptop;
+                            workstations = identity.0 == keys.workstation;
                         }
                         Ok(ServerMessage::Join { .. }) if laptops => {
                             interception.joins.fetch_add(1, Ordering::AcqRel);
@@ -2239,8 +2232,8 @@ async fn intercepted(
     let interception = Arc::new(Interception::default());
     interception.holding.store(holding, Ordering::Release);
     let keys = Keys {
-        laptop: paired.laptop.identity().subject_public_key_info(),
-        workstation: paired.workstation.identity().subject_public_key_info(),
+        laptop: paired.laptop.identity().identity().as_bytes().to_vec(),
+        workstation: paired.workstation.identity().identity().as_bytes().to_vec(),
     };
     let (intercepting_at, answering) =
         intercepting(paired.relay.running().address(), keys, interception.clone()).await;
@@ -3073,7 +3066,7 @@ async fn an_idle_joined_connection_whose_far_end_falls_silent_is_let_go_by_the_s
     let joined = paired
         .relay
         .voice()
-        .joined(&laptop, &workstation.subject_public_key_info())
+        .joined(&laptop, workstation.fingerprint())
         .await;
     let mut idle = Multiplexed::over(
         paired_tls(joined, &laptop, &workstation)

@@ -18,7 +18,6 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::client::conn::http2;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls::pki_types::ServerName;
-use serde::{Deserialize, Serialize};
 use shaman_identity::{
     CanonicalIdentity, Fingerprint, IdentityAlgorithm, IdentitySigner, IdentityStrategy,
     SignContext,
@@ -42,21 +41,13 @@ use crate::{
 /// Path for the pairing enrolment endpoint.
 pub const ENROLL_PATH: &str = "/v1/pairing/enroll";
 
-/// Staged version 2 enrolment request carrying NO HTTP token (ADR-0115,
-/// ADR-0117).
+/// Alias to the canonical post-cutover tokenless [`crate::EnrollmentRequest`]
+/// (ADR-0115, ADR-0117).
 ///
 /// The ONLY authoritative enrolment token is extracted server-side from the
 /// freshly authenticated mutual TLS 1.3 client leaf CommonName
 /// (`shaman-invite-<43 base64url chars>`).
-#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
-pub struct EnrollmentRequestV2 {
-    pub protocol_version: u32,
-    pub phase: EnrollmentPhase,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hostname: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub offer: Option<Uuid>,
-}
+pub type EnrollmentRequestV2 = crate::EnrollmentRequest;
 
 /// A Remote record keyed by the full 32-byte serving identity [`Fingerprint`],
 /// storing the declared strategy and algorithm learned from successful

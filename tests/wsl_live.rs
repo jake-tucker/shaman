@@ -39,10 +39,8 @@ use shaman::{
         platform_wsl_host,
     },
 };
-use shaman_pairing::{
-    SERVING_IDENTITY_NAME, VmId, Wanted, platform_wsl_transport, public_key_from_certificate,
-};
-use shaman_tls::tls13_provider;
+use shaman_pairing::{SERVING_IDENTITY_NAME, VmId, Wanted, platform_wsl_transport};
+use shaman_tls::https_provider;
 use subtle::ConstantTimeEq as _;
 use tokio::{
     io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader},
@@ -196,7 +194,6 @@ if __name__ == "__main__":
 struct EphemeralIdentity {
     cert_der: Vec<u8>,
     key_pkcs8_der: Vec<u8>,
-    spki_der: Vec<u8>,
 }
 
 impl EphemeralIdentity {
@@ -221,13 +218,10 @@ impl EphemeralIdentity {
             .self_signed(&key_pair)
             .expect("self-sign ephemeral identity certificate");
         let cert_der = cert.der().as_ref().to_vec();
-        let spki_der = public_key_from_certificate(&CertificateDer::from(cert_der.as_slice()))
-            .expect("extract SPKI from ephemeral certificate");
         let key_pkcs8_der = key_pair.serialize_der();
         Self {
             cert_der,
             key_pkcs8_der,
-            spki_der,
         }
     }
 
@@ -252,12 +246,12 @@ fn encode_pem(label: &str, der: &[u8]) -> String {
 }
 
 #[derive(Debug)]
-struct PinnedServerSpki {
-    expected_spki: Vec<u8>,
+struct PinnedServerCert {
+    expected_cert: Vec<u8>,
     algs: WebPkiSupportedAlgorithms,
 }
 
-impl ServerCertVerifier for PinnedServerSpki {
+impl ServerCertVerifier for PinnedServerCert {
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
@@ -266,8 +260,7 @@ impl ServerCertVerifier for PinnedServerSpki {
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, TlsError> {
-        let actual = public_key_from_certificate(end_entity)?;
-        if bool::from(actual.ct_eq(&self.expected_spki)) {
+        if bool::from(end_entity.as_ref().ct_eq(&self.expected_cert)) {
             Ok(ServerCertVerified::assertion())
         } else {
             Err(TlsError::InvalidCertificate(
@@ -303,12 +296,12 @@ impl ServerCertVerifier for PinnedServerSpki {
 }
 
 #[derive(Debug)]
-struct PinnedClientSpki {
-    expected_spki: Vec<u8>,
+struct PinnedClientCert {
+    expected_cert: Vec<u8>,
     algs: WebPkiSupportedAlgorithms,
 }
 
-impl ClientCertVerifier for PinnedClientSpki {
+impl ClientCertVerifier for PinnedClientCert {
     fn root_hint_subjects(&self) -> &[DistinguishedName] {
         &[]
     }
@@ -319,8 +312,7 @@ impl ClientCertVerifier for PinnedClientSpki {
         _intermediates: &[CertificateDer<'_>],
         _now: UnixTime,
     ) -> Result<ClientCertVerified, TlsError> {
-        let actual = public_key_from_certificate(end_entity)?;
-        if bool::from(actual.ct_eq(&self.expected_spki)) {
+        if bool::from(end_entity.as_ref().ct_eq(&self.expected_cert)) {
             Ok(ClientCertVerified::assertion())
         } else {
             Err(TlsError::InvalidCertificate(
@@ -570,7 +562,7 @@ async fn wsl_live_bidirectional_af_hyperv_af_vsock_pinned_key_tls13_handshake() 
         .and_then(|value| value.parse().ok())
         .unwrap_or_else(|| panic!("unexpected helper READY line: `{ready_line}`"));
 
-    let provider = tls13_provider();
+    let provider = https_provider();
     let algs = provider.signature_verification_algorithms;
 
     // Direction 1: Windows dials AF_HYPERV -> WSL2 AF_VSOCK listener over pinned-key mTLS 1.3.
@@ -579,8 +571,8 @@ async fn wsl_live_bidirectional_af_hyperv_af_vsock_pinned_key_tls13_handshake() 
             .with_protocol_versions(&[&rustls::version::TLS13])
             .expect("configure TLS 1.3 client")
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(PinnedServerSpki {
-                expected_spki: wsl_id.spki_der.clone(),
+            .with_custom_certificate_verifier(Arc::new(PinnedServerCert {
+                expected_cert: wsl_id.cert_der.clone(),
                 algs,
             }))
             .with_client_auth_cert(
@@ -631,8 +623,8 @@ async fn wsl_live_bidirectional_af_hyperv_af_vsock_pinned_key_tls13_handshake() 
         ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .expect("configure TLS 1.3 server")
-            .with_client_cert_verifier(Arc::new(PinnedClientSpki {
-                expected_spki: wsl_id.spki_der,
+            .with_client_cert_verifier(Arc::new(PinnedClientCert {
+                expected_cert: wsl_id.cert_der,
                 algs,
             }))
             .with_single_cert(

@@ -12,14 +12,12 @@ use std::{
     time::Duration,
 };
 
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use rcgen::PublicKeyData as _;
 use shaman::{
     logging::{self, Role},
     managed_client::{ManagedClient, ManagedClientConfig},
     protocol::{
-        FetchShortInviteRequest, IssueInviteRequest, RelayLoginOutcome, RelayState,
-        SessionErrorCode, SettingMutation, Way,
+        IssueInviteRequest, RedeemInviteRequest, RelayLoginOutcome, RelayState, SettingMutation,
+        Way,
     },
     server::{self, ServerConfig, ServerTimings},
 };
@@ -40,7 +38,7 @@ use support::{
     observed_tcp_proxy::ObservedTcpProxy,
     receive_initial_state,
     relay_voice::RelayVoice,
-    short_code_forms::{another_code, form_held, forms_of},
+    serving_connection::{fresh_identity, identity_pin_in},
 };
 use trusted_certificate::TrustedCertificate;
 
@@ -219,24 +217,18 @@ async fn reach_the_relays(proxy: std::net::TcpListener, trust: TrustedCertificat
         at: relay_address,
         known_as: address.clone(),
     };
-    let asking = rcgen::KeyPair::generate().unwrap();
+    let asking = fresh_identity();
     voice.log_in(&provider, &asking, "583231", "octocat").await;
-    let identity = std::fs::read(config.data_dir().join("server-identity.pk8")).unwrap();
-    let identity = rcgen::KeyPair::try_from(identity.as_slice()).unwrap();
-    drop(
-        voice
-            .joined(&asking, &identity.subject_public_key_info())
-            .await,
-    );
+    let serving_pin = identity_pin_in(config.data_dir());
+    drop(voice.joined(&asking, serving_pin).await);
     assert!(
         !TRUST_IS_GIVEN || carried.lock().unwrap().len() >= proxied_before + 2,
         "the Server waits at its Relay, and takes a join up there, through the proxy"
     );
 
     // A second Server of the same Account, in this process and so writing to
-    // this Log, is delivered an Invite by its short code, and then tries a
-    // wrong one: however verbose the Log, neither the code nor what it could be
-    // searched by reaches it.
+    // this Log, redeems a full v2 Invite over the Relay: however verbose the
+    // Log, neither the Invite nor relay material reaches it.
     let redeeming_state = tempfile::tempdir().unwrap();
     let redeeming_root = tempfile::tempdir().unwrap();
     let redeeming_server = server::spawn_with_provider_and_timings(
@@ -274,40 +266,22 @@ async fn reach_the_relays(proxy: std::net::TcpListener, trust: TrustedCertificat
             .outcome,
         RelayLoginOutcome::Done { .. }
     ));
-    let serving_key = URL_SAFE_NO_PAD.encode(identity.subject_public_key_info());
     let issued = client
         .issue_invite(IssueInviteRequest::offering(vec![Way::Relay(
             address.clone(),
         )]))
         .await
         .unwrap();
-    let live = issued.short_code.expect("the Invite offers a Relay").code;
-    let delivered = redeeming
-        .fetch_short_invite(FetchShortInviteRequest {
-            server_key: serving_key.clone(),
-            relays: vec![address.clone()],
-            code: live.clone(),
+    assert!(issued.invite.starts_with("shaman-v2-"));
+    let _remote = redeeming
+        .redeem_invite(RedeemInviteRequest {
+            invite: issued.invite.clone(),
+            name: Some("relayed".to_owned()),
+            ways: vec![Way::Relay(address.clone())],
+            pair_back: false,
         })
         .await
-        .expect("the code delivers the Invite");
-    assert_eq!(delivered.invite, issued.invite);
-    let burned = client.new_short_code().await.unwrap().code;
-    let attempted = another_code(&burned);
-    let refused = redeeming
-        .fetch_short_invite(FetchShortInviteRequest {
-            server_key: serving_key,
-            relays: vec![address.clone()],
-            code: attempted.clone(),
-        })
-        .await
-        .expect_err("a wrong code delivers nothing");
-    assert_eq!(
-        refused
-            .downcast_ref::<shaman::protocol::SessionError>()
-            .map(|error| error.code),
-        Some(SessionErrorCode::ShortCodeDead),
-        "{refused:#}"
-    );
+        .expect("redeem full v2 invite through the Relay");
     drop(redeeming);
     redeeming_server.shutdown().await.unwrap();
 
@@ -452,16 +426,11 @@ async fn reach_the_relays(proxy: std::net::TcpListener, trust: TrustedCertificat
         .expect("read the Server's Log directory")
         .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
         .collect::<String>();
-    for code in [&live, &burned, &attempted] {
-        let forms = forms_of(code);
-        if let Some(form) = form_held(logs.as_bytes(), &forms) {
-            panic!("the Server's Log holds nothing of a short code, yet it holds {form:?}");
-        }
-    }
     for material in [
         PROXIED_HOST,
         login.user_code.as_str(),
         login.verification_uri.as_str(),
+        issued.invite.0.as_str(),
         "octocat",
     ]
     .into_iter()

@@ -140,22 +140,19 @@ const HTTPS_CIPHER_SUITES: &[SupportedCipherSuite] = &[
     ring::cipher_suite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
 ];
 
-/// A `rustls` crypto provider for TLS 1.3-only connections (such as pairing
-/// mTLS): prefers hybrid `X25519MLKEM768` with classical fallbacks, and offers
-/// only 256-bit TLS 1.3 AEAD cipher suites.
-pub fn tls13_provider() -> Arc<CryptoProvider> {
-    provider_with_suites(TLS13_CIPHER_SUITES)
-}
-
-/// A `rustls` crypto provider for HTTPS connections that allow TLS 1.3 and
-/// TLS 1.2 (such as relays and outbound HTTPS): prefers hybrid `X25519MLKEM768`
-/// on TLS 1.3 with classical fallbacks, and offers only 256-bit AEAD cipher
-/// suites.
+/// A `rustls` crypto provider for general outbound HTTPS connections (such as
+/// GitHub, the ACP Registry, and models.dev) that allow TLS 1.3 and TLS 1.2:
+/// prefers hybrid `X25519MLKEM768` on TLS 1.3 with classical fallbacks, and
+/// offers only 256-bit AEAD cipher suites.
+///
+/// Pairing mTLS uses [`pq_pairing_provider`] and Relay outer HTTPS uses
+/// [`pq_relay_https_provider`], both of which require TLS 1.3 and
+/// `X25519MLKEM768` alone with no classical fallback.
 pub fn https_provider() -> Arc<CryptoProvider> {
     provider_with_suites(HTTPS_CIPHER_SUITES)
 }
 
-/// Staged post-quantum-only `rustls` crypto provider for Shaman pairing mTLS
+/// Post-quantum-only `rustls` crypto provider for Shaman pairing mTLS
 /// (ADR-0115, ADR-0117):
 /// - TLS 1.3 256-bit AEAD cipher suites only (`AES_256_GCM_SHA384`,
 ///   `CHACHA20_POLY1305_SHA256`)
@@ -172,7 +169,7 @@ pub fn pq_pairing_provider() -> Arc<CryptoProvider> {
     })
 }
 
-/// Staged post-quantum-only `rustls` crypto provider for outer HTTPS to Relays
+/// Post-quantum-only `rustls` crypto provider for outer HTTPS to Relays
 /// (ADR-0115, ADR-0117):
 /// - TLS 1.3 256-bit AEAD cipher suites only
 /// - `X25519MLKEM768` key exchange only (no classical fallback or retry)
@@ -338,37 +335,6 @@ mod tests {
     }
 
     #[test]
-    fn tls13_peers_negotiate_x25519_mlkem768_and_aes256_gcm() {
-        let cert = make_cert();
-        let client_cfg = client_config(tls13_provider(), &[&rustls::version::TLS13], &cert.cert);
-        let server_cfg = server_config(tls13_provider(), &[&rustls::version::TLS13], &cert);
-
-        let outcome = handshake(client_cfg, server_cfg).unwrap();
-
-        assert_eq!(outcome.server_flights, 1);
-        assert_eq!(
-            outcome
-                .client
-                .negotiated_key_exchange_group()
-                .unwrap()
-                .name(),
-            NamedGroup::X25519MLKEM768
-        );
-        assert_eq!(
-            outcome
-                .server
-                .negotiated_key_exchange_group()
-                .unwrap()
-                .name(),
-            NamedGroup::X25519MLKEM768
-        );
-        assert_eq!(
-            outcome.client.negotiated_cipher_suite().unwrap().suite(),
-            CipherSuite::TLS13_AES_256_GCM_SHA384
-        );
-    }
-
-    #[test]
     fn https_peers_negotiate_x25519_mlkem768_on_tls13() {
         let cert = make_cert();
         let versions = rustls::ALL_VERSIONS;
@@ -393,9 +359,9 @@ mod tests {
     }
 
     #[test]
-    fn pq_client_falls_back_to_x25519_against_classical_server_without_hello_retry() {
+    fn https_client_falls_back_to_x25519_against_classical_server_without_hello_retry() {
         let cert = make_cert();
-        let client_cfg = client_config(tls13_provider(), &[&rustls::version::TLS13], &cert.cert);
+        let client_cfg = client_config(https_provider(), &[&rustls::version::TLS13], &cert.cert);
         // A classical server preferring X25519 (without P-384, which rustls 0.23.49
         // ranks above X25519) accepts the X25519 share already sent via
         // `ActiveX25519MlKem768::hybrid_component()` in one round-trip.
@@ -428,37 +394,11 @@ mod tests {
     }
 
     #[test]
-    fn classical_client_connects_to_pq_server_falling_back_to_classical() {
-        let cert = make_cert();
-        let classical_client = client_config(
-            Arc::new(testing::ring_provider()),
-            &[&rustls::version::TLS13],
-            &cert.cert,
-        );
-        let server_cfg = server_config(tls13_provider(), &[&rustls::version::TLS13], &cert);
-
-        let outcome = handshake(classical_client, server_cfg).unwrap();
-
-        assert_eq!(
-            outcome
-                .server
-                .negotiated_key_exchange_group()
-                .unwrap()
-                .name(),
-            NamedGroup::secp384r1
-        );
-        assert_eq!(
-            outcome.server.negotiated_cipher_suite().unwrap().suite(),
-            CipherSuite::TLS13_AES_256_GCM_SHA384
-        );
-    }
-
-    #[test]
-    fn rejects_aes128_gcm_on_tls13_in_both_providers() {
+    fn rejects_aes128_gcm_on_tls13_in_https_and_pq_relay_providers() {
         let cert = make_cert();
         let aes128_only = provider_with_only_suite(ring::cipher_suite::TLS13_AES_128_GCM_SHA256);
 
-        for provider in [tls13_provider(), https_provider()] {
+        for provider in [pq_relay_https_provider(), https_provider()] {
             let client_aes128 =
                 client_config(aes128_only.clone(), &[&rustls::version::TLS13], &cert.cert);
             let server_shaman = server_config(provider.clone(), &[&rustls::version::TLS13], &cert);
@@ -483,15 +423,13 @@ mod tests {
         let chacha_only =
             provider_with_only_suite(ring::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256);
 
-        for provider in [tls13_provider(), https_provider()] {
-            let client_cfg = client_config(provider, &[&rustls::version::TLS13], &cert.cert);
-            let server_cfg = server_config(chacha_only.clone(), &[&rustls::version::TLS13], &cert);
-            let outcome = handshake(client_cfg, server_cfg).unwrap();
-            assert_eq!(
-                outcome.client.negotiated_cipher_suite().unwrap().suite(),
-                CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
-            );
-        }
+        let client_cfg = client_config(https_provider(), &[&rustls::version::TLS13], &cert.cert);
+        let server_cfg = server_config(chacha_only, &[&rustls::version::TLS13], &cert);
+        let outcome = handshake(client_cfg, server_cfg).unwrap();
+        assert_eq!(
+            outcome.client.negotiated_cipher_suite().unwrap().suite(),
+            CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+        );
     }
 
     #[test]
@@ -528,12 +466,14 @@ mod tests {
     }
 
     #[test]
-    fn tls13_provider_contains_no_tls12_cipher_suites() {
-        assert!(
-            ClientConfig::builder_with_provider(tls13_provider())
-                .with_protocol_versions(&[&rustls::version::TLS12])
-                .is_err()
-        );
+    fn pq_providers_contain_no_tls12_cipher_suites() {
+        for provider in [pq_pairing_provider(), pq_relay_https_provider()] {
+            assert!(
+                ClientConfig::builder_with_provider(provider)
+                    .with_protocol_versions(&[&rustls::version::TLS12])
+                    .is_err()
+            );
+        }
     }
 
     #[test]

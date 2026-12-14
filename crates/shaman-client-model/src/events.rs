@@ -128,9 +128,6 @@ pub enum ManagedEvent {
     /// every connect, and again whenever it changes, so a client offers the
     /// machine's own addresses in an Invite only while the listener listens.
     ServingListener(shaman_protocol::ListenerState),
-    /// How the Server's latest short code stands, as it connects and again
-    /// whenever that changes. Never the code.
-    ShortCode(shaman_protocol::ShortCodeStanding),
     /// How the Server's identity key stands: pushed last on every connect,
     /// and again whenever that changes — where it is kept, what replacing
     /// it would end, and why it could not be used, where it could not.

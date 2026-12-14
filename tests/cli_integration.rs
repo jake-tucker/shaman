@@ -804,39 +804,39 @@ async fn recovery_backoff_is_exponential_and_capped() {
     .expect("connect managed client");
     receive_initial_state(&mut client).await;
 
-    let mut previous_nonzero_wait = None;
+    let mut expected_base = INITIAL_BACKOFF;
     let mut observed_cap = false;
     for expected_attempt in 1..=10 {
-        let status = timeout(
-            previous_nonzero_wait.unwrap_or(Duration::ZERO) + Duration::from_secs(2),
-            async {
-                loop {
-                    let event = client.next().await.expect("managed client remains open");
-                    match event {
-                        ManagedEvent::Recovering(status) => break status,
-                        ManagedEvent::RecoveryAttemptFailed(_) => continue,
-                        other => panic!("expected recovering event, got {other:?}"),
-                    }
+        let status = timeout(expected_base + Duration::from_secs(2), async {
+            loop {
+                let event = client.next().await.expect("managed client remains open");
+                match event {
+                    ManagedEvent::Recovering(status) => break status,
+                    ManagedEvent::RecoveryAttemptFailed(_) => continue,
+                    other => panic!("expected recovering event, got {other:?}"),
                 }
-            },
-        )
+            }
+        })
         .await
         .expect("next recovery state arrives");
         assert_eq!(status.attempt, expected_attempt);
         assert!(status.retry_in <= MAX_BACKOFF);
         if expected_attempt == 1 {
             assert!(status.retry_in.is_zero());
-        } else if let Some(previous) = previous_nonzero_wait {
-            assert_eq!(status.retry_in, previous.saturating_mul(2).min(MAX_BACKOFF));
         } else {
-            assert_eq!(status.retry_in, INITIAL_BACKOFF);
-        }
-        if status.retry_in == MAX_BACKOFF {
-            observed_cap = true;
-            break;
-        }
-        if !status.retry_in.is_zero() {
-            previous_nonzero_wait = Some(status.retry_in);
+            // Equal jitter (Spec #1130 "Capacity", Decision #1124): [base / 2, base].
+            assert!(
+                status.retry_in >= expected_base / 2 && status.retry_in <= expected_base,
+                "attempt {expected_attempt}: wait {:?} outside [{:?}, {:?}]",
+                status.retry_in,
+                expected_base / 2,
+                expected_base,
+            );
+            if expected_base == MAX_BACKOFF {
+                observed_cap = true;
+                break;
+            }
+            expected_base = expected_base.saturating_mul(2).min(MAX_BACKOFF);
         }
     }
 
@@ -879,7 +879,12 @@ async fn dropping_a_recovering_client_cancels_its_next_network_attempt_promptly(
     .await
     .expect("scheduled retry state arrives");
     assert_eq!(second.attempt, 2);
-    assert_eq!(second.retry_in, Duration::from_millis(50));
+    assert!(
+        second.retry_in >= Duration::from_millis(25)
+            && second.retry_in <= Duration::from_millis(50),
+        "expected equal-jittered initial retry in [25ms, 50ms], got {:?}",
+        second.retry_in
+    );
     let requests_before_drop = fixture.event_requests();
 
     let drop_started = std::time::Instant::now();
@@ -1570,20 +1575,19 @@ async fn server_identity_rotate_and_reset_do_nothing_without_yes() {
         String::from_utf8_lossy(&rotated.stderr)
     );
     let marker = std::fs::read(data_dir.join("server-identity.json")).unwrap();
-    assert!(data_dir.join("server-identity.pk8").exists());
+    let seed_path = support::serving_connection::identity_seed_path_in(&data_dir);
+    assert!(seed_path.exists());
     let status = settled(identity_cli(&servers, channel, &["status"])).await;
     assert!(
         String::from_utf8_lossy(&status.stdout)
-            .starts_with("Identity: software-backed (owner-only file — not hardware-backed)\n"),
+            .starts_with("Identity: In an owner-only file alone (ML-DSA-87)\n"),
         "{}",
         String::from_utf8_lossy(&status.stdout)
     );
 
-    // Each holds a Grant: one stored before there were any is given its own as
-    // the records are read, whatever is asked.
     let peers = r#"[
-        {"id":"one","public_key":[1],"capabilities":[],"posture_ceiling":"ask"},
-        {"id":"two","public_key":[2],"capabilities":[],"posture_ceiling":"ask"}
+        {"id":"one","pin":"1111111111111111111111111111111111111111111111111111111111111111","capabilities":[],"posture_ceiling":"ask"},
+        {"id":"two","pin":"2222222222222222222222222222222222222222222222222222222222222222","capabilities":[],"posture_ceiling":"ask"}
     ]"#;
     std::fs::write(data_dir.join("peers.json"), peers).unwrap();
     for command in ["rotate", "reset"] {
@@ -1616,7 +1620,7 @@ async fn server_identity_rotate_and_reset_do_nothing_without_yes() {
             .contains("Ended 2 peers, 0 remotes and 0 relay logins")
     );
     assert!(!data_dir.join("server-identity.json").exists());
-    assert!(!data_dir.join("server-identity.pk8").exists());
+    assert!(!seed_path.exists());
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(
             &std::fs::read(data_dir.join("peers.json")).unwrap()
@@ -1659,7 +1663,7 @@ async fn server_identity_asks_the_running_server() {
     assert!(ready.status.success());
     let stdout = String::from_utf8_lossy(&ready.stdout);
     assert!(
-        stdout.contains("Identity: software-backed (owner-only file — not hardware-backed)"),
+        stdout.contains("Identity: In an owner-only file alone (ML-DSA-87)"),
         "{stdout}"
     );
 

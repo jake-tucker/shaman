@@ -571,12 +571,6 @@ impl TuiClient {
             ApplicationTransition::ListEverywhereRemotes(request_id) => {
                 spawn_everywhere_remote_listing(managed.administration(), request_id, pairing());
             }
-            ApplicationTransition::FetchShortInvite { request, fetch } => {
-                spawn_short_invite_fetch(managed.administration(), request, fetch, pairing());
-            }
-            ApplicationTransition::IssueShortCode(request) => {
-                spawn_short_code_issuance(managed.administration(), request, pairing());
-            }
             ApplicationTransition::OpenInteractiveDesktop(request) => {
                 if let Some((_, previous)) = self.interactive_desktop.take() {
                     previous.abort();
@@ -770,24 +764,6 @@ pub(super) enum PairingResult {
         request: EverywhereListRequest,
         error: String,
     },
-    ShortInviteDelivered {
-        request: crate::tui::ConnectRequest,
-        delivered: crate::protocol::DeliveredInvite,
-    },
-    ShortInviteFailed {
-        request: crate::tui::ConnectRequest,
-        error: String,
-        code_gone: bool,
-        identity_problem: Option<Box<crate::protocol::IdentityKeyProblem>>,
-    },
-    ShortCodeIssued {
-        request: crate::tui::ServeRequest,
-        code: crate::protocol::IssuedShortCode,
-    },
-    ShortCodeIssuanceFailed {
-        request: crate::tui::ServeRequest,
-        error: String,
-    },
     InteractiveDesktopUpdated {
         owner_id: uuid::Uuid,
         state: crate::protocol::interactive_pairing::InteractiveDesktopState,
@@ -901,57 +877,6 @@ fn relay_login_needed(error: &anyhow::Error) -> Option<String> {
         .as_ref()?
         .relay_login_needed()
         .map(str::to_owned)
-}
-
-/// Makes the one attempt a reader asked for by typing a machine's code. Nothing
-/// here or above it asks again: only the reader does.
-fn spawn_short_invite_fetch(
-    commands: Administration,
-    request: crate::tui::ConnectRequest,
-    fetch: crate::protocol::FetchShortInviteRequest,
-    results: Answers<PairingResult>,
-) {
-    tokio::spawn(async move {
-        let result = match commands.fetch_short_invite(fetch).await {
-            Ok(delivered) => PairingResult::ShortInviteDelivered { request, delivered },
-            Err(error) => PairingResult::ShortInviteFailed {
-                request,
-                // Its one try used, or no such code live, which every remedy
-                // answers with a different code: typed again, this one could
-                // only burn that. Where nothing was tried, it is still good.
-                identity_problem: identity_problem(&error),
-                code_gone: error
-                    .downcast_ref::<crate::protocol::SessionError>()
-                    .is_some_and(|error| {
-                        matches!(
-                            error.code,
-                            crate::protocol::SessionErrorCode::ShortCodeDead
-                                | crate::protocol::SessionErrorCode::ShortCodeKeyMismatch
-                                | crate::protocol::SessionErrorCode::ShortCodeNotLive
-                        )
-                    }),
-                error: error.to_string(),
-            },
-        };
-        let _ = results.send(result);
-    });
-}
-
-fn spawn_short_code_issuance(
-    commands: Administration,
-    request: crate::tui::ServeRequest,
-    results: Answers<PairingResult>,
-) {
-    tokio::spawn(async move {
-        let result = match commands.new_short_code().await {
-            Ok(code) => PairingResult::ShortCodeIssued { request, code },
-            Err(error) => PairingResult::ShortCodeIssuanceFailed {
-                request,
-                error: error.to_string(),
-            },
-        };
-        let _ = results.send(result);
-    });
 }
 
 fn spawn_interactive_desktop_stream(

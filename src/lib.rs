@@ -62,7 +62,7 @@ pub use outbound_tls::platform_tls_config_trusting;
 pub use runtime::{IdentityStoreChoice, LastStop, RuntimeConfig};
 use shaman_client::relay_said;
 pub use shaman_managed_client::{self as managed_client, build_identity};
-use shaman_pairing::{self as pairing, signer};
+use shaman_pairing as pairing;
 pub use shaman_protocol as protocol;
 pub use shaman_protocol::{approval, questionnaire};
 use shaman_text::{ansi, shown_text};

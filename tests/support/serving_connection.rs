@@ -1,14 +1,24 @@
-//! A connection to a Serving Server spoken by the test with the identity key
-//! of a Server paired with it, or of one that is not: the Pairing's pinned-key
-//! TLS, and HTTP/2 over it, for what no real Server would ask or present.
+//! A connection to a Serving Server spoken by the test with the post-quantum
+//! identity of a Server paired with it, or of one that is not: the Pairing's
+//! pinned-key PQ mTLS 1.3, and HTTP/2 over it, for what no real Server would
+//! ask or present.
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use http_body_util::{BodyExt as _, Full};
 use hyper::{Method, Request, StatusCode, body::Bytes, client::conn::http2};
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use rcgen::{KeyPair, PublicKeyData as _};
 use shaman::protocol::PROTOCOL_VERSION;
+use shaman_identity::{
+    CanonicalIdentity, Fingerprint, IdentitySigner, ML_DSA_SEED_LEN, SoftwareMlDsa87Signer,
+};
+use shaman_pairing::{
+    invite_v2::InviteToken,
+    pq::{
+        leaf::{LeafRole, parse_unsigned_leaf},
+        tls::{PqPinnedServerVerifier, pq_client_config},
+    },
+};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     time::timeout,
@@ -16,136 +26,122 @@ use tokio::{
 
 use super::PROGRESS_DEADLINE;
 
-/// The identity key of the Server keeping its data in `data`, once it has
-/// Served or redeemed an Invite.
-pub fn identity_in(data: &std::path::Path) -> KeyPair {
-    let key =
-        std::fs::read(data.join("server-identity.pk8")).expect("read the Server's identity key");
-    KeyPair::try_from(key.as_slice()).expect("decode the identity key")
+/// Path to the software seed file referenced by `data/server-identity.json`.
+pub fn identity_seed_path_in(data: &std::path::Path) -> PathBuf {
+    let raw = std::fs::read(data.join("server-identity.json"))
+        .expect("read the Server's identity marker");
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&raw).expect("parse the Server's identity marker");
+    let file_name = parsed["storage"]["file_name"]
+        .as_str()
+        .expect("software_file storage in test server-identity.json");
+    data.join(file_name)
 }
 
-/// Takes a Serving Server by its identity key alone.
-#[derive(Debug)]
-pub struct PinnedTestServerCertificate {
-    pub expected_public_key: Vec<u8>,
+/// The full 32-byte BLAKE3-256 fingerprint pin of the Server keeping its data
+/// in `data`, once it has Served or redeemed an Invite.
+pub fn identity_pin_in(data: &std::path::Path) -> Fingerprint {
+    let raw = std::fs::read(data.join("server-identity.json"))
+        .expect("read the Server's identity marker");
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&raw).expect("parse the Server's identity marker");
+    let hex = parsed["fingerprint"]
+        .as_str()
+        .expect("fingerprint in server-identity.json");
+    Fingerprint::from_hex(hex).expect("valid 64-hex fingerprint")
 }
 
-impl rustls::client::danger::ServerCertVerifier for PinnedTestServerCertificate {
-    fn verify_server_cert(
-        &self,
-        end_entity: &rustls::pki_types::CertificateDer<'_>,
-        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        _server_name: &rustls::pki_types::ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        if public_key_from_certificate(end_entity.as_ref()) != self.expected_public_key {
-            return Err(rustls::Error::InvalidCertificate(
-                rustls::CertificateError::UnknownIssuer,
-            ));
-        }
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        shaman_tls::testing::ring_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
+/// The post-quantum identity signer of the Server keeping its data in `data`,
+/// once it has Served or redeemed an Invite.
+pub fn identity_in(data: &std::path::Path) -> IdentitySigner {
+    let seed_bytes =
+        std::fs::read(identity_seed_path_in(data)).expect("read the Server's identity seed");
+    let seed: [u8; ML_DSA_SEED_LEN] = seed_bytes
+        .try_into()
+        .expect("32-byte ML-DSA-87 seed in software file");
+    IdentitySigner::new(SoftwareMlDsa87Signer::from_seed(&seed))
 }
 
-/// The public key `certificate` is of.
-pub fn public_key_from_certificate(certificate: &[u8]) -> Vec<u8> {
-    let (_, certificate) = x509_parser::parse_x509_certificate(certificate)
-        .expect("parse Serving identity certificate");
-    certificate.public_key().raw.to_vec()
+/// Generates a fresh software ML-DSA-87 identity signer for tests.
+pub fn fresh_identity() -> IdentitySigner {
+    shaman_identity::testing::fresh_signer(shaman_identity::IdentityKind::SoftwareMlDsa87)
 }
 
-/// A certificate naming `name`, for a Server's identity key to sign.
-pub fn client_certificate(name: &str) -> rcgen::CertificateParams {
-    rcgen::CertificateParams::new(vec![name.to_owned()]).unwrap()
-}
-
-/// The Pairing's TLS in `versions` alone, as the Server whose identity key is
-/// `key` presenting a certificate of `certificate`, pinning the Serving
-/// Server's identity key `server`, and asking to speak one of `protocols`
-/// over it.
-pub fn pinned_tls_config(
-    key: &KeyPair,
-    certificate: rcgen::CertificateParams,
-    server: Vec<u8>,
-    versions: &[&'static rustls::SupportedProtocolVersion],
-    protocols: &[&[u8]],
-) -> rustls::ClientConfig {
-    let certificate = certificate.self_signed(key).unwrap();
-    let mut tls =
-        rustls::ClientConfig::builder_with_provider(Arc::new(shaman_tls::testing::ring_provider()))
-            .with_protocol_versions(versions)
-            .unwrap()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(PinnedTestServerCertificate {
-                expected_public_key: server,
-            }))
-            .with_client_auth_cert(
-                vec![certificate.der().clone()],
-                rustls::pki_types::PrivateKeyDer::Pkcs8(
-                    rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()),
-                ),
-            )
-            .unwrap();
-    tls.alpn_protocols = protocols.iter().map(|protocol| protocol.to_vec()).collect();
-    tls
-}
-
-/// The TLS of the Server whose identity key is `key`, pinning `server`'s, as a
-/// Relay way's connection runs it: in TLS 1.3 alone, as Shaman does, and
-/// asking to speak HTTP/2 over it.
-pub fn paired_tls_config(key: &KeyPair, server: &KeyPair) -> rustls::ClientConfig {
-    pinned_tls_config(
-        key,
-        client_certificate("paired-test-client"),
-        server.subject_public_key_info(),
-        &[&rustls::version::TLS13],
-        &[b"h2"],
+/// Extracts the canonical PQ identity from an RFC 9925 unsigned leaf.
+pub fn identity_from_certificate(certificate: &[u8]) -> CanonicalIdentity {
+    parse_unsigned_leaf(
+        &rustls::pki_types::CertificateDer::from(certificate),
+        &[],
+        LeafRole::Server,
     )
+    .expect("parse Serving RFC 9925 unsigned leaf")
+    .identity
 }
 
-/// Runs the TLS of [`pinned_tls_config`] over `stream`.
+/// Extracts the full 32-byte BLAKE3-256 fingerprint pin from an RFC 9925 leaf.
+pub fn fingerprint_from_certificate(certificate: &[u8]) -> Fingerprint {
+    identity_from_certificate(certificate).fingerprint()
+}
+
+/// Verifier pinning a Serving Server's PQ identity fingerprint.
+pub fn pinned_server_verifier(expected_pin: Fingerprint) -> Arc<PqPinnedServerVerifier> {
+    Arc::new(PqPinnedServerVerifier::new(expected_pin))
+}
+
+/// The Pairing's PQ mTLS 1.3 client config for `key`, optionally presenting
+/// `enrollment_token` in its RFC 9925 unsigned leaf CN, pinning `server`, and
+/// offering `protocols` via ALPN.
+pub fn pinned_tls_config(
+    key: &IdentitySigner,
+    enrollment_token: Option<&InviteToken>,
+    server: Fingerprint,
+    protocols: &[&[u8]],
+) -> Arc<rustls::ClientConfig> {
+    pq_client_config(
+        server,
+        key,
+        enrollment_token,
+        protocols.iter().map(|protocol| protocol.to_vec()).collect(),
+    )
+    .expect("build PQ pairing client TLS config")
+    .config
+}
+
+/// The PQ mTLS 1.3 config of the Server whose identity is `key`, pinning
+/// `server`'s fingerprint and asking to speak HTTP/2 over it.
+pub fn paired_tls_config(
+    key: &IdentitySigner,
+    server: &IdentitySigner,
+) -> Arc<rustls::ClientConfig> {
+    pinned_tls_config(key, None, server.fingerprint(), &[b"h2"])
+}
+
+/// Runs [`pinned_tls_config`] over `stream`.
 pub async fn pinned_tls<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
-    key: &KeyPair,
-    certificate: rcgen::CertificateParams,
-    server: Vec<u8>,
-    versions: &[&'static rustls::SupportedProtocolVersion],
+    key: &IdentitySigner,
+    enrollment_token: Option<&InviteToken>,
+    server: Fingerprint,
     protocols: &[&[u8]],
 ) -> std::io::Result<tokio_rustls::client::TlsStream<S>> {
-    let tls = pinned_tls_config(key, certificate, server, versions, protocols);
+    let tls = pinned_tls_config(key, enrollment_token, server, protocols);
+    connected(stream, tls).await
+}
+
+/// Runs a custom `rustls::ClientConfig` over `stream` (for negative TLS tests
+/// such as classical TLS 1.2 or legacy P-256 rejection).
+pub async fn connect_raw_tls<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    tls: Arc<rustls::ClientConfig>,
+) -> std::io::Result<tokio_rustls::client::TlsStream<S>> {
     connected(stream, tls).await
 }
 
 async fn connected<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
-    tls: rustls::ClientConfig,
+    tls: Arc<rustls::ClientConfig>,
 ) -> std::io::Result<tokio_rustls::client::TlsStream<S>> {
-    tokio_rustls::TlsConnector::from(Arc::new(tls))
+    tokio_rustls::TlsConnector::from(tls)
         .connect(
             rustls::pki_types::ServerName::try_from("localhost").unwrap(),
             stream,
@@ -156,8 +152,8 @@ async fn connected<S: AsyncRead + AsyncWrite + Unpin>(
 /// Runs the TLS of [`paired_tls_config`] over `stream`.
 pub async fn paired_tls<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
-    key: &KeyPair,
-    server: &KeyPair,
+    key: &IdentitySigner,
+    server: &IdentitySigner,
 ) -> std::io::Result<tokio_rustls::client::TlsStream<S>> {
     connected(stream, paired_tls_config(key, server)).await
 }
@@ -180,7 +176,7 @@ pub fn proxied(method: Method, path: &str) -> Request<Full<Bytes>> {
 }
 
 /// A paired Server's HTTP/2 connection to a Serving Server, over the pinned
-/// TLS a join carries, as a Relay way's connection is.
+/// PQ mTLS a join carries, as a Relay way's connection is.
 pub struct Multiplexed {
     sender: http2::SendRequest<Full<Bytes>>,
     running: tokio::task::JoinHandle<()>,
@@ -274,11 +270,11 @@ impl Multiplexed {
         Ok(self.ask(stated(Method::GET, "/health")).await?.0)
     }
 
-    /// Takes the enrollment `phase` of the Invite whose token is `token` to
-    /// the Serving Server, as a redeeming Server does.
-    pub async fn enroll(&mut self, token: &str, phase: &str) {
+    /// Takes the enrollment `phase` to the Serving Server, as a redeeming
+    /// Server does (the enrollment token travels in the RFC 9925 client leaf
+    /// CN, never in the HTTP request body).
+    pub async fn enroll(&mut self, phase: &str) {
         let enrollment = serde_json::to_vec(&serde_json::json!({
-            "token": token,
             "protocol_version": PROTOCOL_VERSION,
             "phase": phase,
         }))

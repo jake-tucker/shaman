@@ -18,19 +18,22 @@ use axum::{
     http::StatusCode,
     routing::{get, post},
 };
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::{StreamExt as _, stream};
 use hyper_util::{
     rt::{TokioExecutor, TokioIo},
     service::TowerToHyperService,
 };
-use rcgen::{KeyPair, PublicKeyData};
 use shaman::{
     protocol::{
         AnswerOfferRequest, OfferHeldUp, PROTOCOL_VERSION, RedemptionFailure, RemoteStatus,
         SessionErrorCode, Way,
     },
     server::ServerTimings,
+};
+use shaman_identity::IdentitySigner;
+use shaman_pairing::{
+    invite_v2::{InviteToken, InviteV2, encode_invite_v2, parse_invite_v2},
+    pq::tls::certified_server_leaf,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -214,23 +217,33 @@ async fn nothing_at() -> SocketAddr {
 }
 
 /// An Invite naming `key`, offering `ways`, by the format every Invite has.
-fn invite_offering(key: &KeyPair, ways: serde_json::Value) -> String {
-    let payload = serde_json::json!({
-        "w": ways,
-        "k": URL_SAFE_NO_PAD.encode(key.subject_public_key_info()),
-        "t": URL_SAFE_NO_PAD.encode([9_u8; 32]),
-        "h": "stand-in",
-    });
-    format!(
-        "shaman-v1-{}",
-        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap())
-    )
+fn invite_offering(key: &IdentitySigner, ways: Vec<Way>) -> String {
+    encode_invite_v2(&InviteV2 {
+        serving_pin: key.fingerprint(),
+        token: InviteToken::from_bytes([9_u8; InviteToken::LEN]),
+        hostname: "stand-in".to_owned(),
+        ways,
+    })
+    .unwrap()
+    .to_string()
+}
+
+#[derive(Debug)]
+struct StaticServerCert(Arc<rustls::sign::CertifiedKey>);
+
+impl rustls::server::ResolvesServerCert for StaticServerCert {
+    fn resolve(
+        &self,
+        _client_hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        Some(Arc::clone(&self.0))
+    }
 }
 
 /// Runs `app` over the Pairing's TLS holding `identity`, speaking HTTP/2 as a
 /// direct way's connection does and stating on every answer the version this
 /// build speaks, as a Serving Server does, and answers where it is reached.
-async fn standing_in(identity: &KeyPair, app: Router) -> SocketAddr {
+async fn standing_in(identity: &IdentitySigner, app: Router) -> SocketAddr {
     let app = app.layer(axum::middleware::map_response(
         |mut response: axum::response::Response| async move {
             response.headers_mut().insert(
@@ -240,22 +253,11 @@ async fn standing_in(identity: &KeyPair, app: Router) -> SocketAddr {
             response
         },
     ));
-    let certificate = rcgen::CertificateParams::new(vec!["shaman-server".to_owned()])
+    let mut tls = rustls::ServerConfig::builder_with_provider(shaman_tls::pq_pairing_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
-        .self_signed(identity)
-        .unwrap();
-    let mut tls =
-        rustls::ServerConfig::builder_with_provider(Arc::new(shaman_tls::testing::ring_provider()))
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![certificate.der().clone()],
-                rustls::pki_types::PrivateKeyDer::Pkcs8(
-                    rustls::pki_types::PrivatePkcs8KeyDer::from(identity.serialize_der()),
-                ),
-            )
-            .unwrap();
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(StaticServerCert(certified_server_leaf(identity))));
     tls.alpn_protocols = vec![b"h2".to_vec()];
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
@@ -321,7 +323,7 @@ async fn failed_as(server: &TestServer, why: RedemptionFailure) {
 fn assert_holds_no_token(log: &[u8], token: &str) {
     let log = String::from_utf8_lossy(log);
     assert!(!log.is_empty(), "both Servers logged something");
-    assert!(!log.contains("shaman-v1-"), "a Log holds an Invite: {log}");
+    assert!(!log.contains("shaman-v2-"), "a Log holds an Invite: {log}");
     assert!(!log.contains(token), "a Log holds an Invite's token: {log}");
 }
 
@@ -402,13 +404,15 @@ async fn no_invite_or_token_of_an_offer_reaches_a_log() {
     let word = stand_in.words.lock().unwrap().remove(0);
     let word: serde_json::Value = serde_json::from_str(&word).unwrap();
     let sent = word["invite"]["invite"].as_str().unwrap().to_owned();
-    let payload: serde_json::Value = serde_json::from_slice(
-        &URL_SAFE_NO_PAD
-            .decode(sent.strip_prefix("shaman-v1-").unwrap())
-            .unwrap(),
-    )
-    .unwrap();
-    let token = payload["t"].as_str().unwrap().to_owned();
+    let cn = parse_invite_v2(&sent)
+        .unwrap()
+        .token
+        .enrollment_common_name();
+    let token = cn
+        .as_str()
+        .strip_prefix(shaman_pairing::invite_v2::ENROLLMENT_CN_PREFIX)
+        .unwrap()
+        .to_owned();
     workstation.shutdown().await;
     laptop.shutdown().await;
 
@@ -450,10 +454,7 @@ async fn what_the_offering_machine_says_as_it_refuses_reaches_no_reader() {
     .await;
     workstation.accept_offer().await;
     let offer = workstation.held_offer().await;
-    let invite = invite_offering(
-        &laptop.identity(),
-        serde_json::json!([{ "direct": at.to_string() }]),
-    );
+    let invite = invite_offering(&laptop.identity(), vec![Way::Direct(at)]);
 
     let told = saying(&laptop, &workstation, invite, offer.id)
         .await
@@ -481,7 +482,7 @@ async fn a_relay_named_only_by_the_offering_machine_reaches_no_reader() {
     let offer = workstation.held_offer().await;
     let invite = invite_offering(
         &laptop.identity(),
-        serde_json::json!([{ "relay": "https://evil.example" }]),
+        vec![Way::Relay("https://evil.example".to_owned())],
     );
 
     let told = saying(&laptop, &workstation, invite, offer.id)
@@ -588,9 +589,9 @@ async fn an_invite_offering_more_ways_than_a_server_can_is_refused_undialled() {
         .unwrap();
     let port = listener.local_addr().unwrap().port();
     let ways = (0..40)
-        .map(|index| serde_json::json!({ "direct": format!("127.0.0.{}:{port}", index + 2) }))
+        .map(|index| Way::Direct(format!("127.0.0.{}:{port}", index + 2).parse().unwrap()))
         .collect::<Vec<_>>();
-    let invite = invite_offering(&laptop.identity(), serde_json::Value::Array(ways));
+    let invite = invite_offering(&laptop.identity(), ways);
 
     let told = saying(&laptop, &workstation, invite, offer.id)
         .await
@@ -885,10 +886,7 @@ async fn a_code_the_offering_machine_refuses_with_picks_no_sentence() {
             Router::new().route("/v1/pairing/enroll", post(move || refuses_saying(code))),
         )
         .await;
-        let invite = invite_offering(
-            &laptop.identity(),
-            serde_json::json!([{ "direct": at.to_string() }]),
-        );
+        let invite = invite_offering(&laptop.identity(), vec![Way::Direct(at)]);
         timeout(PROGRESS_DEADLINE, async {
             while saying(&laptop, &workstation, invite.clone(), offer.id)
                 .await

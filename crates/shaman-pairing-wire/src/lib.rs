@@ -28,11 +28,13 @@
 //!
 //! - A field whose meaning changed while its shape did not; review and the
 //!   cross-version test catch those.
-//! - The parts of the ceremony that are not JSON: the SPAKE2 exchange a short
-//!   code delivers an Invite by (ADR-0065), the Invite's token as the common
-//!   name of the certificate a redeemer presents, and how an Invite is spelled
-//!   as text around the payload this schema describes. Each has tests of its
-//!   own.
+//! - The parts of the ceremony that are not JSON: canonical post-quantum
+//!   identities and fingerprints, RFC 9925 unsigned TLS leaves (including the
+//!   `0xFE45` private-use composite signature scheme), binary `shaman-v2-`
+//!   Invites, the Invite's token as the common name of the leaf a redeemer
+//!   presents, and ADR-0118's binary `shaman-interactive/1` frames. Binary
+//!   compatibility fixtures in `tests/binary_fixtures.rs` hold those alongside
+//!   this schema (ADR-0117).
 //!
 //! The wire types derive their schemas behind the `schema` feature of
 //! `shaman-protocol` and `shaman-pairing`, which only this crate turns on,
@@ -68,17 +70,16 @@ mod tests {
         );
     }
 
-    /// The floor rose to the version that closed a Serving Server's own
-    /// Remotes to its Peers, taking the route to them off the wire in the same
-    /// change (ADR-0105), so no side this build speaks with asks for one.
-    /// What that change added besides came in at the floor with it, and what is
-    /// added to the wire since is added above it. Raising it again is a
-    /// decision recorded for it, and moves this with it.
+    /// The floor rose to 147 at the deliberate post-quantum pairing break
+    /// (ADR-0117, predecessor 146), retiring legacy P-256 trust, SPAKE2 short
+    /// codes, `shaman-v1-` Invites, and the duplicate HTTP enrolment token in
+    /// one cutover. Additive compatibility in both directions resumes from
+    /// this floor. Raising it again requires a recorded decision.
     #[test]
-    fn the_floor_stands_where_closing_remotes_to_peers_raised_it() {
+    fn the_floor_stands_where_post_quantum_identities_raised_it() {
         use shaman_protocol::{PROTOCOL_FLOOR, PROTOCOL_VERSION};
 
-        assert_eq!(PROTOCOL_FLOOR, 144);
+        assert_eq!(PROTOCOL_FLOOR, 147);
         const { assert!(PROTOCOL_VERSION >= PROTOCOL_FLOOR) };
         let committed: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(SCHEMA_FILE).expect("the schema is committed"),

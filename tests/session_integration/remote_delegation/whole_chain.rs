@@ -88,13 +88,13 @@ impl KeyHolder {
     fn of(holding: &HostedServer, workstation: &HostedServer) -> Self {
         let tickets = Arc::new(ClientSessionMemoryCache::new(32));
         let mut tls = paired_tls_config(&holding.identity(), &workstation.identity());
-        tls.resumption = Resumption::store(tickets.clone());
+        Arc::make_mut(&mut tls).resumption = Resumption::store(tickets.clone());
         Self {
             workstation: workstation
                 .server()
                 .serving_address()
                 .expect("the workstation Serves"),
-            tls: TlsConnector::from(Arc::new(tls)),
+            tls: TlsConnector::from(tls),
             tickets,
         }
     }

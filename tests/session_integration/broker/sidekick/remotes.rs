@@ -865,20 +865,16 @@ impl TestRelay {
     /// Serving through a Relay is chosen at once, and waited on as the Server
     /// next connects there.
     async fn waits(&self, server: &Serving) {
-        let key = std::fs::read(server.config.data_dir().join("server-identity.pk8"))
-            .expect("read the Server's identity key");
-        let key = rcgen::KeyPair::try_from(key.as_slice()).expect("decode the identity key");
+        let pin = crate::support::serving_connection::identity_pin_in(server.config.data_dir());
         let voice = crate::support::relay_voice::RelayVoice {
             at: self.route.address,
             known_as: self.address(),
         };
-        let asker = rcgen::KeyPair::generate().expect("make a key to ask with");
+        let asker = crate::support::serving_connection::fresh_identity();
         voice
             .log_in(&self.provider, &asker, "583231", "octocat")
             .await;
-        voice
-            .joined(&asker, &rcgen::PublicKeyData::subject_public_key_info(&key))
-            .await;
+        voice.joined(&asker, pin).await;
     }
 
     async fn shutdown(self) {

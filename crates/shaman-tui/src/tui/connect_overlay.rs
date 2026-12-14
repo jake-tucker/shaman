@@ -33,17 +33,15 @@
 use std::collections::HashMap;
 
 use uuid::Uuid;
-use zeroize::Zeroizing;
 
 use crate::protocol::{
-    DeliveredInvite, FetchShortInviteRequest, InvitePreview, InviteText, Outlook, PairBackOffers,
-    RedeemInviteRequest, RelayLogin, RelayLoginOutcome, Remote, RemoteHealth, RemoteStatus,
-    ShortCode, UnreachableReason, Way, interactive_pairing::StartInteractiveLaptopRequest,
-    opens_as_an_invite,
+    InvitePreview, InviteText, Outlook, PairBackOffers, RedeemInviteRequest, RelayLogin,
+    RelayLoginOutcome, Remote, RemoteHealth, RemoteStatus, UnreachableReason, Way,
+    interactive_pairing::StartInteractiveLaptopRequest,
 };
 
 use super::{
-    found_machines::{FoundMachine, FoundMachines, MachineChoice},
+    found_machines::{FoundMachines, MachineChoice},
     interactive_pairing::LaptopInteractiveSession,
     list_window::ListWindow,
     pair_back::{Accepting, OfferBook, PairBackChoice, PickerRow, PickerRows},
@@ -51,10 +49,6 @@ use super::{
     relay_overlay::{RelayOutcome, RelayRequest},
     unreachable_reason,
 };
-
-/// The most of a code's field is kept: more than any code with its separator,
-/// so a long paste says it is too long, and bounded so that it stays small.
-const MOST_TYPED: usize = 64;
 
 /// Maximum complete encoded Invite length in bytes (32 KiB, ADR-0118).
 const MAX_INVITE_ENCODED_BYTES: usize = 32 * 1024;
@@ -116,20 +110,9 @@ enum ConnectOverlayState {
         oversize: bool,
         error: Option<String>,
     },
-    /// A machine chosen, its code being typed.
-    CodeEntry(CodeEntry),
     /// Experimental post-quantum interactive pairing on `L` through a shared
     /// relay (ADR-0118, #1144).
     Interactive(InteractiveEntry),
-    /// That code asked for the machine's Invite under `request`. Its one try is
-    /// under way and ends within a bound, so the reader stays to hear how: it
-    /// says whether the code is dead, or brings the preview. Should they press
-    /// to leave, `asked_to_leave` has it say so.
-    Fetching {
-        entry: CodeEntry,
-        request: ConnectRequest,
-        asked_to_leave: bool,
-    },
     Inspecting {
         request: ConnectRequest,
     },
@@ -167,22 +150,6 @@ enum ConnectOverlayState {
     Accepting(Accepting),
 }
 
-/// The code being typed for a machine chosen from those found.
-#[derive(Clone, Debug)]
-struct CodeEntry {
-    machine: FoundMachine,
-    /// What stands in the Invite field, for going back to.
-    invite: InviteText,
-    invite_oversize: bool,
-    typed: TypedCode,
-    error: Option<String>,
-}
-
-/// What has been typed of a code, which is the code once it is whole: wiped as
-/// it goes, and saying nothing of itself.
-#[derive(Clone, Default)]
-struct TypedCode(Zeroizing<String>);
-
 /// Active or concluded interactive pairing on `L` alongside the Invite entry
 /// state to restore when stepping back.
 #[derive(Clone, Debug)]
@@ -190,12 +157,6 @@ struct InteractiveEntry {
     session: LaptopInteractiveSession,
     invite: InviteText,
     invite_oversize: bool,
-}
-
-impl std::fmt::Debug for TypedCode {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("TypedCode(..)")
-    }
 }
 
 /// The one line a finished removal leaves on the picker, standing until the
@@ -331,9 +292,6 @@ pub(super) struct ConnectDetails<'a> {
 pub(super) enum ConnectInputMode {
     Waiting,
     Invite,
-    /// A machine's code, which takes what is typed and pasted as the Invite
-    /// field does.
-    Code,
     /// Choosing which shared relay to lock interactive pairing to.
     InteractiveRelay,
     /// Typing the `D -> L` verification code in Step 1 of interactive pairing.
@@ -419,29 +377,22 @@ impl ConnectOverlay {
         Some(asked)
     }
 
-    /// Chooses the machine Row Focus stands on at Invite entry, answering
-    /// whether one was chosen: one waiting to be reached is asked for its code,
-    /// and any other says what to do there. It forms no Pairing.
+    /// Chooses the machine Row Focus stands on at Invite entry when
+    /// `interactive_pairing` is off: explains how to pair by pasting a full
+    /// invite or enabling experimental interactive pairing.
     pub(super) fn choose_machine(&mut self) -> bool {
-        let ConnectOverlayState::InviteEntry {
-            invite, oversize, ..
-        } = &self.state
-        else {
+        let ConnectOverlayState::InviteEntry { error, .. } = &mut self.state else {
             return false;
         };
-        let invite = invite.clone();
-        let invite_oversize = *oversize;
         match self.machines.choose() {
             MachineChoice::Nothing => false,
             MachineChoice::Told => true,
-            MachineChoice::AsksForItsCode(machine) => {
-                self.state = ConnectOverlayState::CodeEntry(CodeEntry {
-                    machine,
-                    invite,
-                    invite_oversize,
-                    typed: TypedCode::default(),
-                    error: None,
-                });
+            MachineChoice::AsksForItsCode(_) => {
+                *error = Some(
+                    "Paste an invite from /serve on that machine, or turn on interactive pairing \
+                     in Experimental settings"
+                        .to_owned(),
+                );
                 true
             }
         }
@@ -545,96 +496,6 @@ impl ConnectOverlay {
         Some(live_owner)
     }
 
-    /// Asks for the Invite of the machine chosen by the code typed, where it is
-    /// a code: where it is not, it says why, and nothing is asked of anything.
-    pub(super) fn begin_fetching(&mut self) -> Option<(ConnectRequest, FetchShortInviteRequest)> {
-        let ConnectOverlayState::CodeEntry(entry) = &mut self.state else {
-            return None;
-        };
-        if entry.typed.0.is_empty() {
-            entry.error = Some("Type the code /serve shows on that machine".to_owned());
-            return None;
-        }
-        let code = match ShortCode::parse(&entry.typed.0) {
-            Ok(code) => code,
-            Err(problem) => {
-                entry.error = Some(problem.to_string());
-                return None;
-            }
-        };
-        let fetch = FetchShortInviteRequest {
-            server_key: entry.machine.key.clone(),
-            relays: entry.machine.waiting_at.clone(),
-            code,
-        };
-        let ConnectOverlayState::CodeEntry(entry) = std::mem::take(&mut self.state) else {
-            return None;
-        };
-        let request = self.issue();
-        self.state = ConnectOverlayState::Fetching {
-            entry,
-            request,
-            asked_to_leave: false,
-        };
-        Some((request, fetch))
-    }
-
-    pub(super) fn awaits_fetch(&self, request: ConnectRequest) -> bool {
-        matches!(self.state, ConnectOverlayState::Fetching { request: awaited, .. } if awaited == request)
-    }
-
-    /// Shows the preview of what the code asked for under `request` delivered,
-    /// where it is the one awaited, as any Invite's is.
-    pub(super) fn short_invite_delivered(
-        &mut self,
-        request: ConnectRequest,
-        delivered: DeliveredInvite,
-    ) {
-        if self.awaits_fetch(request) {
-            self.state = ConnectOverlayState::Confirming {
-                invite: delivered.invite,
-                preview: delivered.preview,
-            };
-            self.preview_window.scroll_to(0);
-        }
-    }
-
-    /// Returns to the machine's code saying why it delivered nothing. A code
-    /// `code_gone` is taken from the field: it will not work again, and left
-    /// there one Enter would spend the next code on it.
-    pub(super) fn short_invite_failed(
-        &mut self,
-        request: ConnectRequest,
-        error: String,
-        code_gone: bool,
-    ) {
-        if !self.awaits_fetch(request) {
-            return;
-        }
-        let ConnectOverlayState::Fetching { mut entry, .. } = std::mem::take(&mut self.state)
-        else {
-            return;
-        };
-        if code_gone {
-            entry.typed = TypedCode::default();
-        }
-        entry.error = Some(error);
-        self.state = ConnectOverlayState::CodeEntry(entry);
-    }
-
-    /// What is typed so far of the code for the machine chosen, as it is written
-    /// on the other machine, and why it delivered nothing, where it did not.
-    pub(super) fn code_entry(&self) -> Option<(&FoundMachine, String, Option<&str>)> {
-        match &self.state {
-            ConnectOverlayState::CodeEntry(entry) => Some((
-                &entry.machine,
-                entry.typed.0.to_ascii_uppercase(),
-                entry.error.as_deref(),
-            )),
-            _ => None,
-        }
-    }
-
     /// Remembers the login on display as one the reader left while it was
     /// under way, which goes on at the Server all the same.
     fn leave_login(&mut self) {
@@ -650,15 +511,6 @@ impl ConnectOverlay {
     pub(super) fn loading_label(&self) -> Option<&'static str> {
         match &self.state {
             ConnectOverlayState::Loading => Some("Loading remotes…"),
-            ConnectOverlayState::Fetching {
-                asked_to_leave: false,
-                ..
-            } => Some("Asking for the invite…"),
-            ConnectOverlayState::Fetching { .. } => Some(
-                "Asking for the invite… The code's one try is under way, so this stays to show \
-                 how it went. It ends on its own, in seconds unless a relay is slow to answer, \
-                 when it can take a minute or so for each",
-            ),
             ConnectOverlayState::Inspecting { .. } => Some("Inspecting invite…"),
             ConnectOverlayState::Redeeming { .. } => Some("Pairing remote…"),
             ConnectOverlayState::Removing { .. } => Some("Removing remote…"),
@@ -790,7 +642,6 @@ impl ConnectOverlay {
     pub(super) fn input_mode(&self) -> ConnectInputMode {
         match &self.state {
             ConnectOverlayState::InviteEntry { .. } => ConnectInputMode::Invite,
-            ConnectOverlayState::CodeEntry(_) => ConnectInputMode::Code,
             ConnectOverlayState::Interactive(entry) => {
                 if entry.session.is_choosing_relay() {
                     ConnectInputMode::InteractiveRelay
@@ -822,7 +673,6 @@ impl ConnectOverlay {
             } => ConnectInputMode::Login,
             ConnectOverlayState::Closed
             | ConnectOverlayState::Loading
-            | ConnectOverlayState::Fetching { .. }
             | ConnectOverlayState::Inspecting { .. }
             | ConnectOverlayState::Redeeming { .. }
             | ConnectOverlayState::LoggingIn { .. }
@@ -868,53 +718,6 @@ impl ConnectOverlay {
                 *error = None;
                 self.machines.focus_invite();
             }
-            ConnectOverlayState::CodeEntry(entry) => {
-                // A whole Invite pasted, or typed, is the Invite it is: it
-                // goes where it would have gone, and spends no code. Check the
-                // prefix with bounded work so huge pastes never allocate
-                // unboundedly in either branch.
-                if opens_as_an_invite(text) {
-                    let mut invite = String::new();
-                    let mut oversize = false;
-                    push_bounded_invite(&mut invite, &mut oversize, text);
-                    self.state = ConnectOverlayState::InviteEntry {
-                        invite: InviteText(invite),
-                        oversize,
-                        error: None,
-                    };
-                    self.machines.focus_invite();
-                    return;
-                }
-                // Check whether appending `text` to `entry.typed` forms an
-                // invite opening (`shaman-v...`) by inspecting at most
-                // `MOST_TYPED` non-whitespace characters first.
-                let mut prefix = String::with_capacity(MOST_TYPED);
-                for ch in entry
-                    .typed
-                    .0
-                    .chars()
-                    .chain(text.chars())
-                    .filter(|ch| !ch.is_whitespace())
-                    .take(MOST_TYPED)
-                {
-                    prefix.push(ch);
-                }
-                if opens_as_an_invite(&prefix) {
-                    let mut invite = String::new();
-                    let mut oversize = false;
-                    push_bounded_invite(&mut invite, &mut oversize, &entry.typed.0);
-                    push_bounded_invite(&mut invite, &mut oversize, text);
-                    self.state = ConnectOverlayState::InviteEntry {
-                        invite: InviteText(invite),
-                        oversize,
-                        error: None,
-                    };
-                    self.machines.focus_invite();
-                    return;
-                }
-                entry.typed = TypedCode(Zeroizing::new(prefix));
-                entry.error = None;
-            }
             ConnectOverlayState::Interactive(entry) => {
                 entry.session.insert_text(text);
             }
@@ -944,10 +747,6 @@ impl ConnectOverlay {
                 }
                 *error = None;
                 self.machines.focus_invite();
-            }
-            ConnectOverlayState::CodeEntry(entry) => {
-                entry.typed.0.pop();
-                entry.error = None;
             }
             ConnectOverlayState::Interactive(entry) => {
                 entry.session.delete_backward();
@@ -981,15 +780,6 @@ impl ConnectOverlay {
         let invite = invite.trim().to_owned();
         if invite.is_empty() {
             *error = Some("Paste an invite first".to_owned());
-            return None;
-        }
-        // A code goes to a machine, and this field would only call it malformed.
-        if ShortCode::parse(&invite).is_ok() {
-            *error = Some(
-                "That looks like a short code: choose the machine showing it from those found, \
-                 and type it there"
-                    .to_owned(),
-            );
             return None;
         }
         let request = self.issue();
@@ -1599,16 +1389,6 @@ impl ConnectOverlay {
                 armed: false,
                 note: None,
             },
-            ConnectOverlayState::CodeEntry(entry) => ConnectOverlayState::InviteEntry {
-                invite: entry.invite,
-                oversize: entry.invite_oversize,
-                error: None,
-            },
-            ConnectOverlayState::Fetching { entry, request, .. } => ConnectOverlayState::Fetching {
-                entry,
-                request,
-                asked_to_leave: true,
-            },
             _ => ConnectOverlayState::Closed,
         };
     }
@@ -2093,28 +1873,6 @@ fn push_bounded_invite(dest: &mut String, oversize: &mut bool, text: &str) {
 mod tests {
     use super::*;
 
-    fn code_entry_overlay() -> ConnectOverlay {
-        ConnectOverlay {
-            state: ConnectOverlayState::CodeEntry(CodeEntry {
-                machine: FoundMachine {
-                    key: "desktop-key".to_owned(),
-                    fingerprint: "ab".repeat(32),
-                    name: "desktop".to_owned(),
-                    told_apart: None,
-                    state: crate::tui::found_machines::MachineState::Serving,
-                    waiting_at: vec!["https://relay.example.com".to_owned()],
-                    also_at: Vec::new(),
-                    also_named: Vec::new(),
-                },
-                invite: InviteText::default(),
-                invite_oversize: false,
-                typed: TypedCode::default(),
-                error: None,
-            }),
-            ..Default::default()
-        }
-    }
-
     #[test]
     fn invite_entry_flags_oversize_at_multibyte_utf8_boundaries() {
         // 32,767 ASCII bytes + 2-byte UTF-8 char ('é') = 32,769 > 32,768.
@@ -2151,24 +1909,6 @@ mod tests {
         overlay.insert(&two_short);
         overlay.insert("é");
         assert!(overlay.begin_preview().is_some());
-    }
-
-    #[test]
-    fn code_entry_caps_oversize_invite_paste_and_rejects_in_preview() {
-        let mut overlay = code_entry_overlay();
-        let huge = format!("shaman-v2-{}", "A".repeat(40_000));
-        overlay.insert(&huge);
-        let (stored, _) = overlay
-            .invite_entry()
-            .expect("invite paste in CodeEntry switches to InviteEntry");
-        assert!(
-            stored.len() <= MAX_INVITE_ENCODED_BYTES,
-            "buffered bytes must stay capped at 32 KiB, got {}",
-            stored.len()
-        );
-        assert!(overlay.begin_preview().is_none());
-        let (_, error) = overlay.invite_entry().unwrap();
-        assert_eq!(error, Some("Invite exceeds the 32 KiB size limit"));
     }
 
     #[test]

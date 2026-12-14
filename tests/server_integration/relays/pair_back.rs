@@ -254,7 +254,7 @@ async fn an_offer_carries_no_token_and_survives_either_server_restarting() {
     for records in [records_of(&workstation), records_of(&laptop)] {
         assert!(records.contains(&held.id.to_string()));
         assert!(
-            !records.contains("shaman-v1-"),
+            !records.contains("shaman-v2-"),
             "no Invite stored: {records}"
         );
     }
@@ -559,7 +559,7 @@ async fn removing_the_first_leaves_a_second_pairing_standing() {
 }
 
 #[tokio::test]
-async fn issuing_for_it_leaves_an_outstanding_invite_good_and_its_short_code_alone() {
+async fn issuing_for_it_leaves_an_outstanding_invite_good() {
     let (workstation, laptop) = offered_directly("outstanding").await;
     let third = TestServer::with_timings("outstanding-third", timings()).await;
     let shown = laptop
@@ -812,7 +812,7 @@ async fn a_peer_says_nothing_of_another_peers_offer_and_hears_nothing_of_one() {
     for word in [
         serde_json::json!({ "withdrawn": { "id": laptops } }),
         serde_json::json!({ "cannot_offer": { "id": laptops, "why": "no_way" } }),
-        serde_json::json!({ "invite": { "id": laptops, "invite": "shaman-v1-x" } }),
+        serde_json::json!({ "invite": { "id": laptops, "invite": "shaman-v2-x" } }),
     ] {
         let (_, body) = hostile.ask(said(word)).await.unwrap();
         assert_eq!(
@@ -1116,7 +1116,7 @@ async fn no_record_holds_an_invite_once_it_has_formed_a_pairing() {
     laptop.offers_clear().await;
     for server in [&workstation, &laptop] {
         assert!(
-            !records_of(server).contains("shaman-v1-"),
+            !records_of(server).contains("shaman-v2-"),
             "no Invite is written where a Server keeps its records"
         );
     }

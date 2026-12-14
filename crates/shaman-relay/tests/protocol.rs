@@ -15,7 +15,7 @@ use std::{
 };
 
 use futures_util::{SinkExt, StreamExt};
-use rcgen::{KeyPair, PublicKeyData, SigningKey};
+use shaman_identity::{IdentityKind, IdentitySigner, testing::fresh_signer};
 use shaman_relay::{
     Admission, AdmissionRule, Clock, DeviceLogin, Identity, IdentityProvider, LoginRefusal,
     LookUpFailed, RelayConfig, RunningRelay, SCRIPTED_VERIFICATION_URI, ScriptedProvider,
@@ -23,7 +23,7 @@ use shaman_relay::{
 };
 use shaman_relay_protocol::{
     Account, Bytes, Cap, Refusal, RelayMessage, SERVER_FINGERPRINT_HEADER, SPOKEN, ServerMessage,
-    Side, Version, proof_message,
+    Side, Version, proof_message, sign_proof,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -139,14 +139,14 @@ struct Client {
 impl Client {
     /// Connects as the Server whose identity key is `key`, naming its
     /// fingerprint as a Server does.
-    async fn connect(relay: &Relay, key: &KeyPair) -> Self {
+    async fn connect(relay: &Relay, key: &IdentitySigner) -> Self {
         Self::connect_to(relay.running.address(), &relay.public_address, key).await
     }
 
     /// Connects as [`Self::connect`] does, with as small a receive buffer as
     /// the system allows, so what the Relay sends and this does not read
     /// backs up into the Relay soon.
-    async fn connect_reading_little(relay: &Relay, key: &KeyPair) -> Self {
+    async fn connect_reading_little(relay: &Relay, key: &IdentitySigner) -> Self {
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
         socket.set_recv_buffer_size(4096).unwrap();
         let address = relay.running.address();
@@ -191,13 +191,21 @@ impl Client {
         (said, flooding)
     }
 
-    async fn connect_to(address: std::net::SocketAddr, known_as: &str, key: &KeyPair) -> Self {
+    async fn connect_to(
+        address: std::net::SocketAddr,
+        known_as: &str,
+        key: &IdentitySigner,
+    ) -> Self {
         Self::connect_forwarded_to(address, known_as, &[], key).await
     }
 
     /// Connects as though through a reverse proxy, saying it forwards for
     /// the addresses in `forwarded_for`: one `X-Forwarded-For` line each.
-    async fn connect_forwarded_for(relay: &Relay, forwarded_for: &[&str], key: &KeyPair) -> Self {
+    async fn connect_forwarded_for(
+        relay: &Relay,
+        forwarded_for: &[&str],
+        key: &IdentitySigner,
+    ) -> Self {
         Self::connect_forwarded_to(
             relay.running.address(),
             &relay.public_address,
@@ -211,7 +219,7 @@ impl Client {
         address: std::net::SocketAddr,
         known_as: &str,
         forwarded_for: &[&str],
-        key: &KeyPair,
+        key: &IdentitySigner,
     ) -> Self {
         Self::connect_naming(address, known_as, forwarded_for, Some(&fingerprint(key))).await
     }
@@ -282,12 +290,12 @@ impl Client {
     /// signs, returning what the Relay says to it.
     async fn prove_with(
         &mut self,
-        key: &KeyPair,
+        key: &IdentitySigner,
         prove: impl FnOnce(&[u8]) -> Vec<u8>,
     ) -> RelayMessage {
         self.say(&ServerMessage::Hello {
             versions: SPOKEN.to_vec(),
-            key: Bytes(key.subject_public_key_info()),
+            identity: Bytes(key.identity().as_bytes().to_vec()),
         })
         .await;
         let RelayMessage::Challenge {
@@ -303,7 +311,7 @@ impl Client {
             relay, self.known_as,
             "a Server answers only a challenge naming the Relay it knows"
         );
-        let message = proof_message(&self.known_as, &nonce.0, &key.subject_public_key_info());
+        let message = proof_message(version, &self.known_as, &nonce.0, key.identity()).unwrap();
         self.say(&ServerMessage::Proof {
             signature: Bytes(prove(&message)),
         })
@@ -311,14 +319,14 @@ impl Client {
         self.hear().await
     }
 
-    async fn prove(&mut self, key: &KeyPair) -> RelayMessage {
+    async fn prove(&mut self, key: &IdentitySigner) -> RelayMessage {
         self.prove_with(key, |message| key.sign(message).unwrap())
             .await
     }
 
     /// Logs in as `key` through the scripted provider as the identity
     /// `subject`, named `username`.
-    async fn log_in(&mut self, relay: &Relay, key: &KeyPair, subject: &str, username: &str) {
+    async fn log_in(&mut self, relay: &Relay, key: &IdentitySigner, subject: &str, username: &str) {
         self.log_in_from(relay, key, subject, username, "workstation")
             .await;
     }
@@ -328,7 +336,7 @@ impl Client {
     async fn log_in_from(
         &mut self,
         relay: &Relay,
-        key: &KeyPair,
+        key: &IdentitySigner,
         subject: &str,
         username: &str,
         hostname: &str,
@@ -350,7 +358,7 @@ impl Client {
     async fn logging_in(
         &mut self,
         relay: &Relay,
-        key: &KeyPair,
+        key: &IdentitySigner,
         subject: &str,
         username: &str,
     ) -> RelayMessage {
@@ -361,7 +369,7 @@ impl Client {
     async fn logging_in_from(
         &mut self,
         relay: &Relay,
-        key: &KeyPair,
+        key: &IdentitySigner,
         subject: &str,
         username: &str,
         hostname: &str,
@@ -416,8 +424,8 @@ fn request(
     request
 }
 
-fn key() -> KeyPair {
-    KeyPair::generate().expect("generate an identity key as a Server does")
+fn key() -> IdentitySigner {
+    fresh_signer(IdentityKind::SoftwareMlDsa87)
 }
 
 #[tokio::test]
@@ -436,10 +444,7 @@ async fn a_server_that_proves_its_key_logs_in_and_is_known_by_that_key_from_then
     let logins = relay.running.store().logins().await.unwrap();
     assert_eq!(logins.len(), 1);
     assert_eq!(logins[0].account, accounts[0].id);
-    assert_eq!(
-        logins[0].fingerprint,
-        shaman_relay_protocol::fingerprint(&key.subject_public_key_info())
-    );
+    assert_eq!(logins[0].fingerprint, key.fingerprint().to_hex());
     assert_eq!(logins[0].hostname, "workstation");
 
     let mut reconnected = Client::connect(&relay, &key).await;
@@ -519,7 +524,7 @@ async fn a_key_of_a_kind_the_relay_cannot_check_is_refused() {
     client
         .say(&ServerMessage::Hello {
             versions: SPOKEN.to_vec(),
-            key: Bytes(b"no key at all".to_vec()),
+            identity: Bytes(b"no key at all".to_vec()),
         })
         .await;
     assert!(matches!(
@@ -534,11 +539,11 @@ async fn a_key_of_a_kind_the_relay_cannot_check_is_refused() {
 }
 
 /// Says hello as `key` on `client`, hearing what the Relay answers.
-async fn hello(client: &mut Client, key: &KeyPair) -> RelayMessage {
+async fn hello(client: &mut Client, key: &IdentitySigner) -> RelayMessage {
     client
         .say(&ServerMessage::Hello {
             versions: SPOKEN.to_vec(),
-            key: Bytes(key.subject_public_key_info()),
+            identity: Bytes(key.identity().as_bytes().to_vec()),
         })
         .await;
     client.hear().await
@@ -567,7 +572,7 @@ async fn a_server_naming_no_fingerprint_is_refused_saying_to_update_it() {
     client
         .say(&ServerMessage::Hello {
             versions: vec![Version::Stable(1)],
-            key: Bytes(key.subject_public_key_info()),
+            identity: Bytes(key.identity().as_bytes().to_vec()),
         })
         .await;
     assert!(matches!(
@@ -636,7 +641,7 @@ async fn a_version_mismatch_is_refused_saying_which_side_is_behind() {
         client
             .say(&ServerMessage::Hello {
                 versions: vec![offered],
-                key: Bytes(key().subject_public_key_info()),
+                identity: Bytes(key().identity().as_bytes().to_vec()),
             })
             .await;
         let RelayMessage::Refused {
@@ -653,8 +658,8 @@ async fn a_version_mismatch_is_refused_saying_which_side_is_behind() {
         assert_eq!(versions, SPOKEN);
         assert_eq!(said, behind, "offering {offered}");
         let named = match behind {
-            Side::Server => "the Server is behind",
-            Side::Relay => "the Relay is behind",
+            Side::Server => "the server is behind",
+            Side::Relay => "the relay is behind",
         };
         assert!(message.contains(named), "{message}");
         assert!(client.ended().await);
@@ -672,25 +677,18 @@ async fn what_a_later_server_says_beyond_this_protocol_is_tolerated() {
             serde_json::json!({
                 "type": "hello",
                 "versions": ["unstable-999-preview", SPOKEN[0].to_string()],
-                "key": Bytes(key.subject_public_key_info()),
+                "key": Bytes(key.identity().as_bytes().to_vec()),
                 "capabilities": ["multiplexing"],
             })
             .to_string(),
         )
         .await;
-    let RelayMessage::Challenge { nonce, .. } = client.hear().await else {
+    let RelayMessage::Challenge { version, nonce, .. } = client.hear().await else {
         panic!("unknown fields and versions are passed over");
     };
     client
         .say(&ServerMessage::Proof {
-            signature: Bytes(
-                key.sign(&proof_message(
-                    PUBLIC_ADDRESS,
-                    &nonce.0,
-                    &key.subject_public_key_info(),
-                ))
-                .unwrap(),
-            ),
+            signature: Bytes(sign_proof(&key, version, PUBLIC_ADDRESS, &nonce.0).unwrap()),
         })
         .await;
     assert_eq!(client.hear().await, RelayMessage::Proven { login: None });
@@ -916,10 +914,7 @@ async fn a_relay_handing_on_another_relays_challenge_gains_no_proof_it_can_use_t
         1,
         "the victim's Login stands, neither forgotten nor moved"
     );
-    assert_eq!(
-        logins[0].fingerprint,
-        shaman_relay_protocol::fingerprint(&victim.subject_public_key_info())
-    );
+    assert_eq!(logins[0].fingerprint, victim.fingerprint().to_hex());
     assert_eq!(
         Client::connect(&honest, &victim).await.prove(&victim).await,
         RelayMessage::Proven {
@@ -949,7 +944,7 @@ async fn a_server_that_does_not_prove_itself_in_time_is_let_go() {
     unanswering
         .say(&ServerMessage::Hello {
             versions: SPOKEN.to_vec(),
-            key: Bytes(unanswering_key.subject_public_key_info()),
+            identity: Bytes(unanswering_key.identity().as_bytes().to_vec()),
         })
         .await;
     assert!(matches!(
@@ -1148,7 +1143,7 @@ async fn a_stopping_relay_lets_go_of_a_server_it_is_saying_goodbye_to() {
 impl Client {
     /// Logs in as `key` on a connection of its own, as the identity `subject`,
     /// named `username`.
-    async fn logged_in(relay: &Relay, key: &KeyPair, subject: &str, username: &str) {
+    async fn logged_in(relay: &Relay, key: &IdentitySigner, subject: &str, username: &str) {
         Self::logged_in_from(relay, key, subject, username, "workstation").await;
     }
 
@@ -1156,7 +1151,7 @@ impl Client {
     /// the identity `subject`, named `username`.
     async fn logged_in_from(
         relay: &Relay,
-        key: &KeyPair,
+        key: &IdentitySigner,
         subject: &str,
         username: &str,
         hostname: &str,
@@ -1169,7 +1164,7 @@ impl Client {
 
     /// Proves `key`, whose Login stands, and waits to be reached on this
     /// connection.
-    async fn waiting(relay: &Relay, key: &KeyPair) -> Self {
+    async fn waiting(relay: &Relay, key: &IdentitySigner) -> Self {
         let mut client = Self::connect(relay, key).await;
         assert!(matches!(
             client.prove(key).await,
@@ -1182,7 +1177,7 @@ impl Client {
 
     /// Proves `key` and asks to be joined to the Server whose identity key is
     /// `server`, without hearing the answer.
-    async fn ask_to_join(relay: &Relay, key: &KeyPair, server: &KeyPair) -> Self {
+    async fn ask_to_join(relay: &Relay, key: &IdentitySigner, server: &IdentitySigner) -> Self {
         Self::ask_to_join_forwarded_for(relay, key, server, &[]).await
     }
 
@@ -1190,8 +1185,8 @@ impl Client {
     /// proxy saying it forwards for `forwarded_for`.
     async fn ask_to_join_forwarded_for(
         relay: &Relay,
-        key: &KeyPair,
-        server: &KeyPair,
+        key: &IdentitySigner,
+        server: &IdentitySigner,
         forwarded_for: &[&str],
     ) -> Self {
         let mut client = Self::connect_forwarded_for(relay, forwarded_for, key).await;
@@ -1201,7 +1196,7 @@ impl Client {
         ));
         client
             .say(&ServerMessage::Join {
-                server: Bytes(server.subject_public_key_info()),
+                server: server.fingerprint(),
             })
             .await;
         client
@@ -1218,7 +1213,7 @@ impl Client {
 
     /// Takes up the join named `join` as `key`, on a connection of its own:
     /// what the Relay answers.
-    async fn take_up(relay: &Relay, key: &KeyPair, join: Bytes) -> (Self, RelayMessage) {
+    async fn take_up(relay: &Relay, key: &IdentitySigner, join: Bytes) -> (Self, RelayMessage) {
         Self::take_up_forwarded_for(relay, key, join, &[]).await
     }
 
@@ -1226,7 +1221,7 @@ impl Client {
     /// saying it forwards for `forwarded_for`.
     async fn take_up_forwarded_for(
         relay: &Relay,
-        key: &KeyPair,
+        key: &IdentitySigner,
         join: Bytes,
         forwarded_for: &[&str],
     ) -> (Self, RelayMessage) {
@@ -1275,7 +1270,11 @@ fn refusal(answer: &RelayMessage) -> Option<&Refusal> {
 
 /// Joins `joining` to the waiting `serving`, both of one Account: the two
 /// ends of the join.
-async fn joined(relay: &Relay, serving: &KeyPair, joining: &KeyPair) -> (Client, Client) {
+async fn joined(
+    relay: &Relay,
+    serving: &IdentitySigner,
+    joining: &IdentitySigner,
+) -> (Client, Client) {
     joined_forwarded_for(relay, serving, joining, &[], &[]).await
 }
 
@@ -1285,8 +1284,8 @@ async fn joined(relay: &Relay, serving: &KeyPair, joining: &KeyPair) -> (Client,
 /// one saying it forwards for `serving_forwarded_for`.
 async fn joined_forwarded_for(
     relay: &Relay,
-    serving: &KeyPair,
-    joining: &KeyPair,
+    serving: &IdentitySigner,
+    joining: &IdentitySigner,
     joining_forwarded_for: &[&str],
     serving_forwarded_for: &[&str],
 ) -> (Client, Client) {
@@ -1534,7 +1533,7 @@ async fn a_join_one_side_of_which_takes_nothing_in_is_let_go() {
 }
 
 /// Forgets `key`'s Login on a connection of its own.
-async fn forget(relay: &Relay, key: &KeyPair) {
+async fn forget(relay: &Relay, key: &IdentitySigner) {
     let mut client = Client::connect(relay, key).await;
     client.prove(key).await;
     client.say(&ServerMessage::Forget).await;
@@ -1717,7 +1716,7 @@ async fn carry_until_quiet(mut from: OwnedReadHalf, mut to: OwnedWriteHalf, idle
 impl Client {
     /// Proves `key`, whose Login stands, and waits to be reached, connected
     /// to the Relay at `address`.
-    async fn waiting_at(address: std::net::SocketAddr, key: &KeyPair) -> Self {
+    async fn waiting_at(address: std::net::SocketAddr, key: &IdentitySigner) -> Self {
         let mut client = Self::connect_to(address, PUBLIC_ADDRESS, key).await;
         assert!(matches!(
             client.prove(key).await,
@@ -1784,7 +1783,7 @@ async fn waiting_and_joined_connections_outlast_a_reverse_proxy_that_closes_idle
     ));
     asking
         .say(&ServerMessage::Join {
-            server: Bytes(workstation.subject_public_key_info()),
+            server: workstation.fingerprint(),
         })
         .await;
     let join = waiting.reached().await;
@@ -2006,8 +2005,8 @@ impl ConnectionLog {
 }
 
 /// The fingerprint a Server's identity key is known by.
-fn fingerprint(key: &KeyPair) -> String {
-    shaman_relay_protocol::fingerprint(&key.subject_public_key_info())
+fn fingerprint(key: &IdentitySigner) -> String {
+    key.fingerprint().to_hex()
 }
 
 /// The network addresses a line names for the joining Server and for the
@@ -2459,8 +2458,8 @@ async fn run_binary(
 async fn written_by_the_binary(
     database: &std::path::Path,
     arguments: &[&str],
-    serving: &KeyPair,
-    joining: &KeyPair,
+    serving: &IdentitySigner,
+    joining: &IdentitySigner,
 ) -> Vec<serde_json::Value> {
     let (mut binary, address) = run_binary(database, arguments).await;
     let mut waiting = Client::connect_to(address, PUBLIC_ADDRESS, serving).await;
@@ -2478,7 +2477,7 @@ async fn written_by_the_binary(
     ));
     asking
         .say(&ServerMessage::Join {
-            server: Bytes(serving.subject_public_key_info()),
+            server: serving.fingerprint(),
         })
         .await;
     let join = waiting.reached().await;
@@ -2552,7 +2551,7 @@ async fn the_relay_binary_stops_on_sigterm_once_it_has_written_the_lines_it_owes
     ));
     asking
         .say(&ServerMessage::Join {
-            server: Bytes(workstation.subject_public_key_info()),
+            server: workstation.fingerprint(),
         })
         .await;
     let join = waiting.reached().await;
@@ -2855,7 +2854,12 @@ fn gated_connection_log(gate: &Gate) -> (GatedWriter, mpsc::UnboundedReceiver<()
 
 /// Joins `joining` to `serving`, carries `bytes` from the joining Server,
 /// and ends the join.
-async fn join_carrying(relay: &Relay, serving: &KeyPair, joining: &KeyPair, bytes: &[u8]) {
+async fn join_carrying(
+    relay: &Relay,
+    serving: &IdentitySigner,
+    joining: &IdentitySigner,
+    bytes: &[u8],
+) {
     let (mut asking, mut taken_up) = joined(relay, serving, joining).await;
     asking.carry(bytes).await;
     assert_eq!(taken_up.carried().await, bytes);
@@ -2915,7 +2919,7 @@ async fn a_connection_log_whose_reader_stops_holds_up_nothing_but_joins_it_has_n
     assert_eq!(bytes_sent(&log.line().await.unwrap()), (2, 0));
     refused
         .say(&ServerMessage::Join {
-            server: Bytes(workstation.subject_public_key_info()),
+            server: workstation.fingerprint(),
         })
         .await;
     let join = waiting.reached().await;
@@ -3154,7 +3158,7 @@ impl Client {
     /// Proves `key` on a connection the test reads nothing more of, and
     /// fills it with the Relay's answers to pings, so whatever the Relay says
     /// on it next waits on the test.
-    async fn backed_up(relay: &Relay, key: &KeyPair) -> Self {
+    async fn backed_up(relay: &Relay, key: &IdentitySigner) -> Self {
         let mut client = Self::connect_reading_little(relay, key).await;
         assert!(matches!(
             client.prove(key).await,
@@ -3177,8 +3181,8 @@ impl Client {
 /// `joining` and `serving` logged in under one Account and `serving` waiting
 /// on what this answers.
 async fn relay_with_room_for_one(
-    serving: &KeyPair,
-    joining: &KeyPair,
+    serving: &IdentitySigner,
+    joining: &IdentitySigner,
     configure: impl FnOnce(RelayConfig) -> RelayConfig,
 ) -> (Relay, Client) {
     let relay = relay_with(ScriptedProvider::new(), |config| {
@@ -3202,8 +3206,8 @@ async fn relay_with_room_for_one(
 async fn joined_once_there_is_room(
     relay: &Relay,
     waiting: &mut Client,
-    serving: &KeyPair,
-    joining: &KeyPair,
+    serving: &IdentitySigner,
+    joining: &IdentitySigner,
 ) -> (Client, Client) {
     timeout(DEADLINE, async {
         loop {
@@ -3248,7 +3252,7 @@ async fn joins_asked_by_a_server_holding_no_login_hold_no_room_in_the_connection
     );
     let (said, _flooding) = stranger.flood_with(
         serde_json::to_string(&ServerMessage::Join {
-            server: Bytes(workstation.subject_public_key_info()),
+            server: workstation.fingerprint(),
         })
         .unwrap(),
     );
@@ -3272,7 +3276,7 @@ async fn a_join_its_server_abandons_gives_its_room_back_at_once() {
     let mut abandoning = Client::backed_up(&relay, &tablet).await;
     abandoning
         .say(&ServerMessage::Join {
-            server: Bytes(workstation.subject_public_key_info()),
+            server: workstation.fingerprint(),
         })
         .await;
     waiting.reached().await;
@@ -3298,7 +3302,7 @@ async fn a_join_not_taken_up_in_time_gives_its_room_back_at_once() {
     let mut timed_out = Client::backed_up(&relay, &tablet).await;
     timed_out
         .say(&ServerMessage::Join {
-            server: Bytes(workstation.subject_public_key_info()),
+            server: workstation.fingerprint(),
         })
         .await;
     waiting.reached().await;
@@ -3323,7 +3327,7 @@ async fn checking_relay(configure: impl FnOnce(RelayConfig) -> RelayConfig) -> R
 impl Client {
     /// Proves `key` on a connection kept open idle, as a Server keeps one to
     /// its Relay: the connection, and what the Relay says of its Login.
-    async fn kept(relay: &Relay, key: &KeyPair) -> (Self, Option<Account>) {
+    async fn kept(relay: &Relay, key: &IdentitySigner) -> (Self, Option<Account>) {
         let mut client = Self::connect(relay, key).await;
         let RelayMessage::Proven { login } = client.prove(key).await else {
             panic!("the Relay takes a Server's proof");
@@ -3340,7 +3344,7 @@ impl Client {
 
 /// The Account the Login tied to `key` stands under, as a Server proving it
 /// is told, where it stands.
-async fn standing(relay: &Relay, key: &KeyPair) -> Option<Account> {
+async fn standing(relay: &Relay, key: &IdentitySigner) -> Option<Account> {
     Client::kept(relay, key).await.1
 }
 
@@ -3917,7 +3921,7 @@ impl AdmissionRule for Silent {
 /// What the Relay says of the Login tied to `key` as it proves itself on a
 /// connection of its own: the Account it stands under, or none, where it
 /// takes the proof, and why it refuses it otherwise.
-async fn proved(relay: &Relay, key: &KeyPair) -> Result<Option<Account>, Refusal> {
+async fn proved(relay: &Relay, key: &IdentitySigner) -> Result<Option<Account>, Refusal> {
     match Client::connect(relay, key).await.prove(key).await {
         RelayMessage::Proven { login } => Ok(login),
         RelayMessage::Refused { refusal, .. } => Err(refusal),
@@ -3928,7 +3932,7 @@ async fn proved(relay: &Relay, key: &KeyPair) -> Result<Option<Account>, Refusal
 /// Whether the Relay refuses `key` as it proves itself on a connection of its
 /// own as unavailable for now — not as needing a login — ending the
 /// connection.
-async fn refused_as_unavailable(relay: &Relay, key: &KeyPair) -> bool {
+async fn refused_as_unavailable(relay: &Relay, key: &IdentitySigner) -> bool {
     let mut client = Client::connect(relay, key).await;
     refusal(&client.prove(key).await) == Some(&Refusal::Unavailable) && client.ended().await
 }
@@ -4381,7 +4385,7 @@ async fn an_account_at_its_cap_of_logins_is_refused_another_and_what_stands_is_l
         panic!("a login past the cap is refused, not {refused:?}");
     };
     assert_eq!(reason, &logins_capped(2));
-    assert!(message.contains("2 Logins"), "{message}");
+    assert!(message.contains("2 logins"), "{message}");
     assert_eq!(standing(&relay, &tablet).await, None);
     // So is a Server whose Login stands under another Account, which keeps
     // the Login it holds.
@@ -4497,8 +4501,8 @@ async fn a_cap_on_logins_lowered_below_what_stands_keeps_every_server_holding_on
 async fn joined_on(
     relay: &Relay,
     waiting: &mut Client,
-    serving: &KeyPair,
-    joining: &KeyPair,
+    serving: &IdentitySigner,
+    joining: &IdentitySigner,
 ) -> (Client, Client) {
     let mut asking = Client::ask_to_join(relay, joining, serving).await;
     let join = waiting.reached().await;
@@ -4515,8 +4519,8 @@ async fn joined_on(
 async fn reached_once_a_place_is_free(
     relay: &Relay,
     waiting: &mut Client,
-    serving: &KeyPair,
-    joining: &KeyPair,
+    serving: &IdentitySigner,
+    joining: &IdentitySigner,
 ) -> (Client, Bytes) {
     timeout(DEADLINE, async {
         loop {
@@ -4542,8 +4546,8 @@ async fn reached_once_a_place_is_free(
 async fn joined_once_a_place_is_free(
     relay: &Relay,
     waiting: &mut Client,
-    serving: &KeyPair,
-    joining: &KeyPair,
+    serving: &IdentitySigner,
+    joining: &IdentitySigner,
 ) -> (Client, Client) {
     let (mut asking, join) = reached_once_a_place_is_free(relay, waiting, serving, joining).await;
     let (taken_up, answer) = Client::take_up(relay, serving, join).await;
@@ -4673,7 +4677,7 @@ async fn a_join_not_taken_up_in_time_gives_its_place_back_before_it_is_refused()
 impl Client {
     /// Opens a WebSocket to the Relay, where it takes the connection: none
     /// where it lets the connection go as it comes.
-    async fn try_connect(relay: &Relay, key: &KeyPair) -> Option<Self> {
+    async fn try_connect(relay: &Relay, key: &IdentitySigner) -> Option<Self> {
         let request = request(relay.running.address(), &[], Some(&fingerprint(key)));
         match timeout(DEADLINE, tokio_tungstenite::connect_async(request))
             .await
@@ -4689,7 +4693,7 @@ impl Client {
 
     /// Connects once the Relay has room for another connection, trying again
     /// for as long as it lets each go.
-    async fn connect_once_there_is_room(relay: &Relay, key: &KeyPair) -> Self {
+    async fn connect_once_there_is_room(relay: &Relay, key: &IdentitySigner) -> Self {
         timeout(DEADLINE, async {
             loop {
                 if let Some(client) = Self::try_connect(relay, key).await {
@@ -4706,7 +4710,11 @@ impl Client {
     /// Relay gives a connection proven before counting it among its Server's
     /// idle connections: the connection, and what the Relay says of its
     /// Login.
-    async fn kept_past(relay: &Relay, key: &KeyPair, grace: Duration) -> (Self, Option<Account>) {
+    async fn kept_past(
+        relay: &Relay,
+        key: &IdentitySigner,
+        grace: Duration,
+    ) -> (Self, Option<Account>) {
         let kept = Self::kept(relay, key).await;
         tokio::time::sleep(grace * 3).await;
         kept
@@ -4729,7 +4737,7 @@ impl Client {
 
     /// Proves `key` and begins a login on this connection: the code its user
     /// would enter.
-    async fn begin_login(&mut self, key: &KeyPair) -> String {
+    async fn begin_login(&mut self, key: &IdentitySigner) -> String {
         assert!(matches!(self.prove(key).await, RelayMessage::Proven { .. }));
         self.begun_login().await
     }
@@ -5255,7 +5263,7 @@ async fn the_relay_binary_caps_each_account_as_its_operator_says_and_refuses_a_c
         ));
         asking
             .say(&ServerMessage::Join {
-                server: Bytes(workstation.subject_public_key_info()),
+                server: workstation.fingerprint(),
             })
             .await;
         asked.push(asking);
@@ -5279,7 +5287,7 @@ impl Client {
 
     /// What the Relay answers `key` asking which other Logins stand under its
     /// Account, on a connection of its own.
-    async fn listed(relay: &Relay, key: &KeyPair) -> RelayMessage {
+    async fn listed(relay: &Relay, key: &IdentitySigner) -> RelayMessage {
         let mut client = Self::connect(relay, key).await;
         assert!(matches!(
             client.prove(key).await,
@@ -5317,10 +5325,10 @@ async fn a_server_hears_every_other_login_under_its_account_and_whether_each_wai
         panic!("a Server whose Login stands is told, not {answer:?}");
     };
     assert!(!cut_short);
-    let of = |key: &KeyPair| {
+    let of = |key: &IdentitySigner| {
         logins
             .iter()
-            .find(|login| login.key == Bytes(key.subject_public_key_info()))
+            .find(|login| login.fingerprint == key.fingerprint())
             .map(|login| (login.hostname.as_str(), login.waiting))
     };
     assert_eq!(of(&serving), Some(("serving", true)));
@@ -5415,7 +5423,7 @@ async fn a_server_is_refused_the_list_before_it_has_proven_its_key() {
     client
         .say(&ServerMessage::Hello {
             versions: SPOKEN.to_vec(),
-            key: Bytes(asker.subject_public_key_info()),
+            identity: Bytes(asker.identity().as_bytes().to_vec()),
         })
         .await;
     assert!(matches!(
@@ -5575,7 +5583,7 @@ async fn a_list_stays_within_one_message_with_the_cap_raised_and_says_it_was_cut
     // The hostname that comes to the most on the wire, as the Relay takes it,
     // well past what it lists.
     let hostname = "🦀".repeat(255);
-    let others: Vec<KeyPair> = (0..PAST_ONE_MESSAGE).map(|_| key()).collect();
+    let others: Vec<IdentitySigner> = (0..PAST_ONE_MESSAGE).map(|_| key()).collect();
     for other in &others {
         Client::logged_in_from(&relay, other, "17", "octo", &hostname).await;
     }
@@ -5611,7 +5619,7 @@ async fn a_list_stays_within_one_message_with_the_cap_raised_and_says_it_was_cut
     assert!(cut_short, "{} listed", logins.len());
     assert!(logins.len() < PAST_ONE_MESSAGE as usize);
     assert!(
-        logins[0].waiting && logins[0].key == Bytes(others[0].subject_public_key_info()),
+        logins[0].waiting && logins[0].fingerprint == others[0].fingerprint(),
         "a Login that waits is kept ahead of those that do not, however long ago it was formed"
     );
     assert!(logins.iter().all(|login| {
@@ -5654,7 +5662,7 @@ async fn a_message_a_relay_does_not_recognize_is_refused_in_the_words_a_server_r
     };
     assert_eq!(
         text.as_str(),
-        r#"{"type":"refused","refusal":{"reason":"unexpected"},"message":"the Relay does not recognize what the Server asked"}"#
+        r#"{"type":"refused","refusal":{"reason":"unexpected"},"message":"the relay does not recognize what the server asked"}"#
     );
     relay.running.shutdown().await.unwrap();
 }

@@ -2028,7 +2028,7 @@ fn a_pairing_ended_is_ended_for_its_own_generation_alone() {
                         posture_ceiling: None,
                         identity: None,
                     },
-                    public_key: b"desk-key".to_vec(),
+                    server_pin: shaman_identity::Fingerprint::from_bytes([0x11; 32]),
                     answered: Vec::new(),
                     generation,
                     offer: None,

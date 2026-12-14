@@ -212,8 +212,6 @@ pub(crate) mod reading;
 
 #[cfg(test)]
 mod tests {
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-
     use super::{
         reading::{
             LONG_INVITE as INVITE, SYNTHETIC_V2_LAN_ONLY, SYNTHETIC_V2_LAN_RELAY,
@@ -221,19 +219,16 @@ mod tests {
         },
         *,
     };
-    use shaman_pairing::{
-        InvitePayload,
-        invite_v2::{
-            IdentityPin, InviteToken, InviteV2, encode_invite_v2, encode_invite_v2_binary,
-            parse_invite_v2,
-        },
+    use shaman_pairing::invite_v2::{
+        IdentityPin, InviteToken, InviteV2, encode_invite_v2, encode_invite_v2_binary,
+        parse_invite_v2,
     };
     use shaman_protocol::Way;
 
-    /// An Invite offering `ways`, shaped as a Server issues one: its identity key
-    /// is a P-256 public key's 91 bytes, and its token 32.
+    /// An Invite offering `ways`, shaped as a Server issues one (`shaman-v2-`):
+    /// a 32-byte identity pin and a 32-byte token.
     fn an_invite(ways: &[&str]) -> String {
-        let payload = InvitePayload {
+        let invite = InviteV2 {
             ways: ways
                 .iter()
                 .map(|way| match way.parse() {
@@ -241,14 +236,11 @@ mod tests {
                     Err(_) => Way::Relay((*way).to_owned()),
                 })
                 .collect(),
-            server_key: URL_SAFE_NO_PAD.encode([0xa5_u8; 91]),
-            token: URL_SAFE_NO_PAD.encode([0x5a_u8; 32]),
+            serving_pin: IdentityPin::from_bytes([0xa5_u8; 32]),
+            token: InviteToken::from_bytes([0x5a_u8; 32]),
             hostname: "jakes-macbook-pro".to_owned(),
         };
-        format!(
-            "shaman-v1-{}",
-            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap())
-        )
+        encode_invite_v2(&invite).unwrap().to_string()
     }
 
     fn synthetic_v2_overflow() -> InviteV2 {

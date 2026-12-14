@@ -34,9 +34,8 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::{future::BoxFuture, task::AtomicWaker};
 use http::{HeaderMap, Request, header};
 use http_body_util::{BodyExt, Limited};
-use rcgen::CertificateParams;
-use rustls::{Error as TlsError, pki_types::CertificateDer};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use shaman_identity::{CanonicalIdentity, Fingerprint, IdentitySigner};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::watch,
@@ -47,12 +46,8 @@ use shaman_private_files::{protect_current_user_file, replace_private_file};
 use shaman_protocol as protocol;
 use shaman_text::shown_text;
 
-use crate::{
-    protocol::{
-        InviteText, OfferHeldUp, PeerGrant, RelayAddressError, SessionErrorCode, StatedGrant,
-        UnreachableReason, Way,
-    },
-    signer::IdentitySigner,
+use crate::protocol::{
+    InviteText, OfferHeldUp, PeerGrant, SessionErrorCode, StatedGrant, UnreachableReason, Way,
 };
 
 mod client;
@@ -63,7 +58,6 @@ pub mod pq;
 pub mod reconnect;
 mod redeemer;
 pub mod relay;
-pub mod signer;
 mod speaking;
 pub mod wsl;
 
@@ -103,46 +97,44 @@ pub trait Identity: Send + Sync {
     fn fingerprint(&self) -> Result<Option<String>>;
 }
 
-/// What a Server proves its identity key by: what signs with the key, and
-/// the identity certificate of the key its pinned-key TLS presents. It holds
-/// none of the key's private bytes.
+/// What a Server proves its post-quantum identity by: what signs with the
+/// local identity key(s) and exposes the canonical tagged identity and full
+/// 32-byte BLAKE3-256 fingerprint pin. RFC 9925 unsigned leaves are built on
+/// demand without any self-signature (ADR-0115).
 #[derive(Clone)]
 pub struct IdentityMaterial {
     pub signer: IdentitySigner,
-    pub certificate: Vec<u8>,
 }
 
 impl IdentityMaterial {
-    /// The material of the key `signer` signs with, its identity
-    /// certificate minted by the key itself.
-    pub fn minted(signer: IdentitySigner) -> Result<Self> {
-        let certificate = signer
-            .self_signed(
-                CertificateParams::new(vec![SERVING_IDENTITY_NAME.to_owned()])
-                    .context("describe server identity certificate")?,
-            )
-            .context("mint server identity certificate")?;
-        Ok(Self {
-            signer,
-            certificate,
-        })
+    /// Wraps `signer` as the identity material for pairing mTLS and Relay proofs.
+    pub fn new(signer: IdentitySigner) -> Self {
+        Self { signer }
     }
 
-    /// The key, as the DER SubjectPublicKeyInfo its Pairings pin.
-    pub fn public_key(&self) -> &[u8] {
-        self.signer.public_key()
+    /// The canonical tagged identity (`0x01 || strategy || DER SPKI`).
+    pub fn identity(&self) -> &CanonicalIdentity {
+        self.signer.identity()
+    }
+
+    /// The full 32-byte BLAKE3-256 identity pin.
+    pub fn fingerprint(&self) -> Fingerprint {
+        self.signer.fingerprint()
     }
 }
 
 #[cfg(any(test, feature = "test-support"))]
 impl IdentityMaterial {
-    /// The material of a key made for a test, which it signs with in memory.
+    /// The material of a fresh software ML-DSA-87 key made for tests.
     pub fn fresh() -> Self {
-        let key = rcgen::KeyPair::generate().expect("make a key");
-        let signer = crate::signer::SoftwareSigner::from_pkcs8(&key.serialize_der())
-            .expect("take up the key");
-        Self::minted(IdentitySigner::new(signer).expect("sign with the key"))
-            .expect("mint the key's certificate")
+        Self::new(shaman_identity::testing::fresh_signer(
+            shaman_identity::IdentityKind::SoftwareMlDsa87,
+        ))
+    }
+
+    /// The material of a fresh test key of the requested post-quantum kind.
+    pub fn fresh_kind(kind: shaman_identity::IdentityKind) -> Self {
+        Self::new(shaman_identity::testing::fresh_signer(kind))
     }
 }
 
@@ -157,7 +149,7 @@ impl Identity for GivenIdentity {
     }
 
     fn fingerprint(&self) -> Result<Option<String>> {
-        Ok(Some(fingerprint(self.0.public_key())))
+        Ok(Some(self.0.fingerprint().to_hex()))
     }
 }
 
@@ -279,12 +271,12 @@ pub trait RelayWays: Send + Sync {
     fn chosen(&self, relay: &str) -> bool;
 
     /// Joins this Server, at the Relay at `relay`, to the Serving Server
-    /// whose identity key is `server`: the bytes the join carries, which the
-    /// Pairing's pinned-key TLS runs over as it does over a direct way's
-    /// socket. The join is asked only while the connection is still
-    /// `wanted`. A refusal its user can do something about travels in the
+    /// whose full 32-byte identity pin is `server`: the bytes the join carries,
+    /// which the Pairing's pinned-key PQ mTLS runs over as it does over a
+    /// direct way's socket. The join is asked only while the connection is
+    /// still `wanted`. A refusal its user can do something about travels in the
     /// error as a [`RelayRefusal`].
-    fn join(&self, relay: String, server: Vec<u8>, wanted: Wanted) -> RelayJoin;
+    fn join(&self, relay: String, server: Fingerprint, wanted: Wanted) -> RelayJoin;
 }
 
 /// Whether a connection being made to a Serving Server is still wanted:
@@ -355,31 +347,34 @@ pub fn relay_refusal<'error>(
     error.source().and_then(relay_refusal)
 }
 
-#[derive(Deserialize, Serialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct InvitePayload {
-    #[serde(rename = "w")]
-    pub ways: Vec<Way>,
-    #[serde(rename = "k")]
-    pub server_key: String,
-    #[serde(rename = "t")]
-    pub token: String,
-    #[serde(rename = "h")]
-    pub hostname: String,
-}
-
 #[derive(Clone)]
 pub struct ParsedInvite {
     pub ways: Vec<Way>,
-    pub server_key: Vec<u8>,
-    pub token: [u8; 32],
+    pub server_pin: Fingerprint,
+    pub token: invite_v2::InviteToken,
     pub hostname: String,
 }
 
-#[derive(Deserialize, Serialize)]
+impl From<invite_v2::InviteV2> for ParsedInvite {
+    fn from(invite: invite_v2::InviteV2) -> Self {
+        Self {
+            ways: invite.ways,
+            server_pin: invite.serving_pin,
+            token: invite.token,
+            hostname: invite.hostname,
+        }
+    }
+}
+
+/// Enrolment request body sent on fresh mutual TLS 1.3 Prepare and Commit
+/// connections (ADR-0115, ADR-0117).
+///
+/// Carries NO HTTP token: the ONLY authoritative enrolment token is extracted
+/// server-side from the authenticated client RFC 9925 unsigned leaf CommonName
+/// (`shaman-invite-<43 base64url chars>`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct EnrollmentRequest {
-    pub token: String,
     pub protocol_version: u32,
     pub phase: EnrollmentPhase,
     /// The name the redeeming Server gives itself — its machine's hostname —
@@ -392,7 +387,7 @@ pub struct EnrollmentRequest {
     /// The offer to pair back this ceremony ends by making, by its id. Taken
     /// only as a commit forms the Pairing: there is no other way to make one
     /// (ADR-0066).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offer: Option<Uuid>,
 }
 
@@ -1030,109 +1025,45 @@ pub fn remove_hop_by_hop_headers(headers: &mut HeaderMap) {
 }
 
 pub fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    shaman_tls::tls13_provider()
+    shaman_tls::pq_pairing_provider()
 }
-
-/// How every Invite's text begins, before its version.
-const INVITE_PREFIX: &str = "shaman-";
 
 /// Whether `text` has an Invite's form, `shaman-v<n>-…`, around which only
 /// whitespace stands, whether or not its payload reads: what a scanner stops
-/// at, so that a malformed Invite or one from a newer Shaman is shown for what
-/// it is, while anything else it reads is passed over.
+/// at, so that an old v1 Invite, a malformed Invite, or one from a newer
+/// Shaman is shown for what it is, while anything else it reads is passed over.
 pub fn has_invite_form(text: &str) -> bool {
-    text.trim()
-        .strip_prefix(INVITE_PREFIX)
-        .and_then(|rest| rest.strip_prefix('v'))
-        .and_then(|rest| rest.split_once('-'))
-        .is_some_and(|(version, _)| {
-            !version.is_empty() && version.bytes().all(|byte| byte.is_ascii_digit())
-        })
+    let trimmed = text.trim();
+    let Some(rest) = trimmed.strip_prefix("shaman-v") else {
+        return false;
+    };
+    let Some((version, _payload)) = rest.split_once('-') else {
+        return false;
+    };
+    !version.is_empty() && version.bytes().all(|byte| byte.is_ascii_digit())
 }
 
+/// Parses a user-supplied `shaman-v2-` Invite string (trimming surrounding
+/// whitespace on user input only and enforcing the 32,768-byte limit before
+/// decoding). Preserves the distinction between legacy `shaman-v1-` invites
+/// (update Shaman on the other machine) and future versions (update Shaman on
+/// this machine).
 pub fn parse_invite(invite: &str) -> std::result::Result<ParsedInvite, PairingFailure> {
-    let Some(rest) = invite.strip_prefix(INVITE_PREFIX) else {
-        return Err(PairingFailure::new(
-            SessionErrorCode::InvalidInvite,
-            "Invite must start with `shaman-`; was all of it copied?",
-        ));
+    invite_v2::parse_user_invite_v2(invite)
+        .map(ParsedInvite::from)
+        .map_err(invite_v2_decode_failure)
+}
+
+/// Converts a version 2 Invite decode error into a [`PairingFailure`] with
+/// canonical error code and user-facing update guidance.
+pub fn invite_v2_decode_failure(error: invite_v2::InviteDecodeError) -> PairingFailure {
+    let code = match error.kind() {
+        invite_v2::InviteErrorKind::OlderVersion | invite_v2::InviteErrorKind::NewerVersion => {
+            SessionErrorCode::UnsupportedInviteVersion
+        }
+        invite_v2::InviteErrorKind::Malformed => SessionErrorCode::InvalidInvite,
     };
-    let Some((version, encoded)) = rest.split_once('-') else {
-        return Err(PairingFailure::new(
-            SessionErrorCode::InvalidInvite,
-            "Invite is malformed",
-        ));
-    };
-    if version != "v1" {
-        return Err(PairingFailure::new(
-            SessionErrorCode::UnsupportedInviteVersion,
-            "That invite is from a newer Shaman; update Shaman here",
-        ));
-    }
-    let mut payload = URL_SAFE_NO_PAD
-        .decode(encoded)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<InvitePayload>(&bytes).ok())
-        .ok_or_else(|| {
-            PairingFailure::new(
-                SessionErrorCode::InvalidInvite,
-                "Invite payload is malformed",
-            )
-        })?;
-    // A way of a kind this build does not know is one it cannot dial, and is
-    // passed over; an Invite that offers no other is one from a newer Shaman.
-    let offered = payload.ways.len();
-    payload.ways.retain(|way| !matches!(way, Way::Unknown));
-    if offered > 0 && payload.ways.is_empty() {
-        return Err(PairingFailure::new(
-            SessionErrorCode::UnsupportedInviteVersion,
-            "That invite offers only ways a newer Shaman knows; update Shaman here",
-        ));
-    }
-    let not_https = payload.ways.iter().any(|way| {
-        matches!(way, Way::Relay(relay)
-            if shaman_relay_protocol::parse_address(relay) == Err(RelayAddressError::NotHttps))
-    });
-    if not_https {
-        return Err(PairingFailure::new(
-            SessionErrorCode::InvalidInvite,
-            format!(
-                "That invite cannot be used: {}",
-                RelayAddressError::NotHttps
-            ),
-        ));
-    }
-    if !ways_are_unique_and_nonempty(&payload.ways) || !payload.ways.iter().all(well_formed) {
-        return Err(PairingFailure::new(
-            SessionErrorCode::InvalidInvite,
-            "Invite addresses are malformed",
-        ));
-    }
-    if payload.hostname.trim().is_empty()
-        || payload.hostname != payload.hostname.trim()
-        || payload.hostname.len() > 255
-        || payload.hostname.chars().any(char::is_control)
-    {
-        return Err(PairingFailure::new(
-            SessionErrorCode::InvalidInvite,
-            "Invite hostname is malformed",
-        ));
-    }
-    let server_key = URL_SAFE_NO_PAD.decode(payload.server_key).map_err(|_| {
-        PairingFailure::new(SessionErrorCode::InvalidInvite, "Invite key is malformed")
-    })?;
-    if server_key.is_empty() || server_key.len() > MAX_INVITE_KEY {
-        return Err(PairingFailure::new(
-            SessionErrorCode::InvalidInvite,
-            "Invite key is malformed",
-        ));
-    }
-    Ok(ParsedInvite {
-        ways: payload.ways,
-        server_key,
-        token: decode_token(&payload.token)?,
-        hostname: payload.hostname,
-    })
+    PairingFailure::new(code, error.to_string())
 }
 
 pub fn ways_are_unique_and_nonempty(ways: &[Way]) -> bool {
@@ -1155,16 +1086,6 @@ pub fn well_formed(way: &Way) -> bool {
 /// not.
 pub fn canonical_relay(relay: &str) -> bool {
     shaman_relay_protocol::canonical_address(relay).as_deref() == Some(relay)
-}
-
-pub fn decode_token(encoded: &str) -> std::result::Result<[u8; 32], PairingFailure> {
-    URL_SAFE_NO_PAD
-        .decode(encoded)
-        .ok()
-        .and_then(|bytes| bytes.try_into().ok())
-        .ok_or_else(|| {
-            PairingFailure::new(SessionErrorCode::InvalidInvite, "Invite token is malformed")
-        })
 }
 
 /// What `response` says, decoded as `T` — `None` where it says anything
@@ -1213,25 +1134,8 @@ pub fn internal_pairing_failure(_error: anyhow::Error) -> PairingFailure {
     )
 }
 
-pub fn new_token() -> [u8; 32] {
-    let first = *Uuid::new_v4().as_bytes();
-    let second = *Uuid::new_v4().as_bytes();
-    let mut token = [0_u8; 32];
-    token[..16].copy_from_slice(&first);
-    token[16..].copy_from_slice(&second);
-    token
-}
-
-pub fn fingerprint(public_key: &[u8]) -> String {
-    blake3::hash(public_key).to_hex().to_string()
-}
-
-pub fn public_key_from_certificate(
-    certificate: &CertificateDer<'_>,
-) -> std::result::Result<Vec<u8>, TlsError> {
-    let (_, certificate) = x509_parser::parse_x509_certificate(certificate.as_ref())
-        .map_err(|_| TlsError::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
-    Ok(certificate.public_key().raw.to_vec())
+pub fn new_token() -> invite_v2::InviteToken {
+    invite_v2::InviteToken::generate().expect("OS cryptographic random source generates token")
 }
 
 /// The name this Server reports itself by: its machine's hostname.
@@ -1336,92 +1240,32 @@ mod tests {
         );
     }
 
-    /// An Invite names a Relay it offers by the one way a Relay's address is
-    /// written, as the Server that issued it wrote it; one written any other
-    /// way was written by nothing that issues Invites.
     #[test]
-    fn an_invite_naming_a_relay_otherwise_than_by_its_address_is_malformed() {
-        let invite = |relay: &str| {
-            let payload = InvitePayload {
-                ways: vec![Way::Relay(relay.to_owned())],
-                server_key: URL_SAFE_NO_PAD.encode([7_u8; 91]),
-                token: URL_SAFE_NO_PAD.encode([1_u8; 32]),
-                hostname: "workstation".to_owned(),
-            };
-            format!(
-                "shaman-v1-{}",
-                URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap())
-            )
-        };
-        let parsed = parse_invite(&invite("https://relay.example.com"))
-            .ok()
-            .expect("a Relay named by its address");
+    fn a_legacy_v1_invite_asks_to_update_the_other_machine() {
+        let refused = parse_invite("shaman-v1-eyJ3IjpbXX0")
+            .err()
+            .map(|refused| (refused.code, refused.message));
         assert_eq!(
-            parsed.ways,
-            vec![Way::Relay("https://relay.example.com".to_owned())]
-        );
-        for written in [
-            "relay.example.com",
-            "https://Relay.example.com/",
-            "ftp://relay.example.com",
-            "",
-        ] {
-            let refused = parse_invite(&invite(written))
-                .err()
-                .map(|refused| (refused.code, refused.message));
-            assert_eq!(
-                refused,
-                Some((
-                    SessionErrorCode::InvalidInvite,
-                    "Invite addresses are malformed".to_owned()
-                )),
-                "{written:?}"
-            );
-        }
-        assert_eq!(
-            parse_invite(&invite("http://relay.example.com"))
-                .err()
-                .map(|refused| (refused.code, refused.message)),
+            refused,
             Some((
-                SessionErrorCode::InvalidInvite,
-                "That invite cannot be used: non-loopback relay addresses must use https://"
-                    .to_owned()
-            )),
-            "one by plain HTTP elsewhere says what is wrong with it"
+                SessionErrorCode::UnsupportedInviteVersion,
+                invite_v2::OLD_INVITE_MESSAGE.to_owned()
+            ))
         );
     }
 
-    /// A way of a kind this build does not know, from a newer Server's
-    /// Invite, is passed over, and the Invite is redeemed by the ways it
-    /// knows; one that offers no other is from a Shaman to update to.
     #[test]
-    fn an_invite_passes_over_a_way_of_a_kind_this_build_does_not_know() {
-        let invite = |ways: serde_json::Value| {
-            let payload = serde_json::json!({
-                "w": ways,
-                "k": URL_SAFE_NO_PAD.encode([7_u8; 91]),
-                "t": URL_SAFE_NO_PAD.encode([1_u8; 32]),
-                "h": "workstation",
-            });
-            format!(
-                "shaman-v1-{}",
-                URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap())
-            )
-        };
-        let parsed = parse_invite(&invite(serde_json::json!([
-            { "quic": { "address": "192.0.2.7:7443" } },
-            { "relay": "https://relay.example.com" },
-        ])))
-        .ok()
-        .expect("an Invite with a way this build knows");
-        assert_eq!(
-            parsed.ways,
-            vec![Way::Relay("https://relay.example.com".to_owned())]
-        );
-        let refused = parse_invite(&invite(serde_json::json!([{ "quic": "192.0.2.7:7443" }])))
+    fn a_future_v3_invite_asks_to_update_this_machine() {
+        let refused = parse_invite("shaman-v3-AAAA")
             .err()
-            .map(|refused| refused.code);
-        assert_eq!(refused, Some(SessionErrorCode::UnsupportedInviteVersion));
+            .map(|refused| (refused.code, refused.message));
+        assert_eq!(
+            refused,
+            Some((
+                SessionErrorCode::UnsupportedInviteVersion,
+                invite_v2::NEWER_INVITE_VERSION_MESSAGE.to_owned()
+            ))
+        );
     }
 
     #[test]
@@ -1453,24 +1297,17 @@ mod tests {
     /// Relays it says it Serves through.
     #[tokio::test]
     async fn the_pairing_ceremony_from_a_newer_side_is_read_past_every_field_it_adds() {
-        let payload = serde_json::json!({
-            "w": [{ "direct": "192.0.2.10:7443" }],
-            "k": URL_SAFE_NO_PAD.encode([7_u8; 91]),
-            "t": URL_SAFE_NO_PAD.encode([1_u8; 32]),
-            "h": "workstation",
-            "q": "a field added since this build",
-        });
-        let invite = format!(
-            "shaman-v1-{}",
-            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap())
-        );
-        let parsed = parse_invite(&invite)
-            .ok()
-            .expect("an Invite from a newer Server is read");
+        let invite = invite_v2::encode_invite_v2(&invite_v2::InviteV2 {
+            serving_pin: Fingerprint::from_bytes([0x11; 32]),
+            token: invite_v2::InviteToken::from_bytes([0x22; 32]),
+            hostname: "workstation".to_owned(),
+            ways: vec![Way::Direct("192.0.2.10:7443".parse().unwrap())],
+        })
+        .unwrap();
+        let parsed = parse_invite(&invite).ok().expect("a v2 Invite is read");
         assert_eq!(parsed.hostname, "workstation");
 
         let enrollment: EnrollmentRequest = serde_json::from_value(serde_json::json!({
-            "token": URL_SAFE_NO_PAD.encode([1_u8; 32]),
             "protocol_version": 900,
             "phase": "commit",
             "hostname": "laptop",

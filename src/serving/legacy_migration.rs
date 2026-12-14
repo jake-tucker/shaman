@@ -47,13 +47,20 @@ use super::{
     wsl::WSL_SERVING_FILE,
 };
 use crate::{
-    pairing::{REMOTES_FILE, fingerprint as legacy_fingerprint, relay::RELAYS_FILE},
+    pairing::{REMOTES_FILE, relay::RELAYS_FILE},
     protocol::SessionId,
     runtime::{protect_current_user_file, replace_private_file},
     secret_store::ItemId,
     sessions::{DeleteSessionError, DeletedSession, RemoteEnding, SessionStore},
     wsl::WSL_DISTROS_FILE,
 };
+
+/// Computes the pre-cutover un-domain-separated BLAKE3-256 hex fingerprint of
+/// a legacy P-256 SPKI DER blob. Used solely for positive recognition of
+/// retired `server-identity.pk8` files during automatic migration.
+fn legacy_fingerprint(spki: &[u8]) -> String {
+    blake3::hash(spki).to_hex().to_string()
+}
 
 /// Durable migration journal written while retiring legacy server trust.
 pub(crate) const LEGACY_MIGRATION_JOURNAL_FILE: &str = "legacy-identity-migration.json";

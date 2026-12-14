@@ -85,9 +85,6 @@ pub(super) enum GroupState {
 /// A machine as a row shows it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct FoundMachine {
-    /// The identity key the Relays tie it to, by their word, as a join would
-    /// name it.
-    pub(super) key: String,
     pub(super) fingerprint: String,
     /// What it goes by here: the Remote's name, or the hostname its group's
     /// Relay was told.
@@ -380,7 +377,6 @@ fn groups(relays: &[String], answers: &HashMap<String, RelayMachinesAnswer>) -> 
             .map(|sighting| sighting.relay.to_owned())
             .collect();
         placed.entry(at.relay).or_default().push(FoundMachine {
-            key: at.machine.key.clone(),
             fingerprint: fingerprint.to_owned(),
             name,
             told_apart: None,
@@ -481,7 +477,6 @@ mod tests {
 
     fn machine(fingerprint: &str, hostname: &str, waiting: bool) -> RelayMachine {
         RelayMachine {
-            key: format!("key-of-{fingerprint}"),
             fingerprint: fingerprint.to_owned(),
             hostname: hostname.to_owned(),
             waiting,

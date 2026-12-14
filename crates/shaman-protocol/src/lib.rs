@@ -95,7 +95,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 146;
+pub const PROTOCOL_VERSION: u32 = 147;
 
 /// The first protocol version whose issue listings take
 /// [`IssueFilter::mentions`] and [`IssueFilter::sort`]: a Server speaking an
@@ -112,10 +112,10 @@ pub const FORGE_CAPABILITIES_SINCE: u32 = 145;
 /// Pairing: a Peer or a Serving Server stating one at or above it is
 /// accepted, and one stating less is refused as behind (ADR-0078). Raising
 /// it is a deliberate, recorded act, made only where a change to the wire
-/// cannot be made by addition: it last rose as a Serving Server's own Remotes
-/// were closed to its Peers (ADR-0105). The loopback wire is not held to it: a
+/// cannot be made by addition: it last rose at the post-quantum identity and
+/// pairing break (ADR-0117). The loopback wire is not held to it: a
 /// machine's own Client and Server match [`PROTOCOL_VERSION`] exactly.
-pub const PROTOCOL_FLOOR: u32 = 144;
+pub const PROTOCOL_FLOOR: u32 = 147;
 
 /// Whether a count is none, which a field holding one leaves unsaid.
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -140,7 +140,6 @@ mod provider_inventory;
 mod pull_requests;
 mod reading;
 mod relay;
-mod short_code;
 mod source_control;
 mod standing;
 mod usage_metrics;
@@ -170,7 +169,6 @@ pub use provider_inventory::*;
 pub use pull_requests::*;
 pub use reading::*;
 pub use relay::*;
-pub use short_code::*;
 pub use source_control::*;
 pub use standing::{SessionStanding, StandingReading, Waiting};
 pub use usage_metrics::*;
@@ -3143,10 +3141,6 @@ pub struct IssuedInvite {
     /// Which Invite of this Server it is, for [`InviteStanding`] to be told of.
     pub serial: u64,
     pub ways: Vec<Way>,
-    /// The short code a reader can type in place of carrying `invite`, where
-    /// it offers a Relay; none where it offers direct ways alone.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub short_code: Option<IssuedShortCode>,
 }
 
 /// The event the Server's own event stream tells how its latest Invite stands
@@ -9378,14 +9372,6 @@ pub enum SessionErrorCode {
     InviteSpent,
     InviteSuperseded,
     InvalidInviteWays,
-    /// Where a short code was asked for, no code is live: nothing was tried.
-    ShortCodeNotLive,
-    /// A short code's one try was used and delivered nothing.
-    ShortCodeDead,
-    /// A short code is being tried, so no new one is had until that ends.
-    ShortCodeBeingTried,
-    /// A short code delivered an Invite naming another key than the machine's.
-    ShortCodeKeyMismatch,
     /// This Server could not offer to pair back as asked: it has no way to
     /// offer, or the other machine can reach it already.
     PairBackNotOfferable,

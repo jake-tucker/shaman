@@ -39,6 +39,7 @@ pub(crate) enum Selection {
 }
 
 /// Where a [`Selection`] keeps a new identity key.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Creation {
     /// In this store alone: where it cannot keep the key, none is made.
@@ -81,6 +82,7 @@ impl Selection {
     }
 
     /// Where it keeps a new key.
+    #[cfg(test)]
     pub(crate) fn creation(self) -> Creation {
         match self {
             Self::ReleaseBuild => Creation::HardwareFirst,
@@ -104,6 +106,7 @@ impl Selection {
     /// a release build's is, as is one `SHAMAN_IDENTITY_STORE=system` names
     /// that store for; a store `SHAMAN_IDENTITY_STORE` names is the only one
     /// it touches, and a debug build, or one Cargo runs, touches none.
+    #[cfg(test)]
     pub(crate) fn moves_file_into_store(self) -> bool {
         match self {
             Self::ReleaseBuild
@@ -148,6 +151,7 @@ impl Selection {
     /// [`Self::warns_of_software`] says it does: how to move it to hardware,
     /// or, where `SHAMAN_IDENTITY_STORE` chooses software, which would keep
     /// its replacement too, to unset that first.
+    #[cfg(test)]
     pub(crate) fn software_warning(self) -> Option<String> {
         if !self.warns_of_software() {
             return None;
@@ -165,25 +169,6 @@ impl Selection {
             ),
             _ => format!("Server identity key is kept in software, not hardware-backed: {MOVES}"),
         })
-    }
-
-    /// Why a key the file keeps is moved into the platform credential store,
-    /// or stays in the file, as [`Self::moves_file_into_store`] says, as the
-    /// Log says.
-    pub(crate) fn why_for_key_file(self) -> String {
-        match self {
-            Self::ReleaseBuild => {
-                "release builds keep a key already kept in software there rather than in a file"
-                    .to_owned()
-            }
-            Self::Chosen {
-                store: IdentityStoreChoice::Hardware,
-                ..
-            } => "SHAMAN_IDENTITY_STORE=hardware names the store a new key is kept in, and moves \
-                  no key already kept"
-                .to_owned(),
-            _ => self.why(),
-        }
     }
 
     /// Why a new key is kept where it selects, as the Log says: for a

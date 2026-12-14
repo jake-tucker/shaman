@@ -120,7 +120,7 @@ impl TlsFiles {
                     unreadable_pem(&error)
                 ),
             })?;
-        CertifiedKey::from_der(chain, key, &shaman_tls::https_provider()).map_err(|error| match error {
+        CertifiedKey::from_der(chain, key, &shaman_tls::pq_relay_https_provider()).map_err(|error| match error {
             rustls::Error::InconsistentKeys(_) => anyhow!(
                 "the private key in {:?} is not the key of the first certificate in {:?}, which \
                  must be the Relay's own",
@@ -265,19 +265,6 @@ pub(crate) async fn keep_reloading(certificate: &Arc<Certificate>, interval: Dur
         let certificate = certificate.clone();
         let _ = tokio::task::spawn_blocking(move || certificate.reload()).await;
     }
-}
-
-/// How a relay serves `certificate`: speaking TLS 1.3 and TLS 1.2 with
-/// hybrid post-quantum `X25519MLKEM768` preferred and 256-bit AEAD cipher
-/// suites alone, to a server opening a WebSocket over HTTP/1.1.
-pub(crate) fn server_config(certificate: Arc<Certificate>) -> Arc<rustls::ServerConfig> {
-    let mut config = rustls::ServerConfig::builder_with_provider(shaman_tls::https_provider())
-        .with_safe_default_protocol_versions()
-        .expect("shaman-tls speaks every TLS version rustls deems safe")
-        .with_no_client_auth()
-        .with_cert_resolver(certificate);
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Arc::new(config)
 }
 
 /// How an `unstable-2` relay serves `certificate`: requiring TLS 1.3 and

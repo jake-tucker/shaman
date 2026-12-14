@@ -313,11 +313,11 @@ impl RelayController {
         // Relay from before the list gives whatever it does not recognize.
         let answer = match conversation.hear().await {
             Some(RelayMessage::Logins { logins, cut_short }) => {
-                match self.client.public_key().await {
-                    Ok(own_key) => RelayMachinesAnswer::Listed {
+                match self.client.fingerprint().await {
+                    Ok(own_fingerprint) => RelayMachinesAnswer::Listed {
                         machines: machines::listed(
                             logins,
-                            &own_key,
+                            own_fingerprint,
                             &self.layer().serving.redeemer().list_remotes(),
                         ),
                         cut_short,
@@ -944,7 +944,12 @@ impl RelayWays for Joining {
         self.joiner.chosen(relay)
     }
 
-    fn join(&self, relay: String, server: Vec<u8>, wanted: Wanted) -> RelayJoin {
+    fn join(
+        &self,
+        relay: String,
+        server: shaman_identity::Fingerprint,
+        wanted: Wanted,
+    ) -> RelayJoin {
         RelayWays::join(&self.joiner, relay, server, wanted)
     }
 }
@@ -1194,13 +1199,15 @@ mod tests {
                 IdentityKey::kept_in(
                     directory.path(),
                     crate::serving::IdentityKeeping {
+                        backend: std::sync::Arc::new(
+                            crate::serving::SoftwareOnlyIdentityBackend::new(store.clone()),
+                        ),
                         store: store.clone(),
-                        hardware: std::sync::Arc::new(crate::serving::NoHardwareKeyStore),
                         selection: crate::serving::Selection::chosen(
                             crate::runtime::IdentityStoreChoice::System,
                         ),
+                        strategy: None,
                         channel: "test".to_owned(),
-                        store_timeout: Duration::from_secs(10),
                     },
                 ),
                 "http://127.0.0.1:1".to_owned(),
@@ -1214,7 +1221,7 @@ mod tests {
             )
             .unwrap()
         };
-        assert!(relays().client.public_key().await.is_ok());
+        assert!(relays().client.fingerprint().await.is_ok());
 
         store.set_available(false);
         let relays = relays();

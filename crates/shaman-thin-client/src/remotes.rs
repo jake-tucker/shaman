@@ -901,7 +901,7 @@ impl shaman_pairing::RedeemerHooks for Endings {
     fn offer(
         &self,
         _redeemer: &Redeemer,
-        _server_key: &[u8],
+        _server_pin: shaman_identity::Fingerprint,
         _ways: &[shaman_protocol::Way],
     ) -> Result<shaman_pairing::StoredMadeOffer, shaman_pairing::PairingFailure> {
         // As a redeemer with no hooks attached answers.
@@ -922,13 +922,13 @@ impl shaman_pairing::RedeemerHooks for Endings {
     ) {
     }
 
-    fn refused(&self, redeemer: &Redeemer, key: &[u8]) {
+    fn refused(&self, redeemer: &Redeemer, pin: shaman_identity::Fingerprint) {
         // The Pairing refused is the one held as it is refused: one made in
         // its place since is not what was refused.
         let refused = redeemer
             .records()
             .into_iter()
-            .find(|stored| stored.public_key == key && !stored.uncommitted);
+            .find(|stored| stored.server_pin == pin && !stored.uncommitted);
         if let Some(stored) = refused {
             self.listings
                 .pairing_ended(&stored.remote.fingerprint, stored.generation);
@@ -936,7 +936,7 @@ impl shaman_pairing::RedeemerHooks for Endings {
         }
     }
 
-    fn withdrawn(&self, _redeemer: &Redeemer, _key: &[u8]) {}
+    fn withdrawn(&self, _redeemer: &Redeemer, _pin: shaman_identity::Fingerprint) {}
 
     fn forgotten(&self, _redeemer: &Redeemer, _remote: &StoredRemote) {}
 

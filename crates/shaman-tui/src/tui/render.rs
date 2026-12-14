@@ -36,7 +36,6 @@ use crate::{
         ServerIdentity, SessionContentWidth, SessionSnapshot, SessionStatus, SessionTimestamp,
         SidebarRowDensity, Way,
     },
-    shown_text::short_fingerprint,
     theme::Theme,
 };
 
@@ -836,19 +835,6 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         );
         return;
     }
-    if let Some((machine, typed, error)) = overlay.code_entry() {
-        let lines = code_entry_lines(machine, typed, error, area, theme);
-        render_overlay_box(
-            frame,
-            state,
-            SelectionSurface::Connect,
-            area,
-            lines,
-            " Connect ",
-            theme,
-        );
-        return;
-    }
     if let Some(preview) = overlay.confirmation() {
         let content_width = area.width.saturating_sub(2);
         let room = usize::from(area.height.saturating_sub(2)).saturating_sub(1);
@@ -1585,77 +1571,6 @@ fn invite_entry_lines(
     lines.extend(below);
     let wsl_row = wsl_row_in_below.map(|offset| below_start + offset);
     (lines, wsl_row)
-}
-
-/// The code being typed for a machine chosen, in the box at `area`. The field,
-/// why the last try failed and the keys come first, since a reader cannot do
-/// without them, and what names the machine has what Rows are left: its whole
-/// fingerprint comes at the preview in any case.
-fn code_entry_lines(
-    machine: &FoundMachine,
-    typed: String,
-    error: Option<&str>,
-    area: Rect,
-    theme: &Theme,
-) -> Vec<Line<'static>> {
-    let width = area.width.saturating_sub(2);
-    let mut room = usize::from(area.height.saturating_sub(2));
-    let field = Line::styled(
-        if typed.is_empty() {
-            "▏".to_owned()
-        } else {
-            typed
-        },
-        theme.text.primary,
-    );
-    let keys = wrapped_lines(
-        "Enter ask for its invite · Esc back",
-        width,
-        theme.text.subdued,
-    );
-    room = room.saturating_sub(1 + keys.len());
-    let mut said = error.map_or_else(Vec::new, |error| {
-        wrapped_lines(error, width, theme.feedback.error)
-    });
-    said.truncate(room);
-    room -= said.len();
-    let mut whole = |lines: Vec<Line<'static>>| {
-        if lines.len() <= room {
-            room -= lines.len();
-            lines
-        } else {
-            Vec::new()
-        }
-    };
-    let asked = whole(wrapped_lines(
-        "Type the code /serve shows on that machine. It gets one try",
-        width,
-        theme.text.primary,
-    ));
-    let heading = whole(wrapped_lines(
-        &format!("Pair with {}", machine.shown_name()),
-        width,
-        theme.text.primary.add_modifier(Modifier::BOLD),
-    ));
-    let mut fingerprint = whole(wrapped_lines(
-        &format!("Fingerprint {}", machine.fingerprint),
-        width,
-        theme.text.subdued,
-    ));
-    if fingerprint.is_empty() {
-        fingerprint = whole(wrapped_lines(
-            &format!("Fingerprint {}…", short_fingerprint(&machine.fingerprint)),
-            width,
-            theme.text.subdued,
-        ));
-    }
-    let mut lines = heading;
-    lines.extend(fingerprint);
-    lines.extend(asked);
-    lines.push(field);
-    lines.extend(said);
-    lines.extend(keys);
-    lines
 }
 
 /// A Relay's address as a group is headed by: without the scheme a bare address
@@ -2704,13 +2619,12 @@ fn serve_picker_lines(
     if let Some(error) = overlay.error() {
         said.extend(wrapped_lines(error, content_width, theme.feedback.error));
     }
-    if let Some(last_code) = overlay.last_code_said(&state.short_code, &state.invite_standing) {
-        let style = if state.short_code.state.burned() {
-            theme.feedback.error
-        } else {
-            theme.text.subdued
-        };
-        said.extend(wrapped_lines(&last_code, content_width, style));
+    if let Some(last_invite) = overlay.last_invite_said(&state.invite_standing) {
+        said.extend(wrapped_lines(
+            &last_invite,
+            content_width,
+            theme.text.subdued,
+        ));
     }
     let too_small = if statement_fits {
         Vec::new()

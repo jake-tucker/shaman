@@ -267,7 +267,6 @@ async fn start_unstable2_relay(
     drop(probe);
     let public_address = format!("http://{addr}");
     let mut cfg = RelayConfig::new(addr, db, public_address.clone())
-        .with_unstable_2()
         .with_connection_log(std::io::sink())
         .with_admission(admission)
         .with_greeting_timeout(Duration::from_secs(5))
@@ -1288,7 +1287,6 @@ async fn simultaneous_relay_restart_recovers_all_waiting_servers_automatically()
     let provider = Arc::new(ScriptedProvider::new().standing_in_for("github"));
     let admission = Admission::by([provider.clone() as Arc<dyn AdmissionRule>]);
     let cfg = RelayConfig::new(listen_addr, dir.path().join("relay.db"), relay_addr.clone())
-        .with_unstable_2()
         .with_connection_log(std::io::sink())
         .with_admission(admission)
         .with_greeting_timeout(Duration::from_secs(5));

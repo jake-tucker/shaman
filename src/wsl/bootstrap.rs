@@ -2893,7 +2893,7 @@ mod tests {
             },
             secret_store::NoSecretStore,
             server::{ServerConfig, ServerTimings},
-            serving::{IDENTITY_STORE_TIMEOUT, IdentityKeeping, NoHardwareKeyStore, Selection},
+            serving::{IdentityKeeping, Selection, SoftwareOnlyIdentityBackend},
             wsl::{
                 host::{SpawnedWslAnchor, WslCommandOutput, WslHostError, WslHostStatus},
                 parse::{WslDistroInfo, WslDistroRunState},
@@ -3056,12 +3056,13 @@ mod tests {
         }
 
         fn tpm_less_release_keeping() -> IdentityKeeping {
+            let store: Arc<dyn crate::secret_store::SecretStore> = Arc::new(NoSecretStore);
             IdentityKeeping {
-                store: Arc::new(NoSecretStore),
-                hardware: Arc::new(NoHardwareKeyStore),
+                backend: Arc::new(SoftwareOnlyIdentityBackend::new(store.clone())),
+                store,
                 selection: Selection::ReleaseBuild,
+                strategy: None,
                 channel: "release".to_owned(),
-                store_timeout: IDENTITY_STORE_TIMEOUT,
             }
         }
 

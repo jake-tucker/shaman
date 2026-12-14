@@ -97,7 +97,6 @@ fn open_serve_with_relay_invite(application: &mut Application, interactive_enabl
             invite: IssuedInvite {
                 invite: InviteText("shaman-v2-SYNTHETICTESTINVITE".to_owned()),
                 ways: vec![Way::Relay(RELAY_A.to_owned())],
-                short_code: None,
                 serial: 1,
             },
         })
@@ -295,7 +294,6 @@ fn serve_uncertain_delivery_explains_and_offers_immediate_replacement() {
         invite: IssuedInvite {
             invite: InviteText("shaman-v2-REPLACEMENTINVITE".to_owned()),
             ways: vec![Way::Relay(RELAY_A.to_owned())],
-            short_code: None,
             serial: 2,
         },
     })
@@ -337,7 +335,6 @@ fn pair_interactive_flow_chooses_shared_relay_hides_peer_text_and_previews_witho
                 address: relay.to_owned(),
                 answer: RelayMachinesAnswer::Listed {
                     machines: vec![RelayMachine {
-                        key: "unused-key".to_owned(),
                         fingerprint: DESKTOP_PIN.to_owned(),
                         hostname: HOSTILE_PEER_NAME.to_owned(),
                         waiting: true,
@@ -505,7 +502,6 @@ fn pair_cancel_and_toggle_off_clear_display_and_emit_cancel() {
             address: RELAY_A.to_owned(),
             answer: RelayMachinesAnswer::Listed {
                 machines: vec![RelayMachine {
-                    key: "unused".to_owned(),
                     fingerprint: DESKTOP_PIN.to_owned(),
                     hostname: "workstation".to_owned(),
                     waiting: true,
@@ -652,7 +648,6 @@ fn pair_selecting_non_serving_machine_with_interactive_pairing_keeps_status_note
             address: RELAY_A.to_owned(),
             answer: RelayMachinesAnswer::Listed {
                 machines: vec![RelayMachine {
-                    key: "unused".to_owned(),
                     fingerprint: DESKTOP_PIN.to_owned(),
                     hostname: "quiet-box".to_owned(),
                     waiting: false,

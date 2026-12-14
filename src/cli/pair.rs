@@ -1108,7 +1108,6 @@ mod tests {
                             } else {
                                 vec![Way::Direct("192.168.1.20:7777".parse().unwrap())]
                             },
-                            short_code: None,
                             serial: 1,
                         },
                         grant: PeerGrantPreset::Operate.grant(),

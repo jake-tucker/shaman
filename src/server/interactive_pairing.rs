@@ -74,7 +74,7 @@ async fn open_desktop(State(state): State<AppState>, request: Request) -> Respon
         Ok(request) => request,
         Err(response) => return response,
     };
-    match state.interactive_pairing.open_desktop(request) {
+    match state.interactive_pairing.open_desktop(request).await {
         Ok(handle) => Sse::new(desktop_events(handle, state.shutdown.subscribe_to_intent()))
             .keep_alive(KeepAlive::new().interval(state.timings.sse_keepalive_interval))
             .into_response(),
@@ -123,7 +123,7 @@ async fn start_laptop(State(state): State<AppState>, request: Request) -> Respon
         Ok(request) => request,
         Err(response) => return response,
     };
-    match state.interactive_pairing.start_laptop(request) {
+    match state.interactive_pairing.start_laptop(request).await {
         Ok(handle) => Sse::new(laptop_events(handle, state.shutdown.subscribe_to_intent()))
             .keep_alive(KeepAlive::new().interval(state.timings.sse_keepalive_interval))
             .into_response(),

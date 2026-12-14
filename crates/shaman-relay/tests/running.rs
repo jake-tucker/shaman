@@ -13,14 +13,14 @@ use std::{
 
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
-use rcgen::{KeyPair, PublicKeyData};
+use rcgen::KeyPair;
+use shaman_identity::{IdentityKind, IdentitySigner, testing::fresh_signer};
 use shaman_relay::{
     Admission, AdmissionRule, Identity, RelayConfig, SCRIPTED_VERIFICATION_URI, ScriptedProvider,
     TlsFiles,
 };
 use shaman_relay_protocol::{
-    Account, Bytes, RelayMessage, SERVER_FINGERPRINT_HEADER, SPOKEN, ServerMessage, fingerprint,
-    proof_message,
+    Account, Bytes, RelayMessage, SERVER_FINGERPRINT_HEADER, SPOKEN, ServerMessage, sign_proof,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader},
@@ -158,16 +158,16 @@ impl Minted {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(self.authority.clone()).unwrap();
         let config = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
         TlsConnector::from(Arc::new(config))
     }
 
-    /// A TLS client that trusts this authority alone.
+    /// A TLS client that trusts this authority alone, speaking PQ-only relay HTTPS.
     fn trusted_by(&self) -> TlsConnector {
-        self.trusted_by_with(Arc::new(shaman_tls::testing::ring_provider()))
+        self.trusted_by_with(shaman_tls::pq_relay_https_provider())
     }
 }
 
@@ -187,16 +187,20 @@ struct Client<S> {
     socket: WebSocketStream<S>,
 }
 
+fn pq_key() -> IdentitySigner {
+    fresh_signer(IdentityKind::SoftwareMlDsa87)
+}
+
 /// The request that opens a WebSocket to the Relay at `url`, naming the
 /// fingerprint of `key` as a Server does.
 fn naming(
     url: String,
-    key: &KeyPair,
+    key: &IdentitySigner,
 ) -> tokio_tungstenite::tungstenite::handshake::client::Request {
     let mut request = url.into_client_request().unwrap();
     request.headers_mut().insert(
         SERVER_FINGERPRINT_HEADER,
-        fingerprint(&key.subject_public_key_info()).parse().unwrap(),
+        key.fingerprint().to_hex().parse().unwrap(),
     );
     request
 }
@@ -207,7 +211,7 @@ fn naming(
 async fn connect_over_https(
     address: SocketAddr,
     trusting: &TlsConnector,
-    key: &KeyPair,
+    key: &IdentitySigner,
 ) -> Result<Client<TlsStream<TcpStream>>, String> {
     let stream = TcpStream::connect(address)
         .await
@@ -259,25 +263,32 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
 
     /// Says hello as `key`, hearing the Relay's challenge, which names the
     /// address it is known by.
-    async fn challenged(&mut self, key: &KeyPair) -> (Bytes, String) {
+    async fn challenged(
+        &mut self,
+        key: &IdentitySigner,
+    ) -> (shaman_relay_protocol::Version, Bytes, String) {
         self.say(&ServerMessage::Hello {
             versions: SPOKEN.to_vec(),
-            key: Bytes(key.subject_public_key_info()),
+            identity: Bytes(key.identity().as_bytes().to_vec()),
         })
         .await;
         match self.hear().await {
-            RelayMessage::Challenge { nonce, relay, .. } => (nonce, relay),
+            RelayMessage::Challenge {
+                version,
+                nonce,
+                relay,
+            } => (version, nonce, relay),
             other => panic!("the Relay challenges a Server that says hello, not {other:?}"),
         }
     }
 
     /// Proves `key` to the Relay known as `known_as`: what it says then.
-    async fn prove(&mut self, key: &KeyPair, known_as: &str) -> RelayMessage {
-        let (nonce, relay) = self.challenged(key).await;
+    async fn prove(&mut self, key: &IdentitySigner, known_as: &str) -> RelayMessage {
+        let (version, nonce, relay) = self.challenged(key).await;
         assert_eq!(relay, known_as);
-        let message = proof_message(known_as, &nonce.0, &key.subject_public_key_info());
+        let signature = sign_proof(key, version, known_as, &nonce.0).unwrap();
         self.say(&ServerMessage::Proof {
-            signature: Bytes(rcgen::SigningKey::sign(key, &message).unwrap()),
+            signature: Bytes(signature),
         })
         .await;
         self.hear().await
@@ -533,7 +544,7 @@ async fn the_relay_runs_on_its_configuration_its_flags_overriding_it_and_its_com
         database.exists(),
         "the Relay keeps its records where its file says"
     );
-    let key = KeyPair::generate().unwrap();
+    let key = pq_key();
     let (mut client, _) =
         tokio_tungstenite::connect_async(naming(format!("ws://{address}/connect"), &key))
             .await
@@ -542,7 +553,7 @@ async fn the_relay_runs_on_its_configuration_its_flags_overriding_it_and_its_com
         .send(Message::Text(
             serde_json::to_string(&ServerMessage::Hello {
                 versions: SPOKEN.to_vec(),
-                key: Bytes(key.subject_public_key_info()),
+                identity: Bytes(key.identity().as_bytes().to_vec()),
             })
             .unwrap()
             .into(),
@@ -616,17 +627,17 @@ async fn the_relay_binary_serves_https_from_its_certificate_files() {
     assert!(files.certificate_chain().starts_with(directory.path()));
     let (mut relay, address) = ready(binary(&[os("run"), os("--config"), path.as_os_str()])).await;
 
-    let key = KeyPair::generate().unwrap();
+    let key = pq_key();
     let mut client = connect_over_https(address, &minted.trusted_by(), &key)
         .await
         .expect("reach the Relay over HTTPS, trusting the authority that issued its certificate");
-    let (_, relay_named) = client.challenged(&key).await;
+    let (_, _, relay_named) = client.challenged(&key).await;
     assert_eq!(relay_named, PUBLIC_ADDRESS);
     assert!(
         connect_over_https(
             address,
             &Minted::new("Another authority").trusted_by(),
-            &KeyPair::generate().unwrap()
+            &pq_key()
         )
         .await
         .is_err(),
@@ -834,7 +845,7 @@ async fn connections_that_never_handshake_are_taken_a_few_at_a_time_and_a_server
         silent.push(TcpStream::connect(address).await.unwrap());
     }
     let trusted = minted.trusted_by();
-    let key = Arc::new(KeyPair::generate().unwrap());
+    let key = Arc::new(pq_key());
     let connecting = key.clone();
     let server =
         tokio::spawn(async move { connect_over_https(address, &trusted, &connecting).await });
@@ -869,7 +880,7 @@ async fn connections_that_never_handshake_are_taken_a_few_at_a_time_and_a_server
         .expect("the Server is served once the connections ahead of it give way")
         .unwrap()
         .expect("reach the Relay over HTTPS");
-    let (_, relay_named) = server.challenged(&key).await;
+    let (_, _, relay_named) = server.challenged(&key).await;
     assert_eq!(relay_named, PUBLIC_ADDRESS);
     relay.shutdown().await.unwrap();
 }
@@ -896,7 +907,7 @@ async fn a_relay_serving_https_holding_as_many_connections_as_it_may_lets_more_g
     .expect("start the Relay serving HTTPS");
     let address = relay.address();
     let trusted = minted.trusted_by();
-    let key = KeyPair::generate().unwrap();
+    let key = pq_key();
 
     let mut held = connect_over_https(address, &trusted, &key)
         .await
@@ -1037,7 +1048,7 @@ async fn a_server_logs_in_over_the_relays_own_https_and_a_renewed_certificate_is
     .expect("start the Relay serving HTTPS");
     let address = relay.address();
 
-    let key = KeyPair::generate().unwrap();
+    let key = pq_key();
     let mut before = connect_over_https(address, &first.trusted_by(), &key)
         .await
         .expect("reach the Relay over HTTPS");
@@ -1143,10 +1154,10 @@ async fn an_https_relay_negotiates_x25519_mlkem768_and_refuses_aes128_gcm() {
 
     let server_name = rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap();
 
-    // A Shaman TLS client negotiates X25519MLKEM768 and a 256-bit cipher suite.
+    // A Shaman PQ relay TLS client negotiates X25519MLKEM768 and a 256-bit cipher suite.
     let tcp = tokio::net::TcpStream::connect(address).await.unwrap();
     let tls = cert
-        .trusted_by_with(shaman_tls::https_provider())
+        .trusted_by_with(shaman_tls::pq_relay_https_provider())
         .connect(server_name.clone(), tcp)
         .await
         .expect("connect to the HTTPS Relay with shaman-tls");

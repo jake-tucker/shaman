@@ -15,7 +15,7 @@ mod peers;
 mod update;
 mod wsl;
 
-use std::io::{IsTerminal as _, Write};
+use std::io::Write;
 
 mod identity;
 pub(crate) use identity::said_identity_refusal;
@@ -28,7 +28,6 @@ pub use identity::{
 use anyhow::Result;
 use clap::{Args, Subcommand, ValueEnum};
 use serde::Serialize;
-use shaman_tui::InviteQrCode;
 
 use crate::{
     managed_client::{ManagedClient, ManagedClientConfig},
@@ -179,15 +178,10 @@ pub struct InviteArguments {
     wsl: bool,
     #[command(flatten)]
     grant: InviteGrantArguments,
-    /// Prints the Invite, its ways, its short code and what it grants as JSON on
-    /// standard output.
+    /// Prints the Invite, its ways and what it grants as JSON on standard
+    /// output.
     #[arg(long)]
     json: bool,
-    /// Draws the Invite as a QR code on standard error too, once, for a phone
-    /// to scan: where standard error is a terminal large enough to show it
-    /// whole, and otherwise says why not. Standard output stays as it is.
-    #[arg(long)]
-    qr: bool,
     /// Requests an exact strategy (`hardware`, `hybrid` or `software`) when
     /// creating this server's identity for the first time.
     #[arg(long, value_enum)]
@@ -292,16 +286,9 @@ async fn invite(config: ManagedClientConfig, arguments: InviteArguments) -> u8 {
         return FAILED;
     };
     match client.offer_invite(request).await {
-        Ok(InviteOfferAnswer::Issued(offered)) => print_invite(
-            &offered,
-            Printing {
-                json: arguments.json,
-                qr: arguments.qr,
-            },
-            StandardError::now(),
-            &mut out,
-            &mut err,
-        ),
+        Ok(InviteOfferAnswer::Issued(offered)) => {
+            print_invite(&offered, arguments.json, &mut out, &mut err)
+        }
         Ok(refused) => invite_refused(&refused, &mut err),
         Err(error) => failed(&error, &mut err),
     }
@@ -864,24 +851,11 @@ async fn remove(client: &ManagedClient, address: &str, err: &mut dyn Write) -> R
     }
 }
 
-/// An Invite as `shaman serve invite --json` says it: the command line's own
-/// shape, as [`ListedRelay`] is.
+/// An Invite as `shaman serve invite --json` prints it: full `shaman-v2-`
+/// invite, offered ways, capabilities and posture ceiling, with no `short_code`
+/// field and no CLI `--qr` output (ADR-0118).
 #[derive(Debug, Serialize)]
 struct PrintedInvite<'a> {
-    invite: &'a str,
-    ways: Vec<PrintedWay>,
-    short_code: Option<String>,
-    capabilities: Vec<&'static str>,
-    posture_ceiling: &'static str,
-}
-
-/// An Invite as post-cutover `shaman serve invite --json` prints it: full
-/// `shaman-v2-` invite, offered ways, capabilities and posture ceiling, with no
-/// `short_code` field and no CLI `--qr` output (ADR-0118, staged for cutover
-/// #1146).
-#[allow(dead_code)]
-#[derive(Debug, Serialize)]
-struct PrintedInviteV2<'a> {
     invite: &'a str,
     ways: Vec<PrintedWay>,
     capabilities: Vec<&'static str>,
@@ -915,159 +889,13 @@ fn printed_way(way: &Way) -> PrintedWay {
     }
 }
 
-/// What `shaman serve invite` was asked to print the Invite as.
-#[derive(Clone, Copy, Debug, Default)]
-struct Printing {
-    /// As JSON, with its ways and short code, on standard output.
-    json: bool,
-    /// As a QR code too, on standard error.
-    qr: bool,
-}
-
-/// What standard error is, which decides what may be shown there.
-#[derive(Clone, Copy, Debug, Default)]
-struct StandardError {
-    /// Whether it is a terminal, rather than something that may be kept.
-    terminal: bool,
-    /// Whether that terminal draws colour, which a QR code needs.
-    colour: bool,
-    /// The terminal's columns and rows, where they can be told.
-    size: Option<(u16, u16)>,
-}
-
-impl StandardError {
-    fn now() -> Self {
-        let terminal = std::io::stderr().is_terminal();
-        Self {
-            terminal,
-            colour: terminal && draws_colour(),
-            size: terminal
-                .then(crossterm::terminal::size)
-                .and_then(Result::ok)
-                .and_then(told_size),
-        }
-    }
-}
-
-/// A terminal's size where it tells one: a pseudo-terminal nobody sized says it
-/// is 0 by 0, which says nothing of how much it shows.
-fn told_size((columns, rows): (u16, u16)) -> Option<(u16, u16)> {
-    (columns > 0 && rows > 0).then_some((columns, rows))
-}
-
-/// Whether the console draws the escapes a QR code is coloured by. Windows draws
-/// them once asked to, which this asks; everywhere else a terminal does.
-fn draws_colour() -> bool {
-    #[cfg(windows)]
-    {
-        crossterm::ansi_support::supports_ansi()
-    }
-    #[cfg(not(windows))]
-    {
-        true
-    }
-}
-
-/// Prints what the Server issued. The Invite alone goes to standard output, and
-/// its short code goes to standard error only where that is a terminal: it is as
-/// secret as the Invite, and what a provisioning script keeps is its standard
-/// error. `--json` carries both on standard output for whoever wants them. Its QR
-/// code holds the Invite as well, so it is drawn on the same terms, last of all.
-fn print_invite(
-    offered: &OfferedInvite,
-    printing: Printing,
-    standard_error: StandardError,
-    out: &mut dyn Write,
-    err: &mut dyn Write,
-) -> u8 {
-    let Printing { json, qr } = printing;
-    let terminal = standard_error.terminal;
-    if let Some(serving) = offered.serving {
-        say(err, serving_change_said(serving));
-    }
-    for way in &offered.left_out {
-        say(err, &way_left_out_said(way));
-    }
-    for relay in &offered.not_answering {
-        say(
-            err,
-            &format!(
-                "The relay at {} is offered but not answering now: {}",
-                relay.address,
-                relay_said::relay_standing(relay)
-            ),
-        );
-    }
-    let issued = &offered.issued;
-    for way in &issued.ways {
-        say(err, &format!("It offers {way}"));
-    }
-    say(
-        err,
-        &format!("Access for whoever redeems it: {}", offered.grant.summary()),
-    );
-    say(
-        err,
-        &format!(
-            "It can be redeemed once, within {} minutes, and replaces any invite issued before it",
-            offered.expires_in_seconds / 60
-        ),
-    );
-    let short_code = issued.short_code.as_ref().map(|code| code.code.grouped());
-    let mut printed = if json {
-        let printed = PrintedInvite {
-            invite: &issued.invite,
-            ways: issued.ways.iter().map(printed_way).collect(),
-            short_code: short_code.clone(),
-            capabilities: peers::capability_names(&offered.grant),
-            posture_ceiling: offered.grant.posture_ceiling().wire_name(),
-        };
-        serde_json::to_string(&printed).expect("what is printed always serializes")
-    } else {
-        issued.invite.0.clone()
-    };
-    printed.push('\n');
-    if let Err(error) = out.write_all(printed.as_bytes()).and_then(|()| out.flush()) {
-        // It is never said anywhere else, so it goes unread, and the next one
-        // issued replaces it.
-        say(
-            err,
-            &format!("Error: could not print the invite on standard output: {error}"),
-        );
-        return FAILED;
-    }
-    if !json && let Some(code) = short_code {
-        if terminal {
-            say(
-                err,
-                &format!(
-                    "Its short code is {code}: type it in /pair on the other machine. It gets \
-                     one try"
-                ),
-            );
-        } else {
-            say(
-                err,
-                "It has a short code too, left out as standard error is not a terminal and may \
-                 be kept in a log; --json carries it on standard output",
-            );
-        }
-    }
-    if qr {
-        draw_qr_code(&issued.invite.0, standard_error, err);
-    }
-    SUCCESS
-}
-
-/// Prints a post-cutover version 2 Invite for scriptable `shaman serve invite`
-/// (ADR-0118, staged for cutover #1146).
+/// Prints a version 2 Invite for scriptable `shaman serve invite` (ADR-0118).
 ///
 /// Prints only the bare full Invite (or JSON without `short_code`) to standard
 /// output and non-secret metadata to standard error, with no CLI `--qr` output
 /// and no short code. Full Invites remain available independently of
 /// interactive pairing.
-#[allow(dead_code)]
-fn print_invite_v2(
+fn print_invite(
     offered: &OfferedInvite,
     json: bool,
     out: &mut dyn Write,
@@ -1105,7 +933,7 @@ fn print_invite_v2(
         ),
     );
     let mut printed = if json {
-        let printed = PrintedInviteV2 {
+        let printed = PrintedInvite {
             invite: &issued.invite,
             ways: issued.ways.iter().map(printed_way).collect(),
             capabilities: peers::capability_names(&offered.grant),
@@ -1124,54 +952,6 @@ fn print_invite_v2(
         return FAILED;
     }
     SUCCESS
-}
-
-/// Draws `invite` as a QR code on standard error, once, where that is a terminal
-/// with the colour and the room to show it whole, and otherwise says why not. The
-/// Invite stands either way, printed on standard output.
-fn draw_qr_code(invite: &str, standard_error: StandardError, err: &mut dyn Write) {
-    if !standard_error.terminal {
-        say(
-            err,
-            "Its QR code is left out, as standard error is not a terminal and may be kept in a \
-             log",
-        );
-        return;
-    }
-    if !standard_error.colour {
-        say(
-            err,
-            "Its QR code is left out, as this terminal does not draw the colours it needs",
-        );
-        return;
-    }
-    let code = match InviteQrCode::of(invite) {
-        Ok(code) => code,
-        Err(why) => {
-            say(err, &format!("Its QR code is left out, as {why}"));
-            return;
-        }
-    };
-    // The line the shell prompts on next takes a row beneath the code.
-    let (columns, rows) = (code.columns(), code.rows() + 1);
-    if let Some((width, height)) = standard_error.size
-        && (usize::from(width) < columns || usize::from(height) < rows)
-    {
-        say(
-            err,
-            &format!(
-                "Its QR code is left out, as this terminal is too small for it: it needs {columns} \
-                 columns by {rows} rows, and this one is {width} by {height}. Enlarge it and run \
-                 this again for a new invite to scan"
-            ),
-        );
-        return;
-    }
-    say(err, "Scan its QR code with Shaman on your phone:");
-    let mut drawn = code.ansi_lines().join("\n");
-    drawn.push('\n');
-    // Nobody reading standard error is no failure, as nothing said there is.
-    let _ = err.write_all(drawn.as_bytes()).and_then(|()| err.flush());
 }
 
 #[cfg(test)]
@@ -1183,10 +963,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::{
-        cli::qr_code::LONG_INVITE,
-        protocol::{IssuedInvite, IssuedShortCode, RelayAccount, RelayUnreachable, ShortCode},
-    };
+    use crate::protocol::{IssuedInvite, RelayAccount, RelayUnreachable};
 
     fn relay(address: &str) -> Relay {
         Relay {
@@ -1308,13 +1085,15 @@ mod tests {
         assert_eq!(login_status(&done), SUCCESS);
     }
 
-    fn offered(short_code: Option<ShortCode>) -> OfferedInvite {
+    fn offered() -> OfferedInvite {
         OfferedInvite {
             issued: IssuedInvite {
-                invite: "shaman-v1-secret".into(),
+                invite: qr_code::SYNTHETIC_V2_LAN_RELAY.into(),
                 serial: 1,
-                ways: vec![Way::Relay("https://a.example".to_owned())],
-                short_code: short_code.map(|code| IssuedShortCode { code, serial: 1 }),
+                ways: vec![
+                    Way::Direct("192.168.1.20:7777".parse().unwrap()),
+                    Way::Relay("https://relay.example.com".to_owned()),
+                ],
             },
             grant: crate::protocol::PeerGrantPreset::Operate.grant(),
             serving: Some(ServingChange::TurnedOn),
@@ -1322,87 +1101,6 @@ mod tests {
             not_answering: Vec::new(),
             expires_in_seconds: 600,
         }
-    }
-
-    fn a_short_code() -> ShortCode {
-        ShortCode::parse("K7QF2MXP").expect("a code from the alphabet")
-    }
-
-    #[test]
-    fn a_short_code_is_shown_to_a_terminal_and_kept_from_anything_else() {
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let status = print_invite(
-            &offered(Some(a_short_code())),
-            Printing {
-                json: false,
-                qr: false,
-            },
-            StandardError {
-                terminal: true,
-                ..StandardError::default()
-            },
-            &mut out,
-            &mut err,
-        );
-        assert_eq!(status, SUCCESS);
-        assert_eq!(said(&out), "shaman-v1-secret\n", "the invite alone");
-        assert!(said(&err).contains("K7QF-2MXP"), "{}", said(&err));
-        assert!(!said(&err).contains("shaman-v1-secret"));
-
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        print_invite(
-            &offered(Some(a_short_code())),
-            Printing {
-                json: false,
-                qr: false,
-            },
-            StandardError {
-                terminal: false,
-                ..StandardError::default()
-            },
-            &mut out,
-            &mut err,
-        );
-        assert_eq!(said(&out), "shaman-v1-secret\n");
-        assert!(!said(&err).contains("K7QF-2MXP"), "{}", said(&err));
-        assert!(said(&err).contains("--json"), "{}", said(&err));
-    }
-
-    #[test]
-    fn json_carries_the_invite_and_its_short_code_on_standard_output() {
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        print_invite(
-            &offered(Some(a_short_code())),
-            Printing {
-                json: true,
-                qr: false,
-            },
-            StandardError {
-                terminal: true,
-                ..StandardError::default()
-            },
-            &mut out,
-            &mut err,
-        );
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&out).unwrap(),
-            json!({
-                "invite": "shaman-v1-secret",
-                "ways": [{ "kind": "relay", "address": "https://a.example" }],
-                "short_code": "K7QF-2MXP",
-                "capabilities": [
-                    "sessions:read",
-                    "sessions:operate",
-                    "filesystem:read",
-                    "usage:read",
-                    "forge:read",
-                    "forge:write",
-                ],
-                "posture_ceiling": "routine",
-            })
-        );
-        assert!(said(&out).ends_with('\n'));
-        assert!(!said(&err).contains("K7QF-2MXP"));
     }
 
     /// A writer whose reader has gone, as a closed pipe's.
@@ -1419,220 +1117,19 @@ mod tests {
     }
 
     #[test]
-    fn an_invite_nobody_could_read_is_a_failure_and_goes_nowhere_else() {
-        let mut err = Vec::new();
-        let status = print_invite(
-            &offered(Some(a_short_code())),
-            Printing {
-                json: false,
-                qr: false,
-            },
-            StandardError {
-                terminal: false,
-                ..StandardError::default()
-            },
-            &mut Closed,
-            &mut err,
-        );
-        assert_eq!(status, FAILED);
-        assert!(said(&err).contains("could not print the invite"));
-        assert!(!said(&err).contains("shaman-v1-secret"));
-    }
-
-    fn offered_long() -> OfferedInvite {
-        let mut offered = offered(Some(a_short_code()));
-        offered.issued.invite = LONG_INVITE.into();
-        offered
-    }
-
-    fn a_terminal(size: Option<(u16, u16)>) -> StandardError {
-        StandardError {
-            terminal: true,
-            colour: true,
-            size,
-        }
-    }
-
-    const QR: Printing = Printing {
-        json: false,
-        qr: true,
-    };
-
-    /// The lines of a code drawn on standard error, its colours taken off.
-    fn drawn_code(err: &str) -> Vec<String> {
-        err.lines()
-            .filter(|line| line.starts_with("\x1b[38;5;16;48;5;231m"))
-            .map(|line| {
-                line.trim_start_matches("\x1b[38;5;16;48;5;231m")
-                    .trim_end_matches("\x1b[0m")
-                    .to_owned()
-            })
-            .collect()
-    }
-
-    #[test]
-    fn a_qr_code_is_drawn_once_on_standard_error_and_reads_back_to_the_invite() {
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let status = print_invite(
-            &offered_long(),
-            QR,
-            a_terminal(Some((200, 80))),
-            &mut out,
-            &mut err,
-        );
-        assert_eq!(status, SUCCESS);
-        assert_eq!(said(&out), format!("{LONG_INVITE}\n"), "the invite alone");
-        let err = said(&err);
-        let code = drawn_code(&err);
-        let expected = InviteQrCode::of(LONG_INVITE).unwrap();
-        assert_eq!(code, expected.lines(), "drawn once, whole: {err}");
-        assert_eq!(qr_code::read_back(&code).as_deref(), Some(LONG_INVITE));
-        assert!(err.contains("Scan its QR code"), "{err}");
-        assert!(err.ends_with("\x1b[0m\n"), "the code is last: {err:?}");
-        assert!(!err.contains(LONG_INVITE), "never as text: {err}");
-    }
-
-    #[test]
-    fn a_qr_code_is_drawn_beside_json_and_leaves_standard_output_as_it_was() {
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        print_invite(
-            &offered_long(),
-            Printing {
-                json: true,
-                qr: true,
-            },
-            a_terminal(None),
-            &mut out,
-            &mut err,
-        );
-        let printed = serde_json::from_slice::<serde_json::Value>(&out).unwrap();
-        assert_eq!(printed["invite"], LONG_INVITE);
-        assert!(!said(&out).contains('\x1b'), "{}", said(&out));
-        assert!(
-            !drawn_code(&said(&err)).is_empty(),
-            "drawn where its size is unknown"
-        );
-    }
-
-    #[test]
-    fn a_terminal_too_small_for_the_qr_code_says_what_size_it_needs() {
-        let code = InviteQrCode::of(LONG_INVITE).unwrap();
-        let (columns, rows) = (code.columns(), code.rows() + 1);
-        for size in [(columns - 1, rows), (columns, rows - 1)] {
-            let (mut out, mut err) = (Vec::new(), Vec::new());
-            let size = (size.0 as u16, size.1 as u16);
-            let status = print_invite(
-                &offered_long(),
-                QR,
-                a_terminal(Some(size)),
-                &mut out,
-                &mut err,
-            );
-            assert_eq!(status, SUCCESS, "the invite stands, printed");
-            assert_eq!(said(&out), format!("{LONG_INVITE}\n"));
-            let err = said(&err);
-            assert!(drawn_code(&err).is_empty(), "{err}");
-            assert!(
-                err.contains(&format!("it needs {columns} columns by {rows} rows")),
-                "{err}"
-            );
-            assert!(
-                err.contains(&format!("this one is {} by {}", size.0, size.1)),
-                "{err}"
-            );
-        }
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let size = (columns as u16, rows as u16);
-        print_invite(
-            &offered_long(),
-            QR,
-            a_terminal(Some(size)),
-            &mut out,
-            &mut err,
-        );
-        assert!(!drawn_code(&said(&err)).is_empty(), "just big enough");
-    }
-
-    #[test]
-    fn a_qr_code_is_kept_from_anything_but_a_terminal_that_draws_it() {
-        for (standard_error, why) in [
-            (StandardError::default(), "not a terminal"),
-            (
-                StandardError {
-                    colour: false,
-                    ..a_terminal(None)
-                },
-                "does not draw the colours",
-            ),
-        ] {
-            let (mut out, mut err) = (Vec::new(), Vec::new());
-            print_invite(&offered_long(), QR, standard_error, &mut out, &mut err);
-            assert_eq!(said(&out), format!("{LONG_INVITE}\n"));
-            let err = said(&err);
-            assert!(!err.contains('\x1b'), "{err}");
-            assert!(err.contains(why), "{err}");
-        }
-    }
-
-    /// A pseudo-terminal nobody sized says it is 0 by 0, which is no size to
-    /// refuse by: the code is drawn, as it is where no size can be told.
-    #[test]
-    fn a_terminal_that_tells_no_size_is_drawn_on_all_the_same() {
-        assert_eq!(told_size((0, 0)), None);
-        assert_eq!(told_size((80, 0)), None);
-        assert_eq!(told_size((0, 24)), None);
-        assert_eq!(told_size((80, 24)), Some((80, 24)));
-    }
-
-    #[test]
-    fn an_invite_no_code_could_hold_is_noted_and_the_invite_still_stands() {
-        let mut offered = offered_long();
-        offered.issued.invite = "x".repeat(4000).into();
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let status = print_invite(&offered, QR, a_terminal(None), &mut out, &mut err);
-        assert_eq!(status, SUCCESS);
-        let err = said(&err);
-        assert!(
-            err.contains("Its QR code is left out, as the invite cannot be drawn"),
-            "{err}"
-        );
-        assert!(!err.contains("Error"), "{err}");
-    }
-
-    #[test]
-    fn no_qr_code_is_drawn_unless_asked_for() {
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        print_invite(
-            &offered_long(),
-            Printing::default(),
-            a_terminal(Some((200, 80))),
-            &mut out,
-            &mut err,
-        );
-        assert!(!said(&err).contains("QR"), "{}", said(&err));
-        assert!(!said(&err).contains('\x1b'));
-    }
-
-    #[test]
     fn v2_scriptable_invite_prints_bare_string_or_json_without_short_code_or_qr() {
-        let mut offered_v2 = offered(Some(a_short_code()));
-        offered_v2.issued.invite = qr_code::SYNTHETIC_V2_LAN_RELAY.into();
-        offered_v2.issued.ways = vec![
-            Way::Direct("192.168.1.20:7777".parse().unwrap()),
-            Way::Relay("https://relay.example.com".to_owned()),
-        ];
+        let offered_v2 = offered();
 
         // Plain scriptable output: exact full invite on stdout, no secrets /
         // no short code / no QR ANSI escapes on stderr.
         let (mut out, mut err) = (Vec::new(), Vec::new());
         assert_eq!(
-            print_invite_v2(&offered_v2, false, &mut out, &mut err),
+            print_invite(&offered_v2, false, &mut out, &mut err),
             SUCCESS
         );
         assert_eq!(said(&out), format!("{}\n", qr_code::SYNTHETIC_V2_LAN_RELAY));
         let stderr_text = said(&err);
         assert!(!stderr_text.contains(qr_code::SYNTHETIC_V2_LAN_RELAY));
-        assert!(!stderr_text.contains("K7QF-2MXP"));
         assert!(!stderr_text.contains("short code"));
         assert!(!stderr_text.contains("QR"));
         assert!(!stderr_text.contains('\x1b'));
@@ -1640,10 +1137,7 @@ mod tests {
         // JSON output: carries invite, ways, capabilities, posture_ceiling,
         // and explicitly omits `short_code`.
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        assert_eq!(
-            print_invite_v2(&offered_v2, true, &mut out, &mut err),
-            SUCCESS
-        );
+        assert_eq!(print_invite(&offered_v2, true, &mut out, &mut err), SUCCESS);
         let parsed = serde_json::from_slice::<serde_json::Value>(&out).unwrap();
         assert!(
             !parsed.as_object().unwrap().contains_key("short_code"),
@@ -1675,7 +1169,7 @@ mod tests {
         // Broken stdout fails cleanly without leaking the v2 invite to stderr.
         let mut err = Vec::new();
         assert_eq!(
-            print_invite_v2(&offered_v2, false, &mut Closed, &mut err),
+            print_invite(&offered_v2, false, &mut Closed, &mut err),
             FAILED
         );
         assert!(said(&err).contains("could not print the invite"));
@@ -1715,7 +1209,6 @@ mod tests {
             wsl: false,
             grant: InviteGrantArguments::default(),
             json: false,
-            qr: false,
             identity: None,
         };
         assert!(arguments.request().unwrap_err().contains("no way to offer"));
@@ -1730,7 +1223,6 @@ mod tests {
             wsl: true,
             grant: InviteGrantArguments::default(),
             json: false,
-            qr: false,
             identity: None,
         };
         let req = wsl_only.request().expect("--wsl alone is valid");
@@ -1745,7 +1237,6 @@ mod tests {
             wsl: false,
             grant: InviteGrantArguments::default(),
             json: false,
-            qr: false,
             identity: None,
         };
         let default_req = default.request().unwrap();

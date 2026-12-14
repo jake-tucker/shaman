@@ -21,16 +21,17 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::{SinkExt, StreamExt};
-use rcgen::{KeyPair, PublicKeyData, SigningKey};
+use rcgen::KeyPair;
 use rustls::pki_types::pem::PemObject as _;
 use serde_json::{Value, json};
+use shaman_identity::{IdentityKind, IdentitySigner, testing::fresh_signer};
 use shaman_relay::{
     Admission, AdmissionRule, GitHub, GitHubApp, GitHubAppKey, Identity, IdentityProvider,
     LoginRefusal, LookUpFailed, RelayConfig, RunningRelay, Undecided,
 };
 use shaman_relay_protocol::{
     Account, Bytes, Refusal, RelayMessage, SERVER_FINGERPRINT_HEADER, SPOKEN, ServerMessage,
-    fingerprint, proof_message,
+    sign_proof,
 };
 use tokio::{net::TcpStream, time::timeout};
 use tokio_tungstenite::{
@@ -1372,7 +1373,7 @@ struct Server {
 impl Server {
     /// Connects to `relay` and proves `key` there: the connection, and the
     /// Account the Relay says its Login stands under, where it stands.
-    async fn proven(relay: &RunningRelay, key: &KeyPair) -> (Self, Option<Account>) {
+    async fn proven(relay: &RunningRelay, key: &IdentitySigner) -> (Self, Option<Account>) {
         let (server, answer) = Self::proving(relay, key).await;
         let RelayMessage::Proven { login } = answer else {
             panic!("the Relay takes the proof, not {answer:?}");
@@ -1382,33 +1383,32 @@ impl Server {
 
     /// Proves `key` to `relay` on a connection of its own: the connection,
     /// and what the Relay answers the proof with.
-    async fn proving(relay: &RunningRelay, key: &KeyPair) -> (Self, RelayMessage) {
+    async fn proving(relay: &RunningRelay, key: &IdentitySigner) -> (Self, RelayMessage) {
         let mut request = format!("ws://{}/connect", relay.address())
             .into_client_request()
             .unwrap();
         request.headers_mut().insert(
             SERVER_FINGERPRINT_HEADER,
-            fingerprint(&key.subject_public_key_info()).parse().unwrap(),
+            key.fingerprint().to_hex().parse().unwrap(),
         );
         let (socket, _) = timeout(DEADLINE, tokio_tungstenite::connect_async(request))
             .await
             .expect("the Relay answers in time")
             .expect("open a WebSocket to the Relay");
         let mut server = Self { socket };
-        let public_key = key.subject_public_key_info();
         server
             .say(&ServerMessage::Hello {
                 versions: SPOKEN.to_vec(),
-                key: Bytes(public_key.clone()),
+                identity: Bytes(key.identity().as_bytes().to_vec()),
             })
             .await;
-        let RelayMessage::Challenge { nonce, .. } = server.hear().await else {
+        let RelayMessage::Challenge { version, nonce, .. } = server.hear().await else {
             panic!("the Relay challenges a Server that says hello");
         };
-        let proof = proof_message(PUBLIC_ADDRESS, &nonce.0, &public_key);
+        let signature = sign_proof(key, version, PUBLIC_ADDRESS, &nonce.0).unwrap();
         server
             .say(&ServerMessage::Proof {
-                signature: Bytes(key.sign(&proof).unwrap()),
+                signature: Bytes(signature),
             })
             .await;
         let answer = server.hear().await;
@@ -1459,15 +1459,15 @@ impl Server {
 
     /// Logs `key` in at `relay`, on a connection of its own, as whoever the
     /// stub logs in: how the Relay says the login ended.
-    async fn logging_in(relay: &RunningRelay, key: &KeyPair) -> RelayMessage {
+    async fn logging_in(relay: &RunningRelay, key: &IdentitySigner) -> RelayMessage {
         let (mut server, _) = Self::proven(relay, key).await;
         server.begin_login().await;
         server.hear().await
     }
 }
 
-fn key() -> KeyPair {
-    KeyPair::generate().expect("generate an identity key as a Server does")
+fn key() -> IdentitySigner {
+    fresh_signer(IdentityKind::SoftwareMlDsa87)
 }
 
 fn github_account(username: &str) -> Account {
@@ -2000,7 +2000,7 @@ async fn github_that_cannot_be_reached_lapses_nobody_and_admits_nobody_new() {
 impl Server {
     /// Asks `relay` to begin a login for `key`, on a connection of its own:
     /// what the Relay answers.
-    async fn logging_in_unbegun(relay: &RunningRelay, key: &KeyPair) -> RelayMessage {
+    async fn logging_in_unbegun(relay: &RunningRelay, key: &IdentitySigner) -> RelayMessage {
         let (mut server, _) = Self::proven(relay, key).await;
         server
             .say(&ServerMessage::BeginLogin {
@@ -2083,7 +2083,7 @@ async fn the_relay_binary_refuses_to_start_naming_a_user_it_cannot_look_up_sayin
 impl Server {
     /// Proves `key`, whose Login stands, and waits to be reached on this
     /// connection.
-    async fn waiting(relay: &RunningRelay, key: &KeyPair) -> Self {
+    async fn waiting(relay: &RunningRelay, key: &IdentitySigner) -> Self {
         let (mut server, login) = Self::proven(relay, key).await;
         assert!(login.is_some(), "the Login stands");
         server.say(&ServerMessage::Wait).await;
@@ -2093,12 +2093,16 @@ impl Server {
 
     /// Joins `joining` to the waiting `serving`, both of one Account: the
     /// two ends of the join.
-    async fn joined(relay: &RunningRelay, serving: &KeyPair, joining: &KeyPair) -> (Self, Self) {
+    async fn joined(
+        relay: &RunningRelay,
+        serving: &IdentitySigner,
+        joining: &IdentitySigner,
+    ) -> (Self, Self) {
         let mut waiting = Self::waiting(relay, serving).await;
         let (mut asking, _) = Self::proven(relay, joining).await;
         asking
             .say(&ServerMessage::Join {
-                server: Bytes(serving.subject_public_key_info()),
+                server: serving.fingerprint(),
             })
             .await;
         let RelayMessage::Reach { join } = waiting.hear().await else {
@@ -2179,7 +2183,7 @@ async fn acme() -> Stub {
 async fn logging_in_as(
     stub: &Stub,
     relay: &RunningRelay,
-    key: &KeyPair,
+    key: &IdentitySigner,
     id: u64,
     login: &str,
 ) -> RelayMessage {

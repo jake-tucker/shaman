@@ -155,7 +155,6 @@ async fn two_real_servers_pair_pair_back_and_rebind_vm_id_over_way_wsl() {
         other => panic!("expected Issued WSL-only Invite, got {other:?}"),
     };
     assert_eq!(wsl_invite.ways, vec![Way::Wsl { port: wsl_port }]);
-    assert_eq!(wsl_invite.short_code, None);
 
     // 3. Configure Windows Server for host-only WSL serving (`serving.listener = false`)
     //    so it can offer to pair back over `Way::Wsl` with zero LAN exposure.

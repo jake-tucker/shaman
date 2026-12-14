@@ -71,9 +71,9 @@ use std::{
 use crate::{
     invite_qr::InviteQrCode,
     protocol::{
-        InviteStanding, InviteState, InviteText, IssueInviteRequest, IssuedInvite, IssuedShortCode,
-        ListenerState, Peer, PeerGrant, PeerGrantPreset, ShortCodeStanding, ShortCodeState,
-        UpdatePeerRequest, Way, interactive_pairing::OpenInteractiveDesktopRequest,
+        InviteStanding, InviteState, InviteText, IssueInviteRequest, IssuedInvite, ListenerState,
+        Peer, PeerGrant, PeerGrantPreset, UpdatePeerRequest, Way,
+        interactive_pairing::OpenInteractiveDesktopRequest,
     },
     relay_said::{REACHABLE, RelayWithheld},
 };
@@ -258,8 +258,6 @@ struct ShownInvite {
     invite: IssuedInvite,
     /// What whoever redeems it may do here.
     grant: PeerGrant,
-    /// The asking for a new short code awaited, where one is.
-    renewing: Option<ServeRequest>,
     /// What ended it, where something has.
     ended: Option<InviteEnded>,
     /// The Peer that redeemed it, where one has.
@@ -380,32 +378,6 @@ impl InviteEnded {
                  another"
             }
         }
-    }
-}
-
-/// What is said of the short code of the Invite shown, as the Server says it
-/// stands.
-pub(super) struct ShownCode {
-    /// The code, in its two groups, for as long as it can be tried.
-    pub(super) code: Option<String>,
-    pub(super) said: String,
-    /// Whether it is said as something to take note of.
-    pub(super) attempt_failed: bool,
-    /// Whether a new code can be had for the Invite shown.
-    pub(super) renewable: bool,
-}
-
-/// What came of an attempt on a short code, in the words every surface says it
-/// in, where one used it up.
-pub(super) fn attempt_said(state: ShortCodeState) -> Option<&'static str> {
-    match state {
-        ShortCodeState::WrongCodeTried => Some("A wrong code was tried"),
-        ShortCodeState::LeftUnfinished => Some("An attempt never finished"),
-        ShortCodeState::Live
-        | ShortCodeState::UnderWay
-        | ShortCodeState::Delivered
-        | ShortCodeState::Spent
-        | ShortCodeState::Ended => None,
     }
 }
 
@@ -1505,7 +1477,6 @@ impl ServeOverlay {
                 self.invite = Some(ShownInvite {
                     invite,
                     grant,
-                    renewing: None,
                     ended: None,
                     paired: None,
                     qr_code: None,
@@ -1528,7 +1499,6 @@ impl ServeOverlay {
         self.invite = Some(ShownInvite {
             invite,
             grant: choice.grant.grant(),
-            renewing: None,
             ended: None,
             paired: None,
             qr_code: None,
@@ -1649,133 +1619,19 @@ impl ServeOverlay {
         self.invite.as_ref()?.ended
     }
 
-    /// What is said of the short code of the Invite shown, where it has one.
-    /// The Server may say how the code stands before or after this Client hears
-    /// it was issued, so what it says of an earlier code says nothing of it.
-    pub(super) fn shown_code(&self, standing: &ShortCodeStanding) -> Option<ShownCode> {
-        if self.invite_ended().is_some() {
-            return None;
-        }
-        let issued = self.invite()?.short_code.as_ref()?;
-        let said = |said: &str| ShownCode {
-            code: None,
-            said: said.to_owned(),
-            attempt_failed: false,
-            renewable: false,
-        };
-        if standing.serial > issued.serial {
-            return Some(said("This code was replaced by a newer one, issued since"));
-        }
-        let state = if standing.serial == issued.serial {
-            standing.state
-        } else {
-            ShortCodeState::Live
-        };
-        if let Some(attempt) = attempt_said(state) {
-            return Some(ShownCode {
-                attempt_failed: true,
-                renewable: true,
-                ..said(&format!(
-                    "{attempt}, so this code is dead. The invite stays good, and a new code can \
-                     be had for it"
-                ))
-            });
-        }
-        Some(match state {
-            ShortCodeState::Live => ShownCode {
-                code: Some(issued.code.grouped()),
-                renewable: true,
-                ..said("Type it in /pair on the other machine. It gets one try")
-            },
-            ShortCodeState::UnderWay => said("This code is being tried now"),
-            ShortCodeState::Delivered => ShownCode {
-                renewable: true,
-                ..said(
-                    "This code was used: the machine that typed it was sent the invite, and is \
-                     not paired until it trusts it there",
-                )
-            },
-            ShortCodeState::Spent => said("The invite was redeemed, so this code is finished"),
-            ShortCodeState::WrongCodeTried
-            | ShortCodeState::LeftUnfinished
-            | ShortCodeState::Ended => said("This code ended with its invite"),
-        })
-    }
-
     /// What the picker says of the last Invite, while it stands. Enter would
-    /// replace it, and the reader may be in another Client than issued it, so
-    /// what became of a code it had is said as well until that goes.
-    pub(super) fn last_code_said(
-        &self,
-        standing: &ShortCodeStanding,
-        invite: &InviteStanding,
-    ) -> Option<String> {
+    /// replace it.
+    pub(super) fn last_invite_said(&self, invite: &InviteStanding) -> Option<String> {
         if !self.is_choosing() {
             return None;
         }
-        if !standing.state.invite_stands() {
-            return (invite.serial > 0 && invite.state == InviteState::Standing).then(|| {
-                "The invite issued last still stands, until Enter replaces it".to_owned()
-            });
-        }
-        Some(match attempt_said(standing.state) {
-            Some(attempt) => format!(
-                "{attempt} on the last short code, which is dead. The invite it came with stands \
-                 until Enter replaces it; a new one offering a relay comes with a new code"
-            ),
-            None => "The invite issued last still stands, until Enter replaces it and its code"
-                .to_owned(),
-        })
+        (invite.serial > 0 && invite.state == InviteState::Standing)
+            .then(|| "The invite issued last still stands, until Enter replaces it".to_owned())
     }
 
-    /// Asks for a new short code for the Invite shown, where one can be had,
-    /// answering the request that asks.
-    pub(super) fn begin_renewing(&mut self, standing: &ShortCodeStanding) -> Option<ServeRequest> {
-        if !self.shown_code(standing)?.renewable {
-            return None;
-        }
-        if self.invite.as_ref()?.renewing.is_some() {
-            return None;
-        }
-        let request = self.issue();
-        self.invite.as_mut()?.renewing = Some(request);
-        if let Some(view) = self.view_mut() {
-            view.error = None;
-        }
-        Some(request)
-    }
-
-    /// The Invite whose new short code `request` asked for, where that is the
-    /// asking awaited, which it is no longer.
-    fn renewed(&mut self, request: ServeRequest) -> Option<&mut ShownInvite> {
-        let shown = self.invite.as_mut()?;
-        (shown.renewing == Some(request)).then(|| {
-            shown.renewing = None;
-            shown
-        })
-    }
-
-    /// Shows the new short code `request` asked for, where it is the one
-    /// awaited.
-    pub(super) fn show_new_code(&mut self, request: ServeRequest, code: IssuedShortCode) {
-        if let Some(shown) = self.renewed(request) {
-            shown.invite.short_code = Some(code);
-        }
-    }
-
-    /// Says why no new short code came of `request`, where it is the one
-    /// awaited.
-    pub(super) fn new_code_refused(&mut self, request: ServeRequest, why: String) {
-        if self.renewed(request).is_some()
-            && let Some(view) = self.view_mut()
-        {
-            view.error = Some(why);
-        }
-    }
-
-    /// Takes that the Server that issued what is shown has gone. A code, and
-    /// the Invite it came with, are held in memory alone and went with it, so
-    /// what is shown here can no longer be tried.
+    /// Takes that the Server that issued what is shown has gone. The Invite
+    /// is held in memory alone and went with it, so what is shown here can no
+    /// longer be redeemed.
     pub(super) fn server_replaced(&mut self) {
         if !self.is_open() {
             self.invite = None;
@@ -1783,15 +1639,8 @@ impl ServeOverlay {
         self.interactive = None;
         self.interactive_replacement = None;
         if let Some(shown) = &mut self.invite {
-            shown.invite.short_code = None;
-            shown.renewing = None;
             shown.ended = Some(InviteEnded::ServerGone);
         }
-    }
-
-    /// The short code shown, as it is typed, for copying.
-    pub(super) fn copy_code_text(&self, standing: &ShortCodeStanding) -> Option<String> {
-        self.shown_code(standing)?.code
     }
 
     /// Returns the picker to the ways as the reader chose them, with why the

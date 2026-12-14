@@ -7,11 +7,10 @@
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use rcgen::{KeyPair, PublicKeyData, SigningKey};
+use shaman_identity::{Fingerprint, IdentitySigner};
 use shaman_relay::{Identity, ScriptedProvider};
 use shaman_relay_protocol::{
-    Bytes, Refusal, RelayMessage, SERVER_FINGERPRINT_HEADER, SPOKEN, ServerMessage, fingerprint,
-    proof_message,
+    Bytes, Refusal, RelayMessage, SERVER_FINGERPRINT_HEADER, SPOKEN, ServerMessage, proof_message,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
@@ -77,10 +76,10 @@ pub struct RelayVoice {
 impl RelayVoice {
     /// A connection to the Relay on which `key` is proven, as the Server
     /// holding it would prove it.
-    pub async fn proven(&self, key: &KeyPair) -> WebSocketStream<TcpStream> {
+    pub async fn proven(&self, key: &IdentitySigner) -> WebSocketStream<TcpStream> {
         let stream = TcpStream::connect(self.at).await.expect("reach the Relay");
-        let public_key = key.subject_public_key_info();
-        let named = fingerprint(&public_key);
+        let canonical = key.identity();
+        let named = key.fingerprint().to_hex();
         let (mut socket, _) =
             tokio_tungstenite::client_async(naming(self.at, Some(&named)), stream)
                 .await
@@ -89,14 +88,20 @@ impl RelayVoice {
             &mut socket,
             &ServerMessage::Hello {
                 versions: SPOKEN.to_vec(),
-                key: Bytes(public_key.clone()),
+                identity: Bytes(canonical.as_bytes().to_vec()),
             },
         )
         .await;
         let Some(RelayMessage::Challenge { nonce, .. }) = hear(&mut socket).await else {
             panic!("the Relay challenges a Server that says hello");
         };
-        let proof = proof_message(&self.known_as, &nonce.0, &public_key);
+        let proof = proof_message(
+            shaman_relay_protocol::Version::Unstable(2),
+            &self.known_as,
+            &nonce.0,
+            canonical,
+        )
+        .expect("build relay proof message");
         say(
             &mut socket,
             &ServerMessage::Proof {
@@ -115,7 +120,7 @@ impl RelayVoice {
     pub async fn log_in(
         &self,
         provider: &ScriptedProvider,
-        key: &KeyPair,
+        key: &IdentitySigner,
         subject: &str,
         username: &str,
     ) {
@@ -143,9 +148,9 @@ impl RelayVoice {
         ));
     }
 
-    /// Has the Relay forget the Login of the Server whose identity key is
+    /// Has the Relay forget the Login of the Server whose identity is
     /// `key`, as that Server asks once its user removes the Relay.
-    pub async fn forget(&self, key: &KeyPair) {
+    pub async fn forget(&self, key: &IdentitySigner) {
         let mut socket = self.proven(key).await;
         say(&mut socket, &ServerMessage::Forget).await;
         assert!(matches!(
@@ -154,18 +159,16 @@ impl RelayVoice {
         ));
     }
 
-    /// Asks the Relay, as the Server whose identity key is `key`, to be
-    /// joined to the Serving Server whose identity key is `server`: the join
+    /// Asks the Relay, as the Server whose identity is `key`, to be
+    /// joined to the Serving Server whose identity pin is `server`: the join
     /// as a byte stream, or why the Relay refused it.
-    pub async fn join(&self, key: &KeyPair, server: &[u8]) -> Result<DuplexStream, Refusal> {
+    pub async fn join(
+        &self,
+        key: &IdentitySigner,
+        server: Fingerprint,
+    ) -> Result<DuplexStream, Refusal> {
         let mut socket = self.proven(key).await;
-        say(
-            &mut socket,
-            &ServerMessage::Join {
-                server: Bytes(server.to_vec()),
-            },
-        )
-        .await;
+        say(&mut socket, &ServerMessage::Join { server }).await;
         match hear(&mut socket).await {
             Some(RelayMessage::Joined) => Ok(carried(socket)),
             Some(RelayMessage::Refused { refusal, .. }) => Err(refusal),
@@ -173,9 +176,9 @@ impl RelayVoice {
         }
     }
 
-    /// Joins `key`'s Server to the one whose identity key is `server`,
+    /// Joins `key`'s Server to the one whose identity pin is `server`,
     /// asking again for as long as that one is not yet waiting at the Relay.
-    pub async fn joined(&self, key: &KeyPair, server: &[u8]) -> DuplexStream {
+    pub async fn joined(&self, key: &IdentitySigner, server: Fingerprint) -> DuplexStream {
         let joining = timeout(PROGRESS_DEADLINE, async {
             loop {
                 match self.join(key, server).await {
@@ -201,8 +204,8 @@ impl RelayVoice {
         username: &str,
     ) -> HeldJoin {
         let (serving, joining) = (
-            KeyPair::generate().expect("generate an identity key"),
-            KeyPair::generate().expect("generate an identity key"),
+            super::serving_connection::fresh_identity(),
+            super::serving_connection::fresh_identity(),
         );
         for key in [&serving, &joining] {
             self.log_in(provider, key, subject, username).await;
@@ -219,7 +222,7 @@ impl RelayVoice {
                 say(
                     &mut asking,
                     &ServerMessage::Join {
-                        server: Bytes(serving.subject_public_key_info()),
+                        server: serving.fingerprint(),
                     },
                 )
                 .await;
@@ -254,9 +257,9 @@ impl RelayVoice {
             .expect("a place against the Account's cap comes free")
     }
 
-    /// Asks to be joined to the Server whose identity key is `server` until
+    /// Asks to be joined to the Server whose identity pin is `server` until
     /// the Relay says it is not waiting there.
-    pub async fn no_longer_waiting(&self, key: &KeyPair, server: &[u8]) {
+    pub async fn no_longer_waiting(&self, key: &IdentitySigner, server: Fingerprint) {
         let leaving = timeout(PROGRESS_DEADLINE, async {
             loop {
                 match self.join(key, server).await {

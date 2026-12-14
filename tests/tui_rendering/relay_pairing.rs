@@ -38,7 +38,7 @@ const OTHER: &str = "https://other.example.org";
 const VISIT: &str = "https://github.com/login/device";
 const CODE: &str = "WDJB-MJHT";
 const LATER_CODE: &str = "KQTR-VXZB";
-const INVITE: &str = "shaman-v1-through-the-relay";
+const INVITE: &str = "shaman-v2-through-the-relay";
 const FINGERPRINT: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 /// The run of the Client's own Server the tests' Relays come from.
 const SERVER: uuid::Uuid = uuid::Uuid::from_u128(7);
@@ -357,7 +357,6 @@ fn serve_offers_each_relay_served_through_and_logged_in_at_and_the_invite_carrie
                 invite: INVITE.into(),
                 serial: 1,
                 ways: vec![Way::Relay(COMPANY.to_owned())],
-                short_code: None,
             },
         })
         .expect("show the fresh invite");
@@ -700,7 +699,6 @@ fn a_late_invite_lands_nowhere() {
                 invite: "shaman-v1-superseded".into(),
                 serial: 1,
                 ways: vec![direct()],
-                short_code: None,
             },
         })
         .expect("take the late invite");
@@ -745,7 +743,10 @@ fn the_invite_preview_shows_the_relay_it_travels_through_beside_the_fingerprint(
         "{}",
         prose(&application)
     );
-    assert!(shown.contains("Enter trust · Esc cancel"), "{shown}");
+    assert!(
+        shown.contains("Enter trust · y copy fingerprint · Esc cancel"),
+        "{shown}"
+    );
 
     // However narrow, each Relay is shown whole, and what is said of it
     // beneath where there is no room beside it.
@@ -760,7 +761,10 @@ fn the_invite_preview_shows_the_relay_it_travels_through_beside_the_fingerprint(
             && narrow.contains(&format!("{HOME} login needed")),
         "{narrow}"
     );
-    assert!(narrow.contains("Enter trust · Esc cancel"), "{narrow}");
+    assert!(
+        narrow.contains("Enter trust · y copy fingerprint · Esc cancel"),
+        "{narrow}"
+    );
 
     // It follows the Relays as the Server pushes them.
     push(
@@ -1308,7 +1312,7 @@ fn the_invite_preview_shows_each_relays_whole_address_however_narrow() {
             prose_at(&application, width)
         );
         assert!(
-            prose_at(&application, width).contains("Enter trust · Esc cancel"),
+            prose_at(&application, width).contains("Enter trust · y copy fingerprint · Esc cancel"),
             "{}",
             prose_at(&application, width)
         );
@@ -1343,7 +1347,8 @@ fn every_way_an_invite_offers_can_be_read_before_it_is_trusted() {
     );
     assert!(!shown.contains("… and"), "{shown}");
     assert!(
-        shown.contains("↓ more below") && shown.contains("↑↓ scroll · Enter trust · Esc cancel"),
+        shown.contains("↓ more below")
+            && shown.contains("↑↓ scroll · Enter trust · y copy fingerprint · Esc cancel"),
         "and the reader is told so, and how to see it: {shown}"
     );
     for _ in 0..30 {
@@ -1356,7 +1361,7 @@ fn every_way_an_invite_offers_can_be_read_before_it_is_trusted() {
     );
     assert!(shown.contains("↑ more above"), "{shown}");
     assert!(
-        shown.contains("Enter trust · Esc cancel"),
+        shown.contains("Enter trust · y copy fingerprint · Esc cancel"),
         "the keys stay in view: {shown}"
     );
     for _ in 0..30 {
@@ -3419,7 +3424,6 @@ fn a_adds_a_relay_only_from_the_picker() {
                 invite: INVITE.into(),
                 serial: 1,
                 ways: vec![direct()],
-                short_code: None,
             },
         })
         .expect("show the invite");

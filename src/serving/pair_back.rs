@@ -36,6 +36,8 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
 use http_body_util::Full;
 use serde::{Deserialize, Serialize};
+use shaman_identity::Fingerprint;
+use shaman_pairing::invite_v2::InviteToken;
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -149,12 +151,12 @@ pub(super) struct PairBack {
     tellings: watch::Sender<u64>,
     /// What is under way of each offer, on either side, by its id.
     under_way: StdMutex<HashMap<Uuid, UnderWay>>,
-    /// What settles each key's offer here, and what it last heard.
-    settling: StdMutex<HashMap<Vec<u8>, Settling>>,
+    /// What settles each pin's offer here, and what it last heard.
+    settling: StdMutex<HashMap<Fingerprint, Settling>>,
 }
 
 /// What the offer to pair back holds of the Serving side: its Invites, which
-/// a token bound to a key is issued among, its Peers, which hold the offers
+/// a token bound to a pin is issued among, its Peers, which hold the offers
 /// made to it, its identity key, and how it is reached, which is what it
 /// offers.
 #[derive(Clone)]
@@ -164,7 +166,7 @@ pub(super) struct Offering {
     pub(super) identity: IdentityKey,
     pub(super) listening: watch::Sender<ListenerState>,
     pub(super) wsl_listening: watch::Sender<WslListenerState>,
-    pub(super) wsl_peers: Arc<StdMutex<HashSet<Vec<u8>>>>,
+    pub(super) wsl_peers: Arc<StdMutex<HashSet<Fingerprint>>>,
     pub(super) serving: watch::Sender<ServingStretch>,
     pub(super) offered_relays: Arc<watch::Sender<Vec<String>>>,
     pub(super) relays: GivenRelays,
@@ -175,22 +177,22 @@ pub(super) struct Offering {
 }
 
 impl Offering {
-    /// Whether `peer_key` is known to be a WSL Peer because it arrived over
+    /// Whether `peer_pin` is known to be a WSL Peer because it arrived over
     /// `ArrivedFrom::Wsl` (recorded either in-memory on connection or on its
     /// persisted `StoredPeer` record).
-    fn arrived_from_wsl(&self, peer_key: &[u8]) -> bool {
+    fn arrived_from_wsl(&self, peer_pin: Fingerprint) -> bool {
         if self
             .wsl_peers
             .lock()
             .expect("WSL peers lock is not poisoned")
-            .contains(peer_key)
+            .contains(&peer_pin)
         {
             return true;
         }
         self.peers
             .read()
             .iter()
-            .any(|peer| peer.arrived_via_wsl && peer.public_key.as_slice() == peer_key)
+            .any(|peer| peer.arrived_via_wsl && peer.pin == peer_pin)
     }
 }
 
@@ -265,12 +267,12 @@ impl PairBack {
             .filter(|at| tokio::time::Instant::now() < *at)
     }
 
-    /// Takes the client the last look at `key` asked through, where one is owed.
-    fn take_owed(&self, key: &[u8]) -> Option<StrongClient> {
+    /// Takes the client the last look at `pin` asked through, where one is owed.
+    fn take_owed(&self, pin: Fingerprint) -> Option<StrongClient> {
         self.settling
             .lock()
             .expect("settling lock is not poisoned")
-            .get_mut(key)
+            .get_mut(&pin)
             .and_then(|settling| settling.owed.take())
     }
 
@@ -374,10 +376,10 @@ impl RedeemerHooks for PairBack {
     fn offer(
         &self,
         redeemer: &Redeemer,
-        server_key: &[u8],
+        server_pin: Fingerprint,
         ways: &[Way],
     ) -> std::result::Result<StoredMadeOffer, PairingFailure> {
-        self.new_offer(redeemer, server_key, ways)
+        self.new_offer(redeemer, server_pin, ways)
     }
 
     fn redeemed(&self, redeemer: &Redeemer, remote: &Remote) {
@@ -396,19 +398,19 @@ impl RedeemerHooks for PairBack {
 
     /// It ended this Pairing from its side, and any offer with it. A key
     /// mismatch alone ends nothing, since a Relay in the way can cause one.
-    fn refused(&self, redeemer: &Redeemer, key: &[u8]) {
-        self.retire_bound_tokens(key);
-        redeemer.keep_only_offer(key, None);
+    fn refused(&self, redeemer: &Redeemer, pin: Fingerprint) {
+        self.retire_bound_tokens(pin);
+        redeemer.keep_only_offer(pin, None);
     }
 
-    /// The Peer that key is known by has gone there, with what it held.
-    fn withdrawn(&self, redeemer: &Redeemer, key: &[u8]) {
-        redeemer.keep_only_offer(key, None);
+    /// The Peer that pin is known by has gone there, with what it held.
+    fn withdrawn(&self, redeemer: &Redeemer, pin: Fingerprint) {
+        redeemer.keep_only_offer(pin, None);
     }
 
     fn forgotten(&self, _redeemer: &Redeemer, remote: &StoredRemote) {
         if remote.offer.is_some() {
-            self.retire_bound_tokens(&remote.public_key);
+            self.retire_bound_tokens(remote.server_pin);
         }
     }
 
@@ -494,16 +496,16 @@ impl PairBack {
     fn new_offer(
         &self,
         _redeemer: &Redeemer,
-        server_key: &[u8],
+        server_pin: Fingerprint,
         ways: &[Way],
     ) -> std::result::Result<StoredMadeOffer, PairingFailure> {
-        if self.offering.peers.enrolled(server_key).is_some() {
+        if self.offering.peers.enrolled(server_pin).is_some() {
             return Err(PairingFailure::new(
                 SessionErrorCode::PairBackNotOfferable,
                 "That machine can already reach this one, so there is nothing to offer it",
             ));
         }
-        let for_wsl_peer = self.is_wsl_peer(server_key, ways);
+        let for_wsl_peer = self.is_wsl_peer(server_pin, ways);
         self.offerable_ways(for_wsl_peer).map_err(|why| {
             PairingFailure::new(
                 SessionErrorCode::PairBackNotOfferable,
@@ -528,9 +530,9 @@ impl PairBack {
 
     /// Whether the target Peer is a WSL Peer, identified either by `Way::Wsl`
     /// in its ways or by having arrived over `ArrivedFrom::Wsl`.
-    fn is_wsl_peer(&self, peer_key: &[u8], ways: &[Way]) -> bool {
+    fn is_wsl_peer(&self, peer_pin: Fingerprint, ways: &[Way]) -> bool {
         ways.iter().any(|way| matches!(way, Way::Wsl { .. }))
-            || self.offering.arrived_from_wsl(peer_key)
+            || self.offering.arrived_from_wsl(peer_pin)
     }
 
     /// Every way this Server can offer now: its listener's addresses, its
@@ -574,14 +576,14 @@ impl PairBack {
         Ok(ways)
     }
 
-    /// Ends every token bound to `key`, however it stands.
-    pub(super) fn retire_bound_tokens(&self, key: &[u8]) {
+    /// Ends every token bound to `pin`, however it stands.
+    pub(super) fn retire_bound_tokens(&self, pin: Fingerprint) {
         self.offering
             .invites
             .lock()
             .expect("Invite ledger lock is not poisoned")
             .issued
-            .retain(|issued| issued.bound_to.as_deref() != Some(key));
+            .retain(|issued| issued.bound_to != Some(pin));
     }
 
     /// This Server's user withdraws its offer `id`: it issues nothing for it
@@ -604,7 +606,7 @@ impl PairBack {
         })?;
         // After the record, so a token issued against the record as it was is
         // one this ends, and none is issued against it as it is now.
-        self.retire_bound_tokens(&remote.public_key);
+        self.retire_bound_tokens(remote.server_pin);
         if let Some(client) = redeemer.client_of(&remote.remote.name) {
             self.take_up_told_offer(
                 redeemer,
@@ -636,17 +638,17 @@ impl PairBack {
             offer,
         };
         let mut running = self.settling.lock().expect("settling lock is not poisoned");
-        if let Some(settling) = running.get_mut(&remote.public_key) {
+        if let Some(settling) = running.get_mut(&remote.server_pin) {
             settling.owed = Some(client.clone());
             settling.told.send_replace(told);
             return;
         }
-        if offer.is_none() && redeemer.offers_made_to(&remote.public_key).is_empty() {
+        if offer.is_none() && redeemer.offers_made_to(remote.server_pin).is_empty() {
             return;
         }
         let (telling, told) = watch::channel(told);
         running.insert(
-            remote.public_key.clone(),
+            remote.server_pin,
             Settling {
                 told: telling,
                 owed: Some(client.clone()),
@@ -655,22 +657,14 @@ impl PairBack {
         drop(running);
         tokio::spawn(
             self.held()
-                .settle(redeemer.clone(), remote.public_key.clone(), told),
+                .settle(redeemer.clone(), remote.server_pin, told),
         );
     }
 
-    /// Settles the offers under `key` for as long as it takes and anything asks
-    /// that Remote. Each look at it is owed one try: the client it asked through
-    /// is held until that is made, a bound on tries standing in its way included,
-    /// so a look that lets the Remote go at once is not lost, and no connection is
-    /// kept past a retry interval for it. Tries beyond that are made only while
-    /// something else keeps the Remote in view. It is what has a Server turning
-    /// Serving on for this need no further step: a change to what it can offer has
-    /// it look again.
     async fn settle(
         self: Arc<Self>,
         redeemer: Redeemer,
-        key: Vec<u8>,
+        pin: Fingerprint,
         mut told: watch::Receiver<LastHeard>,
     ) {
         let mut owed = None;
@@ -684,11 +678,11 @@ impl PairBack {
             wsl_listening.borrow_and_update();
             relays.borrow_and_update();
             serving.borrow_and_update();
-            owed = self.take_owed(&key).or(owed);
+            owed = self.take_owed(pin).or(owed);
             let Some(client) = owed.clone().or_else(|| telling.client.upgrade()) else {
                 break;
             };
-            let settled = self.settle_once(&redeemer, &key, &telling, &client).await;
+            let settled = self.settle_once(&redeemer, pin, &telling, &client).await;
             drop(client);
             let until = match settled {
                 Settled::LookAgain => continue,
@@ -716,14 +710,14 @@ impl PairBack {
                 () = tokio::time::sleep_until(until) => false,
             };
             if ways_changed {
-                for made in redeemer.offers_made_to(&key) {
+                for made in redeemer.offers_made_to(pin) {
                     self.start_afresh(made.id);
                 }
             }
         }
         let mut running = self.settling.lock().expect("settling lock is not poisoned");
         let left_unlooked_at = told.has_changed().unwrap_or(false);
-        let settling = running.remove(&key);
+        let settling = running.remove(&pin);
         drop(running);
         // Told something as this let go: whatever comes next starts anew, and
         // this telling starts it now.
@@ -741,11 +735,11 @@ impl PairBack {
     async fn settle_once(
         &self,
         redeemer: &Redeemer,
-        key: &[u8],
+        pin: Fingerprint,
         told: &LastHeard,
         client: &StrongClient,
     ) -> Settled {
-        let made = redeemer.offers_made_to(key);
+        let made = redeemer.offers_made_to(pin);
         match settling(&made, told.offer) {
             Settle::Nothing => {
                 if let Some(offer) = told.offer {
@@ -754,7 +748,7 @@ impl PairBack {
                 }
                 Settled::Done
             }
-            Settle::Sweep { keep } => match (redeemer.keep_only_offer(key, keep), keep) {
+            Settle::Sweep { keep } => match (redeemer.keep_only_offer(pin, keep), keep) {
                 (false, _) => Settled::TryAgain,
                 (true, Some(_)) => Settled::LookAgain,
                 (true, None) => Settled::Done,
@@ -767,20 +761,20 @@ impl PairBack {
                     told,
                     Spoken::Answered(OfferAnswer::Noted | OfferAnswer::Gone)
                 ) {
-                    redeemer.keep_only_offer(key, None);
+                    redeemer.keep_only_offer(pin, None);
                 }
                 Settled::Done
             }
-            Settle::Meet { id } => self.meet(redeemer, key, told, client, id).await,
+            Settle::Meet { id } => self.meet(redeemer, pin, told, client, id).await,
         }
     }
 
-    /// Meets an accepted offer: issues a token bound to the Remote's key, for
+    /// Meets an accepted offer: issues a token bound to the Remote's pin, for
     /// the one delivery it lives for, and sends the Invite; or says why not.
     async fn meet(
         &self,
         redeemer: &Redeemer,
-        key: &[u8],
+        pin: Fingerprint,
         told: &LastHeard,
         client: &StrongClient,
         id: Uuid,
@@ -790,7 +784,7 @@ impl PairBack {
         if let Some(at) = self.next_try(id) {
             return Settled::NotYet(at);
         }
-        let for_wsl_peer = self.is_wsl_peer(key, &told.remote.remote.ways);
+        let for_wsl_peer = self.is_wsl_peer(pin, &told.remote.remote.ways);
         let ways = match self.offerable_ways(for_wsl_peer) {
             Ok(ways) => ways,
             Err(why) => {
@@ -801,7 +795,7 @@ impl PairBack {
                 return Settled::TryAgain;
             }
         };
-        let (token, invite) = match self.issue_bound_invite(redeemer, key, id, &ways).await {
+        let (token, invite) = match self.issue_bound_invite(redeemer, pin, id, &ways).await {
             Ok(issued) => issued,
             Err(error) => {
                 tracing::warn!("could not issue an Invite for an offer: {}", error.message);
@@ -822,7 +816,7 @@ impl PairBack {
             .retain(|issued| issued.token != token);
         match answer {
             Ok(Spoken::Answered(OfferAnswer::Formed | OfferAnswer::Gone)) => {
-                redeemer.keep_only_offer(key, None);
+                redeemer.keep_only_offer(pin, None);
                 Settled::Done
             }
             Ok(Spoken::Refused) => Settled::Done,
@@ -839,17 +833,17 @@ impl PairBack {
         self.offers_changed(redeemer);
     }
 
-    /// An Invite for the offer `id` alone, redeemable by `key` alone. It has no
-    /// short code and supersedes nothing, and is issued only while the offer
-    /// stands unwithdrawn; issuing it ends any other bound to `key`, so at most
-    /// one is alive for a key.
+    /// An Invite for the offer `id` alone, redeemable by `pin` alone. It
+    /// supersedes nothing, and is issued only while the offer stands
+    /// unwithdrawn; issuing it ends any other bound to `pin`, so at most
+    /// one is alive for a pin.
     pub(super) async fn issue_bound_invite(
         &self,
         redeemer: &Redeemer,
-        key: &[u8],
+        pin: Fingerprint,
         id: Uuid,
         ways: &[Way],
-    ) -> std::result::Result<([u8; 32], InviteText), PairingFailure> {
+    ) -> std::result::Result<(InviteToken, InviteText), PairingFailure> {
         let identity = self
             .offering
             .identity
@@ -860,7 +854,7 @@ impl PairBack {
         let invite = invite_text(ways, &identity, &token)?;
         let standing = || {
             redeemer
-                .offers_made_to(key)
+                .offers_made_to(pin)
                 .iter()
                 .any(|offer| offer.id == id && !offer.withdrawn)
         };
@@ -873,14 +867,12 @@ impl PairBack {
                 .invites
                 .lock()
                 .expect("Invite ledger lock is not poisoned");
-            invites
-                .issued
-                .retain(|issued| issued.bound_to.as_deref() != Some(key));
+            invites.issued.retain(|issued| issued.bound_to != Some(pin));
             invites.issued.push(IssuedToken {
-                token,
+                token: token.clone(),
                 expires_at: tokio::time::Instant::now() + self.invite_ttl,
                 state: TokenState::Outstanding,
-                bound_to: Some(key.to_vec()),
+                bound_to: Some(pin),
                 // As much as an Invite grants where nothing is said of it: the
                 // reader accepted being reached, and was asked nothing more.
                 grant: crate::protocol::PeerGrantPreset::Operate.grant(),
@@ -889,7 +881,7 @@ impl PairBack {
         // A withdrawal stores itself and then ends what is out, so one that
         // came as this was issuing is seen here, whichever passed first.
         if !standing() {
-            self.retire_bound_tokens(key);
+            self.retire_bound_tokens(pin);
             return Err(offer_not_found());
         }
         Ok((token, invite.into()))
@@ -908,7 +900,7 @@ impl PairBack {
         let Some(remote) = redeemer
             .stored_remote(&told.remote.remote.name)
             .ok()
-            .filter(|remote| remote.public_key == told.remote.public_key)
+            .filter(|remote| remote.server_pin == told.remote.server_pin)
         else {
             return Spoken::Unheard;
         };
@@ -930,7 +922,7 @@ impl PairBack {
                 async move {
                     match answer {
                         Ok(response) if response.status() == StatusCode::UNAUTHORIZED => {
-                            self.refused(redeemer, &remote.public_key);
+                            self.refused(redeemer, remote.server_pin);
                             WayAttempt::Answered(Spoken::Refused)
                         }
                         // A Remote too old to be spoken with is heard in
@@ -955,20 +947,20 @@ impl PairBack {
 
     // On the side that holds offers.
 
-    /// The offer of the first Peer `which` says, with that Peer's key.
+    /// The offer of the first Peer `which` says, with that Peer's pin.
     fn held_offer(
         &self,
         which: impl Fn(&StoredPeer, &StoredHeldOffer) -> bool,
-    ) -> Option<(Vec<u8>, StoredHeldOffer)> {
+    ) -> Option<(Fingerprint, StoredHeldOffer)> {
         self.offering.peers.read().iter().find_map(|peer| {
             let offer = peer.offer.as_ref().filter(|offer| which(peer, offer))?;
-            Some((peer.public_key.clone(), offer.clone()))
+            Some((peer.pin, offer.clone()))
         })
     }
 
-    /// How the offer of the Peer whose key is `key` stands, for it alone.
-    pub(super) fn told_offer(&self, key: &[u8]) -> Option<ToldOffer> {
-        self.held_offer(|peer, _| peer.public_key == key)
+    /// How the offer of the Peer whose pin is `pin` stands, for it alone.
+    pub(super) fn told_offer(&self, pin: Fingerprint) -> Option<ToldOffer> {
+        self.held_offer(|peer, _| peer.pin == pin)
             .map(|(_, offer)| offer.told())
     }
 
@@ -1016,7 +1008,7 @@ impl PairBack {
         let (key, _) = self
             .held_offer(|_, offer| offer.id == id)
             .ok_or_else(offer_not_found)?;
-        if redeemer.holds_remote_of(&key) {
+        if redeemer.holds_remote_of(key) {
             self.change_held(redeemer, id, |offer| *offer = None)?;
             return Err(PairingFailure::new(
                 SessionErrorCode::OfferNotFound,
@@ -1088,11 +1080,11 @@ impl PairBack {
         }
     }
 
-    /// Takes what the Peer whose key is `key` says of its own offer.
+    /// Takes what the Peer whose pin is `pin` says of its own offer.
     pub(super) async fn take_word(
         &self,
         redeemer: &Redeemer,
-        key: Vec<u8>,
+        pin: Fingerprint,
         word: OfferWord,
     ) -> OfferAnswer {
         let id = match &word {
@@ -1100,8 +1092,7 @@ impl PairBack {
             | OfferWord::CannotOffer { id, .. }
             | OfferWord::Invite { id, .. } => *id,
         };
-        let Some((_, offer)) =
-            self.held_offer(|peer, offer| peer.public_key == key && offer.id == id)
+        let Some((_, offer)) = self.held_offer(|peer, offer| peer.pin == pin && offer.id == id)
         else {
             return OfferAnswer::Gone;
         };
@@ -1132,7 +1123,7 @@ impl PairBack {
                 let pair_back = self.held();
                 let redeemer = redeemer.clone();
                 tokio::spawn(
-                    async move { pair_back.redeem_offered(&redeemer, key, id, invite).await },
+                    async move { pair_back.redeem_offered(&redeemer, pin, id, invite).await },
                 )
                 .await
                 .unwrap_or(OfferAnswer::Failed)
@@ -1140,15 +1131,13 @@ impl PairBack {
         }
     }
 
-    /// Redeems the Invite the Peer whose key is `key` sent for its offer `id`.
-    /// Refused where it names another key than that Peer's: nothing a Peer says
-    /// can have this Server pair with anyone else. One is under way at once for
-    /// each offer, and none is begun sooner after the last came to nothing than
-    /// the interval allows, so a Peer cannot have this Server dial at will.
+    /// Redeems the Invite the Peer whose pin is `pin` sent for its offer `id`.
+    /// Refused where it names another pin than that Peer's: nothing a Peer says
+    /// can have this Server pair with anyone else.
     async fn redeem_offered(
         &self,
         redeemer: &Redeemer,
-        key: Vec<u8>,
+        pin: Fingerprint,
         id: Uuid,
         invite: InviteText,
     ) -> OfferAnswer {
@@ -1159,7 +1148,7 @@ impl PairBack {
             Ok(parsed) => parsed,
             Err(_) => return self.not_redeemed(redeemer, id, RedemptionFailure::Malformed),
         };
-        if parsed.server_key != key {
+        if parsed.server_pin != pin {
             self.not_redeemed(redeemer, id, RedemptionFailure::WrongKey);
             return OfferAnswer::WrongKey;
         }
@@ -1182,8 +1171,6 @@ impl PairBack {
             Err(_) => return OfferAnswer::Failed,
         };
         self.start_afresh(id);
-        // A Peer that answers the handshake and then says nothing holds this no
-        // longer than the token it sent lives.
         let redeemed = tokio::time::timeout(
             self.invite_ttl,
             redeemer.redeem(
@@ -1198,13 +1185,13 @@ impl PairBack {
         )
         .await;
         let failure = match redeemed {
-            Ok(Ok(remote)) => return self.redeemed_for_offer(redeemer, id, &remote, &key).await,
+            Ok(Ok(remote)) => return self.redeemed_for_offer(redeemer, id, &remote, pin).await,
             Ok(Err(failure)) => redemption_failure_of(&failure),
             Err(_) => {
                 // Given up midway, where it may have left its Remote to commit.
                 if redeemer
                     .stored_remote(&name)
-                    .is_ok_and(|stored| stored.public_key == key)
+                    .is_ok_and(|stored| stored.server_pin == pin)
                 {
                     let _ = redeemer.delete_remote(&name);
                 }
@@ -1266,7 +1253,7 @@ impl PairBack {
         redeemer: &Redeemer,
         id: Uuid,
         remote: &Remote,
-        key: &[u8],
+        pin: Fingerprint,
     ) -> OfferAnswer {
         if self.settle_held(redeemer, id, None) {
             return OfferAnswer::Formed;
@@ -1274,7 +1261,7 @@ impl PairBack {
         let another_stands = redeemer
             .records()
             .iter()
-            .any(|stored| stored.public_key == key && stored.remote.name != remote.name);
+            .any(|stored| stored.server_pin == pin && stored.remote.name != remote.name);
         let taken_back = if another_stands {
             redeemer.delete_remote(&remote.name)
         } else {
@@ -1383,9 +1370,9 @@ pub(super) async fn take_offer_word(
     headers: HeaderMap,
     Json(word): Json<OfferWord>,
 ) -> Response {
-    let Some((key, id)) = connection.peer_key.and_then(|key| {
-        let id = state.controller.enrolled_peer(&key)?.fingerprint;
-        Some((key, id))
+    let Some((pin, id)) = connection.peer_pin.and_then(|pin| {
+        let id = state.controller.enrolled_peer(pin)?.fingerprint;
+        Some((pin, id))
     }) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
@@ -1396,17 +1383,12 @@ pub(super) async fn take_offer_word(
         state
             .controller
             .pair_back
-            .take_word(&state.controller.redeemer, key, word)
+            .take_word(&state.controller.redeemer, pin, word)
             .await,
     )
     .into_response()
 }
 
-/// Takes back, as a Server starts, each redemption of an offer that its
-/// stopping caught midway: the Remote it may have left of that key under the
-/// accepted name goes, whether or not its commit landed, and the offer stands
-/// accepted. The next Invite forms the Pairing, and enrolling again on the
-/// other side replaces the one Peer there, so none of this can make two.
 pub(super) fn take_back_redemptions_caught_midway(
     data_dir: &std::path::Path,
     peers: &mut [StoredPeer],
@@ -1421,7 +1403,7 @@ pub(super) fn take_back_redemptions_caught_midway(
             continue;
         };
         let name = name.clone();
-        redeemer.take_back(&peer.public_key, &name)?;
+        redeemer.take_back(peer.pin, &name)?;
         offer.standing = Standing::Accepted { name };
         changed_peers = true;
     }
@@ -1476,7 +1458,10 @@ fn offered_remote_name(peer: &str, id: &str, taken: &[String]) -> String {
             return told_apart;
         }
     }
-    format!("{name} ({})", URL_SAFE_NO_PAD.encode(new_token()))
+    format!(
+        "{name} ({})",
+        URL_SAFE_NO_PAD.encode(new_token().as_bytes())
+    )
 }
 
 fn offer_not_found() -> PairingFailure {
@@ -1549,13 +1534,13 @@ mod tests {
     }
 
     /// Records on `server` that it offered to pair back to the Server whose
-    /// key is `key`, answering the offer's id.
-    fn offered_to(server: &ServingController, key: &[u8]) -> Uuid {
+    /// pin is `pin`, answering the offer's id.
+    fn offered_to(server: &ServingController, pin: Fingerprint) -> Uuid {
         let id = Uuid::new_v4();
         let stored = StoredRemote {
             remote: Remote {
                 name: "b".to_owned(),
-                fingerprint: crate::pairing::fingerprint(key),
+                fingerprint: pin.to_hex(),
                 ways: Vec::new(),
                 status: crate::protocol::RemoteStatus::Available,
                 icon: None,
@@ -1563,7 +1548,7 @@ mod tests {
                 posture_ceiling: None,
                 identity: None,
             },
-            public_key: key.to_vec(),
+            server_pin: pin,
             answered: Vec::new(),
             generation: 0,
             offer: Some(StoredMadeOffer {
@@ -1592,8 +1577,7 @@ mod tests {
         }
     }
 
-    /// Relays that say the one Relay is Served through, so an Invite offers it
-    /// and has a short code, and join nothing.
+    /// Relays that say the one Relay is Served through and join nothing.
     struct OneRelay;
 
     impl crate::pairing::RelayWays for OneRelay {
@@ -1608,25 +1592,25 @@ mod tests {
         fn join(
             &self,
             _relay: String,
-            _server: Vec<u8>,
+            _server: Fingerprint,
             _wanted: crate::pairing::Wanted,
         ) -> crate::pairing::RelayJoin {
             Box::pin(async { Err(std::io::Error::other("this Relay joins nothing")) })
         }
     }
 
-    /// The token bound to one key is spent by that key alone, proven by the
-    /// certificate: a key it does not name is refused without burning it, an
-    /// unknown one in the TLS handshake and an enrolled one at enrollment.
+    /// The token bound to one pin is spent by that pin alone, proven by the
+    /// unsigned client leaf: a pin it does not name is refused without burning
+    /// it, an unknown one in the TLS handshake and an enrolled one at enrollment.
     #[tokio::test]
     async fn a_bound_token_is_refused_from_any_other_key_and_is_not_burned_by_the_try() {
         let dirs = [(); 4].map(|()| tempfile::tempdir().unwrap());
         let [a, b, stranger, peer] = [&dirs[0], &dirs[1], &dirs[2], &dirs[3]].map(server);
         let way = serving(&a).await;
-        let b_key = b.identity_key().public_key().await.unwrap();
-        let id = offered_to(&a, &b_key);
+        let b_pin = b.identity_key().fingerprint_pin().await.unwrap();
+        let id = offered_to(&a, b_pin);
 
-        // Another key, already this Server's Peer, passes the handshake.
+        // Another identity, already this Server's Peer, passes the handshake.
         let shown = a
             .issue_invite(IssueInviteRequest::offering(vec![way.clone()]))
             .await
@@ -1636,13 +1620,13 @@ mod tests {
             .await
             .unwrap_or_else(|failure| panic!("{}", failure.message));
 
-        let a_key = a.identity_key().public_key().await.unwrap();
+        let a_pin = a.identity_key().fingerprint_pin().await.unwrap();
         let (_, bound) = a
             .pair_back
-            .issue_bound_invite(a.redeemer(), &b_key, id, std::slice::from_ref(&way))
+            .issue_bound_invite(a.redeemer(), b_pin, id, std::slice::from_ref(&way))
             .await
             .unwrap_or_else(|failure| panic!("{}", failure.message));
-        assert_eq!(parse_invite(&bound).ok().unwrap().server_key, a_key);
+        assert_eq!(parse_invite(&bound).ok().unwrap().server_pin, a_pin);
         assert!(
             !format!(
                 "{:?}",
@@ -1689,8 +1673,7 @@ mod tests {
         a.shutdown().await;
     }
 
-    /// A bound token stands outside superseding, whichever comes first, and has
-    /// no effect on an Invite's short code.
+    /// A bound token stands outside superseding, whichever comes first.
     #[tokio::test]
     async fn a_bound_token_neither_supersedes_an_invite_nor_is_superseded_by_one() {
         let dirs = [(); 4].map(|()| tempfile::tempdir().unwrap());
@@ -1698,8 +1681,8 @@ mod tests {
             [&dirs[0], &dirs[1], &dirs[2], &dirs[3]].map(server);
         let way = serving(&a).await;
         a.reach_relays_through(std::sync::Arc::new(OneRelay));
-        let b_key = b.identity_key().public_key().await.unwrap();
-        let id = offered_to(&a, &b_key);
+        let b_pin = b.identity_key().fingerprint_pin().await.unwrap();
+        let id = offered_to(&a, b_pin);
         let offering = |way: &Way| {
             IssueInviteRequest::offering(vec![
                 way.clone(),
@@ -1711,28 +1694,16 @@ mod tests {
             .issue_invite(offering(&way))
             .await
             .unwrap_or_else(|failure| panic!("{}", failure.message));
-        assert!(earlier.short_code.is_some());
-        let serial = a.short_code_standing().borrow().serial;
         let invite_standing = a.invite_standing().borrow().clone();
         let (_, first) = a
             .pair_back
-            .issue_bound_invite(a.redeemer(), &b_key, id, std::slice::from_ref(&way))
+            .issue_bound_invite(a.redeemer(), b_pin, id, std::slice::from_ref(&way))
             .await
             .unwrap_or_else(|failure| panic!("{}", failure.message));
         assert_eq!(
             *a.invite_standing().borrow(),
             invite_standing,
             "an Invite shown nowhere is told of nowhere"
-        );
-        assert_eq!(
-            a.short_code_standing().borrow().state,
-            crate::protocol::ShortCodeState::Live,
-            "issuing it leaves the short code as it was"
-        );
-        assert_eq!(
-            a.short_code_standing().borrow().serial,
-            serial,
-            "and makes none"
         );
 
         let mut by_earlier = redeeming(&earlier.invite);
@@ -1764,11 +1735,6 @@ mod tests {
             },
             "and spending it says nothing of the Invite shown"
         );
-        assert_eq!(
-            a.short_code_standing().borrow().state,
-            crate::protocol::ShortCodeState::Ended,
-            "the later Invite ended the code, and spending this changed nothing"
-        );
         later_holder
             .redeemer()
             .redeem_invite(redeeming(&later.invite))
@@ -1780,7 +1746,7 @@ mod tests {
         a.shutdown().await;
     }
 
-    /// At most one is alive for a key, it dies by its time, and a withdrawal
+    /// At most one is alive for a pin, it dies by its time, and a withdrawal
     /// ends it and any more.
     #[tokio::test]
     async fn a_bound_token_is_alone_short_lived_and_ended_by_a_withdrawal() {
@@ -1788,12 +1754,12 @@ mod tests {
         let [a, b] = [&dirs[0], &dirs[1]].map(server);
         let a = a.with_pair_back_timings(tokio::time::Duration::from_millis(1), SECOND);
         let way = serving(&a).await;
-        let b_key = b.identity_key().public_key().await.unwrap();
-        let id = offered_to(&a, &b_key);
+        let b_pin = b.identity_key().fingerprint_pin().await.unwrap();
+        let id = offered_to(&a, b_pin);
 
         let (_, dead) = a
             .pair_back
-            .issue_bound_invite(a.redeemer(), &b_key, id, std::slice::from_ref(&way))
+            .issue_bound_invite(a.redeemer(), b_pin, id, std::slice::from_ref(&way))
             .await
             .unwrap_or_else(|failure| panic!("{}", failure.message));
         tokio::time::sleep(tokio::time::Duration::from_millis(5)).await;
@@ -1808,12 +1774,12 @@ mod tests {
         let a = a.with_pair_back_timings(60 * SECOND, SECOND);
         let (_, superseded) = a
             .pair_back
-            .issue_bound_invite(a.redeemer(), &b_key, id, std::slice::from_ref(&way))
+            .issue_bound_invite(a.redeemer(), b_pin, id, std::slice::from_ref(&way))
             .await
             .unwrap_or_else(|failure| panic!("{}", failure.message));
         let (_, last) = a
             .pair_back
-            .issue_bound_invite(a.redeemer(), &b_key, id, std::slice::from_ref(&way))
+            .issue_bound_invite(a.redeemer(), b_pin, id, std::slice::from_ref(&way))
             .await
             .unwrap_or_else(|failure| panic!("{}", failure.message));
         assert_eq!(
@@ -1850,7 +1816,7 @@ mod tests {
         );
         assert!(
             a.pair_back
-                .issue_bound_invite(a.redeemer(), &b_key, id, std::slice::from_ref(&way))
+                .issue_bound_invite(a.redeemer(), b_pin, id, std::slice::from_ref(&way))
                 .await
                 .is_err(),
             "nothing more is issued for it"
@@ -1865,9 +1831,11 @@ mod tests {
     async fn a_redemption_a_crash_caught_midway_is_taken_back_as_the_server_starts() {
         let data = tempfile::tempdir().unwrap();
         let id = Uuid::new_v4();
+        let pin_a = Fingerprint::from_bytes([0xaa; 32]).to_hex();
+        let pin_b = Fingerprint::from_bytes([0xbb; 32]).to_hex();
         let peers = serde_json::json!([{
-            "id": "abcdef",
-            "public_key": [1, 2, 3],
+            "id": pin_a,
+            "pin": pin_a,
             "name": "a",
             "offer": {
                 "id": id,
@@ -1879,17 +1847,17 @@ mod tests {
         let remotes = serde_json::json!([
             {
                 "name": "a",
-                "fingerprint": "abcdef",
+                "fingerprint": pin_a,
                 "ways": [],
                 "status": "available",
-                "public_key": [1, 2, 3],
+                "server_pin": pin_a,
             },
             {
                 "name": "other",
-                "fingerprint": "012345",
+                "fingerprint": pin_b,
                 "ways": [],
                 "status": "available",
-                "public_key": [4, 5, 6],
+                "server_pin": pin_b,
             },
         ]);
         std::fs::write(data.path().join(PEERS_FILE), peers.to_string()).unwrap();

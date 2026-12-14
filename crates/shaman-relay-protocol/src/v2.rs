@@ -833,14 +833,11 @@ mod tests {
 
     #[test]
     fn hello_wire_format_interoperates_with_unstable_1_for_version_mismatch() {
-        // An unstable-1 Server Hello parses as a v2 ServerMessage::Hello so the
-        // Relay can reply with VersionNotSupported { behind: Side::Server }.
-        let v1_hello = serde_json::to_string(&crate::ServerMessage::Hello {
-            versions: vec![Version::Unstable(1)],
-            key: Bytes(vec![0x30, 0x59]),
-        })
-        .unwrap();
-        let parsed: ServerMessage = serde_json::from_str(&v1_hello).unwrap();
+        // An unstable-1 Server Hello JSON payload (carrying `"key"`) still
+        // parses as ServerMessage::Hello so an unstable-2 Relay replies with
+        // VersionNotSupported { behind: Side::Server }.
+        let v1_hello = r#"{"type":"hello","versions":["unstable-1"],"key":"MFk"}"#;
+        let parsed: ServerMessage = serde_json::from_str(v1_hello).unwrap();
         assert_eq!(
             parsed,
             ServerMessage::Hello {
@@ -849,20 +846,21 @@ mod tests {
             }
         );
 
-        // And a v2 Server Hello parses as an unstable-1 ServerMessage::Hello so
-        // an old Relay can reply with VersionNotSupported { behind: Side::Relay }.
-        let v2_hello = serde_json::to_string(&ServerMessage::Hello {
+        // And an unstable-2 Server Hello serializes its canonical identity
+        // under `"key"`, so an old Relay can parse it and report
+        // VersionNotSupported { behind: Side::Relay }.
+        let v2_hello = serde_json::to_value(ServerMessage::Hello {
             versions: SPOKEN.to_vec(),
             identity: Bytes(vec![0x01, 0x03]),
         })
         .unwrap();
-        let parsed_v1: crate::ServerMessage = serde_json::from_str(&v2_hello).unwrap();
         assert_eq!(
-            parsed_v1,
-            crate::ServerMessage::Hello {
-                versions: vec![Version::Unstable(2)],
-                key: Bytes(vec![0x01, 0x03]),
-            }
+            v2_hello,
+            serde_json::json!({
+                "type": "hello",
+                "versions": ["unstable-2"],
+                "key": "AQM",
+            })
         );
     }
 

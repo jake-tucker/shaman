@@ -14,10 +14,6 @@
 //! Every Secure Enclave blob is validated through [`AppleKeyEnvelope::decode_and_verify`]
 //! (magic, format, reserved bytes, length, BLAKE3 checksum, marker checksum, and
 //! algorithm tag) **before** any CryptoKit initializer is selected.
-//!
-//! Staged behind internal interfaces until cutover (#1146).
-
-#![cfg_attr(not(test), allow(dead_code))]
 
 use std::sync::Arc;
 
@@ -33,9 +29,9 @@ use shaman_macos_enclave::{
 };
 use zeroize::Zeroizing;
 
-use super::{HardwareSigning, macos::KeychainUnlocked};
+use super::HardwareSigning;
 use crate::{
-    secret_store::{ItemId, SecretStore, Stored},
+    secret_store::{ItemId, SecretStore, StoreUnavailable, Stored},
     serving::{
         identity_custody::{
             BackendCreateTarget, BackendCreatedKey, BackendError, IdentityBackend,
@@ -48,6 +44,10 @@ use crate::{
         },
     },
 };
+
+/// Whether the login keychain is there and unlocked, as a probe asks it,
+/// without asking its user anything: why not, where it is not.
+pub(crate) type KeychainUnlocked = Arc<dyn Fn() -> Result<(), StoreUnavailable> + Send + Sync>;
 
 /// Injectable Secure Enclave bridge seam for post-quantum macOS custody.
 ///
@@ -1152,10 +1152,7 @@ impl PqEnclaveKey for shaman_macos_enclave::Key {
 /// Builds the production macOS [`IdentityBackend`] using this Mac's Secure
 /// Enclave and the user's login keychain (`SecretNamespace::ServerIdentity`),
 /// preserving signed CLI and desktop helper sharing.
-///
-/// Staged for cutover (#1146).
 #[cfg(target_os = "macos")]
-#[allow(dead_code)]
 pub(crate) fn platform_macos_identity_backend(
     signing: HardwareSigning,
 ) -> Arc<dyn IdentityBackend> {
@@ -1197,8 +1194,12 @@ mod tests {
                 IdentityBuildKind, IdentityControls, InteractionMode, SelectedTarget,
                 SelectionDecision, StrategyControl,
             },
+            p256_der::p256_spki_from_xy,
         },
-        signer::{Signer as LegacySigner, SoftwareSigner as LegacyP256Signer},
+    };
+    use ring::{
+        rand::SystemRandom,
+        signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _},
     };
 
     const CHIP_LEN: usize = 16;
@@ -1258,7 +1259,7 @@ mod tests {
     enum FakeKeyMaterial {
         MlDsa87(Box<SoftwareMlDsa87Signer>),
         MlDsa65(Box<SoftwareMlDsa65Signer>),
-        P256(Box<LegacyP256Signer>),
+        P256(Box<EcdsaKeyPair>),
     }
 
     struct SpyFakeKey {
@@ -1388,7 +1389,12 @@ mod tests {
                     FakeKeyMaterial::MlDsa65(Box::new(SoftwareMlDsa65Signer::from_seed(&seed)))
                 }
                 KeyAlgorithm::P256 => FakeKeyMaterial::P256(Box::new(
-                    LegacyP256Signer::from_pkcs8(key_bytes).map_err(|_| refused())?,
+                    EcdsaKeyPair::from_pkcs8(
+                        &ECDSA_P256_SHA256_ASN1_SIGNING,
+                        key_bytes,
+                        &SystemRandom::new(),
+                    )
+                    .map_err(|_| refused())?,
                 )),
             };
             Ok(SpyFakeKey {
@@ -1409,7 +1415,12 @@ mod tests {
             match &self.material {
                 FakeKeyMaterial::MlDsa87(s) => s.public_key_bytes().to_vec(),
                 FakeKeyMaterial::MlDsa65(s) => s.public_key_bytes().to_vec(),
-                FakeKeyMaterial::P256(s) => LegacySigner::public_key(s.as_ref()),
+                FakeKeyMaterial::P256(s) => {
+                    let uncompressed = s.public_key().as_ref();
+                    let x: [u8; 32] = uncompressed[1..33].try_into().unwrap();
+                    let y: [u8; 32] = uncompressed[33..65].try_into().unwrap();
+                    p256_spki_from_xy(&x, &y).to_vec()
+                }
             }
         }
 
@@ -1434,7 +1445,11 @@ mod tests {
             let mut sig = match &self.material {
                 FakeKeyMaterial::MlDsa87(s) => s.sign_pure(message).unwrap().to_vec(),
                 FakeKeyMaterial::MlDsa65(s) => s.sign_pure(message).unwrap().to_vec(),
-                FakeKeyMaterial::P256(s) => LegacySigner::sign(s.as_ref(), message).unwrap(),
+                FakeKeyMaterial::P256(s) => s
+                    .sign(&SystemRandom::new(), message)
+                    .unwrap()
+                    .as_ref()
+                    .to_vec(),
             };
             if self.enclave.corrupt_signature.load(Ordering::SeqCst) {
                 sig[0] ^= 0xff;

@@ -221,15 +221,27 @@ impl IdentityAdmin {
         std::fs::create_dir_all(data_dir)
             .with_context(|| format!("create the data directory {data_dir:?}"))?;
         let timings = crate::server::ServerTimings::default();
-        let identity = IdentityKey::kept_in(
-            data_dir,
-            crate::serving::IdentityKeeping::for_this_machine(
-                config.channel(),
-                config.identity_store(),
-                timings.identity_store_timeout,
-                timings.identity_sign_timeout,
+        let keeping = crate::serving::IdentityKeeping::for_this_machine(
+            config.channel(),
+            config.identity_store(),
+            timings.identity_store_timeout,
+            timings.identity_sign_timeout,
+        );
+        // Automatically retire any pre-cutover legacy P-256 trust and consent
+        // before opening offline identity or pairing stores (ADR-0117).
+        let deleter = Arc::new(
+            crate::serving::PlatformLegacyExternalKeyDeleter::for_this_machine(
+                keeping.store.clone(),
             ),
         );
+        crate::serving::legacy_migration::ServerLegacyMigration::new(
+            data_dir.to_path_buf(),
+            Arc::new(crate::serving::legacy_migration::OfflineTrustTeardown),
+            deleter,
+        )
+        .run()
+        .context("retire pre-cutover legacy server identity state")?;
+        let identity = IdentityKey::kept_in(data_dir, keeping);
         let serving = ServingController::at_rest(identity.clone(), |identity| {
             crate::pairing::Redeemer::new(
                 data_dir,
@@ -289,6 +301,7 @@ impl IdentityAdmin {
         let mut remotes = inner.serving.redeemer().listing_changes();
         let mut relays = inner.relays.subscribe();
         let mut refusals = inner.identity.refusals();
+        let mut invalidations = inner.identity.custody().invalidations();
         let mut serving = inner.serving.serving();
         tokio::spawn(async move {
             loop {
@@ -297,6 +310,7 @@ impl IdentityAdmin {
                     changed = remotes.changed() => changed.is_ok(),
                     changed = relays.changed() => changed.is_ok(),
                     changed = refusals.changed() => changed.is_ok(),
+                    changed = invalidations.changed() => changed.is_ok(),
                     changed = serving.changed() => changed.is_ok(),
                 };
                 let Some(inner) = Weak::upgrade(&followed) else {
@@ -373,20 +387,20 @@ impl IdentityAdmin {
             .map(|inspected| inspected.policy.clone())
             .unwrap_or_else(|| IdentityPolicy::read(&inner.data_dir).unwrap_or_default());
         let strongest_software_tier = match &asked {
-            Some((_, raw_probed))
+            Some((_, raw_probed, Some(report)))
                 if matches!(legacy_backing, IdentityBacking::None)
                     && inspected.is_some()
                     && inner.run.release_build
                     && IdentityKey::probe_fallback_eligible(raw_probed) =>
             {
-                Some(inner.identity.probe_strongest_software_tier().await.into())
+                Some(IdentityKey::strongest_software_tier_from(report).into())
             }
             _ => None,
         };
         // Unasked, what was last found for a software-backed key is told,
         // which the hardware was asked of without changing anything.
         let hardware_probe = asked
-            .map(|(status, _)| status)
+            .map(|(status, _, _)| status)
             .or_else(|| match &legacy_backing {
                 IdentityBacking::Software { fingerprint, .. } => inner
                     .hardware_found()
@@ -398,9 +412,10 @@ impl IdentityAdmin {
         let record = self.local_record_state(&legacy_backing);
         let software_consent = self.software_consent_status();
         let upgrade_offer = self.upgrade_offer_for(&record);
+        let allow_software = effective_allow_software(&legacy_policy, software_consent);
         Ok(IdentityStatus {
             backing: self.backing(&legacy_backing, &legacy_policy),
-            allow_software: legacy_policy.allow_software.map(Into::into),
+            allow_software,
             dismissed_software_notice_fingerprint: legacy_policy
                 .dismissed_software_notice_fingerprint,
             blast_radius: self.blast_radius(),
@@ -475,7 +490,7 @@ impl IdentityAdmin {
 
     /// Records the result of a post-quantum capability probe for `fingerprint`
     /// so clients learn of the single strongest voluntary upgrade available.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn record_pq_probe_report(&self, fingerprint: &str, report: &ProbeReport) {
         *self.0.pq_upgrade_found() = Some(PqUpgradeFinding {
             fingerprint: fingerprint.to_owned(),
@@ -558,6 +573,19 @@ impl IdentityAdmin {
                 .into());
             }
         };
+        if self.replaces_in_hardware() {
+            let _ = PqIdentityPolicy::change_with(
+                &inner.data_dir,
+                crate::runtime::replace_private_file,
+                |policy| {
+                    policy.software_consent.revoke(SoftwareFallbackTier::System);
+                    policy.software_consent.revoke(SoftwareFallbackTier::File);
+                },
+            );
+            let _ = IdentityPolicy::change(&inner.data_dir, |policy| {
+                policy.allow_software = None;
+            });
+        }
         self.forget_what_the_key_said();
         self.resume(pause).await;
         drop(changing);
@@ -686,20 +714,35 @@ impl IdentityAdmin {
             .map(|settings| settings.borrow().settings.serving.clone())
     }
 
-    /// Asks the hardware whether it could keep a key now, and notes what it
-    /// answered for the software-backed key kept now, where one is.
-    async fn probe(&self) -> (HardwareProbeStatus, HardwareProbe) {
-        let (backend, probed) = self.0.identity.probe_hardware().await;
+    /// Asks the hardware whether it could keep a key now in ONE probe pass,
+    /// recording both hardware availability and voluntary PQ upgrade offers.
+    async fn probe(&self) -> (HardwareProbeStatus, HardwareProbe, Option<ProbeReport>) {
+        let report = self.0.identity.probe_pq_hardware().await.ok();
+        let (backend, probed) = match &report {
+            Some(report) => IdentityKey::classify_hardware_probe(report),
+            None => (
+                crate::serving::platform_hardware(),
+                HardwareProbe::Transient("identity capability probe failed".to_owned()),
+            ),
+        };
         let probe = probe_status(backend, &probed);
-        if let Ok(IdentityBacking::Software { fingerprint, .. }) =
-            self.0.identity.inspect().map(|inspected| inspected.backing)
-        {
-            *self.0.hardware_found() = Some(HardwareFinding {
-                fingerprint,
-                probe: probe.clone(),
-            });
+        if let Ok(inspected) = self.0.identity.inspect() {
+            if let IdentityBacking::Software { fingerprint, .. } = &inspected.backing {
+                *self.0.hardware_found() = Some(HardwareFinding {
+                    fingerprint: fingerprint.clone(),
+                    probe: probe.clone(),
+                });
+            }
+            if let Some(report) = &report
+                && let Ok(Some(fp)) = self.0.identity.fingerprint()
+            {
+                *self.0.pq_upgrade_found() = Some(PqUpgradeFinding {
+                    fingerprint: fp,
+                    capabilities: report.capabilities.clone(),
+                });
+            }
         }
-        (probe, probed)
+        (probe, probed, report)
     }
 
     /// `problem`, as this Server's own Clients are told it, on a route no
@@ -767,82 +810,37 @@ impl IdentityAdmin {
         }
     }
 
-    /// Reads the saved local identity record state from disk without probing
-    /// hardware or prompting for credentials (Spec #1130, #1123).
-    ///
-    /// When a PQ `server-identity.json` marker exists, distinguishes present,
-    /// unreadable, unusable, and unsupported records; when absent, falls back
-    /// to pre-cutover `backing`.
-    fn local_record_state(&self, backing: &IdentityBacking) -> LocalIdentityRecordState {
+    /// Reads the saved local post-quantum identity record state from disk
+    /// without probing hardware or prompting for credentials (Spec #1130, #1123).
+    fn local_record_state(&self, _backing: &IdentityBacking) -> LocalIdentityRecordState {
         let inner = &self.0;
-        let runtime_failure = inner.identity.refusals().borrow().clone();
-        // When legacy `inspect()` already parsed a pre-cutover `server-identity.json`
-        // (`Hardware` or `Software`), report it directly instead of re-parsing that
-        // legacy marker as a PQ marker (which would fail on missing `format`).
-        if !matches!(backing, IdentityBacking::None) {
-            if let Some(problem) = runtime_failure {
-                let fp = match backing {
-                    IdentityBacking::None => None,
-                    IdentityBacking::Hardware { fingerprint, .. }
-                    | IdentityBacking::Software { fingerprint, .. } => Some(fingerprint.clone()),
-                };
-                return LocalIdentityRecordState::Unusable {
-                    storage: None,
-                    algorithm: None,
-                    fingerprint: fp,
-                    detail: problem.cause,
-                };
-            }
-            return match backing {
-                IdentityBacking::None => LocalIdentityRecordState::Absent,
-                IdentityBacking::Hardware {
-                    backend,
-                    fingerprint,
-                } => LocalIdentityRecordState::Present {
-                    kind: IdentityKindId::Unknown,
-                    storage: format!("In the {backend}"),
-                    algorithm: "P-256".to_owned(),
-                    fingerprint: fingerprint.clone(),
-                    software_warning: None,
-                },
-                IdentityBacking::Software { tier, fingerprint } => {
-                    let (storage, storage_name) = match tier {
-                        SoftwareFallbackTier::System => (
-                            "In the platform credential store alone",
-                            "the platform credential store",
-                        ),
-                        SoftwareFallbackTier::File => (
-                            "In an owner-only file alone",
-                            "an owner-only file in the data directory",
-                        ),
-                    };
-                    LocalIdentityRecordState::Present {
-                        // Legacy pre-cutover P-256 software key: never mis-tag as PQ
-                        // SoftwareMlDsa87 or fabricate a PQ upgrade offer for it.
-                        kind: IdentityKindId::Unknown,
-                        storage: storage.to_owned(),
-                        algorithm: "P-256".to_owned(),
-                        fingerprint: fingerprint.clone(),
-                        software_warning: inner
-                            .run
-                            .release_build
-                            .then(|| software_risk_explanation(*tier, storage_name)),
-                    }
-                }
-            };
-        }
+        let runtime_failure = inner
+            .identity
+            .refusals()
+            .borrow()
+            .clone()
+            .map(|problem| problem.cause)
+            .or_else(|| {
+                inner
+                    .identity
+                    .custody()
+                    .invalidations()
+                    .borrow()
+                    .as_ref()
+                    .map(|inv| inv.problem.cause.clone())
+            });
         let marker_path = inner.data_dir.join(IDENTITY_MARKER_FILE);
         match IdentityMarker::read_file(&marker_path) {
             Ok(Some(validated)) => {
                 let storage = validated.marker.storage.display_location().to_owned();
                 let algorithm = pq_algorithm_label(validated.kind).to_owned();
                 let fingerprint = validated.fingerprint.to_hex();
-                if let Some(problem) = runtime_failure {
+                if let Some(detail) = runtime_failure {
                     return LocalIdentityRecordState::Unusable {
                         storage: Some(storage),
                         algorithm: Some(algorithm),
                         fingerprint: Some(fingerprint),
-                        detail: problem.cause,
+                        detail,
                     };
                 }
                 let software_warning = if inner.run.release_build {
@@ -868,12 +866,12 @@ impl IdentityAdmin {
                 LocalIdentityRecordState::Unreadable { detail }
             }
             Ok(None) => {
-                if let Some(problem) = runtime_failure {
+                if let Some(detail) = runtime_failure {
                     return LocalIdentityRecordState::Unusable {
                         storage: None,
                         algorithm: None,
                         fingerprint: None,
-                        detail: problem.cause,
+                        detail,
                     };
                 }
                 LocalIdentityRecordState::Absent
@@ -982,13 +980,24 @@ impl IdentityAdmin {
         };
         let upgrade_offer = self.upgrade_offer_for(&record);
         let software_consent = self.software_consent_status();
+        let allow_software = allow_software.or_else(|| {
+            software_consent.and_then(|consent| {
+                if consent.system {
+                    Some(protocol::SoftwareFallbackTier::System)
+                } else if consent.file {
+                    Some(protocol::SoftwareFallbackTier::File)
+                } else {
+                    None
+                }
+            })
+        });
         let standing = IdentityStanding {
             backing,
             allow_software,
             release_build: inner.run.release_build,
             blast_radius: self.blast_radius(),
             startup_serving_blocked: inner.startup_blocked().clone(),
-            runtime_permanent_failure: inner.identity.refusals().borrow().clone(),
+            runtime_permanent_failure: inner.identity.runtime_refusal(),
             record: Some(record),
             upgrade_offer,
             software_consent,
@@ -1112,6 +1121,23 @@ fn pq_upgrade_target_and_command(
 
 /// What the hardware, named `backend`, answered of whether it could keep a
 /// key now, as its user is told.
+fn effective_allow_software(
+    legacy_policy: &IdentityPolicy,
+    consent: Option<SoftwareTierConsentStatus>,
+) -> Option<protocol::SoftwareFallbackTier> {
+    legacy_policy.allow_software.map(Into::into).or_else(|| {
+        consent.and_then(|consent| {
+            if consent.system {
+                Some(protocol::SoftwareFallbackTier::System)
+            } else if consent.file {
+                Some(protocol::SoftwareFallbackTier::File)
+            } else {
+                None
+            }
+        })
+    })
+}
+
 fn probe_status(backend: &str, probed: &HardwareProbe) -> HardwareProbeStatus {
     let (outcome, cause, remediation) = match probed {
         HardwareProbe::Available => (HardwareProbeOutcome::Available, None, None),
@@ -1148,12 +1174,12 @@ mod tests {
 
     use super::*;
     use crate::{
-        pairing::{StoredRemote, fingerprint, relay::RELAYS_FILE},
+        pairing::{StoredRemote, relay::RELAYS_FILE},
         protocol::{IdentityProblemDisposition, Remote, RemoteStatus},
         secret_store::FakeSecretStore,
         serving::{
-            FakeHardwareKeyStore, FakeKind, HardwareCause, HardwareError, IdentityKeeping,
-            PermanentLossReason, Selection,
+            FakePqBackend, HardwareCause, HardwareError, IdentityKeeping, PermanentLossReason,
+            Selection,
         },
     };
 
@@ -1161,7 +1187,7 @@ mod tests {
     /// in software only as its machine allows, and what administers it.
     struct Fixture {
         directory: tempfile::TempDir,
-        hardware: Arc<FakeHardwareKeyStore>,
+        hardware: Arc<FakePqBackend>,
         store: Arc<FakeSecretStore>,
         selection: Selection,
         settings: watch::Sender<SettingsSnapshot>,
@@ -1169,10 +1195,11 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
+            let store = Arc::new(FakeSecretStore::default());
             Self {
                 directory: tempfile::tempdir().unwrap(),
-                hardware: Arc::new(FakeHardwareKeyStore::new(FakeKind::LinuxTpm)),
-                store: Arc::new(FakeSecretStore::default()),
+                hardware: Arc::new(FakePqBackend::new().with_store(store.clone())),
+                store,
                 selection: Selection::ReleaseBuild,
                 settings: watch::Sender::new(SettingsSnapshot::default()),
             }
@@ -1187,10 +1214,10 @@ mod tests {
                 self.path(),
                 IdentityKeeping {
                     store: self.store.clone(),
-                    hardware: self.hardware.clone(),
+                    backend: self.hardware.clone(),
                     selection: self.selection,
+                    strategy: None,
                     channel: "test".to_owned(),
-                    store_timeout: Duration::from_secs(10),
                 },
             )
         }
@@ -1228,18 +1255,30 @@ mod tests {
 
         /// Makes the first key in the file, as a machine with no hardware
         /// that allows the file does.
-        async fn key_in_file(&self) -> Vec<u8> {
-            IdentityPolicy {
-                allow_software: Some(SoftwareFallbackTier::File),
-                ..IdentityPolicy::default()
-            }
-            .write(self.path())
+        async fn key_in_file(&self) -> shaman_identity::Fingerprint {
+            PqIdentityPolicy::change_with(
+                self.path(),
+                crate::runtime::replace_private_file,
+                |policy| {
+                    policy.software_consent.grant(SoftwareFallbackTier::File);
+                },
+            )
             .unwrap();
             self.hardware
                 .set_probe(HardwareProbe::Unavailable(HardwareCause::NoBackend));
-            let key = self.identity().public_key().await.unwrap();
+            self.store.set_available(false);
+            let key = self.identity().fingerprint_pin().await.unwrap();
+            self.store.set_available(true);
             self.hardware.set_probe(HardwareProbe::Available);
             key
+        }
+
+        fn seed_file_path(&self) -> PathBuf {
+            let marker = self.read("server-identity.json");
+            let file_name = marker["storage"]["file_name"]
+                .as_str()
+                .expect("software file marker records file_name");
+            self.path().join(file_name)
         }
 
         /// Records two Peers, a tombstone, one Remote at `remote_way`, and
@@ -1249,17 +1288,18 @@ mod tests {
             let peer = |id: &str, key: u8| {
                 json!({
                     "id": id,
-                    "public_key": [key],
+                    "pin": shaman_identity::Fingerprint::from_bytes([key; 32]).to_hex(),
                     "capabilities": ["sessions:read"],
                     "posture_ceiling": "ask",
                 })
             };
             self.write("peers.json", &json!([peer("one", 1), peer("two", 2)]));
             self.write("revoked-peers.json", &json!(["gone"]));
+            let studio_pin = shaman_identity::Fingerprint::from_bytes([3; 32]);
             let remote = StoredRemote {
                 remote: Remote {
                     name: "studio".to_owned(),
-                    fingerprint: "studio-key".to_owned(),
+                    fingerprint: studio_pin.to_hex(),
                     ways: vec![crate::protocol::Way::Direct(remote_way)],
                     status: RemoteStatus::Available,
                     icon: None,
@@ -1267,7 +1307,7 @@ mod tests {
                     posture_ceiling: None,
                     identity: None,
                 },
-                public_key: vec![3],
+                server_pin: studio_pin,
                 answered: Vec::new(),
                 generation: 0,
                 offer: None,
@@ -1333,6 +1373,7 @@ mod tests {
             }
         );
 
+        let old_seed_path = fixture.seed_file_path();
         let begun = tokio::time::Instant::now();
         let rotated = admin.rotate().await.unwrap();
         assert!(
@@ -1340,7 +1381,7 @@ mod tests {
             "the Remote and Relay that never answer are given the budget alone"
         );
 
-        assert_eq!(rotated.old_fingerprint, Some(fingerprint(&old_key)));
+        assert_eq!(rotated.old_fingerprint, Some(old_key.to_hex()));
         assert_eq!(
             rotated.cleared,
             IdentityCleared {
@@ -1361,7 +1402,7 @@ mod tests {
                 rotated.status.backing
             );
         };
-        assert_eq!(backend, "TPM 2.0");
+        assert!(!backend.is_empty());
         assert_eq!(rotated.status.blast_radius, IdentityBlastRadius::default());
         assert_eq!(
             rotated.status.allow_software, None,
@@ -1379,18 +1420,15 @@ mod tests {
             ]),
             "each entry stays, with its choice to Serve through it, and no Login"
         );
-        assert_eq!(fixture.read("server-identity.json")["kept_in"], "linux_tpm");
-        assert!(
-            !fixture.path().join("server-identity.pk8").exists(),
-            "the old key is deleted"
-        );
+        assert_eq!(fixture.read("server-identity.json")["format"], 1);
+        assert!(!old_seed_path.exists(), "the old key file is deleted");
         assert_eq!(fixture.hardware.key_count(), 1);
 
-        let in_use = admin.0.identity.public_key().await.unwrap();
-        assert_eq!(&fingerprint(&in_use), new_fingerprint);
+        let in_use = admin.0.identity.fingerprint_pin().await.unwrap();
+        assert_eq!(&in_use.to_hex(), new_fingerprint);
         assert_ne!(in_use, old_key);
         assert_eq!(
-            fixture.identity().public_key().await.unwrap(),
+            fixture.identity().fingerprint_pin().await.unwrap(),
             in_use,
             "the next start gets the new key"
         );
@@ -1437,7 +1475,7 @@ mod tests {
             records
         );
         assert_eq!(fixture.read("server-identity.json"), marker);
-        assert_eq!(admin.0.identity.public_key().await.unwrap(), old_key);
+        assert_eq!(admin.0.identity.fingerprint_pin().await.unwrap(), old_key);
         assert_eq!(fixture.hardware.key_count(), 0, "nothing is left of it");
         assert_eq!(admin.status(false).await.unwrap().blast_radius.peers, 2);
     }
@@ -1467,7 +1505,7 @@ mod tests {
 
         admin.rotate().await.unwrap_err();
         assert_eq!(fixture.read("server-identity.json"), marker);
-        assert_eq!(admin.0.identity.public_key().await.unwrap(), old_key);
+        assert_eq!(admin.0.identity.fingerprint_pin().await.unwrap(), old_key);
         assert_eq!(
             fixture.hardware.key_count(),
             0,
@@ -1491,7 +1529,7 @@ mod tests {
         let (_remote, remote_way) = hanging();
         fixture.pair(remote_way, "https://relay.example.com");
         let admin = fixture.admin(false, false);
-        admin.0.identity.public_key().await.unwrap();
+        admin.0.identity.fingerprint_pin().await.unwrap();
         // Nothing can be renamed over a directory holding something.
         let marker = fixture.path().join("server-identity.json");
         fs::remove_file(&marker).unwrap();
@@ -1524,9 +1562,16 @@ mod tests {
         assert!(admin.0.serving.is_serving());
         assert!(admin.0.serving.address().is_some(), "the listener is open");
         assert_eq!(
-            Some(fingerprint(
-                &admin.0.serving.identity_key().public_key().await.unwrap()
-            )),
+            Some(
+                admin
+                    .0
+                    .serving
+                    .identity_key()
+                    .fingerprint_pin()
+                    .await
+                    .unwrap()
+                    .to_hex()
+            ),
             rotated.status.backing.fingerprint().map(str::to_owned)
         );
     }
@@ -1547,9 +1592,10 @@ mod tests {
         fixture.pair(remote_way, "https://relay.example.com");
         fixture.serve();
         let admin = fixture.admin(true, false);
+        let old_seed_path = fixture.seed_file_path();
         admin
             .dismiss_software_notice(IdentityNoticeDismissal {
-                fingerprint: fingerprint(&old_key),
+                fingerprint: old_key.to_hex(),
                 best_available: None,
             })
             .await
@@ -1571,7 +1617,7 @@ mod tests {
         paired.sort();
 
         let reset = admin.reset().await.unwrap();
-        assert_eq!(reset.old_fingerprint, Some(fingerprint(&old_key)));
+        assert_eq!(reset.old_fingerprint, Some(old_key.to_hex()));
         assert_eq!(
             reset.cleared,
             IdentityCleared {
@@ -1588,7 +1634,7 @@ mod tests {
         );
         assert_eq!(reset.status.dismissed_software_notice_fingerprint, None);
         assert!(!fixture.path().join("server-identity.json").exists());
-        assert!(!fixture.path().join("server-identity.pk8").exists());
+        assert!(!old_seed_path.exists());
         assert_eq!(fixture.read("peers.json"), json!([]));
         assert_eq!(fixture.read(RELAYS_FILE)[0]["logged_in"], false);
         assert!(!admin.0.serving.is_serving(), "Serving waits for a key");
@@ -1600,7 +1646,8 @@ mod tests {
         fixture
             .hardware
             .set_probe(HardwareProbe::Unavailable(HardwareCause::NoBackend));
-        let next = admin.0.identity.public_key().await.unwrap();
+        fixture.store.set_available(false);
+        let next = admin.0.identity.fingerprint_pin().await.unwrap();
         assert_ne!(next, old_key, "the next use makes a new key");
     }
 
@@ -1609,18 +1656,18 @@ mod tests {
     #[tokio::test]
     async fn resetting_lets_go_of_a_key_refused_for_good() {
         let fixture = Fixture::new();
-        let key = fixture.identity().public_key().await.unwrap();
+        let key = fixture.identity().fingerprint_pin().await.unwrap();
         fixture.hardware.fail_open(Some(|| {
             HardwareError::PermanentRefusal(PermanentLossReason::LinuxTpmIntegrity)
         }));
         let admin = fixture.admin(false, false);
-        admin.0.identity.public_key().await.unwrap_err();
+        admin.0.identity.fingerprint_pin().await.unwrap_err();
 
         let reset = admin.reset().await.unwrap();
-        assert_eq!(reset.old_fingerprint, Some(fingerprint(&key)));
+        assert_eq!(reset.old_fingerprint, Some(key.to_hex()));
         assert_eq!(fixture.hardware.key_count(), 0, "its key is deleted too");
         fixture.hardware.fail_open(None);
-        assert_ne!(admin.0.identity.public_key().await.unwrap(), key);
+        assert_ne!(admin.0.identity.fingerprint_pin().await.unwrap(), key);
     }
 
     /// Following how the identity stands asks the hardware nothing where no
@@ -1634,7 +1681,7 @@ mod tests {
             fixture.admin(true, true).start().is_none(),
             "no key, no probe"
         );
-        fixture.identity().public_key().await.unwrap();
+        fixture.identity().fingerprint_pin().await.unwrap();
         let probes = fixture.hardware.calls().probes;
         assert!(
             fixture.admin(true, true).start().is_none(),
@@ -1754,6 +1801,7 @@ mod tests {
         fixture
             .hardware
             .set_probe(HardwareProbe::Unavailable(HardwareCause::NoBackend));
+        fixture.store.set_available(false);
         fixture.serve();
         let admin = fixture.admin(true, true);
         admin.start();
@@ -1782,7 +1830,7 @@ mod tests {
             Some(protocol::SoftwareFallbackTier::File)
         );
         assert!(admin.0.serving.is_serving(), "Serving starts at once");
-        assert!(fixture.path().join("server-identity.pk8").exists());
+        assert!(fixture.seed_file_path().exists());
         assert_eq!(admin.standing().borrow().startup_serving_blocked, None);
 
         let status = admin.require_hardware().await.unwrap();
@@ -1802,7 +1850,7 @@ mod tests {
     async fn only_want_of_hardware_or_a_key_lost_for_good_is_told_as_blocked_serving() {
         let fixture = Fixture::new();
         fixture.key_in_file().await;
-        fs::remove_file(fixture.path().join("server-identity.pk8")).unwrap();
+        fs::remove_file(fixture.seed_file_path()).unwrap();
         fixture.serve();
         let admin = fixture.admin(true, true);
         let failed = admin
@@ -1819,11 +1867,7 @@ mod tests {
         fixture.key_in_file().await;
         let another = Fixture::new();
         another.key_in_file().await;
-        fs::copy(
-            another.path().join("server-identity.pk8"),
-            fixture.path().join("server-identity.pk8"),
-        )
-        .unwrap();
+        fs::copy(another.seed_file_path(), fixture.seed_file_path()).unwrap();
         fixture.serve();
         let admin = fixture.admin(true, true);
         let failed = admin
@@ -1869,7 +1913,6 @@ mod tests {
             !fixture.path().join("server-identity.json").exists(),
             "no key is made"
         );
-        assert!(!fixture.path().join("server-identity.pk8").exists());
     }
 
     /// The hardware refusing the key for good while it is in use is told to
@@ -1927,7 +1970,7 @@ mod tests {
         let admin = fixture.admin(true, true);
         admin
             .dismiss_software_notice(IdentityNoticeDismissal {
-                fingerprint: fingerprint(&key),
+                fingerprint: key.to_hex(),
                 best_available: None,
             })
             .await
@@ -2161,23 +2204,23 @@ mod tests {
         let fixture = Fixture::new();
         let admin = fixture.admin(true, true);
 
-        // 1. Legacy P-256 software key must NOT be tagged as SoftwareMlDsa87 and must NOT emit
-        //    a fake PQ upgrade_offer even when legacy hardware probe succeeds.
+        // 1. Post-cutover file-backed identity is SoftwareMlDsa87 and emits a
+        //    voluntary PQ upgrade offer when hardware ML-DSA-87 probes available.
         fixture.key_in_file().await;
         fixture.hardware.set_probe(HardwareProbe::Available);
-        let legacy = admin.status(true).await.unwrap();
-        match legacy.record.as_ref().unwrap() {
+        let software = admin.status(true).await.unwrap();
+        match software.record.as_ref().unwrap() {
             LocalIdentityRecordState::Present {
                 kind, algorithm, ..
             } => {
-                assert_eq!(*kind, IdentityKindId::Unknown);
-                assert_eq!(algorithm, "P-256");
+                assert_eq!(*kind, IdentityKindId::SoftwareMlDsa87);
+                assert_eq!(algorithm, "ML-DSA-87");
             }
-            other => panic!("expected legacy Present, got {other:?}"),
+            other => panic!("expected SoftwareMlDsa87 Present, got {other:?}"),
         }
-        assert_eq!(
-            legacy.upgrade_offer, None,
-            "legacy P-256 key must never fabricate a PQ upgrade offer"
+        assert!(
+            software.upgrade_offer.is_some(),
+            "software ML-DSA-87 key emits a PQ upgrade offer when hardware probes available"
         );
 
         // 2. Write a PQ SoftwareMlDsa87 marker and verify refresh() pushes Present (not Unreadable)

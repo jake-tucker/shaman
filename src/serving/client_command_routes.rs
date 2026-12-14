@@ -10,9 +10,9 @@ use tokio::sync::watch;
 use crate::{
     managed_client::Administration,
     protocol::{
-        AnswerOfferRequest, FetchShortInviteRequest, InviteRelays, InviteText, IssueInviteRequest,
-        OfferInviteRequest, PROTOCOL_VERSION, RecentWorkspaceRequest, RedeemInviteRequest,
-        RuntimeDescriptor, ServerIdentity, SettingMutation, ShortCode, UpdatePeerRequest,
+        AnswerOfferRequest, InviteRelays, InviteText, IssueInviteRequest, OfferInviteRequest,
+        PROTOCOL_VERSION, RecentWorkspaceRequest, RedeemInviteRequest, RuntimeDescriptor,
+        ServerIdentity, SettingMutation, UpdatePeerRequest,
     },
 };
 
@@ -107,12 +107,6 @@ async fn no_administration_command_asks_what_a_peer_may_ask() {
             relays: InviteRelays::Every,
             wsl: None,
             grant: Default::default(),
-        }).await,
-        "new_short_code" => administration.new_short_code().await,
-        "fetch_short_invite" => administration.fetch_short_invite(FetchShortInviteRequest {
-            server_key: "server-key".to_owned(),
-            relays: vec![relay.to_owned()],
-            code: ShortCode::from_random(&[0; 8]),
         }).await,
         "preview_invite" => administration.preview_invite(invite()).await,
         "redeem_invite" => administration.redeem_invite(RedeemInviteRequest {

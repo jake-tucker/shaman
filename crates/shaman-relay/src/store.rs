@@ -239,6 +239,7 @@ impl Store {
     /// and as the Server is told of it, by its provider and username — where
     /// there is such a Login and it stands, fresh enough where a login is
     /// required since `fresh_since`.
+    #[cfg(test)]
     pub(crate) async fn standing(
         &self,
         server_key: &[u8],
@@ -274,6 +275,7 @@ impl Store {
     /// The Account the Login tied to `server_key` stands under, by its id,
     /// where there is such a Login and it stands, fresh enough where a login
     /// is required since `fresh_since`.
+    #[cfg(test)]
     pub(crate) async fn account_of(
         &self,
         server_key: &[u8],
@@ -298,6 +300,7 @@ impl Store {
     /// `except`: the latest formed first, then by fingerprint, so one Login
     /// is always listed in one place among them, and no more than `at_most`
     /// of them, however many there are.
+    #[cfg(test)]
     pub(crate) async fn logins_under(
         &self,
         account: i64,
@@ -321,6 +324,7 @@ impl Store {
     /// The Logins tied to `joining` and to `serving`, with the Account
     /// whose id is `account`, where both stand under it — fresh enough
     /// where a login is required since `fresh_since`.
+    #[cfg(test)]
     pub(crate) async fn parties(
         &self,
         joining: &[u8],
@@ -415,6 +419,10 @@ impl Store {
     /// cap has come to since, and one moving from another Account takes a
     /// place it does not. A lapsed Account's Logins hold their places, so
     /// only a Server holding one of them restores it at its cap.
+    /// Test-only helper to insert raw-key rows when exercising store invariants
+    /// and legacy `unstable-1` purge behavior. Production code uses
+    /// [`Store::record_login_v2`] exclusively.
+    #[cfg(test)]
     pub(crate) async fn record_login(
         &self,
         provider: &str,
@@ -491,7 +499,7 @@ impl Store {
                     diesel::insert_into(logins::table)
                         .values((
                             logins::server_key.eq(&server_key),
-                            logins::fingerprint.eq(shaman_relay_protocol::fingerprint(&server_key)),
+                            logins::fingerprint.eq(legacy_unstable1_fingerprint(&server_key)),
                             logins::account_id.eq(account),
                             logins::hostname.eq(&hostname),
                             logins::formed_at.eq(now),
@@ -600,6 +608,7 @@ impl Store {
 
     /// Forgets the Login tied to `server_key`, answering whether there was
     /// one.
+    #[cfg(test)]
     pub(crate) async fn forget(&self, server_key: &[u8]) -> Result<bool> {
         let server_key = server_key.to_vec();
         self.run(move |connection| {
@@ -897,8 +906,8 @@ impl Store {
                         .load::<(Vec<u8>, String)>(connection)?;
                     let mut logins_removed = 0usize;
                     for (server_key, fingerprint) in login_rows {
-                        let is_legacy = shaman_relay_protocol::supports_key(&server_key)
-                            && shaman_relay_protocol::fingerprint(&server_key) == fingerprint;
+                        let is_legacy = is_legacy_unstable1_spki(&server_key)
+                            && legacy_unstable1_fingerprint(&server_key) == fingerprint;
                         if is_legacy {
                             logins_removed += diesel::delete(logins::table.find(&server_key))
                                 .execute(connection)?;
@@ -910,7 +919,7 @@ impl Store {
                         .load::<(i64, Vec<u8>)>(connection)?;
                     let mut removal_records_removed = 0usize;
                     for (id, server_key) in removed_rows {
-                        let is_legacy = shaman_relay_protocol::supports_key(&server_key);
+                        let is_legacy = is_legacy_unstable1_spki(&server_key);
                         if is_legacy {
                             removal_records_removed +=
                                 diesel::delete(removed_logins::table.find(id))
@@ -1402,6 +1411,42 @@ fn unix_seconds(time: SystemTime) -> i64 {
         .unwrap_or(0)
 }
 
+/// Canonical DER prefix of a legacy `unstable-1` P-256 `SubjectPublicKeyInfo`
+/// (uncompressed 65-byte point, 91 bytes total).
+const LEGACY_P256_SPKI_PREFIX: [u8; 27] = [
+    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
+    0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04,
+];
+
+/// Canonical DER prefix of a legacy `unstable-1` P-384 `SubjectPublicKeyInfo`
+/// (uncompressed 97-byte point, 120 bytes total).
+const LEGACY_P384_SPKI_PREFIX: [u8; 24] = [
+    0x30, 0x76, 0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x05, 0x2b,
+    0x81, 0x04, 0x00, 0x22, 0x03, 0x62, 0x00, 0x04,
+];
+
+/// Canonical DER prefix of a legacy `unstable-1` Ed25519 `SubjectPublicKeyInfo`
+/// (32-byte key, 44 bytes total).
+const LEGACY_ED25519_SPKI_PREFIX: [u8; 12] = [
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+];
+
+/// Positively identifies a pre-break `unstable-1` DER `SubjectPublicKeyInfo`
+/// (standalone P-256, P-384, or Ed25519) for startup purge only — never used
+/// for signature verification or authentication (ADR-0117).
+fn is_legacy_unstable1_spki(bytes: &[u8]) -> bool {
+    (bytes.len() == 91 && bytes.starts_with(&LEGACY_P256_SPKI_PREFIX))
+        || (bytes.len() == 120 && bytes.starts_with(&LEGACY_P384_SPKI_PREFIX))
+        || (bytes.len() == 44 && bytes.starts_with(&LEGACY_ED25519_SPKI_PREFIX))
+}
+
+/// Computes the pre-break `unstable-1` un-domain-separated BLAKE3 hex
+/// fingerprint of a legacy DER `SubjectPublicKeyInfo` strictly for positive
+/// identification during [`Store::purge_legacy_logins`] (ADR-0117).
+fn legacy_unstable1_fingerprint(bytes: &[u8]) -> String {
+    blake3::hash(bytes).to_hex().to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1602,7 +1647,7 @@ mod tests {
         );
         let laptop = logins
             .iter()
-            .find(|login| login.fingerprint == shaman_relay_protocol::fingerprint(b"laptop"))
+            .find(|login| login.fingerprint == legacy_unstable1_fingerprint(b"laptop"))
             .unwrap();
         assert_eq!(laptop.account, accounts[1].id);
         assert_eq!(laptop.hostname, "laptop again");
@@ -1958,7 +2003,7 @@ mod tests {
             .unwrap();
         let (removed, _) = store
             .remove_login(
-                &shaman_relay_protocol::fingerprint(&legacy_1),
+                &legacy_unstable1_fingerprint(&legacy_1),
                 UNIX_EPOCH + Duration::from_secs(30),
             )
             .await

@@ -43,5 +43,5 @@ pub use tls::{
     ConnectionAuthError, PeerAuthFailure, PqClientTls, PqClientVerifier, PqPinnedServerVerifier,
     PqServerTls, certified_client_leaf, certified_server_leaf, pq_client_config,
     pq_client_config_with_resolver, pq_server_config, pq_server_config_with_resolver,
-    pq_tls_accept_with_context, pq_tls_connect_with_context,
+    pq_tls_accept_with_context, pq_tls_connect_with_context, pq_tls_finish_handshake_with_context,
 };

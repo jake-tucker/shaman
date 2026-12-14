@@ -793,8 +793,6 @@ pub(super) fn command_for_serve_overlay_event(
             }
             (KeyCode::Char('i'), KeyModifiers::NONE) => Some(SemanticCommandId::ServeIssueInvite),
             (KeyCode::Char('c'), KeyModifiers::CONTROL) => Some(SemanticCommandId::ServeCopyInvite),
-            (KeyCode::Char('c'), KeyModifiers::NONE) => Some(SemanticCommandId::ServeCopyShortCode),
-            (KeyCode::Char('n'), KeyModifiers::NONE) => Some(SemanticCommandId::ServeNewShortCode),
             (KeyCode::Char('q'), KeyModifiers::NONE) => Some(SemanticCommandId::ServeShowQrCode),
             (KeyCode::Char('p'), KeyModifiers::NONE) => {
                 Some(SemanticCommandId::ServeInteractivePair)
@@ -899,7 +897,6 @@ pub(super) fn command_for_connect_overlay_event(
             if matches!(
                 mode,
                 ConnectInputMode::Invite
-                    | ConnectInputMode::Code
                     | ConnectInputMode::InteractiveCode
                     | ConnectInputMode::Name
             ) =>
@@ -1083,7 +1080,6 @@ pub(super) fn command_for_connect_overlay_event(
         }
         (
             ConnectInputMode::Invite
-            | ConnectInputMode::Code
             | ConnectInputMode::InteractiveRelay
             | ConnectInputMode::InteractiveCode
             | ConnectInputMode::Confirm
@@ -1095,18 +1091,12 @@ pub(super) fn command_for_connect_overlay_event(
             KeyModifiers::NONE,
         ) => Some(CommandId::InvokeSemantic(SemanticCommandId::ConnectConfirm)),
         (
-            ConnectInputMode::Invite
-            | ConnectInputMode::Code
-            | ConnectInputMode::InteractiveCode
-            | ConnectInputMode::Name,
+            ConnectInputMode::Invite | ConnectInputMode::InteractiveCode | ConnectInputMode::Name,
             KeyCode::Backspace,
             KeyModifiers::NONE,
         ) => Some(CommandId::DeleteConnectTextBackward),
         (
-            ConnectInputMode::Invite
-            | ConnectInputMode::Code
-            | ConnectInputMode::InteractiveCode
-            | ConnectInputMode::Name,
+            ConnectInputMode::Invite | ConnectInputMode::InteractiveCode | ConnectInputMode::Name,
             KeyCode::Char(character),
             KeyModifiers::NONE | KeyModifiers::SHIFT,
         ) => Some(CommandId::InsertConnectText(character.to_string())),

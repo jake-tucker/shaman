@@ -1,5 +1,4 @@
 use crate::support::PROGRESS_DEADLINE;
-use base64::Engine as _;
 use diesel::{
     Connection, QueryableByName, RunQueryDsl, SqliteConnection, connection::SimpleConnection,
     sql_types::BigInt,
@@ -77,7 +76,10 @@ use crate::support::provider as provider_support;
 use support::{
     observed_tcp_proxy::ObservedTcpProxy,
     read_runtime_descriptor, receive_initial_state, request_server_shutdown,
-    serving_connection::{PinnedTestServerCertificate, public_key_from_certificate},
+    serving_connection::{
+        fingerprint_from_certificate, fresh_identity, identity_from_certificate, identity_in,
+        identity_seed_path_in, pinned_tls_config,
+    },
     write_runtime_descriptor,
 };
 
@@ -176,36 +178,46 @@ impl rustls::client::danger::ServerCertVerifier for CaptureServerCertificate {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        shaman_tls::testing::ring_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
+        [0x0906, 0x0905, 0xFE45]
+            .into_iter()
+            .map(rustls::SignatureScheme::Unknown)
+            .collect()
+    }
+}
+
+#[derive(Debug)]
+struct StaticClientCert(std::sync::Arc<rustls::sign::CertifiedKey>);
+
+impl rustls::client::ResolvesClientCert for StaticClientCert {
+    fn resolve(
+        &self,
+        _root_hint_subjects: &[&[u8]],
+        _sigschemes: &[rustls::SignatureScheme],
+    ) -> Option<std::sync::Arc<rustls::sign::CertifiedKey>> {
+        Some(std::sync::Arc::clone(&self.0))
+    }
+
+    fn has_certs(&self) -> bool {
+        true
     }
 }
 
 async fn dial_with_unknown_certificate(
     address: std::net::SocketAddr,
 ) -> (std::io::Result<()>, Vec<u8>) {
-    let rcgen::CertifiedKey { cert, signing_key } =
-        rcgen::generate_simple_self_signed(vec!["unknown-peer".to_owned()])
-            .expect("generate unknown Peer identity");
+    let unknown = fresh_identity();
     let captured = std::sync::Arc::new(std::sync::Mutex::new(None));
     let verifier = CaptureServerCertificate {
         certificate: captured.clone(),
     };
-    let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-        shaman_tls::testing::ring_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("choose test TLS protocol versions")
-    .dangerous()
-    .with_custom_certificate_verifier(std::sync::Arc::new(verifier))
-    .with_client_auth_cert(
-        vec![cert.der().clone()],
-        rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
-            signing_key.serialize_der(),
-        )),
-    )
-    .expect("configure unknown Peer identity");
+    let tls = rustls::ClientConfig::builder_with_provider(shaman_tls::pq_pairing_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("choose test TLS protocol versions")
+        .dangerous()
+        .with_custom_certificate_verifier(std::sync::Arc::new(verifier))
+        .with_client_cert_resolver(std::sync::Arc::new(StaticClientCert(
+            shaman_pairing::pq::tls::certified_client_leaf(&unknown, None),
+        )));
     let stream = tokio::net::TcpStream::connect(address).await;
     let result = match stream {
         Ok(stream) => match tokio_rustls::TlsConnector::from(std::sync::Arc::new(tls))
@@ -278,46 +290,35 @@ async fn tls12_handshake_succeeds(address: std::net::SocketAddr) -> bool {
 async fn open_paired_health_connection(
     address: std::net::SocketAddr,
     identity_path: &std::path::Path,
-    server_public_key: Vec<u8>,
+    server_pin: shaman_identity::Fingerprint,
 ) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
-    let mut stream = open_paired_connection(address, identity_path, server_public_key).await;
+    let mut stream = open_paired_connection(address, identity_path, server_pin).await;
     let status = paired_health(&mut stream).await;
     assert!(status.contains("200 OK"), "{status}");
     stream
 }
 
 /// Opens a pinned-key connection to the Serving listener at `address` as
-/// the Server whose identity key is at `identity_path`.
+/// the Server whose identity is in `identity_path` (a data dir or raw seed file).
 async fn open_paired_connection(
     address: std::net::SocketAddr,
     identity_path: &std::path::Path,
-    server_public_key: Vec<u8>,
+    server_pin: shaman_identity::Fingerprint,
 ) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
-    let private_key = std::fs::read(identity_path).expect("read connecting Server identity");
-    let signing_key =
-        rcgen::KeyPair::try_from(private_key.as_slice()).expect("parse connecting Server identity");
-    let certificate = rcgen::CertificateParams::new(vec!["paired-test-client".to_owned()])
-        .unwrap()
-        .self_signed(&signing_key)
-        .unwrap();
-    let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-        shaman_tls::testing::ring_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .dangerous()
-    .with_custom_certificate_verifier(std::sync::Arc::new(PinnedTestServerCertificate {
-        expected_public_key: server_public_key,
-    }))
-    .with_client_auth_cert(
-        vec![certificate.der().clone()],
-        rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
-            private_key,
-        )),
-    )
-    .unwrap();
+    let signer = if identity_path.is_dir() {
+        identity_in(identity_path)
+    } else {
+        let seed_bytes = std::fs::read(identity_path).expect("read connecting Server seed");
+        let seed: [u8; shaman_identity::ML_DSA_SEED_LEN] = seed_bytes
+            .try_into()
+            .expect("32-byte ML-DSA-87 seed in software file");
+        shaman_identity::IdentitySigner::new(shaman_identity::SoftwareMlDsa87Signer::from_seed(
+            &seed,
+        ))
+    };
+    let tls = pinned_tls_config(&signer, None, server_pin, &[]);
     let stream = tokio::net::TcpStream::connect(address).await.unwrap();
-    tokio_rustls::TlsConnector::from(std::sync::Arc::new(tls))
+    tokio_rustls::TlsConnector::from(tls)
         .connect(
             rustls::pki_types::ServerName::try_from("localhost").unwrap(),
             stream,
@@ -400,66 +401,26 @@ async fn ends<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> bool {
 async fn open_invited_enrollment_connection(
     address: std::net::SocketAddr,
     invite: &str,
-) -> (
-    tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
-    String,
-) {
-    let encoded = invite
-        .strip_prefix("shaman-v1-")
-        .expect("test Invite uses the supported version");
-    let payload: serde_json::Value = serde_json::from_slice(
-        &base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(encoded)
-            .expect("decode test Invite"),
-    )
-    .expect("parse test Invite payload");
-    let server_public_key = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(payload["k"].as_str().expect("Invite carries a Server key"))
-        .expect("decode invited Server key");
-    let token = payload["t"]
-        .as_str()
-        .expect("Invite carries a token")
-        .to_owned();
-    let signing_key = rcgen::KeyPair::generate().expect("generate invited Peer identity");
-    let mut certificate_params = rcgen::CertificateParams::new(Vec::new()).unwrap();
-    certificate_params.distinguished_name = rcgen::DistinguishedName::new();
-    certificate_params
-        .distinguished_name
-        .push(rcgen::DnType::CommonName, format!("shaman-invite-{token}"));
-    let certificate = certificate_params.self_signed(&signing_key).unwrap();
-    let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-        shaman_tls::testing::ring_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .dangerous()
-    .with_custom_certificate_verifier(std::sync::Arc::new(PinnedTestServerCertificate {
-        expected_public_key: server_public_key,
-    }))
-    .with_client_auth_cert(
-        vec![certificate.der().clone()],
-        rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
-            signing_key.serialize_der(),
-        )),
-    )
-    .unwrap();
+) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
+    let parsed = shaman_pairing::invite_v2::parse_invite_v2(invite)
+        .expect("test Invite uses shaman-v2- format");
+    let signer = fresh_identity();
+    let tls = pinned_tls_config(&signer, Some(&parsed.token), parsed.serving_pin, &[]);
     let stream = tokio::net::TcpStream::connect(address).await.unwrap();
-    let stream = tokio_rustls::TlsConnector::from(std::sync::Arc::new(tls))
+    tokio_rustls::TlsConnector::from(tls)
         .connect(
             rustls::pki_types::ServerName::try_from("localhost").unwrap(),
             stream,
         )
         .await
-        .expect("open invited enrollment connection");
-    (stream, token)
+        .expect("open invited enrollment connection")
 }
 
-async fn send_enrollment_phase<S>(stream: &mut S, token: &str, phase: &str)
+async fn send_enrollment_phase<S>(stream: &mut S, phase: &str)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let body = serde_json::to_vec(&serde_json::json!({
-        "token": token,
         "protocol_version": PROTOCOL_VERSION,
         "phase": phase,
     }))
@@ -524,19 +485,16 @@ fn assert_logs_omit_key_material(log_dir: &std::path::Path, public_key: &[u8]) {
 
 fn assert_logs_omit_invite_material(log_dir: &std::path::Path, invite: &str) {
     let logs = read_logs(log_dir);
-    let payload = invite.strip_prefix("shaman-v1-").unwrap();
-    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(payload)
+    let parsed = shaman_pairing::invite_v2::parse_invite_v2(invite).unwrap();
+    let cn = parsed.token.enrollment_common_name();
+    let token = cn
+        .as_str()
+        .strip_prefix(shaman_pairing::invite_v2::ENROLLMENT_CN_PREFIX)
         .unwrap();
-    let payload: serde_json::Value = serde_json::from_slice(&payload).unwrap();
-    for secret in [
-        invite,
-        payload["k"].as_str().unwrap(),
-        payload["t"].as_str().unwrap(),
-    ] {
+    for secret in [invite, token] {
         assert!(
             !logs.contains(secret),
-            "Server Logs must never contain Invite, token, or key material"
+            "Server Logs must never contain Invite or token material"
         );
     }
 }
@@ -560,7 +518,7 @@ async fn serving_starts_and_stops_a_second_mtls_listener_without_disturbing_loca
         .expect("configure server")
         .with_data_dir(data_dir.path())
         .with_config_dir(config_dir.path());
-    let identity_path = config.data_dir().join("server-identity.pk8");
+    let identity_marker = config.data_dir().join("server-identity.json");
     let log_guard = logging::init(&config, Role::Server).expect("initialize Server Log");
     let timings = ServerTimings {
         shutdown_grace: Duration::from_millis(5),
@@ -580,7 +538,7 @@ async fn serving_starts_and_stops_a_second_mtls_listener_without_disturbing_loca
 
     assert_eq!(server.serving_address(), None);
     assert!(
-        !identity_path.exists(),
+        !identity_marker.exists(),
         "a local-only Server has no Serving identity"
     );
     local_client
@@ -603,6 +561,8 @@ async fn serving_starts_and_stops_a_second_mtls_listener_without_disturbing_loca
         .expect("Serving listener has bound before the mutation answers");
     assert_eq!(first_address.ip(), std::net::Ipv4Addr::LOCALHOST);
     assert_ne!(first_address.port(), 0);
+    assert!(identity_marker.exists());
+    let identity_path = identity_seed_path_in(config.data_dir());
     assert!(identity_path.exists());
     assert!(
         !tls12_handshake_succeeds(first_address).await,
@@ -629,7 +589,9 @@ async fn serving_starts_and_stops_a_second_mtls_listener_without_disturbing_loca
         unknown_peer.is_err(),
         "a dialer presenting an unenrolled client certificate must fail the TLS handshake"
     );
-    let first_public_key = public_key_from_certificate(&first_certificate);
+    let first_public_key = identity_from_certificate(&first_certificate)
+        .as_bytes()
+        .to_vec();
     let invite = local_client
         .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(
             first_address,
@@ -678,8 +640,8 @@ async fn serving_starts_and_stops_a_second_mtls_listener_without_disturbing_loca
         dial_with_unknown_certificate(replacement_address).await;
     assert!(unknown_peer.is_err());
     assert_eq!(
-        public_key_from_certificate(&replacement_certificate),
-        first_public_key,
+        identity_from_certificate(&replacement_certificate).as_bytes(),
+        first_public_key.as_slice(),
         "Serving reuses the Server identity generated on first Serve, as observed at the wire"
     );
 
@@ -790,7 +752,7 @@ async fn a_serving_server_issues_a_one_line_invite_with_its_chosen_ways() {
         .await
         .expect("issue Invite through the Server's local interface");
 
-    assert!(invite.invite.starts_with("shaman-v1-"));
+    assert!(invite.invite.starts_with("shaman-v2-"));
     assert!(!invite.invite.contains(['\r', '\n']));
     assert_eq!(invite.ways, vec![Way::Direct(address)]);
 
@@ -1205,7 +1167,7 @@ async fn paired_servers_with(name: &str, options: PairOptions<'_>) -> PairedServ
     let connecting_config = ServerConfig::new(connecting_state.path(), &connecting_channel)
         .expect("configure connecting Server");
     let connecting_data_dir = connecting_config.data_dir().to_path_buf();
-    let connecting_identity_path = connecting_data_dir.join("server-identity.pk8");
+    let connecting_identity_path = connecting_data_dir.clone();
     // A Provider double stands in for the built-in runtimes on this side too.
     // Those launch the developer's real harness CLIs, and a Codex Errand starts
     // `codex exec` in the Session's own Execution Directory. On Windows a
@@ -1650,7 +1612,7 @@ async fn disabling_serving_ends_a_live_peer_stream_without_disturbing_local_clie
     let mut in_flight_request = open_paired_health_connection(
         serving_address,
         &pair.connecting_identity_path,
-        public_key_from_certificate(&serving_certificate),
+        fingerprint_from_certificate(&serving_certificate),
     )
     .await;
     in_flight_request
@@ -2498,16 +2460,20 @@ async fn a_remote_catalog_interest_retries_a_transient_drop_with_injected_backof
     pair.wire.wait_for_connections(1).await;
 
     pair.wire.set_online(false).await;
-    assert_eq!(
-        timeout(PROGRESS_DEADLINE, next_session_catalog_event(&mut catalog))
-            .await
-            .expect("transient drop announces recovery")
-            .expect("Remote catalog interest remains live"),
-        ManagedEvent::Recovering(shaman::managed_client::RecoveryStatus {
-            attempt: 1,
-            retry_in: Duration::from_millis(5),
-            unreachable: None,
-        })
+    let event = timeout(PROGRESS_DEADLINE, next_session_catalog_event(&mut catalog))
+        .await
+        .expect("transient drop announces recovery")
+        .expect("Remote catalog interest remains live");
+    let ManagedEvent::Recovering(status) = event else {
+        panic!("expected Recovering, got {event:?}");
+    };
+    assert_eq!(status.attempt, 1);
+    assert_eq!(status.unreachable, None);
+    assert!(
+        status.retry_in >= Duration::from_micros(2500)
+            && status.retry_in <= Duration::from_millis(5),
+        "expected equal-jittered retry in [2.5ms, 5ms], got {:?}",
+        status.retry_in
     );
 
     pair.wire.set_online(true).await;
@@ -3533,7 +3499,8 @@ async fn malformed_foreign_superseded_spent_and_expired_invites_have_precise_err
 
     for (invite, expected) in [
         ("not-an-invite", SessionErrorCode::InvalidInvite),
-        ("shaman-v2-e30", SessionErrorCode::UnsupportedInviteVersion),
+        ("shaman-v1-e30", SessionErrorCode::UnsupportedInviteVersion),
+        ("shaman-v3-e30", SessionErrorCode::UnsupportedInviteVersion),
     ] {
         let preview_error = connecting_client
             .preview_invite(invite)
@@ -3736,30 +3703,32 @@ fn pairing_error_message(error: &anyhow::Error) -> &str {
         .message
 }
 
-/// `invite` with `edit` made to the list of ways it offers, as a hand-edited
-/// Invite would be pasted: still decodable, and still of this version.
-fn with_offered_ways(invite: &str, edit: impl FnOnce(&mut Vec<serde_json::Value>)) -> String {
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    let encoded = invite
-        .strip_prefix("shaman-v1-")
-        .expect("an Invite of this version");
-    let mut payload: serde_json::Value = serde_json::from_slice(
-        &URL_SAFE_NO_PAD
-            .decode(encoded)
-            .expect("an Invite's payload decodes"),
-    )
-    .expect("an Invite's payload is JSON");
-    let ways = payload
-        .as_object_mut()
-        .expect("an Invite's payload is an object")
-        .values_mut()
-        .find_map(serde_json::Value::as_array_mut)
-        .expect("an Invite offers its ways as a list");
-    edit(ways);
-    format!(
-        "shaman-v1-{}",
-        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).expect("encode the payload"))
-    )
+/// Hand-edits the raw binary ways section of a `shaman-v2-` Invite and
+/// re-encodes it with RFC 4648 lowercase unpadded base32, as a malformed
+/// pasted Invite would be.
+fn with_edited_v2_ways(invite: &str, edit: impl FnOnce(&mut Vec<u8>, usize)) -> String {
+    let parsed =
+        shaman_pairing::invite_v2::parse_invite_v2(invite).expect("an Invite of this version");
+    let mut binary =
+        shaman_pairing::invite_v2::encode_invite_v2_binary(&parsed).expect("encode v2 binary");
+    let ways_offset = 32 + 32 + 1 + usize::from(binary[64]);
+    edit(&mut binary, ways_offset);
+    const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut encoded = String::from("shaman-v2-");
+    let mut buffer: u32 = 0;
+    let mut bits: u8 = 0;
+    for byte in binary {
+        buffer = (buffer << 8) | u32::from(byte);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            encoded.push(ALPHABET[((buffer >> bits) & 0x1f) as usize] as char);
+        }
+    }
+    if bits > 0 {
+        encoded.push(ALPHABET[((buffer << (5 - bits)) & 0x1f) as usize] as char);
+    }
+    encoded
 }
 
 #[tokio::test]
@@ -3790,8 +3759,11 @@ async fn an_invite_offering_no_address_or_one_twice_is_refused_in_the_words_it_a
         .invite;
     // What the Connect overlay shows the reader who pastes either.
     for edited in [
-        with_offered_ways(&invite, Vec::clear),
-        with_offered_ways(&invite, |ways| ways.push(ways[0].clone())),
+        with_edited_v2_ways(&invite, |bytes, ways_offset| bytes.truncate(ways_offset)),
+        with_edited_v2_ways(&invite, |bytes, ways_offset| {
+            let first = bytes[ways_offset..].to_vec();
+            bytes.extend_from_slice(&first);
+        }),
     ] {
         let error = pair
             .connecting_client
@@ -3962,10 +3934,10 @@ async fn removing_a_peer_closes_the_connection_that_enrolled_it() {
         .await
         .unwrap();
 
-    let (mut enrollment_connection, token) =
+    let mut enrollment_connection =
         open_invited_enrollment_connection(address, &invite.invite).await;
-    send_enrollment_phase(&mut enrollment_connection, &token, "prepare").await;
-    send_enrollment_phase(&mut enrollment_connection, &token, "commit").await;
+    send_enrollment_phase(&mut enrollment_connection, "prepare").await;
+    send_enrollment_phase(&mut enrollment_connection, "commit").await;
     let peer = serving_client.list_peers().await.unwrap().remove(0);
     serving_client.remove_peer(&peer.id).await.unwrap();
 
@@ -3990,14 +3962,14 @@ async fn removing_a_peer_closes_every_connection_it_holds() {
     let pair = paired_servers("peer-removal-every-connection").await;
     let serving_address = pair.serving.serving_address().unwrap();
     let (_, serving_certificate) = dial_with_unknown_certificate(serving_address).await;
-    let serving_public_key = public_key_from_certificate(&serving_certificate);
+    let serving_public_key = fingerprint_from_certificate(&serving_certificate);
     let mut connections = Vec::new();
     for _ in 0..3 {
         connections.push(
             open_paired_health_connection(
                 serving_address,
                 &pair.connecting_identity_path,
-                serving_public_key.clone(),
+                serving_public_key,
             )
             .await,
         );
@@ -4030,7 +4002,7 @@ async fn removing_a_peer_that_withdrew_and_paired_again_closes_what_it_kept_open
     let mut kept = open_paired_health_connection(
         serving_address,
         &pair.connecting_identity_path,
-        public_key_from_certificate(&serving_certificate),
+        fingerprint_from_certificate(&serving_certificate),
     )
     .await;
 
@@ -4082,7 +4054,7 @@ async fn removing_a_peer_paired_again_closes_what_it_opened_while_it_was_removed
     let pair = paired_servers("peer-removed-and-paired-again").await;
     let serving_address = pair.serving.serving_address().unwrap();
     let (_, serving_certificate) = dial_with_unknown_certificate(serving_address).await;
-    let serving_public_key = public_key_from_certificate(&serving_certificate);
+    let serving_public_key = fingerprint_from_certificate(&serving_certificate);
     let peer = pair.serving_client.list_peers().await.unwrap().remove(0);
     pair.serving_client.remove_peer(&peer.id).await.unwrap();
     let mut opened = open_paired_connection(
@@ -4166,7 +4138,7 @@ async fn removing_a_peer_paired_again_closes_an_idle_connection_it_opened_while_
     let mut idle = open_paired_connection(
         serving_address,
         &pair.connecting_identity_path,
-        public_key_from_certificate(&serving_certificate),
+        fingerprint_from_certificate(&serving_certificate),
     )
     .await;
     let status = paired_health(&mut idle).await;
@@ -4194,7 +4166,7 @@ async fn an_idle_connection_a_removed_key_opened_is_not_carried_past_a_later_rem
     let mut idle = open_paired_connection(
         serving_address,
         &pair.connecting_identity_path,
-        public_key_from_certificate(&serving_certificate),
+        fingerprint_from_certificate(&serving_certificate),
     )
     .await;
     let status = paired_health(&mut idle).await;
@@ -4259,7 +4231,7 @@ async fn pairing_records_survive_restart_and_removing_the_peer_ends_the_pairing(
     let address = serving.serving_address().unwrap();
     let (unknown_peer, serving_certificate) = dial_with_unknown_certificate(address).await;
     assert!(unknown_peer.is_err());
-    let serving_public_key = public_key_from_certificate(&serving_certificate);
+    let serving_public_key = fingerprint_from_certificate(&serving_certificate);
 
     let connecting_state = tempfile::tempdir().expect("create connecting state directory");
     let connecting_data = tempfile::tempdir().expect("create connecting data directory");
@@ -4335,15 +4307,15 @@ async fn pairing_records_survive_restart_and_removing_the_peer_ends_the_pairing(
         .expect("reconnect after both Servers restart using keys alone");
     let mut live_connection = open_paired_health_connection(
         serving.serving_address().unwrap(),
-        &connecting_config.data_dir().join("server-identity.pk8"),
+        connecting_config.data_dir(),
         serving_public_key,
     )
     .await;
 
     for path in [
-        serving_config.data_dir().join("server-identity.pk8"),
+        identity_seed_path_in(serving_config.data_dir()),
         serving_config.data_dir().join("peers.json"),
-        connecting_config.data_dir().join("server-identity.pk8"),
+        identity_seed_path_in(connecting_config.data_dir()),
         connecting_config.data_dir().join("remotes.json"),
     ] {
         #[cfg(unix)]
@@ -4875,7 +4847,7 @@ async fn an_invite_address_presenting_the_wrong_server_key_fails_closed() {
 /// each connection dialled to it and every certificate a dialer shows it.
 struct Tls12OnlyServer {
     address: std::net::SocketAddr,
-    public_key: Vec<u8>,
+    pin: shaman_identity::Fingerprint,
     dialled: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     shown: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
     task: tokio::task::JoinHandle<()>,
@@ -4922,7 +4894,7 @@ impl Tls12OnlyServer {
         });
         Self {
             address,
-            public_key: public_key_from_certificate(cert.der()),
+            pin: fresh_identity().fingerprint(),
             dialled,
             shown,
             task,
@@ -4931,24 +4903,21 @@ impl Tls12OnlyServer {
 
     /// An Invite naming this Server's key and offering its address alone.
     fn invite(&self) -> String {
-        handmade_invite(Way::Direct(self.address), &self.public_key)
+        handmade_invite(Way::Direct(self.address), self.pin)
     }
 }
 
-/// An Invite, as a Serving Server holding `public_key` would issue one,
+/// An Invite, as a Serving Server holding `pin` would issue one,
 /// offering `way` alone.
-fn handmade_invite(way: Way, public_key: &[u8]) -> String {
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    let payload = serde_json::json!({
-        "w": [way],
-        "k": URL_SAFE_NO_PAD.encode(public_key),
-        "t": URL_SAFE_NO_PAD.encode([7_u8; 32]),
-        "h": "workstation",
-    });
-    format!(
-        "shaman-v1-{}",
-        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).expect("encode the payload"))
-    )
+fn handmade_invite(way: Way, pin: shaman_identity::Fingerprint) -> String {
+    shaman_pairing::invite_v2::encode_invite_v2(&shaman_pairing::invite_v2::InviteV2 {
+        serving_pin: pin,
+        token: shaman_pairing::invite_v2::InviteToken::from_bytes([7_u8; 32]),
+        hostname: "workstation".to_owned(),
+        ways: vec![way],
+    })
+    .expect("encode handmade v2 invite")
+    .to_string()
 }
 
 impl Drop for Tls12OnlyServer {
@@ -5201,7 +5170,8 @@ async fn an_https_proxy_is_sent_nothing_and_its_way_fails() {
 
     let error = client
         .redeem_invite(RedeemInviteRequest {
-            invite: handmade_invite(Way::Direct(way.address), b"the Serving Server's key").into(),
+            invite: handmade_invite(Way::Direct(way.address), fresh_identity().fingerprint())
+                .into(),
             name: Some("workstation".to_owned()),
             ways: Vec::new(),
             pair_back: false,
@@ -5257,8 +5227,8 @@ async fn a_pinned_serving_setting_is_adopted_at_each_startup_with_the_same_ident
         .expect("configure server")
         .with_data_dir(data_dir.path())
         .with_config_dir(config_dir.path());
-    let identity_path = config.data_dir().join("server-identity.pk8");
-    assert!(!identity_path.exists());
+    let identity_marker = config.data_dir().join("server-identity.json");
+    assert!(!identity_marker.exists());
 
     let timings = ServerTimings {
         shutdown_grace: Duration::from_millis(5),
@@ -5272,10 +5242,11 @@ async fn a_pinned_serving_setting_is_adopted_at_each_startup_with_the_same_ident
         .expect("startup adopts the pinned Serving setting");
     assert_eq!(first_address.ip(), std::net::Ipv4Addr::LOCALHOST);
     assert_ne!(first_address.port(), 0);
-    assert!(identity_path.exists());
+    assert!(identity_marker.exists());
+    assert!(identity_seed_path_in(config.data_dir()).exists());
     let (unknown_peer, first_certificate) = dial_with_unknown_certificate(first_address).await;
     assert!(unknown_peer.is_err());
-    let first_public_key = public_key_from_certificate(&first_certificate);
+    let first_pin = fingerprint_from_certificate(&first_certificate);
     first.shutdown().await.expect("stop first Server");
 
     let replacement = server::spawn_with_timings(config, timings)
@@ -5288,8 +5259,8 @@ async fn a_pinned_serving_setting_is_adopted_at_each_startup_with_the_same_ident
         dial_with_unknown_certificate(replacement_address).await;
     assert!(unknown_peer.is_err());
     assert_eq!(
-        public_key_from_certificate(&replacement_certificate),
-        first_public_key,
+        fingerprint_from_certificate(&replacement_certificate),
+        first_pin,
         "a durable Serving Setting reuses the per-channel Server identity at the wire"
     );
     replacement

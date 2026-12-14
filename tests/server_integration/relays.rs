@@ -68,8 +68,6 @@ mod pinning;
 mod plain_http;
 #[path = "relays/serving.rs"]
 mod serving;
-#[path = "relays/short_invite.rs"]
-mod short_invite;
 
 /// A side of a Pairing too old for this build to speak with.
 const OLDER: PairingProtocol = PairingProtocol {
@@ -482,10 +480,7 @@ impl TestServer {
 
     /// The fingerprint of this Server's identity key.
     fn fingerprint(&self) -> String {
-        let key = std::fs::read(self.config.data_dir().join("server-identity.pk8"))
-            .expect("read the Server's identity key");
-        let key = rcgen::KeyPair::try_from(key.as_slice()).expect("decode the identity key");
-        shaman_relay_protocol::fingerprint(&rcgen::PublicKeyData::subject_public_key_info(&key))
+        crate::support::serving_connection::identity_pin_in(self.config.data_dir()).to_hex()
     }
 }
 
@@ -1267,8 +1262,8 @@ async fn a_relay_speaking_another_protocol_version_is_refused_saying_which_side_
     };
     let server = TestServer::start("relay-version-mismatch").await;
     for (relay_version, behind) in [
-        (Version::Unstable(spoken + 1), "this Server is behind"),
-        (Version::Unstable(spoken - 1), "the Relay is behind"),
+        (Version::Unstable(spoken + 1), "this server is behind"),
+        (Version::Unstable(spoken - 1), "the relay is behind"),
     ] {
         let relay = TestRelay::speaking(vec![relay_version]).await;
         server.client.add_relay(relay.address()).await.unwrap();
@@ -1300,7 +1295,7 @@ async fn a_relay_speaking_another_protocol_version_is_refused_saying_which_side_
         })
         .await;
     let why = unreachable.unreachable.unwrap();
-    assert!(why.message.contains("this Server is behind"), "{why:?}");
+    assert!(why.message.contains("this server is behind"), "{why:?}");
     assert_eq!(
         unreachable.account,
         Some(account("octocat")),
@@ -1542,18 +1537,15 @@ async fn a_relay_whose_certificate_this_machine_does_not_trust_is_not_reached() 
     let certificate =
         rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned(), "localhost".to_owned()])
             .expect("mint a certificate no trust store holds");
-    let tls =
-        rustls::ServerConfig::builder_with_provider(Arc::new(shaman_tls::testing::ring_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![certificate.cert.der().clone()],
-                rustls::pki_types::PrivateKeyDer::Pkcs8(
-                    certificate.signing_key.serialize_der().into(),
-                ),
-            )
-            .unwrap();
+    let tls = rustls::ServerConfig::builder_with_provider(shaman_tls::pq_relay_https_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certificate.cert.der().clone()],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(certificate.signing_key.serialize_der().into()),
+        )
+        .unwrap();
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
@@ -1944,7 +1936,7 @@ async fn a_relay_choosing_a_version_the_server_never_offered_is_proven_nothing()
         SessionErrorCode::RelayProtocolMismatch
     );
     assert!(
-        refused.to_string().contains("this Server is behind"),
+        refused.to_string().contains("this server is behind"),
         "{refused:#}"
     );
     assert_eq!(

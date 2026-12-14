@@ -191,13 +191,6 @@ sysinfo = { version = "0.40.4", default-features = false, features = ["system"] 
 # reports them (ADR-0085). Pure Rust, with no dependencies at its defaults.
 similar = "3.2.1"
 socket2 = "0.6.5"
-# Holds a peer's SPAKE2 message to one point written the one way, which spake2 itself does not check (ADR-0065). The
-# same curve25519-dalek spake2 builds.
-curve25519-dalek = { version = "4.1.3", default-features = false }
-# The balanced PAKE a short Invite is delivered by: RustCrypto's SPAKE2, on the last stable release (ADR-0065). It
-# newly compiles curve25519-dalek and fiat-crypto, and second copies of hkdf 0.12, hmac 0.12 and sha2 0.10, beside the
-# newer ones secret-service and copilot-sdk build.
-spake2 = "0.4.0"
 subtle = "2.6.1"
 tempfile = "3.21.0"
 # Reads the tar archives an ACP Registry install downloads. Without its defaults it reads no extended attributes, so
@@ -257,8 +250,6 @@ shaman-pairing = { path = "crates/shaman-pairing", features = ["test-support"] }
 shaman-tls = { path = "crates/shaman-tls", features = ["test-support"] }
 # The Pairing wire's schema, whose routes the Serving side's tests hold to what a Peer may ask.
 shaman-pairing-wire = { path = "crates/shaman-pairing-wire" }
-# Holds SPAKE2's randomness still, to show a short Invite's exchange differs by a code nowhere it should not.
-rand_core = "0.6.4"
 # A real Relay in-process, which the Relay tests drive a Server against.
 shaman-relay = { path = "crates/shaman-relay" }
 # What the Secure Enclave answers, which the Secure Enclave store's tests answer as on every platform, where a stand-in

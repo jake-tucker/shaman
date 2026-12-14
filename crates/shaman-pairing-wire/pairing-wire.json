@@ -1,6 +1,6 @@
 {
-  "protocol_version": 146,
-  "protocol_floor": 144,
+  "protocol_version": 147,
+  "protocol_floor": 147,
   "headers": {
     "accept-encoding": {
       "encoding": "text",
@@ -100,9 +100,6 @@
     }
   },
   "messages": {
-    "invite": {
-      "$ref": "#/$defs/InvitePayload"
-    },
     "refusal": {
       "$ref": "#/$defs/SessionError"
     }
@@ -4774,9 +4771,6 @@
     "EnrollmentRequest": {
       "type": "object",
       "properties": {
-        "token": {
-          "type": "string"
-        },
         "protocol_version": {
           "type": "integer",
           "format": "uint32",
@@ -4800,7 +4794,6 @@
         }
       },
       "required": [
-        "token",
         "protocol_version",
         "phase"
       ]
@@ -6471,32 +6464,6 @@
         }
       ],
       "x-unknown-kinds": "tolerated"
-    },
-    "InvitePayload": {
-      "type": "object",
-      "properties": {
-        "w": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/Way"
-          }
-        },
-        "k": {
-          "type": "string"
-        },
-        "t": {
-          "type": "string"
-        },
-        "h": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "w",
-        "k",
-        "t",
-        "h"
-      ]
     },
     "InviteText": {
       "type": "string"
@@ -15702,22 +15669,6 @@
         },
         {
           "type": "string",
-          "const": "short_code_not_live"
-        },
-        {
-          "type": "string",
-          "const": "short_code_dead"
-        },
-        {
-          "type": "string",
-          "const": "short_code_being_tried"
-        },
-        {
-          "type": "string",
-          "const": "short_code_key_mismatch"
-        },
-        {
-          "type": "string",
           "const": "pair_back_not_offerable"
         },
         {
@@ -19749,61 +19700,6 @@
         "started_at",
         "kind"
       ]
-    },
-    "Way": {
-      "oneOf": [
-        {
-          "type": "object",
-          "properties": {
-            "direct": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "direct"
-          ],
-          "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "properties": {
-            "relay": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "relay"
-          ],
-          "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "properties": {
-            "wsl": {
-              "type": "object",
-              "properties": {
-                "port": {
-                  "type": "integer",
-                  "format": "uint32",
-                  "minimum": 0
-                }
-              },
-              "required": [
-                "port"
-              ]
-            }
-          },
-          "required": [
-            "wsl"
-          ],
-          "additionalProperties": false
-        },
-        {
-          "type": "string",
-          "const": "unknown"
-        }
-      ],
-      "x-unknown-kinds": "tolerated"
     },
     "WorkEnding": {
       "oneOf": [
