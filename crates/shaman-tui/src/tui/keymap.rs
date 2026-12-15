@@ -288,6 +288,21 @@ pub(super) fn command_for_context_overlay_event(event: InputEvent) -> Option<Com
 /// snoozes and `c` checks, and Esc closes it. Its confirmation, stacked over
 /// it, takes Enter to apply and Esc to cancel, and nothing else.
 pub(super) fn command_for_update_event(event: InputEvent, confirming: bool) -> Option<CommandId> {
+    if let InputEvent::Mouse(mouse) = event {
+        let position = Position::new(mouse.column, mouse.row);
+        return match mouse.kind {
+            MouseEventKind::Up(MouseButton::Left) => Some(CommandId::ClickAt { position }),
+            MouseEventKind::ScrollUp if !confirming => Some(CommandId::WheelAt {
+                position,
+                direction: ScrollDirection::Up,
+            }),
+            MouseEventKind::ScrollDown if !confirming => Some(CommandId::WheelAt {
+                position,
+                direction: ScrollDirection::Down,
+            }),
+            _ => None,
+        };
+    }
     let InputEvent::Key(key) = event else {
         return None;
     };

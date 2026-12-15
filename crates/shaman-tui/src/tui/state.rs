@@ -3333,6 +3333,10 @@ impl TuiState {
     /// Browser takes every step over its box, the Aside and the Sidebar every
     /// step over their own columns, and the Transcript every other.
     fn wheel_at(&mut self, position: Position, direction: ScrollDirection) {
+        if self.update.is_open() && !self.metrics_view.is_open() {
+            self.update.wheel_at(position, direction, WHEEL_SCROLL_ROWS);
+            return;
+        }
         // Over the Directory Browser the wheel moves its tree, and never
         // what the browser stands over.
         if self.directory_browser.wheel_at(
@@ -8089,7 +8093,12 @@ impl Application {
         // what its key does, and one anywhere else inside it moves nothing.
         if self.state.update.is_open() && !self.state.metrics_view.is_open() {
             return match self.state.update.targets.at(position) {
-                Some(command) => self.invoke_semantic(command),
+                Some(super::update::UpdateTarget::Command(command)) => {
+                    self.invoke_semantic(command)
+                }
+                Some(super::update::UpdateTarget::Link(url)) => {
+                    Ok(ApplicationTransition::OpenHyperlink(url))
+                }
                 None => Ok(ApplicationTransition::Continue),
             };
         }

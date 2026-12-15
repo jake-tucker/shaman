@@ -1733,20 +1733,20 @@ pub(crate) mod update {
                     tag: format!("v{TARGET}"),
                     published_at: Some(SessionTimestamp(1_764_806_400_000)),
                     markdown: "### Features\n\
-                        - Automated updates, verified by signature and rolled back if the new version fails to start\n\
-                        - A usage metrics view with spending trends and per-model token breakdowns\n\
-                        - Onboarding that sets up providers and workspace roots on first launch\n\
-                        ### Bug Fixes\n\
-                        - Keep the context breakdown steady while a turn streams"
+                        - **updater**: Automated updates, verified by Ed25519 signature and rolled back if the new build fails to start ([a1b2c3d](https://github.com/jake-tucker/shaman/commit/a1b2c3d))\n\
+                        - **metrics**: Usage metrics view with spending trends and per-model token breakdowns ([b2c3d4e](https://github.com/jake-tucker/shaman/commit/b2c3d4e))\n\
+                        - **onboarding**: Guided setup for providers and workspace roots on first launch ([c3d4e5f](https://github.com/jake-tucker/shaman/commit/c3d4e5f))\n\
+                        ### Fixes\n\
+                        - **transcript**: Keep the `context` breakdown steady while a turn streams ([d4e5f60](https://github.com/jake-tucker/shaman/commit/d4e5f60))"
                         .to_owned(),
                 },
                 ReleaseNoteEntry {
                     version: "0.5.4".to_owned(),
                     tag: "v0.5.4".to_owned(),
                     published_at: Some(SessionTimestamp(1_764_288_000_000)),
-                    markdown: "### Bug Fixes\n\
-                        - Keep the login shell's environment across server restarts\n\
-                        - Load a provider's skills before the first turn begins"
+                    markdown: "### Fixes\n\
+                        - **server**: Keep the login shell's environment across restarts ([e5f6012](https://github.com/jake-tucker/shaman/commit/e5f6012))\n\
+                        - **skills**: Load a provider's skills before the first turn begins ([f601234](https://github.com/jake-tucker/shaman/commit/f601234))"
                         .to_owned(),
                 },
             ],

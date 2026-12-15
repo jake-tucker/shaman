@@ -5,7 +5,7 @@
 //! What such rows say was written by anyone, so every row passes through
 //! [`cleaned`] on its way to a cell, whatever was made plain before it.
 
-use std::{borrow::Cow, cell::Cell, ops::Range};
+use std::{borrow::Cow, cell::Cell, collections::HashMap, ops::Range, rc::Rc};
 
 use ratatui::{
     Frame,
@@ -22,14 +22,91 @@ use crate::{
     tui::{
         event_loop::frame_backend::register_hyperlink,
         issues::first_shown,
+        markdown,
         pointer_targets::PointerTargets,
         selection::SelectionSurface,
         slots::truncate_to_width,
         state::TuiState,
-        text_layout::{TextLayout, draw_row},
+        text_layout::{StyledLayout, StyledLine, TextLayout, draw_row},
+        transcript::hyperlink_ranges,
         wrapped_text::WrappedText,
     },
 };
+
+/// The lines of one body laid out as Markdown.
+pub(super) type RenderedBody = Rc<Vec<StyledLine>>;
+
+/// Bodies laid out as Markdown, for the width and Theme they were drawn at:
+/// those the last frame read, and no others.
+#[derive(Clone, Debug, Default)]
+pub(in crate::tui) struct RenderedBodies {
+    theme: Option<Theme>,
+    /// By the width each is laid out at, with whether the frame being drawn has read it.
+    bodies: HashMap<(u16, String), (bool, RenderedBody)>,
+}
+
+impl RenderedBodies {
+    pub(super) fn body(&mut self, body: &str, theme: &Theme, width: u16) -> RenderedBody {
+        if self.theme != Some(*theme) {
+            self.bodies.clear();
+            self.theme = Some(*theme);
+        }
+        let (read, lines) = self
+            .bodies
+            .entry((width, body.to_owned()))
+            .or_insert_with(|| {
+                let mut lines = markdown::render_issue(body, theme, width);
+                for span in lines.iter_mut().flat_map(|line| &mut line.spans) {
+                    if let Cow::Owned(content) = drawn(&span.content) {
+                        span.content = content;
+                    }
+                }
+                (true, Rc::new(lines))
+            });
+        *read = true;
+        Rc::clone(lines)
+    }
+
+    /// Lets go of what the frame just drawn did not read.
+    pub(super) fn keep_read(&mut self) {
+        self.bodies
+            .retain(|_, (read, _)| std::mem::replace(read, false));
+    }
+}
+
+/// `lines` of Markdown wrapped over rows of `width`, behind `lead`.
+pub(super) fn prose<T>(
+    lines: &[StyledLine],
+    lead: &str,
+    lead_style: Style,
+    width: usize,
+) -> Vec<Row<T>> {
+    let room = u16::try_from(width.saturating_sub(lead.width())).unwrap_or(u16::MAX);
+    let mut rows = Vec::new();
+    for line in lines {
+        for drawn in StyledLayout::new(line, room).rows() {
+            let links = hyperlink_ranges(line, drawn, 0, usize::from(room))
+                .into_iter()
+                .map(|link| {
+                    let from = lead.width() + link.column;
+                    (from, from + link.width, link.target)
+                })
+                .collect();
+            let mut spans = if lead.is_empty() {
+                Vec::new()
+            } else {
+                vec![Span::styled(lead.to_owned(), lead_style)]
+            };
+            spans.extend(drawn.line.spans.iter().cloned());
+            rows.push(Row {
+                line: Line::from(spans),
+                targets: Vec::new(),
+                links,
+            });
+        }
+    }
+    rows
+}
 
 /// One drawn row, and the columns of it a pointer may act on.
 #[derive(Clone, Debug)]

@@ -9,6 +9,7 @@ use shaman_protocol::update::UpdateState;
 
 use super::Surface;
 use super::parts::{self, NotesFoot, UPDATE_ICON};
+use crate::theme::Styles;
 use crate::window::Window;
 
 /// The sheet's width at most, in points.
@@ -46,10 +47,11 @@ fn fact(key: &str, label: &str, value: String, kit: &Kit) -> El {
 /// Pushes the split sheet and its scrim into `layer` while it stands; it stays beneath the confirmation it opens. Until
 /// the updater has said how it stands the sheet says it is reading it, and with no release newer than the one running
 /// it says how the updater stands and offers a check.
-pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
+pub(crate) fn view(window: &Window, styles: &Styles, styles_version: u64, layer: &mut Vec<El>) {
     if window.update.surface != Surface::Sheet {
         return;
     }
+    let kit = &styles.kit;
     let c = &kit.c;
     let standing = window.model.update();
     let newer = standing
@@ -113,7 +115,8 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                         NOTES_HEIGHT,
                         false,
                         NotesFoot::GitHub,
-                        kit,
+                        styles,
+                        styles_version,
                     )),
                 None => left.child(
                     text(match (&snapshot.state, standing.never_checks_words()) {

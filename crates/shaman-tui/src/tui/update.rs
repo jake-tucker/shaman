@@ -11,12 +11,13 @@
 //! [`UpdateAnswer`], which the run loop carries out.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     io::Write,
     path::{Path, PathBuf},
     process::Command,
 };
 
+use ratatui::layout::{Position, Rect};
 use shaman_client_model::update::{
     Pending, UpdateHeard, UpdateIndicator, UpdateOffer, UpdateStanding, download_percent,
     track_words,
@@ -28,7 +29,8 @@ use crate::protocol::update::{UpdateEligibility, UpdateState};
 use super::{
     commands::SemanticCommandId,
     pointer_targets::PointerTargets,
-    state::{Application, ApplicationTransition, TuiState},
+    render::rows::RenderedBodies,
+    state::{Application, ApplicationTransition, ScrollDirection, TuiState},
 };
 
 /// What the TUI says as it leaves a Server that was updated under it, where
@@ -98,6 +100,14 @@ enum Said {
     Snoozed(String),
 }
 
+/// What a pointer press inside `/update` acts on: an action or button, or a
+/// web link inside the release notes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum UpdateTarget {
+    Command(SemanticCommandId),
+    Link(String),
+}
+
 /// `/update` as the TUI holds it: which of its surfaces stands, and where
 /// its keys stand.
 #[derive(Clone, Debug, Default)]
@@ -111,9 +121,13 @@ pub(super) struct UpdateSurface {
     pub(super) notes_page: Cell<usize>,
     /// How many rows the release notes came to as the last frame drew them.
     pub(super) notes_rows: Cell<usize>,
+    /// Where the last frame drew the release notes pane, for mouse-wheel scrolling.
+    pub(super) notes_area: Cell<Rect>,
+    /// Release note bodies laid out as Markdown, cached for the last frame's width and Theme.
+    pub(super) rendered: RefCell<RenderedBodies>,
     said: Option<Said>,
-    /// Where the last frame drew each action, and the confirmation's buttons.
-    pub(super) targets: PointerTargets<SemanticCommandId>,
+    /// Where the last frame drew each action, confirmation button, and release-notes link.
+    pub(super) targets: PointerTargets<UpdateTarget>,
 }
 
 impl UpdateSurface {
@@ -131,6 +145,28 @@ impl UpdateSurface {
 
     pub(super) fn notes_scroll(&self) -> usize {
         self.notes_scroll
+    }
+
+    /// Scrolls the release notes when the wheel moves over them; consumes the
+    /// wheel while `/update` is open so it never reaches what stands behind.
+    pub(super) fn wheel_at(
+        &mut self,
+        position: Position,
+        direction: ScrollDirection,
+        rows: usize,
+    ) -> bool {
+        if !self.is_open() {
+            return false;
+        }
+        if !self.confirming() && self.notes_area.get().contains(position) {
+            let step = isize::try_from(rows).unwrap_or(isize::MAX);
+            let delta = match direction {
+                ScrollDirection::Up => -step,
+                ScrollDirection::Down => step,
+            };
+            self.scroll_notes(delta);
+        }
+        true
     }
 
     /// Scrolls the release notes by `rows`, no further than the last frame

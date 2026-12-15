@@ -8,8 +8,6 @@
 //! tracker keeps — labels, logins, states, scopes — are made plain here, where
 //! they are shown.
 
-use std::{borrow::Cow, collections::HashMap, rc::Rc};
-
 use ratatui::{
     Frame,
     layout::{Position, Rect},
@@ -32,7 +30,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::{
     centered_rect, feedback_style,
-    rows::{self, Field, SheetSurface, bold, chip, chip_rows, foot, wrapped},
+    rows::{self, Field, SheetSurface, bold, chip, chip_rows, foot, prose, wrapped},
 };
 use crate::{
     protocol::{
@@ -42,13 +40,10 @@ use crate::{
     theme::Theme,
     tui::{
         issues::{INBOX_ROW_HEIGHT, IssuesKey, IssuesTarget, first_shown},
-        markdown,
         selection::{SelectionFrame, SelectionSurface},
         side_column::SideColumn,
         slots::truncate_to_width,
         state::{ComposerMode, TuiState},
-        text_layout::{StyledLayout, StyledLine},
-        transcript::hyperlink_ranges,
         wrapped_text::WrappedText,
     },
 };
@@ -63,73 +58,6 @@ const SHEET_WIDTH: u16 = 76;
 type Row = rows::Row<IssuesTarget>;
 type Chip = rows::Chip<IssuesTarget>;
 type DrawnSheet = rows::DrawnSheet<IssuesTarget>;
-
-/// The lines of one body laid out as Markdown.
-type RenderedBody = Rc<Vec<StyledLine>>;
-
-/// Bodies laid out as Markdown, for the width and Theme they were drawn at:
-/// those the last frame's issue holds, and no others.
-#[derive(Clone, Debug, Default)]
-pub(in crate::tui) struct RenderedBodies {
-    theme: Option<Theme>,
-    /// By the width each is laid out at, a comment's standing in from a
-    /// body's, with whether the frame being drawn has read it.
-    bodies: HashMap<(u16, String), (bool, RenderedBody)>,
-}
-
-impl RenderedBodies {
-    fn body(&mut self, body: &str, theme: &Theme, width: u16) -> RenderedBody {
-        if self.theme != Some(*theme) {
-            self.bodies.clear();
-            self.theme = Some(*theme);
-        }
-        let (read, lines) = self
-            .bodies
-            .entry((width, body.to_owned()))
-            .or_insert_with(|| {
-                let mut lines = markdown::render_issue(body, theme, width);
-                for span in lines.iter_mut().flat_map(|line| &mut line.spans) {
-                    if let Cow::Owned(content) = drawn(&span.content) {
-                        span.content = content;
-                    }
-                }
-                (true, Rc::new(lines))
-            });
-        *read = true;
-        Rc::clone(lines)
-    }
-
-    /// Lets go of what the frame just drawn did not read.
-    fn keep_read(&mut self) {
-        self.bodies
-            .retain(|_, (read, _)| std::mem::replace(read, false));
-    }
-}
-
-/// `lines` of Markdown wrapped over rows of `width`, behind `lead`.
-fn prose(lines: &[StyledLine], lead: &str, lead_style: Style, width: usize) -> Vec<Row> {
-    let room = u16::try_from(width.saturating_sub(lead.width())).unwrap_or(u16::MAX);
-    let mut rows = Vec::new();
-    for line in lines {
-        for drawn in StyledLayout::new(line, room).rows() {
-            let links = hyperlink_ranges(line, drawn, 0, usize::from(room))
-                .into_iter()
-                .map(|link| {
-                    let from = lead.width() + link.column;
-                    (from, from + link.width, link.target)
-                })
-                .collect();
-            let mut spans = vec![Span::styled(lead.to_owned(), lead_style)];
-            spans.extend(drawn.line.spans.iter().cloned());
-            rows.push(Row {
-                line: Line::from(spans),
-                targets: Vec::new(),
-                links,
-            });
-        }
-    }
-    rows
-}
 
 /// Draws `rows` from the top of `area`, as [`rows::draw`] does, the web pages
 /// among them kept for a key to open.

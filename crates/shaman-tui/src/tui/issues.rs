@@ -218,7 +218,7 @@ pub(super) struct IssuesSurface {
     pub(super) field_width: Cell<u16>,
     caret: FieldCaret<TextField>,
     /// Bodies already laid out as Markdown, kept while they are drawn.
-    pub(super) rendered: std::cell::RefCell<super::render::issues::RenderedBodies>,
+    pub(super) rendered: std::cell::RefCell<super::render::rows::RenderedBodies>,
 }
 
 impl Default for IssuesSurface {

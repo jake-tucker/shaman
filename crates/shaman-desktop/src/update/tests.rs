@@ -10,7 +10,8 @@ use shaman_client_model::update::{JournalReading, UpdateAnswer, UpdateAsk};
 use shaman_client_runtime::{Replies, RuntimeEvent, RuntimeRequest};
 use shaman_managed_client::AnotherRelease;
 use shaman_protocol::update::{
-    ApplyJournal, ApplyPhase, InstallKind, UpdateEligibility, UpdateSnapshot, UpdateState,
+    ApplyJournal, ApplyPhase, InstallKind, ReleaseNoteEntry, ReleaseNotesResponse,
+    UpdateEligibility, UpdateSnapshot, UpdateState,
 };
 use shaman_protocol::{Health, LifecycleState, ServerIdentity, SessionTimestamp};
 
@@ -1105,4 +1106,222 @@ fn every_run_of_the_app_claims_a_rollback_as_the_same_claimant() {
         std::env::temp_dir().join("shaman"),
     );
     assert_eq!(config.clone().notice_claimant, config.notice_claimant);
+}
+
+fn joined_text(rt: &Runtime<Window>, key: &str) -> String {
+    crate::testing::within(rt, key)
+        .into_iter()
+        .filter_map(|element| element.text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn click_text_within(rt: &mut Runtime<Window>, key: &str, needle: &str) {
+    let element = crate::testing::within(rt, key)
+        .into_iter()
+        .find(|element| element.text.as_deref() == Some(needle))
+        .unwrap_or_else(|| panic!("no element saying {needle:?} within {key:?}"));
+    let [x, y, _, h] = element.rect;
+    let point = (x + 4.0, y + h / 2.0);
+    rt.pointer_down(point.0, point.1);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(point.0, point.1);
+    rt.frame(0.0);
+}
+
+fn secondary_click_text_within(rt: &mut Runtime<Window>, key: &str, needle: &str) {
+    let element = crate::testing::within(rt, key)
+        .into_iter()
+        .find(|element| element.text.as_deref() == Some(needle))
+        .unwrap_or_else(|| panic!("no element saying {needle:?} within {key:?}"));
+    let [x, y, _, h] = element.rect;
+    let point = (x + 4.0, y + h / 2.0);
+    rt.secondary_down(point.0, point.1);
+    rt.secondary_up(point.0, point.1);
+    rt.frame(0.0);
+}
+
+#[test]
+fn the_split_sheet_renders_markdown_safely_and_opens_or_copies_web_links() {
+    let mut window = attached();
+    window.stands(snapshot(ready()));
+    press(&mut window.rt, PILL_KEY);
+    let commit_url = "https://github.com/jake-tucker/shaman/commit/abc1234";
+    let image_url = "https://example.test/shot.png";
+    let compare_url = "https://github.com/jake-tucker/shaman/compare/v0.5.3...v0.6.0";
+    window.answer(UpdateAnswer::ReleaseNotes {
+        target: TARGET.to_owned(),
+        notes: Ok(ReleaseNotesResponse {
+            entries: vec![ReleaseNoteEntry {
+                version: TARGET.to_owned(),
+                tag: format!("v{TARGET}"),
+                published_at: Some(SessionTimestamp(1_764_806_400_000)),
+                markdown: format!(
+                    "### Features\n\
+                     - **desktop**: Render `markdown` ([def5678]({commit_url}))\n\
+                     - [abc1234]({commit_url})\n\
+                     - [Bad](javascript:alert(1))\n\
+                     - Raw <!-- secret --><span>hi</span> and \u{202E}clean&#x200B;text\n\n\
+                     ![Shot]({image_url})"
+                ),
+            }],
+            release_url: notes().release_url,
+            compare_url: compare_url.to_owned(),
+            truncated: true,
+        }),
+    });
+    press(&mut window.rt, "update-full-notes");
+    assert_eq!(window.rt.state.update.surface, Surface::Sheet);
+
+    let shown = joined_text(&window.rt, "update-sheet-notes");
+    for expected in [
+        "Features",
+        "desktop",
+        "markdown",
+        "def5678",
+        "abc1234",
+        "Bad",
+        "Raw hi and cleantext",
+        "Shot",
+    ] {
+        assert!(shown.contains(expected), "{expected:?} in:\n{shown}");
+    }
+    for forbidden in [
+        "**desktop**",
+        "`markdown`",
+        "[def5678](",
+        "Added",
+        "secret",
+        "<span>",
+        "\u{202E}",
+        "\u{200B}",
+    ] {
+        assert!(!shown.contains(forbidden), "{forbidden:?} in:\n{shown}");
+    }
+    assert!(
+        crate::testing::within(&window.rt, "update-sheet-notes")
+            .iter()
+            .all(|element| element.role != "image"),
+        "remote images are never fetched or drawn as broken image blocks"
+    );
+
+    click_text_within(&mut window.rt, "update-sheet-notes", "abc1234");
+    assert_eq!(
+        window.recorded.opened.borrow().as_slice(),
+        [commit_url.to_owned()]
+    );
+
+    click_text_within(&mut window.rt, "update-sheet-notes", "Shot");
+    assert_eq!(
+        window.recorded.opened.borrow().as_slice(),
+        [commit_url.to_owned(), image_url.to_owned()]
+    );
+
+    click_text_within(&mut window.rt, "update-sheet-notes", "Bad");
+    assert_eq!(
+        window.recorded.opened.borrow().as_slice(),
+        [commit_url.to_owned(), image_url.to_owned()],
+        "non-web links must not open"
+    );
+
+    secondary_click_text_within(&mut window.rt, "update-sheet-notes", "abc1234");
+    let menu = window
+        .rt
+        .popup_menu()
+        .expect("secondary press on a web link opens a copy menu");
+    let copy_id = menu
+        .entries()
+        .iter()
+        .find_map(|entry| match entry {
+            rune::PopupEntry::Item(item) if item.title() == "Copy link" => {
+                Some(item.id().to_owned())
+            }
+            _ => None,
+        })
+        .expect("menu offers Copy link");
+    window
+        .rt
+        .resolve_popup(Some(&copy_id))
+        .expect("resolve popup");
+    window.rt.frame(0.0);
+    assert_eq!(
+        window.recorded.copied.borrow().as_slice(),
+        [commit_url.to_owned()]
+    );
+
+    press(&mut window.rt, "update-sheet-notes-compare");
+    assert_eq!(
+        window.recorded.opened.borrow().as_slice(),
+        [
+            commit_url.to_owned(),
+            image_url.to_owned(),
+            compare_url.to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn the_band_popover_renders_the_newest_releases_full_markdown_with_skipped_count() {
+    let mut window = attached();
+    window.stands(snapshot(ready()));
+    press(&mut window.rt, PILL_KEY);
+    let fifth_url = "https://github.com/jake-tucker/shaman/commit/5555555";
+    window.answer(UpdateAnswer::ReleaseNotes {
+        target: TARGET.to_owned(),
+        notes: Ok(ReleaseNotesResponse {
+            entries: vec![
+                ReleaseNoteEntry {
+                    version: TARGET.to_owned(),
+                    tag: format!("v{TARGET}"),
+                    published_at: Some(SessionTimestamp(1_764_806_400_000)),
+                    markdown: format!(
+                        "### Features\n\
+                         - **one**: First item\n\
+                         - Second item\n\
+                         - Third item\n\
+                         ### Fixes\n\
+                         - Fourth item\n\
+                         - [Fifth item]({fifth_url})"
+                    ),
+                },
+                ReleaseNoteEntry {
+                    version: "0.5.4".to_owned(),
+                    tag: "v0.5.4".to_owned(),
+                    published_at: None,
+                    markdown: "### Fixes\n- Older release item".to_owned(),
+                },
+            ],
+            release_url: notes().release_url,
+            compare_url: notes().compare_url,
+            truncated: false,
+        }),
+    });
+
+    let shown = joined_text(&window.rt, "update-popover-notes");
+    for expected in [
+        "Features",
+        "one: First item",
+        "Fixes",
+        "Fourth item",
+        "Fifth item",
+    ] {
+        assert!(shown.contains(expected), "{expected:?} in:\n{shown}");
+    }
+    assert!(!shown.contains("**one**"), "{shown}");
+    assert!(!shown.contains("Added"), "{shown}");
+    assert!(
+        !shown.contains("Older release item"),
+        "popover shows only the newest release:\n{shown}"
+    );
+    assert_eq!(
+        text_of(&window.rt, "update-popover-notes-skipped"),
+        "+ 1 skipped version"
+    );
+    assert!(present(&window.rt, "update-full-notes"));
+
+    click_text_within(&mut window.rt, "update-popover-notes", "Fifth item");
+    assert_eq!(
+        window.recorded.opened.borrow().as_slice(),
+        [fifth_url.to_owned()]
+    );
 }

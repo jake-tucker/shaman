@@ -177,7 +177,7 @@ impl ResponsiveDetail {
 mod integrations;
 pub(super) mod issues;
 pub(super) mod pull_requests;
-mod rows;
+pub(super) mod rows;
 mod serve;
 mod update;
 mod wsl;

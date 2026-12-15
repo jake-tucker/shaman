@@ -9,10 +9,13 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Paragraph},
 };
-use shaman_client_model::update::{
-    ApplyStep, LocalWork, NOT_CHECKED, ReleaseNotesReading, apply_step_words, download_percent,
-    install_kind_words, manual_reason_words, release_note_items, rollback_reassurance,
-    rolling_back_words, scope_sentence, track_words, verification_items, working_sentence,
+use shaman_client_model::{
+    issues::plain,
+    update::{
+        ApplyStep, LocalWork, NOT_CHECKED, ReleaseNotesReading, apply_step_words, download_percent,
+        install_kind_words, manual_reason_words, rollback_reassurance, rolling_back_words,
+        scope_sentence, track_words, verification_items, working_sentence,
+    },
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -27,10 +30,10 @@ use super::super::{
     slots::{SlotText, truncate_middle_to_width, truncate_to_width},
     spinner,
     state::TuiState,
-    update::{DEV_BUILD, IndicatorTone, NON_LASTING, actions, indicator_words},
+    update::{DEV_BUILD, IndicatorTone, NON_LASTING, UpdateTarget, actions, indicator_words},
 };
 use super::{
-    SplitBox, centered_rect, clear_over, record_overlay_selection_parts, titled_overlay_block,
+    SplitBox, centered_rect, clear_over, record_overlay_selection_parts, rows, titled_overlay_block,
 };
 
 /// The width `/update` splits at, past its border and margin, narrower than
@@ -135,35 +138,64 @@ pub(in crate::tui) fn render_inspector(
 /// The release notes, scrolled as the reader left them, with where to read
 /// them whole at their foot.
 fn render_notes(frame: &mut Frame<'_>, state: &TuiState, area: Rect, theme: &Theme) {
+    state.update.notes_area.set(area);
     let width = usize::from(area.width);
     let standing = state.model.update();
-    let mut head = vec![Line::from(vec![
-        Span::styled(
-            "Release notes",
-            theme.text.primary.add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            standing
-                .snapshot()
-                .map(|snapshot| format!("  since v{}", snapshot.current_version))
-                .unwrap_or_default(),
-            theme.text.subdued,
-        ),
-    ])];
-    head.push(Line::styled("─".repeat(width), theme.border.subdued));
-    let body = notes_lines(state, width, theme);
-    let shown = usize::from(area.height).saturating_sub(head.len());
+    let head = vec![
+        Line::from(vec![
+            Span::styled(
+                "Release notes",
+                theme.text.primary.add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                standing
+                    .snapshot()
+                    .map(|snapshot| format!("  since v{}", snapshot.current_version))
+                    .unwrap_or_default(),
+                theme.text.subdued,
+            ),
+        ]),
+        Line::styled("─".repeat(width), theme.border.subdued),
+    ];
+    let head_height = u16::try_from(head.len())
+        .unwrap_or(u16::MAX)
+        .min(area.height);
+    let head_area = Rect {
+        height: head_height,
+        ..area
+    };
+    let body_area = Rect {
+        y: area.y.saturating_add(head_height),
+        height: area.height.saturating_sub(head_height),
+        ..area
+    };
+    frame.render_widget(Paragraph::new(head), head_area);
+
+    let body = notes_rows(state, width, theme);
+    state.update.rendered.borrow_mut().keep_read();
+    let shown = usize::from(body_area.height);
     state.update.notes_rows.set(body.len());
     state.update.notes_page.set(shown);
     let scroll = state
         .update
         .notes_scroll()
         .min(body.len().saturating_sub(shown));
-    head.extend(body.into_iter().skip(scroll).take(shown));
-    frame.render_widget(Paragraph::new(head), area);
+    let visible = &body[scroll.min(body.len())..];
+    rows::draw(
+        frame,
+        &state.update.targets,
+        body_area,
+        visible,
+        |drawn, url| {
+            state
+                .update
+                .targets
+                .record(drawn, UpdateTarget::Link(url.to_owned()));
+        },
+    );
 }
 
-fn notes_lines(state: &TuiState, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+fn notes_rows(state: &TuiState, width: usize, theme: &Theme) -> Vec<rows::Row<UpdateTarget>> {
     let standing = state.model.update();
     let Some(release) = standing.release() else {
         let said = match standing.snapshot() {
@@ -176,24 +208,29 @@ fn notes_lines(state: &TuiState, width: usize, theme: &Theme) -> Vec<Line<'stati
             },
             None => "Reading how updates stand…".to_owned(),
         };
-        return wrap(&said, width, theme.text.primary);
+        return rows::wrapped(&said, theme.text.primary, width, None);
     };
-    let mut lines = Vec::new();
+    let mut out = Vec::new();
     match standing.release_notes() {
         None | Some(ReleaseNotesReading::Reading) => {
-            lines.push(Line::styled("Reading release notes…", theme.text.subdued));
+            out.push(rows::Row::styled(
+                "Reading release notes…",
+                theme.text.subdued,
+            ));
         }
         Some(ReleaseNotesReading::Failed(_)) => {
-            lines.extend(wrap(
+            out.extend(rows::wrapped(
                 "The release notes could not be read.",
-                width,
                 theme.feedback.warning,
+                width,
+                None,
             ));
         }
         Some(ReleaseNotesReading::Read(notes)) => {
+            let markdown_width = u16::try_from(width).unwrap_or(u16::MAX).max(1);
             for (index, entry) in notes.entries.iter().enumerate() {
                 if index > 0 {
-                    lines.push(Line::default());
+                    out.push(rows::Row::default());
                 }
                 let date = entry
                     .published_at
@@ -201,61 +238,51 @@ fn notes_lines(state: &TuiState, width: usize, theme: &Theme) -> Vec<Line<'stati
                     .and_then(|millis| jiff::Timestamp::from_millisecond(millis).ok())
                     .map(|at| format!("  {}", at.strftime("%b %-d, %Y")))
                     .unwrap_or_default();
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        format!("v{}", entry.version),
-                        theme.text.primary.add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(date, theme.text.subdued),
-                ]));
-                for item in release_note_items(&entry.markdown) {
-                    let tag = item
-                        .tag
-                        .as_ref()
-                        .map(|tag| format!("[{tag}] "))
-                        .unwrap_or_default();
-                    let tag_style = match item.tag.as_deref() {
-                        Some("Added") => theme.feedback.info,
-                        Some("Fixed") => theme.feedback.success,
-                        _ => theme.text.subdued,
-                    };
-                    let indent = 2 + tag.width();
-                    for (row, text) in wrap_words(&item.text, width.saturating_sub(indent).max(12))
-                        .into_iter()
-                        .enumerate()
-                    {
-                        lines.push(if row == 0 {
-                            Line::from(vec![
-                                Span::raw("  "),
-                                Span::styled(tag.clone(), tag_style),
-                                Span::styled(text, theme.text.primary),
-                            ])
-                        } else {
-                            Line::from(vec![
-                                Span::raw(" ".repeat(indent)),
-                                Span::styled(text, theme.text.primary),
-                            ])
-                        });
-                    }
-                }
+                out.push(rows::Row {
+                    line: Line::from(vec![
+                        Span::styled(
+                            format!("v{}", entry.version),
+                            theme.text.primary.add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(date, theme.text.subdued),
+                    ]),
+                    targets: Vec::new(),
+                    links: Vec::new(),
+                });
+                let rendered =
+                    state
+                        .update
+                        .rendered
+                        .borrow_mut()
+                        .body(&entry.markdown, theme, markdown_width);
+                out.extend(rows::prose(&rendered, "", Style::default(), width));
             }
             if notes.truncated {
-                lines.push(Line::default());
-                lines.extend(wrap(
-                    &format!("Older releases are left out: {}", notes.compare_url),
-                    width,
+                out.push(rows::Row::default());
+                out.push(rows::Row::styled(
+                    "Older releases are left out:",
                     theme.text.subdued,
                 ));
+                out.push(link_row(&notes.compare_url, width, theme.accent.primary));
             }
         }
     }
-    lines.push(Line::default());
-    lines.push(Line::styled("GitHub release:", theme.text.subdued));
-    lines.push(Line::styled(
-        truncate_middle_to_width(&release.release_url, width),
-        theme.accent.primary,
-    ));
-    lines
+    out.push(rows::Row::default());
+    out.push(rows::Row::styled("GitHub release:", theme.text.subdued));
+    out.push(link_row(&release.release_url, width, theme.accent.primary));
+    out
+}
+
+fn link_row(url: &str, width: usize, style: Style) -> rows::Row<UpdateTarget> {
+    let shown = truncate_middle_to_width(url, width);
+    let links = plain::web_url(url)
+        .map(|web| vec![(0, shown.width(), web.to_owned())])
+        .unwrap_or_default();
+    rows::Row {
+        line: Line::styled(shown, style),
+        targets: Vec::new(),
+        links,
+    }
 }
 
 /// The right of `/update`, to be drawn across `area`: the versions, the
@@ -283,7 +310,10 @@ fn rail_body(state: &TuiState, area: Rect, theme: &Theme) -> Vec<Line<'static>> 
                 .y
                 .saturating_add(u16::try_from(lines.len()).unwrap_or(u16::MAX));
             if row < area.bottom() {
-                state.update.targets.record_row(area, row, action.command);
+                state
+                    .update
+                    .targets
+                    .record_row(area, row, UpdateTarget::Command(action.command));
             }
             lines.push(Line::styled(
                 truncate_to_width(&format!("{marker}{}", action.label), width),
@@ -563,11 +593,12 @@ fn render_confirmation(frame: &mut Frame<'_>, state: &TuiState, main: Rect, them
         ]),
         buttons,
     );
+    state.update.targets.forget();
     let row = buttons.y.saturating_add(1);
     let cancel_width = u16::try_from(CANCEL.width()).unwrap_or(u16::MAX);
     state.update.targets.record(
         Rect::new(buttons.x, row, cancel_width, 1),
-        SemanticCommandId::UpdateApplyCancel,
+        UpdateTarget::Command(SemanticCommandId::UpdateApplyCancel),
     );
     state.update.targets.record(
         Rect::new(
@@ -576,7 +607,7 @@ fn render_confirmation(frame: &mut Frame<'_>, state: &TuiState, main: Rect, them
             u16::try_from(ACCEPT.width()).unwrap_or(u16::MAX),
             1,
         ),
-        SemanticCommandId::UpdateApply,
+        UpdateTarget::Command(SemanticCommandId::UpdateApply),
     );
 }
 

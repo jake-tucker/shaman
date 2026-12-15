@@ -13,7 +13,7 @@ use crate::tui_rendering::support::{
     left_click_at, ready_health, rendered_application_buffer, text_position, type_terminal_text,
     workspace_dir,
 };
-use crossterm::event::KeyCode;
+use crossterm::event::{Event, KeyCode, KeyModifiers, MouseEvent, MouseEventKind};
 use shaman::{
     managed_client::ManagedEvent,
     protocol::{
@@ -359,8 +359,10 @@ fn update_splits_its_inspector_on_a_wide_terminal() {
     let shown = shown.join("\n");
     for said in [
         " Software update ",
-        "[Added] Automated cross-platform updates",
-        "[Fixed] Keep the aside steady",
+        "Features",
+        "Automated cross-platform updates",
+        "Bug Fixes",
+        "Keep the aside steady",
         "v0.5.4",
         "GitHub release:",
         RELEASE_URL,
@@ -374,6 +376,8 @@ fn update_splits_its_inspector_on_a_wide_terminal() {
     ] {
         assert!(shown.contains(said), "{said:?} in:\n{shown}");
     }
+    assert!(!shown.contains("[Added]"), "{shown}");
+    assert!(!shown.contains("[Fixed]"), "{shown}");
 }
 
 #[test]
@@ -501,12 +505,153 @@ fn the_release_notes_scroll_by_the_page() {
     push(&mut application, snapshot(ready()));
     open_update(&mut application);
     let before = screen(&application, 140, 12);
-    assert!(before.contains("[Added]"), "{before}");
+    assert!(
+        before.contains("Automated cross-platform updates"),
+        "{before}"
+    );
     key(&mut application, KeyCode::PageDown);
     let after = screen(&application, 140, 12);
-    assert!(!after.contains("[Added]"), "{after}");
+    assert!(
+        !after.contains("Automated cross-platform updates"),
+        "{after}"
+    );
     key(&mut application, KeyCode::PageUp);
-    assert!(screen(&application, 140, 12).contains("[Added]"));
+    assert!(
+        screen(&application, 140, 12).contains("Automated cross-platform updates"),
+        "{}",
+        screen(&application, 140, 12)
+    );
+}
+
+#[test]
+fn release_notes_render_markdown_safely_and_open_web_links_on_click() {
+    let (mut application, _workspace) = connected();
+    push(&mut application, snapshot(ready()));
+    type_terminal_text(&mut application, "/update");
+    key(&mut application, KeyCode::Enter);
+    assert!(
+        application
+            .take_update_asks()
+            .contains(&UpdateAsk::ReleaseNotes(TARGET.to_owned()))
+    );
+    let commit_url = "https://github.com/jake-tucker/shaman/commit/abc1234";
+    let image_url = "https://example.test/shot.png";
+    let compare_url = "https://github.com/jake-tucker/shaman/compare/v0.5.3...v0.6.0";
+    answer(
+        &mut application,
+        UpdateAnswer::ReleaseNotes {
+            target: TARGET.to_owned(),
+            notes: Ok(ReleaseNotesResponse {
+                entries: vec![ReleaseNoteEntry {
+                    version: TARGET.to_owned(),
+                    tag: format!("v{TARGET}"),
+                    published_at: Some(SessionTimestamp(1_796_342_400_000)),
+                    markdown: format!(
+                        "### Features\n\
+                         - **desktop**: Render `markdown` ([abc1234]({commit_url}))\n\
+                         - [Bad](javascript:alert(1)) and ![Shot]({image_url})\n\
+                         - Raw <!-- secret --><span>hi</span> and \u{202E}clean&#x200B;text"
+                    ),
+                }],
+                release_url: RELEASE_URL.to_owned(),
+                compare_url: compare_url.to_owned(),
+                truncated: true,
+            }),
+        },
+    );
+
+    let buffer = rendered_application_buffer(&application, 140, 32);
+    let shown = buffer_rows(&buffer).join("\n");
+    for expected in [
+        "Features",
+        "desktop: Render markdown (abc1234)",
+        "Bad (javascript:alert(1)) and [image: Shot ↗]",
+        "Raw hi and cleantext",
+        compare_url,
+        RELEASE_URL,
+    ] {
+        assert!(shown.contains(expected), "{expected:?} in:\n{shown}");
+    }
+    for forbidden in [
+        "**desktop**",
+        "`markdown`",
+        "[abc1234](",
+        "[Added]",
+        "secret",
+        "<span>",
+        "\u{202E}",
+        "\u{200B}",
+    ] {
+        assert!(!shown.contains(forbidden), "{forbidden:?} in:\n{shown}");
+    }
+
+    let commit_at = text_position(&buffer, "abc1234");
+    assert_eq!(
+        left_click_at(&mut application, commit_at),
+        ApplicationTransition::OpenHyperlink(commit_url.to_owned())
+    );
+    let buffer = rendered_application_buffer(&application, 140, 32);
+    let image_at = text_position(&buffer, "Shot");
+    assert_eq!(
+        left_click_at(&mut application, image_at),
+        ApplicationTransition::OpenHyperlink(image_url.to_owned())
+    );
+    let buffer = rendered_application_buffer(&application, 140, 32);
+    let bad_at = text_position(&buffer, "Bad");
+    assert_eq!(
+        left_click_at(&mut application, bad_at),
+        ApplicationTransition::Continue,
+        "non-web links must not open"
+    );
+    let buffer = rendered_application_buffer(&application, 140, 32);
+    let compare_at = text_position(&buffer, compare_url);
+    assert_eq!(
+        left_click_at(&mut application, compare_at),
+        ApplicationTransition::OpenHyperlink(compare_url.to_owned())
+    );
+    let buffer = rendered_application_buffer(&application, 140, 32);
+    let release_at = text_position(&buffer, RELEASE_URL);
+    assert_eq!(
+        left_click_at(&mut application, release_at),
+        ApplicationTransition::OpenHyperlink(RELEASE_URL.to_owned())
+    );
+}
+
+#[test]
+fn the_release_notes_scroll_with_the_mouse_wheel() {
+    let (mut application, _workspace) = connected();
+    push(&mut application, snapshot(ready()));
+    open_update(&mut application);
+    let buffer = rendered_application_buffer(&application, 140, 12);
+    let before = buffer_rows(&buffer).join("\n");
+    assert!(
+        before.contains("Automated cross-platform updates"),
+        "{before}"
+    );
+    let over_notes = text_position(&buffer, "Automated");
+
+    let wheel = |application: &mut Application, kind| {
+        application
+            .handle_terminal_event(Event::Mouse(MouseEvent {
+                kind,
+                column: over_notes.0,
+                row: over_notes.1,
+                modifiers: KeyModifiers::NONE,
+            }))
+            .expect("wheel over release notes");
+    };
+    wheel(&mut application, MouseEventKind::ScrollDown);
+    let after_down = screen(&application, 140, 12);
+    assert!(
+        !after_down.contains("Automated cross-platform updates"),
+        "wheel down scrolls the notes:\n{after_down}"
+    );
+    wheel(&mut application, MouseEventKind::ScrollUp);
+    let after_up = screen(&application, 140, 12);
+    assert!(
+        after_up.contains("Automated cross-platform updates"),
+        "wheel up scrolls back:\n{after_up}"
+    );
 }
 
 #[test]

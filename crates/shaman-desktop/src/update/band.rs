@@ -9,7 +9,7 @@ use shaman_protocol::update::UpdateState;
 
 use super::parts::{self, NotesFoot, UPDATE_ICON};
 use super::{Surface, indicator, staged};
-use crate::theme;
+use crate::theme::{self, Styles};
 use crate::window::Window;
 
 /// The pill's key, which the popover drops beneath.
@@ -111,10 +111,11 @@ fn primary_words(offer: UpdateOffer) -> &'static str {
 /// The popover beneath the pill: the release, whether it is signed and verified, how the updater stands, the release's
 /// highlights and how many versions it skips, and what may be done of it. With no release newer than the one running,
 /// it names the version running and offers a check.
-pub(crate) fn popover(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
+pub(crate) fn popover(window: &Window, styles: &Styles, styles_version: u64, layer: &mut Vec<El>) {
     if window.update.surface != Surface::Popover {
         return;
     }
+    let kit = &styles.kit;
     let c = &kit.c;
     let standing = window.model.update();
 
@@ -207,7 +208,8 @@ pub(crate) fn popover(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
             200.0,
             true,
             NotesFoot::Sheet,
-            kit,
+            styles,
+            styles_version,
         ));
     } else if let Some(never) = standing.never_checks_words() {
         body = body.child(

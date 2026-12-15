@@ -1,15 +1,20 @@
 //! What the software update's surfaces draw alike: the release notes, the staged update's checks, the guidance for an
 //! install upgraded by hand, and a download's progress.
 
-use rune::{Cursor, El, Icon, ScrollSpec, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
+use std::hash::{Hash as _, Hasher as _};
+
+use rune::{Cursor, El, Icon, ScrollSpec, Tx, col, el, memo, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Markdown, MarkdownStyle, MissingImage};
+use shaman_client_model::issues::plain;
 use shaman_client_model::status::StatusRole;
 use shaman_client_model::update::{
-    ReleaseNotesReading, UpdateOffer, manual_reason_words, release_note_items, verification_items,
+    ReleaseNotesReading, UpdateOffer, manual_reason_words, verification_items,
 };
 use shaman_protocol::update::{ManualGuidance, VerificationSummary};
 
-use crate::theme;
+use crate::issues::body::Readable;
+use crate::pictures::markdown::rewrite_unmatched_images;
+use crate::theme::{self, Styles};
 use crate::window::Window;
 
 /// An upward arrow in a circle: an update.
@@ -40,9 +45,6 @@ static COPY_ICON: Icon = Icon {
     body: r#"<rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1.25" stroke="currentColor" stroke-width="1.1" fill="none"/><path d="M3.75 10.5H3.5a1 1 0 0 1-1-1V3.5a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v.25" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" fill="none"/>"#,
 };
 
-/// How many items of the newest release a compact list shows.
-const COMPACT_ITEMS: usize = 3;
-
 /// The link at the foot of the release notes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum NotesFoot {
@@ -52,34 +54,66 @@ pub(crate) enum NotesFoot {
     GitHub,
 }
 
-/// The kind of change an item's section names, as a small badge.
-fn tag(kind: &str, kit: &Kit) -> El {
-    let c = &kit.c;
-    let tint = match kind {
-        "Added" => theme::role(kit, StatusRole::Info),
-        "Fixed" => theme::role(kit, StatusRole::Success),
-        _ => c.text_muted,
-    };
-    el().px(6.0)
-        .py(1.0)
-        .radius(kit.radius.sm)
-        .fill(c.layer_02)
-        .border(0.5, c.border_base)
-        .child(text(kind.to_owned()).font(kit.ty.small_medium).color(tint))
+/// Renders one release's Markdown safely under `key`: hidden characters and raw HTML stripped, images kept as links or
+/// alt text without fetching, and only web URLs clickable.
+fn release_markdown(
+    key: String,
+    markdown: &str,
+    style: &MarkdownStyle,
+    styles_version: u64,
+    compact: bool,
+    kit: &Kit,
+) -> El {
+    let mut hasher = std::hash::DefaultHasher::new();
+    markdown.hash(&mut hasher);
+    let revision = hasher.finish();
+    memo(
+        key.clone(),
+        (compact, styles_version, revision, markdown.len()),
+        || {
+            let readable = Readable::of(markdown);
+            let sanitized = rewrite_unmatched_images(&readable.markdown, &[]);
+            col().key(key).w_full().min_w(0.0).child(
+                Markdown::new(sanitized.as_ref())
+                    .style(style.clone())
+                    .missing_image(MissingImage::AltText)
+                    .selectable(true)
+                    .wrap_anywhere(true)
+                    .on_link_tx(|window: &mut Window, url: &str, tx: &mut Tx| {
+                        if let Some(url) = plain::web_url(url) {
+                            window.services.links.open(tx, url);
+                        }
+                    })
+                    .on_link_secondary(|window: &mut Window, url: &str, press, tx: &mut Tx| {
+                        let link = plain::web_url(url).map(str::to_owned);
+                        window.offer_copy(press, link, tx);
+                    })
+                    .build(kit),
+            )
+        },
+    )
 }
 
 /// The release notes as the window holds them, at most `max_height` tall and scrolled within it: compact, the newest
-/// release's first few items and how many releases more there are; whole, every release's every item.
+/// release's Markdown and how many releases more there are; whole, every release's Markdown.
 pub(crate) fn release_notes(
     window: &Window,
     key: &str,
     max_height: f32,
     compact: bool,
     foot: NotesFoot,
-    kit: &Kit,
+    styles: &Styles,
+    styles_version: u64,
 ) -> El {
+    let kit = &styles.kit;
     let c = &kit.c;
+    let md_style = if compact {
+        &styles.release_notes_compact_markdown
+    } else {
+        &styles.release_notes_markdown
+    };
     let mut content = col().w_full().gap(if compact { 10.0 } else { 14.0 });
+    let mut skipped_line = None;
     match window.model.update().release_notes() {
         None | Some(ReleaseNotesReading::Reading) => {
             content = content.child(
@@ -104,7 +138,7 @@ pub(crate) fn release_notes(
             for (index, entry) in entries.iter().enumerate() {
                 if compact && index > 0 {
                     let more = entries.len() - 1;
-                    content = content.child(
+                    skipped_line = Some(
                         text(if more == 1 {
                             "+ 1 skipped version".to_owned()
                         } else {
@@ -116,39 +150,24 @@ pub(crate) fn release_notes(
                     );
                     break;
                 }
-                let mut items = col().w_full().gap(if compact { 6.0 } else { 8.0 });
-                let all = release_note_items(&entry.markdown);
-                let shown = if compact {
-                    COMPACT_ITEMS.min(all.len())
-                } else {
-                    all.len()
-                };
-                for item in all.into_iter().take(shown) {
-                    let mut line = row().w_full().gap(8.0).items_start();
-                    if let Some(kind) = &item.tag {
-                        line = line.child(tag(kind, kit));
-                    }
-                    items = items.child(
-                        line.child(
-                            text(item.text)
-                                .font(if compact { kit.ty.small } else { kit.ty.body })
-                                .color(c.text_base)
-                                .wrap()
-                                .grow(1.0)
-                                .min_w(0.0),
-                        ),
-                    );
-                }
                 let mut block = col()
                     .key(format!("{key}-release-{}", entry.version))
                     .w_full()
-                    .gap(6.0)
+                    .min_w(0.0)
+                    .gap(4.0)
                     .child(
                         text(format!("v{}", entry.version))
                             .font(kit.ty.ui_medium)
                             .color(c.text_base),
                     )
-                    .child(items);
+                    .child(release_markdown(
+                        format!("{key}-markdown-{}", entry.version),
+                        &entry.markdown,
+                        md_style,
+                        styles_version,
+                        compact,
+                        kit,
+                    ));
                 if index > 0 {
                     block = block
                         .pt(10.0)
@@ -157,29 +176,56 @@ pub(crate) fn release_notes(
                 content = content.child(block);
             }
             if notes.truncated && !compact {
-                content = content.child(
-                    text(format!(
-                        "Older releases are left out: {}",
-                        notes.compare_url
-                    ))
-                    .font(kit.ty.small)
-                    .color(c.text_muted)
-                    .wrap()
-                    .selectable(true),
-                );
+                let compare_url = notes.compare_url.clone();
+                let label = format!("Older releases are left out: {compare_url}");
+                let compare = if let Some(web) = plain::web_url(&compare_url).map(str::to_owned) {
+                    kit.interactive(
+                        row().px(4.0).py(2.0).radius(kit.radius.sm).child(
+                            text(label.clone())
+                                .font(kit.ty.small)
+                                .color(c.text_muted)
+                                .wrap(),
+                        ),
+                    )
+                    .key(format!("{key}-compare"))
+                    .role("link")
+                    .label(label)
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |window: &mut Window, tx: &mut Tx| {
+                        window.services.links.open(tx, &web);
+                    })
+                } else {
+                    text(label)
+                        .key(format!("{key}-compare"))
+                        .font(kit.ty.small)
+                        .color(c.text_muted)
+                        .wrap()
+                        .selectable(true)
+                };
+                content = content.child(compare);
             }
         }
     }
-    content = content.child(row().pt(2.0).child(notes_foot(foot, kit)));
-    col()
-        .key(key.to_owned())
+    let scroll = col()
+        .key(format!("{key}-scroll"))
         .w_full()
         .max_h(max_height)
         .min_h(0.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .child(content)
+        .child(content);
+    let mut outer = col()
+        .key(key.to_owned())
+        .w_full()
+        .min_h(0.0)
+        .gap(6.0)
+        .child(scroll);
+    if let Some(skipped) = skipped_line {
+        outer = outer.child(skipped);
+    }
+    outer.child(row().pt(2.0).child(notes_foot(foot, kit)))
 }
 
 /// The link at the foot of the release notes.

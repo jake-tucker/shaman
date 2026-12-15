@@ -78,6 +78,11 @@ pub(crate) struct Styles {
     pub(crate) markdown: MarkdownStyle,
     /// How a Reasoning block's Markdown is drawn: the same typography, subdued to `text_muted`.
     pub(crate) reasoning_markdown: MarkdownStyle,
+    /// How release notes' Markdown is drawn in the split update sheet: body typography with tightened headings and
+    /// spacing so each release's version heading remains dominant.
+    pub(crate) release_notes_markdown: MarkdownStyle,
+    /// How release notes' Markdown is drawn in the compact band popover: small typography and tighter spacing.
+    pub(crate) release_notes_compact_markdown: MarkdownStyle,
     /// The 16 ANSI colours a Command's output names, derived from the kit.
     pub(crate) ansi: Ansi,
     /// Chart series, token-mix, and heatmap colours derived from the kit for the Metrics view.
@@ -92,6 +97,8 @@ pub(crate) fn styles(theme: Theme, form: Form) -> Styles {
         syntax: SyntaxTheme::from_kit(&kit),
         markdown: MarkdownStyle::from_kit(&kit),
         reasoning_markdown: reasoning_markdown(&kit),
+        release_notes_markdown: release_notes_markdown(&kit),
+        release_notes_compact_markdown: release_notes_compact_markdown(&kit),
         ansi: Ansi::of(&kit),
         charts: ChartPalette::of(&kit),
         kit,
@@ -110,6 +117,59 @@ fn reasoning_markdown(kit: &Kit) -> MarkdownStyle {
         .code_block_text(muted)
         .plain_code_text(muted)
         .syntax_highlight(false)
+}
+
+/// Tightened Markdown style for the split update sheet so `###` section headings stay subordinate to each release's
+/// `vX.Y.Z` heading.
+fn release_notes_markdown(kit: &Kit) -> MarkdownStyle {
+    let body = rune::TextStyle {
+        line_height: kit.text_size(20.0),
+        ..kit.ty.body
+    };
+    let heading = |size, lh| rune::TextStyle {
+        size: kit.text_size(size),
+        weight: 600.0,
+        line_height: kit.text_size(lh),
+        ..body
+    };
+    MarkdownStyle::from_kit(kit)
+        .body_font(body)
+        .heading_font(1, heading(14.0, 20.0))
+        .heading_font(2, heading(13.0, 19.0))
+        .heading_font(3, heading(12.0, 18.0))
+        .heading_color(kit.c.text_muted)
+        .heading_margin(1, 10.0, 4.0)
+        .heading_margin(2, 10.0, 4.0)
+        .heading_margin(3, 8.0, 4.0)
+        .paragraph_margin(0.0, 6.0)
+        .code_margin(6.0, 8.0)
+        .list(20.0, 3.0)
+}
+
+/// Compact Markdown style for the band popover's `380 pt` release notes preview.
+fn release_notes_compact_markdown(kit: &Kit) -> MarkdownStyle {
+    let body = rune::TextStyle {
+        line_height: kit.text_size(17.5),
+        ..kit.ty.small
+    };
+    let heading = |size, lh| rune::TextStyle {
+        size: kit.text_size(size),
+        weight: 600.0,
+        line_height: kit.text_size(lh),
+        ..body
+    };
+    MarkdownStyle::from_kit(kit)
+        .body_font(body)
+        .heading_font(1, heading(12.0, 16.0))
+        .heading_font(2, heading(11.5, 16.0))
+        .heading_font(3, heading(11.0, 15.0))
+        .heading_color(kit.c.text_muted)
+        .heading_margin(1, 8.0, 3.0)
+        .heading_margin(2, 8.0, 3.0)
+        .heading_margin(3, 6.0, 3.0)
+        .paragraph_margin(0.0, 5.0)
+        .code_margin(5.0, 6.0)
+        .list(16.0, 2.0)
 }
 
 /// The form the window paints in: the one `pinned`, or, where none is (under "system", and before any Settings have

@@ -607,27 +607,6 @@ fn local_work_is_read_afresh_after_a_reconnect() {
     assert_eq!(standing.local_work(), &LocalWork::Unread);
 }
 
-#[test]
-fn release_notes_read_as_tagged_items() {
-    let items = release_note_items(
-        "### Features\n\n- Automated updates\n- Usage metrics\n\n### Bug Fixes\n* Keep the aside steady\n\n### Performance\n- Faster\nA closing line.",
-    );
-    let tagged: Vec<(Option<&str>, &str)> = items
-        .iter()
-        .map(|item| (item.tag.as_deref(), item.text.as_str()))
-        .collect();
-    assert_eq!(
-        tagged,
-        [
-            (Some("Added"), "Automated updates"),
-            (Some("Added"), "Usage metrics"),
-            (Some("Fixed"), "Keep the aside steady"),
-            (Some("Performance"), "Faster"),
-            (None, "A closing line."),
-        ]
-    );
-}
-
 fn failed_at(phase: UpdateFailurePhase, release: Option<ReleaseSummary>) -> UpdateState {
     UpdateState::Failed {
         phase,
