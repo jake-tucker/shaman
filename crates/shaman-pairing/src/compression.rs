@@ -7,9 +7,11 @@
 //! decoder, so the two are held to each other by one set of tests. Every
 //! JSON answer and every event stream is compressed; Attachment bytes and
 //! anything else pass as they are, and so does every request body. A live
-//! stream is compressed whole, as one gzip member, and flushed after every
-//! piece of it the Session API hands on, keep-alives included, so no event
-//! waits in the encoder on a later one; tower-http's encoder skips event
+//! stream is compressed whole, as one gzip member, batching immediately-ready
+//! upstream pieces without issuing a `Z_SYNC_FLUSH` per chunk and flushing as
+//! soon as the upstream pauses (`Poll::Pending`), keep-alives included, so no
+//! live event waits in the encoder on a later one while large initial snapshots
+//! stream in full-sized compressed frames; tower-http's encoder skips event
 //! streams and never flushes, so this is Shaman's own.
 //!
 //! It is change by addition (ADR-0078): an older Serving Server ignores the
@@ -28,6 +30,15 @@ use futures_util::Stream;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 
 use crate::BoxError;
+
+/// Compressed bytes accumulated before a live stream yields a chunk mid-burst
+/// without forcing a `Z_SYNC_FLUSH`.
+const LIVE_OUTPUT_CHUNK: usize = 16 * 1024;
+
+/// Compression level for Pairing wire gzip: `zlib-rs` level 2 avoids level 1's
+/// quick-strategy ratio drop while compressing ~3× faster than `miniz_oxide`'s
+/// default level 6.
+const WIRE_COMPRESSION: Compression = Compression::new(2);
 
 /// The one coding a Pairing speaks, as `Accept-Encoding` asks for it and
 /// `Content-Encoding` answers it.
@@ -120,7 +131,11 @@ pub fn compressing(
 /// `body`, the pieces of an answer with `headers`, gzipped as `compressing`
 /// says, with `headers` made to say so: it is encoded, its length is no
 /// longer what was answered, and what it is depends on what was asked.
-pub fn compressed<S>(compressing: Compressing, headers: &mut HeaderMap, body: S) -> Gzipped<S> {
+pub fn compressed<S: Stream>(
+    compressing: Compressing,
+    headers: &mut HeaderMap,
+    body: S,
+) -> Gzipped<S> {
     headers.remove(header::CONTENT_LENGTH);
     headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static(GZIP));
     headers.append(
@@ -129,17 +144,25 @@ pub fn compressed<S>(compressing: Compressing, headers: &mut HeaderMap, body: S)
     );
     Gzipped {
         body: Box::pin(body),
-        encoder: Some(GzEncoder::new(Vec::new(), Compression::default())),
+        encoder: Some(GzEncoder::new(Vec::new(), WIRE_COMPRESSION)),
         compressing,
+        has_unflushed: false,
+        pending_error: None,
     }
 }
 
 /// An answer's pieces as one gzip member; see [`compressed`].
-pub struct Gzipped<S> {
+pub struct Gzipped<S: Stream> {
     body: Pin<Box<S>>,
     /// The encoder, until the answer ends or fails.
     encoder: Option<GzEncoder<Vec<u8>>>,
     compressing: Compressing,
+    /// Whether uncompressed bytes have been fed to `encoder` since the last
+    /// flush on a live stream.
+    has_unflushed: bool,
+    /// An upstream error deferred for one poll while previously accepted live
+    /// bytes flush out ahead of it (without finishing the gzip member).
+    pending_error: Option<Box<S::Item>>,
 }
 
 impl<S, E> Stream for Gzipped<S>
@@ -150,29 +173,63 @@ where
 
     fn poll_next(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
+        if let Some(error) = this.pending_error.take() {
+            return Poll::Ready(Some(*error));
+        }
         loop {
             let Some(encoder) = this.encoder.as_mut() else {
                 return Poll::Ready(None);
             };
-            match ready!(this.body.as_mut().poll_next(context)) {
-                Some(Ok(piece)) => {
+            match this.body.as_mut().poll_next(context) {
+                Poll::Ready(Some(Ok(piece))) => {
+                    if piece.is_empty() {
+                        continue;
+                    }
                     // An encoder writing to memory has nothing to fail at.
                     encoder.write_all(&piece).expect("gzip writes into memory");
                     if this.compressing == Compressing::Live {
-                        encoder.flush().expect("gzip flushes into memory");
-                    }
-                    let written = std::mem::take(encoder.get_mut());
-                    if !written.is_empty() {
-                        return Poll::Ready(Some(Ok(Bytes::from(written))));
+                        this.has_unflushed = true;
+                        if encoder.get_ref().len() >= LIVE_OUTPUT_CHUNK {
+                            let written = std::mem::take(encoder.get_mut());
+                            return Poll::Ready(Some(Ok(Bytes::from(written))));
+                        }
+                    } else {
+                        let written = std::mem::take(encoder.get_mut());
+                        if !written.is_empty() {
+                            return Poll::Ready(Some(Ok(Bytes::from(written))));
+                        }
                     }
                 }
-                Some(Err(error)) => {
+                Poll::Pending => {
+                    if this.compressing == Compressing::Live && this.has_unflushed {
+                        encoder.flush().expect("gzip flushes into memory");
+                        this.has_unflushed = false;
+                        let written = std::mem::take(encoder.get_mut());
+                        if !written.is_empty() {
+                            return Poll::Ready(Some(Ok(Bytes::from(written))));
+                        }
+                    }
+                    return Poll::Pending;
+                }
+                Poll::Ready(Some(Err(error))) => {
                     // The member is never finished, so the Peer reads the
                     // answer as broken off, as it is.
+                    let flushed = if this.compressing == Compressing::Live && this.has_unflushed {
+                        encoder.flush().expect("gzip flushes into memory");
+                        std::mem::take(encoder.get_mut())
+                    } else {
+                        Vec::new()
+                    };
+                    this.has_unflushed = false;
                     this.encoder = None;
+                    if !flushed.is_empty() {
+                        this.pending_error = Some(Box::new(Err(error)));
+                        return Poll::Ready(Some(Ok(Bytes::from(flushed))));
+                    }
                     return Poll::Ready(Some(Err(error)));
                 }
-                None => {
+                Poll::Ready(None) => {
+                    this.has_unflushed = false;
                     let rest = this
                         .encoder
                         .take()
@@ -576,6 +633,65 @@ mod tests {
 
         assert_eq!(gzipped.len(), 2);
         assert_eq!(gzipped[1], Err("lost"));
+    }
+
+    /// A burst of immediately-ready pieces on a live stream (such as a large
+    /// initial SSE snapshot read off loopback in 8 KiB chunks) is compressed
+    /// without issuing a `Z_SYNC_FLUSH` per piece, yet flushes the moment the
+    /// upstream catches up (`Poll::Pending`) so subsequent events still land
+    /// immediately.
+    #[tokio::test]
+    async fn a_live_stream_batches_a_ready_burst_and_flushes_when_upstream_pauses() {
+        let (sending, mut receiving) = tokio::sync::mpsc::unbounded_channel();
+        let pieces = stream::poll_fn(move |context| receiving.poll_recv(context))
+            .map(Ok::<Bytes, Infallible>);
+        let mut headers = answered("text/event-stream");
+        let mut gzipped = compressed(Compressing::Live, &mut headers, pieces);
+        let mut reader = GzDecoder::new(Vec::new());
+
+        // Queue a 256 KiB SSE snapshot split into 32 immediately-ready 8 KiB pieces.
+        let mut snapshot = b"event: session_snapshot\ndata: ".to_vec();
+        while snapshot.len() < 256 * 1024 - 2 {
+            snapshot.extend_from_slice(br#"{"id":"act","output":"line of output\n"},"#);
+        }
+        snapshot.truncate(256 * 1024 - 2);
+        snapshot.extend_from_slice(b"\n\n");
+        let input_pieces = snapshot.chunks(8 * 1024).count();
+        assert_eq!(input_pieces, 32);
+        for piece in snapshot.chunks(8 * 1024) {
+            sending.send(Bytes::copy_from_slice(piece)).unwrap();
+        }
+
+        let mut decoded_snapshot = Vec::new();
+        let mut emitted_chunks = 0usize;
+        while decoded_snapshot.len() < snapshot.len() {
+            let sent = tokio::time::timeout(std::time::Duration::from_secs(2), gzipped.next())
+                .await
+                .expect("live tail flushes as soon as the burst finishes")
+                .expect("stream stays open")
+                .unwrap();
+            emitted_chunks += 1;
+            reader.write_all(&sent).unwrap();
+            reader.flush().unwrap();
+            decoded_snapshot.extend_from_slice(&std::mem::take(reader.get_mut()));
+        }
+        assert_eq!(decoded_snapshot, snapshot);
+        assert!(
+            emitted_chunks <= 8,
+            "expected ready burst of {input_pieces} pieces to batch without flushing every piece, got {emitted_chunks} chunks"
+        );
+
+        // A single live event after the burst still flushes immediately.
+        let update = b"event: session_updated\ndata: {\"rev\":2}\n\n";
+        sending.send(Bytes::from_static(update)).unwrap();
+        let sent = tokio::time::timeout(std::time::Duration::from_secs(2), gzipped.next())
+            .await
+            .expect("single live event flushes immediately")
+            .expect("stream stays open")
+            .unwrap();
+        reader.write_all(&sent).unwrap();
+        reader.flush().unwrap();
+        assert_eq!(std::mem::take(reader.get_mut()), update);
     }
 
     fn streamed(
