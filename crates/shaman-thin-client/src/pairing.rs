@@ -350,6 +350,7 @@ async fn keep_dialling(
         match redeemed {
             Err(failure)
                 if failure.code == SessionErrorCode::PairingConnectionFailed
+                    && !failure.said_by_the_other
                     && tokio::time::Instant::now() + inner.timings.pairing_redial < until =>
             {
                 tokio::time::sleep(inner.timings.pairing_redial).await;
@@ -498,12 +499,16 @@ fn failed(failure: PairingFailure) -> PairingOutcome {
                 again: TryInstead::TryAgain,
             }
         }
-        SessionErrorCode::RemoteBusy | SessionErrorCode::PairingOutcomeUnknown => {
-            PairingOutcome::Failed {
-                message: failure.message,
-                again: TryInstead::TryAgain,
-            }
-        }
+        SessionErrorCode::RemoteBusy => PairingOutcome::Failed {
+            message: failure.message,
+            again: TryInstead::TryAgain,
+        },
+        // Commit may already have reached the server and spent the invite;
+        // never invite retrying the same invite automatically or by tap.
+        SessionErrorCode::PairingOutcomeUnknown => PairingOutcome::Failed {
+            message: failure.message,
+            again: TryInstead::ScanAgain,
+        },
         _ => PairingOutcome::Failed {
             message: failure.message,
             again: TryInstead::ScanAgain,

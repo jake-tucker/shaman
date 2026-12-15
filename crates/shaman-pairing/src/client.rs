@@ -222,11 +222,91 @@ pub fn direct_dialer() -> HttpConnector {
     dialer
 }
 
+/// Whether a request may safely be sent again over another carrier if a
+/// delivery attempt fails without a complete answer.
+///
+/// Carrier-agnostic so HTTP/2 (direct, Relay byte join, WSL) and future HTTP/3
+/// carriers share one delivery rule.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeliveryPolicy {
+    /// Repeating the request changes nothing (e.g. enrolment `Prepare`,
+    /// `/health`, idempotent reads).
+    Repeatable,
+    /// The request has a non-idempotent side effect (e.g. enrolment `Commit`
+    /// spending an invite token atomically, or non-idempotent mutations):
+    /// fallback to another carrier is allowed only when the request provably
+    /// did not reach the wire.
+    AtMostOnce,
+}
+
+/// Carrier-agnostic fallback decision after a delivery attempt on one proven
+/// carrier ends without a complete answer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeliveryDecision {
+    /// The request provably did not reach the wire (or is repeatable), so
+    /// another way or carrier may be tried.
+    FallbackAllowed,
+    /// The request may have reached the server and must not be retried on any
+    /// way or carrier; report an explicit uncertain outcome instead.
+    OutcomeUncertain,
+}
+
+impl DeliveryPolicy {
+    /// The delivery policy for one enrolment phase: `Prepare` spends nothing
+    /// and may safely fall back across ways, whereas `Commit` spends the
+    /// invite atomically and is strictly at-most-once.
+    pub const fn for_enrollment(phase: crate::EnrollmentPhase) -> Self {
+        match phase {
+            crate::EnrollmentPhase::Prepare => Self::Repeatable,
+            crate::EnrollmentPhase::Commit => Self::AtMostOnce,
+        }
+    }
+
+    /// Decides whether fallback to another carrier is allowed after a delivery
+    /// attempt failed without receiving response headers.
+    ///
+    /// Pass `may_have_reached_wire = false` only when the carrier proves that
+    /// no bytes of this request reached the wire.
+    pub const fn on_unanswered(self, may_have_reached_wire: bool) -> DeliveryDecision {
+        match (self, may_have_reached_wire) {
+            (Self::AtMostOnce, true) => DeliveryDecision::OutcomeUncertain,
+            (Self::Repeatable, _) | (Self::AtMostOnce, false) => DeliveryDecision::FallbackAllowed,
+        }
+    }
+
+    /// Decides whether fallback to another carrier is allowed after response
+    /// headers arrived (proving the request reached the server) when the
+    /// response body was lost or unreadable.
+    pub const fn on_lost_response(self) -> DeliveryDecision {
+        match self {
+            Self::AtMostOnce => DeliveryDecision::OutcomeUncertain,
+            Self::Repeatable => DeliveryDecision::FallbackAllowed,
+        }
+    }
+}
+
+/// The explicit uncertain failure returned when an enrolment `Commit` may have
+/// reached the serving server and its reply was lost.
+pub fn enrollment_outcome_unknown() -> PairingFailure {
+    PairingFailure::new(
+        SessionErrorCode::PairingOutcomeUnknown,
+        "Pairing confirmation may have reached the server, and its answer was lost. Create a new \
+         invite to try again.",
+    )
+}
+
 /// Asks the Serving Server whose full 32-byte identity pin is `server_pin` for
 /// `enrollment` by `ways`, carrying `enrollment_token` exclusively in the
 /// freshly authenticated client RFC 9925 unsigned leaf CommonName (never in the
 /// HTTP body). Returns the enrollment response together with the verified
 /// serving [`CanonicalIdentity`] learned from successful authentication.
+///
+/// Connecting is separated from delivering: ways may race to establish a fresh
+/// proven connection, but only the winning connection delivers the request.
+/// For [`crate::EnrollmentPhase::Commit`], fallback to another way is allowed
+/// only when delivery provably did not reach the wire; any lost reply after
+/// possible delivery returns [`SessionErrorCode::PairingOutcomeUnknown`] with
+/// no retry.
 pub async fn dial_enrollment(
     ways: &[Way],
     server_pin: Fingerprint,
@@ -238,6 +318,7 @@ pub async fn dial_enrollment(
 ) -> std::result::Result<(EnrollmentResponse, CanonicalIdentity), PairingFailure> {
     let client = paired_http_client(server_pin, identity, Some(enrollment_token), dialer)
         .map_err(internal_pairing_failure)?;
+    let policy = DeliveryPolicy::for_enrollment(enrollment.phase);
     let enrollment = serde_json::to_vec(enrollment).expect("an enrollment request always encodes");
     let asking = || {
         let mut request = Request::post("/v1/pairing/enroll")
@@ -247,23 +328,36 @@ pub async fn dial_enrollment(
         request.headers_mut().extend(protocol.stated());
         request
     };
-    let enrolled = first_answer(&client, ways, asking, |answer| async move {
+    let enrolled = first_answer_with_policy(&client, ways, policy, asking, |answer| async move {
         match answer {
             Ok(response) if response.status().is_success() => match small_answer(response).await {
                 Some(enrolled) => WayAttempt::Answered(enrolled),
-                None => WayAttempt::Rejected(PairingFailure::new(
-                    SessionErrorCode::PairingConnectionFailed,
-                    "Serving Server returned an invalid enrollment response",
-                )),
+                None => match policy.on_lost_response() {
+                    DeliveryDecision::OutcomeUncertain => {
+                        WayAttempt::Rejected(enrollment_outcome_unknown())
+                    }
+                    DeliveryDecision::FallbackAllowed => WayAttempt::Rejected(PairingFailure::new(
+                        SessionErrorCode::PairingConnectionFailed,
+                        "Serving server returned an invalid enrollment response",
+                    )),
+                },
             },
-            Ok(response) => WayAttempt::Rejected(decode_pairing_response(response).await),
-            Err(_) => WayAttempt::TryNext,
+            Ok(response) => {
+                WayAttempt::Rejected(decode_enrollment_response(response, policy).await)
+            }
+            Err(unanswered) => match policy.on_unanswered(unanswered.delivered) {
+                DeliveryDecision::FallbackAllowed => WayAttempt::TryNext,
+                DeliveryDecision::OutcomeUncertain => {
+                    WayAttempt::Rejected(enrollment_outcome_unknown())
+                }
+            },
         }
     })
     .await;
     match enrolled {
         Ok(answered) => Ok((answered.value, answered.server.identity().clone())),
         Err(NoAnswer::Refused(failure)) => Err(failure),
+        Err(NoAnswer::Uncertain) => Err(enrollment_outcome_unknown()),
         Err(NoAnswer::Unreached(failures)) => match failures.primary() {
             PrimaryUnreached::RelayRefused(refusal) => Err(PairingFailure::refused(refusal)),
             PrimaryUnreached::UnsupportedStrategy => Err(PairingFailure::new(
@@ -1620,6 +1714,10 @@ pub enum NoAnswer {
     /// The pinned Serving Server itself answered with a refusal over a proven
     /// connection.
     Refused(PairingFailure),
+    /// A non-repeatable (`DeliveryPolicy::AtMostOnce`) request may have
+    /// reached the serving server and its response was lost, so no other way
+    /// was tried.
+    Uncertain,
     /// No way reached the pinned Serving Server.
     Unreached(AttemptFailures),
 }
@@ -1634,6 +1732,30 @@ pub enum NoAnswer {
 pub async fn first_answer<T, F, Fut>(
     client: &PairingHttpClient,
     ways: &[Way],
+    asking: impl FnMut() -> Request<RequestBody>,
+    judging: F,
+) -> std::result::Result<Answered<T>, NoAnswer>
+where
+    F: FnMut(std::result::Result<Answer, Unanswered>) -> Fut,
+    Fut: Future<Output = WayAttempt<T>>,
+{
+    first_answer_with_policy(client, ways, DeliveryPolicy::Repeatable, asking, judging).await
+}
+
+/// Connects to one proven carrier from `ways` via [`PairingHttpClient::carrier`]
+/// (racing eligible connections within budget without sending competing
+/// requests), then delivers what `asking` builds on that single carrier under
+/// `policy`.
+///
+/// Under [`DeliveryPolicy::AtMostOnce`], fallback to another way is permitted
+/// only when delivery provably did not reach the wire (`!unanswered.delivered`).
+/// Once the request may have reached the wire or any response header has
+/// arrived, this function never falls back to another way and returns
+/// [`NoAnswer::Uncertain`] instead of retrying.
+pub async fn first_answer_with_policy<T, F, Fut>(
+    client: &PairingHttpClient,
+    ways: &[Way],
+    policy: DeliveryPolicy,
     mut asking: impl FnMut() -> Request<RequestBody>,
     mut judging: F,
 ) -> std::result::Result<Answered<T>, NoAnswer>
@@ -1646,9 +1768,20 @@ where
         let server = carrier.server.clone();
         let observation = client.next_observation();
         let answer = carrier.send(asking()).await;
-        if answer.as_ref().is_err_and(|unanswered| unanswered.stale) {
-            continue;
+        match &answer {
+            Err(unanswered) if unanswered.stale => {
+                debug_assert!(!unanswered.delivered);
+                continue;
+            }
+            Err(unanswered)
+                if policy.on_unanswered(unanswered.delivered)
+                    == DeliveryDecision::OutcomeUncertain =>
+            {
+                return Err(NoAnswer::Uncertain);
+            }
+            _ => {}
         }
+        let reached_server = answer.is_ok();
         match judging(answer).await {
             WayAttempt::Answered(value) => {
                 return Ok(Answered {
@@ -1658,7 +1791,13 @@ where
                     value,
                 });
             }
-            WayAttempt::TryNext => asked.failed.push(way),
+            WayAttempt::TryNext => {
+                if reached_server && policy.on_lost_response() == DeliveryDecision::OutcomeUncertain
+                {
+                    return Err(NoAnswer::Uncertain);
+                }
+                asked.failed.push(way);
+            }
             WayAttempt::Rejected(failure) => return Err(NoAnswer::Refused(failure)),
         }
     }
@@ -1753,14 +1892,454 @@ impl PairingHttpClient {
     }
 }
 
-pub async fn decode_pairing_response(response: Answer) -> PairingFailure {
+async fn decode_enrollment_response(response: Answer, policy: DeliveryPolicy) -> PairingFailure {
     let status = response.status();
     match small_answer::<SessionError>(response).await {
         Some(error) => PairingFailure::said_by_the_other(error.code, error.message),
-        None => PairingFailure::said_by_the_other(
-            SessionErrorCode::PairingConnectionFailed,
-            format!("Serving Server refused enrollment with HTTP {status}"),
-        ),
+        None => match policy.on_lost_response() {
+            DeliveryDecision::OutcomeUncertain => enrollment_outcome_unknown(),
+            DeliveryDecision::FallbackAllowed => PairingFailure::said_by_the_other(
+                SessionErrorCode::PairingConnectionFailed,
+                format!("Serving server refused enrollment with HTTP {status}"),
+            ),
+        },
+    }
+}
+
+/// Deterministic real PQ mTLS 1.3 + HTTP/2 enrolment server fixture for
+/// regression tests across `shaman-pairing` and `shaman-thin-client`.
+///
+/// Tracks connections, `Prepare`, `Commit`, and `/health` calls independently,
+/// verifies the token exclusively from the authenticated client RFC 9925 leaf
+/// CommonName, spends tokens atomically on `Commit`, and supports injecting a
+/// lost reply immediately after atomic spend.
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_enrollment_stand_in {
+    use std::{
+        collections::HashSet,
+        net::SocketAddr,
+        sync::{
+            Arc, Mutex as StdMutex,
+            atomic::{AtomicBool, AtomicU64, Ordering},
+        },
+    };
+
+    use bytes::Bytes;
+    use http::{Request, StatusCode, header};
+    use http_body_util::{BodyExt as _, Full};
+    use hyper::body::Incoming;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use shaman_identity::{CanonicalIdentity, Fingerprint};
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+
+    use crate::{
+        EnrollmentPhase, EnrollmentRequest, EnrollmentResponse, IdentityMaterial, MULTIPLEXED,
+        PairingHealth, PairingProtocol,
+        invite_v2::{InviteToken, InviteV2, encode_invite_v2},
+        pq::{AuthenticatedPeerConnection, ClientEligibility, pq_server_config},
+        protocol::{PeerGrantPreset, SessionError, SessionErrorCode, Way},
+    };
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum TokenStatus {
+        Outstanding,
+        Spent,
+        Superseded,
+        Expired,
+    }
+
+    struct IssuedInvite {
+        token: InviteToken,
+        status: TokenStatus,
+    }
+
+    #[derive(Default)]
+    struct LedgerState {
+        invites: Vec<IssuedInvite>,
+        enrolled_peers: HashSet<Fingerprint>,
+    }
+
+    struct SharedState {
+        hostname: String,
+        protocol: PairingProtocol,
+        ledger: StdMutex<LedgerState>,
+        drop_reply_after_spend: AtomicBool,
+        connections: AtomicU64,
+        prepares: AtomicU64,
+        commits: AtomicU64,
+        health_checks: AtomicU64,
+    }
+
+    struct StandInEligibility(Arc<SharedState>);
+
+    impl std::fmt::Debug for StandInEligibility {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("StandInEligibility").finish_non_exhaustive()
+        }
+    }
+
+    impl ClientEligibility for StandInEligibility {
+        fn is_eligible(
+            &self,
+            identity: &CanonicalIdentity,
+            enrollment_token: Option<&InviteToken>,
+        ) -> bool {
+            let ledger = self
+                .0
+                .ledger
+                .lock()
+                .expect("stand-in ledger lock is not poisoned");
+            if ledger.enrolled_peers.contains(&identity.fingerprint()) {
+                return true;
+            }
+            enrollment_token
+                .is_some_and(|token| ledger.invites.iter().any(|issued| issued.token == *token))
+        }
+    }
+
+    /// Running real PQ mTLS 1.3 + HTTP/2 stand-in server with two loopback
+    /// listener addresses sharing one authoritative invite ledger.
+    pub struct EnrollmentStandIn {
+        identity: IdentityMaterial,
+        primary_addr: SocketAddr,
+        backup_addr: SocketAddr,
+        state: Arc<SharedState>,
+        tasks: Vec<tokio::task::JoinHandle<()>>,
+    }
+
+    impl EnrollmentStandIn {
+        /// Starts a stand-in serving server on two loopback addresses sharing
+        /// one invite ledger and identity key.
+        pub async fn start(hostname: impl Into<String>) -> Self {
+            let identity = IdentityMaterial::fresh();
+            let state = Arc::new(SharedState {
+                hostname: hostname.into(),
+                protocol: PairingProtocol::CURRENT,
+                ledger: StdMutex::default(),
+                drop_reply_after_spend: AtomicBool::new(false),
+                connections: AtomicU64::new(0),
+                prepares: AtomicU64::new(0),
+                commits: AtomicU64::new(0),
+                health_checks: AtomicU64::new(0),
+            });
+            let pq = pq_server_config(
+                &identity.signer,
+                Arc::new(StandInEligibility(Arc::clone(&state))),
+                vec![MULTIPLEXED.to_vec()],
+                false,
+            )
+            .expect("build stand-in PQ server config");
+            let acceptor = TlsAcceptor::from(pq.config);
+            let (primary_addr, primary_task) =
+                spawn_listener(acceptor.clone(), Arc::clone(&state)).await;
+            let (backup_addr, backup_task) = spawn_listener(acceptor, Arc::clone(&state)).await;
+            Self {
+                identity,
+                primary_addr,
+                backup_addr,
+                state,
+                tasks: vec![primary_task, backup_task],
+            }
+        }
+
+        pub fn primary_addr(&self) -> SocketAddr {
+            self.primary_addr
+        }
+
+        pub fn backup_addr(&self) -> SocketAddr {
+            self.backup_addr
+        }
+
+        pub fn pin(&self) -> Fingerprint {
+            self.identity.fingerprint()
+        }
+
+        pub fn identity(&self) -> &IdentityMaterial {
+            &self.identity
+        }
+
+        /// Issues a fresh v2 invite offering `ways`, superseding any previously
+        /// outstanding invite.
+        pub fn issue_invite(&self, ways: Vec<Way>) -> (crate::ParsedInvite, String) {
+            let token = crate::new_token();
+            {
+                let mut ledger = self
+                    .state
+                    .ledger
+                    .lock()
+                    .expect("stand-in ledger lock is not poisoned");
+                for issued in &mut ledger.invites {
+                    if issued.status == TokenStatus::Outstanding {
+                        issued.status = TokenStatus::Superseded;
+                    }
+                }
+                ledger.invites.push(IssuedInvite {
+                    token: token.clone(),
+                    status: TokenStatus::Outstanding,
+                });
+            }
+            let v2 = InviteV2 {
+                serving_pin: self.identity.fingerprint(),
+                token: token.clone(),
+                hostname: self.state.hostname.clone(),
+                ways: ways.clone(),
+            };
+            let encoded = encode_invite_v2(&v2).expect("encode stand-in invite").0;
+            let parsed = crate::ParsedInvite {
+                ways,
+                server_pin: self.identity.fingerprint(),
+                token,
+                hostname: self.state.hostname.clone(),
+            };
+            (parsed, encoded)
+        }
+
+        /// Marks `token` as expired in the ledger.
+        pub fn expire_token(&self, token: &InviteToken) {
+            let mut ledger = self
+                .state
+                .ledger
+                .lock()
+                .expect("stand-in ledger lock is not poisoned");
+            if let Some(issued) = ledger.invites.iter_mut().find(|i| i.token == *token) {
+                issued.status = TokenStatus::Expired;
+            }
+        }
+
+        /// Controls whether `Commit` drops the HTTP/2 connection immediately
+        /// after atomically spending the token and enrolling the peer.
+        pub fn set_drop_reply_after_spend(&self, drop_reply: bool) {
+            self.state
+                .drop_reply_after_spend
+                .store(drop_reply, Ordering::Release);
+        }
+
+        pub fn connections(&self) -> u64 {
+            self.state.connections.load(Ordering::Acquire)
+        }
+
+        pub fn prepares(&self) -> u64 {
+            self.state.prepares.load(Ordering::Acquire)
+        }
+
+        pub fn commits(&self) -> u64 {
+            self.state.commits.load(Ordering::Acquire)
+        }
+
+        pub fn health_checks(&self) -> u64 {
+            self.state.health_checks.load(Ordering::Acquire)
+        }
+
+        pub fn reset_counters(&self) {
+            self.state.connections.store(0, Ordering::Release);
+            self.state.prepares.store(0, Ordering::Release);
+            self.state.commits.store(0, Ordering::Release);
+            self.state.health_checks.store(0, Ordering::Release);
+        }
+
+        pub fn is_token_spent(&self, token: &InviteToken) -> bool {
+            self.state
+                .ledger
+                .lock()
+                .expect("stand-in ledger lock is not poisoned")
+                .invites
+                .iter()
+                .any(|i| i.token == *token && i.status == TokenStatus::Spent)
+        }
+
+        pub fn enrolled_peer_count(&self) -> usize {
+            self.state
+                .ledger
+                .lock()
+                .expect("stand-in ledger lock is not poisoned")
+                .enrolled_peers
+                .len()
+        }
+    }
+
+    impl Drop for EnrollmentStandIn {
+        fn drop(&mut self) {
+            for task in &self.tasks {
+                task.abort();
+            }
+        }
+    }
+
+    async fn spawn_listener(
+        acceptor: TlsAcceptor,
+        state: Arc<SharedState>,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind stand-in listener");
+        let addr = listener.local_addr().expect("read stand-in addr");
+        let task = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                let state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let Ok(stream) = acceptor.accept(socket).await else {
+                        return;
+                    };
+                    let Ok(conn) = AuthenticatedPeerConnection::from_server_connection(
+                        stream.get_ref().1,
+                        false,
+                    ) else {
+                        return;
+                    };
+                    state.connections.fetch_add(1, Ordering::AcqRel);
+                    let drop_now = Arc::new(tokio::sync::Notify::new());
+                    let drop_signal = Arc::clone(&drop_now);
+                    let service = hyper::service::service_fn(move |req: Request<Incoming>| {
+                        let state = Arc::clone(&state);
+                        let conn = conn.clone();
+                        let drop_signal = Arc::clone(&drop_signal);
+                        async move {
+                            let path = req.uri().path().to_owned();
+                            let body = req
+                                .into_body()
+                                .collect()
+                                .await
+                                .map(|c| c.to_bytes())
+                                .unwrap_or_default();
+                            if path == "/health" {
+                                state.health_checks.fetch_add(1, Ordering::AcqRel);
+                                let enrolled = state
+                                    .ledger
+                                    .lock()
+                                    .expect("stand-in ledger lock")
+                                    .enrolled_peers
+                                    .contains(&conn.fingerprint());
+                                if !enrolled {
+                                    return Ok::<_, std::convert::Infallible>(
+                                        http::Response::builder()
+                                            .status(StatusCode::UNAUTHORIZED)
+                                            .body(Full::new(Bytes::new()))
+                                            .unwrap(),
+                                    );
+                                }
+                                let health = PairingHealth {
+                                    protocol_version: state.protocol.version,
+                                    host: None,
+                                    grant: PeerGrantPreset::Full.grant().into(),
+                                };
+                                return Ok(json_response(StatusCode::OK, &health));
+                            }
+                            if path != "/v1/pairing/enroll" {
+                                return Ok(http::Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap());
+                            }
+                            let Ok(enroll) = serde_json::from_slice::<EnrollmentRequest>(&body)
+                            else {
+                                return Ok(error_response(
+                                    StatusCode::BAD_REQUEST,
+                                    SessionErrorCode::InvalidInvite,
+                                    "malformed enrollment request",
+                                ));
+                            };
+                            let Some(token) = conn.enrollment_token() else {
+                                return Ok(error_response(
+                                    StatusCode::UNAUTHORIZED,
+                                    SessionErrorCode::InviteSpent,
+                                    "Invite token is missing from client authentication",
+                                ));
+                            };
+                            match enroll.phase {
+                                EnrollmentPhase::Prepare => {
+                                    state.prepares.fetch_add(1, Ordering::AcqRel);
+                                }
+                                EnrollmentPhase::Commit => {
+                                    state.commits.fetch_add(1, Ordering::AcqRel);
+                                }
+                            }
+                            let outcome = {
+                                let mut ledger = state.ledger.lock().expect("stand-in ledger lock");
+                                let Some(issued) =
+                                    ledger.invites.iter_mut().find(|i| i.token == *token)
+                                else {
+                                    return Ok(error_response(
+                                        StatusCode::GONE,
+                                        SessionErrorCode::InviteSpent,
+                                        "Invite token is unknown or already discarded",
+                                    ));
+                                };
+                                match issued.status {
+                                    TokenStatus::Superseded => {
+                                        return Ok(error_response(
+                                            StatusCode::GONE,
+                                            SessionErrorCode::InviteSuperseded,
+                                            "Invite was superseded by a newer Invite",
+                                        ));
+                                    }
+                                    TokenStatus::Spent => {
+                                        return Ok(error_response(
+                                            StatusCode::GONE,
+                                            SessionErrorCode::InviteSpent,
+                                            "Invite has already been spent",
+                                        ));
+                                    }
+                                    TokenStatus::Expired => {
+                                        return Ok(error_response(
+                                            StatusCode::GONE,
+                                            SessionErrorCode::InviteExpired,
+                                            "Invite has expired",
+                                        ));
+                                    }
+                                    TokenStatus::Outstanding => {}
+                                }
+                                if matches!(enroll.phase, EnrollmentPhase::Commit) {
+                                    issued.status = TokenStatus::Spent;
+                                    ledger.enrolled_peers.insert(conn.fingerprint());
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if outcome && state.drop_reply_after_spend.load(Ordering::Acquire) {
+                                drop_signal.notify_one();
+                                std::future::pending::<()>().await;
+                            }
+                            let resp = EnrollmentResponse {
+                                hostname: state.hostname.clone(),
+                                protocol_version: state.protocol.version,
+                                grant: PeerGrantPreset::Full.grant().into(),
+                            };
+                            Ok(json_response(StatusCode::OK, &resp))
+                        }
+                    });
+                    let serving = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), service);
+                    tokio::select! {
+                        _ = serving => {}
+                        () = drop_now.notified() => {}
+                    }
+                });
+            }
+        });
+        (addr, task)
+    }
+
+    fn json_response(
+        status: StatusCode,
+        value: &impl serde::Serialize,
+    ) -> http::Response<Full<Bytes>> {
+        let body = serde_json::to_vec(value).expect("encode JSON response");
+        http::Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(body)))
+            .unwrap()
+    }
+
+    fn error_response(
+        status: StatusCode,
+        code: SessionErrorCode,
+        message: &str,
+    ) -> http::Response<Full<Bytes>> {
+        json_response(status, &SessionError::new(code, message))
     }
 }
 
@@ -3352,5 +3931,501 @@ mod tests {
         unsupported_task.abort();
         bad_proof_task.abort();
         silent_task.abort();
+    }
+
+    /// An enrolment Commit whose reply is lost after reaching the serving
+    /// server must never be retried on another way (direct, byte-join relay, or
+    /// WSL): it submits at most once across all ways and surfaces
+    /// `PairingOutcomeUnknown`.
+    #[tokio::test]
+    async fn commit_with_lost_reply_never_retries_another_way() {
+        let pinned = IdentityMaterial::fresh();
+        let peer = IdentityMaterial::fresh();
+        let first = DirectStandIn::start(&pinned, Treating::Swallowing).await;
+        let second = DirectStandIn::start(&pinned, Treating::Swallowing).await;
+        let dialer = WayDialer {
+            proxies: DirectProxies::given("", ""),
+            relays: GivenRelays::default(),
+            wsl: Arc::new(crate::UnsupportedWslTransport),
+            server: pinned.fingerprint(),
+            handshake_timeout: tokio::time::Duration::from_secs(5),
+            direct_head_start: tokio::time::Duration::from_millis(250),
+            direct_retry_interval: tokio::time::Duration::from_secs(5),
+            keepalive: TEST_KEEPALIVE,
+        };
+        let token = InviteToken::from_bytes([0x61; InviteToken::LEN]);
+        let commit = EnrollmentRequest {
+            protocol_version: crate::PairingProtocol::CURRENT.version,
+            phase: crate::EnrollmentPhase::Commit,
+            hostname: Some("laptop".to_owned()),
+            offer: None,
+        };
+
+        let err = dial_enrollment(
+            &[Way::Direct(first.address), Way::Direct(second.address)],
+            pinned.fingerprint(),
+            &token,
+            &peer,
+            dialer,
+            crate::PairingProtocol::CURRENT,
+            &commit,
+        )
+        .await
+        .err()
+        .expect("lost reply after Commit delivery must fail");
+
+        assert_eq!(
+            err.code,
+            SessionErrorCode::PairingOutcomeUnknown,
+            "lost reply after Commit must report uncertain outcome, got: {} ({:?})",
+            err.message,
+            err.code
+        );
+        assert_eq!(
+            (first.counts(), second.counts()),
+            ((1, 1), (0, 0)),
+            "Commit must be submitted exactly once across all ways"
+        );
+    }
+
+    #[test]
+    fn delivery_policy_decisions_cover_prepare_commit_and_lost_response() {
+        let prepare = DeliveryPolicy::for_enrollment(crate::EnrollmentPhase::Prepare);
+        let commit = DeliveryPolicy::for_enrollment(crate::EnrollmentPhase::Commit);
+        assert_eq!(prepare, DeliveryPolicy::Repeatable);
+        assert_eq!(commit, DeliveryPolicy::AtMostOnce);
+
+        assert_eq!(
+            prepare.on_unanswered(false),
+            DeliveryDecision::FallbackAllowed
+        );
+        assert_eq!(
+            prepare.on_unanswered(true),
+            DeliveryDecision::FallbackAllowed
+        );
+        assert_eq!(
+            prepare.on_lost_response(),
+            DeliveryDecision::FallbackAllowed
+        );
+
+        assert_eq!(
+            commit.on_unanswered(false),
+            DeliveryDecision::FallbackAllowed
+        );
+        assert_eq!(
+            commit.on_unanswered(true),
+            DeliveryDecision::OutcomeUncertain
+        );
+        assert_eq!(
+            commit.on_lost_response(),
+            DeliveryDecision::OutcomeUncertain
+        );
+    }
+
+    /// An in-memory stand-in `RelayWays` speaking real PQ mTLS 1.3 + HTTP/2
+    /// over duplex byte joins, counting joins and requests taken in.
+    struct StandInRelay {
+        tls: TlsAcceptor,
+        treating: Treating,
+        body: &'static str,
+        joined: AtomicU64,
+        asked: Arc<AtomicU64>,
+    }
+
+    impl RelayWays for StandInRelay {
+        fn served_through(&self, _relay: &str) -> Option<String> {
+            None
+        }
+
+        fn chosen(&self, _relay: &str) -> bool {
+            true
+        }
+
+        fn join(&self, _relay: String, _server: Fingerprint, _wanted: Wanted) -> RelayJoin {
+            self.joined.fetch_add(1, Ordering::AcqRel);
+            let (near, far) = tokio::io::duplex(64 * 1024);
+            let (tls, treating, body, asked) = (
+                self.tls.clone(),
+                self.treating,
+                self.body,
+                Arc::clone(&self.asked),
+            );
+            tokio::spawn(async move {
+                let Ok(stream) = tls.accept(far).await else {
+                    return;
+                };
+                let swallowed = Arc::new(tokio::sync::Notify::new());
+                let swallowing = Arc::clone(&swallowed);
+                let answering = hyper::service::service_fn(move |request: Request<Incoming>| {
+                    let (asked, swallowing) = (Arc::clone(&asked), Arc::clone(&swallowing));
+                    async move {
+                        let _ = request.into_body().collect().await;
+                        asked.fetch_add(1, Ordering::AcqRel);
+                        if matches!(treating, Treating::Swallowing) {
+                            swallowing.notify_one();
+                            std::future::pending::<()>().await;
+                        }
+                        Ok::<_, std::convert::Infallible>(hyper::Response::new(RequestBody::from(
+                            body,
+                        )))
+                    }
+                });
+                let serving = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), answering);
+                tokio::select! {
+                    _ = serving => {}
+                    () = swallowed.notified() => {}
+                }
+            });
+            Box::pin(async move { Ok(Box::new(near) as Box<dyn ByteStream>) })
+        }
+    }
+
+    /// An in-memory stand-in `WslTransport` speaking real PQ mTLS 1.3 + HTTP/2
+    /// over duplex streams, counting dials and requests taken in.
+    struct StandInWsl {
+        tls: TlsAcceptor,
+        treating: Treating,
+        body: &'static str,
+        dialled: AtomicU64,
+        asked: Arc<AtomicU64>,
+    }
+
+    impl crate::WslTransport for StandInWsl {
+        fn can_dial(&self) -> bool {
+            true
+        }
+
+        fn bind(
+            &self,
+            _vm_id: Option<crate::VmId>,
+            _port: u32,
+        ) -> std::io::Result<Box<dyn crate::WslListener>> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "not needed in dial test",
+            ))
+        }
+
+        fn dial(&self, _vm_id: Option<crate::VmId>, _port: u32, _wanted: Wanted) -> crate::WslDial {
+            self.dialled.fetch_add(1, Ordering::AcqRel);
+            let (near, far) = tokio::io::duplex(64 * 1024);
+            let (tls, treating, body, asked) = (
+                self.tls.clone(),
+                self.treating,
+                self.body,
+                Arc::clone(&self.asked),
+            );
+            tokio::spawn(async move {
+                let Ok(stream) = tls.accept(far).await else {
+                    return;
+                };
+                let swallowed = Arc::new(tokio::sync::Notify::new());
+                let swallowing = Arc::clone(&swallowed);
+                let answering = hyper::service::service_fn(move |request: Request<Incoming>| {
+                    let (asked, swallowing) = (Arc::clone(&asked), Arc::clone(&swallowing));
+                    async move {
+                        let _ = request.into_body().collect().await;
+                        asked.fetch_add(1, Ordering::AcqRel);
+                        if matches!(treating, Treating::Swallowing) {
+                            swallowing.notify_one();
+                            std::future::pending::<()>().await;
+                        }
+                        Ok::<_, std::convert::Infallible>(hyper::Response::new(RequestBody::from(
+                            body,
+                        )))
+                    }
+                });
+                let serving = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), answering);
+                tokio::select! {
+                    _ = serving => {}
+                    () = swallowed.notified() => {}
+                }
+            });
+            Box::pin(async move { Ok(Box::new(near) as Box<dyn ByteStream>) })
+        }
+    }
+
+    /// Enrolment Commit with a lost reply after reaching the server submits
+    /// exactly once across WSL, direct TCP, and Relay byte-join carriers,
+    /// returning `PairingOutcomeUnknown` without falling back to any other way.
+    #[tokio::test]
+    async fn commit_with_lost_reply_never_retries_across_wsl_direct_and_relay() {
+        let pinned = IdentityMaterial::fresh();
+        let peer = IdentityMaterial::fresh();
+        let direct = DirectStandIn::start(&pinned, Treating::Answering).await;
+        let relay = Arc::new(StandInRelay {
+            tls: standing_in(&pinned),
+            treating: Treating::Answering,
+            body: r#"{"hostname":"desk","protocol_version":147}"#,
+            joined: AtomicU64::new(0),
+            asked: Arc::new(AtomicU64::new(0)),
+        });
+        let wsl = Arc::new(StandInWsl {
+            tls: standing_in(&pinned),
+            treating: Treating::Swallowing,
+            body: r#"{"hostname":"desk","protocol_version":147}"#,
+            dialled: AtomicU64::new(0),
+            asked: Arc::new(AtomicU64::new(0)),
+        });
+        let given = GivenRelays::default();
+        let _ = given.set(relay.clone());
+        let dialer = WayDialer {
+            proxies: DirectProxies::given("", ""),
+            relays: given,
+            wsl: wsl.clone(),
+            server: pinned.fingerprint(),
+            handshake_timeout: tokio::time::Duration::from_secs(5),
+            direct_head_start: tokio::time::Duration::from_millis(250),
+            direct_retry_interval: tokio::time::Duration::from_secs(5),
+            keepalive: TEST_KEEPALIVE,
+        };
+        let token = InviteToken::from_bytes([0x62; InviteToken::LEN]);
+        let commit = EnrollmentRequest {
+            protocol_version: crate::PairingProtocol::CURRENT.version,
+            phase: crate::EnrollmentPhase::Commit,
+            hostname: Some("laptop".to_owned()),
+            offer: None,
+        };
+
+        let err = dial_enrollment(
+            &[
+                Way::Wsl { port: 4096 },
+                Way::Direct(direct.address),
+                Way::Relay("https://relay.invalid".to_owned()),
+            ],
+            pinned.fingerprint(),
+            &token,
+            &peer,
+            dialer,
+            crate::PairingProtocol::CURRENT,
+            &commit,
+        )
+        .await
+        .err()
+        .expect("lost reply over WSL must fail as uncertain");
+
+        assert_eq!(err.code, SessionErrorCode::PairingOutcomeUnknown);
+        assert_eq!(wsl.asked.load(Ordering::Acquire), 1, "WSL saw one Commit");
+        assert_eq!(direct.counts(), (0, 0), "direct way was never dialled");
+        assert_eq!(
+            relay.asked.load(Ordering::Acquire),
+            0,
+            "relay byte join never received Commit"
+        );
+    }
+
+    /// When connecting races a silent direct way against a working Relay byte
+    /// join, only the winning connection delivers Commit (zero competing
+    /// Commits). When a way fails before connecting (wrong pin), Commit falls
+    /// back safely and delivers once.
+    #[tokio::test]
+    async fn commit_races_connections_without_competing_commits_and_falls_back_before_wire() {
+        let pinned = IdentityMaterial::fresh();
+        let impostor = IdentityMaterial::fresh();
+        let peer = IdentityMaterial::fresh();
+
+        let wrong = DirectStandIn::start(&impostor, Treating::Answering).await;
+        let silent = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let silent_addr = silent.local_addr().unwrap();
+        let silent_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = silent.accept().await {
+                held.push(socket);
+            }
+        });
+        let relay = Arc::new(StandInRelay {
+            tls: standing_in(&pinned),
+            treating: Treating::Answering,
+            body: r#"{"hostname":"desk","protocol_version":147}"#,
+            joined: AtomicU64::new(0),
+            asked: Arc::new(AtomicU64::new(0)),
+        });
+        let given = GivenRelays::default();
+        let _ = given.set(relay.clone());
+        let dialer = WayDialer {
+            proxies: DirectProxies::given("", ""),
+            relays: given,
+            wsl: Arc::new(crate::UnsupportedWslTransport),
+            server: pinned.fingerprint(),
+            handshake_timeout: tokio::time::Duration::from_secs(5),
+            direct_head_start: tokio::time::Duration::from_millis(20),
+            direct_retry_interval: tokio::time::Duration::from_secs(5),
+            keepalive: TEST_KEEPALIVE,
+        };
+        let token = InviteToken::from_bytes([0x63; InviteToken::LEN]);
+        let commit = EnrollmentRequest {
+            protocol_version: crate::PairingProtocol::CURRENT.version,
+            phase: crate::EnrollmentPhase::Commit,
+            hostname: Some("laptop".to_owned()),
+            offer: None,
+        };
+
+        let (enrolled, proven) = dial_enrollment(
+            &[
+                Way::Direct(wrong.address),
+                Way::Direct(silent_addr),
+                Way::Relay("https://relay.invalid".to_owned()),
+            ],
+            pinned.fingerprint(),
+            &token,
+            &peer,
+            dialer,
+            crate::PairingProtocol::CURRENT,
+            &commit,
+        )
+        .await
+        .ok()
+        .expect("Commit succeeds over relay when direct ways fail to connect");
+
+        assert_eq!(enrolled.hostname, "desk");
+        assert_eq!(proven, *pinned.identity());
+        assert_eq!(
+            wrong.counts().1,
+            0,
+            "wrong-pin server never saw Commit or client leaf"
+        );
+        assert_eq!(
+            relay.asked.load(Ordering::Acquire),
+            1,
+            "winning relay connection delivered Commit exactly once"
+        );
+        silent_task.abort();
+    }
+
+    /// Under `DeliveryPolicy::AtMostOnce`, fallback to a second way is allowed
+    /// ONLY when the first carrier proves the request never reached the wire
+    /// (`delivered == false`). Once response headers arrive, even a judging
+    /// closure returning `TryNext` cannot trigger a retry on another way.
+    #[tokio::test]
+    async fn at_most_once_allows_fallback_only_when_provably_unsent() {
+        let pinned = IdentityMaterial::fresh();
+        let second = DirectStandIn::start(&pinned, Treating::Answering).await;
+        let client = asking_directly(&pinned);
+        let dead_way = Way::Direct("127.0.0.1:1".parse().unwrap());
+        let live_way = Way::Direct(second.address);
+
+        // Pre-seed `dead_way` with a closed Carrier (closed semaphore ->
+        // `Unanswered { delivered: false, stale: false }`).
+        let (_far, near) = tokio::io::duplex(64 * 1024);
+        let (sender, _driving) = http2::Builder::new(TokioExecutor::new())
+            .handshake::<_, RequestBody>(TokioIo::new(near))
+            .await
+            .unwrap();
+        let closed_places = Arc::new(tokio::sync::Semaphore::new(1));
+        closed_places.close();
+        let dead_carrier = Carrier {
+            sender,
+            places: closed_places,
+            standing: false,
+            liveness: None,
+            server: AuthenticatedServerConnection::for_test(pinned.identity().clone()),
+        };
+        let connection = async move { Ok(dead_carrier) }.boxed().shared();
+        connection.clone().await.unwrap();
+        *client.over(&dead_way).current.lock().unwrap() = Some(CurrentConnection {
+            number: 1,
+            connection,
+            waiting: Weak::new(),
+            carried: true,
+            making: None,
+        });
+
+        // 1. Provably unsent on `dead_way` -> falls back to `live_way` and succeeds once.
+        let answered = first_answer_with_policy(
+            &client,
+            &[dead_way, live_way.clone()],
+            DeliveryPolicy::AtMostOnce,
+            || {
+                Request::post("/v1/pairing/enroll")
+                    .body(RequestBody::from("{}"))
+                    .unwrap()
+            },
+            |answer| async move {
+                match answer {
+                    Ok(response) if response.status().is_success() => {
+                        let _ = response.into_body().collect().await;
+                        WayAttempt::Answered(())
+                    }
+                    Ok(_) | Err(_) => WayAttempt::TryNext,
+                }
+            },
+        )
+        .await;
+        assert!(
+            answered.is_ok(),
+            "provably unsent request falls back to live way"
+        );
+        assert_eq!(second.counts(), (1, 1), "delivered once on live way");
+
+        // 2. Once response headers arrive (`Ok(response)`), even `WayAttempt::TryNext`
+        //    under `AtMostOnce` returns `NoAnswer::Uncertain` and never tries another way.
+        let third = DirectStandIn::start(&pinned, Treating::Answering).await;
+        let uncertain = first_answer_with_policy(
+            &client,
+            &[live_way, Way::Direct(third.address)],
+            DeliveryPolicy::AtMostOnce,
+            || {
+                Request::post("/v1/pairing/enroll")
+                    .body(RequestBody::from("{}"))
+                    .unwrap()
+            },
+            |_answer| async { WayAttempt::<()>::TryNext },
+        )
+        .await;
+        assert!(
+            matches!(uncertain, Err(NoAnswer::Uncertain)),
+            "AtMostOnce must never fall back after response headers arrived"
+        );
+        assert_eq!(third.counts(), (0, 0), "second way was never dialled");
+    }
+
+    /// A Commit that receives HTTP 200 OK headers whose body is then lost or
+    /// unreadable returns `PairingOutcomeUnknown` (not `PairingConnectionFailed`)
+    /// and never retries another way.
+    #[tokio::test]
+    async fn commit_with_truncated_200_body_returns_uncertain_without_retry() {
+        let pinned = IdentityMaterial::fresh();
+        let peer = IdentityMaterial::fresh();
+        let (truncated_addr, truncated_task) =
+            start_custom_tls_stand_in(standing_in(&pinned), "{truncated").await;
+        let backup = DirectStandIn::start(&pinned, Treating::Answering).await;
+        let dialer = WayDialer {
+            proxies: DirectProxies::given("", ""),
+            relays: GivenRelays::default(),
+            wsl: Arc::new(crate::UnsupportedWslTransport),
+            server: pinned.fingerprint(),
+            handshake_timeout: tokio::time::Duration::from_secs(5),
+            direct_head_start: tokio::time::Duration::from_millis(250),
+            direct_retry_interval: tokio::time::Duration::from_secs(5),
+            keepalive: TEST_KEEPALIVE,
+        };
+        let token = InviteToken::from_bytes([0x64; InviteToken::LEN]);
+        let commit = EnrollmentRequest {
+            protocol_version: crate::PairingProtocol::CURRENT.version,
+            phase: crate::EnrollmentPhase::Commit,
+            hostname: Some("laptop".to_owned()),
+            offer: None,
+        };
+
+        let err = dial_enrollment(
+            &[Way::Direct(truncated_addr), Way::Direct(backup.address)],
+            pinned.fingerprint(),
+            &token,
+            &peer,
+            dialer,
+            crate::PairingProtocol::CURRENT,
+            &commit,
+        )
+        .await
+        .err()
+        .expect("truncated 200 body on Commit must fail as uncertain");
+
+        assert_eq!(err.code, SessionErrorCode::PairingOutcomeUnknown);
+        assert_eq!(backup.counts(), (0, 0), "backup way was never dialled");
+        truncated_task.abort();
     }
 }

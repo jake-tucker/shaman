@@ -1130,6 +1130,10 @@ impl ServingController {
         let data_dir = redeemer.data_dir().to_path_buf();
         let mut peers = read_peers(&data_dir.join(PEERS_FILE))?;
         pair_back::take_back_redemptions_caught_midway(&data_dir, &mut peers, &redeemer)?;
+        // Drop any provisional uncommitted remote (and any provisional
+        // pair-back offer attached to it) left on disk if the Server stopped
+        // mid-Commit, preserving every committed Pairing.
+        redeemer.drop_uncommitted();
         let mut revocations = peers
             .iter()
             .map(|peer| (peer.id.clone(), Arc::new(ConnectionRevocation::default())))
@@ -7102,5 +7106,377 @@ mod tests {
             serving_healed.shutdown().await;
             redeemer_healed.shutdown().await;
         }
+    }
+
+    /// End-to-end server test exercising real `ServingController::enroll`
+    /// atomic spend, fresh Prepare + Commit connections, lost reply right after
+    /// spend (with a second live way available), zero `/health` inference,
+    /// provisional remote + pair-back rollback, previous pairing preservation on
+    /// failed replacement, double redemption, and stale tokens.
+    #[tokio::test]
+    async fn serving_controller_enroll_lost_reply_replacement_double_redemption_and_stale_tokens() {
+        use std::{
+            net::Ipv4Addr,
+            sync::atomic::{AtomicBool, AtomicU64, Ordering},
+        };
+
+        use hyper_util::service::TowerToHyperService;
+        use tokio::net::TcpListener;
+
+        let serving_data = tempfile::tempdir().unwrap();
+        let serving = Arc::new(ServingController::for_tests(
+            serving_data.path(),
+            IdentityKey::new(serving_data.path()),
+            "http://127.0.0.1:9",
+        ));
+        serving
+            .adopt(crate::protocol::ServingSettings {
+                enabled: true,
+                listener: true,
+                port: 0,
+                bind_address: Ipv4Addr::LOCALHOST.into(),
+                relays: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let server_identity = serving.identity().await.unwrap();
+
+        let drop_after_spend = Arc::new(AtomicBool::new(false));
+        let commit_count = Arc::new(AtomicU64::new(0));
+        let health_count = Arc::new(AtomicU64::new(0));
+        let connection_count = Arc::new(AtomicU64::new(0));
+
+        // Bind two real PQ mTLS 1.3 + HTTP/2 listeners backed by the SAME real
+        // `ServingController`, injecting a deterministic connection drop
+        // immediately after `ServingController::enroll` atomically spends Commit.
+        let acceptor = serving.serving_tls(&server_identity).unwrap().listener;
+
+        let mut addrs = Vec::new();
+        let mut tasks = Vec::new();
+        for _ in 0..2 {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            addrs.push(listener.local_addr().unwrap());
+            let acceptor = acceptor.clone();
+            let serving = Arc::clone(&serving);
+            let drop_after_spend = Arc::clone(&drop_after_spend);
+            let commit_count = Arc::clone(&commit_count);
+            let health_count = Arc::clone(&health_count);
+            let connection_count = Arc::clone(&connection_count);
+            tasks.push(tokio::spawn(async move {
+                while let Ok((socket, _)) = listener.accept().await {
+                    let acceptor = acceptor.clone();
+                    let serving = Arc::clone(&serving);
+                    let drop_after_spend = Arc::clone(&drop_after_spend);
+                    let commit_count = Arc::clone(&commit_count);
+                    let health_count = Arc::clone(&health_count);
+                    let connection_count = Arc::clone(&connection_count);
+                    tokio::spawn(async move {
+                        let Ok(stream) = acceptor.accept(socket).await else {
+                            return;
+                        };
+                        let Ok(auth) =
+                            shaman_pairing::pq::AuthenticatedPeerConnection::from_server_connection(
+                                stream.get_ref().1,
+                                false,
+                            )
+                        else {
+                            return;
+                        };
+                        connection_count.fetch_add(1, Ordering::AcqRel);
+                        let drop_now = Arc::new(tokio::sync::Notify::new());
+                        let drop_signal = Arc::clone(&drop_now);
+                        let info = ServingConnectionInfo {
+                            peer_pin: Some(auth.fingerprint()),
+                            peer_identity: Some(auth.identity().clone()),
+                            enrollment_token: auth.enrollment_token().cloned(),
+                            arrived_via_wsl: false,
+                        };
+                        let router = Router::new()
+                            .route(
+                                "/v1/pairing/enroll",
+                                axum::routing::post({
+                                    let serving = Arc::clone(&serving);
+                                    let drop_after_spend = Arc::clone(&drop_after_spend);
+                                    let commit_count = Arc::clone(&commit_count);
+                                    let drop_signal = Arc::clone(&drop_signal);
+                                    move |ConnectInfo(conn): ConnectInfo<ServingConnectionInfo>,
+                                          Json(req): Json<EnrollmentRequest>| {
+                                        let serving = Arc::clone(&serving);
+                                        let drop_after_spend = Arc::clone(&drop_after_spend);
+                                        let commit_count = Arc::clone(&commit_count);
+                                        let drop_signal = Arc::clone(&drop_signal);
+                                        async move {
+                                            let is_commit =
+                                                matches!(req.phase, EnrollmentPhase::Commit);
+                                            if is_commit {
+                                                commit_count.fetch_add(1, Ordering::AcqRel);
+                                            }
+                                            let peer_pin = conn.peer_pin.unwrap();
+                                            match serving.enroll(
+                                                req,
+                                                peer_pin,
+                                                conn.peer_identity,
+                                                conn.enrollment_token,
+                                                conn.arrived_via_wsl,
+                                            ) {
+                                                Ok(grant) => {
+                                                    if is_commit
+                                                        && drop_after_spend
+                                                            .load(Ordering::Acquire)
+                                                    {
+                                                        drop_signal.notify_one();
+                                                        std::future::pending::<()>().await;
+                                                    }
+                                                    Json(EnrollmentResponse {
+                                                        hostname: "serving-host".to_owned(),
+                                                        protocol_version: serving.protocol.version,
+                                                        grant: grant.into(),
+                                                    })
+                                                    .into_response()
+                                                }
+                                                Err(err) => failure_response(err),
+                                            }
+                                        }
+                                    }
+                                }),
+                            )
+                            .route(
+                                "/health",
+                                axum::routing::get({
+                                    let health_count = Arc::clone(&health_count);
+                                    move || {
+                                        let health_count = Arc::clone(&health_count);
+                                        async move {
+                                            health_count.fetch_add(1, Ordering::AcqRel);
+                                            StatusCode::OK
+                                        }
+                                    }
+                                }),
+                            )
+                            .layer(axum::Extension(ConnectInfo(info)));
+                        let service = TowerToHyperService::new(router);
+                        let h2 = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+                        tokio::select! {
+                            _ = h2.serve_connection(TokioIo::new(stream), service) => {}
+                            () = drop_now.notified() => {}
+                        }
+                    });
+                }
+            }));
+        }
+
+        let peer_a_data = tempfile::tempdir().unwrap();
+        let peer_a = ServingController::for_tests(
+            peer_a_data.path(),
+            IdentityKey::new(peer_a_data.path()),
+            "http://127.0.0.1:9",
+        )
+        .offering_loopback(true);
+        // Turn Serving on for peer_a so it can offer pair-back during redemption.
+        peer_a
+            .adopt(crate::protocol::ServingSettings {
+                enabled: true,
+                listener: true,
+                port: 0,
+                bind_address: Ipv4Addr::LOCALHOST.into(),
+                relays: Vec::new(),
+            })
+            .await
+            .unwrap();
+
+        let peer_b_data = tempfile::tempdir().unwrap();
+        let peer_b = ServingController::for_tests(
+            peer_b_data.path(),
+            IdentityKey::new(peer_b_data.path()),
+            "http://127.0.0.1:9",
+        );
+
+        let ways = vec![Way::Direct(addrs[0]), Way::Direct(addrs[1])];
+
+        // 1. Lost reply immediately after atomic spend on new pairing with pair_back=true.
+        drop_after_spend.store(true, Ordering::Release);
+        let first_invite = serving
+            .issue_invite(IssueInviteRequest::offering(ways.clone()))
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message))
+            .invite;
+        let err = peer_a
+            .redeemer()
+            .redeem_invite(RedeemInviteRequest {
+                invite: first_invite.clone(),
+                name: Some("workstation".to_owned()),
+                ways: Vec::new(),
+                pair_back: true,
+            })
+            .await
+            .expect_err("lost Commit reply must surface PairingOutcomeUnknown");
+        assert_eq!(err.code, SessionErrorCode::PairingOutcomeUnknown);
+        assert_eq!(
+            connection_count.load(Ordering::Acquire),
+            2,
+            "fresh Prepare + fresh Commit"
+        );
+        assert_eq!(
+            commit_count.load(Ordering::Acquire),
+            1,
+            "exactly one Commit across both ways"
+        );
+        assert_eq!(
+            health_count.load(Ordering::Acquire),
+            0,
+            "no /health inference"
+        );
+        assert!(
+            peer_a.redeemer().list_remotes().is_empty(),
+            "provisional remote discarded"
+        );
+        assert!(
+            peer_a.offers().borrow().made.is_empty(),
+            "provisional pair-back offer discarded"
+        );
+        assert_eq!(
+            serving.list_peers().len(),
+            1,
+            "server spent token atomically once"
+        );
+
+        // Reusing the spent invite fails with InviteSpent.
+        drop_after_spend.store(false, Ordering::Release);
+        let reuse_err = peer_a
+            .redeemer()
+            .redeem_invite(RedeemInviteRequest {
+                invite: first_invite,
+                name: Some("workstation".to_owned()),
+                ways: Vec::new(),
+                pair_back: false,
+            })
+            .await
+            .expect_err("spent invite must be rejected");
+        assert_eq!(reuse_err.code, SessionErrorCode::InviteSpent);
+
+        // 2. Fresh invite succeeds for new pairing.
+        let second_invite = serving
+            .issue_invite(IssueInviteRequest::offering(ways.clone()))
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message))
+            .invite;
+        let paired = peer_a
+            .redeemer()
+            .redeem_invite(RedeemInviteRequest {
+                invite: second_invite,
+                name: Some("workstation".to_owned()),
+                ways: Vec::new(),
+                pair_back: false,
+            })
+            .await
+            .unwrap_or_else(|e| panic!("fresh invite pairs cleanly: {}", e.message));
+        assert_eq!(paired.name, "workstation");
+
+        // 3. Replacement with lost reply preserves previous `"workstation"` pairing.
+        commit_count.store(0, Ordering::Release);
+        health_count.store(0, Ordering::Release);
+        drop_after_spend.store(true, Ordering::Release);
+        let replace_invite = serving
+            .issue_invite(IssueInviteRequest::offering(ways.clone()))
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message))
+            .invite;
+        let parsed_replace = crate::pairing::parse_invite(&replace_invite)
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        let replace_err = peer_a
+            .redeemer()
+            .redeem_as(
+                parsed_replace,
+                RedeemInviteRequest {
+                    invite: String::new().into(),
+                    name: Some("studio".to_owned()),
+                    ways: Vec::new(),
+                    pair_back: true,
+                },
+                crate::pairing::Redemption {
+                    peer_name: Some("laptop".to_owned()),
+                    replacing: true,
+                },
+            )
+            .await
+            .expect_err("lost replacement reply surfaces uncertainty");
+        assert_eq!(replace_err.code, SessionErrorCode::PairingOutcomeUnknown);
+        assert_eq!(commit_count.load(Ordering::Acquire), 1);
+        assert_eq!(health_count.load(Ordering::Acquire), 0);
+        assert_eq!(
+            peer_a
+                .redeemer()
+                .list_remotes()
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>(),
+            ["workstation"],
+            "previous pairing preserved after failed replacement"
+        );
+        assert!(peer_a.offers().borrow().made.is_empty());
+
+        // 4. Stale (superseded) token and double redemption.
+        drop_after_spend.store(false, Ordering::Release);
+        let superseded_invite = serving
+            .issue_invite(IssueInviteRequest::offering(ways.clone()))
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message))
+            .invite;
+        let live_invite = serving
+            .issue_invite(IssueInviteRequest::offering(ways))
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message))
+            .invite;
+        let stale_err = peer_b
+            .redeemer()
+            .redeem_invite(RedeemInviteRequest {
+                invite: superseded_invite,
+                name: Some("desk".to_owned()),
+                ways: Vec::new(),
+                pair_back: false,
+            })
+            .await
+            .expect_err("superseded invite rejected");
+        assert_eq!(stale_err.code, SessionErrorCode::InviteSuperseded);
+
+        let (r1, r2) = tokio::join!(
+            peer_a.redeemer().redeem_as(
+                crate::pairing::parse_invite(&live_invite)
+                    .unwrap_or_else(|e| panic!("{}", e.message)),
+                RedeemInviteRequest {
+                    invite: String::new().into(),
+                    name: Some("studio".to_owned()),
+                    ways: Vec::new(),
+                    pair_back: false,
+                },
+                crate::pairing::Redemption {
+                    peer_name: Some("laptop".to_owned()),
+                    replacing: true,
+                },
+            ),
+            peer_b.redeemer().redeem_invite(RedeemInviteRequest {
+                invite: live_invite,
+                name: Some("desk".to_owned()),
+                ways: Vec::new(),
+                pair_back: false,
+            }),
+        );
+        match (r1, r2) {
+            (Ok(_), Err(err)) | (Err(err), Ok(_)) => {
+                assert_eq!(err.code, SessionErrorCode::InviteSpent);
+            }
+            (Ok(_), Ok(_)) => panic!("double redemption must never succeed twice"),
+            (Err(a), Err(b)) => panic!(
+                "expected one winner, got errors: {:?} ({}) and {:?} ({})",
+                a.code, a.message, b.code, b.message
+            ),
+        }
+
+        for task in tasks {
+            task.abort();
+        }
+        peer_a.shutdown().await;
+        peer_b.shutdown().await;
+        serving.shutdown().await;
     }
 }

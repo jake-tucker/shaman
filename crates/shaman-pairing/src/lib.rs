@@ -64,8 +64,11 @@ pub mod wsl;
 pub use client::DirectProxies;
 #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
 pub use client::SOCKET_USER_TIMEOUT;
+#[cfg(any(test, feature = "test-support"))]
+pub use client::test_enrollment_stand_in::EnrollmentStandIn;
 pub use client::{
-    PairingHttpClient, SOCKET_KEEPALIVE, SOCKET_KEEPALIVE_PROBES, StrongClient, WayAttempt,
+    DeliveryDecision, DeliveryPolicy, PairingHttpClient, SOCKET_KEEPALIVE, SOCKET_KEEPALIVE_PROBES,
+    StrongClient, WayAttempt, enrollment_outcome_unknown,
 };
 pub use peer_name::{MAX_PEER_NAME_CHARS, PeerNameRefusal, shown_peer_name};
 pub use reconnect::{

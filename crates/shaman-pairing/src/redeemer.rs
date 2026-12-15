@@ -41,9 +41,10 @@ use super::{
     PairingHealth, PairingProtocol, ParsedInvite, RelayWays, STREAMS_AT_ONCE, ToldOffer,
     WslTransport, author_header, canonical_relay,
     client::{
-        Answer, AnswerBody, Answered, AttemptFailures, CheckedConnection, DirectProxies, Following,
-        NoAnswer, PairingHttpClient, PinnedTls, PrimaryUnreached, RequestBody, StrongClient,
-        Unanswered, WayAttempt, WayDialer, dial_enrollment, first_answer, next_observation,
+        Answer, AnswerBody, Answered, AttemptFailures, CheckedConnection, DeliveryDecision,
+        DeliveryPolicy, DirectProxies, Following, NoAnswer, PairingHttpClient, PinnedTls,
+        PrimaryUnreached, RequestBody, StrongClient, Unanswered, WayAttempt, WayDialer,
+        dial_enrollment, first_answer, next_observation,
     },
     compression::{self, Gunzipped},
     internal_pairing_failure, machine_hostname, parse_invite, passed_on, platform_wsl_transport,
@@ -657,6 +658,10 @@ impl Redeemer {
                 return Err(error);
             }
         };
+        if !self.protocol.speaks_with(enrolled.protocol_version) {
+            self.rollback_remote(generation);
+            return Err(Behind::Server.pairing_refused());
+        }
         let grant = enrolled.grant.grant_spoken_at(enrolled.protocol_version);
         remote.hear_grant(grant.clone());
         let saved_identity = Some(saved_identity_details(&committed_identity));
@@ -2094,6 +2099,7 @@ impl Redeemer {
         .await
         .map_err(|no_answer| match no_answer {
             NoAnswer::Refused(failure) => ProbeConnectionError::Failure(failure),
+            NoAnswer::Uncertain => ProbeConnectionError::Failure(undelivered_or_lost(false)),
             NoAnswer::Unreached(failures) => ProbeConnectionError::Unreached(failures),
         })?;
         match answered.value {
@@ -2425,15 +2431,14 @@ impl Redeemer {
     }
 
     /// Takes back the Remote stored under `generation` by a redemption that
-    /// failed, leaving every other as it stood.
+    /// failed, leaving every other as it stood. Held in memory whether or not
+    /// the write succeeds, so a failed write never strands a provisional Remote
+    /// or its pair-back offer in memory; if the process restarts before the
+    /// next write, its `uncommitted` marker drops it on startup.
     fn rollback_remote(&self, generation: u64) {
-        let rolled_back = self.change_remotes(|remotes| {
+        self.change_remotes_done(|remotes| {
             remotes.retain(|known| known.generation != generation);
-            Ok(())
         });
-        if let Err(failure) = rolled_back {
-            tracing::warn!("could not roll a Remote back: {}", failure.message);
-        }
         self.note_pairing_change();
     }
     // What the offer to pair back reads and writes of the records, the
@@ -2462,31 +2467,34 @@ impl Redeemer {
             .clone()
     }
 
-    /// The offers recorded on whichever Remotes have `pin`.
+    /// The offers recorded on whichever committed Remotes have `pin`.
     pub fn offers_made_to(&self, pin: Fingerprint) -> Vec<StoredMadeOffer> {
         self.remotes
             .read()
             .expect("Remote record lock is not poisoned")
             .iter()
-            .filter(|stored| stored.server_pin == pin)
+            .filter(|stored| !stored.uncommitted && stored.server_pin == pin)
             .filter_map(|stored| stored.offer.clone())
             .collect()
     }
 
-    /// Whether a Remote with full pin `pin` is paired.
+    /// Whether a committed Remote with full pin `pin` is paired.
     pub fn holds_remote_of(&self, pin: Fingerprint) -> bool {
         self.remotes
             .read()
             .expect("Remote record lock is not poisoned")
             .iter()
-            .any(|stored| stored.server_pin == pin)
+            .any(|stored| !stored.uncommitted && stored.server_pin == pin)
     }
 
-    /// Ends every offer recorded under `pin` except any under `keep`,
-    /// answering whether that could be stored.
+    /// Ends every offer recorded on committed Remotes under `pin` except any
+    /// under `keep`, answering whether that could be stored.
     pub fn keep_only_offer(&self, pin: Fingerprint, keep: Option<Uuid>) -> bool {
         let kept = self.change_remotes(|remotes| {
-            for stored in remotes.iter_mut().filter(|stored| stored.server_pin == pin) {
+            for stored in remotes
+                .iter_mut()
+                .filter(|stored| !stored.uncommitted && stored.server_pin == pin)
+            {
                 if stored
                     .offer
                     .as_ref()
@@ -2910,6 +2918,7 @@ where
     match first_answer(client, &ways, asking, judging).await {
         Ok(answered) => Ok(answered),
         Err(NoAnswer::Refused(failure)) => Err(failure),
+        Err(NoAnswer::Uncertain) => Err(undelivered_or_lost(false)),
         Err(NoAnswer::Unreached(failures)) => Err(remote_unreached_failure(&failures)),
     }
 }
@@ -3069,9 +3078,16 @@ pub fn judge_carried(
     repeatable: bool,
     client: StrongClient,
 ) -> WayAttempt<http::Response<RemoteBody>> {
+    let policy = if repeatable {
+        DeliveryPolicy::Repeatable
+    } else {
+        DeliveryPolicy::AtMostOnce
+    };
     match answer {
         Ok(response) => WayAttempt::Answered(remote_answer(response, client)),
-        Err(unanswered) if unanswered.delivered && !repeatable => {
+        Err(unanswered)
+            if policy.on_unanswered(unanswered.delivered) == DeliveryDecision::OutcomeUncertain =>
+        {
             WayAttempt::Rejected(undelivered_or_lost(false))
         }
         Err(_) => WayAttempt::TryNext,
@@ -5898,5 +5914,434 @@ mod tests {
             "hooks.refused fires once for the revocation"
         );
         redeemer.shutdown().await;
+    }
+
+    /// Hooks offering a provisional pair-back offer during `redeem_as` tests.
+    struct OfferingHooks;
+
+    impl RedeemerHooks for OfferingHooks {
+        fn offer(
+            &self,
+            _redeemer: &Redeemer,
+            _server_pin: Fingerprint,
+            _ways: &[Way],
+        ) -> std::result::Result<StoredMadeOffer, PairingFailure> {
+            Ok(StoredMadeOffer {
+                id: Uuid::new_v4(),
+                made_at: SessionTimestamp::now(),
+                withdrawn: false,
+            })
+        }
+
+        fn redeemed(&self, _redeemer: &Redeemer, _remote: &Remote) {}
+        fn told(
+            &self,
+            _redeemer: &Redeemer,
+            _remote: &StoredRemote,
+            _client: &StrongClient,
+            _offer: Option<ToldOffer>,
+        ) {
+        }
+        fn refused(&self, _redeemer: &Redeemer, _pin: Fingerprint) {}
+        fn withdrawn(&self, _redeemer: &Redeemer, _pin: Fingerprint) {}
+        fn forgotten(&self, _redeemer: &Redeemer, _remote: &StoredRemote) {}
+        fn changed(&self, _redeemer: &Redeemer) {}
+    }
+
+    /// `Redeemer::redeem_as` opens fresh independent Prepare and Commit
+    /// connections, spends the token atomically only on Commit, never retries
+    /// Commit across other ways when the reply is lost after spend, never
+    /// probes `/health` to infer success, discards provisional remote and
+    /// pair-back changes (even if rollback disk persistence fails), preserves
+    /// a previous pairing on failed replacement, and requires a new invite.
+    #[tokio::test]
+    async fn redeem_as_lost_commit_reply_submits_once_preserves_previous_and_requires_new_invite() {
+        let data = tempfile::tempdir().unwrap();
+        let server = crate::EnrollmentStandIn::start("workstation").await;
+        let redeemer = redeemer(&data);
+        redeemer.attach(Arc::new(OfferingHooks));
+
+        let ways = vec![
+            Way::Direct(server.primary_addr()),
+            Way::Direct(server.backup_addr()),
+        ];
+
+        // 1. New pairing with lost reply immediately after atomic spend:
+        //    provisional remote AND provisional pair-back offer are discarded,
+        //    exactly 1 Commit is submitted across both ways, 0 /health probes
+        //    are sent, and retrying the spent invite fails with InviteSpent.
+        server.set_drop_reply_after_spend(true);
+        let (first_invite, _) = server.issue_invite(ways.clone());
+        let first_err = redeemer
+            .redeem_as(
+                first_invite.clone(),
+                RedeemInviteRequest {
+                    invite: String::new().into(),
+                    name: Some("desk".to_owned()),
+                    ways: Vec::new(),
+                    pair_back: true,
+                },
+                Redemption {
+                    peer_name: Some("laptop".to_owned()),
+                    replacing: false,
+                },
+            )
+            .await
+            .expect_err("lost Commit reply must surface explicit uncertainty");
+        assert_eq!(first_err.code, SessionErrorCode::PairingOutcomeUnknown);
+        assert_eq!(
+            server.connections(),
+            2,
+            "fresh Prepare + fresh Commit connections"
+        );
+        assert_eq!(server.prepares(), 1);
+        assert_eq!(server.commits(), 1, "exactly one Commit across all ways");
+        assert_eq!(
+            server.health_checks(),
+            0,
+            "no inference of success via /health"
+        );
+        assert!(server.is_token_spent(&first_invite.token));
+        assert!(
+            redeemer.list_remotes().is_empty(),
+            "provisional remote discarded"
+        );
+        assert!(
+            redeemer.offers_made_to(server.pin()).is_empty(),
+            "provisional pair-back offer discarded"
+        );
+        assert!(!redeemer.holds_remote_of(server.pin()));
+
+        // Reusing the same invite fails with InviteSpent (fresh invite required).
+        server.set_drop_reply_after_spend(false);
+        let reuse_err = redeemer
+            .redeem_as(
+                first_invite,
+                RedeemInviteRequest {
+                    invite: String::new().into(),
+                    name: Some("desk".to_owned()),
+                    ways: Vec::new(),
+                    pair_back: false,
+                },
+                Redemption::default(),
+            )
+            .await
+            .expect_err("spent invite cannot be reused");
+        assert_eq!(reuse_err.code, SessionErrorCode::InviteSpent);
+
+        // 2. Fresh invite succeeds for a new pairing over fresh Prepare + Commit connections.
+        server.reset_counters();
+        let (good_invite, _) = server.issue_invite(ways.clone());
+        let paired = redeemer
+            .redeem_as(
+                good_invite.clone(),
+                RedeemInviteRequest {
+                    invite: String::new().into(),
+                    name: Some("desk".to_owned()),
+                    ways: Vec::new(),
+                    pair_back: true,
+                },
+                Redemption {
+                    peer_name: Some("laptop".to_owned()),
+                    replacing: true,
+                },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("fresh invite pairs cleanly: {}", e.message));
+        assert_eq!(paired.name, "desk");
+        assert_eq!(
+            server.connections(),
+            2,
+            "fresh Prepare + fresh Commit connections"
+        );
+        assert_eq!(server.prepares(), 1);
+        assert_eq!(server.commits(), 1);
+        assert_eq!(server.health_checks(), 0);
+        let original_offer = redeemer.offers_made_to(server.pin());
+        assert_eq!(original_offer.len(), 1);
+
+        // 3. Replacement with lost reply after spend: submits Commit once across
+        //    all ways, does NOT probe /health, discards provisional replacement
+        //    and provisional offer, and preserves the existing `"desk"` pairing
+        //    and its original offer intact.
+        server.reset_counters();
+        server.set_drop_reply_after_spend(true);
+        let (replace_invite, _) = server.issue_invite(ways.clone());
+        let replace_err = redeemer
+            .redeem_as(
+                replace_invite.clone(),
+                RedeemInviteRequest {
+                    invite: String::new().into(),
+                    name: Some("studio".to_owned()),
+                    ways: Vec::new(),
+                    pair_back: true,
+                },
+                Redemption {
+                    peer_name: Some("laptop".to_owned()),
+                    replacing: true,
+                },
+            )
+            .await
+            .expect_err("lost replacement Commit reply must surface uncertainty");
+        assert_eq!(replace_err.code, SessionErrorCode::PairingOutcomeUnknown);
+        assert_eq!(
+            server.connections(),
+            2,
+            "fresh Prepare + fresh Commit connections"
+        );
+        assert_eq!(server.prepares(), 1);
+        assert_eq!(
+            server.commits(),
+            1,
+            "exactly one replacement Commit across all ways"
+        );
+        assert_eq!(
+            server.health_checks(),
+            0,
+            "no /health probe after lost Commit"
+        );
+        assert!(server.is_token_spent(&replace_invite.token));
+        assert_eq!(
+            redeemer
+                .list_remotes()
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>(),
+            ["desk"],
+            "previous pairing preserved after failed replacement"
+        );
+        assert_eq!(
+            redeemer.offers_made_to(server.pin()),
+            original_offer,
+            "previous pairing's offer preserved and provisional offer discarded"
+        );
+
+        // 4. Fresh invite replaces `"desk"` -> `"studio"` cleanly.
+        server.reset_counters();
+        server.set_drop_reply_after_spend(false);
+        let (final_invite, _) = server.issue_invite(ways);
+        let replaced = redeemer
+            .redeem_as(
+                final_invite,
+                RedeemInviteRequest {
+                    invite: String::new().into(),
+                    name: Some("studio".to_owned()),
+                    ways: Vec::new(),
+                    pair_back: false,
+                },
+                Redemption {
+                    peer_name: Some("laptop".to_owned()),
+                    replacing: true,
+                },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("fresh replacement invite succeeds: {}", e.message));
+        assert_eq!(replaced.name, "studio");
+        assert_eq!(
+            redeemer
+                .list_remotes()
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>(),
+            ["studio"]
+        );
+        redeemer.shutdown().await;
+    }
+
+    /// Double redemption (sequential and concurrent) and stale tokens (expired,
+    /// superseded) are rejected cleanly without corrupting an existing pairing.
+    #[tokio::test]
+    async fn redeem_as_rejects_double_redemption_and_stale_tokens() {
+        let data_a = tempfile::tempdir().unwrap();
+        let data_b = tempfile::tempdir().unwrap();
+        let server = crate::EnrollmentStandIn::start("workstation").await;
+        let redeemer_a = redeemer(&data_a);
+        let redeemer_b = redeemer(&data_b);
+        let ways = vec![Way::Direct(server.primary_addr())];
+
+        // Superseded token is rejected.
+        let (superseded_invite, _) = server.issue_invite(ways.clone());
+        let (expired_invite, _) = server.issue_invite(ways.clone());
+        let superseded_err = redeemer_a
+            .redeem_as(
+                superseded_invite,
+                RedeemInviteRequest {
+                    invite: String::new().into(),
+                    name: Some("desk".to_owned()),
+                    ways: Vec::new(),
+                    pair_back: false,
+                },
+                Redemption::default(),
+            )
+            .await
+            .expect_err("superseded invite must be rejected");
+        assert_eq!(superseded_err.code, SessionErrorCode::InviteSuperseded);
+        assert!(redeemer_a.list_remotes().is_empty());
+
+        // Expired token is rejected.
+        server.expire_token(&expired_invite.token);
+        let expired_err = redeemer_a
+            .redeem_as(
+                expired_invite,
+                RedeemInviteRequest {
+                    invite: String::new().into(),
+                    name: Some("desk".to_owned()),
+                    ways: Vec::new(),
+                    pair_back: false,
+                },
+                Redemption::default(),
+            )
+            .await
+            .expect_err("expired invite must be rejected");
+        assert_eq!(expired_err.code, SessionErrorCode::InviteExpired);
+        assert!(redeemer_a.list_remotes().is_empty());
+
+        // Concurrent double redemption of one live invite: exactly one wins,
+        // the other fails with InviteSpent, and only one peer is enrolled.
+        let (race_invite, _) = server.issue_invite(ways);
+        let (res_a, res_b) = tokio::join!(
+            redeemer_a.redeem_as(
+                race_invite.clone(),
+                RedeemInviteRequest {
+                    invite: String::new().into(),
+                    name: Some("desk".to_owned()),
+                    ways: Vec::new(),
+                    pair_back: false,
+                },
+                Redemption {
+                    peer_name: Some("peer-a".to_owned()),
+                    replacing: false,
+                },
+            ),
+            redeemer_b.redeem_as(
+                race_invite,
+                RedeemInviteRequest {
+                    invite: String::new().into(),
+                    name: Some("desk".to_owned()),
+                    ways: Vec::new(),
+                    pair_back: false,
+                },
+                Redemption {
+                    peer_name: Some("peer-b".to_owned()),
+                    replacing: false,
+                },
+            ),
+        );
+        match (res_a, res_b) {
+            (Ok(_), Err(err)) | (Err(err), Ok(_)) => {
+                assert_eq!(err.code, SessionErrorCode::InviteSpent);
+            }
+            (Ok(_), Ok(_)) => panic!("double redemption must never succeed twice"),
+            (Err(a), Err(b)) => panic!(
+                "expected one winner, got errors: {:?} ({}) and {:?} ({})",
+                a.code, a.message, b.code, b.message
+            ),
+        }
+        assert_eq!(
+            server.enrolled_peer_count(),
+            1,
+            "atomic Commit enrolls exactly one peer"
+        );
+
+        redeemer_a.shutdown().await;
+        redeemer_b.shutdown().await;
+    }
+
+    /// Even if `remotes.json` becomes unwritable during Commit rollback, the
+    /// provisional remote and its provisional pair-back offer are discarded
+    /// immediately in memory and dropped from disk on restart via
+    /// `drop_uncommitted`.
+    #[tokio::test]
+    async fn rollback_discards_provisional_remote_in_memory_and_on_restart_if_write_fails() {
+        let data = tempfile::tempdir().unwrap();
+        let serving = IdentityMaterial::fresh();
+        let before = kept_around(&data, &serving);
+        let path = data.path().join(REMOTES_FILE);
+        let blocked = path.clone();
+
+        // Make `remotes.json` unwritable right as Commit is refused.
+        let way = answering_at(&serving, move |request| {
+            let blocked = blocked.clone();
+            async move {
+                let body = request.into_body().collect().await.unwrap().to_bytes();
+                let asked: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                if asked["phase"] == "prepare" {
+                    http::Response::builder()
+                        .status(StatusCode::OK)
+                        .header(http::header::CONTENT_TYPE, "application/json")
+                        .body(Full::new(Bytes::from(
+                            serde_json::json!({
+                                "hostname": "workstation",
+                                "protocol_version": crate::protocol::PROTOCOL_VERSION,
+                            })
+                            .to_string(),
+                        )))
+                        .unwrap()
+                } else {
+                    // Preserve the uncommitted file's bytes, then block writes by replacing it with a directory.
+                    let uncommitted_bytes = std::fs::read(&blocked).unwrap();
+                    std::fs::remove_file(&blocked).unwrap();
+                    std::fs::create_dir(&blocked).unwrap();
+                    std::fs::write(blocked.join("uncommitted.bak"), uncommitted_bytes).unwrap();
+                    http::Response::builder()
+                        .status(StatusCode::GONE)
+                        .header(http::header::CONTENT_TYPE, "application/json")
+                        .body(Full::new(Bytes::from(
+                            serde_json::json!({
+                                "code": "invite_spent",
+                                "message": "Invite has already been spent",
+                            })
+                            .to_string(),
+                        )))
+                        .unwrap()
+                }
+            }
+        })
+        .await;
+
+        let redeemer = redeemer(&data);
+        redeemer.attach(Arc::new(OfferingHooks));
+        let err = redeemer
+            .redeem_as(
+                invited(&serving, way),
+                RedeemInviteRequest {
+                    invite: String::new().into(),
+                    name: Some("office".to_owned()),
+                    ways: Vec::new(),
+                    pair_back: true,
+                },
+                Redemption {
+                    peer_name: Some("laptop".to_owned()),
+                    replacing: true,
+                },
+            )
+            .await
+            .expect_err("refused Commit fails");
+        assert_eq!(err.code, SessionErrorCode::InviteSpent);
+        assert_eq!(
+            redeemer
+                .list_remotes()
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>(),
+            ["laptop", "desk", "studio"],
+            "provisional replacement is discarded immediately in memory even when disk write fails"
+        );
+        assert!(
+            redeemer.offers_made_to(serving.fingerprint()).is_empty(),
+            "provisional pair-back offer is discarded immediately in memory"
+        );
+
+        // Simulate restart with the uncommitted file still on disk.
+        let uncommitted_bytes = std::fs::read(path.join("uncommitted.bak")).unwrap();
+        std::fs::remove_dir_all(&path).unwrap();
+        std::fs::write(&path, uncommitted_bytes).unwrap();
+        let reopened = self::redeemer(&data);
+        assert!(reopened.drop_uncommitted());
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "restart cleans up uncommitted remote and restores original pairings"
+        );
     }
 }

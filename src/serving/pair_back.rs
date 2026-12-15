@@ -461,6 +461,7 @@ impl PairBack {
             .collect::<Vec<_>>();
         let made = remotes
             .iter()
+            .filter(|stored| !stored.uncommitted)
             .filter_map(|stored| {
                 let offer = stored.offer.as_ref()?;
                 Some(MadeOffer {
@@ -1991,6 +1992,112 @@ mod tests {
             offered_remote_name("\u{1b}[31m\u{200b}", id, &[]),
             "peer abcdefgh",
             "nothing of it could be shown"
+        );
+    }
+
+    /// A Server restarted after stopping mid-Commit discards every provisional
+    /// uncommitted remote and any provisional pair-back offer attached to it,
+    /// while preserving previously committed pairings and resetting any
+    /// `Standing::Redeeming` held offer back to `Accepted`.
+    #[tokio::test]
+    async fn server_restart_discards_provisional_remote_and_pair_back_offer_preserving_previous() {
+        let data = tempfile::tempdir().unwrap();
+        let held_offer_id = Uuid::new_v4();
+        let committed_offer_id = Uuid::new_v4();
+        let provisional_offer_id = Uuid::new_v4();
+        let pin_a = Fingerprint::from_bytes([0xaa; 32]).to_hex();
+        let pin_b = Fingerprint::from_bytes([0xbb; 32]).to_hex();
+        let pin_c = Fingerprint::from_bytes([0xcc; 32]).to_hex();
+
+        let peers = serde_json::json!([{
+            "id": pin_a,
+            "pin": pin_a,
+            "name": "peer-a",
+            "offer": {
+                "id": held_offer_id,
+                "made_at": 0,
+                "standing": { "redeeming": { "name": "pair-back-a" } },
+                "notice": "passed",
+            },
+        }]);
+        let remotes = serde_json::json!([
+            {
+                "name": "pair-back-a",
+                "fingerprint": pin_a,
+                "ways": [],
+                "status": "available",
+                "server_pin": pin_a,
+                "uncommitted": true,
+            },
+            {
+                "name": "existing-desk",
+                "fingerprint": pin_b,
+                "ways": [],
+                "status": "available",
+                "server_pin": pin_b,
+                "offer": {
+                    "id": committed_offer_id,
+                    "made_at": 10,
+                },
+            },
+            {
+                "name": "provisional-replacement-desk",
+                "fingerprint": pin_b,
+                "ways": [],
+                "status": "available",
+                "server_pin": pin_b,
+                "offer": {
+                    "id": provisional_offer_id,
+                    "made_at": 20,
+                },
+                "uncommitted": true,
+            },
+            {
+                "name": "provisional-new",
+                "fingerprint": pin_c,
+                "ways": [],
+                "status": "available",
+                "server_pin": pin_c,
+                "offer": {
+                    "id": Uuid::new_v4(),
+                    "made_at": 30,
+                },
+                "uncommitted": true,
+            },
+        ]);
+        std::fs::write(data.path().join(PEERS_FILE), peers.to_string()).unwrap();
+        std::fs::write(data.path().join("remotes.json"), remotes.to_string()).unwrap();
+
+        let started = server(&data);
+
+        assert_eq!(
+            started
+                .redeemer()
+                .list_remotes()
+                .iter()
+                .map(|remote| remote.name.as_str())
+                .collect::<Vec<_>>(),
+            ["existing-desk"],
+            "only the previously committed pairing survives restart"
+        );
+        let offers = started.offers().borrow().clone();
+        assert_eq!(offers.held.len(), 1);
+        assert_eq!(
+            offers.held[0].answer.as_ref().unwrap().name,
+            "pair-back-a",
+            "held pair-back offer reverts from Redeeming to Accepted"
+        );
+        assert_eq!(offers.made.len(), 1);
+        assert_eq!(
+            offers.made[0].id, committed_offer_id,
+            "only the committed pair-back offer survives; provisional offers are discarded"
+        );
+        let persisted = std::fs::read_to_string(data.path().join("remotes.json")).unwrap();
+        assert!(
+            !persisted.contains("uncommitted")
+                && !persisted.contains("provisional-replacement-desk")
+                && !persisted.contains("provisional-new"),
+            "persisted remotes.json drops all provisional entries on startup: {persisted}"
         );
     }
 }

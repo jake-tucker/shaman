@@ -1022,3 +1022,286 @@ fn v2_scan_and_paste_read_synthetic_fixtures_and_distinguish_v1_from_future() {
 
     phone.shutdown();
 }
+
+/// Injecting a lost reply immediately after atomic Commit spend on a new
+/// pairing observes exactly one Commit across all ways, zero automatic redials
+/// from `keep_dialling`, zero `/health` inference, an explicit uncertain result
+/// requiring a new invite (`TryInstead::ScanAgain`), and nothing kept across
+/// relaunch.
+#[tokio::test(flavor = "multi_thread")]
+async fn lost_commit_reply_after_spend_does_not_retry_requires_new_invite_and_keeps_nothing() {
+    let server = shaman_pairing::EnrollmentStandIn::start("thin-lost-reply").await;
+    let ways = vec![
+        Way::Direct(server.primary_addr()),
+        Way::Direct(server.backup_addr()),
+    ];
+    let (parsed, encoded) = server.issue_invite(ways.clone());
+    server.set_drop_reply_after_spend(true);
+
+    let phone = Phone::new();
+    let outcome = phone
+        .window
+        .confirm_pairing(encoded.clone(), DESK.to_owned(), "Pocket".to_owned())
+        .await;
+    let PairingOutcome::Failed { message, again } = outcome else {
+        panic!("lost Commit reply must fail explicitly: {outcome:?}");
+    };
+    assert_eq!(
+        again,
+        TryInstead::ScanAgain,
+        "uncertain Commit must require a new invite, not TryAgain"
+    );
+    assert!(
+        message.contains("new invite"),
+        "uncertain Commit message should guide to a new invite: {message}"
+    );
+    assert_eq!(
+        server.connections(),
+        2,
+        "fresh Prepare + fresh Commit connections"
+    );
+    assert_eq!(
+        server.prepares(),
+        1,
+        "no keep_dialling redial after uncertain Commit"
+    );
+    assert_eq!(server.commits(), 1, "exactly one Commit across all ways");
+    assert_eq!(
+        server.health_checks(),
+        0,
+        "no /health probe inferring success"
+    );
+    assert!(server.is_token_spent(&parsed.token));
+    assert!(
+        phone.servers().await.remotes.is_empty(),
+        "nothing provisional kept"
+    );
+    assert_eq!(phone.outlook().await, Outlook::Nowhere);
+
+    // Relaunching keeps nothing provisional either.
+    let phone = phone.relaunched();
+    assert!(phone.servers().await.remotes.is_empty());
+    assert_eq!(phone.outlook().await, Outlook::Nowhere);
+
+    // Retrying the same spent invite is refused and still requires a new invite.
+    server.set_drop_reply_after_spend(false);
+    let spent = phone
+        .window
+        .confirm_pairing(encoded, DESK.to_owned(), "Pocket".to_owned())
+        .await;
+    assert_eq!(
+        spent,
+        PairingOutcome::Failed {
+            message: "Invite has already been spent".to_owned(),
+            again: TryInstead::ScanAgain,
+        }
+    );
+
+    // A fresh invite succeeds cleanly.
+    let (_, fresh_invite) = server.issue_invite(ways);
+    let paired = phone
+        .window
+        .confirm_pairing(fresh_invite, DESK.to_owned(), "Pocket".to_owned())
+        .await;
+    assert_eq!(
+        paired,
+        PairingOutcome::Paired {
+            name: DESK.to_owned()
+        }
+    );
+    phone.shutdown();
+}
+
+/// Injecting a lost reply immediately after Commit spend during a replacement
+/// pairing submits exactly one Commit across all ways, performs zero `/health`
+/// probes, requires a new invite, and preserves the existing pairing across
+/// relaunch.
+#[tokio::test(flavor = "multi_thread")]
+async fn lost_commit_reply_during_replacement_preserves_previous_pairing_across_relaunch() {
+    let server = shaman_pairing::EnrollmentStandIn::start("thin-lost-replace").await;
+    let ways = vec![
+        Way::Direct(server.primary_addr()),
+        Way::Direct(server.backup_addr()),
+    ];
+    let (_, initial_invite) = server.issue_invite(ways.clone());
+
+    let phone = Phone::new();
+    assert_eq!(
+        phone
+            .window
+            .confirm_pairing(initial_invite, DESK.to_owned(), "Pocket".to_owned())
+            .await,
+        PairingOutcome::Paired {
+            name: DESK.to_owned()
+        }
+    );
+    // Wait for initial pairing's background way probe to finish before resetting counters.
+    phone
+        .servers_until(|servers| {
+            servers
+                .remotes
+                .first()
+                .is_some_and(|r| r.ways.iter().all(|w| w.state != WayState::Checking))
+        })
+        .await;
+
+    server.reset_counters();
+    server.set_drop_reply_after_spend(true);
+    let (replace_parsed, replace_invite) = server.issue_invite(ways.clone());
+    let outcome = phone
+        .window
+        .confirm_pairing(replace_invite, "studio".to_owned(), "Pocket".to_owned())
+        .await;
+    let PairingOutcome::Failed { again, .. } = outcome else {
+        panic!("lost replacement Commit reply must fail explicitly: {outcome:?}");
+    };
+    assert_eq!(again, TryInstead::ScanAgain);
+    assert_eq!(server.prepares(), 1);
+    assert_eq!(
+        server.commits(),
+        1,
+        "exactly one replacement Commit across all ways"
+    );
+    assert_eq!(
+        server.health_checks(),
+        0,
+        "no /health probe after lost Commit"
+    );
+    assert!(server.is_token_spent(&replace_parsed.token));
+
+    // Existing pairing `"desk"` is preserved intact before and after relaunch.
+    let servers = phone.servers().await;
+    assert_eq!(
+        servers
+            .remotes
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect::<Vec<_>>(),
+        [DESK]
+    );
+    assert_eq!(
+        phone.outlook().await,
+        Outlook::Remote {
+            name: DESK.to_owned(),
+            begins_in: BeginsIn::remote(DESK, None),
+        }
+    );
+
+    let phone = phone.relaunched();
+    assert_eq!(
+        phone
+            .servers()
+            .await
+            .remotes
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect::<Vec<_>>(),
+        [DESK],
+        "previous pairing survives relaunch after failed replacement"
+    );
+
+    // A fresh invite completes the replacement cleanly.
+    server.set_drop_reply_after_spend(false);
+    let (_, fresh_invite) = server.issue_invite(ways);
+    assert_eq!(
+        phone
+            .window
+            .confirm_pairing(fresh_invite, "studio".to_owned(), "Pocket".to_owned())
+            .await,
+        PairingOutcome::Paired {
+            name: "studio".to_owned()
+        }
+    );
+    phone.shutdown();
+}
+
+/// Concurrent double redemption and stale (superseded / expired) invites fail
+/// cleanly with `TryInstead::ScanAgain` on real ServingServer + thin client
+/// without corrupting an existing pairing.
+#[tokio::test(flavor = "multi_thread")]
+async fn double_redemption_and_stale_tokens_require_new_invite_and_preserve_pairing() {
+    let server = ServingServer::start("thin-double-stale").await;
+    let ways = vec![Way::Direct(server.serving_address())];
+
+    let phone_a = Phone::new();
+    let phone_b = Phone::new();
+
+    // Concurrent double redemption of one invite across two phones:
+    // exactly one succeeds, the other gets InviteSpent + ScanAgain.
+    let race_invite = server.invite(ways.clone()).await;
+    let (res_a, res_b) = tokio::join!(
+        phone_a
+            .window
+            .confirm_pairing(race_invite.clone(), DESK.to_owned(), "Phone-A".to_owned()),
+        phone_b
+            .window
+            .confirm_pairing(race_invite, DESK.to_owned(), "Phone-B".to_owned()),
+    );
+    let winner = match (&res_a, &res_b) {
+        (PairingOutcome::Paired { .. }, PairingOutcome::Failed { again, message }) => {
+            assert_eq!(*again, TryInstead::ScanAgain);
+            assert!(message.contains("spent"), "{message}");
+            &phone_a
+        }
+        (PairingOutcome::Failed { again, message }, PairingOutcome::Paired { .. }) => {
+            assert_eq!(*again, TryInstead::ScanAgain);
+            assert!(message.contains("spent"), "{message}");
+            &phone_b
+        }
+        other => panic!("expected exactly one winner on double redemption: {other:?}"),
+    };
+    assert_eq!(server.peers().await.len(), 1);
+
+    // Superseded invite on replacement preserves the winner's existing pairing.
+    let superseded = server.invite(ways.clone()).await;
+    let _newer = server.invite(ways).await;
+    let failed = winner
+        .window
+        .confirm_pairing(superseded, "studio".to_owned(), "Winner".to_owned())
+        .await;
+    assert!(
+        matches!(
+            failed,
+            PairingOutcome::Failed {
+                again: TryInstead::ScanAgain,
+                ..
+            }
+        ),
+        "superseded invite must require a new invite: {failed:?}"
+    );
+    assert_eq!(
+        winner
+            .servers()
+            .await
+            .remotes
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect::<Vec<_>>(),
+        [DESK],
+        "previous pairing preserved after superseded replacement"
+    );
+
+    // Expired invite fails cleanly with ScanAgain.
+    let short_lived =
+        ServingServer::start_with_invites_living("thin-expired", Duration::from_millis(50)).await;
+    let expiring = short_lived
+        .invite(vec![Way::Direct(short_lived.serving_address())])
+        .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let expired = phone_a
+        .window
+        .confirm_pairing(expiring, "expired-host".to_owned(), "Phone-A".to_owned())
+        .await;
+    assert_eq!(
+        expired,
+        PairingOutcome::Failed {
+            message: "Invite has expired".to_owned(),
+            again: TryInstead::ScanAgain,
+        }
+    );
+
+    phone_a.shutdown();
+    phone_b.shutdown();
+    short_lived.shutdown().await;
+    server.shutdown().await;
+}
