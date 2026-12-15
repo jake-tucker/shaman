@@ -494,14 +494,25 @@ fn relay_load_comparison_checks_memory_throughput_missing_data_and_like_for_like
     assert!(missing_report.memory_missing);
     assert!(render_relay_load_comparison_markdown(&missing_report).contains("MISSING MEMORY DATA"));
 
-    // Mismatched environment, relay protocol, active joins, or workload parameters are refused.
+    // Cross-protocol comparisons (e.g., Phase 3 `unstable-3` against pre-Phase 1
+    // `unstable-2`) succeed and report both protocol labels.
+    let mut next_proto = good.clone();
+    next_proto.relay_protocol = "unstable-3".to_owned();
+    let cross_proto =
+        compare_relay_load_baselines(&base, &next_proto).expect("cross-protocol comparison passes");
+    assert!(cross_proto.all_within_budget);
+    assert_eq!(cross_proto.baseline_relay_protocol, "unstable-2");
+    assert_eq!(cross_proto.candidate_relay_protocol, "unstable-3");
+    let cross_md = render_relay_load_comparison_markdown(&cross_proto);
+    assert!(
+        cross_md.contains("`unstable-2` -> `unstable-3`"),
+        "expected both protocol labels in markdown:\n{cross_md}"
+    );
+
+    // Mismatched environment, active joins, or workload parameters are still refused.
     let mut wrong_env = good.clone();
     wrong_env.environment_category = "Linux x86_64".to_owned();
     assert!(compare_relay_load_baselines(&base, &wrong_env).is_err());
-
-    let mut wrong_proto = good.clone();
-    wrong_proto.relay_protocol = "unstable-3".to_owned();
-    assert!(compare_relay_load_baselines(&base, &wrong_proto).is_err());
 
     let mut wrong_joins = good.clone();
     wrong_joins.active_joins = 64;

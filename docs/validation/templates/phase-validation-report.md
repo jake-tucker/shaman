@@ -63,7 +63,8 @@ cargo run --locked --example release_baselines -- size-compare \
 
 # 4. Relay load rehearsal and comparison
 cargo run --release --locked --example release_baselines -- relay-load \
-  --phase phase-<N> --joins <JOINS> --payload-mib <PAYLOAD_MIB> \
+  --phase phase-<N> --joins <JOINS> --serving-machines <SERVING_MACHINES> \
+  --iterations <ITERATIONS> --payload-mib-per-iteration <PAYLOAD_MIB_PER_ITERATION> \
   --out <CANDIDATE_LOAD_JSON>
 cargo run --locked --example release_baselines -- load-compare \
   <BASELINE_LOAD_JSON> <CANDIDATE_LOAD_JSON> --fail-on-budget

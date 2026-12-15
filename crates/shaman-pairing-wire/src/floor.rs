@@ -25,7 +25,7 @@
 //! trust-preserving healing against the real preceding binary while validating
 //! the PR's new floor. Immediately once the cutover lands on `main`, a pin
 //! commit replaces `"HEAD"` with the exact merged 40-hex commit SHA via
-//! `rebind-floor --pin-revision <SHA>`. `"HEAD"` is only permitted when
+//! `pin-floor --revision <SHA>`. `"HEAD"` is only permitted when
 //! `preceding_floor` is present and is never permitted for `preceding_floor`.
 
 use std::{fmt, fs, path::Path};

@@ -314,7 +314,8 @@ pub struct RelayLoadComparisonReport {
     pub baseline_revision: String,
     pub candidate_revision: String,
     pub environment_category: String,
-    pub relay_protocol: String,
+    pub baseline_relay_protocol: String,
+    pub candidate_relay_protocol: String,
     pub active_joins: usize,
     pub iterations: usize,
     pub payload_bytes_total: u64,
@@ -330,10 +331,13 @@ pub struct RelayLoadComparisonReport {
     pub all_within_budget: bool,
 }
 
-/// Compares two relay load snapshots like-for-like across environment, relay
-/// protocol, scope, join count, serving machines, iteration count, and payload
-/// volume. Missing memory telemetry fails the comparison instead of passing
-/// silently.
+/// Compares two relay load snapshots like-for-like across environment, scope,
+/// join count, serving machines, iteration count, and payload volume.
+///
+/// Cross-protocol comparisons (such as comparing Phase 3's `unstable-3` against
+/// the pre-Phase 1 `unstable-2` baseline) are intentionally permitted and both
+/// protocol labels are reported in the output. Missing memory telemetry fails
+/// the comparison instead of passing silently.
 pub fn compare_relay_load_baselines(
     baseline: &RelayLoadBaselineSnapshot,
     candidate: &RelayLoadBaselineSnapshot,
@@ -342,12 +346,6 @@ pub fn compare_relay_load_baselines(
         return Err(format!(
             "cannot compare relay load from different environments: baseline `{}` vs candidate `{}`",
             baseline.environment_category, candidate.environment_category
-        ));
-    }
-    if baseline.relay_protocol != candidate.relay_protocol {
-        return Err(format!(
-            "cannot compare relay load across different relay protocols: baseline `{}` vs candidate `{}`",
-            baseline.relay_protocol, candidate.relay_protocol
         ));
     }
     if baseline.scope != candidate.scope {
@@ -413,7 +411,8 @@ pub fn compare_relay_load_baselines(
         baseline_revision: baseline.revision.clone(),
         candidate_revision: candidate.revision.clone(),
         environment_category: candidate.environment_category.clone(),
-        relay_protocol: candidate.relay_protocol.clone(),
+        baseline_relay_protocol: baseline.relay_protocol.clone(),
+        candidate_relay_protocol: candidate.relay_protocol.clone(),
         active_joins: candidate.active_joins,
         iterations: candidate.iterations,
         payload_bytes_total: candidate.payload_bytes_total,
@@ -433,14 +432,24 @@ pub fn compare_relay_load_baselines(
 /// Formats a [`RelayLoadComparisonReport`] as a public-safe Markdown table.
 pub fn render_relay_load_comparison_markdown(report: &RelayLoadComparisonReport) -> String {
     let mut out = String::new();
+    let proto_label = if report.baseline_relay_protocol == report.candidate_relay_protocol {
+        format!("`{}`", report.baseline_relay_protocol)
+    } else {
+        format!(
+            "`{}` -> `{}`",
+            report.baseline_relay_protocol, report.candidate_relay_protocol
+        )
+    };
     out.push_str(&format!(
-        "### Relay load comparison ({} active joins, {} iterations, `{}`, `{}`)\n\n",
-        report.active_joins, report.iterations, report.relay_protocol, report.environment_category
+        "### Relay load comparison ({} active joins, {} iterations, {proto_label}, `{}`)\n\n",
+        report.active_joins, report.iterations, report.environment_category
     ));
     out.push_str(&format!(
-        "- Baseline: `{}`\n- Candidate: `{}`\n\n",
+        "- Baseline: `{}` (`{}`)\n- Candidate: `{}` (`{}`)\n\n",
         short_rev(&report.baseline_revision),
+        report.baseline_relay_protocol,
         short_rev(&report.candidate_revision),
+        report.candidate_relay_protocol,
     ));
     out.push_str("| Metric | Baseline | Candidate | Change | Target budget | Status |\n");
     out.push_str("| --- | ---: | ---: | ---: | ---: | --- |\n");

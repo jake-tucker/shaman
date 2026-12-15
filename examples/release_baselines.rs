@@ -66,8 +66,8 @@ use shaman_pairing_wire::baselines::{
     scan_public_safe_text,
 };
 use shaman_relay::{
-    Admission, AdmissionRule, CONNECTIONS_AT_ONCE, JOINED_CONNECTIONS_PER_ACCOUNT, RelayConfig,
-    ScriptedProvider,
+    Admission, AdmissionRule, CONNECTIONS_AT_ONCE, JOINED_CONNECTIONS_PER_ACCOUNT,
+    JOINS_ASKED_PER_SERVER, RelayConfig, ScriptedProvider,
 };
 use time::OffsetDateTime;
 use tokio::{
@@ -81,8 +81,6 @@ const DEFAULT_ITERATIONS: usize = 5;
 /// One-way payload MiB per iteration across all active joins (bidirectional = 2x).
 const DEFAULT_PAYLOAD_MIB_PER_ITERATION: usize = 64;
 const CHUNK_BYTES: usize = 32 * 1024;
-/// Respect the relay's per-destination pending join cap (`JOINS_ASKED_PER_SERVER = 16`).
-const MAX_IN_FLIGHT_JOINS_PER_SERVER: usize = 16;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -640,7 +638,7 @@ async fn measure_relay_load(
     // 1. Open all `joins` across `serving_machines` in bounded waves so each
     //    destination stays within `JOINS_ASKED_PER_SERVER = 16`, holding all
     //    `joins` open simultaneously on the single account.
-    let wave_capacity = MAX_IN_FLIGHT_JOINS_PER_SERVER * serving_machines;
+    let wave_capacity = JOINS_ASKED_PER_SERVER * serving_machines;
     let dialer = Arc::new(dialer);
     let mut active_streams = Vec::with_capacity(joins);
     let mut join_latencies = Vec::with_capacity(joins);
@@ -710,7 +708,6 @@ async fn measure_relay_load(
         (one_way_target_per_iter / active_streams.len() as u64).max(CHUNK_BYTES as u64);
     let payload_chunk = Arc::new(vec![0x5A_u8; CHUNK_BYTES]);
 
-    // Warm up one chunk per join before timed iterations to avoid first-write jitter.
     let mut streams = active_streams;
     let mut iteration_throughputs = Vec::with_capacity(iterations);
     let mut payload_bytes_per_iteration = 0u64;

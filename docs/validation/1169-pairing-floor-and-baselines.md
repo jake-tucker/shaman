@@ -110,7 +110,7 @@ cargo run --locked --example release_baselines -- size-compare \
 ## 3. Pre-Phase 1 `unstable-2` relay load baseline (loopback rehearsal)
 
 Machine-readable baseline snapshot: `docs/validation/baselines/pre-phase-1-relay-load-macos-arm64.json`
-Scope: `loopback-rehearsal` on `macOS aarch64` (single process hosting the in-process `RunningRelay`, 4 serving endpoints, and 256 peer endpoints under 1 account with synthetic `SoftwareMlDsa87` identities; rehearsal baseline only, not Linux-scale or physical-network sign-off).
+Scope: `loopback-rehearsal` on `macOS aarch64` (single process hosting the in-process `RunningRelay`, 4 serving endpoints, and 256 peer endpoints under 1 account with synthetic `SoftwareMlDsa87` identities; rehearsal baseline only, not Linux-scale or physical-network sign-off). The `shaman-relay` crate code measured here matches `v0.5.15`/`v0.5.16` with no relay code changes.
 
 | Metric | Pre-Phase 1 value | Notes / Spec #1168 target |
 | --- | ---: | --- |

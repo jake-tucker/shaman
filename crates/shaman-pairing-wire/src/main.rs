@@ -7,8 +7,10 @@
 //! cargo run -p shaman-pairing-wire -- check-floor [--manifest <path>]
 //! cargo run -p shaman-pairing-wire -- rebind-floor \
 //!     --protocol-floor <N> --protocol-version <N> --package-version <V> \
-//!     --revision <SHA> --toolchain <T> --cargo-lock-sha256 <SHA256> \
+//!     (--revision <SHA> | --pending-cutover) --toolchain <T> --cargo-lock-sha256 <SHA256> \
 //!     [--notes <TEXT>] [--manifest <path>]
+//! cargo run -p shaman-pairing-wire -- pin-floor \
+//!     --revision <SHA> [--cargo-lock-sha256 <SHA256>] [--manifest <path>]
 //! ```
 //!
 //! `write` writes `pairing-wire.json` from the types. `check` fails where
@@ -21,7 +23,9 @@
 //! `PROTOCOL_FLOOR` and `PROTOCOL_VERSION` and pins a reproducible revision,
 //! toolchain, lockfile digest, and `--locked` build command. `rebind-floor`
 //! moves the outgoing floor into `preceding_floor` and binds the new floor at
-//! a deliberate cutover.
+//! a deliberate cutover (using `--pending-cutover` while a cutover PR's merge
+//! SHA is not yet known). `pin-floor` replaces a pending `"HEAD"` cutover
+//! revision with the exact merged commit SHA once the cutover lands on `main`.
 
 use std::{fs, path::PathBuf, process::ExitCode};
 
