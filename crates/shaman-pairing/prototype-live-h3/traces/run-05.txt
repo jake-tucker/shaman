@@ -1,0 +1,470 @@
+BEGIN baseline
+format=1 probe=1232/1232 return=verified corruption/replay/old=denied
+format=1 probe=1232/1232 return=verified corruption/replay/old=denied
+initial #1 inner=1200 drop=false
+initial #2 inner=1200 drop=false
+before-validation received=1184 sent=48 credit=3552 excess=0
+before-validation received=2384 sent=96 credit=7152 excess=0
+initial #3 inner=1200 drop=false
+before-validation received=3584 sent=1296 credit=10752 excess=0
+before-validation received=3584 sent=2496 credit=10752 excess=0
+before-validation received=3584 sent=3696 credit=10752 excess=0
+before-validation received=3584 sent=4896 credit=10752 excess=0
+before-validation received=3584 sent=6096 credit=10752 excess=0
+before-validation received=3584 sent=7296 credit=10752 excess=0
+before-validation received=3584 sent=8496 credit=10752 excess=0
+before-validation received=3584 sent=9354 credit=10752 excess=0
+before-validation received=3584 sent=9492 credit=10752 excess=0
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+server subscription stream=4
+step relay conn=A stream=4 seq=4 gap_us=15393 catch_us=43749 legs=1/1 packets=[0, 57, 0, 0] server_stream_frames=[9, 0, 0, 0]
+opening through first checkpoint us=51648 slots_free=64
+step sibling conn=A stream=4 seq=7 gap_us=14452 catch_us=34676 legs=1/1 packets=[0, 66, 0, 0] server_stream_frames=[13, 0, 0, 0]
+silent write after pending-read cancel Err(RemoteTerminate { code: 0x0 })
+publisher exit RemoteTerminate { code: H3_REQUEST_CANCELLED }
+subscription cancelled, health still works, worst gap_us=15393
+inner packets/bytes [[0, 0], [85, 24614], [0, 0], [0, 0]] outer UDP packets/bytes WS frames/bytes left=[85, 27334, 0, 0] right=[85, 27334, 0, 0] queue=8/32 joins=0/1 actions=0
+END baseline
+BEGIN live
+format=1 probe=1232/1232 return=verified corruption/replay/old=denied
+format=1 probe=1232/1232 return=verified corruption/replay/old=denied
+before-validation received=3584 sent=1200 credit=10752 excess=0
+before-validation received=3584 sent=2400 credit=10752 excess=0
+before-validation received=3584 sent=3600 credit=10752 excess=0
+before-validation received=3584 sent=4800 credit=10752 excess=0
+before-validation received=3584 sent=6000 credit=10752 excess=0
+before-validation received=3584 sent=7200 credit=10752 excess=0
+before-validation received=3584 sent=8400 credit=10752 excess=0
+before-validation received=3584 sent=9259 credit=10752 excess=0
+before-validation received=3584 sent=9397 credit=10752 excess=0
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+server subscription stream=4
+step direct conn=A stream=4 seq=4 gap_us=15326 catch_us=41257 legs=1/1 packets=[45, 0, 0, 0] server_stream_frames=[9, 0, 0, 0]
+opening through first checkpoint us=47103 slots_free=64
+before-validation received=1200 sent=1200 credit=3600 excess=0
+both validated path=1 us=1020
+step standby conn=A stream=4 seq=7 gap_us=14671 catch_us=41854 legs=1/1 packets=[53, 3, 0, 0] server_stream_frames=[12, 0, 0, 0]
+promote 0 -> 1
+step relay conn=A stream=4 seq=10 gap_us=15276 catch_us=44660 legs=1/1 packets=[54, 10, 0, 0] server_stream_frames=[12, 3, 0, 0]
+step withdraw-client conn=A stream=4 seq=13 gap_us=14718 catch_us=40739 legs=0/1 packets=[54, 15, 0, 0] server_stream_frames=[12, 6, 0, 0]
+format=2 probe=1232/1232 return=verified corruption/replay/old=denied
+step replace-left conn=A stream=4 seq=16 gap_us=14959 catch_us=43015 legs=2/1 packets=[54, 20, 0, 0] server_stream_frames=[12, 9, 0, 0]
+step withdraw-relay conn=A stream=4 seq=19 gap_us=14843 catch_us=41672 legs=2/0 packets=[54, 24, 0, 0] server_stream_frames=[12, 12, 0, 0]
+step disjoint conn=A stream=4 seq=22 gap_us=15372 catch_us=43087 legs=0/0 packets=[54, 29, 0, 0] server_stream_frames=[12, 15, 0, 0]
+step unknown conn=A stream=4 seq=25 gap_us=15490 catch_us=42750 legs=0/0 packets=[54, 33, 0, 0] server_stream_frames=[12, 18, 0, 0]
+format=1 probe=1232/1232 return=verified corruption/replay/old=denied
+step udp-right conn=A stream=4 seq=28 gap_us=15303 catch_us=41633 legs=0/1 packets=[54, 37, 0, 0] server_stream_frames=[12, 21, 0, 0]
+probe uplink blocked at 1231
+step small-up conn=A stream=4 seq=31 gap_us=14665 catch_us=41794 legs=0/1 packets=[54, 42, 0, 0] server_stream_frames=[12, 24, 0, 0]
+format=1 probe=1232/1232 return=verified corruption/replay/old=denied
+step udp-left conn=A stream=4 seq=34 gap_us=14893 catch_us=41456 legs=1/1 packets=[54, 47, 0, 0] server_stream_frames=[12, 27, 0, 0]
+probe downlink blocked at 1231
+step small-down conn=A stream=4 seq=37 gap_us=14571 catch_us=40636 legs=1/0 packets=[54, 51, 0, 0] server_stream_frames=[12, 30, 0, 0]
+probe uplink blocked at 0
+step block-up conn=A stream=4 seq=40 gap_us=14476 catch_us=41725 legs=1/0 packets=[54, 55, 0, 0] server_stream_frames=[12, 33, 0, 0]
+format=1 probe=1232/1232 return=verified corruption/replay/old=denied
+step restore-right conn=A stream=4 seq=43 gap_us=14806 catch_us=41714 legs=1/1 packets=[54, 60, 0, 0] server_stream_frames=[12, 36, 0, 0]
+probe downlink blocked at 0
+step block-down conn=A stream=4 seq=46 gap_us=18094 catch_us=48413 legs=0/1 packets=[54, 64, 0, 0] server_stream_frames=[12, 39, 0, 0]
+format=1 probe=1232/1232 return=verified corruption/replay/old=denied
+step restore-left conn=A stream=4 seq=49 gap_us=14578 catch_us=40819 legs=1/1 packets=[54, 69, 0, 0] server_stream_frames=[12, 42, 0, 0]
+simultaneous probes returned on both reflected sockets
+before-validation received=1200 sent=1200 credit=3600 excess=0
+both validated path=2 us=1029
+promote 1 -> 2
+step punched conn=A stream=4 seq=52 gap_us=14971 catch_us=41809 legs=1/1 packets=[54, 72, 11, 0] server_stream_frames=[12, 42, 3, 0]
+promote 2 -> 1
+step listener-off conn=A stream=4 seq=55 gap_us=15315 catch_us=42905 legs=1/1 packets=[54, 86, 11, 0] server_stream_frames=[12, 45, 3, 0]
+promote 1 -> 0
+step return-LAN conn=A stream=4 seq=58 gap_us=15543 catch_us=41449 legs=1/1 packets=[63, 88, 11, 0] server_stream_frames=[15, 45, 0, 0]
+step login-lost conn=A stream=4 seq=61 gap_us=15615 catch_us=43769 legs=0/0 packets=[77, 88, 11, 0] server_stream_frames=[18, 45, 0, 0]
+step sibling conn=A stream=4 seq=64 gap_us=17613 catch_us=37549 legs=0/0 packets=[85, 88, 11, 0] server_stream_frames=[22, 45, 0, 0]
+silent write after pending-read cancel Err(RemoteTerminate { code: H3_REQUEST_CANCELLED })
+publisher exit RemoteTerminate { code: H3_REQUEST_CANCELLED }
+subscription cancelled, health still works, worst gap_us=18094
+inner packets/bytes [[96, 26334], [88, 6830], [11, 3880], [0, 0]] outer UDP packets/bytes WS frames/bytes left=[61, 7838, 27, 1034] right=[66, 8178, 22, 868] queue=6/32 joins=0/1 actions=0
+END live
+BEGIN cold
+format=1 probe=1232/1232 return=verified corruption/replay/old=denied
+format=1 probe=1232/1232 return=verified corruption/replay/old=denied
+initial #1 inner=1200 drop=false
+initial #2 inner=1200 drop=false
+before-validation received=1184 sent=48 credit=3552 excess=0
+initial #3 inner=1200 drop=false
+before-validation received=2384 sent=96 credit=7152 excess=0
+before-validation received=3584 sent=1296 credit=10752 excess=0
+before-validation received=3584 sent=2496 credit=10752 excess=0
+before-validation received=3584 sent=3696 credit=10752 excess=0
+before-validation received=3584 sent=4896 credit=10752 excess=0
+before-validation received=3584 sent=6096 credit=10752 excess=0
+before-validation received=3584 sent=7296 credit=10752 excess=0
+before-validation received=3584 sent=8496 credit=10752 excess=0
+before-validation received=3584 sent=9359 credit=10752 excess=0
+before-validation received=3584 sent=9497 credit=10752 excess=0
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+server subscription stream=4
+step relay conn=A stream=4 seq=4 gap_us=15612 catch_us=42105 legs=1/1 packets=[0, 60, 0, 0] server_stream_frames=[9, 0, 0, 0]
+opening through first checkpoint us=50519 slots_free=64
+step sibling conn=A stream=4 seq=7 gap_us=15399 catch_us=35031 legs=1/1 packets=[0, 69, 0, 0] server_stream_frames=[13, 0, 0, 0]
+silent write after pending-read cancel Err(RemoteTerminate { code: H3_REQUEST_CANCELLED })
+publisher exit RemoteTerminate { code: H3_REQUEST_CANCELLED }
+subscription cancelled, health still works, worst gap_us=15612
+inner packets/bytes [[0, 0], [83, 24534], [0, 0], [0, 0]] outer UDP packets/bytes WS frames/bytes left=[83, 27190, 0, 0] right=[83, 27190, 0, 0] queue=8/32 joins=0/1 actions=0
+END cold
+BEGIN loss
+format=1 probe=1232/1232 return=verified corruption/replay/old=denied
+format=1 probe=1232/1232 return=verified corruption/replay/old=denied
+initial #1 inner=1200 drop=false
+initial #2 inner=1200 drop=false
+before-validation received=1184 sent=48 credit=3552 excess=0
+initial #3 inner=1200 drop=true
+before-validation received=2384 sent=96 credit=7152 excess=0
+before-validation received=7184 sent=1296 credit=21552 excess=0
+before-validation received=7184 sent=2496 credit=21552 excess=0
+before-validation received=7184 sent=3696 credit=21552 excess=0
+before-validation received=7184 sent=4896 credit=21552 excess=0
+before-validation received=7184 sent=6096 credit=21552 excess=0
+before-validation received=7184 sent=7296 credit=21552 excess=0
+before-validation received=7184 sent=8496 credit=21552 excess=0
+before-validation received=7184 sent=9352 credit=21552 excess=0
+before-validation received=7184 sent=9490 credit=21552 excess=0
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+server subscription stream=4
+step relay conn=A stream=4 seq=4 gap_us=15563 catch_us=45102 legs=1/1 packets=[0, 56, 0, 0] server_stream_frames=[9, 0, 0, 0]
+opening through first checkpoint us=57097 slots_free=64
+step sibling conn=A stream=4 seq=7 gap_us=14390 catch_us=34037 legs=1/1 packets=[0, 70, 0, 0] server_stream_frames=[13, 0, 0, 0]
+silent write after pending-read cancel Err(RemoteTerminate { code: H3_REQUEST_CANCELLED })
+publisher exit RemoteTerminate { code: H3_REQUEST_CANCELLED }
+subscription cancelled, health still works, worst gap_us=15563
+inner packets/bytes [[0, 0], [85, 28126], [0, 0], [0, 0]] outer UDP packets/bytes WS frames/bytes left=[86, 32078, 0, 0] right=[85, 30846, 0, 0] queue=8/32 joins=0/1 actions=0
+END loss
+BEGIN retry
+format=1 probe=1232/1232 return=verified corruption/replay/old=denied
+format=1 probe=1232/1232 return=verified corruption/replay/old=denied
+initial #1 inner=1200 drop=false
+initial #2 inner=1200 drop=false
+initial #3 inner=1200 drop=false
+Retry address verified, unvalidated arrivals ignored=2
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+server subscription stream=4
+step relay conn=A stream=4 seq=4 gap_us=14582 catch_us=41153 legs=1/1 packets=[0, 64, 0, 0] server_stream_frames=[9, 0, 0, 0]
+opening through first checkpoint us=50998 slots_free=64
+step sibling conn=A stream=4 seq=7 gap_us=15171 catch_us=33232 legs=1/1 packets=[0, 73, 0, 0] server_stream_frames=[13, 0, 0, 0]
+silent write after pending-read cancel Err(RemoteTerminate { code: H3_REQUEST_CANCELLED })
+publisher exit RemoteTerminate { code: H3_REQUEST_CANCELLED }
+subscription cancelled, health still works, worst gap_us=15171
+inner packets/bytes [[0, 0], [84, 28167], [0, 0], [0, 0]] outer UDP packets/bytes WS frames/bytes left=[84, 30855, 0, 0] right=[84, 30855, 0, 0] queue=8/32 joins=0/1 actions=0
+END retry
+BEGIN recover
+format=1 probe=1232/1232 return=verified corruption/replay/old=denied
+format=1 probe=1232/1232 return=verified corruption/replay/old=denied
+before-validation received=3584 sent=1200 credit=10752 excess=0
+before-validation received=3584 sent=2400 credit=10752 excess=0
+before-validation received=3584 sent=3600 credit=10752 excess=0
+before-validation received=3584 sent=4800 credit=10752 excess=0
+before-validation received=3584 sent=6000 credit=10752 excess=0
+before-validation received=3584 sent=7200 credit=10752 excess=0
+before-validation received=3584 sent=8400 credit=10752 excess=0
+before-validation received=3584 sent=9269 credit=10752 excess=0
+before-validation received=3584 sent=9407 credit=10752 excess=0
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+server subscription stream=4
+step direct conn=A stream=4 seq=4 gap_us=14300 catch_us=41773 legs=1/1 packets=[42, 0, 0, 0] server_stream_frames=[9, 0, 0, 0]
+opening through first checkpoint us=46668 slots_free=64
+before-validation received=1200 sent=1200 credit=3600 excess=0
+both validated path=1 us=979
+step standby conn=A stream=4 seq=7 gap_us=15237 catch_us=43331 legs=1/1 packets=[50, 3, 0, 0] server_stream_frames=[12, 0, 0, 0]
+LAN and standby lost, action applied without receipt
+format=1 probe=1232/1232 return=verified corruption/replay/old=denied
+recovery elapsed_ms=14999 fresh=true bad-token/wrong-id/reuse/late=denied
+before-validation received=1200 sent=1200 credit=3600 excess=0
+both validated path=2 us=1160
+promote 0 -> 2
+step recovered conn=A stream=4 seq=12 gap_us=124971 catch_us=83817 legs=1/1 packets=[53, 3, 0, 35] server_stream_frames=[0, 0, 7, 0]
+step sibling conn=A stream=4 seq=19 gap_us=14783 catch_us=37191 legs=1/1 packets=[53, 3, 0, 46] server_stream_frames=[0, 0, 12, 0]
+silent write after pending-read cancel Err(RemoteTerminate { code: H3_REQUEST_CANCELLED })
+publisher exit RemoteTerminate { code: H3_REQUEST_CANCELLED }
+subscription cancelled, health still works, worst gap_us=124971
+inner packets/bytes [[53, 21077], [3, 3600], [0, 0], [60, 6454]] outer UDP packets/bytes WS frames/bytes left=[63, 12070, 0, 0] right=[63, 12070, 0, 0] queue=6/32 joins=0/1 actions=1
+END recover
+BEGIN expire
+format=1 probe=1232/1232 return=verified corruption/replay/old=denied
+format=1 probe=1232/1232 return=verified corruption/replay/old=denied
+before-validation received=3584 sent=1200 credit=10752 excess=0
+before-validation received=3584 sent=2400 credit=10752 excess=0
+before-validation received=3584 sent=3600 credit=10752 excess=0
+before-validation received=3584 sent=4800 credit=10752 excess=0
+before-validation received=3584 sent=6000 credit=10752 excess=0
+before-validation received=3584 sent=7200 credit=10752 excess=0
+before-validation received=3584 sent=8400 credit=10752 excess=0
+before-validation received=3584 sent=9264 credit=10752 excess=0
+before-validation received=3584 sent=9402 credit=10752 excess=0
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+server subscription stream=4
+step direct conn=A stream=4 seq=4 gap_us=15315 catch_us=42834 legs=1/1 packets=[42, 0, 0, 0] server_stream_frames=[9, 0, 0, 0]
+opening through first checkpoint us=48785 slots_free=64
+before-validation received=1200 sent=1200 credit=3600 excess=0
+both validated path=1 us=1117
+step standby conn=A stream=4 seq=7 gap_us=15230 catch_us=42383 legs=1/1 packets=[50, 3, 0, 0] server_stream_frames=[12, 0, 0, 0]
+LAN and standby lost, action applied without receipt
+recovery elapsed_ms=15001 fresh=false bad-token/wrong-id/reuse/late=denied
+publisher exit ConnectionError(Remote(Undefined(LocallyClosed)))
+no validated survivor, fence A last=7 observed_pause_us=44382
+snapshot conn=B h2 stream=3 rev=10 next=11 fresh_us=12610 byte_join_payload=16144 actions=1
+inner packets/bytes [[53, 21072], [3, 3600], [0, 0], [0, 0]] outer UDP packets/bytes WS frames/bytes left=[3, 3696, 0, 0] right=[3, 3696, 0, 0] queue=5/32 joins=0/1 actions=1
+END expire
+BEGIN pressure
+format=1 probe=1232/1232 return=verified corruption/replay/old=denied
+format=1 probe=1232/1232 return=verified corruption/replay/old=denied
+before-validation received=3584 sent=1200 credit=10752 excess=0
+before-validation received=3584 sent=2400 credit=10752 excess=0
+before-validation received=3584 sent=3600 credit=10752 excess=0
+before-validation received=3584 sent=4800 credit=10752 excess=0
+before-validation received=3584 sent=6000 credit=10752 excess=0
+before-validation received=3584 sent=7200 credit=10752 excess=0
+before-validation received=3584 sent=8400 credit=10752 excess=0
+before-validation received=3584 sent=9263 credit=10752 excess=0
+before-validation received=3584 sent=9401 credit=10752 excess=0
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+server subscription stream=4
+step direct conn=A stream=4 seq=4 gap_us=15614 catch_us=43247 legs=1/1 packets=[43, 0, 0, 0] server_stream_frames=[9, 0, 0, 0]
+opening through first checkpoint us=47099 slots_free=64
+before-validation received=1200 sent=1200 credit=3600 excess=0
+both validated path=1 us=1009
+step standby conn=A stream=4 seq=7 gap_us=14762 catch_us=39711 legs=1/1 packets=[52, 3, 0, 0] server_stream_frames=[12, 0, 0, 0]
+simultaneous probes returned on both reflected sockets
+before-validation received=1200 sent=1200 credit=3600 excess=0
+both validated path=2 us=887
+LAN and standby lost, action applied without receipt
+format=1 probe=1232/1232 return=verified corruption/replay/old=denied
+recovery elapsed_ms=14999 fresh=true bad-token/wrong-id/reuse/late=denied
+pressure id allocated=false
+pressure opening rejected MaxPathIdReached
+publisher exit ConnectionError(Remote(Undefined(LocallyClosed)))
+no validated survivor, fence A last=7 observed_pause_us=38604
+snapshot conn=B h2 stream=3 rev=10 next=11 fresh_us=10681 byte_join_payload=16142 actions=1
+inner packets/bytes [[58, 22364], [3, 3600], [3, 3600], [0, 0]] outer UDP packets/bytes WS frames/bytes left=[3, 3696, 0, 0] right=[3, 3696, 0, 0] queue=6/32 joins=0/1 actions=1
+END pressure
+BEGIN spare
+format=1 probe=1232/1232 return=verified corruption/replay/old=denied
+format=1 probe=1232/1232 return=verified corruption/replay/old=denied
+before-validation received=3584 sent=1200 credit=10752 excess=0
+before-validation received=3584 sent=2400 credit=10752 excess=0
+before-validation received=3584 sent=3600 credit=10752 excess=0
+before-validation received=3584 sent=4800 credit=10752 excess=0
+before-validation received=3584 sent=6000 credit=10752 excess=0
+before-validation received=3584 sent=7200 credit=10752 excess=0
+before-validation received=3584 sent=8400 credit=10752 excess=0
+before-validation received=3584 sent=9270 credit=10752 excess=0
+before-validation received=3584 sent=9408 credit=10752 excess=0
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+server subscription stream=4
+step direct conn=A stream=4 seq=4 gap_us=15426 catch_us=43145 legs=1/1 packets=[43, 0, 0, 0] server_stream_frames=[9, 0, 0, 0]
+opening through first checkpoint us=49051 slots_free=64
+before-validation received=1200 sent=1200 credit=3600 excess=0
+both validated path=1 us=1055
+step standby conn=A stream=4 seq=7 gap_us=15569 catch_us=42868 legs=1/1 packets=[50, 3, 0, 0] server_stream_frames=[12, 0, 0, 0]
+simultaneous probes returned on both reflected sockets
+before-validation received=1200 sent=1200 credit=3600 excess=0
+both validated path=2 us=975
+LAN and standby lost, action applied without receipt
+format=1 probe=1232/1232 return=verified corruption/replay/old=denied
+recovery elapsed_ms=14999 fresh=true bad-token/wrong-id/reuse/late=denied
+before-validation received=1200 sent=1200 credit=3600 excess=0
+both validated path=3 us=1013
+promote 0 -> 3
+step recovered conn=A stream=4 seq=13 gap_us=143516 catch_us=98372 legs=1/1 packets=[57, 3, 3, 28] server_stream_frames=[0, 0, 0, 8]
+step sibling conn=A stream=4 seq=20 gap_us=15500 catch_us=34436 legs=1/1 packets=[57, 3, 3, 39] server_stream_frames=[0, 0, 0, 12]
+silent write after pending-read cancel Err(RemoteTerminate { code: H3_REQUEST_CANCELLED })
+publisher exit RemoteTerminate { code: H3_REQUEST_CANCELLED }
+subscription cancelled, health still works, worst gap_us=143516
+inner packets/bytes [[57, 21513], [3, 3600], [3, 3600], [54, 6288]] outer UDP packets/bytes WS frames/bytes left=[57, 11712, 0, 0] right=[57, 11712, 0, 0] queue=5/32 joins=0/1 actions=1
+END spare
+BEGIN stall
+format=1 probe=1232/1232 return=verified corruption/replay/old=denied
+format=1 probe=1232/1232 return=verified corruption/replay/old=denied
+before-validation received=3584 sent=1200 credit=10752 excess=0
+before-validation received=3584 sent=2400 credit=10752 excess=0
+before-validation received=3584 sent=3600 credit=10752 excess=0
+before-validation received=3584 sent=4800 credit=10752 excess=0
+before-validation received=3584 sent=6000 credit=10752 excess=0
+before-validation received=3584 sent=7200 credit=10752 excess=0
+before-validation received=3584 sent=8400 credit=10752 excess=0
+before-validation received=3584 sent=9260 credit=10752 excess=0
+before-validation received=3584 sent=9398 credit=10752 excess=0
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+server subscription stream=4
+step direct conn=A stream=4 seq=4 gap_us=15512 catch_us=41632 legs=1/1 packets=[43, 0, 0, 0] server_stream_frames=[10, 0, 0, 0]
+opening through first checkpoint us=46554 slots_free=64
+before-validation received=1200 sent=1200 credit=3600 excess=0
+both validated path=1 us=1314
+step standby conn=A stream=4 seq=7 gap_us=15939 catch_us=43026 legs=1/1 packets=[50, 3, 0, 0] server_stream_frames=[13, 0, 0, 0]
+before-validation received=3584 sent=1200 credit=10752 excess=0
+before-validation received=3584 sent=2400 credit=10752 excess=0
+before-validation received=3584 sent=3600 credit=10752 excess=0
+before-validation received=3584 sent=4800 credit=10752 excess=0
+before-validation received=3584 sent=6000 credit=10752 excess=0
+before-validation received=3584 sent=7200 credit=10752 excess=0
+before-validation received=3584 sent=8400 credit=10752 excess=0
+before-validation received=3584 sent=9256 credit=10752 excess=0
+before-validation received=3584 sent=9394 credit=10752 excess=0
+gated=100ms shared endpoint health_us=111435 peak=64 excess=shed
+step signing conn=A stream=4 seq=14 gap_us=156687 catch_us=36508 legs=1/1 packets=[74, 3, 0, 0] server_stream_frames=[21, 0, 0, 0]
+step sibling conn=A stream=4 seq=17 gap_us=15745 catch_us=35918 legs=1/1 packets=[84, 3, 0, 0] server_stream_frames=[25, 0, 0, 0]
+silent write after pending-read cancel Err(RemoteTerminate { code: H3_REQUEST_CANCELLED })
+publisher exit RemoteTerminate { code: H3_REQUEST_CANCELLED }
+subscription cancelled, health still works, worst gap_us=156687
+inner packets/bytes [[95, 22577], [3, 3600], [0, 0], [0, 0]] outer UDP packets/bytes WS frames/bytes left=[3, 3696, 0, 0] right=[3, 3696, 0, 0] queue=9/32 joins=0/1 actions=0
+END stall
+BEGIN two
+format=1 probe=1232/1232 return=verified corruption/replay/old=denied
+format=1 probe=1232/1232 return=verified corruption/replay/old=denied
+initial #1 inner=1200 drop=false
+before-validation received=1184 sent=48 credit=3552 excess=0
+initial #2 inner=1200 drop=false
+before-validation received=2384 sent=1248 credit=7152 excess=0
+before-validation received=2384 sent=2448 credit=7152 excess=0
+before-validation received=2384 sent=3648 credit=7152 excess=0
+before-validation received=2384 sent=4848 credit=7152 excess=0
+before-validation received=2384 sent=6048 credit=7152 excess=0
+amplification-blocked
+before-validation received=2384 sent=7248 credit=7152 excess=96
+amplification-blocked
+amplification-blocked
+amplification-blocked
+before-validation received=3584 sent=8448 credit=10752 excess=0
+before-validation received=3584 sent=9445 credit=10752 excess=0
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+server subscription stream=4
+step relay conn=A stream=4 seq=4 gap_us=15560 catch_us=42907 legs=1/1 packets=[0, 54, 0, 0] server_stream_frames=[10, 0, 0, 0]
+opening through first checkpoint us=59410 slots_free=64
+step sibling conn=A stream=4 seq=7 gap_us=15915 catch_us=35478 legs=1/1 packets=[0, 63, 0, 0] server_stream_frames=[14, 0, 0, 0]
+silent write after pending-read cancel Err(RemoteTerminate { code: H3_REQUEST_CANCELLED })
+publisher exit RemoteTerminate { code: H3_REQUEST_CANCELLED }
+subscription cancelled, health still works, worst gap_us=15915
+inner packets/bytes [[0, 0], [74, 23101], [0, 0], [0, 0]] outer UDP packets/bytes WS frames/bytes left=[74, 25469, 0, 0] right=[74, 25469, 0, 0] queue=5/32 joins=0/1 actions=0
+END two
+BEGIN strict
+format=1 probe=1232/1232 return=verified corruption/replay/old=denied
+format=1 probe=1232/1232 return=verified corruption/replay/old=denied
+initial #1 inner=1200 drop=false
+before-validation received=1184 sent=48 credit=3552 excess=0
+initial #2 inner=1200 drop=false
+before-validation received=2384 sent=1248 credit=7152 excess=0
+before-validation received=2384 sent=2448 credit=7152 excess=0
+before-validation received=2384 sent=3648 credit=7152 excess=0
+before-validation received=2384 sent=4848 credit=7152 excess=0
+amplification-blocked
+before-validation received=2384 sent=6048 credit=7152 excess=0
+amplification-blocked
+amplification-blocked
+amplification-blocked
+before-validation received=3584 sent=7248 credit=10752 excess=0
+before-validation received=3584 sent=8448 credit=10752 excess=0
+before-validation received=3584 sent=9441 credit=10752 excess=0
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+server subscription stream=4
+step relay conn=A stream=4 seq=4 gap_us=18312 catch_us=44111 legs=1/1 packets=[0, 51, 0, 0] server_stream_frames=[9, 0, 0, 0]
+opening through first checkpoint us=59666 slots_free=64
+step sibling conn=A stream=4 seq=7 gap_us=14852 catch_us=36517 legs=1/1 packets=[0, 60, 0, 0] server_stream_frames=[13, 0, 0, 0]
+silent write after pending-read cancel Err(RemoteTerminate { code: H3_REQUEST_CANCELLED })
+publisher exit RemoteTerminate { code: H3_REQUEST_CANCELLED }
+subscription cancelled, health still works, worst gap_us=18312
+inner packets/bytes [[0, 0], [75, 23115], [0, 0], [0, 0]] outer UDP packets/bytes WS frames/bytes left=[75, 25515, 0, 0] right=[75, 25515, 0, 0] queue=5/32 joins=0/1 actions=0
+END strict
+BEGIN proxy
+probe uplink blocked at 0
+probe uplink blocked at 0
+initial #1 inner=1200 drop=false
+initial #2 inner=1200 drop=false
+before-validation received=1184 sent=48 credit=3552 excess=0
+before-validation received=2384 sent=96 credit=7152 excess=0
+initial #3 inner=1200 drop=false
+before-validation received=3584 sent=1296 credit=10752 excess=0
+before-validation received=3584 sent=2496 credit=10752 excess=0
+before-validation received=3584 sent=3696 credit=10752 excess=0
+before-validation received=3584 sent=4896 credit=10752 excess=0
+before-validation received=3584 sent=6096 credit=10752 excess=0
+before-validation received=3584 sent=7296 credit=10752 excess=0
+before-validation received=3584 sent=8496 credit=10752 excess=0
+before-validation received=3584 sent=9355 credit=10752 excess=0
+before-validation received=3584 sent=9493 credit=10752 excess=0
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+server subscription stream=4
+step relay conn=A stream=4 seq=4 gap_us=14140 catch_us=41332 legs=0/0 packets=[0, 56, 0, 0] server_stream_frames=[9, 0, 0, 0]
+opening through first checkpoint us=53845 slots_free=64
+step sibling conn=A stream=4 seq=7 gap_us=14833 catch_us=36224 legs=0/0 packets=[0, 65, 0, 0] server_stream_frames=[13, 0, 0, 0]
+silent write after pending-read cancel Err(RemoteTerminate { code: H3_REQUEST_CANCELLED })
+publisher exit RemoteTerminate { code: H3_REQUEST_CANCELLED }
+subscription cancelled, health still works, worst gap_us=14833
+inner packets/bytes [[0, 0], [76, 24320], [0, 0], [0, 0]] outer UDP packets/bytes WS frames/bytes left=[0, 0, 76, 24658] right=[0, 0, 76, 24674] queue=13/32 joins=0/1 actions=0
+END proxy
+BEGIN boundary
+format=1 probe=1232/1232 return=verified corruption/replay/old=denied
+format=1 probe=1232/1232 return=verified corruption/replay/old=denied
+before-validation received=3584 sent=1200 credit=10752 excess=0
+before-validation received=3584 sent=2400 credit=10752 excess=0
+before-validation received=3584 sent=3600 credit=10752 excess=0
+before-validation received=3584 sent=4800 credit=10752 excess=0
+before-validation received=3584 sent=6000 credit=10752 excess=0
+before-validation received=3584 sent=7200 credit=10752 excess=0
+before-validation received=3584 sent=8400 credit=10752 excess=0
+before-validation received=3584 sent=9268 credit=10752 excess=0
+before-validation received=3584 sent=9406 credit=10752 excess=0
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+server subscription stream=4
+step direct conn=A stream=4 seq=4 gap_us=15420 catch_us=44562 legs=1/1 packets=[42, 0, 0, 0] server_stream_frames=[9, 0, 0, 0]
+opening through first checkpoint us=49208 slots_free=64
+before-validation received=1200 sent=1200 credit=3600 excess=0
+both validated path=1 us=856
+step standby conn=A stream=4 seq=7 gap_us=15362 catch_us=41494 legs=1/1 packets=[49, 3, 0, 0] server_stream_frames=[12, 0, 0, 0]
+LAN and standby lost, action applied without receipt
+recovery elapsed_ms=15000 fresh=false bad-token/wrong-id/reuse/late=denied
+publisher exit ConnectionError(Remote(Undefined(LocallyClosed)))
+no validated survivor, fence A last=7 observed_pause_us=41165
+snapshot conn=B h2 stream=3 rev=10 next=11 fresh_us=11743 byte_join_payload=16142 actions=1
+inner packets/bytes [[51, 21017], [3, 3600], [0, 0], [0, 0]] outer UDP packets/bytes WS frames/bytes left=[3, 3696, 0, 0] right=[3, 3696, 0, 0] queue=5/32 joins=0/1 actions=1
+END boundary
+BEGIN revoke
+format=1 probe=1232/1232 return=verified corruption/replay/old=denied
+format=1 probe=1232/1232 return=verified corruption/replay/old=denied
+before-validation received=3584 sent=1200 credit=10752 excess=0
+before-validation received=3584 sent=2400 credit=10752 excess=0
+before-validation received=3584 sent=3600 credit=10752 excess=0
+before-validation received=3584 sent=4800 credit=10752 excess=0
+before-validation received=3584 sent=6000 credit=10752 excess=0
+before-validation received=3584 sent=7200 credit=10752 excess=0
+before-validation received=3584 sent=8400 credit=10752 excess=0
+before-validation received=3584 sent=9258 credit=10752 excess=0
+before-validation received=3584 sent=9396 credit=10752 excess=0
+facts Client TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+facts Server TLS13 Full X25519MLKEM768 h3 TLS13_AES_256_GCM_SHA384
+server subscription stream=4
+step direct conn=A stream=4 seq=4 gap_us=15035 catch_us=42462 legs=1/1 packets=[44, 0, 0, 0] server_stream_frames=[9, 0, 0, 0]
+opening through first checkpoint us=47896 slots_free=64
+before-validation received=1200 sent=1200 credit=3600 excess=0
+both validated path=1 us=880
+step standby conn=A stream=4 seq=7 gap_us=15335 catch_us=42873 legs=1/1 packets=[52, 3, 0, 0] server_stream_frames=[12, 0, 0, 0]
+simultaneous probes returned on both reflected sockets
+before-validation received=1200 sent=1200 credit=3600 excess=0
+both validated path=2 us=708
+promote 0 -> 2
+step punch-after-login-loss conn=A stream=4 seq=10 gap_us=14443 catch_us=40635 legs=0/0 packets=[55, 3, 17, 0] server_stream_frames=[12, 0, 3, 0]
+publisher exit ConnectionError(Remote(Undefined(LocallyClosed)))
+peer cut, no path, local producer stopped, no recovery
+inner packets/bytes [[55, 21122], [3, 3600], [17, 4349], [0, 0]] outer UDP packets/bytes WS frames/bytes left=[3, 3696, 0, 0] right=[3, 3696, 0, 0] queue=5/32 joins=0/1 actions=0
+END revoke

@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>When Wi-Fi disappears · Shaman lab</title>
+<style>
+body{max-width:880px;margin:5vh auto;padding:0 5vw 3em;background:#fafaf8;color:#1d2930;font:17px/1.5 system-ui}
+h1{line-height:1.1;font-size:clamp(2rem,6vw,3.2rem);letter-spacing:-.045em;margin:.3em 0}
+h2{letter-spacing:-.03em;margin:0}
+small,dt{color:#496566;font-size:.88rem}
+nav,section,footer{margin:1.5em 0}
+button{font:inherit;font-size:.92rem;border:1px solid #c9d6d5;border-radius:7px;background:white;padding:.5em .74em;margin:3px;color:inherit;cursor:pointer}
+button[aria-pressed=true],button:hover:not(:disabled){background:#05645c;color:white}
+button:disabled{opacity:.5;cursor:default}
+section{padding:1.3em;border:1px solid #d9e3e1;border-radius:14px;background:white}
+dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(146px,1fr));gap:1em}
+dd{font-size:1.3em;font-variant-numeric:tabular-nums;margin:0;color:#05645c;font-weight:600}
+p{max-width:68ch}
+#status{min-height:3em}
+</style>
+<small>SHAMAN &nbsp; / &nbsp; THROWAWAY PROTOTYPE &nbsp; / &nbsp; MAC LOOPBACK</small>
+<h1>When Wi-Fi disappears</h1>
+<p>Can the same HTTP/3 stream keep delivering session updates when the direct path and its backup vanish? Replay the first recorded run. A new connection starts from a snapshot.</p>
+<nav id="scenarios" aria-label="Experiments"></nav>
+<section aria-live="polite">
+<small id="counter"></small>
+<h2 id="title"></h2>
+<p id="status"></p>
+<dl id="stats"></dl>
+<button id="back">Previous</button><button id="next">Next</button>
+</section>
+<small>Jump to any checkpoint</small>
+<div id="steps"></div>
+<footer><small>Times are observed on one Mac. The 15-second expiry uses an injected clock. Each experiment starts over with fresh proofs. The two UDP formats share a lab encoding. See REPORT.md for limits and release blockers.</small></footer>
+<script>
+const traces = {"live": [["direct", 4, 15351, [1, 1]], ["standby", 7, 15233, [1, 1]], ["relay", 10, 15140, [1, 1]], ["withdraw-client", 13, 15585, [0, 1]], ["replace-left", 16, 15567, [2, 1]], ["withdraw-relay", 19, 14389, [2, 0]], ["disjoint", 22, 15247, [0, 0]], ["unknown", 25, 15076, [0, 0]], ["udp-right", 28, 15671, [0, 1]], ["small-up", 31, 15578, [0, 1]], ["udp-left", 34, 16448, [1, 1]], ["small-down", 37, 15372, [1, 0]], ["block-up", 40, 15124, [1, 0]], ["restore-right", 43, 15690, [1, 1]], ["block-down", 46, 16613, [0, 1]], ["restore-left", 49, 14294, [1, 1]], ["punched", 52, 15066, [1, 1]], ["listener-off", 55, 15031, [1, 1]], ["return-LAN", 58, 15332, [1, 1]], ["login-lost", 61, 15269, [0, 0]], ["sibling", 64, 14825, [0, 0]]], "recover": [["direct", 4, 14268, [1, 1]], ["standby", 7, 15331, [1, 1]], ["lost", 7, null, []], ["recovered", 13, 131604, [1, 1]], ["sibling", 20, 14613, [1, 1]]], "expire": [["direct", 4, 14501, [1, 1]], ["standby", 7, 15529, [1, 1]], ["lost", 7, null, []], ["snapshot", 10, 14061, []]], "pressure": [["direct", 4, 15277, [1, 1]], ["standby", 7, 15320, [1, 1]], ["lost", 7, null, []], ["snapshot", 11, 20008, []]], "spare": [["direct", 4, 15266, [1, 1]], ["standby", 7, 15528, [1, 1]], ["lost", 7, null, []], ["recovered", 13, 126296, [1, 1]], ["sibling", 19, 14200, [1, 1]]], "revoke": [["direct", 4, 15340, [1, 1]], ["standby", 7, 15285, [1, 1]], ["punch-after-login-loss", 10, 14608, [0, 0]], ["cut", 10, null, []]], "stall": [["direct", 4, 15344, [1, 1]], ["standby", 7, 14626, [1, 1]], ["signing", 14, 161700, [1, 1]], ["sibling", 17, 14879, [1, 1]]]};
+const scenarios={live:'Change paths',recover:'Lose both paths',expire:'Miss the deadline',pressure:'Run out of IDs',spare:'Reserve one ID',revoke:'Withdraw access',stall:'Hold a signature'};
+const titles={direct:'Start on the LAN', standby:'Validate a backup',relay:'Cut the LAN','withdraw-client':'Client retires UDP 1','replace-left':'Client leg adopts UDP 2','withdraw-relay':'Relay retires UDP 1 on the server leg',disjoint:'No common format',unknown:'Unknown format','udp-right':'Restore server UDP','small-up':'Client uplink allows 1,231 bytes','udp-left':'Restore client UDP','small-down':'Server downlink allows 1,231 bytes','block-up':'Block server uplink','restore-right':'Restore server UDP','block-down':'Block client downlink','restore-left':'Restore client UDP',punched:'Validate punched direct','listener-off':'Close the listener','return-LAN':'Restore the LAN','login-lost':'Remove relay login',sibling:'Cancel a silent sibling',lost:'Lose direct and relay together',recovered:'Validate a replacement route',snapshot:'Reopen from a snapshot','punch-after-login-loss':'Remove relay login on punched direct',cut:'Revoke access',signing:'Hold the same endpoint for 100 ms'};
+function model(s,i){
+ const [event,rev,gap,legs]=traces[s][i];
+ const lost=event==='lost', cut=event==='cut', fresh=event==='snapshot';
+ const direct=['direct','standby','return-LAN','login-lost','signing'].includes(event)||(event==='sibling'&&['live','stall'].includes(s));
+ const route=lost?'Offline':cut?'Closed':fresh?'Byte join':direct?'LAN':event.startsWith('punch')?'Punched':'Packet join';
+ let note='The sequence stays consecutive on the same stream. Each leg can change independently.';
+ if(direct)note='The LAN carries the session. A validated backup is ready only after both endpoints confirm it.';
+ if(event==='login-lost'||event==='punch-after-login-loss')note='Relay access ends immediately. A permitted direct path keeps carrying the stream.';
+ if(event==='listener-off')note='Both direct routes are closed. The validated packet join preserves the stream.';
+ if(lost)note='Keep the last view. An action took effect but its reply is uncertain. No automatic retry.';
+ if(event==='recovered')note=(s==='spare'?'A fourth path ID was available. ':'')+'Fresh relay proof, a single-use credential and a validated path restore the original connection at a simulated 14,999 ms.';
+ if(fresh)note=(s==='pressure'?'All three path IDs were occupied. ':'Relay recovery expired at a simulated 15,001 ms. ')+'Fence A, prove B, check health and fetch a snapshot. The action ran once.';
+ if(cut)note='The publisher exits. There is no grace period for revocation.';
+ if(event==='signing')note='The health request waited behind signing. This blocks shipping even though the stream eventually caught up.';
+ if(event==='sibling')note='The silent request stops. The session continues and another health request succeeds.';
+ const mode=n=>['WebSocket','UDP 1','UDP 2'][n];
+ return {title:titles[event],note,fields:{Route:route,'Connection / stream':fresh?'B / 3':cut?'Closed':'A / 4',Revision:rev,[fresh?'Fresh join + data':'Longest read gap']:gap?(gap/1000).toFixed(1)+' ms':'—',...(route==='Packet join'?{'Client leg':mode(legs[0]),'Server leg':mode(legs[1])}:{})}};
+}
+const el=id=>document.getElementById(id);
+function choice(parent,text,active,fn){
+ const b=document.createElement('button');b.textContent=text;b.setAttribute('aria-pressed',String(active));b.onclick=fn;el(parent).append(b);
+}
+function render(s,i){
+ const state=model(s,i), points=traces[s];
+ el('scenarios').replaceChildren();el('steps').replaceChildren();el('stats').replaceChildren();
+ for(const [k,v] of Object.entries(scenarios))choice('scenarios',v,s===k,()=>render(k,0));
+ el('title').textContent=state.title;el('status').textContent=state.note;
+ el('counter').textContent=scenarios[s]+' · '+(i+1)+' of '+points.length;
+ for(const [label,value] of Object.entries(state.fields)){
+   const box=document.createElement('div'),dt=document.createElement('dt'),dd=document.createElement('dd');
+   dt.textContent=label;dd.textContent=value;box.append(dt,dd);el('stats').append(box);
+ }
+ points.forEach(([name],j)=>choice('steps',titles[name],i===j,()=>render(s,j)));
+ el('back').disabled=!i;el('back').onclick=()=>render(s,i-1);
+ el('next').textContent=i+1===points.length?'Restart':titles[points[i+1][0]]+' →';
+ el('next').onclick=()=>render(s,(i+1)%points.length);
+}
+render('live',0);
+</script>
+</html>
