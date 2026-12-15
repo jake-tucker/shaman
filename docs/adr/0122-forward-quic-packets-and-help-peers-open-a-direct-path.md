@@ -1,5 +1,7 @@
 # Forward QUIC packets and help peers open a direct path
 
+_ADR-0123 defines when a phone keeps a backup and how Low Data Mode changes that choice._
+
 A phone following live work loses its route to the laptop when it leaves home Wi-Fi. A relay can keep that conversation going if it can carry packets back to the same QUIC connection. It can also help the two machines reach each other directly. Neither job requires the relay to read their requests or decide who is a peer.
 
 ## Keep the conversation when a route changes
