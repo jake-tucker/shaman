@@ -144,6 +144,73 @@ jobs:
             git show "HEAD^1:$schema" > "$base"
             cargo run --locked -p shaman-pairing-wire -- check --base "$base"
           fi
+      - name: Check the pinned Pairing floor manifest
+        run: cargo run --locked -p shaman-pairing-wire -- check-floor
+
+  # Exercises real compiled floor binaries against the current build in both directions
+  # (old peer -> current server and current peer -> old server) over disposable channels using
+  # each binary's own matching local client, plus bidirectional refusal and trust-preserving
+  # healing whenever `preceding_floor` is retained across a floor cutover (ADR-0078, Spec #1168).
+  pairing-floor:
+    name: Pairing floor
+    if: ${{ !inputs.tag }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Full history so the pinned floor commit(s) in pairing-floor.json can be checked out reproducibly.
+          fetch-depth: 0
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: Install toolchains (current and pinned floor)
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          for tc in $(jq -r '[.current_floor.toolchain, (.preceding_floor.toolchain // empty)] | unique[]' crates/shaman-pairing-wire/pairing-floor.json); do
+            rustup toolchain install "$tc" --profile minimal
+          done
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev pkg-config lld
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: pairing-floor-x86_64-unknown-linux-gnu
+          cache-on-failure: true
+      - name: Build current binary and floor harness
+        run: cargo build --locked --package shaman --bin shaman --example pairing_floor_harness
+      - name: Build pinned floor binary and run bidirectional cross-release checks
+        run: |
+          set -euo pipefail
+          manifest=crates/shaman-pairing-wire/pairing-floor.json
+          harness=target/debug/examples/pairing_floor_harness
+          old_bin="$RUNNER_TEMP/floor-current/shaman"
+          "$harness" build-floor \
+            --slot current \
+            --manifest "$manifest" \
+            --out "$old_bin" \
+            --target-dir "$RUNNER_TEMP/target-floor-current"
+          extra_args=()
+          if [ "$(jq -r '.preceding_floor != null' "$manifest")" = "true" ]; then
+            prec_bin="$RUNNER_TEMP/floor-preceding/shaman"
+            "$harness" build-floor \
+              --slot preceding \
+              --manifest "$manifest" \
+              --out "$prec_bin" \
+              --target-dir "$RUNNER_TEMP/target-floor-preceding"
+            extra_args+=(--preceding-bin "$prec_bin")
+          fi
+          "$harness" run \
+            --old-bin "$old_bin" \
+            --current-bin target/debug/shaman \
+            --manifest "$manifest" \
+            "${extra_args[@]}"
 
   # Checks and downloadable archives run independently on the same five targets.
   # A tagged release builds only the archives, with the existing signing and attestation steps.

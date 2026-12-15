@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "current_floor": {
+    "protocol_floor": 147,
+    "protocol_version": 147,
+    "package_version": "0.5.15",
+    "revision": "33d0338ef66215d7b90d179646e6ec5d3c789571",
+    "toolchain": "1.99.1",
+    "cargo_lock_sha256": "7a7877c526dfaaf66f181f2fda3e081213d29064d764dbdcb6c2714b6e170b4d",
+    "build_command": [
+      "cargo",
+      "build",
+      "--locked",
+      "--profile",
+      "release",
+      "--package",
+      "shaman",
+      "--bin",
+      "shaman"
+    ],
+    "notes": "Post-quantum pairing floor 147 (ADR-0117, Spec #1130). Reproducible from pinned v0.5.15 with locked dependencies; retained as the live floor until the coordinated Layer 1 cutover (#1177)."
+  },
+  "preceding_floor": null
+}

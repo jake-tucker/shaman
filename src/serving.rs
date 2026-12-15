@@ -1234,12 +1234,22 @@ impl ServingController {
         identity: IdentityKey,
         local_base_url: impl Into<String>,
     ) -> Self {
+        Self::for_tests_with_protocol(data_dir, identity, local_base_url, PairingProtocol::CURRENT)
+    }
+
+    #[cfg(test)]
+    fn for_tests_with_protocol(
+        data_dir: &std::path::Path,
+        identity: IdentityKey,
+        local_base_url: impl Into<String>,
+        protocol: PairingProtocol,
+    ) -> Self {
         Self::new(
             identity,
             |identity| {
                 Redeemer::new(
                     data_dir,
-                    PairingProtocol::CURRENT,
+                    protocol,
                     identity,
                     crate::pairing::RedeemerTimings::default(),
                 )
@@ -6827,5 +6837,267 @@ mod tests {
 
         serving.shutdown().await;
         redeemer.shutdown().await;
+    }
+
+    /// Raising `PROTOCOL_FLOOR` (as Layer 1 will in #1177) refuses mixed-floor
+    /// peers and servers in BOTH directions with update guidance free of
+    /// "version"/"floor", preserves original identities, pairings, and grants
+    /// on disk, and heals automatically with zero second pairing ceremony once
+    /// the remaining side upgrades (ADR-0078, ADR-0119, Spec #1168, #1169).
+    #[tokio::test]
+    async fn floor_cutover_refusal_and_trust_preserving_healing_in_both_directions() {
+        use crate::pairing::{GivenIdentity, Redeemer, RedeemerTimings};
+        use crate::protocol::RemoteStatus;
+        use http_body_util::{BodyExt, Full};
+
+        let floor_147 = PairingProtocol {
+            version: crate::protocol::PROTOCOL_FLOOR,
+            floor: crate::protocol::PROTOCOL_FLOOR,
+        };
+        let floor_148 = PairingProtocol {
+            version: crate::protocol::PROTOCOL_FLOOR + 1,
+            floor: crate::protocol::PROTOCOL_FLOOR + 1,
+        };
+
+        for upgrade_server_first in [true, false] {
+            let serving_data = tempfile::tempdir().expect("serving data dir");
+            let peer_data = tempfile::tempdir().expect("peer data dir");
+            let (base_url, mut seen) = recording_local_api().await;
+
+            // Bind on an explicit ephemeral port so restarting the Serving
+            // controller in place on the same data directory rebinds the exact
+            // direct way the Peer already remembers.
+            let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            drop(listener);
+            let serving_settings = ServingSettings {
+                enabled: true,
+                listener: true,
+                port,
+                bind_address: std::net::Ipv4Addr::LOCALHOST.into(),
+                relays: Vec::new(),
+            };
+
+            let peer_material = IdentityMaterial::fresh();
+            let peer_identity = Arc::new(GivenIdentity(peer_material.clone()));
+
+            // 1. Pair both sides at floor 147 with an explicit custom grant.
+            let serving_v147 = ServingController::for_tests_with_protocol(
+                serving_data.path(),
+                IdentityKey::new(serving_data.path()),
+                base_url.clone(),
+                floor_147,
+            );
+            serving_v147.adopt(serving_settings.clone()).await.unwrap();
+            let original_server_pin = serving_v147
+                .identity()
+                .await
+                .unwrap()
+                .fingerprint()
+                .to_hex();
+            let custom_grant = PeerGrant::new(
+                [
+                    PeerCapability::SessionsRead,
+                    PeerCapability::SessionsOperate,
+                    PeerCapability::ForgeRead,
+                ],
+                PostureCeiling::Contained,
+            );
+            let invite = serving_v147
+                .issue_invite(
+                    IssueInviteRequest::offering(vec![Way::Direct(
+                        serving_v147.address().unwrap(),
+                    )])
+                    .granting(custom_grant.clone()),
+                )
+                .await
+                .unwrap_or_else(|failure| panic!("{}", failure.message))
+                .invite;
+
+            let redeemer_v147 = Redeemer::new(
+                peer_data.path(),
+                floor_147,
+                peer_identity.clone(),
+                RedeemerTimings::default(),
+            )
+            .unwrap();
+            let remote = redeemer_v147
+                .redeem_invite(RedeemInviteRequest {
+                    invite,
+                    name: Some("workstation".to_owned()),
+                    ways: Vec::new(),
+                    pair_back: false,
+                })
+                .await
+                .unwrap_or_else(|failure| panic!("{}", failure.message));
+            assert_eq!(remote.status, RemoteStatus::Available);
+            assert_eq!(remote.fingerprint, original_server_pin);
+            assert_eq!(serving_v147.list_peers().len(), 1);
+            let original_peer_pin = serving_v147.list_peers()[0].fingerprint.clone();
+
+            // 2. Upgrade ONE side to floor 148 on its SAME data directory.
+            let (serving_mid, redeemer_mid, expected_status, expected_code, expected_side) =
+                if upgrade_server_first {
+                    serving_v147.shutdown().await;
+                    let upgraded = ServingController::for_tests_with_protocol(
+                        serving_data.path(),
+                        IdentityKey::new(serving_data.path()),
+                        base_url.clone(),
+                        floor_148,
+                    );
+                    upgraded.adopt(serving_settings.clone()).await.unwrap();
+                    (
+                        upgraded,
+                        redeemer_v147,
+                        RemoteStatus::Ahead,
+                        SessionErrorCode::PairingPeerBehind,
+                        "here",
+                    )
+                } else {
+                    redeemer_v147.shutdown().await;
+                    let upgraded = Redeemer::new(
+                        peer_data.path(),
+                        floor_148,
+                        peer_identity.clone(),
+                        RedeemerTimings::default(),
+                    )
+                    .unwrap();
+                    (
+                        serving_v147,
+                        upgraded,
+                        RemoteStatus::Behind,
+                        SessionErrorCode::PairingServerBehind,
+                        "there",
+                    )
+                };
+
+            let refused_health = redeemer_mid
+                .probe_remote("workstation")
+                .await
+                .unwrap_or_else(|failure| panic!("{}", failure.message));
+            assert_eq!(
+                refused_health.status, expected_status,
+                "upgrade_server_first={upgrade_server_first}"
+            );
+
+            let (refusal_code, refusal_message) = match redeemer_mid
+                .ask_remote(
+                    "workstation",
+                    http::Request::get("/v1/sessions")
+                        .body(Full::<Bytes>::default())
+                        .unwrap(),
+                    None,
+                    1024,
+                )
+                .await
+            {
+                Err(failure) => (failure.code, failure.message),
+                Ok(Carried::Answered(answer)) => {
+                    assert_eq!(
+                        answer.status(),
+                        StatusCode::CONFLICT,
+                        "incompatible floor refusal must return 409 Conflict"
+                    );
+                    let bytes = answer.into_body().collect().await.unwrap().to_bytes();
+                    let err: SessionError =
+                        serde_json::from_slice(&bytes).expect("refusal body is SessionError");
+                    (err.code, err.message)
+                }
+                Ok(Carried::TooLarge) => {
+                    panic!("proxied request across raised floor must be refused")
+                }
+            };
+            assert_eq!(refusal_code, expected_code);
+            let lower = refusal_message.to_ascii_lowercase();
+            assert!(
+                lower.contains(&format!("update shaman {expected_side}"))
+                    && !lower.contains("version")
+                    && !lower.contains("floor"),
+                "refusal guidance must name the side to update without version/floor: {refusal_message:?}"
+            );
+
+            // Trust and grants stay intact on BOTH sides during refusal; upgraded
+            // server notes the older peer as behind.
+            assert_eq!(redeemer_mid.list_remotes().len(), 1);
+            assert_eq!(
+                redeemer_mid.list_remotes()[0].fingerprint,
+                original_server_pin
+            );
+            let peers_mid = serving_mid.list_peers();
+            assert_eq!(peers_mid.len(), 1);
+            assert_eq!(peers_mid[0].fingerprint, original_peer_pin);
+            assert_eq!(peers_mid[0].grant.grant(), Some(custom_grant.clone()));
+            if upgrade_server_first {
+                assert!(peers_mid[0].behind, "upgraded server must note peer behind");
+            }
+
+            // 3. Upgrade the REMAINING side to floor 148 on its SAME data dir:
+            //    trust-preserving healing with zero second ceremony.
+            let (serving_healed, redeemer_healed) = if upgrade_server_first {
+                redeemer_mid.shutdown().await;
+                let upgraded_peer = Redeemer::new(
+                    peer_data.path(),
+                    floor_148,
+                    peer_identity.clone(),
+                    RedeemerTimings::default(),
+                )
+                .unwrap();
+                (serving_mid, upgraded_peer)
+            } else {
+                serving_mid.shutdown().await;
+                let upgraded_server = ServingController::for_tests_with_protocol(
+                    serving_data.path(),
+                    IdentityKey::new(serving_data.path()),
+                    base_url.clone(),
+                    floor_148,
+                );
+                upgraded_server.adopt(serving_settings).await.unwrap();
+                (upgraded_server, redeemer_mid)
+            };
+
+            assert_eq!(
+                serving_healed
+                    .identity()
+                    .await
+                    .unwrap()
+                    .fingerprint()
+                    .to_hex(),
+                original_server_pin,
+                "server identity must be preserved across upgrade"
+            );
+            let healed_health = redeemer_healed
+                .probe_remote("workstation")
+                .await
+                .unwrap_or_else(|failure| panic!("{}", failure.message));
+            assert_eq!(healed_health.status, RemoteStatus::Available);
+            assert_eq!(healed_health.protocol_version, Some(floor_148.version));
+
+            let peers_healed = serving_healed.list_peers();
+            assert_eq!(peers_healed.len(), 1);
+            assert_eq!(peers_healed[0].fingerprint, original_peer_pin);
+            assert!(!peers_healed[0].behind, "healed peer is no longer behind");
+            assert_eq!(peers_healed[0].grant.grant(), Some(custom_grant));
+
+            let asked = redeemer_healed
+                .ask_remote(
+                    "workstation",
+                    http::Request::get("/v1/sessions")
+                        .body(Full::<Bytes>::default())
+                        .unwrap(),
+                    None,
+                    1024,
+                )
+                .await
+                .unwrap_or_else(|failure| panic!("{}", failure.message));
+            let Carried::Answered(answer) = asked else {
+                panic!("expected answered response after trust-preserving heal");
+            };
+            assert_eq!(answer.status(), StatusCode::OK);
+            answer.into_body().collect().await.unwrap();
+            assert!(seen.recv().await.is_some());
+
+            serving_healed.shutdown().await;
+            redeemer_healed.shutdown().await;
+        }
     }
 }

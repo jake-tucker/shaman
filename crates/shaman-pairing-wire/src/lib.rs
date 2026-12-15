@@ -40,12 +40,19 @@
 //! `shaman-protocol` and `shaman-pairing`, which only this crate turns on,
 //! so neither the Server nor a thin Client builds them.
 
+pub mod baselines;
 mod compare;
+pub mod floor;
 mod schema;
 
 pub use compare::{
     Change, ChangeKind, INVENTED_KIND, Numbers, PASSED_OVER, TOLERATED, TOLERATES_UNKNOWN_KINDS,
     Verdict, intolerance, invented_kinds, judge,
+};
+pub use floor::{
+    FLOOR_MANIFEST_FILE, FLOOR_MANIFEST_SCHEMA_VERSION, FloorManifestError, PairingFloorManifest,
+    PinnedFloorBuild, load_floor_manifest, parse_floor_manifest, rebind_floor,
+    validate_floor_manifest, validate_pinned_build, written_floor_manifest,
 };
 pub use schema::{HeaderEncoding, HeaderSent, RouteSchema, WireSchema, written};
 #[cfg(test)]

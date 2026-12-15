@@ -1,0 +1,546 @@
+//! Focused compatibility, floor-manifest, omitted-field, unknown-kind, and
+//! release-baseline regression tests (Spec #1168, Issue #1169, ADR-0078).
+//!
+//! Uses synthetic, zero-secret fixtures exclusively (RFC 5737 documentation
+//! addresses, `.example.com` hosts, and deterministic dummy pins/tokens).
+
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::Path,
+};
+
+use serde_json::json;
+use shaman_pairing::{
+    Behind, EnrollmentRequest, EnrollmentResponse, OfferedRelays, PairingHealth,
+    invite_v2::{
+        IdentityPin, InviteErrorKind, InviteToken, InviteV2, NEWER_INVITE_WAYS_MESSAGE,
+        OLD_INVITE_MESSAGE, decode_invite_v2_binary, encode_invite_v2_binary, parse_invite_v2,
+    },
+};
+use shaman_pairing_wire::{
+    FLOOR_MANIFEST_FILE, PinnedFloorBuild,
+    baselines::{
+        BASELINE_SCHEMA_VERSION, DuplicateDependencyAudit, MIB, RelayLoadBaselineSnapshot,
+        ReleaseArtifactSizes, SizeBaselineSnapshot, compare_relay_load_baselines,
+        compare_size_baselines, render_relay_load_comparison_markdown,
+        render_size_comparison_markdown, scan_public_safe_text,
+    },
+    load_floor_manifest, rebind_floor, validate_floor_manifest, written_floor_manifest,
+};
+use shaman_protocol::{
+    Activity, ApprovalOutcome, ApprovalSubject, CreateSessionRequest, PROTOCOL_FLOOR,
+    PROTOCOL_VERSION, PeerCapability, PostureCeiling, RemoteHealth, RemoteStatus,
+    SessionCatalogChange, SessionChange, SessionError, SessionErrorCode, SessionListing,
+    TranscriptItem, UnreachableReason, Way,
+};
+
+// ---------------------------------------------------------------------------
+// 1. Pinned floor manifest & cutover rebinding
+// ---------------------------------------------------------------------------
+
+#[test]
+fn committed_floor_manifest_matches_current_floor_and_is_reproducible() {
+    let manifest =
+        load_floor_manifest(Path::new(FLOOR_MANIFEST_FILE)).expect("pairing-floor.json loads");
+    validate_floor_manifest(&manifest, PROTOCOL_FLOOR, PROTOCOL_VERSION)
+        .expect("pairing-floor.json is valid for current PROTOCOL_FLOOR / PROTOCOL_VERSION");
+    assert_eq!(manifest.current_floor.protocol_floor, 147);
+    assert_eq!(manifest.current_floor.protocol_version, 147);
+    assert_eq!(
+        manifest.current_floor.revision,
+        "33d0338ef66215d7b90d179646e6ec5d3c789571"
+    );
+    assert_eq!(manifest.current_floor.toolchain, "1.99.1");
+    assert!(
+        manifest
+            .current_floor
+            .build_command
+            .iter()
+            .any(|arg| arg == "--locked"),
+        "pinned build command must lock dependencies"
+    );
+    // Formatting is canonical so future rebinds produce minimal diffs.
+    let raw = std::fs::read_to_string(FLOOR_MANIFEST_FILE).expect("read manifest");
+    assert_eq!(raw.replace("\r\n", "\n"), written_floor_manifest(&manifest));
+}
+
+#[test]
+fn rebind_floor_retains_preceding_build_for_refusal_and_healing() {
+    let current =
+        load_floor_manifest(Path::new(FLOOR_MANIFEST_FILE)).expect("pairing-floor.json loads");
+    let next_floor = PinnedFloorBuild {
+        protocol_floor: 148,
+        protocol_version: 148,
+        package_version: "0.6.0".to_owned(),
+        revision: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+        toolchain: "1.99.1".to_owned(),
+        cargo_lock_sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            .to_owned(),
+        build_command: current.current_floor.build_command.clone(),
+        notes: "Synthetic cutover floor 148".to_owned(),
+    };
+
+    let rebound = rebind_floor(&current, next_floor.clone()).expect("cutover rebind succeeds");
+    assert_eq!(rebound.current_floor, next_floor);
+    assert_eq!(rebound.preceding_floor, Some(current.current_floor.clone()));
+    validate_floor_manifest(&rebound, 148, 148)
+        .expect("rebound manifest validates against floor 148");
+
+    // Rebinding to the same or lower floor is rejected.
+    let mut bad_floor = next_floor.clone();
+    bad_floor.protocol_floor = 147;
+    bad_floor.protocol_version = 147;
+    assert!(rebind_floor(&current, bad_floor).is_err());
+
+    // Dropping `--locked` is rejected.
+    let mut unlocked = next_floor;
+    unlocked.build_command.retain(|arg| arg != "--locked");
+    assert!(rebind_floor(&current, unlocked).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// 2. Omitted optional fields and extra future fields on pairing & session wire
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pairing_payloads_tolerate_omitted_optional_and_extra_future_fields() {
+    // Minimal PairingHealth (omitting `host`, `capabilities`, `posture_ceiling`) + future fields.
+    let health: PairingHealth = serde_json::from_value(json!({
+        "protocol_version": 147,
+        "supported_transports": ["h3", "future-carrier"],
+        "future_extension": { "nested": true }
+    }))
+    .expect("minimal PairingHealth with unknown future fields deserializes");
+    assert_eq!(health.protocol_version, 147);
+    assert!(health.host.is_none());
+    assert!(health.grant.capabilities.is_none());
+    assert!(health.grant.posture_ceiling.is_none());
+
+    // Minimal OfferedRelays (omitting `offer` and grant fields) + future direct ways.
+    let updates: OfferedRelays = serde_json::from_value(json!({
+        "relays": ["https://relay.example.com"],
+        "direct_ways": ["192.0.2.10:7777"],
+        "supported_transports": ["h3"]
+    }))
+    .expect("minimal OfferedRelays with unknown future fields deserializes");
+    assert_eq!(updates.relays, vec!["https://relay.example.com"]);
+    assert!(updates.offer.is_none());
+    assert!(updates.grant.capabilities.is_none());
+
+    // Minimal EnrollmentResponse + future discovery_secret field.
+    let enrolled: EnrollmentResponse = serde_json::from_value(json!({
+        "hostname": "synthetic-server",
+        "protocol_version": 147,
+        "discovery_secret": "synthetic-ignored-field"
+    }))
+    .expect("EnrollmentResponse tolerates omitted grant and unknown future fields");
+    assert_eq!(enrolled.hostname, "synthetic-server");
+    assert_eq!(enrolled.protocol_version, 147);
+
+    // Minimal EnrollmentRequest (Prepare omits `hostname` and `offer`) + future field.
+    let prepare: EnrollmentRequest = serde_json::from_value(json!({
+        "protocol_version": 147,
+        "phase": "prepare",
+        "future_nonce": 42
+    }))
+    .expect("EnrollmentRequest tolerates omitted hostname/offer and unknown fields");
+    assert!(prepare.hostname.is_none());
+    assert!(prepare.offer.is_none());
+
+    // Minimal CreateSessionRequest omits optional session_id, approval_posture, linked issues/PRs.
+    let create: CreateSessionRequest = serde_json::from_value(json!({
+        "agent_selection": null,
+        "execution_directory": { "path": "/tmp/synthetic-workspace" },
+        "prompt": {
+            "id": "00000000-0000-4000-8000-000000000001",
+            "text": "hello synthetic",
+            "skill_invocations": []
+        }
+    }))
+    .expect("CreateSessionRequest tolerates omitted optional fields");
+    assert!(create.session_id.is_none());
+    assert!(create.approval_posture.is_none());
+    assert!(create.linked_issues.is_empty());
+    assert!(create.linked_pull_requests.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// 3. Unknown kinds, fallbacks, binary invite unknown ways, and refusal copy
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wire_enums_fall_back_cleanly_on_invented_future_kinds() {
+    let activity: Activity = serde_json::from_value(json!({
+        "kind": "future_quantum_tool",
+        "id": "00000000-0000-4000-8000-000000000002",
+        "turn_id": "00000000-0000-4000-8000-000000000004",
+        "status": "running"
+    }))
+    .expect("unknown Activity falls back to Unknown placeholder");
+    assert!(matches!(
+        activity,
+        Activity::Unknown { ref kind, .. } if kind == "future_quantum_tool"
+    ));
+
+    let change: SessionChange = serde_json::from_value(json!({
+        "type": "future_stream_event",
+        "payload": { "x": 1 }
+    }))
+    .expect("unknown SessionChange falls back to Unknown");
+    assert!(matches!(change, SessionChange::Unknown));
+
+    let catalog_change: SessionCatalogChange = serde_json::from_value(json!({
+        "type": "future_catalog_event",
+        "extra": true
+    }))
+    .expect("unknown SessionCatalogChange falls back to Unknown");
+    assert!(matches!(catalog_change, SessionCatalogChange::Unknown));
+
+    let err: SessionError = serde_json::from_value(json!({
+        "code": "future_error_code",
+        "message": "Synthetic future refusal message"
+    }))
+    .expect("unknown SessionErrorCode falls back to Other");
+    assert_eq!(err.code, SessionErrorCode::Other);
+    assert_eq!(err.message, "Synthetic future refusal message");
+
+    let remote_health: RemoteHealth = serde_json::from_value(json!({
+        "protocol_version": null,
+        "status": "future_remote_status",
+        "unreachable": { "reason": "future_unreachable_reason", "extra": 9 }
+    }))
+    .expect("unknown RemoteStatus and UnreachableReason fall back cleanly");
+    assert_eq!(remote_health.status, RemoteStatus::Unavailable);
+    assert_eq!(remote_health.unreachable, Some(UnreachableReason::Unknown));
+
+    let outcome: ApprovalOutcome =
+        serde_json::from_value(json!("future_outcome")).expect("unknown ApprovalOutcome");
+    assert_eq!(outcome, ApprovalOutcome::Unknown);
+
+    let subject: ApprovalSubject = serde_json::from_value(json!({
+        "kind": "future_subject",
+        "detail": "synthetic"
+    }))
+    .expect("unknown ApprovalSubject");
+    assert!(matches!(subject, ApprovalSubject::Unknown));
+
+    let capability: PeerCapability =
+        serde_json::from_value(json!("future:capability")).expect("unknown PeerCapability");
+    assert_eq!(capability, PeerCapability::Unknown);
+
+    let ceiling: PostureCeiling =
+        serde_json::from_value(json!("future_ceiling")).expect("unknown PostureCeiling");
+    assert_eq!(ceiling, PostureCeiling::Unknown);
+
+    // SessionListing passes over entries whose readability this build does not know.
+    let listing: SessionListing = serde_json::from_value(json!([
+        {
+            "readability": "future_readability_variant",
+            "id": "00000000-0000-4000-8000-000000000003"
+        }
+    ]))
+    .expect("SessionListing passes over unknown readability items");
+    assert!(listing.0.is_empty());
+
+    let item: TranscriptItem = serde_json::from_value(json!({
+        "type": "future_transcript_item",
+        "opaque": [1, 2, 3]
+    }))
+    .expect("unknown TranscriptItem falls back to Unknown");
+    assert_eq!(item, TranscriptItem::Unknown);
+}
+
+#[test]
+fn invite_v2_skips_unknown_way_records_and_guides_without_version_or_floor_words() {
+    let invite = InviteV2 {
+        serving_pin: IdentityPin::from_bytes([0x11; 32]),
+        token: InviteToken::from_bytes([0x22; 32]),
+        hostname: "synthetic-host".to_owned(),
+        ways: vec![Way::Direct(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+            8443,
+        ))],
+    };
+
+    // Append a well-framed unknown future way record (type 10 = future dual-port IPv4, len 8).
+    let mut with_unknown = encode_invite_v2_binary(&invite).expect("encode known invite");
+    with_unknown.push(10);
+    with_unknown.push(8);
+    with_unknown.extend_from_slice(&[192, 0, 2, 10, 0x20, 0xFB, 0x20, 0xFB]);
+
+    let decoded = decode_invite_v2_binary(&with_unknown)
+        .expect("known way survives alongside an unknown future way record");
+    assert_eq!(decoded, invite);
+
+    // An invite containing ONLY unknown way records must ask to update here without mentioning
+    // "version" or "floor".
+    let mut unknown_only = Vec::new();
+    unknown_only.extend_from_slice(&[0x11; 32]);
+    unknown_only.extend_from_slice(&[0x22; 32]);
+    unknown_only.push(b"synthetic-host".len() as u8);
+    unknown_only.extend_from_slice(b"synthetic-host");
+    unknown_only.push(99); // unknown way type
+    unknown_only.push(4);
+    unknown_only.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+    let err = decode_invite_v2_binary(&unknown_only).expect_err("unknown-only ways are refused");
+    assert_eq!(err.kind(), InviteErrorKind::NewerVersion);
+    assert_eq!(err.message(), NEWER_INVITE_WAYS_MESSAGE);
+    assert_no_version_or_floor_words(err.message());
+
+    // Legacy shaman-v1- invite asks to update the other machine without mentioning version/floor.
+    let legacy_err = parse_invite_v2("shaman-v1-AAAA").expect_err("v1 invite is refused");
+    assert_eq!(legacy_err.kind(), InviteErrorKind::OlderVersion);
+    assert_eq!(legacy_err.message(), OLD_INVITE_MESSAGE);
+    assert_no_version_or_floor_words(legacy_err.message());
+
+    // Bidirectional floor refusal messages name the side to update and never say version/floor.
+    for behind in [Behind::Peer, Behind::Server] {
+        for refusal in [behind.refusal(), behind.pairing_refused()] {
+            assert_no_version_or_floor_words(&refusal.message);
+            assert!(
+                refusal.message.contains("update Shaman"),
+                "refusal must name the side to update: {}",
+                refusal.message
+            );
+        }
+    }
+}
+
+fn assert_no_version_or_floor_words(message: &str) {
+    let lower = message.to_ascii_lowercase();
+    assert!(
+        !lower.contains("version") && !lower.contains("floor"),
+        "user-facing update guidance must never mention 'version' or 'floor': {message:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 4. Release size & relay load baseline comparisons and public-safety scanner
+// ---------------------------------------------------------------------------
+
+#[test]
+fn size_comparison_tracks_all_four_artifacts_separately_and_enforces_budgets() {
+    let base = SizeBaselineSnapshot {
+        schema_version: BASELINE_SCHEMA_VERSION,
+        phase: "pre-phase-1".to_owned(),
+        revision: "33d0338ef66215d7b90d179646e6ec5d3c789571".to_owned(),
+        toolchain: "1.99.1".to_owned(),
+        target: "aarch64-apple-darwin".to_owned(),
+        profile: "dist".to_owned(),
+        ios_target: Some("aarch64-apple-ios".to_owned()),
+        ios_core_profile: Some("size".to_owned()),
+        environment_category: "macOS arm64".to_owned(),
+        recorded_date_utc: "2026-12-15".to_owned(),
+        artifacts: ReleaseArtifactSizes {
+            shaman_stripped_bytes: Some(40 * MIB),
+            shaman_relay_stripped_bytes: Some(10 * MIB),
+            ios_rust_archive_bytes: Some(30 * MIB),
+            ios_linked_executable_bytes: Some(12 * MIB),
+        },
+        duplicate_dependencies: DuplicateDependencyAudit {
+            duplicate_crate_families: 5,
+            families: vec!["syn".to_owned()],
+        },
+    };
+
+    // Within budget across all 4 artifacts.
+    let mut within = base.clone();
+    within.phase = "phase-1".to_owned();
+    within.revision = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned();
+    within.artifacts.shaman_stripped_bytes = Some(42 * MIB);
+    within.artifacts.shaman_relay_stripped_bytes = Some(11 * MIB);
+    within.artifacts.ios_rust_archive_bytes = Some(33 * MIB);
+    within.artifacts.ios_linked_executable_bytes = Some(14 * MIB);
+    let ok_report = compare_size_baselines(&base, &within).expect("like-for-like comparison");
+    assert!(ok_report.all_within_budget);
+    assert_eq!(ok_report.rows.len(), 4);
+    let md = render_size_comparison_markdown(&ok_report);
+    assert!(md.contains("shaman (stripped)"));
+    assert!(md.contains("shaman-relay (stripped)"));
+    assert!(md.contains("libshaman_thin_client.a"));
+    assert!(md.contains("Shaman.app/Shaman"));
+
+    // Over budget on linked iOS executable (+4 MiB > 3 MiB target).
+    let mut over = within.clone();
+    over.artifacts.ios_linked_executable_bytes = Some(16 * MIB);
+    let over_report = compare_size_baselines(&base, &over).expect("comparison computes");
+    assert!(!over_report.all_within_budget);
+    assert_eq!(over_report.rows[3].within_budget, Some(false));
+
+    // Mismatched target is refused (like-for-like only).
+    let mut wrong_target = within;
+    wrong_target.target = "x86_64-unknown-linux-gnu".to_owned();
+    assert!(compare_size_baselines(&base, &wrong_target).is_err());
+}
+
+#[test]
+fn relay_load_comparison_checks_memory_and_throughput_budgets() {
+    let base = RelayLoadBaselineSnapshot {
+        schema_version: BASELINE_SCHEMA_VERSION,
+        phase: "pre-phase-1".to_owned(),
+        revision: "33d0338ef66215d7b90d179646e6ec5d3c789571".to_owned(),
+        toolchain: "1.99.1".to_owned(),
+        relay_protocol: "unstable-2".to_owned(),
+        environment_category: "macOS arm64".to_owned(),
+        scope: "loopback-rehearsal".to_owned(),
+        recorded_date_utc: "2026-12-15".to_owned(),
+        configured_max_connections: 8192,
+        configured_joins_per_account: 256,
+        active_joins: 32,
+        payload_bytes_total: 16 * MIB,
+        byte_throughput_mib_per_sec: 100.0,
+        join_latency_p50_ms: 4.0,
+        join_latency_p95_ms: 8.0,
+        join_latency_p99_ms: 10.0,
+        join_latency_worst_ms: 12.0,
+        rss_before_bytes: Some(20 * MIB),
+        rss_active_bytes: Some(28 * MIB),
+        rss_delta_bytes: Some((8 * MIB) as i64),
+        rss_bytes_per_active_join: Some((256 * 1024) as f64),
+        process_peak_rss_bytes: Some(32 * MIB),
+        cpu_user_ms: 120.0,
+        cpu_system_ms: 40.0,
+        open_fds_peak: Some(256),
+        relay_verifications_succeeded: 64,
+        relay_verifications_shed: 0,
+        endpoint_signatures: 64,
+        join_failures: 0,
+    };
+
+    let mut good = base.clone();
+    good.byte_throughput_mib_per_sec = 92.0; // -8% (within -10% target)
+    good.rss_bytes_per_active_join = Some((300 * 1024) as f64); // +17.2% (within +20% target)
+    let report = compare_relay_load_baselines(&base, &good).expect("load comparison succeeds");
+    assert!(report.all_within_budget);
+    assert!(render_relay_load_comparison_markdown(&report).contains("within budget"));
+
+    let mut regressed = base.clone();
+    regressed.byte_throughput_mib_per_sec = 85.0; // -15% regression
+    let bad = compare_relay_load_baselines(&base, &regressed).expect("load comparison computes");
+    assert!(!bad.all_within_budget);
+    assert!(!bad.throughput_within_budget);
+}
+
+#[test]
+fn public_safety_scanner_flags_personal_paths_and_secrets_while_allowing_placeholders() {
+    let clean = "\
+# Synthetic Validation Report
+Command: `cargo run --locked --example pairing_floor_harness -- --old-bin <OLD_BIN>`
+Home placeholder: `/Users/<user>/shaman`
+RFC 5737: `192.0.2.10:8443` and `https://relay.example.com`
+Placeholder invite: `shaman-v2-<BASE32>`
+Synthetic fixture: `shaman-v2-CEIRCEIRCEIR`
+";
+    assert!(
+        scan_public_safe_text(clean).is_empty(),
+        "clean template must pass public-safety scan"
+    );
+
+    let leaky = "\
+Built from /Users/alice/work/shaman
+Authorization: Bearer secret-live-token
+shaman-v2-REALTOKENPAYLOAD12345
+";
+    let findings = scan_public_safe_text(leaky);
+    assert_eq!(findings.len(), 3, "findings: {findings:?}");
+    assert_eq!(findings[0].category, "personal_path");
+    assert_eq!(findings[1].category, "credential");
+    assert_eq!(findings[2].category, "invite_token");
+}
+
+#[test]
+fn committed_validation_docs_baselines_template_and_fixtures_are_public_safe() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root");
+    let files = [
+        "docs/validation/1169-pairing-floor-and-baselines.md",
+        "docs/validation/templates/phase-validation-report.md",
+        "docs/validation/fixtures/synthetic-floor-147.json",
+        "docs/validation/baselines/pre-phase-1-aarch64-apple-darwin.json",
+        "docs/validation/baselines/pre-phase-1-relay-load-macos-arm64.json",
+    ];
+    for rel in files {
+        let full = repo_root.join(rel);
+        let content = std::fs::read_to_string(&full).unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        let findings = scan_public_safe_text(&content);
+        assert!(
+            findings.is_empty(),
+            "{rel} failed public-safety scan: {findings:?}"
+        );
+    }
+
+    // Verify the committed synthetic fixture JSON deserializes cleanly through the
+    // real wire types for omitted fields, future fields, and unknown kinds.
+    let fixture_raw = std::fs::read_to_string(
+        repo_root.join("docs/validation/fixtures/synthetic-floor-147.json"),
+    )
+    .expect("read synthetic-floor-147.json");
+    let fixture: serde_json::Value =
+        serde_json::from_str(&fixture_raw).expect("parse synthetic-floor-147.json");
+    assert_eq!(fixture["synthetic_fixture"], json!(true));
+    assert_eq!(fixture["protocol_floor"], json!(147));
+
+    let _: PairingHealth = serde_json::from_value(
+        fixture["omitted_and_future_fields"]["pairing_health_minimal_with_future"].clone(),
+    )
+    .expect("fixture PairingHealth parses");
+    let _: OfferedRelays = serde_json::from_value(
+        fixture["omitted_and_future_fields"]["offered_relays_minimal_with_future"].clone(),
+    )
+    .expect("fixture OfferedRelays parses");
+    let _: EnrollmentResponse = serde_json::from_value(
+        fixture["omitted_and_future_fields"]["enrollment_response_minimal_with_future"].clone(),
+    )
+    .expect("fixture EnrollmentResponse parses");
+    let _: Activity = serde_json::from_value(fixture["unknown_kinds"]["activity"].clone())
+        .expect("fixture unknown Activity parses");
+    let _: SessionChange =
+        serde_json::from_value(fixture["unknown_kinds"]["session_change"].clone())
+            .expect("fixture unknown SessionChange parses");
+    let _: SessionCatalogChange =
+        serde_json::from_value(fixture["unknown_kinds"]["session_catalog_change"].clone())
+            .expect("fixture unknown SessionCatalogChange parses");
+    let _: SessionError = serde_json::from_value(fixture["unknown_kinds"]["session_error"].clone())
+        .expect("fixture unknown SessionError parses");
+    let _: RemoteHealth = serde_json::from_value(fixture["unknown_kinds"]["remote_health"].clone())
+        .expect("fixture unknown RemoteHealth parses");
+    let listing: SessionListing =
+        serde_json::from_value(fixture["unknown_kinds"]["session_listing"].clone())
+            .expect("fixture unknown SessionListing parses");
+    assert!(listing.0.is_empty());
+    let item: TranscriptItem =
+        serde_json::from_value(fixture["unknown_kinds"]["transcript_item"].clone())
+            .expect("fixture unknown TranscriptItem parses");
+    assert_eq!(item, TranscriptItem::Unknown);
+
+    // Verify committed pre-Phase 1 baseline JSON files deserialize and self-compare cleanly.
+    let size_base: SizeBaselineSnapshot = serde_json::from_str(
+        &std::fs::read_to_string(
+            repo_root.join("docs/validation/baselines/pre-phase-1-aarch64-apple-darwin.json"),
+        )
+        .expect("read size baseline"),
+    )
+    .expect("parse size baseline");
+    let size_self = compare_size_baselines(&size_base, &size_base).expect("size self-compare");
+    assert!(size_self.all_within_budget);
+    assert!(
+        size_self
+            .rows
+            .iter()
+            .all(|r| r.baseline_bytes.is_some() && r.delta_bytes == Some(0))
+    );
+
+    let load_base: RelayLoadBaselineSnapshot = serde_json::from_str(
+        &std::fs::read_to_string(
+            repo_root.join("docs/validation/baselines/pre-phase-1-relay-load-macos-arm64.json"),
+        )
+        .expect("read relay load baseline"),
+    )
+    .expect("parse relay load baseline");
+    let load_self =
+        compare_relay_load_baselines(&load_base, &load_base).expect("load self-compare");
+    assert!(load_self.all_within_budget);
+    assert_eq!(load_base.join_failures, 0);
+}
