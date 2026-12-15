@@ -1,5 +1,7 @@
 # Rediscover paired servers on the LAN
 
+_ADR-0121 decides how to race the advertised transports and keep a session open across a network change._
+
 A phone and a laptop meet again on a different Wi-Fi network. The laptop's saved addresses no longer work and the two have no relay. The laptop cannot send its new addresses over the pairing until the phone can reach it. Let the phone recognise a local announcement and try the laptop there. Discovery serves existing pairings only. Invites and their delivery stay as in ADR-0118.
 
 ## Who can recognise an announcement
