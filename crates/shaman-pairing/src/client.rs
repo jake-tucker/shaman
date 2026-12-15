@@ -501,8 +501,8 @@ impl PairingHttpClient {
         };
         let carrier = race(dialling, joining, self.dialer.direct_head_start).await;
         for (way, kind) in direct_failed.into_iter().chain(relayed_failed) {
+            asked.failures.record(&way, &kind);
             asked.failed.push(way);
-            asked.failures.record(&kind);
         }
         carrier
     }
@@ -589,8 +589,8 @@ impl PairingHttpClient {
             let mut failed = Vec::new();
             let mut failures = AttemptFailures::default();
             for (way, kind) in direct_failed.into_iter().chain(relayed_failed) {
+                failures.record(&way, &kind);
                 failed.push(way);
-                failures.record(&kind);
             }
             {
                 let mut slot = in_flight
@@ -1489,6 +1489,10 @@ pub enum WayAttempt<T> {
 pub struct AttemptFailures {
     /// At least one attempt saw a valid identity with a different full pin.
     pub wrong_pin: bool,
+    /// At least one `Way::Wsl` attempt saw a valid identity with a different
+    /// full pin (scoped to WSL so a stale non-WSL direct address never trips
+    /// WSL key-mismatch detection).
+    pub wrong_pin_on_wsl: bool,
     /// At least one attempt saw a well-formed identity with an unsupported
     /// format, strategy, or algorithm.
     pub unsupported_strategy: bool,
@@ -1515,10 +1519,15 @@ pub enum PrimaryUnreached {
 }
 
 impl AttemptFailures {
-    /// Records one failed connection attempt's classification.
-    pub fn record(&mut self, kind: &AttemptFailure) {
+    /// Records one failed connection attempt's classification for `way`.
+    pub fn record(&mut self, way: &Way, kind: &AttemptFailure) {
         match kind {
-            AttemptFailure::WrongPin { .. } => self.wrong_pin = true,
+            AttemptFailure::WrongPin { .. } => {
+                self.wrong_pin = true;
+                if matches!(way, Way::Wsl { .. }) {
+                    self.wrong_pin_on_wsl = true;
+                }
+            }
             AttemptFailure::UnsupportedStrategy(_) => self.unsupported_strategy = true,
             AttemptFailure::FailedProof => self.failed_proof = true,
             AttemptFailure::RelayRefused(refusal) => self.refused_also(Some(refusal.clone())),
@@ -1529,6 +1538,7 @@ impl AttemptFailures {
     /// Merges attempt-scoped failure facts from a coalesced dial into `self`.
     pub fn merge(&mut self, other: &Self) {
         self.wrong_pin |= other.wrong_pin;
+        self.wrong_pin_on_wsl |= other.wrong_pin_on_wsl;
         self.unsupported_strategy |= other.unsupported_strategy;
         self.failed_proof |= other.failed_proof;
         self.refused_also(other.refused.clone());
@@ -3157,6 +3167,7 @@ mod tests {
             all_wrong,
             Err(NoAnswer::Unreached(AttemptFailures {
                 wrong_pin: true,
+                wrong_pin_on_wsl: false,
                 unsupported_strategy: false,
                 failed_proof: false,
                 refused: None,

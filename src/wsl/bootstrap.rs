@@ -10,7 +10,7 @@ use std::{
 
 use serde::Deserialize;
 use shaman_managed_client::channel::Channel;
-use shaman_pairing::{PairingFailure, PairingProtocol, validate_remote_name};
+use shaman_pairing::{PairingProtocol, validate_remote_name};
 use shaman_release_manifest::Version;
 use tokio::sync::{oneshot, watch};
 
@@ -42,7 +42,7 @@ use crate::{
         host::{WslCommand, WslHost, WslHostStatus},
         parse::{WslDistroInfo, decode_wsl_output},
         records::WslDistroRecord,
-        supervisor::{WakeDemand, WslSupervisor, WslWakeState},
+        supervisor::{WakeDemand, WslSupervisor, WslWakeError, WslWakeState},
     },
     wsl_helpers::{
         DEFAULT_WINDOWS_REMOTE_NAME, WSL_ENABLE_SERVING_COMMAND, WSL_REDEEM_COMMAND,
@@ -722,7 +722,7 @@ impl WslService {
                     meta.broken_reason = Some(WslBrokenReason::Revoked {
                         detail: "the WSL2 server revoked this pairing".to_owned(),
                     });
-                } else if probe.wrong_pin {
+                } else if probe.wrong_pin_on_wsl {
                     meta.broken_reason = Some(WslBrokenReason::KeyMismatch {
                         detail: "the WSL2 server presented a different identity key".to_owned(),
                     });
@@ -1065,12 +1065,12 @@ impl WslService {
             .wake_distro(distro, WakeDemand::ExplicitUser)
             .await
         {
-            self.record_pairing_failure_meta(distro, &failure);
+            self.record_wake_failure_meta(distro, &failure);
             self.publish_snapshot();
             return Err(WslServiceError {
                 code: failure.code,
                 message: failure.message,
-                identity_problem: failure.identity_problem,
+                identity_problem: None,
             });
         }
         {
@@ -1111,12 +1111,12 @@ impl WslService {
             .wake_distro(distro, WakeDemand::ExplicitUser)
             .await
         {
-            self.record_pairing_failure_meta(distro, &failure);
+            self.record_wake_failure_meta(distro, &failure);
             self.publish_snapshot();
             return Err(WslServiceError {
                 code: failure.code,
                 message: failure.message,
-                identity_problem: failure.identity_problem,
+                identity_problem: None,
             });
         }
 
@@ -2300,15 +2300,19 @@ impl WslService {
         self.publish_snapshot();
     }
 
-    fn record_pairing_failure_meta(&self, distro: &str, failure: &PairingFailure) {
+    fn record_wake_failure_meta(&self, distro: &str, failure: &WslWakeError) {
         let mut state = self
             .inner
             .state
             .lock()
             .expect("WSL service state lock is not poisoned");
         let meta = state.meta.entry(distro.to_owned()).or_default();
-        if failure.code == SessionErrorCode::PairingAuthenticationFailed {
+        if failure.key_mismatch {
             meta.broken_reason = Some(WslBrokenReason::KeyMismatch {
+                detail: failure.message.clone(),
+            });
+        } else if failure.code == SessionErrorCode::PairingAuthenticationFailed {
+            meta.broken_reason = Some(WslBrokenReason::Revoked {
                 detail: failure.message.clone(),
             });
         } else if failure.code == SessionErrorCode::PairingServerBehind {

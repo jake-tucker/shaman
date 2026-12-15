@@ -3910,24 +3910,26 @@ async fn probe_remote(
         crate::wsl::WakeDemand::Passive
     };
     if let Err(error) = state.wsl.ensure_remote_ready(&name, demand).await {
+        if error.key_mismatch {
+            // A recreated WSL distro presenting a wrong pin fails wake fast
+            // with key-mismatch guidance, but never marks the paired Remote
+            // revoked; only an authenticated revocation reports `Revoked`.
+            return Json(RemoteHealth {
+                protocol_version: None,
+                status: RemoteStatus::Unavailable,
+                unreachable: None,
+                host: None,
+            })
+            .into_response();
+        }
         return match error.code {
-            SessionErrorCode::PairingAuthenticationFailed => {
-                // A recreated WSL distro presenting a wrong pin fails wake fast
-                // with key-mismatch guidance, but never marks the paired Remote
-                // revoked; only an authenticated revocation reports `Revoked`.
-                let status = if state.wsl.is_key_mismatch_remote(&name) {
-                    RemoteStatus::Unavailable
-                } else {
-                    RemoteStatus::Revoked
-                };
-                Json(RemoteHealth {
-                    protocol_version: None,
-                    status,
-                    unreachable: None,
-                    host: None,
-                })
-                .into_response()
-            }
+            SessionErrorCode::PairingAuthenticationFailed => Json(RemoteHealth {
+                protocol_version: None,
+                status: RemoteStatus::Revoked,
+                unreachable: None,
+                host: None,
+            })
+            .into_response(),
             SessionErrorCode::PairingConnectionFailed => Json(RemoteHealth {
                 protocol_version: None,
                 status: RemoteStatus::Unavailable,
@@ -3935,7 +3937,7 @@ async fn probe_remote(
                 host: None,
             })
             .into_response(),
-            _ => pairing_error_response(error),
+            _ => pairing_error_response(error.into_pairing_failure()),
         };
     }
     match state.serving.redeemer().probe_remote(&name).await {
@@ -3998,7 +4000,7 @@ async fn proxy_remote(
     }
     let demand = proxy_wake_demand(request.method(), uri.path());
     if let Err(error) = state.wsl.ensure_remote_ready(&name, demand).await {
-        return pairing_error_response(error);
+        return pairing_error_response(error.into_pairing_failure());
     }
     *request.uri_mut() = uri;
     match crate::serving::proxy_remote(state.serving.redeemer(), &name, request, None).await {

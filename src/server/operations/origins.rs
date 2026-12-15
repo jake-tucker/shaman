@@ -131,14 +131,22 @@ impl RemoteReach {
         match tokio::time::timeout(self.timeout, wsl.ensure_remote_ready(name, demand)).await {
             Err(_) => Err(silent(Silence::TimedOut(self.timeout))),
             Ok(Ok(())) => Ok(()),
-            Ok(Err(failure)) => Err(match failure.code {
-                SessionErrorCode::RemoteNotFound => OriginRefusal::UnknownRemote(name.to_owned()),
-                SessionErrorCode::PairingAuthenticationFailed => silent(Silence::Revoked),
-                SessionErrorCode::PairingServerBehind => silent(Silence::Behind),
-                _ if failure.unreachable.is_some() => {
-                    silent(Silence::UnreachableReason(failure.message))
+            Ok(Err(failure)) => Err(if failure.key_mismatch {
+                silent(Silence::UnreachableReason(
+                    failure.message.trim_end_matches('.').to_owned(),
+                ))
+            } else {
+                match failure.code {
+                    SessionErrorCode::RemoteNotFound => {
+                        OriginRefusal::UnknownRemote(name.to_owned())
+                    }
+                    SessionErrorCode::PairingAuthenticationFailed => silent(Silence::Revoked),
+                    SessionErrorCode::PairingServerBehind => silent(Silence::Behind),
+                    _ if failure.unreachable.is_some() => silent(Silence::UnreachableReason(
+                        failure.message.trim_end_matches('.').to_owned(),
+                    )),
+                    _ => silent(Silence::Unreachable),
                 }
-                _ => silent(Silence::Unreachable),
             }),
         }
     }
@@ -1764,5 +1772,130 @@ mod tests {
             Err(std::io::Error::other("the Remote stopped answering")),
         ]));
         assert_eq!(read_within(broken, 64).await, Err(Unread::Broken));
+    }
+
+    #[tokio::test]
+    async fn wsl_key_mismatch_never_surfaces_as_revoked_in_ensure_wsl_ready() {
+        use std::sync::Arc;
+        use uuid::Uuid;
+
+        use crate::{
+            pairing::{Identity, IdentityMaterial, PairingProtocol, RedeemerTimings, VmId},
+            wsl::{
+                WslDistroInfo, WslDistroRecord, WslDistroRunState, WslSupervisorTimings,
+                WslWakeState,
+                supervisor::testing::{FakeServingBridge, FakeWslHost},
+            },
+        };
+
+        struct DummyIdentity(IdentityMaterial);
+
+        impl Identity for DummyIdentity {
+            fn material(
+                &self,
+            ) -> futures_util::future::BoxFuture<
+                'static,
+                std::result::Result<IdentityMaterial, PairingFailure>,
+            > {
+                let material = self.0.clone();
+                Box::pin(async move { Ok(material) })
+            }
+
+            fn fingerprint(&self) -> anyhow::Result<Option<String>> {
+                Ok(Some(self.0.fingerprint().to_string()))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let vm_id = VmId(Uuid::new_v4());
+        let host = FakeWslHost::ready(
+            vm_id,
+            vec![WslDistroInfo {
+                name: "Ubuntu-24.04".to_owned(),
+                state: WslDistroRunState::Stopped,
+                version: 2,
+                is_default: true,
+            }],
+        );
+        let bridge = FakeServingBridge::new();
+        let supervisor = WslSupervisor::new(
+            "release",
+            dir.path(),
+            Arc::new(host),
+            Arc::new(bridge.clone()),
+            WslSupervisorTimings {
+                watcher_poll_interval: Duration::from_millis(15),
+                wake_timeout: Duration::from_millis(500),
+                wake_poll_interval: Duration::from_millis(5),
+                probe_timeout: Duration::from_millis(100),
+            },
+        )
+        .unwrap();
+        supervisor
+            .register_distro(
+                WslDistroRecord {
+                    distro: "Ubuntu-24.04".to_owned(),
+                    remote_name: "Ubuntu-24.04".to_owned(),
+                    vsock_port: 0x5348_0001,
+                    linux_executable: "/home/user/.local/bin/shaman".to_owned(),
+                },
+                WslWakeState::Dormant,
+            )
+            .unwrap();
+
+        let redeemer = Redeemer::new(
+            dir.path(),
+            PairingProtocol::CURRENT,
+            Arc::new(DummyIdentity(IdentityMaterial::fresh())),
+            RedeemerTimings::default(),
+        )
+        .unwrap();
+        let reach = RemoteReach::new(
+            redeemer,
+            Duration::from_secs(2),
+            64 * 1024,
+            Duration::from_secs(2),
+        )
+        .with_wsl_supervisor(supervisor);
+
+        // Wrong pin on WSL produces non-revoked silence carrying ADR-0104 guidance.
+        bridge.set_remote_status("Ubuntu-24.04", RemoteStatus::Unavailable);
+        bridge.set_remote_wrong_pin("Ubuntu-24.04", true);
+        let refusal = reach
+            .ensure_wsl_ready("Ubuntu-24.04", WakeDemand::ExplicitUser)
+            .await
+            .expect_err("key mismatch should refuse wake");
+        match refusal {
+            OriginRefusal::Silent(silent) => {
+                assert!(
+                    !silent.is_revoked(),
+                    "WSL key mismatch must never report Silence::Revoked"
+                );
+                assert!(!silent.may_have_acted());
+                let text = silent.to_string();
+                assert!(
+                    text.contains("different identity key") && text.contains("Remove the remote"),
+                    "unexpected silence text: {text}"
+                );
+            }
+            other => panic!("expected OriginRefusal::Silent, got {other:?}"),
+        }
+
+        // Genuine authenticated revocation from the pinned server still maps to Silence::Revoked.
+        bridge.set_remote_wrong_pin("Ubuntu-24.04", false);
+        bridge.set_remote_status("Ubuntu-24.04", RemoteStatus::Revoked);
+        let refusal = reach
+            .ensure_wsl_ready("Ubuntu-24.04", WakeDemand::ExplicitUser)
+            .await
+            .expect_err("revoked distro should refuse wake");
+        match refusal {
+            OriginRefusal::Silent(silent) => {
+                assert!(
+                    silent.is_revoked(),
+                    "genuine authenticated revocation must still report Silence::Revoked"
+                );
+            }
+            other => panic!("expected OriginRefusal::Silent(Revoked), got {other:?}"),
+        }
     }
 }

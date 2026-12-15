@@ -11,8 +11,8 @@
 //! - Non-destructive Windows Server stop/restart and Remote removal (preserving
 //!   WSL2 Server, Sessions/DB, identity key, listener state, and reverse Pairing)
 //! - Recreated-distro key-mismatch refusal (`KeyMismatch` / fast-fail
-//!   `PairingAuthenticationFailed` at the WSL wake boundary while keeping the
-//!   paired Remote `Unavailable`, never `Revoked` and never auto-trusting)
+//!   non-revoked `PairingConnectionFailed` with ADR-0104 guidance while keeping
+//!   the paired Remote `Unavailable`, never `Revoked` and never auto-trusting)
 
 use std::{
     path::{Path, PathBuf},
@@ -1058,22 +1058,37 @@ async fn recreated_distro_key_mismatch_refuses_without_auto_trust() {
         "WSL supervisor must record KeyMismatch guidance immediately"
     );
 
-    // Direct WSL wake boundary fails fast with PairingAuthenticationFailed and
-    // ADR-0104 guidance, and proxied requests also fail without auto-trusting K2.
+    // Direct WSL wake boundary fails fast with key_mismatch + ADR-0104 guidance
+    // (non-revoked `PairingConnectionFailed`), and proxied requests also return
+    // `PairingConnectionFailed` with the guidance rather than `PairingAuthenticationFailed`.
     let wake_err = win_server
         .wsl_supervisor()
         .ensure_remote_ready(DISTRO_NAME, shaman::wsl::WakeDemand::ExplicitUser)
         .await
         .expect_err("wake against recreated distro fails with key mismatch");
-    assert_eq!(wake_err.code, SessionErrorCode::PairingAuthenticationFailed);
+    assert!(wake_err.key_mismatch);
+    assert_eq!(wake_err.code, SessionErrorCode::PairingConnectionFailed);
     assert!(wake_err.message.contains("different identity key"));
 
     let proxy_err = win_client
         .outlook(Outlook::Remote(DISTRO_NAME.to_owned()))
         .list_workspaces()
         .await
-        .unwrap_err();
-    let _ = proxy_err;
+        .expect_err("proxied request against recreated distro must fail without auto-trusting K2");
+    let session_err = proxy_err
+        .downcast_ref::<shaman::protocol::SessionError>()
+        .unwrap_or_else(|| panic!("expected SessionError from proxy_remote, got {proxy_err:#}"));
+    assert_eq!(
+        session_err.code,
+        SessionErrorCode::PairingConnectionFailed,
+        "key mismatch on proxy_remote must not surface as PairingAuthenticationFailed/Revoked"
+    );
+    assert!(
+        session_err.message.contains("different identity key")
+            && session_err.message.contains("Remove the remote"),
+        "proxy_remote must preserve ADR-0104 key-mismatch guidance, got: {}",
+        session_err.message
+    );
 
     // Pairing and channel-local distro record remain intact (never auto-deleted).
     assert_eq!(win_client.list_remotes().await.unwrap().len(), 1);

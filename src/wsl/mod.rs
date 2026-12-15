@@ -27,5 +27,5 @@ pub use parse::{
 };
 pub use records::{WSL_DISTROS_FILE, WslDistroRecord, WslDistroStore};
 pub use supervisor::{
-    WakeDemand, WslServingBridge, WslSupervisor, WslSupervisorTimings, WslWakeState,
+    WakeDemand, WslServingBridge, WslSupervisor, WslSupervisorTimings, WslWakeError, WslWakeState,
 };

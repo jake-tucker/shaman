@@ -199,18 +199,24 @@ impl WslServingBridge for crate::serving::ServingController {
 /// Cloneable error summary broadcast to all callers coalesced onto one
 /// in-flight wake attempt.
 #[derive(Clone, Debug)]
-struct WakeError {
-    code: SessionErrorCode,
-    message: String,
-    unreachable: Option<UnreachableReason>,
+pub struct WslWakeError {
+    pub code: SessionErrorCode,
+    pub message: String,
+    pub unreachable: Option<UnreachableReason>,
+    /// True when the WSL2 distro answered over the WSL transport with a
+    /// different identity key than its paired pin (e.g. recreated distro).
+    /// Callers keep the pairing `Unavailable` (never `Revoked`) and surface
+    /// ADR-0104 guidance.
+    pub key_mismatch: bool,
 }
 
-impl WakeError {
+impl WslWakeError {
     fn unreachable(reason: UnreachableReason, message: impl Into<String>) -> Self {
         Self {
             code: SessionErrorCode::PairingConnectionFailed,
             message: message.into(),
             unreachable: Some(reason),
+            key_mismatch: false,
         }
     }
 
@@ -219,6 +225,16 @@ impl WakeError {
             code: SessionErrorCode::PairingConnectionFailed,
             message: message.into(),
             unreachable: None,
+            key_mismatch: false,
+        }
+    }
+
+    fn key_mismatch(message: impl Into<String>) -> Self {
+        Self {
+            code: SessionErrorCode::PairingConnectionFailed,
+            message: message.into(),
+            unreachable: None,
+            key_mismatch: true,
         }
     }
 
@@ -227,17 +243,28 @@ impl WakeError {
             code: SessionErrorCode::PairingAuthenticationFailed,
             message: message.into(),
             unreachable: None,
+            key_mismatch: false,
         }
     }
 
-    fn into_pairing_failure(self) -> PairingFailure {
+    /// Converts this wake error into a [`PairingFailure`] for HTTP proxy
+    /// responses. A key mismatch always maps to `PairingConnectionFailed` so
+    /// Clients preserve the pairing and display ADR-0104 guidance instead of
+    /// marking the Remote revoked.
+    pub fn into_pairing_failure(self) -> PairingFailure {
         let mut failure = PairingFailure::new(self.code, self.message);
         failure.unreachable = self.unreachable;
         failure
     }
 }
 
-type WakeOutcome = std::result::Result<(), WakeError>;
+enum WakeFailureReason {
+    None,
+    BinaryMissing(String),
+    KeyMismatch(String),
+}
+
+type WakeOutcome = std::result::Result<(), WslWakeError>;
 
 struct DistroEntry {
     state: WslWakeState,
@@ -378,15 +405,6 @@ impl WslSupervisor {
             .and_then(|entry| entry.key_mismatch.clone())
     }
 
-    /// Whether the last wake attempt for paired Remote `remote_name` failed due
-    /// to a WSL distro identity key mismatch (rather than revocation).
-    pub fn is_key_mismatch_remote(&self, remote_name: &str) -> bool {
-        self.inner
-            .records
-            .by_remote(remote_name)
-            .is_some_and(|record| self.key_mismatch(&record.distro).is_some())
-    }
-
     /// Registers or updates a configured WSL2 distro record in channel-local
     /// storage and initializes its wake-gate state if not already tracked.
     pub fn register_distro(
@@ -520,7 +538,7 @@ impl WslSupervisor {
         &self,
         remote_name: &str,
         demand: WakeDemand,
-    ) -> std::result::Result<(), PairingFailure> {
+    ) -> std::result::Result<(), WslWakeError> {
         let Some(record) = self.inner.records.by_remote(remote_name) else {
             return Ok(());
         };
@@ -533,12 +551,14 @@ impl WslSupervisor {
         &self,
         distro: &str,
         demand: WakeDemand,
-    ) -> std::result::Result<(), PairingFailure> {
+    ) -> std::result::Result<(), WslWakeError> {
         let Some(record) = self.inner.records.by_distro(distro) else {
-            return Err(PairingFailure::new(
-                SessionErrorCode::RemoteNotFound,
-                format!("WSL2 distro `{distro}` is not configured"),
-            ));
+            return Err(WslWakeError {
+                code: SessionErrorCode::RemoteNotFound,
+                message: format!("WSL2 distro `{distro}` is not configured"),
+                unreachable: None,
+                key_mismatch: false,
+            });
         };
         self.ensure_record_ready(record, demand).await
     }
@@ -642,7 +662,7 @@ impl WslSupervisor {
         &self,
         record: WslDistroRecord,
         demand: WakeDemand,
-    ) -> std::result::Result<(), PairingFailure> {
+    ) -> std::result::Result<(), WslWakeError> {
         enum Action {
             Ready,
             Wait(watch::Receiver<Option<WakeOutcome>>),
@@ -652,7 +672,7 @@ impl WslSupervisor {
                 tx: watch::Sender<Option<WakeOutcome>>,
                 rx: watch::Receiver<Option<WakeOutcome>>,
             },
-            Suppress(WakeError),
+            Suppress(WslWakeError),
         }
 
         let action = {
@@ -692,7 +712,7 @@ impl WslSupervisor {
                     }
                 }
                 WslWakeState::ExternallyStopped => match demand {
-                    WakeDemand::Passive => Action::Suppress(WakeError::unreachable(
+                    WakeDemand::Passive => Action::Suppress(WslWakeError::unreachable(
                         UnreachableReason::WslDistroStopped {
                             distro: record.distro.clone(),
                         },
@@ -711,7 +731,7 @@ impl WslSupervisor {
                 },
                 WslWakeState::ManuallyStopped => match demand {
                     WakeDemand::Passive | WakeDemand::Targeted => {
-                        Action::Suppress(WakeError::unreachable(
+                        Action::Suppress(WslWakeError::unreachable(
                             UnreachableReason::WslServerStopped {
                                 distro: record.distro.clone(),
                             },
@@ -734,7 +754,7 @@ impl WslSupervisor {
                 },
                 WslWakeState::Missing => match demand {
                     WakeDemand::Passive | WakeDemand::Targeted => {
-                        Action::Suppress(WakeError::unreachable(
+                        Action::Suppress(WslWakeError::unreachable(
                             UnreachableReason::WslDistroMissing {
                                 distro: record.distro.clone(),
                             },
@@ -757,7 +777,7 @@ impl WslSupervisor {
 
         match action {
             Action::Ready => Ok(()),
-            Action::Suppress(error) => Err(error.into_pairing_failure()),
+            Action::Suppress(error) => Err(error),
             Action::Wait(mut rx) => wait_for_in_flight(&mut rx).await,
             Action::Start {
                 generation,
@@ -790,8 +810,13 @@ impl WslSupervisor {
         match self.inner.host.host_status().await {
             WslHostStatus::Ready { .. } => {}
             WslHostStatus::NotInstalled { detail } | WslHostStatus::LegacyInbox { detail } => {
-                self.finish_wake_failure(&record.distro, generation, previous_state, None);
-                return Err(WakeError::unreachable(
+                self.finish_wake_failure(
+                    &record.distro,
+                    generation,
+                    previous_state,
+                    WakeFailureReason::None,
+                );
+                return Err(WslWakeError::unreachable(
                     UnreachableReason::WslUnavailable {
                         detail: detail.clone(),
                     },
@@ -800,8 +825,13 @@ impl WslSupervisor {
             }
             WslHostStatus::Unsupported => {
                 let detail = "WSL2 is only supported on Windows".to_owned();
-                self.finish_wake_failure(&record.distro, generation, previous_state, None);
-                return Err(WakeError::unreachable(
+                self.finish_wake_failure(
+                    &record.distro,
+                    generation,
+                    previous_state,
+                    WakeFailureReason::None,
+                );
+                return Err(WslWakeError::unreachable(
                     UnreachableReason::WslUnavailable {
                         detail: detail.clone(),
                     },
@@ -814,8 +844,13 @@ impl WslSupervisor {
         let distros = match self.inner.host.list_distros().await {
             Ok(distros) => distros,
             Err(WslHostError::Unavailable(detail)) => {
-                self.finish_wake_failure(&record.distro, generation, previous_state, None);
-                return Err(WakeError::unreachable(
+                self.finish_wake_failure(
+                    &record.distro,
+                    generation,
+                    previous_state,
+                    WakeFailureReason::None,
+                );
+                return Err(WslWakeError::unreachable(
                     UnreachableReason::WslUnavailable {
                         detail: detail.clone(),
                     },
@@ -824,8 +859,13 @@ impl WslSupervisor {
             }
             Err(error) => {
                 let detail = error.to_string();
-                self.finish_wake_failure(&record.distro, generation, previous_state, None);
-                return Err(WakeError::unreachable(
+                self.finish_wake_failure(
+                    &record.distro,
+                    generation,
+                    previous_state,
+                    WakeFailureReason::None,
+                );
+                return Err(WslWakeError::unreachable(
                     UnreachableReason::WslUnavailable {
                         detail: detail.clone(),
                     },
@@ -835,8 +875,13 @@ impl WslSupervisor {
         };
 
         let Some(info) = distros.iter().find(|info| info.name == record.distro) else {
-            self.finish_wake_failure(&record.distro, generation, WslWakeState::Missing, None);
-            return Err(WakeError::unreachable(
+            self.finish_wake_failure(
+                &record.distro,
+                generation,
+                WslWakeState::Missing,
+                WakeFailureReason::None,
+            );
+            return Err(WslWakeError::unreachable(
                 UnreachableReason::WslDistroMissing {
                     distro: record.distro.clone(),
                 },
@@ -849,8 +894,13 @@ impl WslSupervisor {
                 "WSL distro `{}` is version {}; run `wsl --set-version {} 2`",
                 record.distro, info.version, record.distro
             );
-            self.finish_wake_failure(&record.distro, generation, previous_state, None);
-            return Err(WakeError::unreachable(
+            self.finish_wake_failure(
+                &record.distro,
+                generation,
+                previous_state,
+                WakeFailureReason::None,
+            );
+            return Err(WslWakeError::unreachable(
                 UnreachableReason::WslUnavailable {
                     detail: detail.clone(),
                 },
@@ -859,7 +909,7 @@ impl WslSupervisor {
         }
 
         if !self.is_current_generation(&record.distro, generation) {
-            return Err(WakeError::connection_failed(format!(
+            return Err(WslWakeError::connection_failed(format!(
                 "WSL2 wake for `{}` was superseded",
                 record.distro
             )));
@@ -878,8 +928,13 @@ impl WslSupervisor {
         {
             Ok(spawned) => spawned,
             Err(WslHostError::DistroNotFound(_)) => {
-                self.finish_wake_failure(&record.distro, generation, WslWakeState::Missing, None);
-                return Err(WakeError::unreachable(
+                self.finish_wake_failure(
+                    &record.distro,
+                    generation,
+                    WslWakeState::Missing,
+                    WakeFailureReason::None,
+                );
+                return Err(WslWakeError::unreachable(
                     UnreachableReason::WslDistroMissing {
                         distro: record.distro.clone(),
                     },
@@ -887,8 +942,13 @@ impl WslSupervisor {
                 ));
             }
             Err(WslHostError::Unavailable(detail)) => {
-                self.finish_wake_failure(&record.distro, generation, previous_state, None);
-                return Err(WakeError::unreachable(
+                self.finish_wake_failure(
+                    &record.distro,
+                    generation,
+                    previous_state,
+                    WakeFailureReason::None,
+                );
+                return Err(WslWakeError::unreachable(
                     UnreachableReason::WslUnavailable {
                         detail: detail.clone(),
                     },
@@ -907,18 +967,18 @@ impl WslSupervisor {
                     &record.distro,
                     generation,
                     WslWakeState::ExternallyStopped,
-                    Some(message.clone()),
+                    WakeFailureReason::BinaryMissing(message.clone()),
                 );
-                return Err(WakeError::connection_failed(message));
+                return Err(WslWakeError::connection_failed(message));
             }
             Err(WslHostError::CommandFailed(detail)) => {
                 self.finish_wake_failure(
                     &record.distro,
                     generation,
                     WslWakeState::ExternallyStopped,
-                    None,
+                    WakeFailureReason::None,
                 );
-                return Err(WakeError::connection_failed(detail));
+                return Err(WslWakeError::connection_failed(detail));
             }
         };
 
@@ -929,7 +989,7 @@ impl WslSupervisor {
         if !self.install_anchor(&record.distro, generation, handle) {
             // `install_anchor` returned false -> generation was superseded;
             // we must drop/kill the newly spawned anchor. (Handled inside install_anchor.)
-            return Err(WakeError::connection_failed(format!(
+            return Err(WslWakeError::connection_failed(format!(
                 "WSL2 wake for `{}` was superseded",
                 record.distro
             )));
@@ -974,10 +1034,10 @@ impl WslSupervisor {
                     &record.distro,
                     generation,
                     WslWakeState::ExternallyStopped,
-                    None,
+                    WakeFailureReason::None,
                 )
                 .await;
-                return Err(WakeError::unreachable(
+                return Err(WslWakeError::unreachable(
                     UnreachableReason::WslUnavailable {
                         detail: error.to_string(),
                     },
@@ -990,7 +1050,7 @@ impl WslSupervisor {
         //    against anchor exit and `wake_timeout`.
         loop {
             if !self.is_current_generation(&record.distro, generation) {
-                return Err(WakeError::connection_failed(format!(
+                return Err(WslWakeError::connection_failed(format!(
                     "WSL2 wake for `{}` was superseded",
                     record.distro
                 )));
@@ -1001,11 +1061,11 @@ impl WslSupervisor {
                     &record.distro,
                     generation,
                     WslWakeState::ExternallyStopped,
-                    None,
+                    WakeFailureReason::None,
                 )
                 .await;
                 self.clear_vm_id_if_no_active_anchor().await;
-                return Err(WakeError::unreachable(
+                return Err(WslWakeError::unreachable(
                     UnreachableReason::WslDistroStopped {
                         distro: record.distro.clone(),
                     },
@@ -1028,7 +1088,7 @@ impl WslSupervisor {
             };
 
             match probe_result {
-                Ok(Ok(probe)) if probe.wrong_pin => {
+                Ok(Ok(probe)) if probe.wrong_pin_on_wsl => {
                     // The WSL2 distro presented a different identity key than
                     // the paired pin (e.g. recreated distro). Fail fast with
                     // ADR-0104 guidance without auto-trusting the rotated key
@@ -1037,15 +1097,14 @@ impl WslSupervisor {
                         "WSL2 distro `{}` presented a different identity key than the paired fingerprint. Remove the remote and set up `{}` again.",
                         record.distro, record.distro
                     );
-                    self.kill_anchor_and_fail_with_reasons(
+                    self.kill_anchor_and_fail(
                         &record.distro,
                         generation,
                         WslWakeState::ExternallyStopped,
-                        None,
-                        Some(detail.clone()),
+                        WakeFailureReason::KeyMismatch(detail.clone()),
                     )
                     .await;
-                    return Err(WakeError::auth_failed(detail));
+                    return Err(WslWakeError::key_mismatch(detail));
                 }
                 Ok(Ok(probe)) => match probe.health.status {
                     RemoteStatus::Available | RemoteStatus::Behind | RemoteStatus::Ahead => {
@@ -1059,11 +1118,11 @@ impl WslSupervisor {
                             &record.distro,
                             generation,
                             WslWakeState::ExternallyStopped,
-                            None,
+                            WakeFailureReason::None,
                         )
                         .await;
-                        return Err(WakeError::auth_failed(format!(
-                            "WSL2 distro `{}` revoked this pairing. Remove the remote and set up `{}` again.",
+                        return Err(WslWakeError::auth_failed(format!(
+                            "WSL2 distro `{}` removed this pairing. Remove the remote and set up `{}` again.",
                             record.distro, record.distro
                         )));
                     }
@@ -1076,23 +1135,24 @@ impl WslSupervisor {
                         &record.distro,
                         generation,
                         WslWakeState::ExternallyStopped,
-                        None,
+                        WakeFailureReason::None,
                     )
                     .await;
-                    return Err(WakeError::auth_failed(error.message));
+                    return Err(WslWakeError::auth_failed(error.message));
                 }
                 Ok(Err(error)) if error.code == SessionErrorCode::RemoteNotFound => {
                     self.kill_anchor_and_fail(
                         &record.distro,
                         generation,
                         WslWakeState::ExternallyStopped,
-                        None,
+                        WakeFailureReason::None,
                     )
                     .await;
-                    return Err(WakeError {
+                    return Err(WslWakeError {
                         code: error.code,
                         message: error.message,
                         unreachable: None,
+                        key_mismatch: false,
                     });
                 }
                 Ok(Err(_)) | Err(_) => {
@@ -1129,9 +1189,9 @@ impl WslSupervisor {
                     &record.distro,
                     generation,
                     WslWakeState::ManuallyStopped,
-                    None,
+                    WakeFailureReason::None,
                 );
-                Err(WakeError::unreachable(
+                Err(WslWakeError::unreachable(
                     UnreachableReason::WslServerStopped {
                         distro: record.distro.clone(),
                     },
@@ -1146,9 +1206,9 @@ impl WslSupervisor {
                     &record.distro,
                     generation,
                     WslWakeState::ExternallyStopped,
-                    None,
+                    WakeFailureReason::None,
                 );
-                Err(WakeError::connection_failed(format!(
+                Err(WslWakeError::connection_failed(format!(
                     "WSL2 anchor for `{}` was stopped",
                     record.distro
                 )))
@@ -1168,10 +1228,10 @@ impl WslSupervisor {
                         &record.distro,
                         generation,
                         WslWakeState::Missing,
-                        None,
+                        WakeFailureReason::None,
                     );
                     self.clear_vm_id_if_no_active_anchor().await;
-                    return Err(WakeError::unreachable(
+                    return Err(WslWakeError::unreachable(
                         UnreachableReason::WslDistroMissing {
                             distro: record.distro.clone(),
                         },
@@ -1210,9 +1270,9 @@ impl WslSupervisor {
                             &record.distro,
                             generation,
                             WslWakeState::ExternallyStopped,
-                            Some(message.clone()),
+                            WakeFailureReason::BinaryMissing(message.clone()),
                         );
-                        return Err(WakeError::connection_failed(message));
+                        return Err(WslWakeError::connection_failed(message));
                     }
                 }
 
@@ -1220,7 +1280,7 @@ impl WslSupervisor {
                     &record.distro,
                     generation,
                     WslWakeState::ExternallyStopped,
-                    None,
+                    WakeFailureReason::None,
                 );
                 self.clear_vm_id_if_no_active_anchor().await;
                 let suffix = detail
@@ -1228,7 +1288,7 @@ impl WslSupervisor {
                     .filter(|text| !text.is_empty())
                     .map(|text| format!(" ({text})"))
                     .unwrap_or_default();
-                Err(WakeError::unreachable(
+                Err(WslWakeError::unreachable(
                     UnreachableReason::WslDistroStopped {
                         distro: record.distro.clone(),
                     },
@@ -1297,8 +1357,13 @@ impl WslSupervisor {
         distro: &str,
         generation: u64,
         next_state: WslWakeState,
-        binary_missing: Option<String>,
+        reason: WakeFailureReason,
     ) {
+        let (binary_missing, key_mismatch) = match reason {
+            WakeFailureReason::None => (None, None),
+            WakeFailureReason::BinaryMissing(detail) => (Some(detail), None),
+            WakeFailureReason::KeyMismatch(detail) => (None, Some(detail)),
+        };
         let mut entries = self
             .inner
             .entries
@@ -1311,7 +1376,7 @@ impl WslSupervisor {
             entry.in_flight = None;
             entry.anchor = None;
             entry.binary_missing = binary_missing;
-            entry.key_mismatch = None;
+            entry.key_mismatch = key_mismatch;
         }
         drop(entries);
         self.notify_watcher();
@@ -1322,26 +1387,13 @@ impl WslSupervisor {
         distro: &str,
         generation: u64,
         next_state: WslWakeState,
-        binary_missing: Option<String>,
+        reason: WakeFailureReason,
     ) {
-        self.kill_anchor_and_fail_with_reasons(
-            distro,
-            generation,
-            next_state,
-            binary_missing,
-            None,
-        )
-        .await;
-    }
-
-    async fn kill_anchor_and_fail_with_reasons(
-        &self,
-        distro: &str,
-        generation: u64,
-        next_state: WslWakeState,
-        binary_missing: Option<String>,
-        key_mismatch: Option<String>,
-    ) {
+        let (binary_missing, key_mismatch) = match reason {
+            WakeFailureReason::None => (None, None),
+            WakeFailureReason::BinaryMissing(detail) => (Some(detail), None),
+            WakeFailureReason::KeyMismatch(detail) => (None, Some(detail)),
+        };
         let anchor = {
             let mut entries = self
                 .inner
@@ -1566,7 +1618,7 @@ impl WslSupervisor {
                     self.spawn_anchor_exit_monitor(record.distro.clone(), generation, exited);
                     Ok(())
                 } else {
-                    Err(WakeError::connection_failed(format!(
+                    Err(WslWakeError::connection_failed(format!(
                         "WSL2 re-attach for `{}` was superseded",
                         record.distro
                     )))
@@ -1576,9 +1628,14 @@ impl WslSupervisor {
                 // Restore `previous_state` so a failed re-attach never
                 // downgrades `ManuallyStopped` to `ExternallyStopped` (which
                 // would allow `Targeted` calls to override `Manual stop`).
-                self.finish_wake_failure(&record.distro, generation, previous_state, None);
+                self.finish_wake_failure(
+                    &record.distro,
+                    generation,
+                    previous_state,
+                    WakeFailureReason::None,
+                );
                 let reason = match previous_state {
-                    WslWakeState::ManuallyStopped => WakeError::unreachable(
+                    WslWakeState::ManuallyStopped => WslWakeError::unreachable(
                         UnreachableReason::WslServerStopped {
                             distro: record.distro.clone(),
                         },
@@ -1587,7 +1644,7 @@ impl WslSupervisor {
                             record.distro
                         ),
                     ),
-                    _ => WakeError::unreachable(
+                    _ => WslWakeError::unreachable(
                         UnreachableReason::WslDistroStopped {
                             distro: record.distro.clone(),
                         },
@@ -1603,14 +1660,13 @@ impl WslSupervisor {
 
 async fn wait_for_in_flight(
     rx: &mut watch::Receiver<Option<WakeOutcome>>,
-) -> std::result::Result<(), PairingFailure> {
+) -> std::result::Result<(), WslWakeError> {
     match rx.wait_for(Option::is_some).await {
         Ok(guard) => match guard.as_ref().expect("wait_for ensured Some") {
             Ok(()) => Ok(()),
-            Err(error) => Err(error.clone().into_pairing_failure()),
+            Err(error) => Err(error.clone()),
         },
-        Err(_) => Err(PairingFailure::new(
-            SessionErrorCode::PairingConnectionFailed,
+        Err(_) => Err(WslWakeError::connection_failed(
             "WSL2 wake attempt ended unexpectedly",
         )),
     }
@@ -2135,8 +2191,7 @@ pub mod testing {
                     unreachable: None,
                     host: None,
                 },
-                wrong_pin,
-                unsupported_strategy: false,
+                wrong_pin_on_wsl: wrong_pin,
             })
         }
     }
@@ -2180,7 +2235,7 @@ mod tests {
         }
     }
 
-    fn expect_ok(result: std::result::Result<(), PairingFailure>, context: &str) {
+    fn expect_ok(result: std::result::Result<(), WslWakeError>, context: &str) {
         if let Err(err) = result {
             panic!("{context}: {:?}: {}", err.code, err.message);
         }
@@ -2636,8 +2691,9 @@ mod tests {
         assert!(supervisor.records().by_distro("Ubuntu-24.04").is_some());
 
         // Now simulate a recreated distro where shaman IS installed but with a
-        // rotated identity key: the probe returns Unavailable + wrong_pin (not
-        // Revoked), and the wake supervisor fails fast with KeyMismatch guidance.
+        // rotated identity key: the probe returns Unavailable + wrong_pin_on_wsl
+        // (not Revoked), and the wake supervisor fails fast with KeyMismatch
+        // guidance while keeping the error code non-revoked (`PairingConnectionFailed`).
         host.set_binary_missing("Ubuntu-24.04", "/home/user/.local/bin/shaman", false);
         bridge.set_remote_status("Ubuntu-24.04", RemoteStatus::Unavailable);
         bridge.set_remote_wrong_pin("Ubuntu-24.04", true);
@@ -2645,10 +2701,24 @@ mod tests {
             .ensure_remote_ready("Ubuntu-24.04", WakeDemand::ExplicitUser)
             .await
             .unwrap_err();
-        assert_eq!(err.code, SessionErrorCode::PairingAuthenticationFailed);
+        assert!(err.key_mismatch);
+        assert_eq!(err.code, SessionErrorCode::PairingConnectionFailed);
         assert!(err.message.contains("different identity key"));
         assert!(supervisor.key_mismatch("Ubuntu-24.04").is_some());
         assert!(supervisor.records().by_distro("Ubuntu-24.04").is_some());
+        assert_eq!(host.active_anchor_count(), 0);
+
+        // Genuine authenticated revocation (pinned server answers Revoked) still
+        // surfaces PairingAuthenticationFailed without key_mismatch.
+        bridge.set_remote_wrong_pin("Ubuntu-24.04", false);
+        bridge.set_remote_status("Ubuntu-24.04", RemoteStatus::Revoked);
+        let err = supervisor
+            .ensure_remote_ready("Ubuntu-24.04", WakeDemand::ExplicitUser)
+            .await
+            .unwrap_err();
+        assert!(!err.key_mismatch);
+        assert_eq!(err.code, SessionErrorCode::PairingAuthenticationFailed);
+        assert!(supervisor.key_mismatch("Ubuntu-24.04").is_none());
         assert_eq!(host.active_anchor_count(), 0);
     }
 

@@ -241,29 +241,25 @@ pub trait RedeemerHooks: Send + Sync {
 }
 
 /// Attempt-scoped outcome of probing a paired Remote: the wire [`RemoteHealth`]
-/// together with attempt-local identity failure facts so internal callers
-/// (such as WSL wake supervision) can distinguish a wrong server pin from a
-/// booting or offline server without marking the Pairing revoked.
+/// together with whether a `Way::Wsl` attempt observed a wrong server pin so
+/// WSL wake supervision can fail fast on a recreated distro without marking the
+/// Pairing revoked and without tripping on stale non-WSL direct addresses.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RemoteProbe {
     pub health: RemoteHealth,
-    /// Whether an attempt during this probe observed a valid identity whose
-    /// full 32-byte pin differed from the paired Server's pinned key (and no
-    /// eligible way succeeded).
-    pub wrong_pin: bool,
-    /// Whether an attempt during this probe observed an unrecognized newer
-    /// identity format, strategy, or algorithm (and no eligible way succeeded).
-    pub unsupported_strategy: bool,
+    /// Whether a `Way::Wsl` attempt during this probe observed a valid identity
+    /// whose full 32-byte pin differed from the paired Server's pinned key (and
+    /// no eligible way succeeded).
+    pub wrong_pin_on_wsl: bool,
 }
 
 impl RemoteProbe {
-    /// A probe that reached the pinned Server (or has no attempt-local identity
-    /// failure flags to attach).
+    /// A probe that reached the pinned Server (or has no WSL wrong-pin flag to
+    /// attach).
     pub const fn answered(health: RemoteHealth) -> Self {
         Self {
             health,
-            wrong_pin: false,
-            unsupported_strategy: false,
+            wrong_pin_on_wsl: false,
         }
     }
 }
@@ -772,8 +768,7 @@ impl Redeemer {
                 self.record_remote_status(&remote, health.status, started);
                 Ok(RemoteProbe {
                     health,
-                    wrong_pin: failures.wrong_pin,
-                    unsupported_strategy: failures.unsupported_strategy,
+                    wrong_pin_on_wsl: failures.wrong_pin_on_wsl,
                 })
             }
             Err(ProbeConnectionError::Failure(error))
@@ -2298,9 +2293,17 @@ impl Redeemer {
                 ));
             }
             // Obsolete or superseded 401: never surface a stale revocation
-            // (`PairingAuthenticationFailed`) to callers.
+            // (`PairingAuthenticationFailed`) to callers unless the current
+            // non-withdrawing Pairing is ALREADY revoked (two concurrent
+            // genuine 401s on the same pairing where the newer one landed first).
             if self.is_withdrawing(remote) {
                 return Err(Self::removed_here());
+            }
+            if self.current_pairing_status(remote) == Some(RemoteStatus::Revoked) {
+                return Err(PairingFailure::new(
+                    SessionErrorCode::PairingAuthenticationFailed,
+                    "Remote refused this Server's key",
+                ));
             }
             return Err(PairingFailure::new(
                 SessionErrorCode::PairingConnectionFailed,
@@ -2836,12 +2839,18 @@ impl ProbeConnectionError {
 fn remote_unreached_failure(failures: &AttemptFailures) -> PairingFailure {
     match failures.primary() {
         PrimaryUnreached::RelayRefused(refusal) => {
+            // A Relay way refused for its cap on the Account says why no way
+            // reached the Remote, where its user can do something about it.
             if refusal.code == SessionErrorCode::RelayCapReached {
                 PairingFailure::refused(refusal)
             } else if matches!(
                 refusal.code,
                 SessionErrorCode::RelayLoginNeeded | SessionErrorCode::RelayDifferentAccounts
             ) {
+                // Login and account refusals map to `PairingConnectionFailed` so
+                // the Remote reads Unreachable like any other no way reached and
+                // is tried again while another way may answer or a login from
+                // either Account may join them.
                 PairingFailure {
                     code: SessionErrorCode::PairingConnectionFailed,
                     message: refusal.message,
@@ -5660,9 +5669,9 @@ mod tests {
 
     /// When a stale direct address presents a wrong pin while the paired Relay
     /// way returns an actionable refusal (login needed or account cap reached),
-    /// the probe prefers the Relay's actionable `UnreachableReason` while still
-    /// reporting `wrong_pin: true` on [`RemoteProbe`] and never marking the
-    /// remote `Revoked`.
+    /// the probe prefers the Relay's actionable `UnreachableReason`, keeps
+    /// `wrong_pin_on_wsl: false` for the non-WSL direct address, and never
+    /// marks the remote `Revoked`.
     #[tokio::test]
     async fn mixed_wrong_pin_and_relay_refusal_prefers_actionable_relay_remedy() {
         struct RefusingRelays {
@@ -5747,8 +5756,8 @@ mod tests {
                 "actionable relay refusal must win over stale wrong-pin direct address"
             );
             assert!(
-                probe.wrong_pin,
-                "attempt-scoped wrong_pin fact is still preserved on RemoteProbe"
+                !probe.wrong_pin_on_wsl,
+                "non-WSL wrong pin must not trip wrong_pin_on_wsl"
             );
             assert_eq!(refusals.0.load(Ordering::SeqCst), 0);
             assert_eq!(
@@ -5777,5 +5786,117 @@ mod tests {
             assert_ne!(ask_err.code, SessionErrorCode::PairingAuthenticationFailed);
             redeemer.shutdown().await;
         }
+    }
+
+    /// Two concurrent genuine `401 Unauthorized` responses on the same Pairing
+    /// where the higher observation sequence lands first must BOTH return
+    /// `PairingAuthenticationFailed` (while firing `hooks.refused` once).
+    #[tokio::test]
+    async fn concurrent_genuine_401s_on_same_pairing_both_report_revocation() {
+        let data = tempfile::tempdir().unwrap();
+        let serving = IdentityMaterial::fresh();
+        let first_reached = Arc::new(tokio::sync::Notify::new());
+        let release_first = Arc::new(tokio::sync::Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let way = answering_at(&serving, {
+            let first_reached = Arc::clone(&first_reached);
+            let release_first = Arc::clone(&release_first);
+            let calls = Arc::clone(&calls);
+            move |request| {
+                let first_reached = Arc::clone(&first_reached);
+                let release_first = Arc::clone(&release_first);
+                let calls = Arc::clone(&calls);
+                async move {
+                    let base = http::Response::builder().header(
+                        PAIRING_PROTOCOL_HEADER,
+                        PairingProtocol::CURRENT.header_value(),
+                    );
+                    if !request.uri().path().starts_with(PEER_API_PREFIX) {
+                        return base
+                            .status(StatusCode::NOT_FOUND)
+                            .body(Full::<Bytes>::default())
+                            .unwrap();
+                    }
+                    let call = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    if call == 1 {
+                        first_reached.notify_one();
+                        release_first.notified().await;
+                    }
+                    base.status(StatusCode::UNAUTHORIZED)
+                        .body(Full::<Bytes>::default())
+                        .unwrap()
+                }
+            }
+        })
+        .await;
+
+        let redeemer = holding(redeemer(&data), &serving, way);
+        let refusals = Arc::new(Refusals::default());
+        redeemer.attach(refusals.clone());
+
+        let earlier = tokio::spawn({
+            let redeemer = redeemer.clone();
+            async move {
+                redeemer
+                    .ask_remote(
+                        "workstation",
+                        Request::get("/v1/sessions")
+                            .body(Full::<Bytes>::default())
+                            .unwrap(),
+                        None,
+                        1024,
+                    )
+                    .await
+            }
+        });
+        first_reached.notified().await;
+
+        // Second request (higher observation sequence) completes its 401 first.
+        let later_err = redeemer
+            .ask_remote(
+                "workstation",
+                Request::get("/v1/sessions")
+                    .body(Full::<Bytes>::default())
+                    .unwrap(),
+                None,
+                1024,
+            )
+            .await
+            .err()
+            .expect("second 401 refuses ask_remote");
+        assert_eq!(
+            later_err.code,
+            SessionErrorCode::PairingAuthenticationFailed
+        );
+        assert_eq!(refusals.0.load(Ordering::SeqCst), 1);
+
+        // First request (lower observation sequence) finishes its 401 second:
+        // because the current pairing IS genuinely Revoked, it must also return
+        // PairingAuthenticationFailed (without double-firing hooks.refused).
+        release_first.notify_one();
+        let earlier_err = earlier
+            .await
+            .unwrap()
+            .err()
+            .expect("earlier concurrent 401 still reports revocation");
+        assert_eq!(
+            earlier_err.code,
+            SessionErrorCode::PairingAuthenticationFailed
+        );
+        assert_eq!(
+            redeemer
+                .stored_remote("workstation")
+                .ok()
+                .unwrap()
+                .remote
+                .status,
+            RemoteStatus::Revoked
+        );
+        assert_eq!(
+            refusals.0.load(Ordering::SeqCst),
+            1,
+            "hooks.refused fires once for the revocation"
+        );
+        redeemer.shutdown().await;
     }
 }
