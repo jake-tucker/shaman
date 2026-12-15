@@ -22,7 +22,9 @@ Include an optional QUIC port alongside the required TCP port in ADR-0119's coor
 
 ## Conditions for shipping
 
-Neither stock stack started our TLS profile in [Prototype QUIC with Shaman’s post-quantum identities, cipher policy and shared handshake limits](https://github.com/jake-tucker/shaman/issues/1157#issuecomment-7707638670). In the modified builds, waiting for a signature blocked established traffic on the same endpoint. Prefer upstream fixes and allow narrow, pinned, maintained patches. Keep the fixed QUIC Initial and Retry mechanisms separate from the negotiated suites in ADR-0115. Require completed TLS evidence from the connection itself. Signing must be able to suspend while acknowledgements, timeouts, cancellation and other connections progress under ADR-0116's shared limits.
+Neither stock stack started our TLS profile in [Prototype QUIC with Shaman’s post-quantum identities, cipher policy and shared handshake limits](https://github.com/jake-tucker/shaman/issues/1157#issuecomment-7707638670). In the modified builds, waiting for a signature blocked established traffic on the same endpoint. Keep the fixed QUIC Initial and Retry mechanisms separate from the negotiated suites in ADR-0115. Require completed TLS evidence from the connection itself. Signing must be able to suspend while acknowledgements, timeouts, cancellation and other connections progress under ADR-0116's shared limits.
+
+Use fixes already available upstream when they meet these requirements. Do not open pull requests against upstream repositories as part of this work. If we need a patch or fork, we maintain it ourselves, including security updates and regression tests. Keep changes narrow and pin the revision we ship.
 
 Both transports use the same HTTP application, live authorisation and stream cancellation rules. Prove them with real HTTP/3 streams on Windows, Linux, macOS and iOS. Measure the phone library and linked app before enabling QUIC generally.
 
