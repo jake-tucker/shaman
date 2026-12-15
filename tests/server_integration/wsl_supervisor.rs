@@ -970,9 +970,10 @@ async fn non_destructive_windows_restart_and_remote_removal() {
 }
 
 /// Verifies recreated-distro key-mismatch refusal: if a WSL2 distro is
-/// recreated under the same name with a fresh identity key, Windows refuses
-/// with `RemoteStatus::Revoked` / `PairingAuthenticationFailed` without
-/// silently trusting the rotated key or auto-deleting the Pairing.
+/// recreated under the same name with a fresh identity key, Windows fails
+/// closed as `RemoteStatus::Unavailable` (never falsely marking the pairing
+/// `Revoked` on a wrong pin) without silently trusting the rotated key or
+/// auto-deleting the Pairing.
 #[tokio::test]
 async fn recreated_distro_key_mismatch_refuses_without_auto_trust() {
     let vm1 = VmId(Uuid::new_v4());
@@ -1029,14 +1030,20 @@ async fn recreated_distro_key_mismatch_refuses_without_auto_trust() {
     assert_eq!(distro_v2.wsl_way(), Some(Way::Wsl { port: wsl_port }));
 
     // Explicit wake attempt against recreated distro_v2 must fail pinned-key TLS 1.3
-    // with `Revoked` / `PairingAuthenticationFailed` — never auto-trusting K2!
+    // closed as `Unavailable` (never `Available` and never falsely `Revoked`) —
+    // never auto-trusting K2!
     let health = win_client
         .probe_remote_with_wake(DISTRO_NAME, true)
         .await
         .expect("probe against recreated distro");
-    assert_eq!(health.status, RemoteStatus::Revoked);
+    assert_eq!(health.status, RemoteStatus::Unavailable);
+    assert_ne!(
+        win_client.list_remotes().await.unwrap()[0].status,
+        RemoteStatus::Revoked,
+        "a wrong pin must never mark a paired Remote revoked"
+    );
 
-    // Proxied request also fails with PairingAuthenticationFailed.
+    // Proxied request also fails without auto-trusting K2.
     let proxy_err = win_client
         .outlook(Outlook::Remote(DISTRO_NAME.to_owned()))
         .list_workspaces()

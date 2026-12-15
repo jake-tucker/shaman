@@ -800,12 +800,18 @@ async fn a_way_presenting_another_key_fails_closed_whichever_kind_it_is() {
             .status
     };
 
-    // The Relay way joins the laptop to another Server.
+    // The Relay way joins the laptop to another Server: the attempt fails
+    // closed without falsely marking the pairing revoked.
     direct.set_online(false).await;
     assert_eq!(
         probe().await,
+        RemoteStatus::Unavailable,
+        "a Relay way presenting another key fails closed as Unavailable, never Revoked"
+    );
+    assert_ne!(
+        laptop.client.list_remotes().await.unwrap()[0].status,
         RemoteStatus::Revoked,
-        "a Relay way presenting another key fails closed"
+        "a wrong pin never marks a paired Remote revoked"
     );
 
     // The direct way reaches another Server, and the Relay way the pinned

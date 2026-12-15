@@ -41,12 +41,13 @@ use super::{
     PairingHealth, PairingProtocol, ParsedInvite, RelayWays, STREAMS_AT_ONCE, ToldOffer,
     WslTransport, author_header, canonical_relay,
     client::{
-        Answer, AnswerBody, CheckedConnection, DirectProxies, Following, NoAnswer,
+        Answer, AnswerBody, Answered, CheckedConnection, DirectProxies, Following, NoAnswer,
         PairingHttpClient, PinnedTls, RequestBody, StrongClient, Unanswered, WayAttempt, WayDialer,
         dial_enrollment, first_answer,
     },
     compression::{self, Gunzipped},
     internal_pairing_failure, machine_hostname, parse_invite, passed_on, platform_wsl_transport,
+    pq::AuthenticatedServerConnection,
     read_records, remove_hop_by_hop_headers, small_answer, stated_version, undelivered_or_lost,
     validate_remote_name, write_private_json,
 };
@@ -81,28 +82,41 @@ fn saved_identity_details(identity: &CanonicalIdentity) -> SavedIdentityDetails 
 }
 
 /// A Remote this Server is removing, from asking it to withdraw until its
-/// record has gone, however that ends.
+/// record has gone, however that ends. Keyed by `(server_pin, generation)`
+/// with a reference count so overlapping removals or a replacement pairing
+/// cannot interfere with each other.
 struct Withdrawing<'a> {
-    withdrawing: &'a StdMutex<HashSet<Fingerprint>>,
-    pin: Fingerprint,
+    withdrawing: &'a StdMutex<HashMap<(Fingerprint, u64), usize>>,
+    key: (Fingerprint, u64),
 }
 
 impl<'a> Withdrawing<'a> {
-    fn begin(withdrawing: &'a StdMutex<HashSet<Fingerprint>>, pin: Fingerprint) -> Self {
-        withdrawing
+    fn begin(
+        withdrawing: &'a StdMutex<HashMap<(Fingerprint, u64), usize>>,
+        remote: &StoredRemote,
+    ) -> Self {
+        let key = (remote.server_pin, remote.generation);
+        *withdrawing
             .lock()
             .expect("withdrawing Remote lock is not poisoned")
-            .insert(pin);
-        Self { withdrawing, pin }
+            .entry(key)
+            .or_default() += 1;
+        Self { withdrawing, key }
     }
 }
 
 impl Drop for Withdrawing<'_> {
     fn drop(&mut self) {
-        self.withdrawing
+        let mut active = self
+            .withdrawing
             .lock()
-            .expect("withdrawing Remote lock is not poisoned")
-            .remove(&self.pin);
+            .expect("withdrawing Remote lock is not poisoned");
+        if let Some(count) = active.get_mut(&self.key) {
+            *count -= 1;
+            if *count == 0 {
+                active.remove(&self.key);
+            }
+        }
     }
 }
 
@@ -251,6 +265,11 @@ pub struct StoredMadeOffer {
     pub withdrawn: bool,
 }
 
+/// Latest `(observation_seq, status)` recorded for each Pairing
+/// `(server_pin, generation)` so delayed or obsolete responses from earlier
+/// requests cannot overwrite newer status observations.
+type StatusObservations = HashMap<(Fingerprint, u64), (u64, RemoteStatus)>;
+
 /// The redeeming side of Pairing: what redeems Invites, and owns the Remotes
 /// they form, their records in `remotes.json` under its directory. Cloning
 /// it shares the one redeemer.
@@ -279,6 +298,13 @@ pub struct Redeemer {
     /// told its Grant over the live stream (`OFFERED_RELAYS_PATH`): a `/health`
     /// probe begun before a live update cannot overwrite what that stream told.
     grants_told: Arc<StdMutex<HashMap<(Fingerprint, u64), u64>>>,
+    /// Monotonic observation clock shared with every [`PairingHttpClient`] made
+    /// by this redeemer, used to fence obsolete status writes.
+    observations: Arc<AtomicU64>,
+    /// Latest `(observation_seq, status)` recorded for each Pairing
+    /// `(server_pin, generation)` so delayed or obsolete responses from earlier
+    /// requests cannot overwrite newer status observations.
+    status_seq: Arc<StdMutex<StatusObservations>>,
     /// Moves on with every change to what the Remotes' records hold — one
     /// paired, renamed, removed, its Icon chosen, its status or its ways
     /// changed — so what lists them to a reader lists them anew.
@@ -294,10 +320,11 @@ pub struct Redeemer {
     /// The pinned-key TLS each Remote is asked through, by the Remote's
     /// name, kept from one client to the next rather than built for each.
     remote_tls: Arc<StdMutex<HashMap<String, KeptTls>>>,
-    /// The keys of the Remotes this Server is removing: asked to withdraw,
-    /// their records yet to go. What such a Remote refuses meanwhile is its
-    /// having done as asked, and never its removing this Server.
-    withdrawing: Arc<StdMutex<HashSet<Fingerprint>>>,
+    /// The Pairings `(server_pin, generation)` this Server is removing: asked
+    /// to withdraw, their records yet to go. What such a Remote refuses
+    /// meanwhile is its having done as asked, and never its removing this
+    /// Server.
+    withdrawing: Arc<StdMutex<HashMap<(Fingerprint, u64), usize>>>,
     /// What awaits each Remote's answer, by the Remote's name, for as long as
     /// anything does.
     awaiting: Arc<StdMutex<HashMap<String, Weak<Awaiting>>>>,
@@ -341,6 +368,8 @@ impl Redeemer {
             told_changes: Arc::new(watch::channel(0).0),
             grants_said: Arc::new(watch::channel(0).0),
             grants_told: Arc::default(),
+            observations: Arc::new(AtomicU64::new(0)),
+            status_seq: Arc::default(),
             listing_changes: Arc::new(watch::channel(0).0),
             pairings_made: Arc::default(),
             identity_epoch: Arc::default(),
@@ -449,6 +478,12 @@ impl Redeemer {
         self.hooked(|hooks| hooks.refused(self, remote.server_pin));
     }
 
+    /// Allocates the next monotonic observation sequence number for fencing
+    /// status writes across concurrent requests and probes.
+    fn next_observation(&self) -> u64 {
+        self.observations.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
     /// Whether this Server is removing `remote`, having asked it to withdraw,
     /// or has removed it: an ask begun while the Pairing stood and refused
     /// after it went here is that removal, and never the Remote's own.
@@ -457,7 +492,7 @@ impl Redeemer {
             .withdrawing
             .lock()
             .expect("withdrawing Remote lock is not poisoned")
-            .contains(&remote.server_pin);
+            .contains_key(&(remote.server_pin, remote.generation));
         removing
             || !self
                 .remotes
@@ -551,7 +586,7 @@ impl Redeemer {
             icon: None,
             capabilities: None,
             posture_ceiling: None,
-            identity: prepared_identity.as_ref().map(saved_identity_details),
+            identity: Some(saved_identity_details(&prepared_identity)),
         };
         remote.hear_grant(grant);
         // Stored ahead of the commit that makes it, so a crash can leave this
@@ -587,10 +622,7 @@ impl Redeemer {
         };
         let grant = enrolled.grant.grant_spoken_at(enrolled.protocol_version);
         remote.hear_grant(grant.clone());
-        let saved_identity = committed_identity
-            .as_ref()
-            .or(prepared_identity.as_ref())
-            .map(saved_identity_details);
+        let saved_identity = Some(saved_identity_details(&committed_identity));
         remote.identity = saved_identity;
         // The Pairing is made: whatever its records say from here on, it
         // stands, and is answered as made — unless the key it was made under
@@ -599,7 +631,7 @@ impl Redeemer {
         self.keep_only_offer(invite.server_pin, offer_id);
         for replaced in &replaced {
             self.forget_client(&replaced.remote.name);
-            self.forget_grant_told(replaced);
+            self.forget_pairing_epochs(replaced);
             self.hooked(|hooks| hooks.forgotten(self, replaced));
         }
         Ok(remote)
@@ -670,41 +702,29 @@ impl Redeemer {
     ) -> std::result::Result<RemoteHealth, PairingFailure> {
         let remote = self.stored_remote(name)?;
         let _awaiting = self.await_answer(name, 0)?;
-        let health = match self.probe_remote_connection(&remote).await {
-            Ok(health) => return Ok(health),
-            Err(error)
-                if error.code == SessionErrorCode::PairingAuthenticationFailed
-                    && self.is_withdrawing(&remote) =>
-            {
-                return Err(Self::removed_here());
-            }
-            Err(error) if error.code == SessionErrorCode::PairingAuthenticationFailed => {
-                Ok(RemoteHealth {
-                    protocol_version: None,
-                    status: RemoteStatus::Revoked,
-                    unreachable: None,
-                    host: None,
-                })
-            }
-            // Unavailable as any Remote no way reaches is, saying why where
-            // its user can do something about it.
+        let started = self.next_observation();
+        match self.probe_remote_connection(&remote).await {
+            Ok(health) => Ok(health),
+            // Unavailable as any Remote no way reaches is — including wrong-pin
+            // or unsupported-identity attempts, which never revoke a Pairing —
+            // saying why where its user can do something about it.
             Err(error)
                 if matches!(
                     error.code,
                     SessionErrorCode::PairingConnectionFailed | SessionErrorCode::RelayCapReached
                 ) =>
             {
-                Ok(RemoteHealth {
+                let health = RemoteHealth {
                     protocol_version: None,
                     status: RemoteStatus::Unavailable,
                     unreachable: error.unreachable,
                     host: None,
-                })
+                };
+                self.record_remote_status(&remote, health.status, started);
+                Ok(health)
             }
             Err(error) => Err(error),
-        }?;
-        self.record_remote_status(&remote, health.status);
-        Ok(health)
+        }
     }
 
     /// Asks the Remote `name` whether it answers by each of its ways alone,
@@ -852,27 +872,21 @@ impl Redeemer {
             *request.headers_mut() = parts.headers.clone();
             passed_on(request, added.clone())
         };
-        let response = first_remote_answer(&remote, &client, asking, |answer| {
+        let answered = first_remote_answer(&remote, &client, asking, |answer| {
             let client = client.clone();
             async move { judge_carried(answer, repeatable, client) }
         })
-        .await;
-        match response {
-            Ok((way, response)) => self
-                .classify_remote_response(&remote, &client, way, response)
-                .await
-                .map(|answer| {
-                    Carried::Answered(answer.map(|body| body.until(self.pairing_ended(&remote))))
-                }),
-            Err(error) if error.code == SessionErrorCode::PairingAuthenticationFailed => {
-                if self.is_withdrawing(&remote) {
-                    return Err(Self::removed_here());
-                }
-                self.record_remote_status(&remote, RemoteStatus::Revoked);
-                Err(error)
-            }
-            Err(error) => Err(error),
-        }
+        .await?;
+        self.classify_remote_response(
+            &remote,
+            &client,
+            answered.way,
+            &answered.server,
+            answered.observation,
+            answered.value,
+        )
+        .await
+        .map(|answer| Carried::Answered(answer.map(|body| body.until(self.pairing_ended(&remote)))))
     }
 
     /// What resolves once the Pairing `remote` was asked under no longer
@@ -913,7 +927,7 @@ impl Redeemer {
         name: &str,
     ) -> std::result::Result<RemoteRemoval, PairingFailure> {
         let remote = self.stored_remote(name)?;
-        let _withdrawing = Withdrawing::begin(&self.withdrawing, remote.server_pin);
+        let _withdrawing = Withdrawing::begin(&self.withdrawing, &remote);
         let acknowledged = self.ask_remote_to_withdraw(&remote).await;
         self.delete_remote(name)?;
         if acknowledged {
@@ -939,6 +953,10 @@ impl Redeemer {
             .filter(|stored| !stored.uncommitted)
             .cloned()
             .collect::<Vec<_>>();
+        let _withdrawing = remotes
+            .iter()
+            .map(|remote| Withdrawing::begin(&self.withdrawing, remote))
+            .collect::<Vec<_>>();
         let asking = futures_util::future::join_all(
             remotes
                 .iter()
@@ -961,7 +979,7 @@ impl Redeemer {
         })?;
         for stored in &removed {
             self.forget_client(&stored.remote.name);
-            self.forget_grant_told(stored);
+            self.forget_pairing_epochs(stored);
         }
         if !removed.is_empty() {
             self.note_pairing_change();
@@ -1089,7 +1107,7 @@ impl Redeemer {
             Ok(remotes.remove(index))
         })?;
         self.forget_client(name);
-        self.forget_grant_told(&removed);
+        self.forget_pairing_epochs(&removed);
         self.note_pairing_change();
         self.hooked(|hooks| hooks.forgotten(self, &removed));
         Ok(())
@@ -1110,11 +1128,16 @@ impl Redeemer {
             .remove(name);
     }
 
-    fn forget_grant_told(&self, remote: &StoredRemote) {
+    fn forget_pairing_epochs(&self, remote: &StoredRemote) {
+        let key = (remote.server_pin, remote.generation);
         self.grants_told
             .lock()
             .expect("Grant told epoch lock is not poisoned")
-            .remove(&(remote.server_pin, remote.generation));
+            .remove(&key);
+        self.status_seq
+            .lock()
+            .expect("Remote status sequence lock is not poisoned")
+            .remove(&key);
     }
 
     fn grant_told_epoch(&self, remote: &StoredRemote) -> u64 {
@@ -1342,29 +1365,62 @@ impl Redeemer {
         })
     }
 
-    fn record_remote_status(&self, remote: &StoredRemote, status: RemoteStatus) {
-        self.record_remote_state(remote, status, None);
+    fn record_remote_status(
+        &self,
+        remote: &StoredRemote,
+        status: RemoteStatus,
+        observation: u64,
+    ) -> bool {
+        self.record_remote_state(remote, status, None, observation)
     }
 
-    fn record_remote_connection(&self, remote: &StoredRemote, status: RemoteStatus, way: Way) {
-        self.record_remote_state(remote, status, Some(way));
+    fn record_remote_connection(
+        &self,
+        remote: &StoredRemote,
+        status: RemoteStatus,
+        way: Way,
+        observation: u64,
+    ) -> bool {
+        self.record_remote_state(remote, status, Some(way), observation)
+    }
+
+    /// Records an authenticated revocation ONLY when proven to come from the
+    /// pinned Serving Server (`server.fingerprint() == remote.server_pin`) for
+    /// a current, non-withdrawing Pairing and non-obsolete observation.
+    ///
+    /// Returns `true` iff this revocation was current and accepted so callers
+    /// fire revocation hooks only for real, current revocations.
+    fn record_authenticated_revocation(
+        &self,
+        remote: &StoredRemote,
+        server: &AuthenticatedServerConnection,
+        way: Option<Way>,
+        observation: u64,
+    ) -> bool {
+        if server.fingerprint() != remote.server_pin {
+            return false;
+        }
+        self.record_remote_state(remote, RemoteStatus::Revoked, way, observation)
     }
 
     /// Notes that `remote` answered what was asked of it through `client` by
-    /// `way`, standing as `status`; and, where it answers as a Remote paired
-    /// with this Server does, has what it tells of the Relays it Serves
-    /// through followed over `client` from now on.
+    /// `way`, standing as `status`, at `observation`; and, where the
+    /// observation is current and the Remote answers as one paired with this
+    /// Server does, has what it tells of the Relays it Serves through followed
+    /// over `client` from now on. Returns whether the observation was current.
     fn answered(
         &self,
         remote: &StoredRemote,
         client: &Arc<PairingHttpClient>,
         way: Way,
         status: RemoteStatus,
-    ) {
-        self.record_remote_connection(remote, status, way);
-        if status == RemoteStatus::Available {
+        observation: u64,
+    ) -> bool {
+        let current = self.record_remote_connection(remote, status, way, observation);
+        if current && status == RemoteStatus::Available {
             self.keep_up_with(remote, client);
         }
+        current
     }
 
     /// Follows over `client`, where nothing follows it there yet, what the
@@ -1452,10 +1508,18 @@ impl Redeemer {
                 }
             })
             .await;
-            let Ok((_, response)) = answer else {
+            let Ok(answered) = answer else {
                 return Err(Followed::Lost);
             };
-            if response.status() == StatusCode::UNAUTHORIZED {
+            let response = answered.value;
+            if response.status() == StatusCode::UNAUTHORIZED
+                && self.record_authenticated_revocation(
+                    remote,
+                    &answered.server,
+                    Some(answered.way),
+                    answered.observation,
+                )
+            {
                 self.refused_by(remote);
             }
             // Nothing is taken up of a Remote too old to be spoken with, nor
@@ -1774,42 +1838,94 @@ impl Redeemer {
     }
 
     /// Records how `remote` stands, and the way it last answered by where it
-    /// did — of the Pairing it was asked under alone, so nothing that Pairing
-    /// answers is recorded of another made since under its name.
+    /// did — of the Pairing it was asked under alone, fenced by `observation`
+    /// so nothing that Pairing answered earlier, or after removal/re-pair,
+    /// overwrites a newer observation or another Pairing made under its name.
+    ///
+    /// Returns `true` when the observation was current for this still-standing,
+    /// non-withdrawing Pairing.
     fn record_remote_state(
         &self,
         remote: &StoredRemote,
         status: RemoteStatus,
         answered: Option<Way>,
-    ) {
-        // A Remote this Server is removing withdrew as it was asked to.
-        if status == RemoteStatus::Revoked && self.is_withdrawing(remote) {
-            return;
+        observation: u64,
+    ) -> bool {
+        // A Remote this Server is removing or has removed takes no more status writes.
+        if self.is_withdrawing(remote) {
+            return false;
         }
+        let key = (remote.server_pin, remote.generation);
         // A Remote answering as it did is the common case: asked of every
-        // answer, it costs a look and no more.
-        let unchanged = self
-            .remotes
-            .read()
-            .expect("Remote record lock is not poisoned")
-            .iter()
-            .find(|stored| same_pairing(stored, remote))
-            .is_none_or(|stored| {
-                stored.remote.status == status
-                    && answered.as_ref().is_none_or(|way| {
-                        !stored.remote.ways.contains(way) || stored.answered.first() == Some(way)
-                    })
-            });
-        if unchanged {
-            return;
+        // answer, it costs a look and no more, while still advancing the
+        // observation fence so older in-flight responses cannot clobber it.
+        let (exists, unchanged) = {
+            let remotes = self
+                .remotes
+                .read()
+                .expect("Remote record lock is not poisoned");
+            match remotes.iter().find(|stored| same_pairing(stored, remote)) {
+                None => (false, true),
+                Some(stored) => (
+                    true,
+                    stored.remote.status == status
+                        && answered.as_ref().is_none_or(|way| {
+                            !stored.remote.ways.contains(way)
+                                || stored.answered.first() == Some(way)
+                        }),
+                ),
+            }
+        };
+        if !exists {
+            return false;
         }
+        if unchanged {
+            let mut seqs = self
+                .status_seq
+                .lock()
+                .expect("Remote status sequence lock is not poisoned");
+            if self.is_withdrawing(remote) {
+                return false;
+            }
+            match seqs.get_mut(&key) {
+                Some((current_seq, current_status)) => {
+                    if observation < *current_seq {
+                        return false;
+                    }
+                    if *current_status == status {
+                        *current_seq = observation;
+                        return true;
+                    }
+                }
+                None => {
+                    seqs.insert(key, (observation, status));
+                    return true;
+                }
+            }
+        }
+        let mut applied = false;
         let recorded = self.change_remotes(|remotes| {
+            if self.is_withdrawing(remote) {
+                return Ok(());
+            }
             let Some(stored) = remotes
                 .iter_mut()
                 .find(|stored| same_pairing(stored, remote))
             else {
                 return Ok(());
             };
+            {
+                let mut seqs = self
+                    .status_seq
+                    .lock()
+                    .expect("Remote status sequence lock is not poisoned");
+                if let Some((current_seq, _)) = seqs.get(&key)
+                    && observation < *current_seq
+                {
+                    return Ok(());
+                }
+                seqs.insert(key, (observation, status));
+            }
             stored.remote.status = status;
             // A way the Remote no longer offers — dropped as it answered — is
             // remembered as answering no longer.
@@ -1817,11 +1933,13 @@ impl Redeemer {
                 stored.answered.retain(|known| *known != way);
                 stored.answered.insert(0, way);
             }
+            applied = true;
             Ok(())
         });
         if let Err(failure) = recorded {
             tracing::warn!("could not persist Remote status: {}", failure.message);
         }
+        applied
     }
 
     async fn probe_remote_connection(
@@ -1838,28 +1956,36 @@ impl Redeemer {
             request.headers_mut().extend(protocol.stated());
             request
         };
-        let (way, health) = first_remote_answer(remote, &client, asking, |answer| async {
+        enum ProbeAnswer {
+            Health {
+                health: Box<RemoteHealth>,
+                grant: Option<PeerGrant>,
+            },
+            Revoked,
+        }
+        let answered = first_remote_answer(remote, &client, asking, |answer| async {
             match answer {
                 Ok(response) if response.status().is_success() => {
                     match small_answer::<PairingHealth>(response).await {
                         // Judged against this side's floor, as the Remote
                         // judged this side against its own in answering.
                         Some(health) => {
-                            let status = if protocol.speaks_with(health.protocol_version) {
-                                self.take_up_grant(
-                                    remote,
+                            let (status, grant) = if protocol.speaks_with(health.protocol_version) {
+                                (
+                                    RemoteStatus::Available,
                                     health.grant.grant_spoken_at(health.protocol_version),
-                                    told_before,
-                                );
-                                RemoteStatus::Available
+                                )
                             } else {
-                                RemoteStatus::Behind
+                                (RemoteStatus::Behind, None)
                             };
-                            WayAttempt::Answered(RemoteHealth {
-                                protocol_version: Some(health.protocol_version),
-                                status,
-                                unreachable: None,
-                                host: health.host,
+                            WayAttempt::Answered(ProbeAnswer::Health {
+                                health: Box::new(RemoteHealth {
+                                    protocol_version: Some(health.protocol_version),
+                                    status,
+                                    unreachable: None,
+                                    host: health.host,
+                                }),
+                                grant,
                             })
                         }
                         None => WayAttempt::Rejected(PairingFailure::new(
@@ -1874,28 +2000,60 @@ impl Redeemer {
                         .await
                         .and_then(|error| behind_status(error.code));
                     match status {
-                        Some(status) => WayAttempt::Answered(RemoteHealth {
-                            protocol_version: stated,
-                            status,
-                            unreachable: None,
-                            host: None,
+                        Some(status) => WayAttempt::Answered(ProbeAnswer::Health {
+                            health: Box::new(RemoteHealth {
+                                protocol_version: stated,
+                                status,
+                                unreachable: None,
+                                host: None,
+                            }),
+                            grant: None,
                         }),
                         None => WayAttempt::TryNext,
                     }
                 }
                 Ok(response) if response.status() == StatusCode::UNAUTHORIZED => {
-                    self.refused_by(remote);
-                    WayAttempt::Rejected(PairingFailure::new(
-                        SessionErrorCode::PairingAuthenticationFailed,
-                        "Remote refused this Server's key",
-                    ))
+                    WayAttempt::Answered(ProbeAnswer::Revoked)
                 }
                 Ok(_) | Err(_) => WayAttempt::TryNext,
             }
         })
         .await?;
-        self.answered(remote, &client, way, health.status);
-        Ok(health)
+        match answered.value {
+            ProbeAnswer::Revoked => {
+                if self.is_withdrawing(remote) {
+                    return Err(Self::removed_here());
+                }
+                if self.record_authenticated_revocation(
+                    remote,
+                    &answered.server,
+                    Some(answered.way),
+                    answered.observation,
+                ) {
+                    self.refused_by(remote);
+                }
+                Ok(RemoteHealth {
+                    protocol_version: None,
+                    status: RemoteStatus::Revoked,
+                    unreachable: None,
+                    host: None,
+                })
+            }
+            ProbeAnswer::Health { health, grant } => {
+                let health = *health;
+                if self.answered(
+                    remote,
+                    &client,
+                    answered.way,
+                    health.status,
+                    answered.observation,
+                ) && health.status == RemoteStatus::Available
+                {
+                    self.take_up_grant(remote, grant, told_before);
+                }
+                Ok(health)
+            }
+        }
     }
 
     /// The client `remote` is asked through, pinning its key: the one asked
@@ -1939,6 +2097,7 @@ impl Redeemer {
             .map_err(internal_pairing_failure)?;
         let client = Arc::new(PairingHttpClient {
             generation: remote.generation,
+            observations: Arc::clone(&self.observations),
             ..PairingHttpClient::asking_over(tls, self.way_dialer(remote.server_pin))
         });
         clients.insert(remote.remote.name.clone(), Arc::downgrade(&client));
@@ -2025,14 +2184,17 @@ impl Redeemer {
         remote: &StoredRemote,
         client: &Arc<PairingHttpClient>,
         way: Way,
+        server: &AuthenticatedServerConnection,
+        observation: u64,
         response: http::Response<RemoteBody>,
     ) -> std::result::Result<http::Response<RemoteBody>, PairingFailure> {
         if response.status() == StatusCode::UNAUTHORIZED {
             if self.is_withdrawing(remote) {
                 return Err(Self::removed_here());
             }
-            self.record_remote_connection(remote, RemoteStatus::Revoked, way);
-            self.refused_by(remote);
+            if self.record_authenticated_revocation(remote, server, Some(way), observation) {
+                self.refused_by(remote);
+            }
             return Err(PairingFailure::new(
                 SessionErrorCode::PairingAuthenticationFailed,
                 "Remote refused this Server's key",
@@ -2043,11 +2205,11 @@ impl Redeemer {
         // floor this side states has refused already, doing nothing; this
         // is for one that does not.
         if !self.protocol.speaks_with_stated(response.headers()) {
-            self.answered(remote, client, way, RemoteStatus::Behind);
+            self.answered(remote, client, way, RemoteStatus::Behind, observation);
             return Err(Behind::Server.refusal());
         }
         if response.status() != StatusCode::CONFLICT {
-            self.answered(remote, client, way, RemoteStatus::Available);
+            self.answered(remote, client, way, RemoteStatus::Available, observation);
             return Ok(response);
         }
         let (parts, body) = response.into_parts();
@@ -2065,7 +2227,7 @@ impl Redeemer {
             .ok()
             .and_then(|error| behind_status(error.code))
             .unwrap_or(RemoteStatus::Available);
-        self.answered(remote, client, way, status);
+        self.answered(remote, client, way, status, observation);
         Ok(http::Response::from_parts(parts, RemoteBody::whole(body)))
     }
 
@@ -2274,7 +2436,9 @@ impl Redeemer {
         F: FnMut(std::result::Result<Answer, Unanswered>) -> Fut,
         Fut: Future<Output = WayAttempt<T>>,
     {
-        first_remote_answer(remote, client, asking, judging).await
+        first_remote_answer(remote, client, asking, judging)
+            .await
+            .map(|answered| (answered.way, answered.value))
     }
 }
 
@@ -2539,12 +2703,18 @@ fn behind_status(code: SessionErrorCode) -> Option<RemoteStatus> {
 
 /// Asks `remote` as [`first_answer`] does, by those of its ways this Server
 /// dials ([`WayDialer::dials`]), in the order each kind is dialled in.
+///
+/// Failed identity checks during connection attempts (wrong pin, unsupported
+/// identity strategy, or failed proof) stay local to those attempts and report
+/// `PairingConnectionFailed` when no way succeeds — never
+/// `PairingAuthenticationFailed` — so only an authenticated HTTP 401 from the
+/// pinned Serving Server can mark a Pairing revoked.
 pub async fn first_remote_answer<T, F, Fut>(
     remote: &StoredRemote,
     client: &PairingHttpClient,
     asking: impl FnMut() -> Request<RequestBody>,
     judging: F,
-) -> std::result::Result<(Way, T), PairingFailure>
+) -> std::result::Result<Answered<T>, PairingFailure>
 where
     F: FnMut(std::result::Result<Answer, Unanswered>) -> Fut,
     Fut: Future<Output = WayAttempt<T>>,
@@ -2557,52 +2727,56 @@ where
     match first_answer(client, &ways, asking, judging).await {
         Ok(answered) => Ok(answered),
         Err(NoAnswer::Refused(failure)) => Err(failure),
-        Err(NoAnswer::Unreached {
-            unsupported_identity: true,
-            ..
-        }) => Err(PairingFailure::new(
-            SessionErrorCode::PairingAuthenticationFailed,
-            "Update Shaman on this machine to recognise this identity.",
-        )),
-        Err(NoAnswer::Unreached {
-            other_key: true, ..
-        }) => Err(PairingFailure::new(
-            SessionErrorCode::PairingAuthenticationFailed,
-            "Remote presented a key other than its pinned key",
-        )),
-        // A Relay way refused for its cap on the Account says why no way
-        // reached the Remote, where its user can do something about it.
-        Err(NoAnswer::Unreached {
-            refused: Some(refusal),
-            ..
-        }) if refusal.code == SessionErrorCode::RelayCapReached => {
-            Err(PairingFailure::refused(refusal))
+        Err(NoAnswer::Unreached(failures)) => {
+            if failures.unsupported_strategy {
+                Err(PairingFailure::new(
+                    SessionErrorCode::PairingConnectionFailed,
+                    "Update Shaman on this machine to recognise this identity.",
+                ))
+            } else if failures.wrong_pin {
+                Err(PairingFailure::new(
+                    SessionErrorCode::PairingConnectionFailed,
+                    "Remote presented a key other than its pinned key",
+                ))
+            } else if failures.failed_proof {
+                Err(PairingFailure::new(
+                    SessionErrorCode::PairingConnectionFailed,
+                    "Remote failed identity verification",
+                ))
+            } else if let Some(refusal) = failures.refused {
+                // A Relay way refused for its cap on the Account says why no way
+                // reached the Remote, where its user can do something about it.
+                if refusal.code == SessionErrorCode::RelayCapReached {
+                    Err(PairingFailure::refused(refusal))
+                } else if matches!(
+                    refusal.code,
+                    SessionErrorCode::RelayLoginNeeded | SessionErrorCode::RelayDifferentAccounts
+                ) {
+                    // So does one refused for want of a Login there, or for the two
+                    // Servers' Logins there standing under different Accounts, though the
+                    // Remote reads Unreachable like any other no way reached, and is
+                    // tried again as one is: another of its ways may answer meanwhile,
+                    // and a login from any Server of either Account may join them.
+                    Err(PairingFailure {
+                        code: SessionErrorCode::PairingConnectionFailed,
+                        message: refusal.message,
+                        unreachable: refusal.unreachable,
+                        said_by_the_other: false,
+                        identity_problem: None,
+                    })
+                } else {
+                    Err(PairingFailure::new(
+                        SessionErrorCode::PairingConnectionFailed,
+                        "could not reach Remote at any paired address",
+                    ))
+                }
+            } else {
+                Err(PairingFailure::new(
+                    SessionErrorCode::PairingConnectionFailed,
+                    "could not reach Remote at any paired address",
+                ))
+            }
         }
-        // So does one refused for want of a Login there, or for the two
-        // Servers' Logins there standing under different Accounts, though the
-        // Remote reads Unreachable like any other no way reached, and is
-        // tried again as one is: another of its ways may answer meanwhile,
-        // and a login from any Server of either Account may join them.
-        Err(NoAnswer::Unreached {
-            refused: Some(refusal),
-            ..
-        }) if matches!(
-            refusal.code,
-            SessionErrorCode::RelayLoginNeeded | SessionErrorCode::RelayDifferentAccounts
-        ) =>
-        {
-            Err(PairingFailure {
-                code: SessionErrorCode::PairingConnectionFailed,
-                message: refusal.message,
-                unreachable: refusal.unreachable,
-                said_by_the_other: false,
-                identity_problem: None,
-            })
-        }
-        Err(NoAnswer::Unreached { .. }) => Err(PairingFailure::new(
-            SessionErrorCode::PairingConnectionFailed,
-            "could not reach Remote at any paired address",
-        )),
     }
 }
 
@@ -3490,10 +3664,11 @@ mod tests {
             "Update Shaman here",
         ))
         .expect("encode a refusal");
+        let serving_identity = IdentityMaterial::fresh();
         let remote = StoredRemote {
             remote: Remote {
                 name: "workstation".to_owned(),
-                fingerprint: String::new(),
+                fingerprint: serving_identity.fingerprint().to_hex(),
                 ways: vec![way.clone()],
                 status: RemoteStatus::Available,
                 icon: None,
@@ -3501,12 +3676,14 @@ mod tests {
                 posture_ceiling: None,
                 identity: None,
             },
-            server_pin: test_pin("workstation"),
+            server_pin: serving_identity.fingerprint(),
             answered: Vec::new(),
             generation: 0,
             offer: None,
             uncommitted: false,
         };
+        let server_auth =
+            AuthenticatedServerConnection::for_test(serving_identity.identity().clone());
         let client = Arc::new(
             paired_http_client(
                 remote.server_pin,
@@ -3521,18 +3698,29 @@ mod tests {
             )
             .expect("make a client for the Remote"),
         );
+        let obs1 = controller.next_observation();
         assert!(
             controller
-                .classify_remote_response(&remote, &client, way.clone(), conflict(mismatch))
+                .classify_remote_response(
+                    &remote,
+                    &client,
+                    way.clone(),
+                    &server_auth,
+                    obs1,
+                    conflict(mismatch),
+                )
                 .await
                 .is_ok_and(|response| response.status() == StatusCode::CONFLICT),
             "a conflict within the budget is passed on"
         );
+        let obs2 = controller.next_observation();
         let refusal = controller
             .classify_remote_response(
                 &remote,
                 &client,
                 way,
+                &server_auth,
+                obs2,
                 conflict(vec![b' '; PAIRING_ANSWER_BUDGET + 1]),
             )
             .await
@@ -4308,5 +4496,959 @@ mod tests {
             "stale /health response must not overwrite newer live Grant: {held:?}"
         );
         redeemer.shutdown().await;
+    }
+
+    /// Starts a stand-in direct server using a custom `TlsAcceptor` that
+    /// answers `200 OK` to every request.
+    async fn custom_tls_way(tls: tokio_rustls::TlsAcceptor) -> Way {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let tls = tls.clone();
+                tokio::spawn(async move {
+                    let Ok(accepted) = tls.accept(stream).await else {
+                        return;
+                    };
+                    let answering = hyper::service::service_fn(|_req| async {
+                        Ok::<_, std::convert::Infallible>(
+                            http::Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from_static(b"{}")))
+                                .unwrap(),
+                        )
+                    });
+                    let _ = hyper::server::conn::http2::Builder::new(
+                        hyper_util::rt::TokioExecutor::new(),
+                    )
+                    .serve_connection(hyper_util::rt::TokioIo::new(accepted), answering)
+                    .await;
+                });
+            }
+        });
+        Way::Direct(address)
+    }
+
+    fn unsupported_strategy_tls(identity: &IdentityMaterial) -> tokio_rustls::TlsAcceptor {
+        let leaf = crate::pq::leaf::testing::custom_unsigned_leaf(
+            0x01,
+            0x04,
+            identity.identity().spki_der(),
+            None,
+        );
+        let certified = crate::pq::tls::certified_custom_leaf(leaf, &identity.signer);
+        let resolver = Arc::new(rustls::sign::SingleCertAndKey::from(certified));
+        let pq = crate::pq::pq_server_config_with_resolver(
+            resolver,
+            Arc::new(AllowAnyClient),
+            vec![super::super::MULTIPLEXED.to_vec()],
+        )
+        .unwrap();
+        tokio_rustls::TlsAcceptor::from(pq.config)
+    }
+
+    fn corrupt_proof_tls(identity: &IdentityMaterial) -> tokio_rustls::TlsAcceptor {
+        let honest = identity.signer.clone();
+        let bad = shaman_identity::IdentitySigner::new(shaman_identity::CallbackSigner::new(
+            identity.identity().clone(),
+            move |msg| {
+                let mut sig = honest.sign(msg)?;
+                sig[0] ^= 0xFF;
+                Ok(sig)
+            },
+        ));
+        let pq = crate::pq::pq_server_config(
+            &bad,
+            Arc::new(AllowAnyClient),
+            vec![super::super::MULTIPLEXED.to_vec()],
+            true,
+        )
+        .unwrap();
+        tokio_rustls::TlsAcceptor::from(pq.config)
+    }
+
+    fn holding_with_ways(
+        redeemer: Redeemer,
+        serving: &IdentityMaterial,
+        ways: Vec<Way>,
+        grant: PeerGrant,
+    ) -> Redeemer {
+        let redeemer = redeemer.with_direct_proxies(DirectProxies::given("", ""));
+        let server_pin = serving.fingerprint();
+        let mut remote = Remote {
+            name: "workstation".to_owned(),
+            fingerprint: server_pin.to_hex(),
+            ways,
+            status: RemoteStatus::Available,
+            icon: Some("desktop".to_owned()),
+            capabilities: None,
+            posture_ceiling: None,
+            identity: Some(saved_identity_details(serving.identity())),
+        };
+        remote.hear_grant(Some(grant));
+        redeemer
+            .change_remotes(|remotes| {
+                remotes.push(StoredRemote {
+                    remote,
+                    server_pin,
+                    answered: Vec::new(),
+                    generation: 1,
+                    offer: None,
+                    uncommitted: false,
+                });
+                Ok(())
+            })
+            .unwrap_or_else(|failure| panic!("{}", failure.message));
+        redeemer
+    }
+
+    /// Wrong pins, unsupported identity strategies, and failed cryptographic
+    /// proofs keep trying other eligible ways and, when none succeed, preserve
+    /// the pairing, grants, and saved state without ever marking the remote
+    /// revoked.
+    #[tokio::test]
+    async fn wrong_pin_unsupported_strategy_and_failed_proof_preserve_pairing_grants_and_state() {
+        let serving = IdentityMaterial::fresh();
+        let impostor_a = IdentityMaterial::fresh();
+        let impostor_b = IdentityMaterial::fresh();
+
+        let valid_way = answering_at(&serving, |request| async move {
+            let answer = http::Response::builder()
+                .status(StatusCode::OK)
+                .header(
+                    PAIRING_PROTOCOL_HEADER,
+                    PairingProtocol::CURRENT.header_value(),
+                );
+            if request.uri().path() == "/health" {
+                let body = serde_json::json!({
+                    "protocol_version": PairingProtocol::CURRENT.version,
+                    "capabilities": ["sessions:read", "sessions:operate"],
+                    "posture_ceiling": "ask",
+                });
+                return answer
+                    .body(Full::new(Bytes::from(body.to_string())))
+                    .unwrap();
+            }
+            if request.uri().path() == OFFERED_RELAYS_PATH {
+                return answer
+                    .body(Full::new(Bytes::from(
+                        "{\"relays\":[],\"capabilities\":[\"sessions:read\",\"sessions:operate\"],\"posture_ceiling\":\"ask\"}\n",
+                    )))
+                    .unwrap();
+            }
+            answer.body(Full::new(Bytes::from_static(b"ok"))).unwrap()
+        })
+        .await;
+        let wrong_a = answering_at(&impostor_a, |_| async {
+            http::Response::builder()
+                .status(StatusCode::OK)
+                .body(Full::new(Bytes::from_static(b"{}")))
+                .unwrap()
+        })
+        .await;
+        let wrong_b = answering_at(&impostor_b, |_| async {
+            http::Response::builder()
+                .status(StatusCode::OK)
+                .body(Full::new(Bytes::from_static(b"{}")))
+                .unwrap()
+        })
+        .await;
+        let unsupported_way = custom_tls_way(unsupported_strategy_tls(&serving)).await;
+        let bad_proof_way = custom_tls_way(corrupt_proof_tls(&serving)).await;
+
+        let saved_grant = PeerGrant::new(
+            [
+                PeerCapability::SessionsRead,
+                PeerCapability::SessionsOperate,
+            ],
+            crate::protocol::PostureCeiling::Ask,
+        );
+        let saved_identity = Some(saved_identity_details(serving.identity()));
+
+        // 1. Wrong pin + unsupported strategy + failed proof ahead of valid route -> valid wins.
+        {
+            let data = tempfile::tempdir().unwrap();
+            let redeemer = holding_with_ways(
+                redeemer(&data),
+                &serving,
+                vec![
+                    wrong_a.clone(),
+                    unsupported_way.clone(),
+                    bad_proof_way.clone(),
+                    valid_way.clone(),
+                ],
+                saved_grant.clone(),
+            );
+            let refusals = Arc::new(Refusals::default());
+            redeemer.attach(refusals.clone());
+
+            let health = redeemer
+                .probe_remote("workstation")
+                .await
+                .unwrap_or_else(|failure| panic!("{}", failure.message));
+            assert_eq!(health.status, RemoteStatus::Available);
+            let carried = redeemer
+                .ask_remote(
+                    "workstation",
+                    Request::get("/v1/sessions")
+                        .body(Full::<Bytes>::default())
+                        .unwrap(),
+                    None,
+                    1024,
+                )
+                .await
+                .unwrap_or_else(|failure| panic!("{}", failure.message));
+            assert!(matches!(carried, Carried::Answered(_)));
+            assert_eq!(refusals.0.load(Ordering::SeqCst), 0);
+            let stored = redeemer.stored_remote("workstation").ok().unwrap();
+            assert_eq!(stored.remote.status, RemoteStatus::Available);
+            assert_eq!(stored.remote.grant(), Some(saved_grant.clone()));
+            assert_eq!(stored.remote.identity, saved_identity);
+            redeemer.shutdown().await;
+        }
+
+        // 2. All wrong pins, unsupported strategy only, and failed proof only:
+        //    NONE may mark Revoked or clobber pairing, grants, or saved state.
+        for (label, bad_ways) in [
+            ("all wrong pins", vec![wrong_a.clone(), wrong_b.clone()]),
+            ("unsupported strategy", vec![unsupported_way.clone()]),
+            ("failed proof", vec![bad_proof_way.clone()]),
+        ] {
+            let data = tempfile::tempdir().unwrap();
+            let redeemer = holding_with_ways(
+                redeemer(&data),
+                &serving,
+                bad_ways.clone(),
+                saved_grant.clone(),
+            );
+            let refusals = Arc::new(Refusals::default());
+            redeemer.attach(refusals.clone());
+
+            // ask_remote fails with PairingConnectionFailed and does not mutate stored status/state.
+            let ask_err = redeemer
+                .ask_remote(
+                    "workstation",
+                    Request::get("/v1/sessions")
+                        .body(Full::<Bytes>::default())
+                        .unwrap(),
+                    None,
+                    1024,
+                )
+                .await
+                .err()
+                .expect("bad ways cannot answer ask_remote");
+            assert_eq!(
+                ask_err.code,
+                SessionErrorCode::PairingConnectionFailed,
+                "{label}: must never report PairingAuthenticationFailed"
+            );
+            assert_eq!(refusals.0.load(Ordering::SeqCst), 0, "{label}");
+            let after_ask = redeemer.stored_remote("workstation").ok().unwrap();
+            assert_eq!(after_ask.remote.status, RemoteStatus::Available, "{label}");
+            assert_eq!(
+                after_ask.remote.grant(),
+                Some(saved_grant.clone()),
+                "{label}"
+            );
+            assert_eq!(after_ask.remote.identity, saved_identity, "{label}");
+            assert_eq!(after_ask.remote.icon.as_deref(), Some("desktop"), "{label}");
+            assert_eq!(after_ask.remote.ways, bad_ways, "{label}");
+
+            // probe_remote reports Unavailable (never Revoked) and preserves pairing, grants, and saved state.
+            let health = redeemer
+                .probe_remote("workstation")
+                .await
+                .unwrap_or_else(|failure| panic!("{label}: {}", failure.message));
+            assert_eq!(
+                health.status,
+                RemoteStatus::Unavailable,
+                "{label}: probe must report Unavailable, never Revoked"
+            );
+            assert_eq!(refusals.0.load(Ordering::SeqCst), 0, "{label}");
+            let after_probe = redeemer.stored_remote("workstation").ok().unwrap();
+            assert_eq!(
+                after_probe.remote.status,
+                RemoteStatus::Unavailable,
+                "{label}"
+            );
+            assert_eq!(
+                after_probe.remote.grant(),
+                Some(saved_grant.clone()),
+                "{label}: grants must be preserved"
+            );
+            assert_eq!(
+                after_probe.remote.identity, saved_identity,
+                "{label}: saved identity details must be preserved"
+            );
+            assert_eq!(
+                after_probe.remote.icon.as_deref(),
+                Some("desktop"),
+                "{label}: icon must be preserved"
+            );
+            assert_eq!(
+                after_probe.remote.ways, bad_ways,
+                "{label}: ways must be preserved"
+            );
+            redeemer.shutdown().await;
+        }
+    }
+
+    /// Concurrent `probe_ways` hitting a wrong-pin way on the same `Redeemer`
+    /// client does not interfere with concurrent `probe_remote` / `ask_remote`
+    /// calls against a valid way.
+    #[tokio::test]
+    async fn concurrent_probe_ways_hitting_wrong_pin_does_not_poison_unrelated_calls() {
+        let data = tempfile::tempdir().unwrap();
+        let serving = IdentityMaterial::fresh();
+        let impostor = IdentityMaterial::fresh();
+        let wrong_way = answering_at(&impostor, |_| async {
+            http::Response::builder()
+                .status(StatusCode::OK)
+                .body(Full::new(Bytes::from_static(b"{}")))
+                .unwrap()
+        })
+        .await;
+        let valid_way = answering_at(&serving, |request| async move {
+            let answer = http::Response::builder().status(StatusCode::OK).header(
+                PAIRING_PROTOCOL_HEADER,
+                PairingProtocol::CURRENT.header_value(),
+            );
+            if request.uri().path() == "/health" {
+                let body = serde_json::json!({
+                    "protocol_version": PairingProtocol::CURRENT.version,
+                });
+                return answer
+                    .body(Full::new(Bytes::from(body.to_string())))
+                    .unwrap();
+            }
+            if request.uri().path() == OFFERED_RELAYS_PATH {
+                return answer
+                    .body(Full::new(Bytes::from_static(b"{\"relays\":[]}\n")))
+                    .unwrap();
+            }
+            answer.body(Full::new(Bytes::from_static(b"ok"))).unwrap()
+        })
+        .await;
+
+        let redeemer = holding_with_ways(
+            redeemer(&data),
+            &serving,
+            vec![wrong_way.clone(), valid_way.clone()],
+            PeerGrant::new(PeerCapability::ALL, crate::protocol::PostureCeiling::Ask),
+        );
+        let refusals = Arc::new(Refusals::default());
+        redeemer.attach(refusals.clone());
+
+        let (ways_res, probe_res, ask_res) = tokio::join!(
+            redeemer.probe_ways("workstation"),
+            redeemer.probe_remote("workstation"),
+            redeemer.ask_remote(
+                "workstation",
+                Request::get("/v1/sessions")
+                    .body(Full::<Bytes>::default())
+                    .unwrap(),
+                None,
+                1024,
+            ),
+        );
+        let standings = ways_res.unwrap_or_else(|failure| panic!("{}", failure.message));
+        assert_eq!(
+            standings,
+            vec![
+                (wrong_way, WayStanding::NotAnswering),
+                (valid_way, WayStanding::Answering),
+            ]
+        );
+        assert_eq!(
+            probe_res
+                .unwrap_or_else(|failure| panic!("{}", failure.message))
+                .status,
+            RemoteStatus::Available
+        );
+        assert!(matches!(ask_res, Ok(Carried::Answered(_))));
+        assert_eq!(refusals.0.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            redeemer
+                .stored_remote("workstation")
+                .ok()
+                .unwrap()
+                .remote
+                .status,
+            RemoteStatus::Available
+        );
+        redeemer.shutdown().await;
+    }
+
+    /// Obsolete responses — a delayed `200 OK` arriving after a newer
+    /// authenticated `401`, a delayed `401` arriving after a newer `200 OK`,
+    /// or an older failed probe finishing after a newer success — cannot write
+    /// stale status or fire stale revocation hooks.
+    #[tokio::test]
+    async fn obsolete_responses_never_overwrite_newer_status_or_fire_revocation() {
+        // 1. Stale `200 OK` arriving after a newer authenticated `401` (tombstone)
+        //    must not overwrite `Revoked` back to `Available`.
+        {
+            let data = tempfile::tempdir().unwrap();
+            let serving = IdentityMaterial::fresh();
+            let first_reached = Arc::new(tokio::sync::Notify::new());
+            let release_first = Arc::new(tokio::sync::Notify::new());
+            let health_calls = Arc::new(AtomicUsize::new(0));
+            let way = answering_at(&serving, {
+                let first_reached = Arc::clone(&first_reached);
+                let release_first = Arc::clone(&release_first);
+                let health_calls = Arc::clone(&health_calls);
+                move |request| {
+                    let first_reached = Arc::clone(&first_reached);
+                    let release_first = Arc::clone(&release_first);
+                    let health_calls = Arc::clone(&health_calls);
+                    async move {
+                        let base = http::Response::builder().header(
+                            PAIRING_PROTOCOL_HEADER,
+                            PairingProtocol::CURRENT.header_value(),
+                        );
+                        if request.uri().path() != "/health" {
+                            return base
+                                .status(StatusCode::NOT_FOUND)
+                                .body(Full::<Bytes>::default())
+                                .unwrap();
+                        }
+                        let call = health_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                        if call == 1 {
+                            first_reached.notify_one();
+                            release_first.notified().await;
+                            let body = serde_json::json!({
+                                "protocol_version": PairingProtocol::CURRENT.version,
+                            });
+                            base.status(StatusCode::OK)
+                                .body(Full::new(Bytes::from(body.to_string())))
+                                .unwrap()
+                        } else {
+                            base.status(StatusCode::UNAUTHORIZED)
+                                .body(Full::<Bytes>::default())
+                                .unwrap()
+                        }
+                    }
+                }
+            })
+            .await;
+
+            let redeemer = holding(redeemer(&data), &serving, way);
+            let refusals = Arc::new(Refusals::default());
+            redeemer.attach(refusals.clone());
+
+            let stale_probe = tokio::spawn({
+                let redeemer = redeemer.clone();
+                async move { redeemer.probe_remote("workstation").await }
+            });
+            first_reached.notified().await;
+
+            let revoked = redeemer
+                .probe_remote("workstation")
+                .await
+                .unwrap_or_else(|failure| panic!("{}", failure.message));
+            assert_eq!(revoked.status, RemoteStatus::Revoked);
+            assert_eq!(
+                redeemer
+                    .stored_remote("workstation")
+                    .ok()
+                    .unwrap()
+                    .remote
+                    .status,
+                RemoteStatus::Revoked
+            );
+            assert_eq!(refusals.0.load(Ordering::SeqCst), 1);
+
+            release_first.notify_one();
+            let _ = stale_probe.await.unwrap();
+            assert_eq!(
+                redeemer
+                    .stored_remote("workstation")
+                    .ok()
+                    .unwrap()
+                    .remote
+                    .status,
+                RemoteStatus::Revoked,
+                "obsolete 200 OK must not overwrite newer authenticated Revoked status"
+            );
+            redeemer.shutdown().await;
+        }
+
+        // 2. Stale `401 Unauthorized` arriving after a newer `200 OK` must not
+        //    overwrite `Available` with `Revoked` or fire `hooks.refused`.
+        {
+            let data = tempfile::tempdir().unwrap();
+            let serving = IdentityMaterial::fresh();
+            let first_reached = Arc::new(tokio::sync::Notify::new());
+            let release_first = Arc::new(tokio::sync::Notify::new());
+            let health_calls = Arc::new(AtomicUsize::new(0));
+            let way = answering_at(&serving, {
+                let first_reached = Arc::clone(&first_reached);
+                let release_first = Arc::clone(&release_first);
+                let health_calls = Arc::clone(&health_calls);
+                move |request| {
+                    let first_reached = Arc::clone(&first_reached);
+                    let release_first = Arc::clone(&release_first);
+                    let health_calls = Arc::clone(&health_calls);
+                    async move {
+                        let base = http::Response::builder().header(
+                            PAIRING_PROTOCOL_HEADER,
+                            PairingProtocol::CURRENT.header_value(),
+                        );
+                        if request.uri().path() != "/health" {
+                            return base
+                                .status(StatusCode::NOT_FOUND)
+                                .body(Full::<Bytes>::default())
+                                .unwrap();
+                        }
+                        let call = health_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                        if call == 1 {
+                            first_reached.notify_one();
+                            release_first.notified().await;
+                            base.status(StatusCode::UNAUTHORIZED)
+                                .body(Full::<Bytes>::default())
+                                .unwrap()
+                        } else {
+                            let body = serde_json::json!({
+                                "protocol_version": PairingProtocol::CURRENT.version,
+                            });
+                            base.status(StatusCode::OK)
+                                .body(Full::new(Bytes::from(body.to_string())))
+                                .unwrap()
+                        }
+                    }
+                }
+            })
+            .await;
+
+            let redeemer = holding(redeemer(&data), &serving, way);
+            let refusals = Arc::new(Refusals::default());
+            redeemer.attach(refusals.clone());
+
+            let stale_revocation = tokio::spawn({
+                let redeemer = redeemer.clone();
+                async move { redeemer.probe_remote("workstation").await }
+            });
+            first_reached.notified().await;
+
+            let healthy = redeemer
+                .probe_remote("workstation")
+                .await
+                .unwrap_or_else(|failure| panic!("{}", failure.message));
+            assert_eq!(healthy.status, RemoteStatus::Available);
+
+            release_first.notify_one();
+            let _ = stale_revocation.await.unwrap();
+            assert_eq!(
+                redeemer
+                    .stored_remote("workstation")
+                    .ok()
+                    .unwrap()
+                    .remote
+                    .status,
+                RemoteStatus::Available,
+                "obsolete 401 must not overwrite newer Available status"
+            );
+            assert_eq!(
+                refusals.0.load(Ordering::SeqCst),
+                0,
+                "obsolete 401 must not fire revocation hooks"
+            );
+            redeemer.shutdown().await;
+        }
+
+        // 3. Stale failed probe (`Unavailable`) started before a newer `Available`
+        //    observation must not overwrite `Available` with `Unavailable`.
+        {
+            let data = tempfile::tempdir().unwrap();
+            let serving = IdentityMaterial::fresh();
+            let silent = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let silent_way = Way::Direct(silent.local_addr().unwrap());
+            let silent_accepted = Arc::new(tokio::sync::Notify::new());
+            let accepted_notify = Arc::clone(&silent_accepted);
+            let silent_task = tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Ok((socket, _)) = silent.accept().await {
+                    accepted_notify.notify_one();
+                    held.push(socket);
+                }
+            });
+
+            let redeemer = Redeemer::new(
+                data.path(),
+                PairingProtocol::CURRENT,
+                Arc::new(GivenIdentity(IdentityMaterial::fresh())),
+                RedeemerTimings {
+                    handshake_timeout: Duration::from_millis(120),
+                    ..RedeemerTimings::default()
+                },
+            )
+            .unwrap();
+            let redeemer = holding(redeemer, &serving, silent_way);
+            let remote = redeemer.stored_remote("workstation").ok().unwrap();
+
+            let stale_probe = tokio::spawn({
+                let redeemer = redeemer.clone();
+                async move { redeemer.probe_remote("workstation").await }
+            });
+            silent_accepted.notified().await;
+
+            // A newer observation succeeds while the stale probe is still timing out.
+            let newer_obs = redeemer.next_observation();
+            assert!(redeemer.record_remote_status(&remote, RemoteStatus::Available, newer_obs));
+
+            let stale_health = stale_probe
+                .await
+                .unwrap()
+                .unwrap_or_else(|failure| panic!("{}", failure.message));
+            assert_eq!(stale_health.status, RemoteStatus::Unavailable);
+            assert_eq!(
+                redeemer
+                    .stored_remote("workstation")
+                    .ok()
+                    .unwrap()
+                    .remote
+                    .status,
+                RemoteStatus::Available,
+                "stale Unavailable probe must not overwrite newer Available status"
+            );
+            silent_task.abort();
+            redeemer.shutdown().await;
+        }
+    }
+
+    /// Paused peers stay `Available` on `/health` (recording their empty grant)
+    /// and on `403 Forbidden` proxied calls; only a real authenticated `401`
+    /// tombstone from the pinned server marks the remote `Revoked`.
+    #[tokio::test]
+    async fn paused_health_stays_available_and_only_authenticated_tombstone_marks_revoked() {
+        let data = tempfile::tempdir().unwrap();
+        let serving = IdentityMaterial::fresh();
+        let revoked = Arc::new(AtomicBool::new(false));
+        let way = answering_at(&serving, {
+            let revoked = Arc::clone(&revoked);
+            move |request| {
+                let revoked = Arc::clone(&revoked);
+                async move {
+                    let base = http::Response::builder().header(
+                        PAIRING_PROTOCOL_HEADER,
+                        PairingProtocol::CURRENT.header_value(),
+                    );
+                    if revoked.load(Ordering::Acquire) {
+                        return base
+                            .status(StatusCode::UNAUTHORIZED)
+                            .body(Full::<Bytes>::default())
+                            .unwrap();
+                    }
+                    if request.uri().path() == "/health" {
+                        let body = serde_json::json!({
+                            "protocol_version": PairingProtocol::CURRENT.version,
+                            "capabilities": [],
+                            "posture_ceiling": "ask",
+                        });
+                        return base
+                            .status(StatusCode::OK)
+                            .body(Full::new(Bytes::from(body.to_string())))
+                            .unwrap();
+                    }
+                    if request.uri().path() == OFFERED_RELAYS_PATH {
+                        return base
+                            .status(StatusCode::OK)
+                            .body(Full::new(Bytes::from_static(
+                                b"{\"relays\":[],\"capabilities\":[],\"posture_ceiling\":\"ask\"}\n",
+                            )))
+                            .unwrap();
+                    }
+                    // Proxied API request while paused returns 403 Forbidden.
+                    let err = SessionError::capability_required(PeerCapability::SessionsRead);
+                    base.status(StatusCode::FORBIDDEN)
+                        .body(Full::new(Bytes::from(serde_json::to_vec(&err).unwrap())))
+                        .unwrap()
+                }
+            }
+        })
+        .await;
+
+        let redeemer = holding(redeemer(&data), &serving, way);
+        let refusals = Arc::new(Refusals::default());
+        redeemer.attach(refusals.clone());
+
+        // 1. Paused peer: /health is Available with empty grant, never Revoked.
+        let health = redeemer
+            .probe_remote("workstation")
+            .await
+            .unwrap_or_else(|failure| panic!("{}", failure.message));
+        assert_eq!(health.status, RemoteStatus::Available);
+        let stored = redeemer.stored_remote("workstation").ok().unwrap();
+        assert_eq!(stored.remote.status, RemoteStatus::Available);
+        assert_eq!(
+            stored.remote.grant(),
+            Some(PeerGrant::new([], crate::protocol::PostureCeiling::Ask))
+        );
+        assert_eq!(refusals.0.load(Ordering::SeqCst), 0);
+
+        // 2. Paused peer: proxied 403 Forbidden keeps status Available, never Revoked.
+        let Ok(Carried::Answered(forbidden)) = redeemer
+            .ask_remote(
+                "workstation",
+                Request::get("/v1/sessions")
+                    .body(Full::<Bytes>::default())
+                    .unwrap(),
+                None,
+                1024,
+            )
+            .await
+        else {
+            panic!("paused peer answers 403 Forbidden");
+        };
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            redeemer
+                .stored_remote("workstation")
+                .ok()
+                .unwrap()
+                .remote
+                .status,
+            RemoteStatus::Available
+        );
+        assert_eq!(refusals.0.load(Ordering::SeqCst), 0);
+
+        // 3. Real authenticated tombstone 401 from the pinned server marks Revoked.
+        revoked.store(true, Ordering::Release);
+        let probe_revoked = redeemer
+            .probe_remote("workstation")
+            .await
+            .unwrap_or_else(|failure| panic!("{}", failure.message));
+        assert_eq!(probe_revoked.status, RemoteStatus::Revoked);
+        assert_eq!(
+            redeemer
+                .stored_remote("workstation")
+                .ok()
+                .unwrap()
+                .remote
+                .status,
+            RemoteStatus::Revoked
+        );
+        assert_eq!(refusals.0.load(Ordering::SeqCst), 1);
+
+        let ask_revoked = redeemer
+            .ask_remote(
+                "workstation",
+                Request::get("/v1/sessions")
+                    .body(Full::<Bytes>::default())
+                    .unwrap(),
+                None,
+                1024,
+            )
+            .await
+            .err()
+            .expect("revoked server refuses ask_remote");
+        assert_eq!(
+            ask_revoked.code,
+            SessionErrorCode::PairingAuthenticationFailed
+        );
+        assert_eq!(
+            redeemer
+                .stored_remote("workstation")
+                .ok()
+                .unwrap()
+                .remote
+                .status,
+            RemoteStatus::Revoked
+        );
+        redeemer.shutdown().await;
+    }
+
+    /// Withdrawal (`remove_remote`) and removal + re-pair under the same name
+    /// suppress stale `401` and status writes from earlier in-flight requests
+    /// on the previous pairing generation.
+    #[tokio::test]
+    async fn withdrawal_removal_and_re_pair_suppress_stale_revocations_and_status_writes() {
+        // 1. Concurrent withdrawal: an in-flight probe seeing 401 while
+        //    `remove_remote` is withdrawing must return `RemoteNotFound` and
+        //    never fire `hooks.refused`.
+        {
+            let data = tempfile::tempdir().unwrap();
+            let serving = IdentityMaterial::fresh();
+            let withdraw_reached = Arc::new(tokio::sync::Notify::new());
+            let release_withdraw = Arc::new(tokio::sync::Notify::new());
+            let way = answering_at(&serving, {
+                let withdraw_reached = Arc::clone(&withdraw_reached);
+                let release_withdraw = Arc::clone(&release_withdraw);
+                move |request| {
+                    let withdraw_reached = Arc::clone(&withdraw_reached);
+                    let release_withdraw = Arc::clone(&release_withdraw);
+                    async move {
+                        let base = http::Response::builder().header(
+                            PAIRING_PROTOCOL_HEADER,
+                            PairingProtocol::CURRENT.header_value(),
+                        );
+                        if request.uri().path() == PAIRING_WITHDRAWAL_PATH {
+                            withdraw_reached.notify_one();
+                            release_withdraw.notified().await;
+                            return base
+                                .status(StatusCode::NO_CONTENT)
+                                .body(Full::<Bytes>::default())
+                                .unwrap();
+                        }
+                        base.status(StatusCode::UNAUTHORIZED)
+                            .body(Full::<Bytes>::default())
+                            .unwrap()
+                    }
+                }
+            })
+            .await;
+
+            let redeemer = holding(redeemer(&data), &serving, way);
+            let refusals = Arc::new(Refusals::default());
+            redeemer.attach(refusals.clone());
+
+            let removing = tokio::spawn({
+                let redeemer = redeemer.clone();
+                async move { redeemer.remove_remote("workstation").await }
+            });
+            withdraw_reached.notified().await;
+
+            let err = redeemer
+                .probe_remote("workstation")
+                .await
+                .expect_err("probe during active withdrawal returns RemoteNotFound");
+            assert_eq!(err.code, SessionErrorCode::RemoteNotFound);
+            assert_eq!(refusals.0.load(Ordering::SeqCst), 0);
+
+            release_withdraw.notify_one();
+            let removed = removing
+                .await
+                .unwrap()
+                .unwrap_or_else(|failure| panic!("{}", failure.message));
+            assert!(removed.acknowledged);
+            assert!(redeemer.list_remotes().is_empty());
+            assert_eq!(refusals.0.load(Ordering::SeqCst), 0);
+            redeemer.shutdown().await;
+        }
+
+        // 2. Removal + re-pair under the same name and same server pin:
+        //    in-flight `401` and `200` from generation 1 must never overwrite
+        //    generation 2's status or fire `hooks.refused`.
+        {
+            let data = tempfile::tempdir().unwrap();
+            let serving = IdentityMaterial::fresh();
+            let old_probe_reached = Arc::new(tokio::sync::Notify::new());
+            let release_old_probe = Arc::new(tokio::sync::Notify::new());
+            let health_calls = Arc::new(AtomicUsize::new(0));
+            let way = answering_at(&serving, {
+                let old_probe_reached = Arc::clone(&old_probe_reached);
+                let release_old_probe = Arc::clone(&release_old_probe);
+                let health_calls = Arc::clone(&health_calls);
+                move |request| {
+                    let old_probe_reached = Arc::clone(&old_probe_reached);
+                    let release_old_probe = Arc::clone(&release_old_probe);
+                    let health_calls = Arc::clone(&health_calls);
+                    async move {
+                        let base = http::Response::builder().header(
+                            PAIRING_PROTOCOL_HEADER,
+                            PairingProtocol::CURRENT.header_value(),
+                        );
+                        if request.uri().path() == "/v1/pairing/enroll" {
+                            let body = serde_json::json!({
+                                "hostname": "workstation",
+                                "protocol_version": PairingProtocol::CURRENT.version,
+                                "capabilities": ["sessions:read"],
+                                "posture_ceiling": "ask",
+                            });
+                            return base
+                                .status(StatusCode::OK)
+                                .header(http::header::CONTENT_TYPE, "application/json")
+                                .body(Full::new(Bytes::from(body.to_string())))
+                                .unwrap();
+                        }
+                        if request.uri().path() == "/health" {
+                            let call = health_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                            if call == 1 {
+                                old_probe_reached.notify_one();
+                                release_old_probe.notified().await;
+                                return base
+                                    .status(StatusCode::UNAUTHORIZED)
+                                    .body(Full::<Bytes>::default())
+                                    .unwrap();
+                            }
+                            let body = serde_json::json!({
+                                "protocol_version": PairingProtocol::CURRENT.version,
+                                "capabilities": ["sessions:read"],
+                                "posture_ceiling": "ask",
+                            });
+                            return base
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from(body.to_string())))
+                                .unwrap();
+                        }
+                        base.status(StatusCode::NOT_FOUND)
+                            .body(Full::<Bytes>::default())
+                            .unwrap()
+                    }
+                }
+            })
+            .await;
+
+            let redeemer = holding(redeemer(&data), &serving, way.clone());
+            let refusals = Arc::new(Refusals::default());
+            redeemer.attach(refusals.clone());
+            let old_gen = redeemer
+                .stored_remote("workstation")
+                .ok()
+                .unwrap()
+                .generation;
+
+            let old_probe = tokio::spawn({
+                let redeemer = redeemer.clone();
+                async move { redeemer.probe_remote("workstation").await }
+            });
+            old_probe_reached.notified().await;
+
+            // Remove old pairing and re-pair under the same name & pin (new generation).
+            redeemer
+                .delete_remote("workstation")
+                .unwrap_or_else(|failure| panic!("{}", failure.message));
+            let repaired = redeemer
+                .redeem_as(
+                    invited(&serving, way),
+                    RedeemInviteRequest {
+                        invite: String::new().into(),
+                        name: Some("workstation".to_owned()),
+                        ways: Vec::new(),
+                        pair_back: false,
+                    },
+                    Redemption::default(),
+                )
+                .await
+                .unwrap_or_else(|failure| panic!("{}", failure.message));
+            assert_eq!(repaired.status, RemoteStatus::Available);
+            let new_stored = redeemer.stored_remote("workstation").ok().unwrap();
+            assert_ne!(new_stored.generation, old_gen);
+
+            // Release the old generation's held 401 response: it must be
+            // treated as removed-here and leave the new pairing untouched.
+            release_old_probe.notify_one();
+            let old_err = old_probe
+                .await
+                .unwrap()
+                .expect_err("old generation probe sees RemoteNotFound after removal + re-pair");
+            assert_eq!(old_err.code, SessionErrorCode::RemoteNotFound);
+            assert_eq!(refusals.0.load(Ordering::SeqCst), 0);
+            let final_stored = redeemer.stored_remote("workstation").ok().unwrap();
+            assert_eq!(final_stored.generation, new_stored.generation);
+            assert_eq!(final_stored.remote.status, RemoteStatus::Available);
+            assert_eq!(
+                final_stored.remote.grant(),
+                Some(PeerGrant::new(
+                    [PeerCapability::SessionsRead],
+                    crate::protocol::PostureCeiling::Ask,
+                ))
+            );
+            redeemer.shutdown().await;
+        }
     }
 }

@@ -35,8 +35,8 @@ use hyper_util::{
     },
     rt::{TokioExecutor, TokioIo, TokioTimer},
 };
-use rustls::pki_types::ServerName;
-use shaman_identity::{CanonicalIdentity, Fingerprint, SignContext};
+use rustls::{client::ResolvesClientCert, pki_types::ServerName, sign::SingleCertAndKey};
+use shaman_identity::{CanonicalIdentity, DecodeError, Fingerprint, SignContext};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::watch,
@@ -51,7 +51,8 @@ use super::{
     invite_v2::InviteToken,
     no_longer_wanted,
     pq::{
-        AuthenticatedServerConnection, PqPinnedServerVerifier, pq_client_config,
+        AuthenticatedServerConnection, ConnectionAuthError, LeafError, PeerAuthFailure,
+        PqPinnedServerVerifier, certified_client_leaf, pq_client_config_with_resolver,
         pq_tls_connect_with_context,
     },
     relay_refusal, small_answer,
@@ -234,7 +235,7 @@ pub async fn dial_enrollment(
     dialer: WayDialer,
     protocol: crate::PairingProtocol,
     enrollment: &EnrollmentRequest,
-) -> std::result::Result<(EnrollmentResponse, Option<CanonicalIdentity>), PairingFailure> {
+) -> std::result::Result<(EnrollmentResponse, CanonicalIdentity), PairingFailure> {
     let client = paired_http_client(server_pin, identity, Some(enrollment_token), dialer)
         .map_err(internal_pairing_failure)?;
     let enrollment = serde_json::to_vec(enrollment).expect("an enrollment request always encodes");
@@ -261,29 +262,33 @@ pub async fn dial_enrollment(
     })
     .await;
     match enrolled {
-        Ok((_, enrolled)) => Ok((enrolled, client.verifier.verified_identity())),
+        Ok(answered) => Ok((answered.value, answered.server.identity().clone())),
         Err(NoAnswer::Refused(failure)) => Err(failure),
-        Err(NoAnswer::Unreached {
-            unsupported_identity: true,
-            ..
-        }) => Err(PairingFailure::new(
-            SessionErrorCode::PairingAuthenticationFailed,
-            "Update Shaman on this machine to recognise this identity.",
-        )),
-        Err(NoAnswer::Unreached {
-            other_key: true, ..
-        }) => Err(PairingFailure::new(
-            SessionErrorCode::PairingAuthenticationFailed,
-            "offered address presented a key other than the Invite's pinned key",
-        )),
-        Err(NoAnswer::Unreached {
-            refused: Some(refusal),
-            ..
-        }) => Err(PairingFailure::refused(refusal)),
-        Err(NoAnswer::Unreached { .. }) => Err(PairingFailure::new(
-            SessionErrorCode::PairingConnectionFailed,
-            "could not reach an offered address with the Invite's pinned key",
-        )),
+        Err(NoAnswer::Unreached(failures)) => {
+            if failures.unsupported_strategy {
+                Err(PairingFailure::new(
+                    SessionErrorCode::PairingAuthenticationFailed,
+                    "Update Shaman on this machine to recognise this identity.",
+                ))
+            } else if failures.wrong_pin {
+                Err(PairingFailure::new(
+                    SessionErrorCode::PairingAuthenticationFailed,
+                    "offered address presented a key other than the Invite's pinned key",
+                ))
+            } else if failures.failed_proof {
+                Err(PairingFailure::new(
+                    SessionErrorCode::PairingAuthenticationFailed,
+                    "offered address failed identity verification",
+                ))
+            } else if let Some(refusal) = failures.refused {
+                Err(PairingFailure::refused(refusal))
+            } else {
+                Err(PairingFailure::new(
+                    SessionErrorCode::PairingConnectionFailed,
+                    "could not reach an offered address with the Invite's pinned key",
+                ))
+            }
+        }
     }
 }
 
@@ -293,12 +298,9 @@ pub async fn dial_enrollment(
 /// it carry everything asked by that way together, as HTTP/2. Which way carries
 /// each request is chosen as [`PairingHttpClient::carrier`] says.
 pub struct PairingHttpClient {
-    /// The pinned-key PQ mTLS 1.3 connector run over each way's connection,
-    /// asking the Serving Server to carry everything asked by that way together.
-    pub tls: TlsConnector,
-    /// The PQ pinned server verifier tracking wrong-pin rejections, unsupported
-    /// identity failures, and the verified serving [`CanonicalIdentity`].
-    pub verifier: Arc<PqPinnedServerVerifier>,
+    /// The pinned-key PQ mTLS 1.3 factory building a fresh connector and
+    /// attempt-scoped verifier for each connection attempt.
+    pub tls: PinnedTls,
     pub dialer: WayDialer,
     /// The connection each way asked by so far is asked over.
     pub over_ways: StdMutex<HashMap<Way, Arc<SharedConnection>>>,
@@ -325,17 +327,21 @@ pub struct PairingHttpClient {
     /// this Server does, what was asked through this client: so following
     /// what it tells, once that ends, can say whether it has answered since.
     pub answers: AtomicU64,
+    /// Monotonic observation sequence shared with the owning [`super::Redeemer`]
+    /// so every request sent over this client carries an ordering stamp that
+    /// fences obsolete responses.
+    pub observations: Arc<AtomicU64>,
     /// Which of the Pairings made since this Server started the client was
     /// made for, as [`super::StoredRemote`]'s generation says.
     pub generation: u64,
 }
 
 /// Outcome of one coalesced remote-wide way-race dial.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct RemoteDialOutcome {
     pub winner: Option<(Way, Carrier)>,
     pub failed: Vec<Way>,
-    pub refused: Option<RelayRefusal>,
+    pub failures: AttemptFailures,
 }
 
 /// A remote-wide way-race dial shared across concurrent callers asking for the
@@ -400,6 +406,12 @@ impl PairingHttpClient {
     /// very Pairing.
     pub fn pins(&self, server_pin: Fingerprint, generation: u64) -> bool {
         self.dialer.server == server_pin && self.generation == generation
+    }
+
+    /// Allocates the next monotonic observation sequence number for a request
+    /// sent through this client.
+    pub fn next_observation(&self) -> u64 {
+        self.observations.fetch_add(1, Ordering::AcqRel) + 1
     }
 }
 
@@ -466,7 +478,7 @@ impl PairingHttpClient {
             };
             let result = outcome.await;
             asked.failed.extend(result.failed);
-            asked.refused_also(result.refused);
+            asked.failures.merge(&result.failures);
             return result.winner;
         }
         let (mut direct_failed, mut relayed_failed) = (Vec::new(), Vec::new());
@@ -474,7 +486,7 @@ impl PairingHttpClient {
             for way in &direct {
                 match self.over(way).carrier().await {
                     Ok(carrier) => return Some((way.clone(), carrier)),
-                    Err(_) => direct_failed.push(way.clone()),
+                    Err(failure) => direct_failed.push((way.clone(), failure.kind)),
                 }
             }
             None
@@ -483,18 +495,15 @@ impl PairingHttpClient {
             for way in &relayed {
                 match self.over(way).carrier().await {
                     Ok(carrier) => return Some((way.clone(), carrier)),
-                    Err(error) => {
-                        relayed_failed.push((way.clone(), relay_refusal(error.as_ref()).cloned()));
-                    }
+                    Err(failure) => relayed_failed.push((way.clone(), failure.kind)),
                 }
             }
             None
         };
         let carrier = race(dialling, joining, self.dialer.direct_head_start).await;
-        asked.failed.extend(direct_failed);
-        for (way, refused) in relayed_failed {
+        for (way, kind) in direct_failed.into_iter().chain(relayed_failed) {
             asked.failed.push(way);
-            asked.refused_also(refused);
+            asked.failures.record(&kind);
         }
         carrier
     }
@@ -557,7 +566,7 @@ impl PairingHttpClient {
                     for (way, conn) in &direct_conns {
                         match conn.carrier().await {
                             Ok(carrier) => return Some((way.clone(), carrier)),
-                            Err(_) => direct_failed.push(way.clone()),
+                            Err(failure) => direct_failed.push((way.clone(), failure.kind)),
                         }
                     }
                     None
@@ -566,10 +575,7 @@ impl PairingHttpClient {
                     for (way, conn) in &relayed_conns {
                         match conn.carrier().await {
                             Ok(carrier) => return Some((way.clone(), carrier)),
-                            Err(error) => {
-                                relayed_failed
-                                    .push((way.clone(), relay_refusal(error.as_ref()).cloned()));
-                            }
+                            Err(failure) => relayed_failed.push((way.clone(), failure.kind)),
                         }
                     }
                     None
@@ -581,11 +587,11 @@ impl PairingHttpClient {
                 () = async { while interest.changed().await.is_ok() {} } => None,
                 winner = racing => winner,
             };
-            let mut failed = direct_failed;
-            let mut merged_refusal = Asked::default();
-            for (way, refused) in relayed_failed {
+            let mut failed = Vec::new();
+            let mut failures = AttemptFailures::default();
+            for (way, kind) in direct_failed.into_iter().chain(relayed_failed) {
                 failed.push(way);
-                merged_refusal.refused_also(refused);
+                failures.record(&kind);
             }
             {
                 let mut slot = in_flight
@@ -596,19 +602,14 @@ impl PairingHttpClient {
             RemoteDialOutcome {
                 winner,
                 failed,
-                refused: merged_refusal.refused,
+                failures,
             }
         });
         let abort = task.abort_handle();
-        let outcome: Shared<BoxFuture<'static, RemoteDialOutcome>> = async move {
-            task.await.unwrap_or(RemoteDialOutcome {
-                winner: None,
-                failed: Vec::new(),
-                refused: None,
-            })
-        }
-        .boxed()
-        .shared();
+        let outcome: Shared<BoxFuture<'static, RemoteDialOutcome>> =
+            async move { task.await.unwrap_or_default() }
+                .boxed()
+                .shared();
         current.push(InFlightRemoteDial {
             id,
             ways: ways.to_vec(),
@@ -704,7 +705,6 @@ impl PairingHttpClient {
         WayConnector {
             way: way.clone(),
             tls: self.tls.clone(),
-            verifier: self.verifier.clone(),
             dialer: self.dialer.clone(),
             interest: self.interest.subscribe(),
         }
@@ -771,7 +771,9 @@ impl http_body::Body for AnswerBody {
 }
 
 /// What carries one request to a Serving Server: the connection one of its
-/// ways answered by, carrying this request beside whatever else it carries.
+/// ways answered by, carrying this request beside whatever else it carries,
+/// together with the verified Serving Server identity proven by that very
+/// connection's handshake.
 #[derive(Clone)]
 pub struct Carrier {
     pub sender: http2::SendRequest<RequestBody>,
@@ -786,6 +788,9 @@ pub struct Carrier {
     /// What watches the connection's transport, by which it is given up
     /// where it is found no longer to answer; none where nothing does.
     pub liveness: Option<Arc<Liveness<PairedConnection>>>,
+    /// The verified Serving Server identity proven on this connection's fresh
+    /// PQ mTLS 1.3 handshake.
+    pub server: AuthenticatedServerConnection,
 }
 
 impl Carrier {
@@ -871,10 +876,150 @@ pub struct SharedConnection {
     pub made: AtomicU64,
 }
 
+/// Attempt-scoped classification of why one connection attempt to a way
+/// failed, kept local to that attempt rather than inferred from shared
+/// verifier counters.
+#[derive(Clone, Debug)]
+pub enum AttemptFailure {
+    /// The endpoint presented a valid identity whose full 32-byte pin differed
+    /// from the pinned Serving Server.
+    WrongPin {
+        expected: Fingerprint,
+        actual: Fingerprint,
+    },
+    /// The endpoint presented a well-formed identity using an unrecognized
+    /// newer format, strategy, or algorithm.
+    UnsupportedStrategy(DecodeError),
+    /// The endpoint presented a damaged leaf or failed cryptographic proof
+    /// (`CertificateVerify` or post-handshake invariant check).
+    FailedProof,
+    /// The Relay refused the join for a user-actionable reason.
+    RelayRefused(RelayRefusal),
+    /// Transport, proxy, timeout, cancellation, ALPN, or HTTP/2 startup
+    /// failure.
+    ConnectionFailed,
+}
+
+/// A failed attempt to establish a paired HTTP/2 connection over one way.
+#[derive(Clone, Debug)]
+pub struct ConnectFailure {
+    pub kind: AttemptFailure,
+    pub io: Arc<std::io::Error>,
+}
+
+impl std::fmt::Display for AttemptFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WrongPin { expected, actual } => {
+                write!(f, "wrong server pin: expected {expected}, got {actual}")
+            }
+            Self::UnsupportedStrategy(err) => write!(f, "unsupported server identity: {err}"),
+            Self::FailedProof => f.write_str("server identity proof failed"),
+            Self::RelayRefused(refusal) => write!(f, "relay refused join: {refusal}"),
+            Self::ConnectionFailed => f.write_str("connection failed"),
+        }
+    }
+}
+
+impl std::fmt::Display for ConnectFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.kind, self.io)
+    }
+}
+
+impl std::error::Error for ConnectFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.io.as_ref())
+    }
+}
+
+impl ConnectFailure {
+    pub fn connection_failed(io: std::io::Error) -> Self {
+        Self {
+            kind: AttemptFailure::ConnectionFailed,
+            io: Arc::new(io),
+        }
+    }
+
+    pub fn from_open_error(io: std::io::Error) -> Self {
+        let kind = match relay_refusal(&io).cloned() {
+            Some(refusal) => AttemptFailure::RelayRefused(refusal),
+            None => AttemptFailure::ConnectionFailed,
+        };
+        Self {
+            kind,
+            io: Arc::new(io),
+        }
+    }
+
+    pub fn from_peer_auth(failure: Option<PeerAuthFailure>, io: std::io::Error) -> Self {
+        let kind = match failure {
+            Some(PeerAuthFailure::WrongPin { expected, actual }) => {
+                AttemptFailure::WrongPin { expected, actual }
+            }
+            Some(PeerAuthFailure::Unsupported(decode)) => {
+                AttemptFailure::UnsupportedStrategy(decode)
+            }
+            Some(
+                PeerAuthFailure::Damaged(_)
+                | PeerAuthFailure::FailedProof(_)
+                | PeerAuthFailure::NotEligible,
+            ) => AttemptFailure::FailedProof,
+            None => AttemptFailure::ConnectionFailed,
+        };
+        Self {
+            kind,
+            io: Arc::new(io),
+        }
+    }
+
+    pub fn from_connection_auth(
+        verifier_failure: Option<PeerAuthFailure>,
+        err: ConnectionAuthError,
+    ) -> Self {
+        let kind = match verifier_failure {
+            Some(PeerAuthFailure::WrongPin { expected, actual }) => {
+                AttemptFailure::WrongPin { expected, actual }
+            }
+            Some(PeerAuthFailure::Unsupported(decode)) => {
+                AttemptFailure::UnsupportedStrategy(decode)
+            }
+            Some(
+                PeerAuthFailure::Damaged(_)
+                | PeerAuthFailure::FailedProof(_)
+                | PeerAuthFailure::NotEligible,
+            ) => AttemptFailure::FailedProof,
+            None => match &err {
+                ConnectionAuthError::WrongServerPin { expected, actual } => {
+                    AttemptFailure::WrongPin {
+                        expected: *expected,
+                        actual: *actual,
+                    }
+                }
+                ConnectionAuthError::InvalidPeerLeaf(LeafError::UnsupportedIdentity(decode)) => {
+                    AttemptFailure::UnsupportedStrategy(*decode)
+                }
+                _ => AttemptFailure::FailedProof,
+            },
+        };
+        Self {
+            kind,
+            io: Arc::new(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                err,
+            )),
+        }
+    }
+
+    pub fn io_kind(&self) -> std::io::ErrorKind {
+        self.io.kind()
+    }
+}
+
 /// A way's connection as it comes to be made or not, shared by everything
 /// waiting on it.
 pub type MakingConnection =
-    Shared<BoxFuture<'static, std::result::Result<Carrier, Arc<std::io::Error>>>>;
+    Shared<BoxFuture<'static, std::result::Result<Carrier, ConnectFailure>>>;
 
 /// The connection a way is asked over, made or being made.
 pub struct CurrentConnection {
@@ -991,7 +1136,7 @@ impl SharedConnection {
 
     /// What carries a request over this way, once its connection stands: the
     /// connection standing, or the one being made, or one made afresh.
-    pub async fn carrier(self: &Arc<Self>) -> std::result::Result<Carrier, Arc<std::io::Error>> {
+    pub async fn carrier(self: &Arc<Self>) -> std::result::Result<Carrier, ConnectFailure> {
         let (number, connection, waiting) = self.wait_on();
         let _waiting = WaitingOnConnection {
             shared: self.clone(),
@@ -1035,9 +1180,11 @@ impl SharedConnection {
         let making = tokio::spawn(make_connection(connector));
         let abandon = making.abort_handle();
         let connection = async move {
-            making
-                .await
-                .unwrap_or_else(|error| Err(Arc::new(std::io::Error::other(error))))
+            making.await.unwrap_or_else(|error| {
+                Err(ConnectFailure::connection_failed(std::io::Error::other(
+                    error,
+                )))
+            })
         }
         .boxed()
         .shared();
@@ -1103,16 +1250,17 @@ impl Drop for WaitingOnConnection {
 /// handshake.
 pub async fn make_connection(
     connector: WayConnector,
-) -> std::result::Result<Carrier, Arc<std::io::Error>> {
+) -> std::result::Result<Carrier, ConnectFailure> {
     let mut interest = connector.interest.clone();
     let making = async {
         let paired = connector.connect().await?;
-        if paired.0.get_ref().1.alpn_protocol() != Some(MULTIPLEXED) {
-            return Err(std::io::Error::new(
+        if paired.stream.get_ref().1.alpn_protocol() != Some(MULTIPLEXED) {
+            return Err(ConnectFailure::connection_failed(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "the Serving Server would not carry what is asked of it together",
-            ));
+            )));
         }
+        let server = paired.server.clone();
         let (keepalive, startup) = (
             connector.dialer.keepalive,
             connector.dialer.handshake_timeout,
@@ -1133,12 +1281,12 @@ pub async fn make_connection(
             tokio::time::timeout(startup, client.handshake(TokioIo::new(transport)))
                 .await
                 .map_err(|_| {
-                    std::io::Error::new(
+                    ConnectFailure::connection_failed(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
                         "HTTP/2 over the connection did not begin in time",
-                    )
+                    ))
                 })?
-                .map_err(std::io::Error::other)?;
+                .map_err(|err| ConnectFailure::connection_failed(std::io::Error::other(err)))?;
         // The connection ends once nothing can ask over it any longer and
         // what it carries has ended, or as it fails, and its places close
         // with it, so nothing waits on one any longer.
@@ -1150,7 +1298,10 @@ pub async fn make_connection(
         });
         // It stands once the Serving Server has begun HTTP/2 over it too, and
         // from then on is let go once the Serving Server is judged gone.
-        liveness.begun_within(startup).await?;
+        liveness
+            .begun_within(startup)
+            .await
+            .map_err(ConnectFailure::connection_failed)?;
         unless_standing.keep();
         let watched = liveness.clone();
         tokio::spawn(async move { watched.lost(startup, keepalive).await });
@@ -1159,14 +1310,16 @@ pub async fn make_connection(
             places,
             standing: false,
             liveness: Some(liveness),
+            server,
         })
     };
     tokio::select! {
         biased;
-        () = async { while interest.changed().await.is_ok() {} } => Err(no_longer_wanted()),
+        () = async { while interest.changed().await.is_ok() {} } => {
+            Err(ConnectFailure::connection_failed(no_longer_wanted()))
+        }
         made = making => made,
     }
-    .map_err(Arc::new)
 }
 
 /// How a connection to a Serving Server is made by one way: obtained from
@@ -1174,8 +1327,7 @@ pub async fn make_connection(
 #[derive(Clone)]
 pub struct WayConnector {
     pub way: Way,
-    pub tls: TlsConnector,
-    pub verifier: Arc<PqPinnedServerVerifier>,
+    pub tls: PinnedTls,
     pub dialer: WayDialer,
     /// Ends once nothing wants the connection any longer.
     pub interest: watch::Receiver<()>,
@@ -1184,37 +1336,57 @@ pub struct WayConnector {
 impl WayConnector {
     /// A connection to the Serving Server by the way, the fresh pinned-key PQ
     /// mTLS 1.3 handshake done over it, made only for as long as it is wanted.
-    pub async fn connect(&self) -> std::io::Result<PairedConnection> {
+    ///
+    /// Builds a dedicated [`PqPinnedServerVerifier`] for this single attempt
+    /// so pin mismatch, unsupported strategy, and proof failures stay strictly
+    /// local to this attempt and never leak through shared counters.
+    pub async fn connect(&self) -> std::result::Result<PairedConnection, ConnectFailure> {
         let mut interest = self.interest.clone();
         let connecting = async {
             let connection =
-                open_connection(&self.way, &self.dialer, Wanted(self.interest.clone())).await?;
-            let server = ServerName::try_from(SERVING_IDENTITY_NAME)
+                open_connection(&self.way, &self.dialer, Wanted(self.interest.clone()))
+                    .await
+                    .map_err(ConnectFailure::from_open_error)?;
+            let attempt_tls = self
+                .tls
+                .for_attempt()
+                .map_err(|err| ConnectFailure::connection_failed(std::io::Error::other(err)))?;
+            let server_name = ServerName::try_from(SERVING_IDENTITY_NAME)
                 .expect("the Serving identity's name is a TLS server name");
             let sign_ctx = SignContext::local().with_budget(self.dialer.handshake_timeout);
             let paired = tokio::time::timeout(
                 self.dialer.handshake_timeout,
-                pq_tls_connect_with_context(&self.tls, server, connection, sign_ctx),
+                pq_tls_connect_with_context(&attempt_tls.tls, server_name, connection, sign_ctx),
             )
             .await
             .map_err(|_| {
-                std::io::Error::new(
+                ConnectFailure::connection_failed(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     "the Pairing's TLS handshake did not finish in time",
-                )
-            })??;
-            let _auth = AuthenticatedServerConnection::from_client_connection(
+                ))
+            })?
+            .map_err(|err| {
+                ConnectFailure::from_peer_auth(attempt_tls.verifier.last_failure(), err)
+            })?;
+            let server = AuthenticatedServerConnection::from_client_connection(
                 paired.get_ref().1,
-                &self.dialer.server,
+                &self.tls.expected_pin(),
             )
-            .map_err(|err| std::io::Error::new(std::io::ErrorKind::PermissionDenied, err))?;
-            Ok(PairedConnection(paired))
+            .map_err(|err| {
+                ConnectFailure::from_connection_auth(attempt_tls.verifier.last_failure(), err)
+            })?;
+            Ok(PairedConnection {
+                stream: paired,
+                server,
+            })
         };
         // Letting go is heard first, so a connection whose interest has gone
         // makes no more progress, however much is ready to be made.
         tokio::select! {
             biased;
-            () = async { while interest.changed().await.is_ok() {} } => Err(no_longer_wanted()),
+            () = async { while interest.changed().await.is_ok() {} } => {
+                Err(ConnectFailure::connection_failed(no_longer_wanted()))
+            }
             connected = connecting => connected,
         }
     }
@@ -1266,8 +1438,11 @@ impl WayDialer {
 }
 
 /// A connection to a Serving Server over which the pinned-key TLS has been
-/// established.
-pub struct PairedConnection(tokio_rustls::client::TlsStream<Box<dyn ByteStream>>);
+/// established, carrying the verified server identity proven by its handshake.
+pub struct PairedConnection {
+    pub stream: tokio_rustls::client::TlsStream<Box<dyn ByteStream>>,
+    pub server: AuthenticatedServerConnection,
+}
 
 impl AsyncRead for PairedConnection {
     fn poll_read(
@@ -1275,7 +1450,7 @@ impl AsyncRead for PairedConnection {
         context: &mut TaskContext<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.0).poll_read(context, buffer)
+        Pin::new(&mut self.stream).poll_read(context, buffer)
     }
 }
 
@@ -1285,7 +1460,7 @@ impl AsyncWrite for PairedConnection {
         context: &mut TaskContext<'_>,
         buffer: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write(context, buffer)
+        Pin::new(&mut self.stream).poll_write(context, buffer)
     }
 
     fn poll_write_vectored(
@@ -1293,25 +1468,25 @@ impl AsyncWrite for PairedConnection {
         context: &mut TaskContext<'_>,
         buffers: &[std::io::IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write_vectored(context, buffers)
+        Pin::new(&mut self.stream).poll_write_vectored(context, buffers)
     }
 
     fn is_write_vectored(&self) -> bool {
-        self.0.is_write_vectored()
+        self.stream.is_write_vectored()
     }
 
     fn poll_flush(
         mut self: Pin<&mut Self>,
         context: &mut TaskContext<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.0).poll_flush(context)
+        Pin::new(&mut self.stream).poll_flush(context)
     }
 
     fn poll_shutdown(
         mut self: Pin<&mut Self>,
         context: &mut TaskContext<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.0).poll_shutdown(context)
+        Pin::new(&mut self.stream).poll_shutdown(context)
     }
 }
 
@@ -1322,16 +1497,41 @@ pub enum WayAttempt<T> {
     Rejected(PairingFailure),
 }
 
-/// What has become of asking a Serving Server by its ways so far: the ways
-/// that have failed it, not to be dialled again, and why a Relay way was
-/// refused, where its user can act on it.
-#[derive(Default)]
-pub struct Asked {
-    pub failed: Vec<Way>,
+/// Attempt-scoped failure facts collected across the ways tried for a single
+/// [`first_answer`] call (or coalesced dial).
+#[derive(Clone, Debug, Default)]
+pub struct AttemptFailures {
+    /// At least one attempt saw a valid identity with a different full pin.
+    pub wrong_pin: bool,
+    /// At least one attempt saw a well-formed identity with an unsupported
+    /// format, strategy, or algorithm.
+    pub unsupported_strategy: bool,
+    /// At least one attempt saw a damaged leaf or failed cryptographic proof.
+    pub failed_proof: bool,
+    /// Highest-precedence user-actionable Relay refusal seen across attempts.
     pub refused: Option<RelayRefusal>,
 }
 
-impl Asked {
+impl AttemptFailures {
+    /// Records one failed connection attempt's classification.
+    pub fn record(&mut self, kind: &AttemptFailure) {
+        match kind {
+            AttemptFailure::WrongPin { .. } => self.wrong_pin = true,
+            AttemptFailure::UnsupportedStrategy(_) => self.unsupported_strategy = true,
+            AttemptFailure::FailedProof => self.failed_proof = true,
+            AttemptFailure::RelayRefused(refusal) => self.refused_also(Some(refusal.clone())),
+            AttemptFailure::ConnectionFailed => {}
+        }
+    }
+
+    /// Merges attempt-scoped failure facts from a coalesced dial into `self`.
+    pub fn merge(&mut self, other: &Self) {
+        self.wrong_pin |= other.wrong_pin;
+        self.unsupported_strategy |= other.unsupported_strategy;
+        self.failed_proof |= other.failed_proof;
+        self.refused_also(other.refused.clone());
+    }
+
     /// Holds `refused` as why a Relay way was refused where nothing is held
     /// yet — or where it is more for the user to do themselves than what is
     /// held: a login, then logging in under one Account, before a cap the
@@ -1356,23 +1556,36 @@ impl Asked {
     }
 }
 
+/// What has become of asking a Serving Server by its ways so far: the ways
+/// that have failed it, not to be dialled again, and the attempt-scoped
+/// failure facts observed across those ways.
+#[derive(Default)]
+pub struct Asked {
+    pub failed: Vec<Way>,
+    pub failures: AttemptFailures,
+}
+
+/// What a Serving Server answered over one proven connection.
+pub struct Answered<T> {
+    pub way: Way,
+    pub server: AuthenticatedServerConnection,
+    pub observation: u64,
+    pub value: T,
+}
+
 /// How asking a Serving Server by its ways came to nothing.
 pub enum NoAnswer {
-    /// It answered with a refusal.
+    /// The pinned Serving Server itself answered with a refusal over a proven
+    /// connection.
     Refused(PairingFailure),
-    /// No way reached it: whether one presented an unsupported identity kind,
-    /// whether one presented a key other than its pinned key, and the first
-    /// Relay way refused for a reason its user can act on.
-    Unreached {
-        unsupported_identity: bool,
-        other_key: bool,
-        refused: Option<RelayRefusal>,
-    },
+    /// No way reached the pinned Serving Server.
+    Unreached(AttemptFailures),
 }
 
 /// Asks the Serving Server `client` reaches what `asking` makes, carried as
 /// [`PairingHttpClient::carrier`] chooses from `ways`, judging each answer as
-/// `judging` does, until a way answers or refuses: the way that answered, and
+/// `judging` does, until a way answers or refuses: the winning way, its proven
+/// [`AuthenticatedServerConnection`], its observation sequence number, and
 /// what came of it. A way whose answer is judged one to try past is not
 /// dialled again, and what went over a connection standing from before that
 /// had ended meanwhile is asked again over another.
@@ -1381,31 +1594,33 @@ pub async fn first_answer<T, F, Fut>(
     ways: &[Way],
     mut asking: impl FnMut() -> Request<RequestBody>,
     mut judging: F,
-) -> std::result::Result<(Way, T), NoAnswer>
+) -> std::result::Result<Answered<T>, NoAnswer>
 where
     F: FnMut(std::result::Result<Answer, Unanswered>) -> Fut,
     Fut: Future<Output = WayAttempt<T>>,
 {
-    let rejected_before = client.verifier.wrong_pin_rejections();
-    let unsupported_before = client.verifier.unsupported_identity_rejections();
     let mut asked = Asked::default();
     while let Some((way, carrier)) = client.carrier(ways, &mut asked).await {
+        let server = carrier.server.clone();
+        let observation = client.next_observation();
         let answer = carrier.send(asking()).await;
         if answer.as_ref().is_err_and(|unanswered| unanswered.stale) {
             continue;
         }
         match judging(answer).await {
-            WayAttempt::Answered(answer) => return Ok((way, answer)),
+            WayAttempt::Answered(value) => {
+                return Ok(Answered {
+                    way,
+                    server,
+                    observation,
+                    value,
+                });
+            }
             WayAttempt::TryNext => asked.failed.push(way),
             WayAttempt::Rejected(failure) => return Err(NoAnswer::Refused(failure)),
         }
     }
-    Err(NoAnswer::Unreached {
-        unsupported_identity: client.verifier.unsupported_identity_rejections()
-            != unsupported_before,
-        other_key: client.verifier.wrong_pin_rejections() != rejected_before,
-        refused: asked.refused,
-    })
+    Err(NoAnswer::Unreached(asked.failures))
 }
 
 pub fn paired_http_client(
@@ -1420,30 +1635,56 @@ pub fn paired_http_client(
     ))
 }
 
-/// The pinned-key PQ mTLS 1.3 configuration a Serving Server is asked through,
-/// presenting an RFC 9925 unsigned leaf. Each connection's handshake signs
-/// anew: no TLS resumption or tickets are permitted (ADR-0108, ADR-0115).
-#[derive(Clone)]
-pub struct PinnedTls {
+/// One connection attempt's private TLS connector and pinned server verifier.
+pub struct AttemptTls {
     pub tls: TlsConnector,
     pub verifier: Arc<PqPinnedServerVerifier>,
 }
 
+/// The pinned-key PQ mTLS 1.3 factory a Serving Server is asked through,
+/// presenting an RFC 9925 unsigned leaf. Each connection attempt builds a
+/// fresh `TlsConnector` with its own [`PqPinnedServerVerifier`] and signs
+/// anew: no TLS resumption, no tickets, and no shared verifier counters across
+/// attempts (ADR-0108, ADR-0115).
+#[derive(Clone)]
+pub struct PinnedTls {
+    expected_pin: Fingerprint,
+    client_cert: Arc<dyn ResolvesClientCert>,
+}
+
 impl PinnedTls {
-    /// The PQ mTLS 1.3 configuration pinning `server_pin`, proving `identity`,
+    /// The PQ mTLS 1.3 factory pinning `server_pin`, proving `identity`,
     /// carrying `enrollment_token` in the unsigned client leaf CN when enrolling.
     pub fn new(
         server_pin: Fingerprint,
         identity: &IdentityMaterial,
         enrollment_token: Option<&InviteToken>,
     ) -> Result<Self> {
-        let pq = pq_client_config(
-            server_pin,
-            &identity.signer,
-            enrollment_token,
+        let client_cert: Arc<dyn ResolvesClientCert> = Arc::new(SingleCertAndKey::from(
+            certified_client_leaf(&identity.signer, enrollment_token),
+        ));
+        let tls = Self {
+            expected_pin: server_pin,
+            client_cert,
+        };
+        let _ = tls.for_attempt()?;
+        Ok(tls)
+    }
+
+    /// The full 32-byte Serving Server identity pin enforced by every attempt.
+    pub const fn expected_pin(&self) -> Fingerprint {
+        self.expected_pin
+    }
+
+    /// Builds a fresh `TlsConnector` paired with a private, attempt-scoped
+    /// [`PqPinnedServerVerifier`] for one connection attempt.
+    pub fn for_attempt(&self) -> Result<AttemptTls> {
+        let pq = pq_client_config_with_resolver(
+            self.expected_pin,
+            self.client_cert.clone(),
             vec![MULTIPLEXED.to_vec()],
         )?;
-        Ok(Self {
+        Ok(AttemptTls {
             tls: TlsConnector::from(pq.config),
             verifier: pq.verifier,
         })
@@ -1454,8 +1695,7 @@ impl PairingHttpClient {
     /// The client asking over `tls`, dialling as `dialer` does.
     pub fn asking_over(tls: PinnedTls, dialer: WayDialer) -> Self {
         Self {
-            tls: tls.tls,
-            verifier: tls.verifier,
+            tls,
             dialer,
             over_ways: StdMutex::default(),
             in_flight_dial: Arc::default(),
@@ -1465,6 +1705,7 @@ impl PairingHttpClient {
             direct_retry: Arc::default(),
             following: watch::Sender::new(Following::Unfollowed),
             answers: AtomicU64::default(),
+            observations: Arc::new(AtomicU64::new(0)),
             generation: 0,
         }
     }
@@ -1548,7 +1789,6 @@ mod tests {
         let connector = WayConnector {
             way,
             tls: client.tls.clone(),
-            verifier: client.verifier.clone(),
             dialer: client.dialer.clone(),
             interest,
         };
@@ -1557,12 +1797,12 @@ mod tests {
         for _ in 0..64 {
             let connected = connector.connect().await;
             assert_eq!(
-                connected.err().map(|error| error.kind()),
+                connected.err().map(|error| error.io_kind()),
                 Some(std::io::ErrorKind::Interrupted)
             );
             let joined = make_connection(connector.clone()).await;
             assert_eq!(
-                joined.err().map(|error| error.kind()),
+                joined.err().map(|error| error.io_kind()),
                 Some(std::io::ErrorKind::Interrupted),
                 "a joined stream begun for interest let go asks nothing either"
             );
@@ -1676,7 +1916,7 @@ mod tests {
         .await
         .expect("the joined stream is settled long before its keepalive would give it up");
         assert_eq!(
-            joined.err().map(|error| error.kind()),
+            joined.err().map(|error| error.io_kind()),
             Some(std::io::ErrorKind::TimedOut),
             "a joined stream over which HTTP/2 never begins does not stand"
         );
@@ -1705,7 +1945,7 @@ mod tests {
         .await
         .expect("it is settled as it ends, and not by any timeout");
         assert_eq!(
-            joined.err().map(|error| error.kind()),
+            joined.err().map(|error| error.io_kind()),
             Some(std::io::ErrorKind::ConnectionAborted),
             "it is given up for having ended, and for nothing else"
         );
@@ -2150,6 +2390,7 @@ mod tests {
             places: Arc::new(tokio::sync::Semaphore::new(STREAMS_AT_ONCE as usize)),
             standing: false,
             liveness: None,
+            server: AuthenticatedServerConnection::for_test(identity.identity().clone()),
         };
         let connection = async move { Ok(standing) }.boxed().shared();
         connection.clone().await.unwrap();
@@ -2264,7 +2505,7 @@ mod tests {
                 .unwrap()
         };
         let got = first_answer(&client, &ways, getting, judging(true)).await;
-        assert!(matches!(got, Err(NoAnswer::Unreached { .. })));
+        assert!(matches!(got, Err(NoAnswer::Unreached(_))));
         assert_eq!(
             (first.counts(), second.counts()),
             ((2, 2), (1, 1)),
@@ -2524,7 +2765,7 @@ mod tests {
             Way::Relay("https://relay.invalid".to_owned()),
             Way::Wsl { port: wsl_port },
         ];
-        let (answered_way, ()) = first_answer(
+        let answered = first_answer(
             &client,
             &ways,
             || {
@@ -2537,7 +2778,8 @@ mod tests {
         .await
         .ok()
         .expect("WSL way answered");
-        assert_eq!(answered_way, Way::Wsl { port: wsl_port });
+        assert_eq!(answered.way, Way::Wsl { port: wsl_port });
+        assert_eq!(answered.server.fingerprint(), identity.fingerprint());
         assert_eq!(
             relays.asked.load(Ordering::Acquire),
             0,
@@ -2624,5 +2866,485 @@ mod tests {
         assert_eq!(server_accepts.load(Ordering::Acquire), 1);
         assert_eq!(relays.asked.load(Ordering::Acquire), 0);
         server_task.abort();
+    }
+
+    /// A concurrent unrelated call hitting a wrong-pin server on the same
+    /// `PairingHttpClient` must not bleed into another call whose own ways
+    /// failed only with connection errors.
+    #[tokio::test]
+    async fn concurrent_wrong_pin_on_another_way_does_not_poison_an_unrelated_call() {
+        let pinned = IdentityMaterial::fresh();
+        let impostor = IdentityMaterial::fresh();
+        let wrong_pin_server = DirectStandIn::start(&impostor, Treating::Answering).await;
+        // A TCP listener that accepts and holds sockets silent so the unrelated
+        // call times out while the wrong-pin call runs concurrently on the same client.
+        let silent_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let silent_addr = silent_listener.local_addr().unwrap();
+        let silent_accepted = Arc::new(tokio::sync::Notify::new());
+        let accepted_notify = Arc::clone(&silent_accepted);
+        let silent_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = silent_listener.accept().await {
+                accepted_notify.notify_one();
+                held.push(socket);
+            }
+        });
+
+        let dialer = WayDialer {
+            proxies: DirectProxies::given("", ""),
+            relays: GivenRelays::default(),
+            wsl: Arc::new(crate::UnsupportedWslTransport),
+            server: pinned.fingerprint(),
+            handshake_timeout: tokio::time::Duration::from_millis(80),
+            direct_head_start: tokio::time::Duration::from_millis(20),
+            direct_retry_interval: tokio::time::Duration::from_secs(5),
+            keepalive: TEST_KEEPALIVE,
+        };
+        let client =
+            Arc::new(paired_http_client(pinned.fingerprint(), &pinned, None, dialer).unwrap());
+        let asking = || {
+            Request::get("/health")
+                .body(RequestBody::default())
+                .unwrap()
+        };
+
+        let unrelated_way = [Way::Direct(silent_addr)];
+        let wrong_pin_way = [Way::Direct(wrong_pin_server.address)];
+
+        let unrelated_client = Arc::clone(&client);
+        let unrelated = tokio::spawn(async move {
+            first_answer(
+                &unrelated_client,
+                &unrelated_way,
+                asking,
+                answered_if_successful,
+            )
+            .await
+        });
+
+        // Wait until the unrelated call is mid-handshake on the silent way,
+        // then run a separate call on the wrong-pin way over the SAME client.
+        silent_accepted.notified().await;
+        let wrong_result =
+            first_answer(&client, &wrong_pin_way, asking, answered_if_successful).await;
+        assert!(matches!(
+            wrong_result,
+            Err(NoAnswer::Unreached(AttemptFailures {
+                wrong_pin: true,
+                unsupported_strategy: false,
+                failed_proof: false,
+                ..
+            }))
+        ));
+
+        let unrelated_result = unrelated.await.unwrap();
+        assert!(
+            matches!(
+                unrelated_result,
+                Err(NoAnswer::Unreached(AttemptFailures {
+                    wrong_pin: false,
+                    unsupported_strategy: false,
+                    failed_proof: false,
+                    ..
+                }))
+            ),
+            "unrelated call must not inherit wrong_pin from a concurrent call on another way"
+        );
+        silent_task.abort();
+    }
+
+    /// Starts a direct TCP stand-in serving `tls` that answers every HTTP/2
+    /// request with `body`.
+    async fn start_custom_tls_stand_in(
+        tls: TlsAcceptor,
+        body: &'static str,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let tls = tls.clone();
+                tokio::spawn(async move {
+                    let Ok(stream) = tls.accept(socket).await else {
+                        return;
+                    };
+                    let answering =
+                        hyper::service::service_fn(move |_req: Request<Incoming>| async move {
+                            Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                                RequestBody::from(body),
+                            ))
+                        });
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), answering)
+                        .await;
+                });
+            }
+        });
+        (address, task)
+    }
+
+    /// Builds a `TlsAcceptor` presenting a well-formed RFC 9925 leaf with an
+    /// unrecognized future identity strategy byte (`0x04`).
+    fn unsupported_strategy_stand_in(identity: &IdentityMaterial) -> TlsAcceptor {
+        let leaf = crate::pq::leaf::testing::custom_unsigned_leaf(
+            0x01,
+            0x04,
+            identity.identity().spki_der(),
+            None,
+        );
+        let certified = crate::pq::tls::certified_custom_leaf(leaf, &identity.signer);
+        let resolver = Arc::new(SingleCertAndKey::from(certified));
+        let pq = crate::pq::pq_server_config_with_resolver(
+            resolver,
+            Arc::new(AllowAnyClient),
+            vec![MULTIPLEXED.to_vec()],
+        )
+        .unwrap();
+        TlsAcceptor::from(pq.config)
+    }
+
+    /// Builds a `TlsAcceptor` presenting `identity`'s exact pinned leaf but
+    /// corrupting every TLS 1.3 `CertificateVerify` signature byte.
+    fn corrupt_proof_stand_in(identity: &IdentityMaterial) -> TlsAcceptor {
+        let honest_signer = identity.signer.clone();
+        let bad_signer = shaman_identity::IdentitySigner::new(
+            shaman_identity::CallbackSigner::new(identity.identity().clone(), move |message| {
+                let mut sig = honest_signer.sign(message)?;
+                sig[0] ^= 0xFF;
+                Ok(sig)
+            }),
+        );
+        let pq = crate::pq::pq_server_config(
+            &bad_signer,
+            Arc::new(AllowAnyClient),
+            vec![MULTIPLEXED.to_vec()],
+            true,
+        )
+        .unwrap();
+        TlsAcceptor::from(pq.config)
+    }
+
+    /// A wrong-pin way racing a valid direct way or valid relay way fails only
+    /// its own attempt; the valid route wins and attaches its proven
+    /// [`AuthenticatedServerConnection`] to the winning carrier and enrollment.
+    #[tokio::test]
+    async fn wrong_pin_racing_valid_direct_and_relay_routes_attaches_winning_identity() {
+        let pinned = IdentityMaterial::fresh();
+        let impostor = IdentityMaterial::fresh();
+        let peer = IdentityMaterial::fresh();
+
+        let wrong = DirectStandIn::start(&impostor, Treating::Answering).await;
+        let valid = DirectStandIn::start(&pinned, Treating::Answering).await;
+
+        // 1. Direct wrong pin ahead of valid direct way.
+        let client = asking_directly(&pinned);
+        let ways = [Way::Direct(wrong.address), Way::Direct(valid.address)];
+        let answered = first_answer(
+            &client,
+            &ways,
+            || {
+                Request::get("/health")
+                    .body(RequestBody::default())
+                    .unwrap()
+            },
+            answered_if_successful,
+        )
+        .await
+        .ok()
+        .expect("valid direct way wins past wrong pin");
+        assert_eq!(answered.way, Way::Direct(valid.address));
+        assert_eq!(answered.server.identity(), pinned.identity());
+        assert_eq!(answered.server.fingerprint(), pinned.fingerprint());
+
+        // 2. Direct wrong pin racing a valid Relay way.
+        let shut = Arc::new(AtomicBool::new(false));
+        let relays = Arc::new(ValvedAnswering {
+            tls: standing_in(&pinned),
+            shut,
+            joined: AtomicU64::new(0),
+        });
+        let dialer = dialling(&pinned, relays, tokio::time::Duration::from_secs(5));
+        let relay_client = paired_http_client(pinned.fingerprint(), &peer, None, dialer).unwrap();
+        let relay_way = Way::Relay("https://relay.invalid".to_owned());
+        let raced = first_answer(
+            &relay_client,
+            &[Way::Direct(wrong.address), relay_way.clone()],
+            || {
+                Request::get("/health")
+                    .body(RequestBody::default())
+                    .unwrap()
+            },
+            answered_if_successful,
+        )
+        .await
+        .ok()
+        .expect("valid relay way wins past wrong-pin direct way");
+        assert_eq!(raced.way, relay_way);
+        assert_eq!(raced.server.identity(), pinned.identity());
+
+        // 3. Enrolment with wrong-pin way ahead of valid way returns the
+        //    winning connection's proven CanonicalIdentity.
+        let (enroll_addr, enroll_task) = start_custom_tls_stand_in(
+            standing_in(&pinned),
+            r#"{"hostname":"desk","protocol_version":147}"#,
+        )
+        .await;
+        let enroll_dialer = WayDialer {
+            proxies: DirectProxies::given("", ""),
+            relays: GivenRelays::default(),
+            wsl: Arc::new(crate::UnsupportedWslTransport),
+            server: pinned.fingerprint(),
+            handshake_timeout: tokio::time::Duration::from_secs(5),
+            direct_head_start: tokio::time::Duration::from_millis(20),
+            direct_retry_interval: tokio::time::Duration::from_secs(5),
+            keepalive: TEST_KEEPALIVE,
+        };
+        let token = InviteToken::from_bytes([0x42; InviteToken::LEN]);
+        let (enrolled, proven_identity) = dial_enrollment(
+            &[Way::Direct(wrong.address), Way::Direct(enroll_addr)],
+            pinned.fingerprint(),
+            &token,
+            &peer,
+            enroll_dialer,
+            crate::PairingProtocol::CURRENT,
+            &EnrollmentRequest {
+                protocol_version: crate::PairingProtocol::CURRENT.version,
+                phase: crate::EnrollmentPhase::Prepare,
+                hostname: None,
+                offer: None,
+            },
+        )
+        .await
+        .ok()
+        .expect("enrolment succeeds over the valid way past a wrong-pin way");
+        assert_eq!(enrolled.hostname, "desk");
+        assert_eq!(proven_identity, *pinned.identity());
+        enroll_task.abort();
+    }
+
+    /// When every offered way presents a wrong pin, attempt-scoped facts carry
+    /// the exact pin mismatch without shared counters and enrolment refuses it.
+    #[tokio::test]
+    async fn all_wrong_pins_reports_attempt_scoped_mismatch() {
+        let pinned = IdentityMaterial::fresh();
+        let impostor_a = IdentityMaterial::fresh();
+        let impostor_b = IdentityMaterial::fresh();
+        let peer = IdentityMaterial::fresh();
+
+        let wrong_a = DirectStandIn::start(&impostor_a, Treating::Answering).await;
+        let wrong_b = DirectStandIn::start(&impostor_b, Treating::Answering).await;
+
+        let client = asking_directly(&pinned);
+        let connect_err = client
+            .connector(&Way::Direct(wrong_a.address))
+            .connect()
+            .await
+            .err()
+            .expect("wrong pin fails connection attempt");
+        assert!(matches!(
+            connect_err.kind,
+            AttemptFailure::WrongPin { expected, actual }
+                if expected == pinned.fingerprint() && actual == impostor_a.fingerprint()
+        ));
+
+        let all_wrong = first_answer(
+            &client,
+            &[Way::Direct(wrong_a.address), Way::Direct(wrong_b.address)],
+            || {
+                Request::get("/health")
+                    .body(RequestBody::default())
+                    .unwrap()
+            },
+            answered_if_successful,
+        )
+        .await;
+        assert!(matches!(
+            all_wrong,
+            Err(NoAnswer::Unreached(AttemptFailures {
+                wrong_pin: true,
+                unsupported_strategy: false,
+                failed_proof: false,
+                refused: None,
+            }))
+        ));
+
+        let enroll_dialer = WayDialer {
+            proxies: DirectProxies::given("", ""),
+            relays: GivenRelays::default(),
+            wsl: Arc::new(crate::UnsupportedWslTransport),
+            server: pinned.fingerprint(),
+            handshake_timeout: tokio::time::Duration::from_secs(5),
+            direct_head_start: tokio::time::Duration::from_millis(20),
+            direct_retry_interval: tokio::time::Duration::from_secs(5),
+            keepalive: TEST_KEEPALIVE,
+        };
+        let token = InviteToken::from_bytes([0x55; InviteToken::LEN]);
+        let refused = dial_enrollment(
+            &[Way::Direct(wrong_a.address), Way::Direct(wrong_b.address)],
+            pinned.fingerprint(),
+            &token,
+            &peer,
+            enroll_dialer,
+            crate::PairingProtocol::CURRENT,
+            &EnrollmentRequest {
+                protocol_version: crate::PairingProtocol::CURRENT.version,
+                phase: crate::EnrollmentPhase::Prepare,
+                hostname: None,
+                offer: None,
+            },
+        )
+        .await
+        .err()
+        .expect("enrolment against all wrong pins is refused");
+        assert_eq!(refused.code, SessionErrorCode::PairingAuthenticationFailed);
+    }
+
+    /// Unsupported identity strategies and failed cryptographic proofs are
+    /// classified per attempt, do not stop other eligible ways from winning,
+    /// and do not leak into concurrent unrelated calls on the same client.
+    #[tokio::test]
+    async fn unsupported_strategy_and_failed_proof_stay_attempt_scoped() {
+        let pinned = IdentityMaterial::fresh();
+        let valid = DirectStandIn::start(&pinned, Treating::Answering).await;
+        let (unsupported_addr, unsupported_task) =
+            start_custom_tls_stand_in(unsupported_strategy_stand_in(&pinned), "ok").await;
+        let (bad_proof_addr, bad_proof_task) =
+            start_custom_tls_stand_in(corrupt_proof_stand_in(&pinned), "ok").await;
+
+        let silent_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let silent_addr = silent_listener.local_addr().unwrap();
+        let silent_accepted = Arc::new(tokio::sync::Notify::new());
+        let accepted_notify = Arc::clone(&silent_accepted);
+        let silent_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = silent_listener.accept().await {
+                accepted_notify.notify_one();
+                held.push(socket);
+            }
+        });
+
+        let dialer = WayDialer {
+            proxies: DirectProxies::given("", ""),
+            relays: GivenRelays::default(),
+            wsl: Arc::new(crate::UnsupportedWslTransport),
+            server: pinned.fingerprint(),
+            handshake_timeout: tokio::time::Duration::from_millis(120),
+            direct_head_start: tokio::time::Duration::from_millis(20),
+            direct_retry_interval: tokio::time::Duration::from_secs(5),
+            keepalive: TEST_KEEPALIVE,
+        };
+        let client =
+            Arc::new(paired_http_client(pinned.fingerprint(), &pinned, None, dialer).unwrap());
+        let asking = || {
+            Request::get("/health")
+                .body(RequestBody::default())
+                .unwrap()
+        };
+
+        // Direct attempt classification.
+        let unsupported_err = client
+            .connector(&Way::Direct(unsupported_addr))
+            .connect()
+            .await
+            .err()
+            .expect("unsupported strategy fails connection attempt");
+        assert!(matches!(
+            unsupported_err.kind,
+            AttemptFailure::UnsupportedStrategy(DecodeError::UnsupportedStrategy(0x04))
+        ));
+
+        let bad_proof_err = client
+            .connector(&Way::Direct(bad_proof_addr))
+            .connect()
+            .await
+            .err()
+            .expect("corrupt signature fails connection attempt");
+        assert!(matches!(bad_proof_err.kind, AttemptFailure::FailedProof));
+
+        // Racing unsupported strategy + failed proof ahead of a valid way still wins.
+        let raced = first_answer(
+            &client,
+            &[
+                Way::Direct(unsupported_addr),
+                Way::Direct(bad_proof_addr),
+                Way::Direct(valid.address),
+            ],
+            asking,
+            answered_if_successful,
+        )
+        .await
+        .ok()
+        .expect("valid way succeeds past unsupported strategy and failed proof");
+        assert_eq!(raced.way, Way::Direct(valid.address));
+        assert_eq!(raced.server.identity(), pinned.identity());
+
+        // Concurrent unsupported-strategy call must not leak into an unrelated silent call.
+        let unrelated_client = Arc::clone(&client);
+        let unrelated = tokio::spawn(async move {
+            first_answer(
+                &unrelated_client,
+                &[Way::Direct(silent_addr)],
+                asking,
+                answered_if_successful,
+            )
+            .await
+        });
+        silent_accepted.notified().await;
+        let unsupported_only = first_answer(
+            &client,
+            &[Way::Direct(unsupported_addr)],
+            asking,
+            answered_if_successful,
+        )
+        .await;
+        assert!(matches!(
+            unsupported_only,
+            Err(NoAnswer::Unreached(AttemptFailures {
+                unsupported_strategy: true,
+                wrong_pin: false,
+                failed_proof: false,
+                ..
+            }))
+        ));
+        let bad_proof_only = first_answer(
+            &client,
+            &[Way::Direct(bad_proof_addr)],
+            asking,
+            answered_if_successful,
+        )
+        .await;
+        assert!(matches!(
+            bad_proof_only,
+            Err(NoAnswer::Unreached(AttemptFailures {
+                failed_proof: true,
+                wrong_pin: false,
+                unsupported_strategy: false,
+                ..
+            }))
+        ));
+
+        let unrelated_result = unrelated.await.unwrap();
+        assert!(
+            matches!(
+                unrelated_result,
+                Err(NoAnswer::Unreached(AttemptFailures {
+                    wrong_pin: false,
+                    unsupported_strategy: false,
+                    failed_proof: false,
+                    ..
+                }))
+            ),
+            "unrelated call must not inherit unsupported_strategy or failed_proof"
+        );
+
+        unsupported_task.abort();
+        bad_proof_task.abort();
+        silent_task.abort();
     }
 }

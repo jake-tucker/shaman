@@ -1069,6 +1069,14 @@ impl AuthenticatedServerConnection {
     pub fn fingerprint(&self) -> Fingerprint {
         self.identity.fingerprint()
     }
+
+    /// Constructs a synthetic authenticated server connection for unit tests
+    /// that inject a pre-established in-memory HTTP/2 transport without a TLS
+    /// handshake.
+    #[cfg(test)]
+    pub(crate) fn for_test(identity: CanonicalIdentity) -> Self {
+        Self { identity }
+    }
 }
 
 #[cfg(test)]
