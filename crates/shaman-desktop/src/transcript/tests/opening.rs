@@ -222,6 +222,7 @@ fn drawing_in(styles: &crate::theme::Styles) -> Drawing {
             shaman_protocol::SessionId::new(),
         ),
         pairings: shaman_client_model::pairings::Pairings::default(),
+        version: 0,
     }
 }
 

@@ -1475,6 +1475,7 @@ fn a_keystroke_elsewhere_in_the_draft_keeps_what_the_draft_binds() {
 }
 
 mod accessibility;
+mod markdown_copy;
 mod opening;
 mod reading;
 

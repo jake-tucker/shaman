@@ -377,6 +377,7 @@ pub(crate) fn view(
             media_of(at, &readable, place).map(|media| forge_media::standing(window, &media))
         })
         .collect::<Vec<_>>();
+    let copied = window.markdown_copy.active_in(key);
     memo(
         key,
         (
@@ -386,6 +387,7 @@ pub(crate) fn view(
             drawing.version,
             drawing.width.to_bits(),
             images,
+            copied,
         ),
         || built(window, at, said, &readable, key, drawing),
     )
@@ -413,6 +415,17 @@ fn built(
             let link = plain::web_url(url).map(str::to_owned);
             window.offer_copy(press, link, tx);
         });
+    markdown = crate::markdown_copy::attach_copy_frames(
+        markdown,
+        crate::markdown_copy::CopyFrames {
+            memo_key: key,
+            owner: key,
+            active: window.markdown_copy.active_for_owner(key),
+            focusable: true,
+            version: drawing.version,
+            kit,
+        },
+    );
     if !readable.images.is_empty() {
         let drawn = readable
             .images

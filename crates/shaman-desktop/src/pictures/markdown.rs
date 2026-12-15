@@ -248,6 +248,7 @@ pub(crate) fn agent_message_view(
     message: &Message,
     origin: Outlook,
     markdown_style: &MarkdownStyle,
+    version: u64,
     kit: &Kit,
     window: &Window,
 ) -> El {
@@ -262,6 +263,17 @@ pub(crate) fn agent_message_view(
         .on_link_secondary(|window: &mut Window, url: &str, press, tx: &mut Tx| {
             window.offer_copy(press, Some(url.to_owned()), tx);
         });
+    md = crate::markdown_copy::attach_copy_frames(
+        md,
+        crate::markdown_copy::CopyFrames {
+            memo_key: row_key,
+            owner: row_key,
+            active: window.markdown_copy.active_for_owner(row_key),
+            focusable: false,
+            version,
+            kit,
+        },
+    );
 
     if !message.pictures.is_empty() {
         let entries: Rc<[MessagePicture]> = Rc::from(message.pictures.as_slice());

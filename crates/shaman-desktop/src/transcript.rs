@@ -201,6 +201,8 @@ struct Drawing {
     session: SessionReference,
     /// The Servers this Client reaches, through which a delegation's row opens the Subagent it spawned where it lives.
     pairings: Pairings,
+    /// Theme/style version for Markdown frame cache keys.
+    version: u64,
 }
 
 impl Drawing {
@@ -282,6 +284,7 @@ pub(crate) fn view(window: &Window, styles: &Styles, version: u64) -> El {
         origin: reference.origin.clone(),
         session: reference.clone(),
         pairings: window.model.pairings(),
+        version,
     });
     pane.child(transcript(window, reference, drawing, version))
         .child(crate::composer::session_foot(window, styles))
@@ -457,6 +460,7 @@ fn transcript(
                         .row_has_pictures(at)
                         .then(|| window.pictures.revision());
                     let catalog_revision = window.model.model_picker().catalog_revision();
+                    let copied_block = window.markdown_copy.active_in(&key);
                     memo(
                         key.clone(),
                         (
@@ -468,6 +472,7 @@ fn transcript(
                             row_selected.clone(),
                             row_place,
                             delegations,
+                            copied_block,
                         ),
                         build,
                     )
@@ -769,7 +774,7 @@ fn drawn_row(
         // the last line whenever streaming pauses or a Provider leaves a Message open while
         // working. Without it, newly wrapped lines still glide in under `FAST_FEATHER` and settle
         // cleanly at full unclipped height.
-        [unit, ..] => drawn_unit(key, unit, drawing, window, selected, row_place),
+        [unit, ..] => drawn_unit(key, key, unit, drawing, window, selected, row_place),
         [] => el(),
     };
     // Because `"rows"` is omitted from the accessibility tree (`role("none")`) under the
@@ -795,7 +800,7 @@ fn fold_run_row(
     if !units.is_empty() {
         run = run
             .pb(6.0)
-            .child(disclosed(units, drawing, window, selected))
+            .child(disclosed(key, units, drawing, window, selected))
             .on_secondary_press(|window: &mut Window, press, tx| {
                 window.offer_copy(press, None, tx)
             });
@@ -805,6 +810,7 @@ fn fold_run_row(
 
 /// The work an open Turn Fold discloses in one of its rows, beside a rule down its leading edge.
 fn disclosed(
+    memo_key: &str,
     units: &[TranscriptUnit<'_>],
     drawing: &Drawing,
     window: &Window,
@@ -825,6 +831,7 @@ fn disclosed(
         };
         let place = (index + 1, total);
         let item = drawn_unit(
+            memo_key,
             &unit.key().to_string(),
             unit,
             drawing,
@@ -918,7 +925,7 @@ fn turn_fold(
         .child(head);
     // The model keeps in the fold's row only the units it disclosed before the first it keeps outside it.
     if open && !work.is_empty() {
-        fold = fold.child(disclosed(work, drawing, window, selected));
+        fold = fold.child(disclosed(key, work, drawing, window, selected));
     }
     fold.fold_glide(FOLD_GLIDE)
 }
@@ -937,8 +944,9 @@ fn chevron(open: bool, k: &Kit) -> El {
 }
 
 /// One unit, keyed `key`: a Message, a Prompt not yet delivered, a Group and what it opens onto, or an Activity's
-/// line.
+/// line. `memo_key` is the outer memoized row holding this unit (equal to `key` except inside a Turn Fold).
 fn drawn_unit(
+    memo_key: &str,
     key: &str,
     unit: &TranscriptUnit<'_>,
     drawing: &Drawing,
@@ -1007,6 +1015,7 @@ fn drawn_unit(
                 message,
                 drawing.origin.clone(),
                 &drawing.markdown,
+                drawing.version,
                 k,
                 window,
             ))
@@ -1042,7 +1051,7 @@ fn drawn_unit(
             expanded,
         } => group(key, *kind, members, *expanded, drawing, is_selected),
         TranscriptUnit::Activity(activity) if matches!(activity, Activity::Reasoning { .. }) => {
-            reasoning_row(key, activity, drawing, selected, place)
+            reasoning_row(memo_key, key, activity, drawing, window, selected, place)
         }
         TranscriptUnit::Activity(activity) => {
             let (body, spoken, expanded) = activity_row(key, activity, drawing, window);
@@ -1071,7 +1080,7 @@ fn drawn_unit(
             focusable_row(item, key, &drawing.session, is_selected, k)
         }
         TranscriptUnit::TurnMember(inner) => {
-            drawn_unit(key, inner, drawing, window, selected, place)
+            drawn_unit(memo_key, key, inner, drawing, window, selected, place)
         }
         // A Turn Fold heads its own row, never one inside another's.
         TranscriptUnit::TurnFold(marker) => turn_fold(key, *marker, &[], drawing, window, selected),
@@ -1342,9 +1351,11 @@ fn markdown_focus_listitem(
 /// One Reasoning block rendered inline as dimmed Markdown, led on the left by its Marker: the Spinner while Active,
 /// its cut-short glyph if Failed or Interrupted, or the Reasoning icon once Completed.
 fn reasoning_row(
+    memo_key: &str,
     key: &str,
     activity: &Activity,
     drawing: &Drawing,
+    window: &Window,
     selected: Option<&str>,
     place: (usize, usize),
 ) -> El {
@@ -1382,18 +1393,29 @@ fn reasoning_row(
         );
     }
     if has_content {
+        let md = Markdown::new(content)
+            .style(drawing.reasoning_markdown.clone())
+            .selectable(true)
+            .streaming(*status == ActivityStatus::Active)
+            .on_link_tx(|window: &mut Window, url: &str, tx: &mut Tx| {
+                window.services.links.open(tx, url);
+            })
+            .on_link_secondary(|window: &mut Window, url: &str, press, tx: &mut Tx| {
+                window.offer_copy(press, Some(url.to_owned()), tx);
+            });
+        let md = crate::markdown_copy::attach_copy_frames(
+            md,
+            crate::markdown_copy::CopyFrames {
+                memo_key,
+                owner: key,
+                active: window.markdown_copy.active_for_owner(key),
+                focusable: false,
+                version: drawing.version,
+                kit: k,
+            },
+        );
         body = body.child(
-            Markdown::new(content)
-                .style(drawing.reasoning_markdown.clone())
-                .selectable(true)
-                .streaming(*status == ActivityStatus::Active)
-                .on_link_tx(|window: &mut Window, url: &str, tx: &mut Tx| {
-                    window.services.links.open(tx, url);
-                })
-                .on_link_secondary(|window: &mut Window, url: &str, press, tx: &mut Tx| {
-                    window.offer_copy(press, Some(url.to_owned()), tx);
-                })
-                .build(k)
+            md.build(k)
                 .selection_group(false)
                 .key(text_key(key))
                 .w_full()

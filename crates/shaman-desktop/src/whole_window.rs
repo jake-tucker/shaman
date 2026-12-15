@@ -88,6 +88,8 @@ pub(crate) struct Timings {
     /// How long the window, quitting for the build Shaman was updated to, waits before saying it is still open and
     /// offering "Quit": longer than an apply's helper waits on it altogether, so the helper has given up on it.
     pub(crate) update_quit_fallback: Duration,
+    /// How long a Markdown block's copy button stays in its "Copied" confirmation state before reverting.
+    pub(crate) markdown_copy_feedback: Duration,
 }
 
 impl Default for Timings {
@@ -98,6 +100,7 @@ impl Default for Timings {
             live_work_tick: Duration::from_secs(1),
             intervention_arming: shaman_client_model::approval::INTERVENTION_ARMING_DELAY,
             update_quit_fallback: shaman_protocol::update::DESKTOP_WAIT + Duration::from_secs(2),
+            markdown_copy_feedback: Duration::from_secs(2),
         }
     }
 }

@@ -1688,3 +1688,124 @@ fn what_happened_keeps_its_row_as_older_comments_come_in_above_it() {
     assert!(desk.shows(&reader::comment_key("c0")));
     assert_eq!(desk.said(&mentioned), said);
 }
+
+#[test]
+fn issue_bodies_and_comments_offer_focusable_copy_buttons_for_code_and_quotes() {
+    use std::time::Duration;
+
+    use crate::markdown_copy::{code_copy_key, diff_copy_key, quote_copy_key};
+
+    let mut desk = Desk::over(|world| {
+        let issue = world.issue(&Outlook::Local, "128").unwrap();
+        issue.body = concat!(
+            "```rust\n",
+            "let issue_code = 42;\n",
+            "```\n\n",
+            "```diff\n",
+            "-before\n",
+            "+after\n",
+            "```\n\n",
+            "> Quoted from the bug report.\n",
+        )
+        .to_owned();
+        if let Some(comment) = issue.comments.last_mut() {
+            comment.body = "> Comment quote\n\n```sh\ncargo check\n```\n".to_owned();
+        }
+    });
+    let last_comment_id = desk
+        .world
+        .issue(&Outlook::Local, "128")
+        .unwrap()
+        .comments
+        .last()
+        .unwrap()
+        .id
+        .clone();
+
+    desk.rt.update(|window, _| {
+        window.timings.markdown_copy_feedback = Duration::from_secs(2);
+    });
+    desk.press(&desk.row("128"));
+
+    let body_code = code_copy_key(reader::BODY_KEY, 0);
+    let body_diff = diff_copy_key(reader::BODY_KEY, 0);
+    let body_quote = quote_copy_key(reader::BODY_KEY, 0);
+    let comment_owner = reader::comment_body_key(&last_comment_id);
+    let comment_quote = quote_copy_key(&comment_owner, 0);
+    let comment_code = code_copy_key(&comment_owner, 0);
+
+    // Issue body copy buttons work and confirm through body memo invalidation.
+    desk.press(&body_code);
+    assert_eq!(
+        desk.recorded.copied.borrow().last().map(String::as_str),
+        Some("let issue_code = 42;")
+    );
+    assert_eq!(
+        element(&desk.rt, &body_code).label.as_deref(),
+        Some("Copied")
+    );
+
+    desk.press(&body_diff);
+    assert_eq!(
+        desk.recorded.copied.borrow().last().map(String::as_str),
+        Some("-before\n+after")
+    );
+    assert_eq!(
+        element(&desk.rt, &body_diff).label.as_deref(),
+        Some("Copied")
+    );
+    assert_eq!(
+        element(&desk.rt, &body_code).label.as_deref(),
+        Some("Copy code")
+    );
+
+    desk.press(&body_quote);
+    assert_eq!(
+        desk.recorded.copied.borrow().last().map(String::as_str),
+        Some("Quoted from the bug report.")
+    );
+    assert_eq!(
+        element(&desk.rt, &body_quote).label.as_deref(),
+        Some("Copied")
+    );
+
+    // Comment copy buttons work too.
+    desk.press(&comment_quote);
+    assert_eq!(
+        desk.recorded.copied.borrow().last().map(String::as_str),
+        Some("Comment quote")
+    );
+    assert_eq!(
+        element(&desk.rt, &comment_quote).label.as_deref(),
+        Some("Copied")
+    );
+
+    desk.press(&comment_code);
+    assert_eq!(
+        desk.recorded.copied.borrow().last().map(String::as_str),
+        Some("cargo check")
+    );
+    assert_eq!(
+        element(&desk.rt, &comment_code).label.as_deref(),
+        Some("Copied")
+    );
+
+    // Issues browser copy buttons are keyboard-focusable (revealed on focus via `hover_group`).
+    desk.rt.set_full_keyboard_access(true);
+    desk.rt.update({
+        let key = body_code.clone();
+        move |_, tx| tx.focus_when_shown(key, true)
+    });
+    desk.rt.frame(0.0);
+    assert!(
+        element(&desk.rt, &body_code).focused,
+        "Issues browser copy buttons accept keyboard focus"
+    );
+
+    // Confirmation reverts after the timeout elapses (`Desk::press` already advanced 1.0s).
+    desk.rt.frame(1.2);
+    assert_eq!(
+        element(&desk.rt, &comment_code).label.as_deref(),
+        Some("Copy code")
+    );
+}

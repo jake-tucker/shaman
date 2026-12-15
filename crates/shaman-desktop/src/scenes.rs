@@ -304,6 +304,56 @@ pub(crate) const SCENES: &[Scene] = &[
         fixtures::open(w, snapshot);
         crate::transcript::foot::preview_reading_back(w);
     }),
+    // Markdown Code Blocks, a diff fence, and block quotes with one copy button hovered and one confirming "Copied".
+    ("transcript-markdown-copy", |w| {
+        attached(w, Platform::current());
+        let open = listed(w);
+        let mut snapshot = fixtures::snapshot(&open, "Markdown copy buttons");
+        let turn = fixtures::turn(shaman_protocol::TurnStatus::Completed);
+        let turn_id = turn.id;
+        snapshot.turns.push(turn);
+        fixtures::say(
+            &mut snapshot,
+            turn_id,
+            shaman_protocol::MessageRole::User,
+            shaman_protocol::MessageStatus::Completed,
+            "Show a code block, a diff fence, and a block quote",
+        );
+        let answer = fixtures::say(
+            &mut snapshot,
+            turn_id,
+            shaman_protocol::MessageRole::Agent,
+            shaman_protocol::MessageStatus::Completed,
+            concat!(
+                "Here is a compact Rust snippet:\n\n",
+                "```rust\n",
+                "pub fn copy_label(copied: bool) -> &'static str {\n",
+                "    if copied { \"Copied\" } else { \"Copy code\" }\n",
+                "}\n",
+                "```\n\n",
+                "And a quick diff:\n\n",
+                "```diff\n",
+                "@@ -1,2 +1,2 @@\n",
+                "-let visible = true;\n",
+                "+let visible = hovered || copied;\n",
+                "```\n\n",
+                "> A quoted note whose copy button confirms with a green check once pressed.\n",
+                ">\n",
+                "> - Preserves list items\n",
+                "> - Omits quote markers\n",
+            ),
+        );
+        fixtures::open(w, snapshot);
+        let owner = shaman_client_model::transcript::UnitKey::Message(answer).to_string();
+        w.markdown_copy
+            .pose_copied(crate::markdown_copy::CopiedBlock::new(
+                owner.clone(),
+                owner.clone(),
+                crate::markdown_copy::CopyBlockKind::Quote,
+                0,
+            ));
+        rune::scene_hover(crate::markdown_copy::code_copy_key(&owner, 0));
+    }),
     // A settled Turn's work behind its fold, between its Prompt and its answer.
     ("fold-shut", |w| {
         worked(w);

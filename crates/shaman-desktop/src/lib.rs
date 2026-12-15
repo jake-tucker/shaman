@@ -45,6 +45,7 @@ mod landing;
 mod lasting;
 mod launch;
 mod layout;
+mod markdown_copy;
 mod menu_bar;
 mod metrics;
 mod model;

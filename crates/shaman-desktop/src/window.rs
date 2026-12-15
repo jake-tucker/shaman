@@ -170,6 +170,8 @@ pub(crate) struct Window {
     pub(crate) transcript_foot: transcript::foot::Foot,
     /// Roving keyboard focus memory for the open Session's Transcript (spec E16).
     pub(crate) transcript_focus: transcript::TranscriptFocus,
+    /// Transient "Copied" confirmation state for Markdown code and quote copy buttons.
+    pub(crate) markdown_copy: crate::markdown_copy::MarkdownCopyState,
     /// Rune diff states for open inline File Changes and the Diff Sheet modal.
     pub(crate) diffs: Box<diff_sheet::DiffViews>,
     /// In-memory picture byte cache, Rune decoded images, in-flight fetches, and full-window viewer state.
@@ -402,6 +404,7 @@ impl Window {
             counted: None,
             transcript_foot: transcript::foot::Foot::default(),
             transcript_focus: transcript::TranscriptFocus::default(),
+            markdown_copy: crate::markdown_copy::MarkdownCopyState::default(),
             diffs: Box::default(),
             pictures: crate::pictures::PictureStore::new(),
             forge_media: crate::forge_media::ForgeMediaStore::default(),
@@ -649,6 +652,7 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     let subagent = crate::subagent::poll(window, tx);
     let whole = whole_window::poll(window, clock, tx);
     let counted = transcript::poll(window, tx);
+    let markdown_copy = window.markdown_copy.poll(clock, tx);
     let pictures = window.poll_pictures(clock, tx);
     let forge_media = window.poll_forge_media(clock, tx);
     let diffs = window.sync_diffs();
@@ -668,6 +672,7 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
         || aside_tick
         || subagent
         || counted
+        || markdown_copy
         || pictures
         || forge_media
         || diffs
