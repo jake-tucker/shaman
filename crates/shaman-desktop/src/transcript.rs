@@ -1015,8 +1015,14 @@ fn drawn_unit(
                 message,
                 drawing.origin.clone(),
                 &drawing.markdown,
-                drawing.version,
-                k,
+                crate::markdown_copy::CopyFrames {
+                    memo_key,
+                    owner: key,
+                    active: window.markdown_copy.active_for_owner(key),
+                    focusable: false,
+                    style_version: drawing.version,
+                    kit: k,
+                },
                 window,
             ))
         }
@@ -1410,7 +1416,7 @@ fn reasoning_row(
                 owner: key,
                 active: window.markdown_copy.active_for_owner(key),
                 focusable: false,
-                version: drawing.version,
+                style_version: drawing.version,
                 kit: k,
             },
         );

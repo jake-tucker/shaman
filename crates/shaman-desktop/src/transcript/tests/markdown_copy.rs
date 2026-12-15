@@ -448,3 +448,95 @@ fn transcript_remains_a_single_tab_stop_with_code_and_quote_copy_buttons() {
         "Tab leaves Transcript back to Composer in a single stop"
     );
 }
+
+#[test]
+fn intermediate_agent_message_inside_an_open_turn_fold_confirms_and_reverts_copy() {
+    use shaman_protocol::{Activity, ActivityId, ActivityStatus};
+
+    let session = fixtures::session();
+    let mut snapshot = fixtures::snapshot(&session, "Folded agent message copy");
+    let turn = fixtures::turn(TurnStatus::Completed);
+    let turn_id = turn.id;
+    snapshot.turns.push(turn);
+    fixtures::say(
+        &mut snapshot,
+        turn_id,
+        MessageRole::User,
+        MessageStatus::Completed,
+        "Run and explain",
+    );
+    fixtures::act(
+        &mut snapshot,
+        Activity::Command {
+            id: ActivityId::new(),
+            turn_id,
+            status: ActivityStatus::Completed,
+            command: "cargo check".to_owned(),
+            cwd: None,
+            output: "ok".to_owned(),
+            output_truncated: false,
+            exit_status: Some(0),
+            read: None,
+        },
+    );
+    let intermediate = fixtures::say(
+        &mut snapshot,
+        turn_id,
+        MessageRole::Agent,
+        MessageStatus::Completed,
+        "Progress note:\n\n```rust\nlet mid_turn = 7;\n```\n",
+    );
+    fixtures::act(
+        &mut snapshot,
+        Activity::Command {
+            id: ActivityId::new(),
+            turn_id,
+            status: ActivityStatus::Completed,
+            command: "cargo test".to_owned(),
+            cwd: None,
+            output: "ok".to_owned(),
+            output_truncated: false,
+            exit_status: Some(0),
+            read: None,
+        },
+    );
+    fixtures::say(
+        &mut snapshot,
+        turn_id,
+        MessageRole::Agent,
+        MessageStatus::Completed,
+        "All checks passed.",
+    );
+
+    let (mut rt, _replies, recorded) = reading_under(&snapshot, |_| ());
+    rt.update(|window, _| {
+        window.timings.markdown_copy_feedback = Duration::from_millis(200);
+    });
+    rt.frame(0.0);
+
+    // Open the settled Turn Fold so the intermediate Agent Message is disclosed inside the fold row.
+    let fold_marker = marker_key(&UnitKey::TurnFold(turn_id).to_string());
+    press(&mut rt, &fold_marker);
+    rt.frame(0.5);
+
+    let mid_copy = code_copy_key(&message_key(intermediate), 0);
+    assert_eq!(element(&rt, &mid_copy).label.as_deref(), Some("Copy code"));
+
+    press(&mut rt, &mid_copy);
+    assert_eq!(
+        recorded.copied.borrow().last().map(String::as_str),
+        Some("let mid_turn = 7;")
+    );
+    assert_eq!(
+        element(&rt, &mid_copy).label.as_deref(),
+        Some("Copied"),
+        "copied state flips even when the Agent Message sits inside a Turn Fold row"
+    );
+
+    rt.frame(0.25);
+    assert_eq!(
+        element(&rt, &mid_copy).label.as_deref(),
+        Some("Copy code"),
+        "copied state reverts cleanly inside the Turn Fold row"
+    );
+}

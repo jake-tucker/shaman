@@ -422,7 +422,7 @@ fn built(
             owner: key,
             active: window.markdown_copy.active_for_owner(key),
             focusable: true,
-            version: drawing.version,
+            style_version: drawing.version,
             kit,
         },
     );

@@ -7,6 +7,7 @@
 //! confirmation.
 
 use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use rune::{El, LiveRegion, Tx, col, icon};
@@ -40,6 +41,47 @@ pub(crate) enum CopyBlockKind {
     Quote,
 }
 
+impl CopyBlockKind {
+    fn key_segment(self) -> &'static str {
+        match self {
+            Self::Code => "code",
+            Self::Diff => "diff",
+            Self::Quote => "quote",
+        }
+    }
+
+    fn rest_label(self) -> &'static str {
+        match self {
+            Self::Code | Self::Diff => COPY_CODE_LABEL,
+            Self::Quote => COPY_QUOTE_LABEL,
+        }
+    }
+
+    fn inset(self) -> (f32, f32) {
+        match self {
+            Self::Code | Self::Diff => CODE_INSET,
+            Self::Quote => QUOTE_INSET,
+        }
+    }
+}
+
+/// Identifies a specific block within one Markdown owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ActiveBlock {
+    pub(crate) kind: CopyBlockKind,
+    pub(crate) index: usize,
+}
+
+impl ActiveBlock {
+    fn matches(self, kind: CopyBlockKind, index: usize) -> bool {
+        self.kind == kind && self.index == index
+    }
+
+    fn index_for(self, kind: CopyBlockKind) -> Option<usize> {
+        (self.kind == kind).then_some(self.index)
+    }
+}
+
 /// Identifies one copyable Markdown block across the window.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct CopiedBlock {
@@ -47,10 +89,8 @@ pub(crate) struct CopiedBlock {
     pub(crate) memo_key: String,
     /// Key of the Markdown owner (row or nested unit key) used to namespace the button key.
     pub(crate) owner: String,
-    /// Kind of block within `owner`.
-    pub(crate) kind: CopyBlockKind,
-    /// 0-based index among blocks of `kind` within `owner`.
-    pub(crate) index: usize,
+    /// Kind and 0-based index of the block within `owner`.
+    pub(crate) target: ActiveBlock,
 }
 
 impl CopiedBlock {
@@ -63,40 +103,41 @@ impl CopiedBlock {
         Self {
             memo_key: memo_key.into(),
             owner: owner.into(),
-            kind,
-            index,
+            target: ActiveBlock { kind, index },
         }
+    }
+
+    /// Shorthand when the Markdown owner is itself the outer memoized row or body.
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn same_owner(owner: impl Into<String>, kind: CopyBlockKind, index: usize) -> Self {
+        let owner = owner.into();
+        Self::new(owner.clone(), owner, kind, index)
     }
 
     fn button_key(&self) -> String {
-        match self.kind {
-            CopyBlockKind::Code => code_copy_key(&self.owner, self.index),
-            CopyBlockKind::Diff => diff_copy_key(&self.owner, self.index),
-            CopyBlockKind::Quote => quote_copy_key(&self.owner, self.index),
-        }
+        copy_key(&self.owner, self.target.kind, self.target.index)
     }
+}
 
-    fn rest_label(&self) -> &'static str {
-        match self.kind {
-            CopyBlockKind::Code | CopyBlockKind::Diff => COPY_CODE_LABEL,
-            CopyBlockKind::Quote => COPY_QUOTE_LABEL,
-        }
-    }
+fn copy_key(owner: &str, kind: CopyBlockKind, index: usize) -> String {
+    format!("{owner}-{}-{index}-copy", kind.key_segment())
 }
 
 /// Key of the copy button for the `index`-th Code Block inside Markdown owned by `owner`.
 pub(crate) fn code_copy_key(owner: &str, index: usize) -> String {
-    format!("{owner}-code-{index}-copy")
+    copy_key(owner, CopyBlockKind::Code, index)
 }
 
 /// Key of the copy button for the `index`-th Markdown `diff`/`patch` fence inside Markdown owned by `owner`.
+#[cfg(test)]
 pub(crate) fn diff_copy_key(owner: &str, index: usize) -> String {
-    format!("{owner}-diff-{index}-copy")
+    copy_key(owner, CopyBlockKind::Diff, index)
 }
 
 /// Key of the copy button for the `index`-th block quote inside Markdown owned by `owner`.
+#[cfg(test)]
 pub(crate) fn quote_copy_key(owner: &str, index: usize) -> String {
-    format!("{owner}-quote-{index}-copy")
+    copy_key(owner, CopyBlockKind::Quote, index)
 }
 
 /// Tracks the single Markdown block currently showing its transient "Copied" confirmation.
@@ -159,21 +200,15 @@ impl MarkdownCopyState {
     ///
     /// Included in row/body memo keys so flipping the copied state rebuilds only the one row or
     /// body that holds the pressed button.
-    pub(crate) fn active_in(&self, memo_key: &str) -> Option<(String, CopyBlockKind, usize)> {
+    pub(crate) fn active_in(&self, memo_key: &str) -> Option<CopiedBlock> {
         let active = self.active.as_ref()?;
-        (active.block.memo_key == memo_key).then(|| {
-            (
-                active.block.owner.clone(),
-                active.block.kind,
-                active.block.index,
-            )
-        })
+        (active.block.memo_key == memo_key).then(|| active.block.clone())
     }
 
-    /// Returns which `(kind, index)` within `owner` is currently showing its copied confirmation.
-    pub(crate) fn active_for_owner(&self, owner: &str) -> Option<(CopyBlockKind, usize)> {
+    /// Returns which block within `owner` is currently showing its copied confirmation, if any.
+    pub(crate) fn active_for_owner(&self, owner: &str) -> Option<ActiveBlock> {
         let active = self.active.as_ref()?;
-        (active.block.owner == owner).then_some((active.block.kind, active.block.index))
+        (active.block.owner == owner).then_some(active.block.target)
     }
 }
 
@@ -183,47 +218,107 @@ pub(crate) struct CopyFrames<'a> {
     pub(crate) memo_key: &'a str,
     /// Markdown owner key used to namespace button keys.
     pub(crate) owner: &'a str,
-    /// Active copied `(kind, index)` for `owner`, if any.
-    pub(crate) active: Option<(CopyBlockKind, usize)>,
+    /// Active copied block within `owner`, if any.
+    pub(crate) active: Option<ActiveBlock>,
     /// Whether copy buttons participate in Tab focus (`false` in Transcript, `true` in Issues).
     pub(crate) focusable: bool,
     /// Theme/style version so `code_frame_key` invalidates when colours change.
-    pub(crate) version: u64,
+    pub(crate) style_version: u64,
     pub(crate) kit: &'a Kit,
+}
+
+/// Shared context captured by the `code_frame`, `diff_frame`, and `quote_frame` closures for one
+/// `Markdown` render.
+struct BlockFramer {
+    memo_key: String,
+    owner: String,
+    active: Option<ActiveBlock>,
+    focusable: bool,
+    kit: Kit,
+}
+
+impl BlockFramer {
+    fn frame(&self, inner: El, kind: CopyBlockKind, index: usize, payload: &str) -> El {
+        let block = CopiedBlock::new(self.memo_key.clone(), self.owner.clone(), kind, index);
+        let copied = self
+            .active
+            .is_some_and(|active| active.matches(kind, index));
+        let key = block.button_key();
+        let label = if copied {
+            COPIED_LABEL
+        } else {
+            kind.rest_label()
+        };
+        let (top, right) = kind.inset();
+        let text = payload.to_owned();
+
+        let button = if copied {
+            IconButton::from_el(
+                icon(self.kit.glyph.check, SMALL_BUTTON_ICON_SIZE)
+                    .key("icon")
+                    .color(self.kit.c.success.icon),
+            )
+        } else {
+            IconButton::new(self.kit.glyph.copy)
+        }
+        .variant(IconButtonVariant::Neutral)
+        .control_size(ControlSize::Small)
+        .label(label)
+        .help(label)
+        .on_press(move |window: &mut Window, tx: &mut Tx| {
+            window.copy_markdown_block(block.clone(), text.clone(), tx);
+        })
+        .build(&self.kit)
+        .key(key)
+        .pin(None, Some(top), Some(right), None);
+
+        let button = if self.focusable {
+            button
+        } else {
+            button.focusable(false).preserve_focus_on_press(true)
+        };
+
+        let button = if copied {
+            button
+        } else {
+            button.group_opacity(0.0, 1.0)
+        };
+
+        col()
+            .w_full()
+            .min_w(0.0)
+            .hover_group()
+            .hover_alone()
+            .child(inner)
+            .child(button)
+    }
 }
 
 /// Attaches floating top-right copy buttons to Code Blocks, `diff`/`patch` fences, and block
 /// quotes on `markdown`.
-pub(crate) fn attach_copy_frames(markdown: Markdown, cfg: CopyFrames<'_>) -> Markdown {
-    let active_code = cfg
+pub(crate) fn attach_copy_frames(markdown: Markdown, frames: CopyFrames<'_>) -> Markdown {
+    let active_code = frames
         .active
-        .and_then(|(kind, index)| (kind == CopyBlockKind::Code).then_some(index));
-    let active_diff = cfg
-        .active
-        .and_then(|(kind, index)| (kind == CopyBlockKind::Diff).then_some(index));
-    let active_quote = cfg
-        .active
-        .and_then(|(kind, index)| (kind == CopyBlockKind::Quote).then_some(index));
-    let focusable = cfg.focusable;
+        .and_then(|active| active.index_for(CopyBlockKind::Code));
     let code_cache_key = (
-        cfg.memo_key.to_owned(),
-        cfg.owner.to_owned(),
+        frames.memo_key.to_owned(),
+        frames.owner.to_owned(),
         active_code,
-        focusable,
-        cfg.version,
+        frames.focusable,
+        frames.style_version,
     );
 
-    let code_memo = cfg.memo_key.to_owned();
-    let code_owner = cfg.owner.to_owned();
-    let code_kit = cfg.kit.clone();
-
-    let diff_memo = cfg.memo_key.to_owned();
-    let diff_owner = cfg.owner.to_owned();
-    let diff_kit = cfg.kit.clone();
-
-    let quote_memo = cfg.memo_key.to_owned();
-    let quote_owner = cfg.owner.to_owned();
-    let quote_kit = cfg.kit.clone();
+    let framer = Rc::new(BlockFramer {
+        memo_key: frames.memo_key.to_owned(),
+        owner: frames.owner.to_owned(),
+        active: frames.active,
+        focusable: frames.focusable,
+        kit: frames.kit.clone(),
+    });
+    let code_framer = framer.clone();
+    let diff_framer = framer.clone();
+    // `rune_kit::QuoteFrame` carries no block index; Rune currently builds every quote unmemoized
+    // in post-order (inner quote before outer quote) on each render.
     let quote_index = Cell::new(0usize);
 
     markdown
@@ -232,43 +327,13 @@ pub(crate) fn attach_copy_frames(markdown: Markdown, cfg: CopyFrames<'_>) -> Mar
             if frame.open || frame.source.trim().is_empty() {
                 return card;
             }
-            let block = CopiedBlock::new(
-                code_memo.clone(),
-                code_owner.clone(),
-                CopyBlockKind::Code,
-                frame.index,
-            );
-            let copied = active_code == Some(frame.index);
-            framed_block(
-                card,
-                block,
-                frame.source,
-                copied,
-                focusable,
-                CODE_INSET,
-                &code_kit,
-            )
+            code_framer.frame(card, CopyBlockKind::Code, frame.index, frame.source)
         })
         .diff_frame(move |card, frame| {
             if frame.open || frame.source.trim().is_empty() {
                 return card;
             }
-            let block = CopiedBlock::new(
-                diff_memo.clone(),
-                diff_owner.clone(),
-                CopyBlockKind::Diff,
-                frame.index,
-            );
-            let copied = active_diff == Some(frame.index);
-            framed_block(
-                card,
-                block,
-                frame.source,
-                copied,
-                focusable,
-                CODE_INSET,
-                &diff_kit,
-            )
+            diff_framer.frame(card, CopyBlockKind::Diff, frame.index, frame.source)
         })
         .quote_frame(move |quote, frame| {
             let index = quote_index.get();
@@ -276,81 +341,8 @@ pub(crate) fn attach_copy_frames(markdown: Markdown, cfg: CopyFrames<'_>) -> Mar
             if frame.text.trim().is_empty() {
                 return quote;
             }
-            let block = CopiedBlock::new(
-                quote_memo.clone(),
-                quote_owner.clone(),
-                CopyBlockKind::Quote,
-                index,
-            );
-            let copied = active_quote == Some(index);
-            framed_block(
-                quote,
-                block,
-                frame.text,
-                copied,
-                focusable,
-                QUOTE_INSET,
-                &quote_kit,
-            )
+            framer.frame(quote, CopyBlockKind::Quote, index, frame.text)
         })
-}
-
-fn framed_block(
-    inner: El,
-    block: CopiedBlock,
-    payload: &str,
-    copied: bool,
-    focusable: bool,
-    (top, right): (f32, f32),
-    kit: &Kit,
-) -> El {
-    let key = block.button_key();
-    let label = if copied {
-        COPIED_LABEL
-    } else {
-        block.rest_label()
-    };
-    let text = payload.to_owned();
-
-    let button = if copied {
-        IconButton::from_el(
-            icon(kit.glyph.check, SMALL_BUTTON_ICON_SIZE)
-                .key("icon")
-                .color(kit.c.success.icon),
-        )
-    } else {
-        IconButton::new(kit.glyph.copy)
-    }
-    .variant(IconButtonVariant::Neutral)
-    .control_size(ControlSize::Small)
-    .label(label)
-    .help(label)
-    .on_press(move |window: &mut Window, tx: &mut Tx| {
-        window.copy_markdown_block(block.clone(), text.clone(), tx);
-    })
-    .build(kit)
-    .key(key)
-    .pin(None, Some(top), Some(right), None);
-
-    let button = if focusable {
-        button
-    } else {
-        button.focusable(false).preserve_focus_on_press(true)
-    };
-
-    let button = if copied {
-        button
-    } else {
-        button.group_opacity(0.0, 1.0)
-    };
-
-    col()
-        .w_full()
-        .min_w(0.0)
-        .hover_group()
-        .hover_alone()
-        .child(inner)
-        .child(button)
 }
 
 impl Window {

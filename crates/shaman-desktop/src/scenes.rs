@@ -346,8 +346,7 @@ pub(crate) const SCENES: &[Scene] = &[
         fixtures::open(w, snapshot);
         let owner = shaman_client_model::transcript::UnitKey::Message(answer).to_string();
         w.markdown_copy
-            .pose_copied(crate::markdown_copy::CopiedBlock::new(
-                owner.clone(),
+            .pose_copied(crate::markdown_copy::CopiedBlock::same_owner(
                 owner.clone(),
                 crate::markdown_copy::CopyBlockKind::Quote,
                 0,
