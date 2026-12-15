@@ -1,0 +1,36 @@
+name: Test Windows signing
+
+# A live credential check costs one signature. The caller cannot supply code or select a file to sign.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sign:
+    if: github.ref == 'refs/heads/main'
+    environment: windows-signing
+    runs-on: windows-2025
+    timeout-minutes: 10
+    env:
+      TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build a disposable executable
+        shell: pwsh
+        run: |
+          'fn main() { println!("Shaman signing test"); }' | Set-Content probe.rs
+          rustc +stable --target $env:TARGET probe.rs -o probe.exe
+
+      - name: Sign and verify probe.exe with eSigner
+        shell: pwsh
+        env:
+          ES_USERNAME: ${{ secrets.ES_USERNAME }}
+          ES_PASSWORD: ${{ secrets.ES_PASSWORD }}
+          ES_CREDENTIAL_ID: ${{ secrets.ES_CREDENTIAL_ID }}
+          ES_TOTP_SECRET: ${{ secrets.ES_TOTP_SECRET }}
+        run: ./scripts/sign-windows.ps1 -Executable probe.exe

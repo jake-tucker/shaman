@@ -24,6 +24,28 @@ The release workflow signs from a GitHub environment named `release`. Only `main
 being released. After signing, it verifies its own output the way a client does. A key the table lacks therefore
 fails the release instead of shipping a release no build trusts.
 
+## Windows code signing
+
+For a tagged release, Shaman signs and timestamps the CLI, desktop app and relay with SSL.com eSigner before
+packaging. Each Windows architecture uses one signature per executable. A full Shaman release uses four signatures
+and a separate relay release uses two. The desktop package keeps the signed CLI unchanged and checks that both
+executables have the same signer. Keep the same certificate through a draft, including retries.
+
+Run `./scripts/windows-signing-wizard.sh` from a terminal with GitHub CLI signed in as a repository administrator.
+The wizard checks that the separate `windows-signing` environment allows only the `main` branch. It stores the
+SSL.com username, password, credential ID and signing TOTP secret there. Keep the eSigner PIN in a password manager.
+Anyone with those four secrets can sign as the publisher. If exposed, disable the credential at SSL.com, reset the
+account password, review the signing history and rerun the wizard with fresh credentials.
+
+After setup or rotation, run `gh workflow run windows-signing.yml --ref main` to check the credentials on
+Windows. This uses one signature to sign a disposable executable and verifies its Authenticode signature and
+timestamp. The workflow has read-only access to the repository and uploads nothing.
+
+On a draft, check the Windows signing steps for each target before publishing. The step summaries count verified
+signatures. Check SSL.com for actual usage, since a signature may be charged even if verification or packaging
+fails. If the pinned download changes, review the [CodeSignTool release](https://www.ssl.com/downloads/) and
+update the ZIP checksum and JAR name in `scripts/sign-windows.ps1` together.
+
 ## The keys
 
 | Key | Where it lives | What it does |

@@ -24,6 +24,7 @@ on:
       - docs/relay/**
       - Cargo.lock
       - rust-toolchain.toml
+      - scripts/sign-windows.ps1
       - .github/workflows/relay-build.yml
   workflow_dispatch:
     inputs:
@@ -55,6 +56,7 @@ env:
 jobs:
   build:
     name: ${{ matrix.target }}
+    environment: ${{ inputs.tag && matrix.exe == '.exe' && 'windows-signing' || '' }}
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: write
@@ -135,8 +137,18 @@ jobs:
         if: steps.existing.outputs.skip != 'true'
         with:
           # A release builds its tag, not the commit the run was dispatched from.
-          ref: ${{ inputs.tag }}
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || '' }}
+          fetch-depth: ${{ inputs.tag && matrix.exe == '.exe' && '0' || '1' }}
           persist-credentials: false
+
+      # The environment restricts the dispatch ref. Check the tagged code as well before building or running it.
+      - name: Refuse a Windows release tag off main
+        if: env.RELEASE_TAG != '' && runner.os == 'Windows' && steps.existing.outputs.skip != 'true'
+        run: |
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+            echo "::error::Only tags on main can be signed."
+            exit 1
+          fi
 
       - name: Check the tag names the Relay's own version
         if: env.RELEASE_TAG != '' && steps.existing.outputs.skip != 'true'
@@ -165,6 +177,18 @@ jobs:
         id: build
         if: steps.existing.outputs.skip != 'true'
         run: cargo build --profile "$BUILD_PROFILE" --locked --target "$TARGET" --package shaman-relay
+
+      - name: Sign and verify shaman-relay.exe
+        if: env.RELEASE_TAG != '' && runner.os == 'Windows' && steps.existing.outputs.skip != 'true'
+        shell: pwsh
+        timeout-minutes: 10
+        env:
+          GH_TOKEN: ''
+          ES_USERNAME: ${{ secrets.ES_USERNAME }}
+          ES_PASSWORD: ${{ secrets.ES_PASSWORD }}
+          ES_CREDENTIAL_ID: ${{ secrets.ES_CREDENTIAL_ID }}
+          ES_TOTP_SECRET: ${{ secrets.ES_TOTP_SECRET }}
+        run: ./scripts/sign-windows.ps1 -Executable "target/$env:TARGET/$env:BUILD_PROFILE/shaman-relay.exe"
 
       - name: Package
         id: package
