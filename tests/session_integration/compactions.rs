@@ -479,7 +479,16 @@ async fn a_subagents_compaction_stands_in_its_own_session_and_never_its_parents(
         (*before_tokens, *after_tokens),
         (Some(90_000), Some(12_000))
     );
+    assert_eq!(
+        child.session.context_fill,
+        Some(ContextFill {
+            occupied_tokens: 12_000,
+            capacity_tokens: None,
+        }),
+        "the child's occupancy updates even without a known window"
+    );
     let parent = read_session(fixture.server.descriptor(), fixture.session_id).await;
+    assert_eq!(parent.session.context_fill, None);
     assert!(
         compactions(&parent).is_empty(),
         "the parent's Transcript carries nothing of its Subagent's Compaction: {:?}",
@@ -700,6 +709,14 @@ async fn a_count_the_provider_reported_is_never_replaced_by_a_reading() {
         ],
         "the Provider's own count stands on each side it reported, and a reading fills only \
          the side it left out"
+    );
+    assert_eq!(
+        settled.session.context_fill,
+        Some(ContextFill {
+            occupied_tokens: 25_000,
+            capacity_tokens: Some(272_000),
+        }),
+        "a later reading updates live occupancy while the compaction keeps its own count"
     );
     fixture.server.shutdown().await.expect("shut down server");
 }

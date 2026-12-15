@@ -2348,7 +2348,8 @@ fn user_messages(snapshot: &SessionSnapshot) -> usize {
 async fn a_requested_compaction_is_copilots_manual_compact_in_a_turn_settled_around_the_call() {
     let copilot = compacting_on_request(
         &format!(
-            "{MANUAL_STARTED}{}",
+            "{}{MANUAL_STARTED}{}",
+            reading("before", 182_000),
             after(
                 "$COPILOT_FIXTURE_RELEASE",
                 &format!(
@@ -2429,6 +2430,12 @@ async fn a_requested_compaction_is_copilots_manual_compact_in_a_turn_settled_aro
             &None
         ),
         "the manual Compaction completes with Copilot's counts"
+    );
+    assert_eq!(compacting.session.context_fill, fill(182_000));
+    assert_eq!(
+        settled.session.context_fill,
+        fill(31_000),
+        "the aside gets the compacted context even without another session.usage_info"
     );
     assert_eq!(
         (summary.as_deref(), *summary_truncated),

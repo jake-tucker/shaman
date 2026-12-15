@@ -241,10 +241,13 @@ async fn an_automatic_compaction_mid_turn_goes_active_then_completes_with_the_bo
         &opened.client,
         &mut feed,
         opened.session_id,
-        "the compaction completes and Context Fill is read again",
+        "the compaction completes and Claude's context query supplies the window",
         |snapshot| {
             compaction_statuses(snapshot) == [ActivityStatus::Completed]
-                && snapshot.session.context_fill.is_some()
+                && snapshot
+                    .session
+                    .context_fill
+                    .is_some_and(|fill| fill.capacity_tokens.is_some())
         },
     )
     .await;

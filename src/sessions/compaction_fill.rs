@@ -1,6 +1,10 @@
-//! The Context Fill a Compaction carries where its Provider reported none
-//! (CONTEXT.md: Compaction). A count the Provider reported always stands; a
-//! side it left out is read from the Session's own Context Fill instead —
+//! A completed Compaction's reported `after` updates the Session's live Context
+//! Fill in the same commit. Copilot can complete a manual compaction without a
+//! separate `session.usage_info`. The count belongs to that Compaction alone,
+//! so only independent readings fill gaps in earlier Compactions.
+//!
+//! A count the Provider reported always stands. A side it left out is read
+//! from the Session's own Context Fill instead —
 //! `before` as last read before the Compaction began, `after` as first read
 //! once it Settled — and stays absent where no such reading exists, because a
 //! Compaction carries nothing guessed.
@@ -25,7 +29,9 @@
 //! a Compaction settled before a restart takes the first reading the next
 //! process commits, as it would have in this one.
 
-use crate::protocol::{Activity, ActivityId, ActivityStatus, SessionChange, SessionSnapshot};
+use crate::protocol::{
+    Activity, ActivityId, ActivityStatus, ContextFill, SessionChange, SessionSnapshot,
+};
 
 /// Fills in, across one commit's `changes` to `snapshot`, each side of a
 /// Compaction's Context Fill its Provider left out that a reading can stand in
@@ -44,12 +50,10 @@ pub(super) fn measure_compactions(snapshot: &SessionSnapshot, changes: &mut Vec<
     } else {
         Vec::new()
     };
-    let mut last_read = snapshot
-        .session
-        .context_fill
-        .map(|fill| fill.occupied_tokens);
+    let mut last_fill = snapshot.session.context_fill;
     let mut measured = Vec::with_capacity(changes.len());
     for mut change in changes.drain(..) {
+        let mut completed = None;
         let mut after = Vec::new();
         match &mut change {
             SessionChange::ActivityAdded {
@@ -62,8 +66,10 @@ pub(super) fn measure_compactions(snapshot: &SessionSnapshot, changes: &mut Vec<
                         ..
                     },
             } => match status {
-                ActivityStatus::Active if before_tokens.is_none() => *before_tokens = last_read,
-                ActivityStatus::Completed if after_tokens.is_none() => awaiting_after.push(*id),
+                ActivityStatus::Active if before_tokens.is_none() => {
+                    *before_tokens = last_fill.map(|fill| fill.occupied_tokens)
+                }
+                ActivityStatus::Completed => completed = Some((*id, *after_tokens)),
                 _ => {}
             },
             // A settle carries the Compaction's whole record, so the `before`
@@ -84,14 +90,14 @@ pub(super) fn measure_compactions(snapshot: &SessionSnapshot, changes: &mut Vec<
                     if before_tokens.is_none() {
                         *before_tokens = recorded_before(snapshot, *activity_id);
                     }
-                    if *status == ActivityStatus::Completed && after_tokens.is_none() {
-                        awaiting_after.push(*activity_id);
+                    if *status == ActivityStatus::Completed {
+                        completed = Some((*activity_id, *after_tokens));
                     }
                 }
             },
             SessionChange::ContextFillChanged { context_fill } => {
-                last_read = context_fill.map(|fill| fill.occupied_tokens);
-                if let Some(after_tokens) = last_read {
+                last_fill = *context_fill;
+                if let Some(after_tokens) = last_fill.map(|fill| fill.occupied_tokens) {
                     after = awaiting_after
                         .drain(..)
                         .map(|activity_id| SessionChange::CompactionAfterMeasured {
@@ -105,6 +111,22 @@ pub(super) fn measure_compactions(snapshot: &SessionSnapshot, changes: &mut Vec<
         }
         measured.push(change);
         measured.extend(after);
+        let Some((id, after_tokens)) = completed else {
+            continue;
+        };
+        let Some(occupied_tokens) = after_tokens else {
+            awaiting_after.push(id);
+            continue;
+        };
+        if after_tokens != last_fill.map(|fill| fill.occupied_tokens) {
+            last_fill = Some(ContextFill {
+                occupied_tokens,
+                capacity_tokens: last_fill.and_then(|fill| fill.capacity_tokens),
+            });
+            measured.push(SessionChange::ContextFillChanged {
+                context_fill: last_fill,
+            });
+        }
     }
     *changes = measured;
 }
