@@ -33,7 +33,6 @@ pub mod waiting_steer;
 
 pub use deadlines::PROGRESS_DEADLINE;
 
-use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use shaman::{
     managed_client::{ManagedClient, ManagedEvent},
@@ -44,6 +43,7 @@ use shaman::{
         SkillCatalog, WorkspaceDescriptionChanged, WorkspaceIconChanged,
     },
 };
+use shaman_client::sse::Eventsource;
 use tokio::time::timeout;
 
 /// An HTTP client for a Server under test, which listens on loopback. It never
@@ -584,7 +584,7 @@ pub async fn request_server_shutdown(
 /// fired on it rather than only what a client made of it.
 pub async fn open_raw_catalog_stream(
     descriptor: &RuntimeDescriptor,
-) -> impl futures_util::Stream<Item = eventsource_stream::Event> + Unpin + use<> {
+) -> impl futures_util::Stream<Item = shaman_client::sse::Event> + Unpin + use<> {
     let response = loopback_client()
         .get(format!("{}/v1/session-events", descriptor.base_url))
         .bearer_auth(&descriptor.token)
@@ -607,7 +607,7 @@ pub fn named_events<S, T>(
     name: &'static str,
 ) -> impl futures_util::Stream<Item = T> + Unpin + use<S, T>
 where
-    S: futures_util::Stream<Item = eventsource_stream::Event> + Unpin,
+    S: futures_util::Stream<Item = shaman_client::sse::Event> + Unpin,
     T: serde::de::DeserializeOwned,
 {
     Box::pin(events.filter_map(move |event| async move {

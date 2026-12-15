@@ -113,8 +113,8 @@ async fn the_serving_server_meters_a_peers_subagent_as_a_subagent_and_no_top_ses
 
 #[tokio::test]
 async fn nothing_a_peers_subagent_does_reaches_the_serving_servers_session_catalog() {
-    use eventsource_stream::Eventsource;
     use futures_util::StreamExt;
+    use shaman_client::sse::Eventsource;
 
     let mut paired = PairedServers::start("remote-unlisted", timings()).await;
     let catalog = paired

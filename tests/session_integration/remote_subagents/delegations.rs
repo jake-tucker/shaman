@@ -191,8 +191,8 @@ async fn the_peers_concurrency_cap_holds_a_resume_and_a_queued_delegations_turn_
             None,
         )
         .await;
-    use eventsource_stream::Eventsource;
     use futures_util::StreamExt;
+    use shaman_client::sse::Eventsource;
     let mut events = followed.bytes_stream().eventsource();
     complete(&first_provider).await;
     let dropped = timeout(PROGRESS_DEADLINE, async {

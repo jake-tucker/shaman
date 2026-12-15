@@ -5,7 +5,6 @@
 
 use std::time::Duration;
 
-use eventsource_stream::Eventsource as _;
 use futures_util::StreamExt as _;
 use http_body_util::Full;
 use hyper::{Method, Request, StatusCode};
@@ -18,6 +17,7 @@ use shaman::{
     },
     server::{PairingProtocol, ServerTimings},
 };
+use shaman_client::sse::Eventsource as _;
 use tokio::time::timeout;
 
 use super::{

@@ -13,7 +13,6 @@ use crate::session_integration::{
 };
 use crate::support::{PROGRESS_DEADLINE, attachments::png};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use reqwest::StatusCode;
 use shaman::{
@@ -27,6 +26,7 @@ use shaman::{
     },
     server::{ServerClock, ServerConfig, ServerTimings},
 };
+use shaman_client::sse::Eventsource;
 use std::{sync::Arc, time::Duration};
 use tokio::time::timeout;
 

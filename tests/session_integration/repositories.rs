@@ -5,13 +5,13 @@ use crate::session_integration::{
 };
 use crate::support::PROGRESS_DEADLINE;
 use diesel::{Connection, RunQueryDsl};
-use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use shaman::{
     protocol::*,
     server::{ServerConfig, ServerTimings},
     source_control::GitSourceControl,
 };
+use shaman_client::sse::Eventsource;
 use std::{
     path::{Path, PathBuf},
     process::Command,

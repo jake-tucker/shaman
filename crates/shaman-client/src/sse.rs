@@ -1,0 +1,498 @@
+//! Linear-time (`O(N)`) Server-Sent Events (SSE) stream parser following the
+//! WHATWG HTML EventSource grammar.
+//!
+//! Unlike `eventsource-stream` 0.2, which rescans the entire accumulated line
+//! buffer from byte 0 on every incoming chunk (`O(N² / chunk_size)` on large
+//! single-line snapshot events), this parser tracks its scan cursor across
+//! chunks so every byte is inspected once.
+
+use std::{
+    fmt,
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+};
+
+use futures_util::Stream;
+
+const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+const COMPACT_THRESHOLD: usize = 64 * 1024;
+const RETAIN_BUFFER_LIMIT: usize = 1024 * 1024;
+
+/// A decoded Server-Sent Event.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Event {
+    pub event: String,
+    pub data: String,
+    pub id: String,
+    pub retry: Option<Duration>,
+}
+
+/// What fails while reading an SSE stream.
+#[derive(Debug, PartialEq)]
+pub enum EventStreamError<E> {
+    /// A line (or trailing fragment) was not valid UTF-8.
+    Utf8(std::str::Utf8Error),
+    /// The underlying byte stream returned an error.
+    Transport(E),
+}
+
+impl<E: fmt::Display> fmt::Display for EventStreamError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Utf8(error) => write!(f, "UTF8 error: {error}"),
+            Self::Transport(error) => write!(f, "Transport error: {error}"),
+        }
+    }
+}
+
+impl<E: fmt::Display + fmt::Debug + std::error::Error + 'static> std::error::Error
+    for EventStreamError<E>
+{
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Utf8(error) => Some(error),
+            Self::Transport(error) => Some(error),
+        }
+    }
+}
+
+/// Extension trait adapting any chunked byte stream into an [`EventStream`].
+pub trait Eventsource: Sized {
+    fn eventsource(self) -> EventStream<Self>;
+}
+
+impl<S, B, E> Eventsource for S
+where
+    S: Stream<Item = Result<B, E>>,
+    B: AsRef<[u8]>,
+{
+    fn eventsource(self) -> EventStream<Self> {
+        EventStream::new(self)
+    }
+}
+
+#[derive(Default)]
+struct EventBuilder {
+    event: String,
+    data: String,
+    last_event_id: String,
+    retry: Option<Duration>,
+}
+
+impl EventBuilder {
+    fn add_line(&mut self, line: &str) {
+        if line.starts_with(':') {
+            return;
+        }
+        let (field, value) = match line.split_once(':') {
+            Some((field, rest)) => (field, rest.strip_prefix(' ').unwrap_or(rest)),
+            None => (line, ""),
+        };
+        match field {
+            "event" => {
+                self.event.clear();
+                self.event.push_str(value);
+            }
+            "data" => {
+                self.data.push_str(value);
+                self.data.push('\n');
+            }
+            "id" => {
+                if !value.contains('\0') {
+                    self.last_event_id.clear();
+                    self.last_event_id.push_str(value);
+                }
+            }
+            "retry" => {
+                if !value.is_empty()
+                    && value.bytes().all(|b| b.is_ascii_digit())
+                    && let Ok(ms) = value.parse::<u64>()
+                {
+                    self.retry = Some(Duration::from_millis(ms));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn dispatch(&mut self) -> Option<Event> {
+        let mut event = std::mem::take(&mut self.event);
+        let mut data = std::mem::take(&mut self.data);
+        let retry = self.retry.take();
+        if data.is_empty() {
+            return None;
+        }
+        if data.ends_with('\n') {
+            data.pop();
+        }
+        if event.is_empty() {
+            event.push_str("message");
+        }
+        Some(Event {
+            event,
+            data,
+            id: self.last_event_id.clone(),
+            retry,
+        })
+    }
+}
+
+/// A streaming WHATWG SSE parser over a byte-chunk [`Stream`].
+pub struct EventStream<S> {
+    stream: Pin<Box<S>>,
+    buf: Vec<u8>,
+    line_start: usize,
+    scan_from: usize,
+    skip_leading_lf: bool,
+    bom_checked: bool,
+    terminated: bool,
+    builder: EventBuilder,
+}
+
+impl<S> EventStream<S> {
+    pub fn new(stream: S) -> Self {
+        Self {
+            stream: Box::pin(stream),
+            buf: Vec::new(),
+            line_start: 0,
+            scan_from: 0,
+            skip_leading_lf: false,
+            bom_checked: false,
+            terminated: false,
+            builder: EventBuilder::default(),
+        }
+    }
+
+    fn compact(&mut self) {
+        if self.line_start == self.buf.len() {
+            if self.buf.capacity() > RETAIN_BUFFER_LIMIT {
+                self.buf = Vec::new();
+            } else {
+                self.buf.clear();
+            }
+            self.line_start = 0;
+            self.scan_from = 0;
+        } else if self.line_start >= COMPACT_THRESHOLD && self.line_start * 2 >= self.buf.len() {
+            self.buf.drain(..self.line_start);
+            self.scan_from -= self.line_start;
+            self.line_start = 0;
+        }
+    }
+
+    fn next_buffered_event(&mut self) -> Result<Option<Event>, std::str::Utf8Error> {
+        if !self.bom_checked {
+            let unread = &self.buf[self.line_start..];
+            if unread.len() < UTF8_BOM.len() && UTF8_BOM.starts_with(unread) {
+                if !self.terminated {
+                    return Ok(None);
+                }
+                self.bom_checked = true;
+            } else {
+                self.bom_checked = true;
+                if unread.starts_with(UTF8_BOM) {
+                    self.line_start += UTF8_BOM.len();
+                    self.scan_from = self.scan_from.max(self.line_start);
+                }
+            }
+        }
+
+        while self.scan_from < self.buf.len() {
+            if self.skip_leading_lf {
+                self.skip_leading_lf = false;
+                if self.buf[self.scan_from] == b'\n' {
+                    self.line_start += 1;
+                    self.scan_from += 1;
+                    continue;
+                }
+            }
+
+            let Some(rel) = self.buf[self.scan_from..]
+                .iter()
+                .position(|&byte| byte == b'\n' || byte == b'\r')
+            else {
+                self.scan_from = self.buf.len();
+                break;
+            };
+
+            let eol = self.scan_from + rel;
+            let delim = self.buf[eol];
+            let next_start = if delim == b'\r' {
+                if eol + 1 < self.buf.len() && self.buf[eol + 1] == b'\n' {
+                    eol + 2
+                } else {
+                    if eol + 1 == self.buf.len() {
+                        self.skip_leading_lf = true;
+                    }
+                    eol + 1
+                }
+            } else {
+                eol + 1
+            };
+
+            let line_start = self.line_start;
+            self.line_start = next_start;
+            self.scan_from = next_start;
+
+            let line = match std::str::from_utf8(&self.buf[line_start..eol]) {
+                Ok(line) => line,
+                Err(error) => {
+                    self.terminated = true;
+                    return Err(error);
+                }
+            };
+
+            if line.is_empty() {
+                self.compact();
+                if let Some(event) = self.builder.dispatch() {
+                    return Ok(Some(event));
+                }
+            } else {
+                self.builder.add_line(line);
+            }
+        }
+
+        self.compact();
+
+        if self.terminated && self.line_start < self.buf.len() {
+            let tail = &self.buf[self.line_start..];
+            let check = std::str::from_utf8(tail).map(|_| ());
+            self.buf.clear();
+            self.line_start = 0;
+            self.scan_from = 0;
+            check?;
+        }
+
+        Ok(None)
+    }
+}
+
+impl<S, B, E> Stream for EventStream<S>
+where
+    S: Stream<Item = Result<B, E>>,
+    B: AsRef<[u8]>,
+{
+    type Item = Result<Event, EventStreamError<E>>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+
+        match this.next_buffered_event() {
+            Ok(Some(event)) => return Poll::Ready(Some(Ok(event))),
+            Err(error) => return Poll::Ready(Some(Err(EventStreamError::Utf8(error)))),
+            Ok(None) => {}
+        }
+
+        if this.terminated {
+            return Poll::Ready(None);
+        }
+
+        loop {
+            match this.stream.as_mut().poll_next(cx) {
+                Poll::Ready(Some(Ok(chunk))) => {
+                    let bytes = chunk.as_ref();
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    this.buf.extend_from_slice(bytes);
+                    match this.next_buffered_event() {
+                        Ok(Some(event)) => return Poll::Ready(Some(Ok(event))),
+                        Err(error) => return Poll::Ready(Some(Err(EventStreamError::Utf8(error)))),
+                        Ok(None) => {}
+                    }
+                }
+                Poll::Ready(Some(Err(error))) => {
+                    return Poll::Ready(Some(Err(EventStreamError::Transport(error))));
+                }
+                Poll::Ready(None) => {
+                    this.terminated = true;
+                    match this.next_buffered_event() {
+                        Ok(Some(event)) => return Poll::Ready(Some(Ok(event))),
+                        Err(error) => return Poll::Ready(Some(Err(EventStreamError::Utf8(error)))),
+                        Ok(None) => return Poll::Ready(None),
+                    }
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures_util::{StreamExt, TryStreamExt, stream};
+
+    use super::*;
+
+    async fn collect_ok(chunks: &[&[u8]]) -> Vec<Event> {
+        stream::iter(chunks.iter().map(|chunk| Ok::<_, &str>(*chunk)))
+            .eventsource()
+            .try_collect()
+            .await
+            .expect("valid SSE stream")
+    }
+
+    #[tokio::test]
+    async fn parses_named_event_multiline_data_sticky_id_retry_and_comments() {
+        let raw = concat!(
+            ": keep-alive\n",
+            "event: session_snapshot\n",
+            "id: 42\n",
+            "retry: 1500\n",
+            "data: line 1\n",
+            "data:line 2\n",
+            "data:  leading space kept\n",
+            "ignored: value\n",
+            "barefield\n",
+            "\n",
+            ": another comment\n",
+            "\n",
+            "data: second event\n",
+            "\n",
+            "id: bad\0id\n",
+            "data:\n",
+            "\n",
+        );
+        let events = collect_ok(&[raw.as_bytes()]).await;
+        assert_eq!(
+            events,
+            vec![
+                Event {
+                    event: "session_snapshot".to_owned(),
+                    data: "line 1\nline 2\n leading space kept".to_owned(),
+                    id: "42".to_owned(),
+                    retry: Some(Duration::from_millis(1500)),
+                },
+                Event {
+                    event: "message".to_owned(),
+                    data: "second event".to_owned(),
+                    id: "42".to_owned(),
+                    retry: None,
+                },
+                Event {
+                    event: "message".to_owned(),
+                    data: String::new(),
+                    id: "42".to_owned(),
+                    retry: None,
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn handles_crlf_cr_bom_and_multibyte_utf8_across_arbitrary_splits() {
+        // UTF-8 BOM + multi-byte emoji & Japanese + mixed \r\n, \r, \n endings.
+        let mut raw = Vec::from("\u{feff}");
+        raw.extend_from_slice(
+            "event: snapshot\r\nid: 7\r\ndata: こんにちは 🦀\r\n\r\ndata: after-cr\r\rdata: trailing-unterminated"
+                .as_bytes(),
+        );
+        for chunk_size in [1usize, 2, 3, 5, 13, raw.len()] {
+            let slices: Vec<&[u8]> = raw.chunks(chunk_size).collect();
+            let events = collect_ok(&slices).await;
+            assert_eq!(
+                events,
+                vec![
+                    Event {
+                        event: "snapshot".to_owned(),
+                        data: "こんにちは 🦀".to_owned(),
+                        id: "7".to_owned(),
+                        retry: None,
+                    },
+                    Event {
+                        event: "message".to_owned(),
+                        data: "after-cr".to_owned(),
+                        id: "7".to_owned(),
+                        retry: None,
+                    },
+                ],
+                "chunk_size={chunk_size}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reports_invalid_utf8_and_transport_errors() {
+        let bad_utf8: Vec<Result<&[u8], &str>> = vec![Ok(b"data: \xff\xfe\n\n")];
+        let mut s = stream::iter(bad_utf8).eventsource();
+        assert!(matches!(
+            s.next().await,
+            Some(Err(EventStreamError::Utf8(_)))
+        ));
+
+        let bad_eof_utf8: Vec<Result<&[u8], &str>> = vec![Ok(b"data: \xff")];
+        let mut s = stream::iter(bad_eof_utf8).eventsource();
+        assert!(matches!(
+            s.next().await,
+            Some(Err(EventStreamError::Utf8(_)))
+        ));
+
+        let transport: Vec<Result<&[u8], &str>> = vec![Ok(b"data: ok\n\n"), Err("boom")];
+        let mut s = stream::iter(transport).eventsource();
+        assert_eq!(s.next().await.unwrap().unwrap().data, "ok");
+        assert_eq!(
+            s.next().await,
+            Some(Err(EventStreamError::Transport("boom")))
+        );
+    }
+
+    #[tokio::test]
+    async fn large_single_line_event_across_many_chunks_stays_linear() {
+        // 2 MiB single-line snapshot split into 1 KiB chunks (2,048 chunks):
+        // an O(N²) parser scans ~2 GiB and takes seconds; an O(N) parser scans
+        // 2 MiB once and finishes in a few milliseconds even in debug builds.
+        let payload = "x".repeat(2 * 1024 * 1024);
+        let full = format!("event: session_snapshot\nid: 1\ndata: {payload}\n\n");
+        let chunks: Vec<Result<&[u8], std::convert::Infallible>> =
+            full.as_bytes().chunks(1024).map(Ok).collect();
+        let started = std::time::Instant::now();
+        let events: Vec<Event> = stream::iter(chunks)
+            .eventsource()
+            .try_collect()
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event, "session_snapshot");
+        assert_eq!(events[0].id, "1");
+        assert_eq!(events[0].data.len(), payload.len());
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "2 MiB in 1 KiB chunks took {elapsed:?}, expected linear-time parsing"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_event_resets_event_name_and_live_stream_delivers_before_eof() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Result<&'static [u8], &str>>();
+        let mut s = stream::poll_fn(move |cx| rx.poll_recv(cx)).eventsource();
+
+        // An event block with an event name but no data line must not leak its
+        // event name into the following event, and must yield without waiting for EOF.
+        tx.send(Ok(b"event: ignored\n\ndata: hello\r")).unwrap();
+        tx.send(Ok(b"\n\r")).unwrap();
+        let first = s.next().await.unwrap().unwrap();
+        assert_eq!(first.event, "message");
+        assert_eq!(first.data, "hello");
+
+        // Follow-up LF from the previous \r\n must not emit an extra empty line,
+        // and the next event arrives live before the channel closes.
+        tx.send(Ok(b"\nevent: update\ndata: world\n\n")).unwrap();
+        let second = s.next().await.unwrap().unwrap();
+        assert_eq!(second.event, "update");
+        assert_eq!(second.data, "world");
+
+        drop(tx);
+        assert!(s.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn truncated_bom_at_eof_is_reported_as_invalid_utf8() {
+        let bad: Vec<Result<&[u8], &str>> = vec![Ok(&[0xEF, 0xBB])];
+        let mut s = stream::iter(bad).eventsource();
+        assert!(matches!(
+            s.next().await,
+            Some(Err(EventStreamError::Utf8(_)))
+        ));
+    }
+}

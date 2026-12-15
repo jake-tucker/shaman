@@ -4,18 +4,18 @@
 //! reading and Interventions, each stamped with a rising sequence number —
 //! and which tells a Peer opening it again what it missed meanwhile.
 
-use eventsource_stream::Eventsource;
 use futures_util::{Stream, StreamExt};
 use shaman::protocol::{
     ActId, BROKERED_SUBAGENT_EVENT, BROKERED_SUBAGENT_SNAPSHOT_EVENT, BrokeredSubagentEvent,
     BrokeredSubagentSnapshotEvent, BrokeredSubagentStatus, Question, QuestionChoice, Questionnaire,
     QuestionnaireId, SequencedBrokeredEvent, SubagentReportOutcome, SubagentStretch,
 };
+use shaman_client::sse::Eventsource;
 
 use super::*;
 
 type Events =
-    std::pin::Pin<Box<dyn Stream<Item = Result<eventsource_stream::Event, String>> + Send>>;
+    std::pin::Pin<Box<dyn Stream<Item = Result<shaman_client::sse::Event, String>> + Send>>;
 
 /// The Subagent `session_id`'s stream as `peer` opens it, past `after_seq`
 /// where given, and the snapshot it opens with.
@@ -48,7 +48,7 @@ async fn follow(
     )
 }
 
-async fn next_event(events: &mut Events) -> eventsource_stream::Event {
+async fn next_event(events: &mut Events) -> shaman_client::sse::Event {
     timeout(PROGRESS_DEADLINE, events.next())
         .await
         .expect("the stream says something")

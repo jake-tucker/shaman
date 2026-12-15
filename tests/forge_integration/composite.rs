@@ -15,7 +15,6 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use eventsource_stream::Eventsource as _;
 use futures_util::StreamExt as _;
 use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
@@ -38,6 +37,7 @@ use shaman::{
     provider::{ProviderEvent, ProviderResumeState, Report},
     server::{ManualClock, ServerClock, ServerTimings},
 };
+use shaman_client::sse::Eventsource as _;
 use shaman_client_model::issues::{
     InboxRow, IssueFailure, IssuesAnswer, IssuesBrowser, IssuesRequest, IssuesResponse, ViewId,
 };

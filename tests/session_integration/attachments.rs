@@ -13,7 +13,6 @@ use crate::support::{
     PROGRESS_DEADLINE,
     attachments::{bound, gif, jpeg, png, uploaded, webp},
 };
-use eventsource_stream::Eventsource;
 use futures_util::{Stream, StreamExt};
 use reqwest::{
     StatusCode,
@@ -31,6 +30,7 @@ use shaman::{
     provider::{ProviderAttachment, ProviderEvent},
     server::{self, ManualClock, ServerClock, ServerConfig, ServerTimings},
 };
+use shaman_client::sse::Eventsource;
 use std::sync::Arc;
 use tokio::time::{Duration, timeout};
 

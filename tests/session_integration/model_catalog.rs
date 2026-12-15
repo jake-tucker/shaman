@@ -10,7 +10,6 @@ use crate::session_integration::{
     provider_support::{ControlledProvider, ControlledProviderRuntime},
     support::list_catalog,
 };
-use eventsource_stream::{Event, Eventsource};
 use futures_util::StreamExt;
 use shaman::{
     protocol::{
@@ -19,6 +18,7 @@ use shaman::{
     },
     server::{RunningServer, ServerConfig},
 };
+use shaman_client::sse::{Event, Eventsource};
 use tokio::time::timeout;
 
 fn named_model(model: &str, display_name: &str) -> ModelDescriptor {
@@ -46,7 +46,7 @@ async fn spawn(config: ServerConfig, runtime: Arc<ControlledProviderRuntime>) ->
 
 async fn open_events(
     descriptor: &RuntimeDescriptor,
-) -> impl futures_util::Stream<Item = Result<Event, eventsource_stream::EventStreamError<reqwest::Error>>>
+) -> impl futures_util::Stream<Item = Result<Event, shaman_client::sse::EventStreamError<reqwest::Error>>>
 {
     open_events_at(descriptor, "/v1/events").await
 }
@@ -54,7 +54,7 @@ async fn open_events(
 async fn open_events_at(
     descriptor: &RuntimeDescriptor,
     path: &str,
-) -> impl futures_util::Stream<Item = Result<Event, eventsource_stream::EventStreamError<reqwest::Error>>>
+) -> impl futures_util::Stream<Item = Result<Event, shaman_client::sse::EventStreamError<reqwest::Error>>>
 {
     crate::support::loopback_client()
         .get(format!("{}{path}", descriptor.base_url))
@@ -83,7 +83,7 @@ async fn warm(descriptor: &RuntimeDescriptor) {
 async fn next_event(
     events: &mut (
              impl futures_util::Stream<
-        Item = Result<Event, eventsource_stream::EventStreamError<reqwest::Error>>,
+        Item = Result<Event, shaman_client::sse::EventStreamError<reqwest::Error>>,
     > + Unpin
          ),
 ) -> Event {
@@ -97,7 +97,7 @@ async fn next_event(
 async fn next_model_catalog(
     events: &mut (
              impl futures_util::Stream<
-        Item = Result<Event, eventsource_stream::EventStreamError<reqwest::Error>>,
+        Item = Result<Event, shaman_client::sse::EventStreamError<reqwest::Error>>,
     > + Unpin
          ),
 ) -> ModelCatalog {

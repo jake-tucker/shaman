@@ -2,8 +2,8 @@
 
 use std::{sync::Arc, time::Duration};
 
+use crate::sse::{Event, EventStreamError, Eventsource};
 use anyhow::{Context, Result, bail};
-use eventsource_stream::{EventStreamError, Eventsource};
 use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use tokio::{sync::mpsc, task::JoinHandle};
@@ -64,7 +64,7 @@ impl SessionStreamError {
         let message = format!("Session event stream failed: {error}");
         match error {
             EventStreamError::Transport(_) => Self::transport(message),
-            EventStreamError::Utf8(_) | EventStreamError::Parser(_) => Self {
+            EventStreamError::Utf8(_) => Self {
                 kind: SessionStreamErrorKind::Protocol,
                 message,
             },
@@ -414,7 +414,7 @@ async fn consume(
 /// reader was built without, which a newer Server may send and which is
 /// passed over (ADR-0078).
 fn decode_event(
-    event: eventsource_stream::Event,
+    event: Event,
     session_id: SessionId,
     saw_snapshot: &mut bool,
     last_revision: &mut Option<crate::protocol::SessionRevision>,

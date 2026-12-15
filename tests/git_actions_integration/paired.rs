@@ -76,7 +76,7 @@ async fn a_peer_begins_follows_and_cancels_an_action_on_the_serving_server() {
         )
         .await;
     assert_eq!(events.status(), StatusCode::OK);
-    let events = eventsource_stream::Eventsource::eventsource(events.bytes_stream())
+    let events = shaman_client::sse::Eventsource::eventsource(events.bytes_stream())
         .map(|event| event.expect("read the event stream"));
     let events = named_events::<_, GitActionEvent>(Box::pin(events), GIT_ACTION_EVENT);
     let mut following = Following::of(events);

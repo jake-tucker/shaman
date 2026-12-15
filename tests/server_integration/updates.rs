@@ -16,7 +16,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{any, get},
 };
-use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use serde_json::json;
 use shaman::{
@@ -33,6 +32,7 @@ use shaman::{
         UpdaterAccess, UpdaterTimings,
     },
 };
+use shaman_client::sse::Eventsource;
 use shaman_release_manifest::{
     ArchiveKind, Artifact, Artifacts, FileRef, Manifest, RelativeFilename, ReleaseNoteEntry,
     ReleaseNotes, Sha256, SignatureEnvelope, SigningKey, Version, to_document,
@@ -2173,8 +2173,8 @@ type Events = std::pin::Pin<
     Box<
         dyn futures_util::Stream<
                 Item = Result<
-                    eventsource_stream::Event,
-                    eventsource_stream::EventStreamError<reqwest::Error>,
+                    shaman_client::sse::Event,
+                    shaman_client::sse::EventStreamError<reqwest::Error>,
                 >,
             > + Send,
     >,

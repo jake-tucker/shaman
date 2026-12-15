@@ -1,8 +1,8 @@
 //! Authenticated SSE transport and strict ordered protocol decoding.
 
 use anyhow::{Context, Result, bail};
-use eventsource_stream::{Event, EventStreamError, Eventsource};
 use futures_util::StreamExt;
+use shaman_client::sse::{Event, EventStreamError, Eventsource};
 use tokio::sync::mpsc;
 
 use crate::protocol::{

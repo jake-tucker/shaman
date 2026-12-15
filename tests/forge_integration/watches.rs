@@ -12,7 +12,6 @@ use std::{
     time::Duration,
 };
 
-use eventsource_stream::Eventsource;
 use futures_util::StreamExt as _;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -35,6 +34,7 @@ use shaman::{
     server::{ManualClock, RunningServer, ServerClock, ServerConfig, ServerTimings},
     source_control::GitSourceControl,
 };
+use shaman_client::sse::Eventsource;
 use tokio::time::timeout;
 
 use super::fixture::access_to;

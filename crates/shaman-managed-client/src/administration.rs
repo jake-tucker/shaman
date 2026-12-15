@@ -566,9 +566,9 @@ impl Administration {
     }
 
     pub async fn follow_relay_login(&self, address: &str) -> Result<RelayLogin> {
-        use eventsource_stream::Eventsource;
         use futures_util::StreamExt;
         use http_body_util::BodyExt;
+        use shaman_client::sse::Eventsource;
 
         let response = self
             .send(
@@ -1139,9 +1139,9 @@ pub struct InteractiveDesktopStream {
 
 impl InteractiveDesktopStream {
     fn from_response(response: TransportResponse) -> Self {
-        use eventsource_stream::Eventsource;
         use futures_util::StreamExt;
         use http_body_util::BodyExt;
+        use shaman_client::sse::Eventsource;
 
         let events = response
             .into_body()
@@ -1180,9 +1180,9 @@ pub struct InteractiveLaptopStream {
 
 impl InteractiveLaptopStream {
     fn from_response(response: TransportResponse) -> Self {
-        use eventsource_stream::Eventsource;
         use futures_util::StreamExt;
         use http_body_util::BodyExt;
+        use shaman_client::sse::Eventsource;
 
         let events = response
             .into_body()

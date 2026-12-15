@@ -34,9 +34,9 @@ use axum::{
     body::Body,
     http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header::CONTENT_TYPE},
 };
-use eventsource_stream::Eventsource;
 use futures_util::{StreamExt, future::join_all};
 use serde::{Serialize, de::DeserializeOwned};
+use shaman_client::sse::Eventsource;
 use tokio::sync::watch;
 
 use super::SessionOperations;
@@ -747,8 +747,8 @@ pub(super) type RemoteEvents = std::pin::Pin<
     Box<
         dyn futures_util::Stream<
                 Item = Result<
-                    eventsource_stream::Event,
-                    eventsource_stream::EventStreamError<std::io::Error>,
+                    shaman_client::sse::Event,
+                    shaman_client::sse::EventStreamError<std::io::Error>,
                 >,
             > + Send,
     >,

@@ -3,7 +3,6 @@ use diesel::{
     Connection, QueryableByName, RunQueryDsl, SqliteConnection, connection::SimpleConnection,
     sql_types::BigInt,
 };
-use eventsource_stream::Eventsource;
 use fs2::FileExt;
 use futures_util::StreamExt;
 use shaman::{
@@ -24,6 +23,7 @@ use shaman::{
     },
     provider::ProviderEvent,
 };
+use shaman_client::sse::Eventsource;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::{Duration, timeout};
 

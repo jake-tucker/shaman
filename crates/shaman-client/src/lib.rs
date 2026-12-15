@@ -26,6 +26,7 @@ mod remote_connection;
 mod session_catalog_stream;
 mod session_commands;
 mod session_stream;
+pub mod sse;
 mod subagent_tree_stream;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;

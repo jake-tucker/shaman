@@ -1,7 +1,6 @@
 //! Lazy durable history through the server's public Session boundaries.
 use crate::session_integration::{failing_provider_support::spawn_with_failing_provider, support};
 use crate::support::PROGRESS_DEADLINE;
-use eventsource_stream::Eventsource;
 use futures_util::{StreamExt, future::join_all};
 use shaman::{
     protocol::{
@@ -11,6 +10,7 @@ use shaman::{
     },
     server::{RunningServer, ServerConfig},
 };
+use shaman_client::sse::Eventsource;
 use tokio::time::timeout;
 
 struct History {

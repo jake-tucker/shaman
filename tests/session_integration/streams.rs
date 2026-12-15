@@ -5,7 +5,6 @@ use crate::session_integration::{
     support::{read_session_at_least_revision, receive_managed_client_initial_state},
 };
 use crate::support::PROGRESS_DEADLINE;
-use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use shaman::{
     managed_client::{ManagedClient, ManagedClientConfig, SessionEvent},
@@ -16,6 +15,7 @@ use shaman::{
     },
     server::{AgentOutput, ServerConfig},
 };
+use shaman_client::sse::Eventsource;
 use tokio::time::timeout;
 
 #[tokio::test]

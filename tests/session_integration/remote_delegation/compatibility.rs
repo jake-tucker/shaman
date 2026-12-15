@@ -264,11 +264,11 @@ async fn a_newer_remote_still_speaking_drives_its_subagent_on_every_route_and_pa
 #[tokio::test]
 async fn a_newer_remotes_unknown_change_and_activity_reach_a_client_here_through_its_proxy_and_its_following_carries_on()
  {
-    use eventsource_stream::Eventsource;
     use futures_util::StreamExt;
     use shaman::protocol::{
         ActivityId, SESSION_SNAPSHOT_EVENT, SESSION_UPDATED_EVENT, SessionChange, SessionUpdate,
     };
+    use shaman_client::sse::Eventsource;
 
     let mut paired =
         PairedServers::start("remote-delegation-remote-newer-reading", timings()).await;

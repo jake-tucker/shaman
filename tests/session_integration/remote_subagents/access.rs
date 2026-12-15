@@ -150,8 +150,8 @@ async fn brokered_reading_locally(
 
 /// The snapshot a Subagent tree stream opens with.
 async fn first_tree_snapshot(response: reqwest::Response) -> SubagentTreeSnapshot {
-    use eventsource_stream::Eventsource;
     use futures_util::StreamExt;
+    use shaman_client::sse::Eventsource;
     let mut events = response.bytes_stream().eventsource();
     let event = timeout(PROGRESS_DEADLINE, events.next())
         .await

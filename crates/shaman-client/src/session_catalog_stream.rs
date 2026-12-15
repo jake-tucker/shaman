@@ -2,8 +2,8 @@
 
 use std::{collections::HashSet, sync::Arc};
 
+use crate::sse::{Event, EventStreamError, Eventsource};
 use anyhow::{Context, Result, bail};
-use eventsource_stream::{Event, EventStreamError, Eventsource};
 use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use tokio::{

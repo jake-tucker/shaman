@@ -12,7 +12,6 @@ use std::{
     },
 };
 
-use eventsource_stream::Eventsource as _;
 use futures_util::{SinkExt, StreamExt};
 use shaman::{
     managed_client::ManagedEvent,
@@ -25,6 +24,7 @@ use shaman::{
     },
     server::ServerTimings,
 };
+use shaman_client::sse::Eventsource as _;
 use shaman_relay::RelayConfig;
 use shaman_relay_protocol::{Refusal, RelayMessage, ServerMessage};
 use tokio::{
@@ -2331,8 +2331,8 @@ type SessionEvents = std::pin::Pin<
     Box<
         dyn futures_util::Stream<
                 Item = Result<
-                    eventsource_stream::Event,
-                    eventsource_stream::EventStreamError<reqwest::Error>,
+                    shaman_client::sse::Event,
+                    shaman_client::sse::EventStreamError<reqwest::Error>,
                 >,
             > + Send,
     >,

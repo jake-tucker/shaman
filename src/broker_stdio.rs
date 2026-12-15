@@ -28,13 +28,13 @@ use std::{
     time::Duration,
 };
 
-use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use reqwest::{
     StatusCode, Url,
     header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE},
 };
 use serde_json::{Value, json};
+use shaman_client::sse::Eventsource;
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     sync::mpsc,

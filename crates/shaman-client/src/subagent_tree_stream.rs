@@ -3,8 +3,8 @@
 
 use std::sync::Arc;
 
+use crate::sse::{Event, EventStreamError, Eventsource};
 use anyhow::{Context, Result, bail};
-use eventsource_stream::{EventStreamError, Eventsource};
 use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use tokio::{sync::mpsc, task::JoinHandle, time::Duration};
@@ -181,7 +181,7 @@ async fn consume(
 /// built without, which a newer Server may send and which is passed over
 /// (ADR-0078).
 fn decode_event(
-    event: eventsource_stream::Event,
+    event: Event,
     revision: &mut Option<SubagentTreeRevision>,
 ) -> Result<Option<SubagentTreeEvent>> {
     let decoded = match event.event.as_str() {
@@ -239,8 +239,8 @@ mod tests {
         testing::{ScriptedTransport, open_stream_of, refusal, stream_of, unreachable},
     };
 
-    fn event(name: &str, id: u64, data: &impl serde::Serialize) -> eventsource_stream::Event {
-        eventsource_stream::Event {
+    fn event(name: &str, id: u64, data: &impl serde::Serialize) -> Event {
+        Event {
             event: name.to_owned(),
             data: serde_json::to_string(data).expect("encode event data"),
             id: id.to_string(),

@@ -555,7 +555,7 @@ impl Served {
         };
         let response = self.ask(Method::GET, &path, &Value::Null).await;
         assert_eq!(response.status(), StatusCode::OK);
-        let events = eventsource_stream::Eventsource::eventsource(response.bytes_stream())
+        let events = shaman_client::sse::Eventsource::eventsource(response.bytes_stream())
             .map(|event| event.expect("read the event stream"));
         Following::of(named_events(Box::pin(events), GIT_ACTION_EVENT))
     }

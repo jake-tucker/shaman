@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use eventsource_stream::Eventsource;
+use crate::sse::Eventsource;
 use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use tokio::{sync::mpsc, task::JoinHandle, time::Duration};

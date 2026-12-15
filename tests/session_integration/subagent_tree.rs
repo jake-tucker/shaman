@@ -13,7 +13,6 @@ use crate::session_integration::{
         working_turn_with_timings,
     },
 };
-use eventsource_stream::Eventsource;
 use futures_util::{Stream, StreamExt};
 use serde_json::json;
 use shaman::{
@@ -32,6 +31,7 @@ use shaman::{
     },
     server::{ServerConfig, ServerTimings},
 };
+use shaman_client::sse::Eventsource;
 use tokio::time::{Duration, timeout};
 
 pub(crate) type TreeUpdates = Pin<Box<dyn Stream<Item = SubagentTreeUpdate> + Send>>;
