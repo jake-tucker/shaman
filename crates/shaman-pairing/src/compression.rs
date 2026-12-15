@@ -33,7 +33,12 @@ use crate::BoxError;
 
 /// Compressed bytes accumulated before a live stream yields a chunk mid-burst
 /// without forcing a `Z_SYNC_FLUSH`.
-const LIVE_OUTPUT_CHUNK: usize = 16 * 1024;
+const LIVE_OUTPUT_THRESHOLD: usize = 16 * 1024;
+
+/// Maximum uncompressed bytes fed into a live stream in a single `poll_next`
+/// call before flushing, bounding latency and ensuring cooperative yielding
+/// even when upstream stays continuously ready with highly compressible data.
+const LIVE_INPUT_BATCH: usize = 64 * 1024;
 
 /// Compression level for Pairing wire gzip: `zlib-rs` level 2 avoids level 1's
 /// quick-strategy ratio drop while compressing ~3× faster than `miniz_oxide`'s
@@ -165,6 +170,23 @@ pub struct Gzipped<S: Stream> {
     pending_error: Option<Box<S::Item>>,
 }
 
+impl<S: Stream> Gzipped<S> {
+    fn take_written(&mut self) -> Option<Bytes> {
+        let written = std::mem::take(self.encoder.as_mut()?.get_mut());
+        (!written.is_empty()).then(|| Bytes::from(written))
+    }
+
+    fn flush_live(&mut self) -> Option<Bytes> {
+        if self.compressing != Compressing::Live || !self.has_unflushed {
+            return None;
+        }
+        let encoder = self.encoder.as_mut()?;
+        encoder.flush().expect("gzip flushes into memory");
+        self.has_unflushed = false;
+        self.take_written()
+    }
+}
+
 impl<S, E> Stream for Gzipped<S>
 where
     S: Stream<Item = Result<Bytes, E>>,
@@ -176,55 +198,53 @@ where
         if let Some(error) = this.pending_error.take() {
             return Poll::Ready(Some(*error));
         }
+        let mut live_batch_in = 0usize;
         loop {
-            let Some(encoder) = this.encoder.as_mut() else {
+            if this.encoder.is_none() {
                 return Poll::Ready(None);
-            };
+            }
             match this.body.as_mut().poll_next(context) {
                 Poll::Ready(Some(Ok(piece))) => {
                     if piece.is_empty() {
                         continue;
                     }
                     // An encoder writing to memory has nothing to fail at.
+                    let encoder = this
+                        .encoder
+                        .as_mut()
+                        .expect("encoder checked present above");
                     encoder.write_all(&piece).expect("gzip writes into memory");
                     if this.compressing == Compressing::Live {
                         this.has_unflushed = true;
-                        if encoder.get_ref().len() >= LIVE_OUTPUT_CHUNK {
-                            let written = std::mem::take(encoder.get_mut());
-                            return Poll::Ready(Some(Ok(Bytes::from(written))));
+                        live_batch_in = live_batch_in.saturating_add(piece.len());
+                        if encoder.get_ref().len() >= LIVE_OUTPUT_THRESHOLD {
+                            if let Some(written) = this.take_written() {
+                                return Poll::Ready(Some(Ok(written)));
+                            }
+                        } else if live_batch_in >= LIVE_INPUT_BATCH
+                            && let Some(written) = this.flush_live()
+                        {
+                            return Poll::Ready(Some(Ok(written)));
                         }
-                    } else {
-                        let written = std::mem::take(encoder.get_mut());
-                        if !written.is_empty() {
-                            return Poll::Ready(Some(Ok(Bytes::from(written))));
-                        }
+                    } else if let Some(written) = this.take_written() {
+                        return Poll::Ready(Some(Ok(written)));
                     }
                 }
                 Poll::Pending => {
-                    if this.compressing == Compressing::Live && this.has_unflushed {
-                        encoder.flush().expect("gzip flushes into memory");
-                        this.has_unflushed = false;
-                        let written = std::mem::take(encoder.get_mut());
-                        if !written.is_empty() {
-                            return Poll::Ready(Some(Ok(Bytes::from(written))));
-                        }
+                    if let Some(written) = this.flush_live() {
+                        return Poll::Ready(Some(Ok(written)));
                     }
                     return Poll::Pending;
                 }
                 Poll::Ready(Some(Err(error))) => {
                     // The member is never finished, so the Peer reads the
                     // answer as broken off, as it is.
-                    let flushed = if this.compressing == Compressing::Live && this.has_unflushed {
-                        encoder.flush().expect("gzip flushes into memory");
-                        std::mem::take(encoder.get_mut())
-                    } else {
-                        Vec::new()
-                    };
+                    let flushed = this.flush_live();
                     this.has_unflushed = false;
                     this.encoder = None;
-                    if !flushed.is_empty() {
+                    if let Some(written) = flushed {
                         this.pending_error = Some(Box::new(Err(error)));
-                        return Poll::Ready(Some(Ok(Bytes::from(flushed))));
+                        return Poll::Ready(Some(Ok(written)));
                     }
                     return Poll::Ready(Some(Err(error)));
                 }
@@ -632,7 +652,41 @@ mod tests {
             .await;
 
         assert_eq!(gzipped.len(), 2);
+        let first = gzipped[0]
+            .as_ref()
+            .expect("unflushed live bytes flush before error");
+        let mut reader = GzDecoder::new(Vec::new());
+        reader.write_all(first).unwrap();
+        reader.flush().unwrap();
+        assert_eq!(std::mem::take(reader.get_mut()), b"data: 1\n\n");
+        assert!(
+            reader.try_finish().is_err(),
+            "a failed live stream must not carry a finished gzip trailer"
+        );
         assert_eq!(gzipped[1], Err("lost"));
+    }
+
+    #[tokio::test]
+    async fn a_continuously_ready_highly_compressible_live_stream_still_flushes_in_bounded_batches()
+    {
+        // 256 KiB of zeros compresses well below LIVE_OUTPUT_THRESHOLD, so
+        // LIVE_INPUT_BATCH must still flush periodically and never stall on an
+        // always-ready producer.
+        let pieces = stream::repeat_with(|| Ok::<_, Infallible>(Bytes::from(vec![0_u8; 8 * 1024])));
+        let mut headers = answered("text/event-stream");
+        let mut gzipped = compressed(Compressing::Live, &mut headers, pieces);
+        let mut reader = GzDecoder::new(Vec::new());
+
+        let first = gzipped
+            .next()
+            .await
+            .expect("yields after one input batch")
+            .unwrap();
+        reader.write_all(&first).unwrap();
+        reader.flush().unwrap();
+        let plain = std::mem::take(reader.get_mut());
+        assert_eq!(plain.len(), LIVE_INPUT_BATCH);
+        assert!(plain.iter().all(|&b| b == 0));
     }
 
     /// A burst of immediately-ready pieces on a live stream (such as a large

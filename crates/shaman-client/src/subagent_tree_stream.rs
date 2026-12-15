@@ -244,7 +244,6 @@ mod tests {
             event: name.to_owned(),
             data: serde_json::to_string(data).expect("encode event data"),
             id: id.to_string(),
-            retry: None,
         }
     }
 

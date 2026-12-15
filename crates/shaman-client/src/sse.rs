@@ -10,7 +10,6 @@ use std::{
     fmt,
     pin::Pin,
     task::{Context, Poll},
-    time::Duration,
 };
 
 use futures_util::Stream;
@@ -25,7 +24,6 @@ pub struct Event {
     pub event: String,
     pub data: String,
     pub id: String,
-    pub retry: Option<Duration>,
 }
 
 /// What fails while reading an SSE stream.
@@ -77,7 +75,6 @@ struct EventBuilder {
     event: String,
     data: String,
     last_event_id: String,
-    retry: Option<Duration>,
 }
 
 impl EventBuilder {
@@ -98,19 +95,9 @@ impl EventBuilder {
                 self.data.push_str(value);
                 self.data.push('\n');
             }
-            "id" => {
-                if !value.contains('\0') {
-                    self.last_event_id.clear();
-                    self.last_event_id.push_str(value);
-                }
-            }
-            "retry" => {
-                if !value.is_empty()
-                    && value.bytes().all(|b| b.is_ascii_digit())
-                    && let Ok(ms) = value.parse::<u64>()
-                {
-                    self.retry = Some(Duration::from_millis(ms));
-                }
+            "id" if !value.contains('\0') => {
+                self.last_event_id.clear();
+                self.last_event_id.push_str(value);
             }
             _ => {}
         }
@@ -119,7 +106,6 @@ impl EventBuilder {
     fn dispatch(&mut self) -> Option<Event> {
         let mut event = std::mem::take(&mut self.event);
         let mut data = std::mem::take(&mut self.data);
-        let retry = self.retry.take();
         if data.is_empty() {
             return None;
         }
@@ -133,7 +119,6 @@ impl EventBuilder {
             event,
             data,
             id: self.last_event_id.clone(),
-            retry,
         })
     }
 }
@@ -148,6 +133,8 @@ pub struct EventStream<S> {
     bom_checked: bool,
     terminated: bool,
     builder: EventBuilder,
+    #[cfg(test)]
+    scanned_bytes: usize,
 }
 
 impl<S> EventStream<S> {
@@ -161,18 +148,24 @@ impl<S> EventStream<S> {
             bom_checked: false,
             terminated: false,
             builder: EventBuilder::default(),
+            #[cfg(test)]
+            scanned_bytes: 0,
         }
+    }
+
+    fn clear_buffer(&mut self) {
+        if self.buf.capacity() > RETAIN_BUFFER_LIMIT {
+            self.buf = Vec::new();
+        } else {
+            self.buf.clear();
+        }
+        self.line_start = 0;
+        self.scan_from = 0;
     }
 
     fn compact(&mut self) {
         if self.line_start == self.buf.len() {
-            if self.buf.capacity() > RETAIN_BUFFER_LIMIT {
-                self.buf = Vec::new();
-            } else {
-                self.buf.clear();
-            }
-            self.line_start = 0;
-            self.scan_from = 0;
+            self.clear_buffer();
         } else if self.line_start >= COMPACT_THRESHOLD && self.line_start * 2 >= self.buf.len() {
             self.buf.drain(..self.line_start);
             self.scan_from -= self.line_start;
@@ -201,16 +194,25 @@ impl<S> EventStream<S> {
             if self.skip_leading_lf {
                 self.skip_leading_lf = false;
                 if self.buf[self.scan_from] == b'\n' {
+                    #[cfg(test)]
+                    {
+                        self.scanned_bytes += 1;
+                    }
                     self.line_start += 1;
                     self.scan_from += 1;
                     continue;
                 }
             }
 
-            let Some(rel) = self.buf[self.scan_from..]
+            let unscanned = &self.buf[self.scan_from..];
+            let Some(rel) = unscanned
                 .iter()
                 .position(|&byte| byte == b'\n' || byte == b'\r')
             else {
+                #[cfg(test)]
+                {
+                    self.scanned_bytes += unscanned.len();
+                }
                 self.scan_from = self.buf.len();
                 break;
             };
@@ -229,6 +231,10 @@ impl<S> EventStream<S> {
             } else {
                 eol + 1
             };
+            #[cfg(test)]
+            {
+                self.scanned_bytes += next_start - self.scan_from;
+            }
 
             let line_start = self.line_start;
             self.line_start = next_start;
@@ -238,6 +244,7 @@ impl<S> EventStream<S> {
                 Ok(line) => line,
                 Err(error) => {
                     self.terminated = true;
+                    self.clear_buffer();
                     return Err(error);
                 }
             };
@@ -257,13 +264,19 @@ impl<S> EventStream<S> {
         if self.terminated && self.line_start < self.buf.len() {
             let tail = &self.buf[self.line_start..];
             let check = std::str::from_utf8(tail).map(|_| ());
-            self.buf.clear();
-            self.line_start = 0;
-            self.scan_from = 0;
+            self.clear_buffer();
             check?;
         }
 
         Ok(None)
+    }
+
+    fn take_buffered<E>(&mut self) -> Option<Result<Event, EventStreamError<E>>> {
+        match self.next_buffered_event() {
+            Ok(Some(event)) => Some(Ok(event)),
+            Err(error) => Some(Err(EventStreamError::Utf8(error))),
+            Ok(None) => None,
+        }
     }
 }
 
@@ -277,10 +290,8 @@ where
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
 
-        match this.next_buffered_event() {
-            Ok(Some(event)) => return Poll::Ready(Some(Ok(event))),
-            Err(error) => return Poll::Ready(Some(Err(EventStreamError::Utf8(error)))),
-            Ok(None) => {}
+        if let Some(item) = this.take_buffered() {
+            return Poll::Ready(Some(item));
         }
 
         if this.terminated {
@@ -295,10 +306,8 @@ where
                         continue;
                     }
                     this.buf.extend_from_slice(bytes);
-                    match this.next_buffered_event() {
-                        Ok(Some(event)) => return Poll::Ready(Some(Ok(event))),
-                        Err(error) => return Poll::Ready(Some(Err(EventStreamError::Utf8(error)))),
-                        Ok(None) => {}
+                    if let Some(item) = this.take_buffered() {
+                        return Poll::Ready(Some(item));
                     }
                 }
                 Poll::Ready(Some(Err(error))) => {
@@ -306,11 +315,7 @@ where
                 }
                 Poll::Ready(None) => {
                     this.terminated = true;
-                    match this.next_buffered_event() {
-                        Ok(Some(event)) => return Poll::Ready(Some(Ok(event))),
-                        Err(error) => return Poll::Ready(Some(Err(EventStreamError::Utf8(error)))),
-                        Ok(None) => return Poll::Ready(None),
-                    }
+                    return Poll::Ready(this.take_buffered());
                 }
                 Poll::Pending => return Poll::Pending,
             }
@@ -333,7 +338,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn parses_named_event_multiline_data_sticky_id_retry_and_comments() {
+    async fn parses_named_event_multiline_data_sticky_id_and_comments() {
         let raw = concat!(
             ": keep-alive\n",
             "event: session_snapshot\n",
@@ -361,19 +366,16 @@ mod tests {
                     event: "session_snapshot".to_owned(),
                     data: "line 1\nline 2\n leading space kept".to_owned(),
                     id: "42".to_owned(),
-                    retry: Some(Duration::from_millis(1500)),
                 },
                 Event {
                     event: "message".to_owned(),
                     data: "second event".to_owned(),
                     id: "42".to_owned(),
-                    retry: None,
                 },
                 Event {
                     event: "message".to_owned(),
                     data: String::new(),
                     id: "42".to_owned(),
-                    retry: None,
                 },
             ]
         );
@@ -397,13 +399,11 @@ mod tests {
                         event: "snapshot".to_owned(),
                         data: "こんにちは 🦀".to_owned(),
                         id: "7".to_owned(),
-                        retry: None,
                     },
                     Event {
                         event: "message".to_owned(),
                         data: "after-cr".to_owned(),
                         id: "7".to_owned(),
-                        retry: None,
                     },
                 ],
                 "chunk_size={chunk_size}"
@@ -413,12 +413,14 @@ mod tests {
 
     #[tokio::test]
     async fn reports_invalid_utf8_and_transport_errors() {
-        let bad_utf8: Vec<Result<&[u8], &str>> = vec![Ok(b"data: \xff\xfe\n\n")];
+        // After a UTF-8 error, already-buffered trailing events must not leak out.
+        let bad_utf8: Vec<Result<&[u8], &str>> = vec![Ok(b"data: \xff\xfe\n\ndata: after-bad\n\n")];
         let mut s = stream::iter(bad_utf8).eventsource();
         assert!(matches!(
             s.next().await,
             Some(Err(EventStreamError::Utf8(_)))
         ));
+        assert!(s.next().await.is_none());
 
         let bad_eof_utf8: Vec<Result<&[u8], &str>> = vec![Ok(b"data: \xff")];
         let mut s = stream::iter(bad_eof_utf8).eventsource();
@@ -426,6 +428,7 @@ mod tests {
             s.next().await,
             Some(Err(EventStreamError::Utf8(_)))
         ));
+        assert!(s.next().await.is_none());
 
         let transport: Vec<Result<&[u8], &str>> = vec![Ok(b"data: ok\n\n"), Err("boom")];
         let mut s = stream::iter(transport).eventsource();
@@ -437,29 +440,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn large_single_line_event_across_many_chunks_stays_linear() {
+    async fn large_single_line_event_across_many_chunks_scans_each_byte_once() {
         // 2 MiB single-line snapshot split into 1 KiB chunks (2,048 chunks):
-        // an O(N²) parser scans ~2 GiB and takes seconds; an O(N) parser scans
-        // 2 MiB once and finishes in a few milliseconds even in debug builds.
+        // structurally verify that every byte is scanned exactly once (O(N)),
+        // avoiding any wall-clock flakiness on loaded CI runners.
         let payload = "x".repeat(2 * 1024 * 1024);
         let full = format!("event: session_snapshot\nid: 1\ndata: {payload}\n\n");
         let chunks: Vec<Result<&[u8], std::convert::Infallible>> =
             full.as_bytes().chunks(1024).map(Ok).collect();
-        let started = std::time::Instant::now();
-        let events: Vec<Event> = stream::iter(chunks)
-            .eventsource()
-            .try_collect()
+        let mut events = stream::iter(chunks).eventsource();
+        let event = events
+            .next()
             .await
-            .unwrap();
-        let elapsed = started.elapsed();
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].event, "session_snapshot");
-        assert_eq!(events[0].id, "1");
-        assert_eq!(events[0].data.len(), payload.len());
-        assert!(
-            elapsed < Duration::from_secs(1),
-            "2 MiB in 1 KiB chunks took {elapsed:?}, expected linear-time parsing"
-        );
+            .expect("one snapshot event")
+            .expect("valid UTF-8");
+        assert!(events.next().await.is_none());
+        assert_eq!(event.event, "session_snapshot");
+        assert_eq!(event.id, "1");
+        assert_eq!(event.data.len(), payload.len());
+        assert_eq!(events.scanned_bytes, full.len());
     }
 
     #[tokio::test]
