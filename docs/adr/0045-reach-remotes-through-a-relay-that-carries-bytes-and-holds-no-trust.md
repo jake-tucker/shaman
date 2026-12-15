@@ -1,5 +1,7 @@
 # Reach Remotes through a Relay that carries bytes and holds no trust
 
+_ADR-0122 adds address reflection and opaque packet forwarding. The relay still cannot authenticate a peer on the serving server’s behalf._
+
 _Extended by ADR-0064, which has a Relay list the Logins under an Account as a hint, and by ADR-0065, which delivers an Invite over bytes a Relay joins and cannot read. Neither moves trust._
 
 Extends ADR-0017, whose Pairings need the redeeming machine to reach the Serving machine's listener directly — workable where one person controls both machines and the network between them, unreliable wherever a firewall stands in the way. A Relay is a server a user or a company runs themselves, which every Server reaches by a connection it opens outward, so the one path to the Relay is all a network has to allow. The Relay joins two such connections and passes bytes between them and does nothing else: the mutual-key TLS of ADR-0017 runs end to end through it, each side still verifying the other's pinned key, so the Relay can neither read nor alter what the two Servers say and cannot stand in for either of them. A Pairing gives a Peer everything short of administration, which includes Agents running commands on the Serving machine; a Relay able to speak as a Server would, once compromised, be a way into every machine that connects through it, where one that only carries bytes can refuse or delay them and learn which machines reach each other, when, and how much.
