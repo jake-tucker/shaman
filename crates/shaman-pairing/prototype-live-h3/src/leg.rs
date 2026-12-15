@@ -43,6 +43,10 @@ impl Link {
         for socket in [&front, &behind] {
             socket.set_nodelay(true).unwrap();
         }
+        #[allow(
+            clippy::result_large_err,
+            reason = "Tungstenite fixes the upgrade callback error to an HTTP response"
+        )]
         let (client, server) = tokio::join!(
             tokio_tungstenite::client_async(req, front),
             tokio_tungstenite::accept_hdr_async(behind, |req: &http::Request<()>, response| {
