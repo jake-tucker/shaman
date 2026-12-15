@@ -6073,7 +6073,7 @@ dependencies = [
 
 [[package]]
 name = "shaman"
-version = "0.5.15"
+version = "0.5.16"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6233,7 +6233,7 @@ dependencies = [
 
 [[package]]
 name = "shaman-desktop"
-version = "0.5.15"
+version = "0.5.16"
 dependencies = [
  "anyhow",
  "axum",
