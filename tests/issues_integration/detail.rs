@@ -249,6 +249,7 @@ async fn an_issue_outside_every_workspace_is_read_with_lent_credentials_and_neve
                     labels: Vec::new(),
                     assignees: Vec::new(),
                     session_id: None,
+                    relationships: None,
                 },
                 Priority::Interactive,
             )
@@ -262,6 +263,7 @@ async fn an_issue_outside_every_workspace_is_read_with_lent_credentials_and_neve
                     body: None,
                     labels: None,
                     assignees: None,
+                    relationships: None,
                 },
                 Priority::Interactive,
             )

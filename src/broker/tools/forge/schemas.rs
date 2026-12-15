@@ -553,6 +553,44 @@ pub(super) fn input_schema(tool: ForgeTool, profile: BrokerProfile) -> Value {
                 ),
                 ("labels", names("Labels to put on it.")),
                 ("assignees", names("Logins to assign it to.")),
+                (
+                    "parent",
+                    string(
+                        "A parent issue to file this under as a child issue: an issue key in the \
+                         same repository (12 or #12), owner/name#12, or its full issue URL.",
+                    ),
+                ),
+                (
+                    "before_sibling",
+                    string(
+                        "With `parent`: place this child issue directly before this sibling issue \
+                         (key, owner/name#12, or URL). Mutually exclusive with `after_sibling` \
+                         and `child_position`.",
+                    ),
+                ),
+                (
+                    "after_sibling",
+                    string(
+                        "With `parent`: place this child issue directly after this sibling issue \
+                         (key, owner/name#12, or URL). Mutually exclusive with `before_sibling` \
+                         and `child_position`.",
+                    ),
+                ),
+                (
+                    "child_position",
+                    choice(
+                        &["first", "last"],
+                        "With `parent`: place this child issue first or last among the parent's \
+                         children. Mutually exclusive with `before_sibling` and `after_sibling`.",
+                    ),
+                ),
+                (
+                    "blocked_by",
+                    names(
+                        "Issues that block this new issue: keys like 12 or #12, owner/name#12, or \
+                         full issue URLs.",
+                    ),
+                ),
             ]),
             if profile.forge().subagent {
                 Properties::new()
@@ -577,6 +615,66 @@ pub(super) fn input_schema(tool: ForgeTool, profile: BrokerProfile) -> Value {
                 (
                     "remove_assignees",
                     names("Logins to assign it to no longer."),
+                ),
+                (
+                    "parent",
+                    string(
+                        "Set this issue's parent (key like 12 or #12, owner/name#12, or full \
+                         issue URL). Refused if it already has another parent unless \
+                         `replace_parent` is true. Mutually exclusive with `clear_parent`.",
+                    ),
+                ),
+                (
+                    "replace_parent",
+                    flag(
+                        "With `parent`: true to move this child issue off an existing different \
+                         parent; false unless given.",
+                    ),
+                ),
+                (
+                    "clear_parent",
+                    flag(
+                        "True to remove this issue from its current parent. Mutually exclusive \
+                         with `parent`, `replace_parent`, and child ordering.",
+                    ),
+                ),
+                (
+                    "before_sibling",
+                    string(
+                        "Place this child issue directly before this sibling under its parent \
+                         (key, owner/name#12, or URL). Mutually exclusive with `after_sibling` \
+                         and `child_position`.",
+                    ),
+                ),
+                (
+                    "after_sibling",
+                    string(
+                        "Place this child issue directly after this sibling under its parent \
+                         (key, owner/name#12, or URL). Mutually exclusive with `before_sibling` \
+                         and `child_position`.",
+                    ),
+                ),
+                (
+                    "child_position",
+                    choice(
+                        &["first", "last"],
+                        "Move this child issue first or last among its parent's children. \
+                         Mutually exclusive with `before_sibling` and `after_sibling`.",
+                    ),
+                ),
+                (
+                    "add_blocked_by",
+                    names(
+                        "Issues to add as blockers of this issue: keys like 12 or #12, \
+                         owner/name#12, or full issue URLs.",
+                    ),
+                ),
+                (
+                    "remove_blocked_by",
+                    names(
+                        "Issues to remove from this issue's blockers: keys like 12 or #12, \
+                         owner/name#12, or full issue URLs.",
+                    ),
                 ),
             ]),
         ]),
@@ -766,12 +864,13 @@ pub(super) fn description(tool: ForgeTool, profile: BrokerProfile) -> String {
             };
             format!(
                 "File an issue in your own workspace's repositories, in the user's name, for \
-                 everyone to see.{after}"
+                 everyone to see — optionally attaching a parent, sibling position, and blockers \
+                 in the same call.{after}"
             )
         }
         ForgeTool::UpdateIssue => {
-            "Change an issue of your own workspace's repositories: its title, its description, \
-             and the labels and assignees you add or take off, every other left as it is."
+            "Change an issue of your own workspace's repositories: its title, description, labels, \
+             assignees, parent, sibling order, and blockers, every other left as it is."
                 .to_owned()
         }
         ForgeTool::CommentOnIssue => {

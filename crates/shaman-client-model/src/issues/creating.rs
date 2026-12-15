@@ -574,6 +574,7 @@ impl IssuesBrowser {
                 .linkable()
                 .filter(|_| sheet.link)
                 .map(|active| active.session.session_id),
+            relationships: None,
         };
         let id = self.ask(
             &target.origin.clone(),

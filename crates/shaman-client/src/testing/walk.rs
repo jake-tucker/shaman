@@ -320,6 +320,7 @@ pub async fn walk_every_command(judge: impl Fn(&'static str, Vec<(Method, http::
             labels: Vec::new(),
             assignees: Vec::new(),
             session_id: Some(session),
+            relationships: None,
         }).await,
         "update_issue" => commands.update_issue(&UpdateIssueRequest {
             issue: issue.clone(),
@@ -327,6 +328,7 @@ pub async fn walk_every_command(judge: impl Fn(&'static str, Vec<(Method, http::
             body: None,
             labels: None,
             assignees: None,
+            relationships: None,
         }).await,
         "set_issue_state" => commands.set_issue_state(&SetIssueStateRequest {
             issue: issue.clone(),

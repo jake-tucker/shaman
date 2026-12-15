@@ -637,6 +637,7 @@ impl IssuesBrowser {
             body: None,
             labels: None,
             assignees: None,
+            relationships: None,
         }
     }
 

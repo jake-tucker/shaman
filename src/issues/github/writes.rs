@@ -31,8 +31,8 @@ use crate::{
     issues::IssueError,
     protocol::{
         CommentOnIssueRequest, CreateIssueRequest, IssueComment, IssueDetail, IssueErrorKind,
-        IssueReactionRequest, IssueReactions, IssueState, IssueStateCategory, SetIssueStateRequest,
-        UpdateIssueRequest,
+        IssueReactionRequest, IssueReactions, IssueRelationshipError, IssueState,
+        IssueStateCategory, SetIssueStateRequest, UpdateIssueRequest,
     },
 };
 
@@ -112,7 +112,7 @@ impl GitHubIssues {
     /// GraphQL node id, once GitHub has said that the number is an issue's —
     /// not a pull request's, which REST would write all the same — and that
     /// the issue is still the repository's whose scope was found writable.
-    async fn guard_write(
+    pub(super) async fn guard_write(
         &self,
         asking: &Asking,
         coordinates: &Coordinates,
@@ -200,6 +200,20 @@ impl GitHubIssues {
     ) -> Result<IssueDetail, IssueError> {
         let (host, owner, name) = super::repository_of(&request.scope)?;
         let asking = self.asking(&host, priority).await?;
+        let relationships = request.relationships.as_ref().filter(|rel| !rel.is_empty());
+        let scope_coords = Coordinates {
+            host: host.clone(),
+            owner: owner.clone(),
+            name: name.clone(),
+            number: 0,
+        };
+        let steps = match relationships {
+            Some(rel) => {
+                self.plan_create_relationships(&asking, &scope_coords, rel)
+                    .await?
+            }
+            None => Vec::new(),
+        };
         let mut body = json!({ "title": request.title.trim(), "body": request.body });
         if !request.labels.is_empty() {
             body["labels"] = json!(request.labels);
@@ -227,11 +241,53 @@ impl GitHubIssues {
             name,
             number,
         };
-        Ok(self
+        let mut relationship_errors = Vec::new();
+        if !steps.is_empty() {
+            let child_id = match parse::optional_text(&answer["node_id"]) {
+                Some(id) => Ok(id),
+                None => self.guard_write(&asking, &coordinates).await,
+            };
+            match child_id {
+                Ok(child_id) => {
+                    if let Err(error) = self
+                        .apply_relationship_steps(
+                            &asking,
+                            &coordinates,
+                            &child_id,
+                            &steps,
+                            Vec::new(),
+                        )
+                        .await
+                    {
+                        relationship_errors.push(IssueRelationshipError {
+                            kind: error.kind,
+                            message: error.message,
+                        });
+                    }
+                }
+                Err(error) => {
+                    relationship_errors.push(IssueRelationshipError {
+                        kind: error.kind,
+                        message: format!(
+                            "Could not resolve the newly filed issue to attach relationships: {}",
+                            error.message
+                        ),
+                    });
+                }
+            }
+        }
+        let mut detail = self
             .reread(&asking, &coordinates, || {
                 parse::rest_detail(&answer, coordinates.issue())
             })
-            .await)
+            .await;
+        if relationships.is_some() {
+            detail.summary.relationships = Some(Box::new(
+                self.fresh_relationships(&asking, &coordinates).await,
+            ));
+            detail.relationship_errors = relationship_errors;
+        }
+        Ok(detail)
     }
 
     pub(super) async fn update_issue(
@@ -241,7 +297,15 @@ impl GitHubIssues {
     ) -> Result<IssueDetail, IssueError> {
         let coordinates = Coordinates::of(&request.issue)?;
         let asking = self.asking(&coordinates.host, priority).await?;
-        self.guard_write(&asking, &coordinates).await?;
+        let issue_id = self.guard_write(&asking, &coordinates).await?;
+        let relationships = request.relationships.as_ref().filter(|rel| !rel.is_empty());
+        let steps = match relationships {
+            Some(rel) => {
+                self.plan_update_relationships(&asking, &coordinates, &issue_id, rel)
+                    .await?
+            }
+            None => Vec::new(),
+        };
         let mut body = Map::new();
         if let Some(title) = &request.title {
             body.insert("title".into(), json!(title.trim()));
@@ -255,43 +319,68 @@ impl GitHubIssues {
         if let Some(assignees) = &request.assignees {
             body.insert("assignees".into(), json!(assignees));
         }
-        if body.is_empty() {
+        if body.is_empty() && relationships.is_none() {
             return Ok(self
                 .read_issue(&request.issue, true, priority)
                 .await?
                 .detail);
         }
-        let answer = self
-            .rest(
-                &asking,
-                Method::PATCH,
-                &coordinates.issue_path(),
-                Some(Value::Object(body)),
-            )
-            .await;
-        self.forget_issue(&asking, &coordinates);
-        let answer = answer?;
-        let mut silently = Vec::new();
-        if let Some(labels) = &request.labels {
-            silently.extend(dropped(&answer, "labels", "name", labels));
+        let mut landed = Vec::new();
+        let patched_answer = if !body.is_empty() {
+            let answer = self
+                .rest(
+                    &asking,
+                    Method::PATCH,
+                    &coordinates.issue_path(),
+                    Some(Value::Object(body)),
+                )
+                .await;
+            self.forget_issue(&asking, &coordinates);
+            let answer = answer?;
+            let mut silently = Vec::new();
+            if let Some(labels) = &request.labels {
+                silently.extend(dropped(&answer, "labels", "name", labels));
+            }
+            if let Some(assignees) = &request.assignees {
+                silently.extend(dropped(&answer, "assignees", "login", assignees));
+            }
+            if !silently.is_empty() {
+                return Err(IssueError::new(
+                    IssueErrorKind::SilentWriteRejected,
+                    format!(
+                        "GitHub took the change but left out {}: this account may not set them there",
+                        silently.join(", ")
+                    ),
+                ));
+            }
+            landed.push("updated issue fields".to_owned());
+            Some(answer)
+        } else {
+            None
+        };
+        if !steps.is_empty() {
+            self.apply_relationship_steps(&asking, &coordinates, &issue_id, &steps, landed)
+                .await?;
         }
-        if let Some(assignees) = &request.assignees {
-            silently.extend(dropped(&answer, "assignees", "login", assignees));
-        }
-        if !silently.is_empty() {
-            return Err(IssueError::new(
-                IssueErrorKind::SilentWriteRejected,
-                format!(
-                    "GitHub took the change but left out {}: this account may not set them there",
-                    silently.join(", ")
-                ),
+        let mut detail = match patched_answer {
+            Some(answer) => {
+                self.reread(&asking, &coordinates, || {
+                    parse::rest_detail(&answer, coordinates.issue())
+                })
+                .await
+            }
+            None => {
+                self.read_issue(&request.issue, false, priority)
+                    .await?
+                    .detail
+            }
+        };
+        if relationships.is_some() {
+            detail.summary.relationships = Some(Box::new(
+                self.fresh_relationships(&asking, &coordinates).await,
             ));
         }
-        Ok(self
-            .reread(&asking, &coordinates, || {
-                parse::rest_detail(&answer, coordinates.issue())
-            })
-            .await)
+        Ok(detail)
     }
 
     /// Moves an issue to the state its detail offers by `request.state`.

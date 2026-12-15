@@ -24,12 +24,13 @@ use crate::{
     forge::pull_request_reading::{BODY_BYTES, CONVERSATION_BYTES, REMARK_BYTES},
     issues::{AgentScopes, IssueTrackers},
     protocol::{
-        CommentOnIssueRequest, CreateIssueRequest, ISSUE_COMMENTS_LIST_PATH, ISSUE_DETAIL_PATH,
-        ISSUE_LIST_PATH, ISSUE_RESOLVE_URL_PATH, ISSUE_SCOPES_PATH, IssueBrief, IssueComment,
-        IssueCommentPage, IssueCommentsRequest, IssueDetail, IssueDetailRequest, IssueErrorKind,
-        IssueFilter, IssueListRequest, IssueListState, IssueListing, IssueRef, IssueScopeRef,
+        CommentOnIssueRequest, CreateIssueRelationships, CreateIssueRequest,
+        ISSUE_COMMENTS_LIST_PATH, ISSUE_DETAIL_PATH, ISSUE_LIST_PATH, ISSUE_RESOLVE_URL_PATH,
+        ISSUE_SCOPES_PATH, IssueBrief, IssueChildOrder, IssueComment, IssueCommentPage,
+        IssueCommentsRequest, IssueDetail, IssueDetailRequest, IssueErrorKind, IssueFilter,
+        IssueListRequest, IssueListState, IssueListing, IssueParentChange, IssueRef, IssueScopeRef,
         IssueScopes, IssueSummary, IssueTrackerKind, IssueUrlRequest, Outlook, ResolvedIssueUrl,
-        SetIssueStateRequest, UpdateIssueRequest, WorkspaceId,
+        SetIssueStateRequest, UpdateIssueRelationships, UpdateIssueRequest, WorkspaceId,
     },
     server::operations::Origins,
     sessions::ForgeStand,
@@ -407,6 +408,9 @@ fn told_detail(
 fn told_changed(detail: &IssueDetail) -> Value {
     let mut told = told_summary(&detail.summary);
     told["note"] = json!(telling::note(ISSUE, "on its tracker"));
+    if detail.summary.relationships.is_some() {
+        tell_relationships(&mut told, &detail.summary, Some(&BTreeMap::new()));
+    }
     told
 }
 
@@ -955,6 +959,92 @@ impl BrokerTools {
         Ok((stand, trackers))
     }
 
+    /// Resolves a Broker relationship target string: `"12"` / `"#12"` in
+    /// `default_scope`, `"owner/name#12"` on `default_scope`'s host, or a
+    /// full issue URL.
+    async fn resolve_related_issue(
+        &self,
+        trackers: &IssueTrackers,
+        given: super::arguments::Arguments<'_>,
+        field: &str,
+        raw: &str,
+        default_scope: &IssueScopeRef,
+    ) -> Result<IssueRef, ToolRefusal> {
+        let raw = raw.trim();
+        if raw.starts_with("https://") || raw.starts_with("http://") {
+            let resolved = trackers
+                .resolve_url_for(raw, AGENT)
+                .await
+                .map_err(|error| telling::issue_refusal(&error))?;
+            return Ok(resolved.issue);
+        }
+        if let Some((scope_part, key_part)) = raw.split_once('#')
+            && !scope_part.is_empty()
+        {
+            let valid_scope = scope_part.split_once('/').is_some_and(|(owner, name)| {
+                crate::forge::is_repository_word(owner) && crate::forge::is_repository_word(name)
+            });
+            if !valid_scope
+                || key_part.is_empty()
+                || !key_part.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return Err(given.refused(
+                    field,
+                    "an issue number (12 or #12), owner/name#12, or full issue URL",
+                ));
+            }
+            let scope = IssueScopeRef {
+                scope: scope_part.to_ascii_lowercase(),
+                ..default_scope.clone()
+            };
+            return Ok(scope.issue(key_part));
+        }
+        let digits = raw.strip_prefix('#').unwrap_or(raw);
+        if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(given.refused(
+                field,
+                "an issue number (12 or #12), owner/name#12, or full issue URL",
+            ));
+        }
+        Ok(default_scope.issue(digits))
+    }
+
+    async fn resolve_child_order(
+        &self,
+        trackers: &IssueTrackers,
+        given: super::arguments::Arguments<'_>,
+        default_scope: &IssueScopeRef,
+    ) -> Result<Option<IssueChildOrder>, ToolRefusal> {
+        let before = given.reference("before_sibling")?;
+        let after = given.reference("after_sibling")?;
+        let position = given.choice("child_position", &["first", "last"])?;
+        let count = usize::from(before.is_some())
+            + usize::from(after.is_some())
+            + usize::from(position.is_some());
+        if count > 1 {
+            return Err(ToolRefusal::new(
+                "Give at most one of `before_sibling`, `after_sibling`, and `child_position`.",
+            ));
+        }
+        if let Some(sibling) = before {
+            let sibling = self
+                .resolve_related_issue(trackers, given, "before_sibling", &sibling, default_scope)
+                .await?;
+            return Ok(Some(IssueChildOrder::Before { sibling }));
+        }
+        if let Some(sibling) = after {
+            let sibling = self
+                .resolve_related_issue(trackers, given, "after_sibling", &sibling, default_scope)
+                .await?;
+            return Ok(Some(IssueChildOrder::After { sibling }));
+        }
+        Ok(match position {
+            Some("first") => Some(IssueChildOrder::First),
+            Some("last") => Some(IssueChildOrder::Last),
+            _ => None,
+        })
+    }
+
     pub(super) async fn create_issue(
         &self,
         services: &ForgeServices,
@@ -969,12 +1059,44 @@ impl BrokerTools {
             .ok_or_else(|| given.needs("body", "what there is to know of it"))?;
         let labels = given.names("labels")?;
         let assignees = given.names("assignees")?;
+        let parent_raw = given.reference("parent")?;
+        let blocked_by_raw = given.references("blocked_by")?;
         let subagent = asked.call.profile.forge().subagent;
         let link = !subagent && given.flag("link")?.unwrap_or(true);
         let (stand, trackers) = self.changing(services, asked).await?;
         let scopes = self
             .scopes_meant(services, asked, &Outlook::Local, Some(&stand))
             .await?;
+        let default_scope = &scopes[0];
+        let parent = match &parent_raw {
+            Some(raw) => Some(
+                self.resolve_related_issue(&trackers, given, "parent", raw, default_scope)
+                    .await?,
+            ),
+            None => None,
+        };
+        let child_order = self
+            .resolve_child_order(&trackers, given, default_scope)
+            .await?;
+        if child_order.is_some() && parent.is_none() {
+            return Err(ToolRefusal::new(
+                "`before_sibling`, `after_sibling`, and `child_position` require `parent` on \
+                 create_issue.",
+            ));
+        }
+        let mut blocked_by = Vec::with_capacity(blocked_by_raw.len());
+        for raw in &blocked_by_raw {
+            blocked_by.push(
+                self.resolve_related_issue(&trackers, given, "blocked_by", raw, default_scope)
+                    .await?,
+            );
+        }
+        let relationships = CreateIssueRelationships {
+            parent,
+            child_order,
+            blocked_by,
+        };
+        let relationships = (!relationships.is_empty()).then_some(relationships);
         self.may_write(asked, false).await?;
         let request = CreateIssueRequest {
             scope: scopes[0].clone(),
@@ -983,6 +1105,7 @@ impl BrokerTools {
             labels,
             assignees,
             session_id: None,
+            relationships,
         };
         let session_id = asked.call.caller.session_id();
         let operations = self.operations.clone();
@@ -999,8 +1122,31 @@ impl BrokerTools {
         .map_err(|error| telling::issue_refusal(&error))?;
         let mut told = told_changed(&detail);
         told["created"] = json!(true);
+        let mut notes = Vec::new();
         if !linked {
-            told["detail"] = json!("It was filed, but could not be linked to your session.");
+            notes.push("It was filed, but could not be linked to your session.");
+        }
+        if !detail.relationship_errors.is_empty() {
+            told["relationship_errors"] = json!(
+                detail
+                    .relationship_errors
+                    .iter()
+                    .map(
+                        |error| telling::issue_refusal(&crate::issues::IssueError::new(
+                            error.kind.clone(),
+                            error.message.clone(),
+                        ))
+                        .to_string()
+                    )
+                    .collect::<Vec<_>>()
+            );
+            notes.push(
+                "The issue was filed, but some relationships could not be attached; use \
+                 update_issue on it instead of filing again.",
+            );
+        }
+        if !notes.is_empty() {
+            told["detail"] = json!(notes.join(" "));
         }
         if subagent {
             told["next"] = json!(
@@ -1024,22 +1170,85 @@ impl BrokerTools {
             given.names("add_assignees")?,
             given.names("remove_assignees")?,
         ];
-        let labels = !add_labels.is_empty() || !remove_labels.is_empty();
-        let assignees = !add_assignees.is_empty() || !remove_assignees.is_empty();
-        if title.is_none() && body.is_none() && !labels && !assignees {
+        let parent_raw = given.reference("parent")?;
+        let replace_parent = given.flag("replace_parent")?.unwrap_or(false);
+        let clear_parent = given.flag("clear_parent")?.unwrap_or(false);
+        let add_blocked_by_raw = given.references("add_blocked_by")?;
+        let remove_blocked_by_raw = given.references("remove_blocked_by")?;
+        if clear_parent && (parent_raw.is_some() || replace_parent) {
             return Err(ToolRefusal::new(
-                "update_issue needs something to change: a title, a body, or labels or assignees \
-                 to add or remove.",
+                "`clear_parent` cannot be combined with `parent` or `replace_parent`.",
             ));
         }
+        if replace_parent && parent_raw.is_none() {
+            return Err(ToolRefusal::new("`replace_parent` requires `parent`."));
+        }
+        let labels = !add_labels.is_empty() || !remove_labels.is_empty();
+        let assignees = !add_assignees.is_empty() || !remove_assignees.is_empty();
         let (_, trackers) = self.changing(services, asked).await?;
         let issue = self.issue_meant(services, asked).await?;
+        let default_scope = issue.scope_ref();
+        let child_order = self
+            .resolve_child_order(&trackers, given, &default_scope)
+            .await?;
+        if clear_parent && child_order.is_some() {
+            return Err(ToolRefusal::new(
+                "`clear_parent` cannot be combined with `before_sibling`, `after_sibling`, or \
+                 `child_position`.",
+            ));
+        }
+        let parent = if clear_parent {
+            Some(IssueParentChange::Clear)
+        } else if let Some(raw) = &parent_raw {
+            Some(IssueParentChange::Set {
+                parent: self
+                    .resolve_related_issue(&trackers, given, "parent", raw, &default_scope)
+                    .await?,
+                replace_parent,
+            })
+        } else {
+            None
+        };
+        let mut add_blocked_by = Vec::with_capacity(add_blocked_by_raw.len());
+        for raw in &add_blocked_by_raw {
+            add_blocked_by.push(
+                self.resolve_related_issue(&trackers, given, "add_blocked_by", raw, &default_scope)
+                    .await?,
+            );
+        }
+        let mut remove_blocked_by = Vec::with_capacity(remove_blocked_by_raw.len());
+        for raw in &remove_blocked_by_raw {
+            remove_blocked_by.push(
+                self.resolve_related_issue(
+                    &trackers,
+                    given,
+                    "remove_blocked_by",
+                    raw,
+                    &default_scope,
+                )
+                .await?,
+            );
+        }
+        let relationships = UpdateIssueRelationships {
+            parent,
+            child_order,
+            add_blocked_by,
+            remove_blocked_by,
+        };
+        let relationships = (!relationships.is_empty()).then_some(relationships);
+        if title.is_none() && body.is_none() && !labels && !assignees && relationships.is_none() {
+            return Err(ToolRefusal::new(
+                "update_issue needs something to change: a title, a body, labels, assignees, a \
+                 parent, child ordering, or blockers.",
+            ));
+        }
         let mut request = UpdateIssueRequest {
             issue: issue.clone(),
             title,
             body,
             labels: None,
             assignees: None,
+            relationships,
         };
         if labels || assignees {
             // A tracker takes them whole, so what is there now is read to its

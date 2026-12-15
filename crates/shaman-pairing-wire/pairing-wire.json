@@ -1,5 +1,5 @@
 {
-  "protocol_version": 147,
+  "protocol_version": 148,
   "protocol_floor": 147,
   "headers": {
     "accept-encoding": {
@@ -4433,6 +4433,37 @@
         "is_partial"
       ]
     },
+    "CreateIssueRelationships": {
+      "type": "object",
+      "properties": {
+        "parent": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IssueRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "child_order": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IssueChildOrder"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "blocked_by": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IssueRef"
+          }
+        }
+      }
+    },
     "CreateIssueRequest": {
       "type": "object",
       "properties": {
@@ -4464,6 +4495,16 @@
             "null"
           ],
           "format": "uuid"
+        },
+        "relationships": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CreateIssueRelationships"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -6572,6 +6613,14 @@
         "assignee_search": {
           "type": "boolean",
           "default": false
+        },
+        "sub_issues": {
+          "type": "boolean",
+          "default": false
+        },
+        "dependencies": {
+          "type": "boolean",
+          "default": false
         }
       },
       "x-always-written": [
@@ -6581,8 +6630,83 @@
         "comments",
         "templates",
         "rich_text_edit",
-        "assignee_search"
+        "assignee_search",
+        "sub_issues",
+        "dependencies"
       ]
+    },
+    "IssueChildOrder": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "sibling": {
+              "$ref": "#/$defs/IssueRef"
+            },
+            "kind": {
+              "type": "string",
+              "const": "before"
+            }
+          },
+          "required": [
+            "kind",
+            "sibling"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "sibling": {
+              "$ref": "#/$defs/IssueRef"
+            },
+            "kind": {
+              "type": "string",
+              "const": "after"
+            }
+          },
+          "required": [
+            "kind",
+            "sibling"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "first"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "last"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "unknown"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
     },
     "IssueComment": {
       "type": "object",
@@ -6818,6 +6942,12 @@
               "type": "null"
             }
           ]
+        },
+        "relationship_errors": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IssueRelationshipError"
+          }
         }
       },
       "required": [
@@ -7572,6 +7702,54 @@
         "entries"
       ]
     },
+    "IssueParentChange": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "parent": {
+              "$ref": "#/$defs/IssueRef"
+            },
+            "replace_parent": {
+              "type": "boolean"
+            },
+            "kind": {
+              "type": "string",
+              "const": "set"
+            }
+          },
+          "required": [
+            "kind",
+            "parent"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "clear"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "unknown"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
     "IssueReactionGroup": {
       "type": "object",
       "properties": {
@@ -7689,6 +7867,21 @@
         "host",
         "scope",
         "key"
+      ]
+    },
+    "IssueRelationshipError": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/IssueErrorKind"
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "message"
       ]
     },
     "IssueRelationships": {
@@ -8348,6 +8541,10 @@
         "can_react": {
           "type": "boolean",
           "default": false
+        },
+        "can_edit_relationships": {
+          "type": "boolean",
+          "default": false
         }
       },
       "x-always-written": [
@@ -8356,7 +8553,8 @@
         "can_set_state",
         "can_label",
         "can_assign",
-        "can_react"
+        "can_react",
+        "can_edit_relationships"
       ]
     },
     "KeyedUsageMetrics": {
@@ -18938,6 +19136,43 @@
         "posture"
       ]
     },
+    "UpdateIssueRelationships": {
+      "type": "object",
+      "properties": {
+        "parent": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IssueParentChange"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "child_order": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IssueChildOrder"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "add_blocked_by": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IssueRef"
+          }
+        },
+        "remove_blocked_by": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IssueRef"
+          }
+        }
+      }
+    },
     "UpdateIssueRequest": {
       "type": "object",
       "properties": {
@@ -18973,6 +19208,16 @@
           "items": {
             "type": "string"
           }
+        },
+        "relationships": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UpdateIssueRelationships"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [

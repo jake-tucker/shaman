@@ -122,6 +122,8 @@ fn detail(summary: IssueSummary) -> IssueDetail {
             templates: true,
             rich_text_edit: true,
             assignee_search: false,
+            sub_issues: true,
+            dependencies: true,
         },
         viewer_permissions: IssueViewerPermissions {
             can_edit: summary.writable,
@@ -130,6 +132,7 @@ fn detail(summary: IssueSummary) -> IssueDetail {
             can_label: summary.writable,
             can_assign: summary.writable,
             can_react: summary.writable,
+            can_edit_relationships: summary.writable,
         },
         comment_audiences: Vec::new(),
         linked_pull_requests: Vec::new(),
@@ -138,6 +141,7 @@ fn detail(summary: IssueSummary) -> IssueDetail {
         comments_cursor: None,
         timeline: Vec::new(),
         closed_at: None,
+        relationship_errors: Vec::new(),
         summary,
     }
 }

@@ -134,6 +134,8 @@ pub(crate) fn detail(summary: IssueSummary, body: &str) -> IssueDetail {
             templates: true,
             rich_text_edit: true,
             assignee_search: false,
+            sub_issues: true,
+            dependencies: true,
         },
         viewer_permissions: IssueViewerPermissions {
             can_edit: may,
@@ -142,6 +144,7 @@ pub(crate) fn detail(summary: IssueSummary, body: &str) -> IssueDetail {
             can_label: may,
             can_assign: may,
             can_react: may,
+            can_edit_relationships: may,
         },
         comment_audiences: Vec::new(),
         linked_pull_requests: Vec::new(),
@@ -150,6 +153,7 @@ pub(crate) fn detail(summary: IssueSummary, body: &str) -> IssueDetail {
         comments_cursor: None,
         timeline: Vec::new(),
         closed_at: None,
+        relationship_errors: Vec::new(),
         summary,
     }
 }

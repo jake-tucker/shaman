@@ -8,8 +8,9 @@ use shaman::{
     forge::Priority,
     issues::IssueTrackerService,
     protocol::{
-        CommentOnIssueRequest, CreateIssueRequest, IssueErrorKind, IssueReactionKind,
-        IssueReactionRequest, SetIssueStateRequest, UpdateIssueRequest,
+        CommentOnIssueRequest, CreateIssueRelationships, CreateIssueRequest, IssueChildOrder,
+        IssueErrorKind, IssueParentChange, IssueReactionKind, IssueReactionRequest,
+        SetIssueStateRequest, UpdateIssueRelationships, UpdateIssueRequest,
     },
 };
 
@@ -51,6 +52,7 @@ fn update(labels: Option<Vec<&str>>, assignees: Option<Vec<&str>>) -> UpdateIssu
         body: None,
         labels: labels.map(|labels| labels.into_iter().map(str::to_owned).collect()),
         assignees: assignees.map(|people| people.into_iter().map(str::to_owned).collect()),
+        relationships: None,
     }
 }
 
@@ -228,6 +230,7 @@ async fn an_issue_is_filed_commented_on_and_reacted_to() {
                 labels: vec!["bug".into()],
                 assignees: Vec::new(),
                 session_id: None,
+                relationships: None,
             },
             Priority::Interactive,
         )
@@ -419,6 +422,7 @@ async fn an_issue_filed_but_not_read_back_is_answered_as_filed() {
                 labels: vec!["bug".into()],
                 assignees: Vec::new(),
                 session_id: None,
+                relationships: None,
             },
             Priority::Interactive,
         )
@@ -573,5 +577,1210 @@ async fn an_issue_is_one_issue_however_its_number_is_spelled() {
             .unwrap_err()
             .kind,
         IssueErrorKind::InvalidInput
+    );
+}
+
+#[tokio::test]
+async fn relationship_writes_are_held_to_writable_scopes_and_valid_inputs() {
+    let fixture = Fixture::new().await;
+    fixture.fake.on_graphql_field(
+        "repository",
+        |_, _| json!({ "nameWithOwner": "acme/widgets", "hasIssuesEnabled": true }),
+    );
+    let directory = tempfile::tempdir().unwrap();
+    let trackers = fixture.trackers(vec![repository(
+        directory.path(),
+        "w",
+        &[("origin", "https://github.com/acme/widgets")],
+    )]);
+    let own = issue("acme/widgets", 7);
+    let outside = issue("other/repo", 9);
+
+    // Every referenced scope (parent, sibling, blockers) must be writable.
+    let read_only_updates = [
+        UpdateIssueRelationships {
+            parent: Some(IssueParentChange::Set {
+                parent: outside.clone(),
+                replace_parent: false,
+            }),
+            ..Default::default()
+        },
+        UpdateIssueRelationships {
+            child_order: Some(IssueChildOrder::Before {
+                sibling: outside.clone(),
+            }),
+            ..Default::default()
+        },
+        UpdateIssueRelationships {
+            add_blocked_by: vec![outside.clone()],
+            ..Default::default()
+        },
+        UpdateIssueRelationships {
+            remove_blocked_by: vec![outside.clone()],
+            ..Default::default()
+        },
+    ];
+    for relationships in read_only_updates {
+        let err = trackers
+            .update(
+                &UpdateIssueRequest {
+                    issue: own.clone(),
+                    title: None,
+                    body: None,
+                    labels: None,
+                    assignees: None,
+                    relationships: Some(relationships),
+                },
+                Priority::Interactive,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, IssueErrorKind::ReadOnly, "{}", err.message);
+    }
+
+    let err = trackers
+        .create(
+            &CreateIssueRequest {
+                scope: scope("acme/widgets"),
+                title: "Child".into(),
+                body: String::new(),
+                labels: Vec::new(),
+                assignees: Vec::new(),
+                session_id: None,
+                relationships: Some(CreateIssueRelationships {
+                    parent: Some(outside.clone()),
+                    ..Default::default()
+                }),
+            },
+            Priority::Interactive,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, IssueErrorKind::ReadOnly, "{}", err.message);
+
+    // Invalid combinations are refused before asking GitHub.
+    let invalid_updates = [
+        UpdateIssueRelationships {
+            parent: Some(IssueParentChange::Set {
+                parent: own.clone(),
+                replace_parent: false,
+            }),
+            ..Default::default()
+        },
+        UpdateIssueRelationships {
+            add_blocked_by: vec![own.clone()],
+            ..Default::default()
+        },
+        UpdateIssueRelationships {
+            child_order: Some(IssueChildOrder::After {
+                sibling: own.clone(),
+            }),
+            ..Default::default()
+        },
+        UpdateIssueRelationships {
+            parent: Some(IssueParentChange::Clear),
+            child_order: Some(IssueChildOrder::First),
+            ..Default::default()
+        },
+        UpdateIssueRelationships {
+            add_blocked_by: vec![issue("acme/widgets", 3)],
+            remove_blocked_by: vec![scope("Acme/Widgets").issue("#003")],
+            ..Default::default()
+        },
+        UpdateIssueRelationships {
+            parent: Some(IssueParentChange::Unknown),
+            ..Default::default()
+        },
+        UpdateIssueRelationships {
+            child_order: Some(IssueChildOrder::Unknown),
+            ..Default::default()
+        },
+    ];
+    for relationships in invalid_updates {
+        let err = trackers
+            .update(
+                &UpdateIssueRequest {
+                    issue: own.clone(),
+                    title: None,
+                    body: None,
+                    labels: None,
+                    assignees: None,
+                    relationships: Some(relationships),
+                },
+                Priority::Interactive,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, IssueErrorKind::InvalidInput, "{}", err.message);
+    }
+
+    let err = trackers
+        .create(
+            &CreateIssueRequest {
+                scope: scope("acme/widgets"),
+                title: "Child".into(),
+                body: String::new(),
+                labels: Vec::new(),
+                assignees: Vec::new(),
+                session_id: None,
+                relationships: Some(CreateIssueRelationships {
+                    parent: None,
+                    child_order: Some(IssueChildOrder::First),
+                    blocked_by: Vec::new(),
+                }),
+            },
+            Priority::Interactive,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, IssueErrorKind::InvalidInput, "{}", err.message);
+    assert_eq!(
+        fixture
+            .fake
+            .rest_calls_to(Method::POST, "/repos/acme/widgets/issues"),
+        0
+    );
+    assert_eq!(fixture.fake.rest_calls_to(Method::PATCH, PATH), 0);
+}
+
+#[tokio::test]
+async fn parent_and_blocker_updates_are_guarded_and_idempotent() {
+    use std::sync::{Arc, Mutex};
+
+    let fixture = Fixture::new().await;
+    #[derive(Default)]
+    struct State {
+        parent: Option<u64>,
+        blockers: Vec<u64>,
+        pr_numbers: Vec<u64>,
+        transferred: Option<(u64, &'static str)>,
+        mutations: Vec<String>,
+    }
+    let state = Arc::new(Mutex::new(State {
+        parent: None,
+        blockers: vec![2],
+        pr_numbers: vec![99],
+        transferred: Some((88, "other/repo")),
+        mutations: Vec::new(),
+    }));
+    let s = Arc::clone(&state);
+    fixture.fake.on_graphql_request(move |request| {
+        let mut st = s.lock().unwrap();
+        let number = request.variables["number"].as_u64();
+        if is(request, "IssueNodeKind") {
+            let n = number.unwrap();
+            if st.pr_numbers.contains(&n) {
+                return Some(FakeResponse::graphql_data(json!({
+                    "repository": { "issueOrPullRequest": { "__typename": "PullRequest" } }
+                })));
+            }
+            let repo = st
+                .transferred
+                .filter(|(tn, _)| *tn == n)
+                .map_or("acme/widgets", |(_, r)| r);
+            return Some(FakeResponse::graphql_data(json!({
+                "repository": {
+                    "issueOrPullRequest": {
+                        "__typename": "Issue",
+                        "id": format!("I_{n}"),
+                        "repository": { "nameWithOwner": repo },
+                    }
+                }
+            })));
+        }
+        if is(request, "IssueParentState") {
+            let parent = st.parent.map(|p| {
+                json!({
+                    "id": format!("I_{p}"),
+                    "number": p,
+                    "repository": { "nameWithOwner": "acme/widgets" },
+                })
+            });
+            return Some(FakeResponse::graphql_data(json!({
+                "repository": { "issue": { "parent": parent } }
+            })));
+        }
+        if is(request, "IssueBlockedByIds") {
+            let nodes: Vec<_> = st
+                .blockers
+                .iter()
+                .map(|b| {
+                    json!({
+                        "id": format!("I_{b}"),
+                        "number": b,
+                        "repository": { "nameWithOwner": "acme/widgets" },
+                    })
+                })
+                .collect();
+            return Some(FakeResponse::graphql_data(json!({
+                "repository": {
+                    "issue": {
+                        "blockedBy": {
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": nodes,
+                        }
+                    }
+                }
+            })));
+        }
+        if is(request, "AddSubIssue") {
+            let p: u64 = request.variables["parent"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("I_")
+                .unwrap()
+                .parse()
+                .unwrap();
+            let replace = request.variables["replace"].as_bool().unwrap();
+            st.mutations.push(format!("addSubIssue:{p}:{replace}"));
+            st.parent = Some(p);
+            return Some(FakeResponse::graphql_data(json!({
+                "addSubIssue": { "issue": { "id": format!("I_{p}") }, "subIssue": { "id": "I_7" } }
+            })));
+        }
+        if is(request, "RemoveSubIssue") {
+            let p = request.variables["parent"].as_str().unwrap().to_owned();
+            st.mutations.push(format!("removeSubIssue:{p}"));
+            st.parent = None;
+            return Some(FakeResponse::graphql_data(json!({
+                "removeSubIssue": { "issue": { "id": p }, "subIssue": { "id": "I_7" } }
+            })));
+        }
+        if is(request, "AddBlockedBy") {
+            let b: u64 = request.variables["blocker"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("I_")
+                .unwrap()
+                .parse()
+                .unwrap();
+            st.mutations.push(format!("addBlockedBy:{b}"));
+            if !st.blockers.contains(&b) {
+                st.blockers.push(b);
+            }
+            return Some(FakeResponse::graphql_data(json!({
+                "addBlockedBy": { "issue": { "id": "I_7" }, "blockingIssue": { "id": format!("I_{b}") } }
+            })));
+        }
+        if is(request, "RemoveBlockedBy") {
+            let b: u64 = request.variables["blocker"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("I_")
+                .unwrap()
+                .parse()
+                .unwrap();
+            st.mutations.push(format!("removeBlockedBy:{b}"));
+            st.blockers.retain(|existing| *existing != b);
+            return Some(FakeResponse::graphql_data(json!({
+                "removeBlockedBy": { "issue": { "id": "I_7" }, "blockingIssue": { "id": format!("I_{b}") } }
+            })));
+        }
+        if is(request, "IssueDetail") {
+            return Some(detail_answer(
+                issue_node("acme/widgets", 7, "OPEN", None),
+                "WRITE",
+            ));
+        }
+        if is(request, "IssueRelationships") {
+            let brief = |n: u64| {
+                json!({
+                    "number": n, "title": format!("Issue {n}"), "state": "OPEN",
+                    "stateReason": null,
+                    "url": format!("https://github.com/acme/widgets/issues/{n}"),
+                    "repository": { "nameWithOwner": "acme/widgets" },
+                })
+            };
+            let blockers: Vec<_> = st.blockers.iter().map(|&b| brief(b)).collect();
+            return Some(FakeResponse::graphql_data(json!({
+                "repository": {
+                    "issue": {
+                        "parent": st.parent.map(brief),
+                        "issueDependenciesSummary": { "blockedBy": blockers.len() },
+                        "subIssues": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] },
+                        "blockedBy": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": blockers },
+                        "blocking": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] },
+                    }
+                }
+            })));
+        }
+        None
+    });
+
+    let update_rel = |rel: UpdateIssueRelationships| UpdateIssueRequest {
+        issue: issue("acme/widgets", 7),
+        title: None,
+        body: None,
+        labels: None,
+        assignees: None,
+        relationships: Some(rel),
+    };
+
+    // PR or transferred related issue is refused before mutating anything.
+    let pr_err = fixture
+        .issues
+        .update(
+            &update_rel(UpdateIssueRelationships {
+                parent: Some(IssueParentChange::Set {
+                    parent: issue("acme/widgets", 99),
+                    replace_parent: false,
+                }),
+                ..Default::default()
+            }),
+            Priority::Interactive,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(pr_err.kind, IssueErrorKind::InvalidInput);
+    assert!(pr_err.message.contains("pull request"));
+
+    let moved_err = fixture
+        .issues
+        .update(
+            &update_rel(UpdateIssueRelationships {
+                add_blocked_by: vec![issue("acme/widgets", 88)],
+                ..Default::default()
+            }),
+            Priority::Interactive,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(moved_err.kind, IssueErrorKind::ReadOnly);
+    assert!(state.lock().unwrap().mutations.is_empty());
+
+    // Set parent #10 and swap blockers: remove #2 (present), remove #5 (absent no-op),
+    // add #3 (new), add #2? (no, #3 and #4; also test already-present separately).
+    let updated = fixture
+        .issues
+        .update(
+            &update_rel(UpdateIssueRelationships {
+                parent: Some(IssueParentChange::Set {
+                    parent: issue("acme/widgets", 10),
+                    replace_parent: false,
+                }),
+                add_blocked_by: vec![issue("acme/widgets", 3)],
+                remove_blocked_by: vec![issue("acme/widgets", 2), issue("acme/widgets", 5)],
+                ..Default::default()
+            }),
+            Priority::Interactive,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        state.lock().unwrap().mutations,
+        vec![
+            "addSubIssue:10:false",
+            "removeBlockedBy:2",
+            "addBlockedBy:3",
+        ]
+    );
+    let rels = updated.summary.relationships.as_deref().unwrap();
+    assert_eq!(rels.parent.as_ref().unwrap().display_key, "#10");
+    assert_eq!(rels.open_blocker_count, Some(1));
+    assert_eq!(rels.blocked_by.as_ref().unwrap()[0].display_key, "#3");
+
+    // Repeating the same parent and already-present blocker is an idempotent no-op.
+    state.lock().unwrap().mutations.clear();
+    let noop = fixture
+        .issues
+        .update(
+            &update_rel(UpdateIssueRelationships {
+                parent: Some(IssueParentChange::Set {
+                    parent: issue("acme/widgets", 10),
+                    replace_parent: false,
+                }),
+                add_blocked_by: vec![issue("acme/widgets", 3)],
+                ..Default::default()
+            }),
+            Priority::Interactive,
+        )
+        .await
+        .unwrap();
+    assert!(state.lock().unwrap().mutations.is_empty());
+    assert_eq!(
+        noop.summary
+            .relationships
+            .as_deref()
+            .unwrap()
+            .parent
+            .as_ref()
+            .unwrap()
+            .display_key,
+        "#10"
+    );
+
+    // Silent reparenting to #20 is refused and names current parent #10.
+    let reparent_err = fixture
+        .issues
+        .update(
+            &update_rel(UpdateIssueRelationships {
+                parent: Some(IssueParentChange::Set {
+                    parent: issue("acme/widgets", 20),
+                    replace_parent: false,
+                }),
+                ..Default::default()
+            }),
+            Priority::Interactive,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(reparent_err.kind, IssueErrorKind::InvalidInput);
+    assert!(
+        reparent_err.message.contains("#10"),
+        "{}",
+        reparent_err.message
+    );
+    assert!(
+        reparent_err.message.contains("replace_parent"),
+        "{}",
+        reparent_err.message
+    );
+    assert!(state.lock().unwrap().mutations.is_empty());
+
+    // Explicit replace_parent moves to #20.
+    let moved = fixture
+        .issues
+        .update(
+            &update_rel(UpdateIssueRelationships {
+                parent: Some(IssueParentChange::Set {
+                    parent: issue("acme/widgets", 20),
+                    replace_parent: true,
+                }),
+                ..Default::default()
+            }),
+            Priority::Interactive,
+        )
+        .await
+        .unwrap();
+    assert_eq!(state.lock().unwrap().mutations, vec!["addSubIssue:20:true"]);
+    assert_eq!(
+        moved
+            .summary
+            .relationships
+            .as_deref()
+            .unwrap()
+            .parent
+            .as_ref()
+            .unwrap()
+            .display_key,
+        "#20"
+    );
+
+    // Clear parent removes #20, and clearing again is a no-op.
+    state.lock().unwrap().mutations.clear();
+    let cleared = fixture
+        .issues
+        .update(
+            &update_rel(UpdateIssueRelationships {
+                parent: Some(IssueParentChange::Clear),
+                ..Default::default()
+            }),
+            Priority::Interactive,
+        )
+        .await
+        .unwrap();
+    assert_eq!(state.lock().unwrap().mutations, vec!["removeSubIssue:I_20"]);
+    assert!(
+        cleared
+            .summary
+            .relationships
+            .as_deref()
+            .unwrap()
+            .parent
+            .is_none()
+    );
+    assert!(
+        cleared
+            .summary
+            .relationships
+            .as_deref()
+            .unwrap()
+            .parent_known
+    );
+
+    state.lock().unwrap().mutations.clear();
+    fixture
+        .issues
+        .update(
+            &update_rel(UpdateIssueRelationships {
+                parent: Some(IssueParentChange::Clear),
+                ..Default::default()
+            }),
+            Priority::Interactive,
+        )
+        .await
+        .unwrap();
+    assert!(state.lock().unwrap().mutations.is_empty());
+}
+
+#[tokio::test]
+async fn child_ordering_reprioritizes_and_validates_siblings() {
+    use std::sync::{Arc, Mutex};
+
+    let fixture = Fixture::new().await;
+    struct State {
+        parent: Option<u64>,
+        children: Vec<u64>,
+        mutations: Vec<String>,
+    }
+    let state = Arc::new(Mutex::new(State {
+        parent: None,
+        children: vec![1, 2, 3],
+        mutations: Vec::new(),
+    }));
+    let s = Arc::clone(&state);
+    fixture.fake.on_graphql_request(move |request| {
+        let mut st = s.lock().unwrap();
+        if is(request, "IssueNodeKind") {
+            let n = request.variables["number"].as_u64().unwrap();
+            return Some(FakeResponse::graphql_data(json!({
+                "repository": {
+                    "issueOrPullRequest": {
+                        "__typename": "Issue",
+                        "id": format!("I_{n}"),
+                        "repository": { "nameWithOwner": "acme/widgets" },
+                    }
+                }
+            })));
+        }
+        if is(request, "IssueParentState") {
+            let parent = st.parent.map(|p| {
+                json!({
+                    "id": format!("I_{p}"),
+                    "number": p,
+                    "repository": { "nameWithOwner": "acme/widgets" },
+                })
+            });
+            return Some(FakeResponse::graphql_data(json!({
+                "repository": { "issue": { "parent": parent } }
+            })));
+        }
+        if is(request, "IssueChildrenIds") {
+            let nodes: Vec<_> = st
+                .children
+                .iter()
+                .map(|c| json!({ "id": format!("I_{c}") }))
+                .collect();
+            return Some(FakeResponse::graphql_data(json!({
+                "node": {
+                    "subIssues": {
+                        "pageInfo": { "hasNextPage": false, "endCursor": null },
+                        "nodes": nodes,
+                    }
+                }
+            })));
+        }
+        if is(request, "AddSubIssue") {
+            let p: u64 = request.variables["parent"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("I_")
+                .unwrap()
+                .parse()
+                .unwrap();
+            st.mutations.push(format!("addSubIssue:{p}"));
+            st.parent = Some(p);
+            if !st.children.contains(&7) {
+                st.children.push(7);
+            }
+            return Some(FakeResponse::graphql_data(json!({
+                "addSubIssue": { "issue": { "id": format!("I_{p}") }, "subIssue": { "id": "I_7" } }
+            })));
+        }
+        if is(request, "ReprioritizeSubIssue") {
+            let parent = request.variables["parent"].as_str().unwrap();
+            let child = request.variables["child"].as_str().unwrap();
+            if let Some(before) = request.variables["before"].as_str() {
+                st.mutations
+                    .push(format!("reprioritize:{parent}:{child}:before:{before}"));
+                let before_n: u64 = before.strip_prefix("I_").unwrap().parse().unwrap();
+                st.children.retain(|c| *c != 7);
+                let pos = st.children.iter().position(|c| *c == before_n).unwrap();
+                st.children.insert(pos, 7);
+            } else if let Some(after) = request.variables["after"].as_str() {
+                st.mutations
+                    .push(format!("reprioritize:{parent}:{child}:after:{after}"));
+                let after_n: u64 = after.strip_prefix("I_").unwrap().parse().unwrap();
+                st.children.retain(|c| *c != 7);
+                let pos = st.children.iter().position(|c| *c == after_n).unwrap();
+                st.children.insert(pos + 1, 7);
+            }
+            return Some(FakeResponse::graphql_data(json!({
+                "reprioritizeSubIssue": { "issue": { "id": parent }, "subIssue": { "id": child } }
+            })));
+        }
+        if is(request, "IssueDetail") {
+            return Some(detail_answer(
+                issue_node("acme/widgets", 7, "OPEN", None),
+                "WRITE",
+            ));
+        }
+        if is(request, "IssueRelationships") {
+            let brief = |n: u64| {
+                json!({
+                    "number": n, "title": format!("Issue {n}"), "state": "OPEN",
+                    "stateReason": null,
+                    "url": format!("https://github.com/acme/widgets/issues/{n}"),
+                    "repository": { "nameWithOwner": "acme/widgets" },
+                })
+            };
+            return Some(FakeResponse::graphql_data(json!({
+                "repository": {
+                    "issue": {
+                        "parent": st.parent.map(brief),
+                        "issueDependenciesSummary": { "blockedBy": 0 },
+                        "subIssues": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] },
+                        "blockedBy": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] },
+                        "blocking": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] },
+                    }
+                }
+            })));
+        }
+        None
+    });
+
+    let update_rel = |rel: UpdateIssueRelationships| UpdateIssueRequest {
+        issue: issue("acme/widgets", 7),
+        title: None,
+        body: None,
+        labels: None,
+        assignees: None,
+        relationships: Some(rel),
+    };
+
+    // Reordering an issue with no parent is refused.
+    let no_parent = fixture
+        .issues
+        .update(
+            &update_rel(UpdateIssueRelationships {
+                child_order: Some(IssueChildOrder::First),
+                ..Default::default()
+            }),
+            Priority::Interactive,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(no_parent.kind, IssueErrorKind::InvalidInput);
+    assert!(
+        no_parent.message.contains("no parent"),
+        "{}",
+        no_parent.message
+    );
+
+    // Sibling not under the effective parent is refused before any write.
+    let wrong_sibling = fixture
+        .issues
+        .update(
+            &update_rel(UpdateIssueRelationships {
+                parent: Some(IssueParentChange::Set {
+                    parent: issue("acme/widgets", 10),
+                    replace_parent: false,
+                }),
+                child_order: Some(IssueChildOrder::Before {
+                    sibling: issue("acme/widgets", 99),
+                }),
+                ..Default::default()
+            }),
+            Priority::Interactive,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(wrong_sibling.kind, IssueErrorKind::InvalidInput);
+    assert!(
+        wrong_sibling.message.contains("#99"),
+        "{}",
+        wrong_sibling.message
+    );
+    assert!(state.lock().unwrap().mutations.is_empty());
+
+    // Set parent #10 and place before #2 -> addSubIssue then reprioritize before I_2.
+    fixture
+        .issues
+        .update(
+            &update_rel(UpdateIssueRelationships {
+                parent: Some(IssueParentChange::Set {
+                    parent: issue("acme/widgets", 10),
+                    replace_parent: false,
+                }),
+                child_order: Some(IssueChildOrder::Before {
+                    sibling: issue("acme/widgets", 2),
+                }),
+                ..Default::default()
+            }),
+            Priority::Interactive,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        state.lock().unwrap().mutations,
+        vec!["addSubIssue:10", "reprioritize:I_10:I_7:before:I_2"]
+    );
+    assert_eq!(state.lock().unwrap().children, vec![1, 7, 2, 3]);
+
+    // Already directly before #2 -> idempotent no-op.
+    state.lock().unwrap().mutations.clear();
+    fixture
+        .issues
+        .update(
+            &update_rel(UpdateIssueRelationships {
+                child_order: Some(IssueChildOrder::Before {
+                    sibling: issue("acme/widgets", 2),
+                }),
+                ..Default::default()
+            }),
+            Priority::Interactive,
+        )
+        .await
+        .unwrap();
+    assert!(state.lock().unwrap().mutations.is_empty());
+
+    // Move to First -> before I_1; repeating First is a no-op.
+    fixture
+        .issues
+        .update(
+            &update_rel(UpdateIssueRelationships {
+                child_order: Some(IssueChildOrder::First),
+                ..Default::default()
+            }),
+            Priority::Interactive,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        state.lock().unwrap().mutations,
+        vec!["reprioritize:I_10:I_7:before:I_1"]
+    );
+    assert_eq!(state.lock().unwrap().children, vec![7, 1, 2, 3]);
+
+    state.lock().unwrap().mutations.clear();
+    fixture
+        .issues
+        .update(
+            &update_rel(UpdateIssueRelationships {
+                child_order: Some(IssueChildOrder::First),
+                ..Default::default()
+            }),
+            Priority::Interactive,
+        )
+        .await
+        .unwrap();
+    assert!(state.lock().unwrap().mutations.is_empty());
+
+    // Move to Last -> after I_3; repeating Last is a no-op.
+    fixture
+        .issues
+        .update(
+            &update_rel(UpdateIssueRelationships {
+                child_order: Some(IssueChildOrder::Last),
+                ..Default::default()
+            }),
+            Priority::Interactive,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        state.lock().unwrap().mutations,
+        vec!["reprioritize:I_10:I_7:after:I_3"]
+    );
+    assert_eq!(state.lock().unwrap().children, vec![1, 2, 3, 7]);
+
+    state.lock().unwrap().mutations.clear();
+    fixture
+        .issues
+        .update(
+            &update_rel(UpdateIssueRelationships {
+                child_order: Some(IssueChildOrder::Last),
+                ..Default::default()
+            }),
+            Priority::Interactive,
+        )
+        .await
+        .unwrap();
+    assert!(state.lock().unwrap().mutations.is_empty());
+
+    // Move after #1 -> after I_1.
+    fixture
+        .issues
+        .update(
+            &update_rel(UpdateIssueRelationships {
+                child_order: Some(IssueChildOrder::After {
+                    sibling: issue("acme/widgets", 1),
+                }),
+                ..Default::default()
+            }),
+            Priority::Interactive,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        state.lock().unwrap().mutations,
+        vec!["reprioritize:I_10:I_7:after:I_1"]
+    );
+    assert_eq!(state.lock().unwrap().children, vec![1, 7, 2, 3]);
+}
+
+#[tokio::test]
+async fn create_with_relationships_preflights_and_reports_post_create_failures() {
+    use std::sync::{Arc, Mutex};
+
+    let fixture = Fixture::new().await;
+    struct State {
+        fail_add_blocker: Option<u64>,
+        mutations: Vec<String>,
+        parent: Option<u64>,
+        blockers: Vec<u64>,
+    }
+    let state = Arc::new(Mutex::new(State {
+        fail_add_blocker: None,
+        mutations: Vec::new(),
+        parent: None,
+        blockers: Vec::new(),
+    }));
+    let s = Arc::clone(&state);
+    fixture.fake.on_graphql_request(move |request| {
+        let mut st = s.lock().unwrap();
+        if is(request, "IssueNodeKind") {
+            let n = request.variables["number"].as_u64().unwrap();
+            if n == 99 {
+                return Some(FakeResponse::graphql_data(json!({
+                    "repository": { "issueOrPullRequest": { "__typename": "PullRequest" } }
+                })));
+            }
+            return Some(FakeResponse::graphql_data(json!({
+                "repository": {
+                    "issueOrPullRequest": {
+                        "__typename": "Issue",
+                        "id": format!("I_{n}"),
+                        "repository": { "nameWithOwner": "acme/widgets" },
+                    }
+                }
+            })));
+        }
+        if is(request, "IssueChildrenIds") {
+            return Some(FakeResponse::graphql_data(json!({
+                "node": {
+                    "subIssues": {
+                        "pageInfo": { "hasNextPage": false, "endCursor": null },
+                        "nodes": [{ "id": "I_1" }, { "id": "I_2" }],
+                    }
+                }
+            })));
+        }
+        if is(request, "AddSubIssue") {
+            let p: u64 = request.variables["parent"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("I_")
+                .unwrap()
+                .parse()
+                .unwrap();
+            let c = request.variables["child"].as_str().unwrap();
+            st.mutations.push(format!("addSubIssue:{p}:{c}"));
+            st.parent = Some(p);
+            return Some(FakeResponse::graphql_data(json!({
+                "addSubIssue": { "issue": { "id": format!("I_{p}") }, "subIssue": { "id": c } }
+            })));
+        }
+        if is(request, "ReprioritizeSubIssue") {
+            let before = request.variables["before"].as_str().unwrap();
+            let c = request.variables["child"].as_str().unwrap();
+            st.mutations.push(format!("reprioritize:{c}:before:{before}"));
+            return Some(FakeResponse::graphql_data(json!({
+                "reprioritizeSubIssue": { "issue": { "id": "I_10" }, "subIssue": { "id": c } }
+            })));
+        }
+        if is(request, "AddBlockedBy") {
+            let b: u64 = request.variables["blocker"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("I_")
+                .unwrap()
+                .parse()
+                .unwrap();
+            if st.fail_add_blocker == Some(b) {
+                return Some(FakeResponse::json(json!({
+                    "errors": [{ "message": "Circular dependency detected" }]
+                })));
+            }
+            st.mutations.push(format!("addBlockedBy:{b}"));
+            st.blockers.push(b);
+            return Some(FakeResponse::graphql_data(json!({
+                "addBlockedBy": { "issue": { "id": "I_41" }, "blockingIssue": { "id": format!("I_{b}") } }
+            })));
+        }
+        if is(request, "IssueDetail") {
+            let n = request.variables["number"].as_u64().unwrap();
+            return Some(detail_answer(
+                issue_node("acme/widgets", n, "OPEN", None),
+                "WRITE",
+            ));
+        }
+        if is(request, "IssueRelationships") {
+            let brief = |n: u64| {
+                json!({
+                    "number": n, "title": format!("Issue {n}"), "state": "OPEN",
+                    "stateReason": null,
+                    "url": format!("https://github.com/acme/widgets/issues/{n}"),
+                    "repository": { "nameWithOwner": "acme/widgets" },
+                })
+            };
+            let blockers: Vec<_> = st.blockers.iter().map(|&b| brief(b)).collect();
+            return Some(FakeResponse::graphql_data(json!({
+                "repository": {
+                    "issue": {
+                        "parent": st.parent.map(brief),
+                        "issueDependenciesSummary": { "blockedBy": blockers.len() },
+                        "subIssues": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] },
+                        "blockedBy": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": blockers },
+                        "blocking": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] },
+                    }
+                }
+            })));
+        }
+        None
+    });
+
+    // Invalid parent (pull request) fails pre-flight before filing any issue.
+    let err = fixture
+        .issues
+        .create(
+            &CreateIssueRequest {
+                scope: scope("acme/widgets"),
+                title: "Never filed".into(),
+                body: String::new(),
+                labels: Vec::new(),
+                assignees: Vec::new(),
+                session_id: None,
+                relationships: Some(CreateIssueRelationships {
+                    parent: Some(issue("acme/widgets", 99)),
+                    child_order: None,
+                    blocked_by: Vec::new(),
+                }),
+            },
+            Priority::Interactive,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, IssueErrorKind::InvalidInput);
+    assert_eq!(
+        fixture
+            .fake
+            .rest_calls_to(Method::POST, "/repos/acme/widgets/issues"),
+        0
+    );
+
+    // Valid create attaches parent, places First, adds blocker, and returns fresh relationships.
+    fixture.fake.only_on(
+        Method::POST,
+        "/repos/acme/widgets/issues",
+        FakeResponse::status(201).with_json(json!({
+            "number": 41, "node_id": "I_41", "title": "Child ticket", "body": "Do it",
+            "state": "open", "html_url": "https://github.com/acme/widgets/issues/41",
+            "labels": [], "assignees": [], "user": { "login": "octocat" },
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+        })),
+    );
+    let created = fixture
+        .issues
+        .create(
+            &CreateIssueRequest {
+                scope: scope("acme/widgets"),
+                title: "Child ticket".into(),
+                body: "Do it".into(),
+                labels: Vec::new(),
+                assignees: Vec::new(),
+                session_id: None,
+                relationships: Some(CreateIssueRelationships {
+                    parent: Some(issue("acme/widgets", 10)),
+                    child_order: Some(IssueChildOrder::First),
+                    blocked_by: vec![issue("acme/widgets", 3)],
+                }),
+            },
+            Priority::Interactive,
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.summary.issue, issue("acme/widgets", 41));
+    assert!(created.relationship_errors.is_empty());
+    assert_eq!(
+        state.lock().unwrap().mutations,
+        vec![
+            "addSubIssue:10:I_41",
+            "reprioritize:I_41:before:I_1",
+            "addBlockedBy:3",
+        ]
+    );
+    let rels = created.summary.relationships.as_deref().unwrap();
+    assert_eq!(rels.parent.as_ref().unwrap().display_key, "#10");
+    assert_eq!(rels.blocked_by.as_ref().unwrap()[0].display_key, "#3");
+
+    // Post-create relationship failure still returns the filed issue with relationship_errors
+    // and stops fail-fast before the next blocker.
+    {
+        let mut st = state.lock().unwrap();
+        st.mutations.clear();
+        st.parent = None;
+        st.blockers.clear();
+        st.fail_add_blocker = Some(4);
+    }
+    fixture.fake.only_on(
+        Method::POST,
+        "/repos/acme/widgets/issues",
+        FakeResponse::status(201).with_json(json!({
+            "number": 42, "node_id": "I_42", "title": "Partial child", "body": "Do it",
+            "state": "open", "html_url": "https://github.com/acme/widgets/issues/42",
+            "labels": [], "assignees": [], "user": { "login": "octocat" },
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+        })),
+    );
+    let partial = fixture
+        .issues
+        .create(
+            &CreateIssueRequest {
+                scope: scope("acme/widgets"),
+                title: "Partial child".into(),
+                body: "Do it".into(),
+                labels: Vec::new(),
+                assignees: Vec::new(),
+                session_id: None,
+                relationships: Some(CreateIssueRelationships {
+                    parent: Some(issue("acme/widgets", 10)),
+                    child_order: None,
+                    blocked_by: vec![issue("acme/widgets", 4), issue("acme/widgets", 5)],
+                }),
+            },
+            Priority::Interactive,
+        )
+        .await
+        .expect("filed issue must be returned even when a relationship mutation fails");
+    assert_eq!(partial.summary.issue, issue("acme/widgets", 42));
+    assert_eq!(partial.relationship_errors.len(), 1);
+    let err_msg = &partial.relationship_errors[0].message;
+    assert!(
+        err_msg.contains("Already applied: set parent to #10"),
+        "{err_msg}"
+    );
+    assert!(err_msg.contains("Failed to add blocker #4"), "{err_msg}");
+    assert!(
+        err_msg.contains("Not attempted: add blocker #5"),
+        "{err_msg}"
+    );
+    // Fail-fast: #5 was never sent to GitHub.
+    assert_eq!(state.lock().unwrap().mutations, vec!["addSubIssue:10:I_42"]);
+    assert_eq!(
+        partial
+            .summary
+            .relationships
+            .as_deref()
+            .unwrap()
+            .parent
+            .as_ref()
+            .unwrap()
+            .display_key,
+        "#10"
+    );
+}
+
+#[tokio::test]
+async fn update_partial_relationship_failure_reports_what_landed_and_what_failed() {
+    use std::sync::{Arc, Mutex};
+
+    let fixture = Fixture::new().await;
+    let mutations = Arc::new(Mutex::new(Vec::<String>::new()));
+    let m = Arc::clone(&mutations);
+    fixture.fake.on_graphql_request(move |request| {
+        if is(request, "IssueNodeKind") {
+            let n = request.variables["number"].as_u64().unwrap();
+            return Some(FakeResponse::graphql_data(json!({
+                "repository": {
+                    "issueOrPullRequest": {
+                        "__typename": "Issue",
+                        "id": format!("I_{n}"),
+                        "repository": { "nameWithOwner": "acme/widgets" },
+                    }
+                }
+            })));
+        }
+        if is(request, "IssueParentState") {
+            return Some(FakeResponse::graphql_data(json!({
+                "repository": { "issue": { "parent": null } }
+            })));
+        }
+        if is(request, "IssueBlockedByIds") {
+            return Some(FakeResponse::graphql_data(json!({
+                "repository": {
+                    "issue": {
+                        "blockedBy": {
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": [],
+                        }
+                    }
+                }
+            })));
+        }
+        if is(request, "AddSubIssue") {
+            m.lock().unwrap().push("addSubIssue".into());
+            return Some(FakeResponse::graphql_data(json!({
+                "addSubIssue": { "issue": { "id": "I_10" }, "subIssue": { "id": "I_7" } }
+            })));
+        }
+        if is(request, "AddBlockedBy") {
+            let blocker = request.variables["blocker"].as_str().unwrap();
+            m.lock().unwrap().push(format!("addBlockedBy:{blocker}"));
+            return Some(FakeResponse::json(json!({
+                "errors": [{ "message": "Cycle detected" }]
+            })));
+        }
+        None
+    });
+    fixture.fake.on(
+        Method::PATCH,
+        PATH,
+        FakeResponse::json(
+            json!({ "number": 7, "title": "Renamed", "labels": [], "assignees": [] }),
+        ),
+    );
+
+    let err = fixture
+        .issues
+        .update(
+            &UpdateIssueRequest {
+                issue: issue("acme/widgets", 7),
+                title: Some("Renamed".into()),
+                body: None,
+                labels: None,
+                assignees: None,
+                relationships: Some(UpdateIssueRelationships {
+                    parent: Some(IssueParentChange::Set {
+                        parent: issue("acme/widgets", 10),
+                        replace_parent: false,
+                    }),
+                    add_blocked_by: vec![issue("acme/widgets", 3), issue("acme/widgets", 4)],
+                    ..Default::default()
+                }),
+            },
+            Priority::Interactive,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.message
+            .contains("Already applied: updated issue fields, set parent to #10"),
+        "{}",
+        err.message
+    );
+    assert!(
+        err.message.contains("Failed to add blocker #3"),
+        "{}",
+        err.message
+    );
+    assert!(
+        err.message.contains("Not attempted: add blocker #4"),
+        "{}",
+        err.message
+    );
+    assert_eq!(
+        *mutations.lock().unwrap(),
+        vec!["addSubIssue", "addBlockedBy:I_3"]
     );
 }

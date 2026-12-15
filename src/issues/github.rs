@@ -44,6 +44,7 @@ use crate::{
 mod detail;
 mod parse;
 mod planning;
+mod relationship_writes;
 mod relationships;
 mod scopes;
 mod search;
@@ -350,6 +351,8 @@ fn capabilities() -> IssueCapabilities {
         templates: true,
         rich_text_edit: true,
         assignee_search: false,
+        sub_issues: true,
+        dependencies: true,
     }
 }
 

@@ -306,6 +306,30 @@ impl<'a> Arguments<'a> {
         self.line(name, REFERENCE_CHARS)
     }
 
+    /// The references `name` lists (issue keys, owner/name#key, or URLs),
+    /// each one line of at most [`REFERENCE_CHARS`] characters; none where
+    /// left out.
+    pub(super) fn references(self, name: &str) -> Result<Vec<String>, ToolRefusal> {
+        let mut refs = Vec::<String>::new();
+        for value in self.listed(name, MOST_NAMES)?.unwrap_or_default() {
+            let value = unquoted(value);
+            if value.is_empty() || value.chars().count() > REFERENCE_CHARS || !is_plain_line(value)
+            {
+                return Err(self.refused(
+                    name,
+                    &format!(
+                        "a list of issue references, each one line of at most {REFERENCE_CHARS} \
+                         characters"
+                    ),
+                ));
+            }
+            if !refs.iter().any(|known| known.eq_ignore_ascii_case(value)) {
+                refs.push(value.to_owned());
+            }
+        }
+        Ok(refs)
+    }
+
     /// The commit `name` gives, whole: forty or sixty-four hexadecimal
     /// digits, since the start of one may come to name another.
     pub(super) fn commit(self, name: &str) -> Result<Option<String>, ToolRefusal> {

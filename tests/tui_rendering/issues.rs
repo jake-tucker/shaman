@@ -119,6 +119,8 @@ fn detail(summary: IssueSummary) -> IssueDetail {
             templates: true,
             rich_text_edit: true,
             assignee_search: false,
+            sub_issues: true,
+            dependencies: true,
         },
         viewer_permissions: IssueViewerPermissions {
             can_edit: may,
@@ -127,6 +129,7 @@ fn detail(summary: IssueSummary) -> IssueDetail {
             can_label: may,
             can_assign: may,
             can_react: may,
+            can_edit_relationships: may,
         },
         comment_audiences: Vec::new(),
         linked_pull_requests: vec![IssueLinkedPullRequest {
@@ -154,6 +157,7 @@ fn detail(summary: IssueSummary) -> IssueDetail {
         }],
         comments_cursor: Some("older".to_owned()),
         closed_at: None,
+        relationship_errors: Vec::new(),
         timeline: vec![IssueEvent {
             kind: IssueEventKind::Labeled,
             actor: Some(user("ada")),

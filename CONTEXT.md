@@ -172,7 +172,7 @@ A tenant hostname or organization slug on a standalone Issue Tracker — such as
 _Avoid_: Workspace (Shaman's working context), tenant, org
 
 **Child Issue**:
-An issue the **Issue Tracker** places directly under a parent issue. Child order is the order the tracker keeps for that parent's children, including closed ones.
+An issue the **Issue Tracker** places directly under a single parent issue; moving it to another parent explicitly replaces the existing one. Child order is the order the tracker keeps for that parent's children, including closed ones.
 _Avoid_: Descendant (includes deeper levels), linked issue (ambiguous with **Issue Link**)
 
 **Issue Blocker**:

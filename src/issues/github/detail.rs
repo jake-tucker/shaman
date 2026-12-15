@@ -366,6 +366,7 @@ impl GitHubIssues {
             can_label: triage,
             can_assign: triage,
             can_react: node["viewerCanReact"].as_bool().unwrap_or(false),
+            can_edit_relationships: triage,
         };
         let states = match &planning {
             Some(planning) => {
@@ -396,6 +397,7 @@ impl GitHubIssues {
                 timeline: timeline_nodes.iter().filter_map(event).collect(),
                 closed_at: parse::optional_text(&node["closedAt"])
                     .map(|_| parse::timestamp(&node["closedAt"])),
+                relationship_errors: Vec::new(),
             },
         })
     }

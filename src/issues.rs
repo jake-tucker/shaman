@@ -28,13 +28,14 @@ use crate::{
     clock::ServerClock,
     forge::{Cached, ForgeError, Priority, ReadCache},
     protocol::{
-        CommentOnIssueRequest, CreateIssueRequest, ForgeErrorKind, IssueCandidates, IssueComment,
-        IssueCommentAudience, IssueCommentPage, IssueDetail, IssueDetailRequest, IssueErrorKind,
-        IssueFilter, IssueLinkRequest, IssueLinkSource, IssueListError, IssueListRequest,
-        IssueListing, IssueReactionRequest, IssueReactions, IssueRef, IssueRelationships,
-        IssueScopeEntry, IssueScopeRef, IssueScopes, IssueStatus, IssueTemplates, IssueTrackerKind,
-        IssueUrlPattern, IssueViewerPermissions, ResolvedIssueUrl, SessionIssueLink,
-        SessionTimestamp, SetIssueStateRequest, UpdateIssueRequest, WorkspaceId,
+        CommentOnIssueRequest, CreateIssueRelationships, CreateIssueRequest, ForgeErrorKind,
+        IssueCandidates, IssueChildOrder, IssueComment, IssueCommentAudience, IssueCommentPage,
+        IssueDetail, IssueDetailRequest, IssueErrorKind, IssueFilter, IssueLinkRequest,
+        IssueLinkSource, IssueListError, IssueListRequest, IssueListing, IssueParentChange,
+        IssueReactionRequest, IssueReactions, IssueRef, IssueRelationships, IssueScopeEntry,
+        IssueScopeRef, IssueScopes, IssueStatus, IssueTemplates, IssueTrackerKind, IssueUrlPattern,
+        IssueViewerPermissions, ResolvedIssueUrl, SessionIssueLink, SessionTimestamp,
+        SetIssueStateRequest, UpdateIssueRelationships, UpdateIssueRequest, WorkspaceId,
     },
 };
 
@@ -54,6 +55,9 @@ const DISPLAY_KEY_CHARS: usize = 64;
 /// name an issue goes by.
 const URL_BYTES: usize = 2048;
 const NAME_BYTES: usize = 512;
+/// The most blockers named in one relationship change list.
+const MOST_RELATIONSHIP_TARGETS: usize = 50;
+
 /// How long the Issue Scopes the Workspaces derive are kept before they are
 /// derived again.
 const SCOPES_TTL: Duration = Duration::from_secs(30);
@@ -770,6 +774,265 @@ impl IssueTrackers {
             .await
     }
 
+    /// Validates and normalizes `related` as a relationship target alongside
+    /// `origin_scope` (and `target_issue`, when updating an existing issue),
+    /// enforcing dual-endpoint write containment (ADR-0112).
+    async fn check_related(
+        &self,
+        origin_scope: &IssueScopeRef,
+        target_issue: Option<&IssueRef>,
+        related: &IssueRef,
+        self_refusal: &str,
+        priority: Priority,
+    ) -> Result<IssueRef, IssueError> {
+        check_named(related)?;
+        let related = related.normalized();
+        if related.tracker != origin_scope.tracker
+            || related.host != origin_scope.host
+            || related.site != origin_scope.site
+        {
+            return Err(IssueError::new(
+                IssueErrorKind::InvalidInput,
+                "related issues must live on the same tracker host",
+            ));
+        }
+        if target_issue.is_some_and(|issue| issue.same_issue(&related)) {
+            return Err(IssueError::new(IssueErrorKind::InvalidInput, self_refusal));
+        }
+        self.writable_or_refused(&related.scope_ref(), priority)
+            .await?;
+        Ok(related)
+    }
+
+    async fn check_child_order(
+        &self,
+        origin_scope: &IssueScopeRef,
+        target_issue: Option<&IssueRef>,
+        effective_parent: Option<&IssueRef>,
+        order: &IssueChildOrder,
+        priority: Priority,
+    ) -> Result<IssueChildOrder, IssueError> {
+        let check_sibling = |sibling: IssueRef| {
+            if effective_parent.is_some_and(|parent| parent.same_issue(&sibling)) {
+                return Err(IssueError::new(
+                    IssueErrorKind::InvalidInput,
+                    "a sibling anchor cannot be the parent issue itself",
+                ));
+            }
+            Ok(sibling)
+        };
+        match order {
+            IssueChildOrder::Before { sibling } => {
+                let sibling = self
+                    .check_related(
+                        origin_scope,
+                        target_issue,
+                        sibling,
+                        "an issue cannot be ordered before itself",
+                        priority,
+                    )
+                    .await?;
+                Ok(IssueChildOrder::Before {
+                    sibling: check_sibling(sibling)?,
+                })
+            }
+            IssueChildOrder::After { sibling } => {
+                let sibling = self
+                    .check_related(
+                        origin_scope,
+                        target_issue,
+                        sibling,
+                        "an issue cannot be ordered after itself",
+                        priority,
+                    )
+                    .await?;
+                Ok(IssueChildOrder::After {
+                    sibling: check_sibling(sibling)?,
+                })
+            }
+            IssueChildOrder::First => Ok(IssueChildOrder::First),
+            IssueChildOrder::Last => Ok(IssueChildOrder::Last),
+            IssueChildOrder::Unknown => Err(IssueError::new(
+                IssueErrorKind::InvalidInput,
+                "this server does not know that child ordering",
+            )),
+        }
+    }
+
+    async fn check_blockers(
+        &self,
+        origin_scope: &IssueScopeRef,
+        target_issue: Option<&IssueRef>,
+        blockers: &[IssueRef],
+        priority: Priority,
+    ) -> Result<Vec<IssueRef>, IssueError> {
+        if blockers.len() > MOST_RELATIONSHIP_TARGETS {
+            return Err(IssueError::new(
+                IssueErrorKind::InvalidInput,
+                format!("at most {MOST_RELATIONSHIP_TARGETS} blockers may be named at once"),
+            ));
+        }
+        let mut normalized = Vec::with_capacity(blockers.len());
+        for blocker in blockers {
+            let blocker = self
+                .check_related(
+                    origin_scope,
+                    target_issue,
+                    blocker,
+                    "an issue cannot block itself",
+                    priority,
+                )
+                .await?;
+            if !normalized.contains(&blocker) {
+                normalized.push(blocker);
+            }
+        }
+        Ok(normalized)
+    }
+
+    async fn check_create_relationships(
+        &self,
+        origin_scope: &IssueScopeRef,
+        relationships: &CreateIssueRelationships,
+        priority: Priority,
+    ) -> Result<Option<CreateIssueRelationships>, IssueError> {
+        if relationships.is_empty() {
+            return Ok(None);
+        }
+        if relationships.child_order.is_some() && relationships.parent.is_none() {
+            return Err(IssueError::new(
+                IssueErrorKind::InvalidInput,
+                "child ordering requires a parent issue",
+            ));
+        }
+        let parent = match &relationships.parent {
+            Some(parent) => Some(
+                self.check_related(
+                    origin_scope,
+                    None,
+                    parent,
+                    "an issue cannot be its own parent",
+                    priority,
+                )
+                .await?,
+            ),
+            None => None,
+        };
+        let child_order = match &relationships.child_order {
+            Some(order) => Some(
+                self.check_child_order(origin_scope, None, parent.as_ref(), order, priority)
+                    .await?,
+            ),
+            None => None,
+        };
+        let blocked_by = self
+            .check_blockers(origin_scope, None, &relationships.blocked_by, priority)
+            .await?;
+        Ok(Some(CreateIssueRelationships {
+            parent,
+            child_order,
+            blocked_by,
+        }))
+    }
+
+    async fn check_update_relationships(
+        &self,
+        issue: &IssueRef,
+        relationships: &UpdateIssueRelationships,
+        priority: Priority,
+    ) -> Result<Option<UpdateIssueRelationships>, IssueError> {
+        if relationships.is_empty() {
+            return Ok(None);
+        }
+        let origin_scope = issue.scope_ref();
+        let (parent, effective_parent) = match &relationships.parent {
+            None => (None, None),
+            Some(IssueParentChange::Set {
+                parent,
+                replace_parent,
+            }) => {
+                let parent = self
+                    .check_related(
+                        &origin_scope,
+                        Some(issue),
+                        parent,
+                        "an issue cannot be its own parent",
+                        priority,
+                    )
+                    .await?;
+                (
+                    Some(IssueParentChange::Set {
+                        parent: parent.clone(),
+                        replace_parent: *replace_parent,
+                    }),
+                    Some(parent),
+                )
+            }
+            Some(IssueParentChange::Clear) => {
+                if relationships.child_order.is_some() {
+                    return Err(IssueError::new(
+                        IssueErrorKind::InvalidInput,
+                        "cannot clear an issue's parent and reorder it under a parent at the same time",
+                    ));
+                }
+                (Some(IssueParentChange::Clear), None)
+            }
+            Some(IssueParentChange::Unknown) => {
+                return Err(IssueError::new(
+                    IssueErrorKind::InvalidInput,
+                    "this server does not know that parent change",
+                ));
+            }
+        };
+        let child_order = match &relationships.child_order {
+            Some(order) => Some(
+                self.check_child_order(
+                    &origin_scope,
+                    Some(issue),
+                    effective_parent.as_ref(),
+                    order,
+                    priority,
+                )
+                .await?,
+            ),
+            None => None,
+        };
+        let add_blocked_by = self
+            .check_blockers(
+                &origin_scope,
+                Some(issue),
+                &relationships.add_blocked_by,
+                priority,
+            )
+            .await?;
+        let remove_blocked_by = self
+            .check_blockers(
+                &origin_scope,
+                Some(issue),
+                &relationships.remove_blocked_by,
+                priority,
+            )
+            .await?;
+        if let Some(both) = add_blocked_by
+            .iter()
+            .find(|blocker| remove_blocked_by.contains(blocker))
+        {
+            return Err(IssueError::new(
+                IssueErrorKind::InvalidInput,
+                format!(
+                    "{}#{} cannot be both added and removed as a blocker in one update",
+                    both.scope, both.key
+                ),
+            ));
+        }
+        Ok(Some(UpdateIssueRelationships {
+            parent,
+            child_order,
+            add_blocked_by,
+            remove_blocked_by,
+        }))
+    }
+
     /// Files a new issue in a scope of this Server's Workspaces.
     pub async fn create(
         &self,
@@ -782,11 +1045,20 @@ impl IssueTrackers {
                 "an issue needs a title",
             ));
         }
+        let scope = request.scope.normalized();
+        self.writable_or_refused(&scope, priority).await?;
+        let relationships = match &request.relationships {
+            Some(relationships) => {
+                self.check_create_relationships(&scope, relationships, priority)
+                    .await?
+            }
+            None => None,
+        };
         let request = CreateIssueRequest {
-            scope: request.scope.normalized(),
+            scope,
+            relationships,
             ..request.clone()
         };
-        self.writable_or_refused(&request.scope, priority).await?;
         let mut detail = self
             .tracker(request.scope.tracker)?
             .create(&request, priority)
@@ -822,8 +1094,16 @@ impl IssueTrackers {
             ));
         }
         let (tracker, issue) = self.asked_to_write(&request.issue, priority).await?;
+        let relationships = match &request.relationships {
+            Some(relationships) => {
+                self.check_update_relationships(&issue, relationships, priority)
+                    .await?
+            }
+            None => None,
+        };
         let request = UpdateIssueRequest {
             issue,
+            relationships,
             ..request.clone()
         };
         let mut detail = tracker.update(&request, priority).await?;

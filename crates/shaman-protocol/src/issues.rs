@@ -313,6 +313,12 @@ pub struct IssueCapabilities {
     /// tracker, rather than listed whole.
     #[serde(default)]
     pub assignee_search: bool,
+    /// Whether the tracker supports parent/child issue hierarchies.
+    #[serde(default)]
+    pub sub_issues: bool,
+    /// Whether the tracker supports native blocking dependencies between issues.
+    #[serde(default)]
+    pub dependencies: bool,
 }
 
 /// What this viewer may do to one issue.
@@ -331,6 +337,8 @@ pub struct IssueViewerPermissions {
     pub can_assign: bool,
     #[serde(default)]
     pub can_react: bool,
+    #[serde(default)]
+    pub can_edit_relationships: bool,
 }
 
 /// A direct relative, without recursively expanding its relationships.
@@ -595,6 +603,17 @@ pub struct IssueDetail {
     /// When it was last closed, where it is closed and its tracker says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed_at: Option<SessionTimestamp>,
+    /// Relationship mutations that failed after the issue itself was filed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relationship_errors: Vec<IssueRelationshipError>,
+}
+
+/// A relationship mutation that failed after an issue was filed.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct IssueRelationshipError {
+    pub kind: IssueErrorKind,
+    pub message: String,
 }
 
 /// Why an Issue Tracker could not do what was asked of it.
@@ -1023,6 +1042,88 @@ pub struct IssueTemplates {
     pub issues_enabled: bool,
 }
 
+/// Where a Child Issue is placed among its parent's children.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-unknown-kinds" = "tolerated")))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum IssueChildOrder {
+    /// Directly before this sibling Child Issue under the same parent.
+    Before { sibling: IssueRef },
+    /// Directly after this sibling Child Issue under the same parent.
+    After { sibling: IssueRef },
+    /// First among its parent's children.
+    First,
+    /// Last among its parent's children.
+    Last,
+    /// An ordering kind this build does not know, from a side newer than it.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Relationships to attach when filing a new issue.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CreateIssueRelationships {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<IssueRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_order: Option<IssueChildOrder>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_by: Vec<IssueRef>,
+}
+
+impl CreateIssueRelationships {
+    /// Whether no relationship edit is requested.
+    pub fn is_empty(&self) -> bool {
+        self.parent.is_none() && self.child_order.is_none() && self.blocked_by.is_empty()
+    }
+}
+
+/// How an issue's parent relationship is changed.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-unknown-kinds" = "tolerated")))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum IssueParentChange {
+    /// Place the issue under `parent`; refuses if it already has another
+    /// parent unless `replace_parent` is true.
+    Set {
+        parent: IssueRef,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        replace_parent: bool,
+    },
+    /// Remove the issue from its current parent, if any.
+    Clear,
+    /// A change this build does not know, from a side newer than it.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Relationship changes to apply to an existing issue.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct UpdateIssueRelationships {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<IssueParentChange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_order: Option<IssueChildOrder>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub add_blocked_by: Vec<IssueRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove_blocked_by: Vec<IssueRef>,
+}
+
+impl UpdateIssueRelationships {
+    /// Whether no relationship edit is requested.
+    pub fn is_empty(&self) -> bool {
+        self.parent.is_none()
+            && self.child_order.is_none()
+            && self.add_blocked_by.is_empty()
+            && self.remove_blocked_by.is_empty()
+    }
+}
+
 /// What `POST /v1/issues/create` is asked.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -1039,6 +1140,9 @@ pub struct CreateIssueRequest {
     /// The top-level Session the new issue is linked to, as created from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<SessionId>,
+    /// Optional parent, child placement, and blockers to attach when filed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relationships: Option<CreateIssueRelationships>,
 }
 
 /// What `POST /v1/issues/update` is asked: each field given replaces what
@@ -1056,6 +1160,9 @@ pub struct UpdateIssueRequest {
     /// Assignees, by login.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignees: Option<Vec<String>>,
+    /// Optional parent, child placement, and blocker mutations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relationships: Option<UpdateIssueRelationships>,
 }
 
 /// What `POST /v1/issues/state` is asked: the name of one of the states the
@@ -1296,6 +1403,16 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<IssueLinkSource>("\"imported\"").unwrap(),
             IssueLinkSource::Unknown
+        );
+        assert_eq!(
+            serde_json::from_value::<IssueChildOrder>(serde_json::json!({ "kind": "middle" }))
+                .unwrap(),
+            IssueChildOrder::Unknown
+        );
+        assert_eq!(
+            serde_json::from_value::<IssueParentChange>(serde_json::json!({ "kind": "swap" }))
+                .unwrap(),
+            IssueParentChange::Unknown
         );
     }
 

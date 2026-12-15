@@ -113,6 +113,11 @@ pub(super) struct World {
     dependencies_unavailable: bool,
     reordered: bool,
     paged_blockers: bool,
+    issue_parent: Option<u64>,
+    issue_blockers: Vec<u64>,
+    parent_children: Vec<u64>,
+    fail_add_blocker: Option<u64>,
+    relationship_mutations: Vec<String>,
     /// What issue 12 says.
     pub(super) issue_body: String,
     /// Whether the branch checked out has an open pull request.
@@ -145,6 +150,11 @@ impl Default for World {
             dependencies_unavailable: false,
             reordered: false,
             paged_blockers: false,
+            issue_parent: None,
+            issue_blockers: Vec::new(),
+            parent_children: vec![1, 2, 3],
+            fail_add_blocker: None,
+            relationship_mutations: Vec::new(),
             issue_body: "Spin it.".into(),
             branch_has_one: false,
             renamed: None,
@@ -345,11 +355,32 @@ impl World {
             if self.reordered {
                 children.reverse();
             }
-            let mut issue = json!({"parent":null});
+            let mut issue = json!({"parent": self.issue_parent.map(|p| json!({
+                "number": p, "title": format!("Parent {p}"), "state": "OPEN", "stateReason": null,
+                "url": format!("https://github.com/acme/widget/issues/{p}"),
+                "repository": {"nameWithOwner": "acme/widget"}
+            }))});
             if request.query.contains("issueDependenciesSummary") {
-                issue["blockedBy"] = blockers;
+                if !self.issue_blockers.is_empty() {
+                    let nodes: Vec<_> = self
+                        .issue_blockers
+                        .iter()
+                        .map(|&b| {
+                            json!({
+                                "number": b, "title": format!("Blocker {b}"), "state": "OPEN",
+                                "stateReason": null,
+                                "url": format!("https://github.com/acme/widget/issues/{b}"),
+                                "repository": {"nameWithOwner": "acme/widget"}
+                            })
+                        })
+                        .collect();
+                    issue["issueDependenciesSummary"] = json!({"blockedBy": nodes.len()});
+                    issue["blockedBy"] = page(nodes);
+                } else {
+                    issue["blockedBy"] = blockers;
+                    issue["issueDependenciesSummary"] = json!({"blockedBy":0});
+                }
                 issue["blocking"] = page(vec![]);
-                issue["issueDependenciesSummary"] = json!({"blockedBy":0});
             } else {
                 for item in &mut children {
                     item.as_object_mut()
@@ -365,9 +396,91 @@ impl World {
             json!({ "repository": { "viewerPermission": "WRITE",
                                     "issue": self.issue(&repository()) } })
         } else if is("query IssueNodeKind") {
+            let number = variables["number"].as_u64().unwrap_or(12);
             json!({ "repository": { "issueOrPullRequest": {
-                "__typename": "Issue", "id": "I_12",
+                "__typename": "Issue", "id": format!("I_{number}"),
                 "repository": { "nameWithOwner": repository() } } } })
+        } else if is("query IssueParentState") {
+            let parent = self.issue_parent.map(|p| {
+                json!({
+                    "id": format!("I_{p}"), "number": p,
+                    "repository": { "nameWithOwner": "acme/widget" }
+                })
+            });
+            json!({ "repository": { "issue": { "parent": parent } } })
+        } else if is("query IssueChildrenIds") {
+            let nodes: Vec<_> = self
+                .parent_children
+                .iter()
+                .map(|c| json!({ "id": format!("I_{c}") }))
+                .collect();
+            json!({ "node": { "subIssues": page(nodes) } })
+        } else if is("query IssueBlockedByIds") {
+            let nodes: Vec<_> = self
+                .issue_blockers
+                .iter()
+                .map(|b| json!({ "id": format!("I_{b}") }))
+                .collect();
+            json!({ "repository": { "issue": { "blockedBy": page(nodes) } } })
+        } else if is("mutation AddSubIssue") {
+            let parent = variables["parent"].as_str().unwrap();
+            let child = variables["child"].as_str().unwrap();
+            let replace = variables["replace"].as_bool().unwrap();
+            self.relationship_mutations
+                .push(format!("addSubIssue:{parent}:{child}:{replace}"));
+            if let Ok(p) = parent.trim_start_matches("I_").parse::<u64>() {
+                self.issue_parent = Some(p);
+            }
+            if let Ok(c) = child.trim_start_matches("I_").parse::<u64>()
+                && !self.parent_children.contains(&c)
+            {
+                self.parent_children.push(c);
+            }
+            json!({ "addSubIssue": { "issue": { "id": parent }, "subIssue": { "id": child } } })
+        } else if is("mutation RemoveSubIssue") {
+            let parent = variables["parent"].as_str().unwrap();
+            let child = variables["child"].as_str().unwrap();
+            self.relationship_mutations
+                .push(format!("removeSubIssue:{parent}:{child}"));
+            self.issue_parent = None;
+            json!({ "removeSubIssue": { "issue": { "id": parent }, "subIssue": { "id": child } } })
+        } else if is("mutation ReprioritizeSubIssue") {
+            let parent = variables["parent"].as_str().unwrap();
+            let child = variables["child"].as_str().unwrap();
+            if let Some(before) = variables["before"].as_str() {
+                self.relationship_mutations
+                    .push(format!("reprioritize:{parent}:{child}:before:{before}"));
+            } else if let Some(after) = variables["after"].as_str() {
+                self.relationship_mutations
+                    .push(format!("reprioritize:{parent}:{child}:after:{after}"));
+            }
+            json!({ "reprioritizeSubIssue": { "issue": { "id": parent }, "subIssue": { "id": child } } })
+        } else if is("mutation AddBlockedBy") {
+            let issue_id = variables["issue"].as_str().unwrap();
+            let blocker = variables["blocker"].as_str().unwrap();
+            let blocker_num = blocker.trim_start_matches("I_").parse::<u64>().ok();
+            if blocker_num.is_some() && blocker_num == self.fail_add_blocker {
+                return Some(FakeResponse::json(json!({
+                    "errors": [{ "message": "Cycle detected" }]
+                })));
+            }
+            self.relationship_mutations
+                .push(format!("addBlockedBy:{issue_id}:{blocker}"));
+            if let Some(b) = blocker_num
+                && !self.issue_blockers.contains(&b)
+            {
+                self.issue_blockers.push(b);
+            }
+            json!({ "addBlockedBy": { "issue": { "id": issue_id }, "blockingIssue": { "id": blocker } } })
+        } else if is("mutation RemoveBlockedBy") {
+            let issue_id = variables["issue"].as_str().unwrap();
+            let blocker = variables["blocker"].as_str().unwrap();
+            self.relationship_mutations
+                .push(format!("removeBlockedBy:{issue_id}:{blocker}"));
+            if let Ok(b) = blocker.trim_start_matches("I_").parse::<u64>() {
+                self.issue_blockers.retain(|existing| *existing != b);
+            }
+            json!({ "removeBlockedBy": { "issue": { "id": issue_id }, "blockingIssue": { "id": blocker } } })
         } else if is("query IssueSearch") {
             let mut issue = self.issue("acme/widget");
             if request.query.contains("issueDependenciesSummary") {
@@ -2444,6 +2557,177 @@ async fn issue_children_survive_a_tracker_without_dependencies() {
             .filter(|q| q.query.contains("issueDependenciesSummary"))
             .count(),
         1
+    );
+    shaman.stop().await;
+}
+
+#[tokio::test]
+async fn create_and_update_issue_manage_parent_order_and_blockers_through_broker() {
+    let mut shaman = Shaman::start("forge-edit-relationships").await;
+    let mut agent = shaman.agent().await;
+
+    // 1. create_issue with parent, child_position, and mixed blocker reference formats.
+    let created = agent
+        .answer(
+            "create_issue",
+            json!({
+                "title": "Child task",
+                "body": "Details",
+                "parent": "#10",
+                "child_position": "first",
+                "blocked_by": [
+                    "3",
+                    "acme/widget#4",
+                    "https://github.com/acme/widget/issues/5"
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(created["created"], true);
+    assert_eq!(created["parent"]["display_key"], "#10");
+    assert_eq!(created["open_blocker_count"], 3);
+    assert_eq!(created["blocked_by"].as_array().unwrap().len(), 3);
+    assert!(created.get("relationship_errors").is_none());
+    let mut logged = Vec::new();
+    shaman.hub.stands(|world| {
+        logged = std::mem::take(&mut world.relationship_mutations);
+    });
+    assert_eq!(
+        logged,
+        vec![
+            "addSubIssue:I_10:I_12:false",
+            "reprioritize:I_10:I_12:before:I_1",
+            "addBlockedBy:I_12:I_3",
+            "addBlockedBy:I_12:I_4",
+            "addBlockedBy:I_12:I_5",
+        ]
+    );
+
+    // 2. update_issue refuses silent reparenting and conflicting flags.
+    let refused = agent
+        .refused("update_issue", json!({ "key": "12", "parent": "20" }))
+        .await;
+    assert!(
+        refused.contains("#10") && refused.contains("replace_parent"),
+        "{refused}"
+    );
+
+    let conflict = agent
+        .refused(
+            "update_issue",
+            json!({ "key": "12", "clear_parent": true, "parent": "20" }),
+        )
+        .await;
+    assert!(conflict.contains("clear_parent"), "{conflict}");
+
+    let ordering_conflict = agent
+        .refused(
+            "update_issue",
+            json!({ "key": "12", "before_sibling": "1", "after_sibling": "2" }),
+        )
+        .await;
+    assert!(
+        ordering_conflict.contains("before_sibling") || ordering_conflict.contains("one of"),
+        "{ordering_conflict}"
+    );
+
+    // 3. Cross-workspace relationship target is refused before any write.
+    let cross_repo = agent
+        .refused(
+            "update_issue",
+            json!({
+                "key": "12",
+                "add_blocked_by": ["https://github.com/other/repo/issues/9"]
+            }),
+        )
+        .await;
+    assert!(
+        cross_repo.contains("other/repo") || cross_repo.contains("read-only"),
+        "{cross_repo}"
+    );
+
+    // 4. update_issue reparents with replace_parent, reorders before #2, and swaps blockers.
+    let updated = agent
+        .answer(
+            "update_issue",
+            json!({
+                "key": "12",
+                "parent": "20",
+                "replace_parent": true,
+                "before_sibling": "#2",
+                "remove_blocked_by": ["3"],
+                "add_blocked_by": ["#6"]
+            }),
+        )
+        .await;
+    assert_eq!(updated["parent"]["display_key"], "#20");
+    assert_eq!(updated["open_blocker_count"], 3);
+    shaman.hub.stands(|world| {
+        logged = std::mem::take(&mut world.relationship_mutations);
+    });
+    assert_eq!(
+        logged,
+        vec![
+            "addSubIssue:I_20:I_12:true",
+            "reprioritize:I_20:I_12:before:I_2",
+            "removeBlockedBy:I_12:I_3",
+            "addBlockedBy:I_12:I_6",
+        ]
+    );
+
+    // 5. clear_parent removes parent.
+    let cleared = agent
+        .answer("update_issue", json!({ "key": "12", "clear_parent": true }))
+        .await;
+    assert_eq!(cleared["parent"], Value::Null);
+    assert_eq!(cleared["parent_known"], true);
+
+    // 6. Partial failure on create_issue still returns created: true + relationship_errors.
+    shaman.hub.stands(|world| {
+        world.issue_parent = None;
+        world.issue_blockers.clear();
+        world.fail_add_blocker = Some(8);
+    });
+    let partial = agent
+        .answer(
+            "create_issue",
+            json!({
+                "title": "Partial",
+                "body": "Details",
+                "parent": "10",
+                "blocked_by": ["8", "9"]
+            }),
+        )
+        .await;
+    assert_eq!(partial["created"], true);
+    assert_eq!(partial["parent"]["display_key"], "#10");
+    assert_eq!(partial["relationship_errors"].as_array().unwrap().len(), 1);
+    assert!(
+        partial["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("update_issue"),
+        "{partial}"
+    );
+
+    // 7. Partial failure on update_issue returns a refusal naming what landed and failed.
+    let partial_refusal = agent
+        .refused(
+            "update_issue",
+            json!({
+                "key": "12",
+                "title": "Updated title",
+                "add_blocked_by": ["8", "9"]
+            }),
+        )
+        .await;
+    assert!(
+        partial_refusal.contains("Already applied: updated issue fields"),
+        "{partial_refusal}"
+    );
+    assert!(
+        partial_refusal.contains("Failed to add blocker #8"),
+        "{partial_refusal}"
     );
     shaman.stop().await;
 }
