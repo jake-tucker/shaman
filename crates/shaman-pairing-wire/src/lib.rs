@@ -50,9 +50,10 @@ pub use compare::{
     Verdict, intolerance, invented_kinds, judge,
 };
 pub use floor::{
-    FLOOR_MANIFEST_FILE, FLOOR_MANIFEST_SCHEMA_VERSION, FloorManifestError, PairingFloorManifest,
-    PinnedFloorBuild, load_floor_manifest, parse_floor_manifest, rebind_floor,
-    validate_floor_manifest, validate_pinned_build, written_floor_manifest,
+    FLOOR_MANIFEST_FILE, FLOOR_MANIFEST_SCHEMA_VERSION, FloorManifestError,
+    PENDING_CUTOVER_REVISION, PairingFloorManifest, PinnedFloorBuild, load_floor_manifest,
+    parse_floor_manifest, pin_cutover_revision, rebind_floor, validate_floor_manifest,
+    validate_pinned_build, validate_pinned_build_in_slot, written_floor_manifest,
 };
 pub use schema::{HeaderEncoding, HeaderSent, RouteSchema, WireSchema, written};
 #[cfg(test)]

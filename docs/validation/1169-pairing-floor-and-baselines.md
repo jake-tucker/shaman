@@ -47,16 +47,24 @@ cargo build --locked --package shaman --bin shaman --example pairing_floor_harne
   --current-bin ./target/debug/shaman \
   --manifest crates/shaman-pairing-wire/pairing-floor.json
 
-# 5. At a deliberate floor cutover (such as #1177), rebind and retain the preceding floor:
+# 5. At a deliberate floor cutover PR (such as #1177), rebind with `--pending-cutover`
+#    (retaining the old floor in `preceding_floor` while the cutover PR's final
+#    merge SHA does not exist yet):
 cargo run --locked -p shaman-pairing-wire -- rebind-floor \
   --protocol-floor <NEW_FLOOR> \
   --protocol-version <NEW_VERSION> \
   --package-version <NEW_PKG_VERSION> \
-  --revision <NEW_COMMIT_SHA> \
+  --pending-cutover \
   --toolchain <TOOLCHAIN> \
   --cargo-lock-sha256 <NEW_LOCK_SHA256>
 
-#    Then build both slots and pass `--preceding-bin <PRECEDING_BIN>` to `run`
+#    Once the cutover commit lands on `main`, replace `"HEAD"` with its exact
+#    40-character commit SHA:
+cargo run --locked -p shaman-pairing-wire -- pin-floor \
+  --revision <MERGED_COMMIT_SHA> \
+  --cargo-lock-sha256 <MERGED_LOCK_SHA256>
+
+#    Build both slots and pass `--preceding-bin <PRECEDING_BIN>` to `run`
 #    to exercise bidirectional refusal and trust-preserving healing without a second ceremony.
 ```
 
@@ -102,28 +110,28 @@ cargo run --locked --example release_baselines -- size-compare \
 ## 3. Pre-Phase 1 `unstable-2` relay load baseline (loopback rehearsal)
 
 Machine-readable baseline snapshot: `docs/validation/baselines/pre-phase-1-relay-load-macos-arm64.json`
-Scope: `loopback-rehearsal` on `macOS aarch64` (single process hosting the in-process `RunningRelay`, serving endpoint, and peer endpoints with synthetic `SoftwareMlDsa87` identities; rehearsal baseline only, not Linux-scale or physical-network sign-off).
+Scope: `loopback-rehearsal` on `macOS aarch64` (single process hosting the in-process `RunningRelay`, 4 serving endpoints, and 256 peer endpoints under 1 account with synthetic `SoftwareMlDsa87` identities; rehearsal baseline only, not Linux-scale or physical-network sign-off).
 
 | Metric | Pre-Phase 1 value | Notes / Spec #1168 target |
 | --- | ---: | --- |
 | Relay protocol & caps | `unstable-2` (`8,192` conns / `256` joins per account) | Production defaults (`CONNECTIONS_AT_ONCE`, `JOINED_CONNECTIONS_PER_ACCOUNT`) |
-| Simultaneous active byte joins | `32` (`0` failures) | Opened in waves of 16 respecting `JOINS_ASKED_PER_SERVER = 16`, held open together |
-| Total bidirectional payload | `67,108,864 B` (`64.0 MiB`) | Client -> relay -> server -> relay -> client over PQ mTLS 1.3 |
-| Sustained byte throughput | `1,456.57 MiB/s` | Target: `<= 10%` regression against equivalent baseline |
-| Join latency (p50 / p95 / p99 / worst) | `13.162 / 14.355 / 14.636 / 14.636 ms` | End-to-end relay join + PQ mTLS 1.3 handshake |
-| RSS delta (`before -> active`) | `15,564,800 B -> 48,037,888 B` (`+32,473,088 B`) | `1,014,784 B/join` (`991.0 KiB/join`, combined relay + endpoints); target `<= +20%` |
-| Process peak RSS | `53,428,224 B` (`50.95 MiB`) | `ru_maxrss` high-water mark |
-| CPU (`user / system`) & peak FDs | `200.40 ms / 142.05 ms` · `151` FDs | Measured separately via `getrusage` / `/dev/fd` |
-| Relay verifications vs endpoint signatures | `67` ok (`0` shed) vs `131` endpoint signatures | Tracked independently |
+| Simultaneous active byte joins | `256` across `4` serving machines (`0` failures) | Full per-account cap (`256 joins/account`), opened in waves of `64` (`16`/server), held open together |
+| Sustained repeated payload | `5` iterations × `128.0 MiB` (`640.0 MiB` total bidirectional) | `134,217,728 B`/iteration (`671,088,640 B` total) client -> relay -> server -> relay -> client over PQ mTLS 1.3 |
+| Sustained byte throughput (median; min–max) | `1,758.95 MiB/s` (`1,533.23`–`1,768.13 MiB/s`) | Median across 5 repeated iterations; target `<= 10%` regression against like-for-like baseline |
+| Join latency (p50 / p95 / p99 / worst) | `42.393 / 47.775 / 49.093 / 49.228 ms` | End-to-end relay join + PQ mTLS 1.3 handshake across all 256 joins |
+| RSS delta (`before -> active`) | `17,039,360 B -> 206,110,720 B` (`+189,071,360 B`) | `738,560 B/join` (`721.2 KiB/join`, combined relay + endpoints); target `<= +20%` |
+| Process peak RSS | `254,296,064 B` (`242.52 MiB`) | `ru_maxrss` high-water mark |
+| CPU (`user / system`) & peak FDs | `1,881.16 ms / 1,540.54 ms` · `1,053` FDs | Measured separately via `getrusage` / `/dev/fd` |
+| Relay verifications vs endpoint signatures | `521` ok (`0` shed) vs `1,033` endpoint signatures | Tracked independently |
 
 ### Reproducible relay load capture and comparison command
 
+The CLI defaults (`--joins 256 --serving-machines 4 --iterations 5 --payload-mib-per-iteration 64`) match the committed baseline verbatim; `load-compare --fail-on-budget` rejects missing memory measurements or any workload/environment mismatch.
+
 ```sh
-# Capture a candidate rehearsal snapshot in --release mode
+# Capture a candidate rehearsal snapshot in --release mode (defaults match baseline)
 cargo run --release --locked --example release_baselines -- relay-load \
   --phase <PHASE_LABEL> \
-  --joins 32 \
-  --payload-mib 32 \
   --out <CANDIDATE_LOAD_JSON>
 
 # Compare against the pre-Phase 1 baseline (<= +20% memory/join, <= 10% throughput regression)
@@ -141,7 +149,29 @@ cargo run --locked --example release_baselines -- load-compare \
 - **Synthetic zero-secret floor-147 fixtures**: `docs/validation/fixtures/synthetic-floor-147.json`
 - **Public-safety scanner**: `cargo run --locked --example release_baselines -- check-public-safe <FILE>...` (also enforced automatically in `crates/shaman-pairing-wire/tests/floor_compatibility.rs`).
 
-## 5. Limitations and remaining environment captures
+---
+
+## 5. Recorded verification results (`macOS aarch64`, Rust `1.99.1`)
+
+All checks below were executed on the branch build (`v0.5.16`, protocol `147`/floor `147`) against the real pinned floor-147 build (`v0.5.15`, rev `33d0338ef662`, protocol `147`/floor `147`):
+
+| Check | Command | Recorded outcome |
+| --- | --- | --- |
+| Wire schema & floor manifest | `cargo run --locked -p shaman-pairing-wire -- check && cargo run --locked -p shaman-pairing-wire -- check-floor` | **PASS** — wire `147 -> 147`, floor `147 -> 147`, no shape change; manifest verified against `v0.5.15` (`33d0338ef662`). |
+| Real-binary floor build (`build-floor`) | `pairing_floor_harness build-floor --slot current --manifest crates/shaman-pairing-wire/pairing-floor.json --out <FLOOR_BIN>` | **PASS** — git-blob `Cargo.lock` SHA-256 and `rust-toolchain.toml` (`1.99.1`) verified, `--locked` release build succeeded, `__build-info` confirmed `v0.5.15` (`147`/`147`). |
+| Real-binary bidirectional harness (`run`) | `pairing_floor_harness run --old-bin <FLOOR_BIN> --current-bin ./target/debug/shaman --manifest crates/shaman-pairing-wire/pairing-floor.json` | **PASS** — `old-peer -> current-server` (`748 ms`) and `current-peer -> old-server` (`689 ms`) passed enrolment, unknown-way skip/refusal, health, live updates, listing, live SSE session, approval intervention, and follow-up prompt via each binary's own matching CLI and disposable channels. |
+| Pairing-wire & baseline unit/integration tests | `cargo nextest run --locked --tests -p shaman-pairing-wire` | **PASS** — `47/47` tests passed (including omitted fields, unknown-kind fallbacks, pending-cutover rebind/pin, missing-artifact/mismatched-workload comparison failures, and public-safety scanning). |
+| Bidirectional refusal & trust-preserving healing test | `cargo nextest run --locked --tests -E 'test(/floor_cutover_refusal_and_trust_preserving_healing_in_both_directions/)'` | **PASS** — `1/1` passed (`0.198 s`), verifying `Ahead`/`Behind` refusal guidance without `"version"`/`"floor"`, `Peer.behind`, grant & identity preservation, and healing with zero second ceremony. |
+| Size comparison (self-check) | `release_baselines size-compare docs/validation/baselines/pre-phase-1-aarch64-apple-darwin.json docs/validation/baselines/pre-phase-1-aarch64-apple-darwin.json --fail-on-budget` | **PASS** — all 4 artifacts present and within budget (`+0 B`, `+0` duplicate crate families). |
+| Repeated 256-join relay load comparison (3 consecutive runs) | `release_baselines relay-load --phase pre-phase-1 --out <CANDIDATE>` + `release_baselines load-compare docs/validation/baselines/pre-phase-1-relay-load-macos-arm64.json <CANDIDATE> --fail-on-budget` | **PASS (3/3)** — Repeat 1: `+3.00%` throughput (`1,811.70 MiB/s`), `+0.20%` mem/join (`722.7 KiB`); Repeat 2: `+3.75%` (`1,824.90 MiB/s`), `-0.06%` (`720.8 KiB`); Repeat 3: `-4.42%` (`1,681.23 MiB/s`), `+0.57%` (`725.4 KiB`); `0` join failures across all 3 runs. |
+| Public-safety scan | `release_baselines check-public-safe docs/validation/1169-pairing-floor-and-baselines.md docs/validation/templates/phase-validation-report.md docs/validation/fixtures/synthetic-floor-147.json docs/validation/baselines/pre-phase-1-aarch64-apple-darwin.json docs/validation/baselines/pre-phase-1-relay-load-macos-arm64.json` | **PASS** — `5/5` files clean (`OK`). |
+| Formatting | `cargo fmt --check` | **PASS** — exit `0`. |
+| Clippy | `cargo clippy --locked --all-targets -- -D warnings` | **PASS** — exit `0`, zero warnings across all targets and examples. |
+| Full workspace tests | `cargo nextest run --locked --tests --no-fail-fast` | **11,536/11,537 passed** after re-running two transient parallel-load tests (`a_connection_that_ends_before_http2_begins_over_it_holds_nothing_up` and `distributed_relay_workload_and_simultaneous_recovery_separate_verification_from_signing`, both passed on rerun; 27 skipped). Sole failure is the pre-existing `main` baseline failure `shaman::relay_system::a_server_reaches_its_relays_through_the_system_proxy_and_trust_and_logs_nothing_of_them` (log output from `crates/shaman-pairing/src/relay/v2.rs`, untouched by this issue). |
+
+---
+
+## 6. Limitations and remaining environment captures
 
 - Size baselines for Linux (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`) and Windows (`x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`) require those target runners/hosts and can be captured with the exact `release_baselines size-measure` command above.
 - Large-scale Linux relay tests (8,192 concurrent connections, 256 joins/account bursts, real NAT topologies, and multi-shard deployments) and physical iPhone 1-hour settled-viewing energy/standby measurements remain separate phase validation obligations under Spec #1168 and physical release holds (#1179, #1192, #1202, #1210).

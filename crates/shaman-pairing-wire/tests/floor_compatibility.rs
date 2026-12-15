@@ -18,14 +18,15 @@ use shaman_pairing::{
     },
 };
 use shaman_pairing_wire::{
-    FLOOR_MANIFEST_FILE, PinnedFloorBuild,
+    FLOOR_MANIFEST_FILE, PENDING_CUTOVER_REVISION, PinnedFloorBuild,
     baselines::{
         BASELINE_SCHEMA_VERSION, DuplicateDependencyAudit, MIB, RelayLoadBaselineSnapshot,
         ReleaseArtifactSizes, SizeBaselineSnapshot, compare_relay_load_baselines,
         compare_size_baselines, render_relay_load_comparison_markdown,
         render_size_comparison_markdown, scan_public_safe_text,
     },
-    load_floor_manifest, rebind_floor, validate_floor_manifest, written_floor_manifest,
+    load_floor_manifest, pin_cutover_revision, rebind_floor, validate_floor_manifest,
+    written_floor_manifest,
 };
 use shaman_protocol::{
     Activity, ApprovalOutcome, ApprovalSubject, CreateSessionRequest, PROTOCOL_FLOOR,
@@ -33,6 +34,14 @@ use shaman_protocol::{
     SessionCatalogChange, SessionChange, SessionError, SessionErrorCode, SessionListing,
     TranscriptItem, UnreachableReason, Way,
 };
+
+fn synthetic_workspace_path() -> String {
+    if cfg!(windows) {
+        "C:/synthetic-workspace".to_owned()
+    } else {
+        "/synthetic-workspace".to_owned()
+    }
+}
 
 // ---------------------------------------------------------------------------
 // 1. Pinned floor manifest & cutover rebinding
@@ -44,13 +53,9 @@ fn committed_floor_manifest_matches_current_floor_and_is_reproducible() {
         load_floor_manifest(Path::new(FLOOR_MANIFEST_FILE)).expect("pairing-floor.json loads");
     validate_floor_manifest(&manifest, PROTOCOL_FLOOR, PROTOCOL_VERSION)
         .expect("pairing-floor.json is valid for current PROTOCOL_FLOOR / PROTOCOL_VERSION");
-    assert_eq!(manifest.current_floor.protocol_floor, 147);
-    assert_eq!(manifest.current_floor.protocol_version, 147);
-    assert_eq!(
-        manifest.current_floor.revision,
-        "33d0338ef66215d7b90d179646e6ec5d3c789571"
-    );
-    assert_eq!(manifest.current_floor.toolchain, "1.99.1");
+    assert_eq!(manifest.current_floor.protocol_floor, PROTOCOL_FLOOR);
+    assert!(manifest.current_floor.protocol_version >= PROTOCOL_FLOOR);
+    assert!(manifest.current_floor.protocol_version <= PROTOCOL_VERSION);
     assert!(
         manifest
             .current_floor
@@ -65,31 +70,64 @@ fn committed_floor_manifest_matches_current_floor_and_is_reproducible() {
 }
 
 #[test]
-fn rebind_floor_retains_preceding_build_for_refusal_and_healing() {
+fn rebind_floor_retains_preceding_build_and_supports_pending_cutover_pinning() {
     let current =
         load_floor_manifest(Path::new(FLOOR_MANIFEST_FILE)).expect("pairing-floor.json loads");
+    let next_num = current.current_floor.protocol_version + 1;
+
+    // 1. Concrete commit SHA rebind shifts outgoing floor into preceding_floor.
     let next_floor = PinnedFloorBuild {
-        protocol_floor: 148,
-        protocol_version: 148,
+        protocol_floor: next_num,
+        protocol_version: next_num,
         package_version: "0.6.0".to_owned(),
         revision: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-        toolchain: "1.99.1".to_owned(),
+        toolchain: current.current_floor.toolchain.clone(),
         cargo_lock_sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
             .to_owned(),
         build_command: current.current_floor.build_command.clone(),
-        notes: "Synthetic cutover floor 148".to_owned(),
+        notes: format!("Synthetic cutover floor {next_num}"),
     };
 
     let rebound = rebind_floor(&current, next_floor.clone()).expect("cutover rebind succeeds");
     assert_eq!(rebound.current_floor, next_floor);
     assert_eq!(rebound.preceding_floor, Some(current.current_floor.clone()));
-    validate_floor_manifest(&rebound, 148, 148)
-        .expect("rebound manifest validates against floor 148");
+    validate_floor_manifest(&rebound, next_num, next_num)
+        .expect("rebound manifest validates against raised floor");
+
+    // 2. Cutover PR workflow: pending-cutover ("HEAD") is allowed when preceding_floor
+    //    is retained, then pinned to the merged 40-hex commit SHA via pin_cutover_revision.
+    let mut pending = next_floor.clone();
+    pending.revision = PENDING_CUTOVER_REVISION.to_owned();
+    let pending_manifest =
+        rebind_floor(&current, pending).expect("pending-cutover rebind succeeds during PR");
+    validate_floor_manifest(&pending_manifest, next_num, next_num)
+        .expect("pending-cutover manifest validates during PR");
+
+    let pinned = pin_cutover_revision(
+        &pending_manifest,
+        "cccccccccccccccccccccccccccccccccccccccc".to_owned(),
+        None,
+    )
+    .expect("pinning merged cutover SHA succeeds");
+    assert_eq!(
+        pinned.current_floor.revision,
+        "cccccccccccccccccccccccccccccccccccccccc"
+    );
+    assert_eq!(pinned.preceding_floor, Some(current.current_floor.clone()));
+
+    // "HEAD" is forbidden when no preceding_floor exists.
+    let mut stray_head = current.clone();
+    stray_head.preceding_floor = None;
+    stray_head.current_floor.revision = PENDING_CUTOVER_REVISION.to_owned();
+    assert!(
+        validate_floor_manifest(&stray_head, PROTOCOL_FLOOR, PROTOCOL_VERSION).is_err(),
+        "HEAD must be rejected outside an active cutover retaining preceding_floor"
+    );
 
     // Rebinding to the same or lower floor is rejected.
     let mut bad_floor = next_floor.clone();
-    bad_floor.protocol_floor = 147;
-    bad_floor.protocol_version = 147;
+    bad_floor.protocol_floor = current.current_floor.protocol_floor;
+    bad_floor.protocol_version = current.current_floor.protocol_floor;
     assert!(rebind_floor(&current, bad_floor).is_err());
 
     // Dropping `--locked` is rejected.
@@ -106,12 +144,12 @@ fn rebind_floor_retains_preceding_build_for_refusal_and_healing() {
 fn pairing_payloads_tolerate_omitted_optional_and_extra_future_fields() {
     // Minimal PairingHealth (omitting `host`, `capabilities`, `posture_ceiling`) + future fields.
     let health: PairingHealth = serde_json::from_value(json!({
-        "protocol_version": 147,
+        "protocol_version": PROTOCOL_FLOOR,
         "supported_transports": ["h3", "future-carrier"],
         "future_extension": { "nested": true }
     }))
     .expect("minimal PairingHealth with unknown future fields deserializes");
-    assert_eq!(health.protocol_version, 147);
+    assert_eq!(health.protocol_version, PROTOCOL_FLOOR);
     assert!(health.host.is_none());
     assert!(health.grant.capabilities.is_none());
     assert!(health.grant.posture_ceiling.is_none());
@@ -130,16 +168,16 @@ fn pairing_payloads_tolerate_omitted_optional_and_extra_future_fields() {
     // Minimal EnrollmentResponse + future discovery_secret field.
     let enrolled: EnrollmentResponse = serde_json::from_value(json!({
         "hostname": "synthetic-server",
-        "protocol_version": 147,
+        "protocol_version": PROTOCOL_FLOOR,
         "discovery_secret": "synthetic-ignored-field"
     }))
     .expect("EnrollmentResponse tolerates omitted grant and unknown future fields");
     assert_eq!(enrolled.hostname, "synthetic-server");
-    assert_eq!(enrolled.protocol_version, 147);
+    assert_eq!(enrolled.protocol_version, PROTOCOL_FLOOR);
 
     // Minimal EnrollmentRequest (Prepare omits `hostname` and `offer`) + future field.
     let prepare: EnrollmentRequest = serde_json::from_value(json!({
-        "protocol_version": 147,
+        "protocol_version": PROTOCOL_FLOOR,
         "phase": "prepare",
         "future_nonce": 42
     }))
@@ -148,9 +186,10 @@ fn pairing_payloads_tolerate_omitted_optional_and_extra_future_fields() {
     assert!(prepare.offer.is_none());
 
     // Minimal CreateSessionRequest omits optional session_id, approval_posture, linked issues/PRs.
+    let workspace = synthetic_workspace_path();
     let create: CreateSessionRequest = serde_json::from_value(json!({
         "agent_selection": null,
-        "execution_directory": { "path": "/tmp/synthetic-workspace" },
+        "execution_directory": { "path": workspace },
         "prompt": {
             "id": "00000000-0000-4000-8000-000000000001",
             "text": "hello synthetic",
@@ -329,7 +368,7 @@ fn size_comparison_tracks_all_four_artifacts_separately_and_enforces_budgets() {
         profile: "dist".to_owned(),
         ios_target: Some("aarch64-apple-ios".to_owned()),
         ios_core_profile: Some("size".to_owned()),
-        environment_category: "macOS arm64".to_owned(),
+        environment_category: "macOS aarch64".to_owned(),
         recorded_date_utc: "2026-12-15".to_owned(),
         artifacts: ReleaseArtifactSizes {
             shaman_stripped_bytes: Some(40 * MIB),
@@ -353,6 +392,7 @@ fn size_comparison_tracks_all_four_artifacts_separately_and_enforces_budgets() {
     within.artifacts.ios_linked_executable_bytes = Some(14 * MIB);
     let ok_report = compare_size_baselines(&base, &within).expect("like-for-like comparison");
     assert!(ok_report.all_within_budget);
+    assert!(ok_report.missing_artifacts.is_empty());
     assert_eq!(ok_report.rows.len(), 4);
     let md = render_size_comparison_markdown(&ok_report);
     assert!(md.contains("shaman (stripped)"));
@@ -367,43 +407,67 @@ fn size_comparison_tracks_all_four_artifacts_separately_and_enforces_budgets() {
     assert!(!over_report.all_within_budget);
     assert_eq!(over_report.rows[3].within_budget, Some(false));
 
-    // Mismatched target is refused (like-for-like only).
-    let mut wrong_target = within;
+    // Missing an artifact present in the baseline fails all_within_budget.
+    let mut missing_ios = within.clone();
+    missing_ios.artifacts.ios_linked_executable_bytes = None;
+    let missing_report = compare_size_baselines(&base, &missing_ios).expect("comparison computes");
+    assert!(!missing_report.all_within_budget);
+    assert_eq!(
+        missing_report.missing_artifacts,
+        vec!["Shaman.app/Shaman (linked iOS executable)".to_owned()]
+    );
+    assert!(render_size_comparison_markdown(&missing_report).contains("MISSING IN CANDIDATE"));
+
+    // Mismatched target, profile, or environment category is refused (like-for-like only).
+    let mut wrong_target = within.clone();
     wrong_target.target = "x86_64-unknown-linux-gnu".to_owned();
     assert!(compare_size_baselines(&base, &wrong_target).is_err());
+
+    let mut wrong_profile = within.clone();
+    wrong_profile.profile = "release".to_owned();
+    assert!(compare_size_baselines(&base, &wrong_profile).is_err());
+
+    let mut wrong_env = within;
+    wrong_env.environment_category = "Linux x86_64".to_owned();
+    assert!(compare_size_baselines(&base, &wrong_env).is_err());
 }
 
 #[test]
-fn relay_load_comparison_checks_memory_and_throughput_budgets() {
+fn relay_load_comparison_checks_memory_throughput_missing_data_and_like_for_like() {
     let base = RelayLoadBaselineSnapshot {
         schema_version: BASELINE_SCHEMA_VERSION,
         phase: "pre-phase-1".to_owned(),
         revision: "33d0338ef66215d7b90d179646e6ec5d3c789571".to_owned(),
         toolchain: "1.99.1".to_owned(),
         relay_protocol: "unstable-2".to_owned(),
-        environment_category: "macOS arm64".to_owned(),
+        environment_category: "macOS aarch64".to_owned(),
         scope: "loopback-rehearsal".to_owned(),
         recorded_date_utc: "2026-12-15".to_owned(),
         configured_max_connections: 8192,
         configured_joins_per_account: 256,
-        active_joins: 32,
-        payload_bytes_total: 16 * MIB,
+        serving_machines: 4,
+        active_joins: 256,
+        iterations: 5,
+        payload_bytes_per_iteration: 128 * MIB,
+        payload_bytes_total: 640 * MIB,
         byte_throughput_mib_per_sec: 100.0,
+        byte_throughput_min_mib_per_sec: 96.0,
+        byte_throughput_max_mib_per_sec: 104.0,
         join_latency_p50_ms: 4.0,
         join_latency_p95_ms: 8.0,
         join_latency_p99_ms: 10.0,
         join_latency_worst_ms: 12.0,
         rss_before_bytes: Some(20 * MIB),
-        rss_active_bytes: Some(28 * MIB),
-        rss_delta_bytes: Some((8 * MIB) as i64),
+        rss_active_bytes: Some(84 * MIB),
+        rss_delta_bytes: Some((64 * MIB) as i64),
         rss_bytes_per_active_join: Some((256 * 1024) as f64),
-        process_peak_rss_bytes: Some(32 * MIB),
+        process_peak_rss_bytes: Some(96 * MIB),
         cpu_user_ms: 120.0,
         cpu_system_ms: 40.0,
-        open_fds_peak: Some(256),
-        relay_verifications_succeeded: 64,
+        open_fds_peak: Some(1200),
+        relay_verifications_succeeded: 516,
         relay_verifications_shed: 0,
-        endpoint_signatures: 64,
+        endpoint_signatures: 1032,
         join_failures: 0,
     };
 
@@ -412,6 +476,7 @@ fn relay_load_comparison_checks_memory_and_throughput_budgets() {
     good.rss_bytes_per_active_join = Some((300 * 1024) as f64); // +17.2% (within +20% target)
     let report = compare_relay_load_baselines(&base, &good).expect("load comparison succeeds");
     assert!(report.all_within_budget);
+    assert!(!report.memory_missing);
     assert!(render_relay_load_comparison_markdown(&report).contains("within budget"));
 
     let mut regressed = base.clone();
@@ -419,6 +484,32 @@ fn relay_load_comparison_checks_memory_and_throughput_budgets() {
     let bad = compare_relay_load_baselines(&base, &regressed).expect("load comparison computes");
     assert!(!bad.all_within_budget);
     assert!(!bad.throughput_within_budget);
+
+    // Missing memory data fails the budget check instead of silently passing.
+    let mut missing_mem = good.clone();
+    missing_mem.rss_bytes_per_active_join = None;
+    let missing_report =
+        compare_relay_load_baselines(&base, &missing_mem).expect("comparison computes");
+    assert!(!missing_report.all_within_budget);
+    assert!(missing_report.memory_missing);
+    assert!(render_relay_load_comparison_markdown(&missing_report).contains("MISSING MEMORY DATA"));
+
+    // Mismatched environment, relay protocol, active joins, or workload parameters are refused.
+    let mut wrong_env = good.clone();
+    wrong_env.environment_category = "Linux x86_64".to_owned();
+    assert!(compare_relay_load_baselines(&base, &wrong_env).is_err());
+
+    let mut wrong_proto = good.clone();
+    wrong_proto.relay_protocol = "unstable-3".to_owned();
+    assert!(compare_relay_load_baselines(&base, &wrong_proto).is_err());
+
+    let mut wrong_joins = good.clone();
+    wrong_joins.active_joins = 64;
+    assert!(compare_relay_load_baselines(&base, &wrong_joins).is_err());
+
+    let mut wrong_payload = good;
+    wrong_payload.payload_bytes_per_iteration = 32 * MIB;
+    assert!(compare_relay_load_baselines(&base, &wrong_payload).is_err());
 }
 
 #[test]
@@ -480,7 +571,6 @@ fn committed_validation_docs_baselines_template_and_fixtures_are_public_safe() {
     let fixture: serde_json::Value =
         serde_json::from_str(&fixture_raw).expect("parse synthetic-floor-147.json");
     assert_eq!(fixture["synthetic_fixture"], json!(true));
-    assert_eq!(fixture["protocol_floor"], json!(147));
 
     let _: PairingHealth = serde_json::from_value(
         fixture["omitted_and_future_fields"]["pairing_health_minimal_with_future"].clone(),

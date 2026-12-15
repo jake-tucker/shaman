@@ -6850,11 +6850,11 @@ mod tests {
         use crate::protocol::RemoteStatus;
         use http_body_util::{BodyExt, Full};
 
-        let floor_147 = PairingProtocol {
+        let old_floor = PairingProtocol {
             version: crate::protocol::PROTOCOL_FLOOR,
             floor: crate::protocol::PROTOCOL_FLOOR,
         };
-        let floor_148 = PairingProtocol {
+        let new_floor = PairingProtocol {
             version: crate::protocol::PROTOCOL_FLOOR + 1,
             floor: crate::protocol::PROTOCOL_FLOOR + 1,
         };
@@ -6881,15 +6881,18 @@ mod tests {
             let peer_material = IdentityMaterial::fresh();
             let peer_identity = Arc::new(GivenIdentity(peer_material.clone()));
 
-            // 1. Pair both sides at floor 147 with an explicit custom grant.
-            let serving_v147 = ServingController::for_tests_with_protocol(
+            // 1. Pair both sides at the current floor with an explicit custom grant.
+            let serving_before = ServingController::for_tests_with_protocol(
                 serving_data.path(),
                 IdentityKey::new(serving_data.path()),
                 base_url.clone(),
-                floor_147,
+                old_floor,
             );
-            serving_v147.adopt(serving_settings.clone()).await.unwrap();
-            let original_server_pin = serving_v147
+            serving_before
+                .adopt(serving_settings.clone())
+                .await
+                .unwrap();
+            let original_server_pin = serving_before
                 .identity()
                 .await
                 .unwrap()
@@ -6903,10 +6906,10 @@ mod tests {
                 ],
                 PostureCeiling::Contained,
             );
-            let invite = serving_v147
+            let invite = serving_before
                 .issue_invite(
                     IssueInviteRequest::offering(vec![Way::Direct(
-                        serving_v147.address().unwrap(),
+                        serving_before.address().unwrap(),
                     )])
                     .granting(custom_grant.clone()),
                 )
@@ -6914,14 +6917,14 @@ mod tests {
                 .unwrap_or_else(|failure| panic!("{}", failure.message))
                 .invite;
 
-            let redeemer_v147 = Redeemer::new(
+            let redeemer_before = Redeemer::new(
                 peer_data.path(),
-                floor_147,
+                old_floor,
                 peer_identity.clone(),
                 RedeemerTimings::default(),
             )
             .unwrap();
-            let remote = redeemer_v147
+            let remote = redeemer_before
                 .redeem_invite(RedeemInviteRequest {
                     invite,
                     name: Some("workstation".to_owned()),
@@ -6932,38 +6935,38 @@ mod tests {
                 .unwrap_or_else(|failure| panic!("{}", failure.message));
             assert_eq!(remote.status, RemoteStatus::Available);
             assert_eq!(remote.fingerprint, original_server_pin);
-            assert_eq!(serving_v147.list_peers().len(), 1);
-            let original_peer_pin = serving_v147.list_peers()[0].fingerprint.clone();
+            assert_eq!(serving_before.list_peers().len(), 1);
+            let original_peer_pin = serving_before.list_peers()[0].fingerprint.clone();
 
-            // 2. Upgrade ONE side to floor 148 on its SAME data directory.
+            // 2. Upgrade ONE side to the raised floor on its SAME data directory.
             let (serving_mid, redeemer_mid, expected_status, expected_code, expected_side) =
                 if upgrade_server_first {
-                    serving_v147.shutdown().await;
+                    serving_before.shutdown().await;
                     let upgraded = ServingController::for_tests_with_protocol(
                         serving_data.path(),
                         IdentityKey::new(serving_data.path()),
                         base_url.clone(),
-                        floor_148,
+                        new_floor,
                     );
                     upgraded.adopt(serving_settings.clone()).await.unwrap();
                     (
                         upgraded,
-                        redeemer_v147,
+                        redeemer_before,
                         RemoteStatus::Ahead,
                         SessionErrorCode::PairingPeerBehind,
                         "here",
                     )
                 } else {
-                    redeemer_v147.shutdown().await;
+                    redeemer_before.shutdown().await;
                     let upgraded = Redeemer::new(
                         peer_data.path(),
-                        floor_148,
+                        new_floor,
                         peer_identity.clone(),
                         RedeemerTimings::default(),
                     )
                     .unwrap();
                     (
-                        serving_v147,
+                        serving_before,
                         upgraded,
                         RemoteStatus::Behind,
                         SessionErrorCode::PairingServerBehind,
@@ -7031,13 +7034,13 @@ mod tests {
                 assert!(peers_mid[0].behind, "upgraded server must note peer behind");
             }
 
-            // 3. Upgrade the REMAINING side to floor 148 on its SAME data dir:
-            //    trust-preserving healing with zero second ceremony.
+            // 3. Upgrade the REMAINING side to the raised floor on its SAME data
+            //    dir: trust-preserving healing with zero second ceremony.
             let (serving_healed, redeemer_healed) = if upgrade_server_first {
                 redeemer_mid.shutdown().await;
                 let upgraded_peer = Redeemer::new(
                     peer_data.path(),
-                    floor_148,
+                    new_floor,
                     peer_identity.clone(),
                     RedeemerTimings::default(),
                 )
@@ -7049,7 +7052,7 @@ mod tests {
                     serving_data.path(),
                     IdentityKey::new(serving_data.path()),
                     base_url.clone(),
-                    floor_148,
+                    new_floor,
                 );
                 upgraded_server.adopt(serving_settings).await.unwrap();
                 (upgraded_server, redeemer_mid)
@@ -7070,7 +7073,7 @@ mod tests {
                 .await
                 .unwrap_or_else(|failure| panic!("{}", failure.message));
             assert_eq!(healed_health.status, RemoteStatus::Available);
-            assert_eq!(healed_health.protocol_version, Some(floor_148.version));
+            assert_eq!(healed_health.protocol_version, Some(new_floor.version));
 
             let peers_healed = serving_healed.list_peers();
             assert_eq!(peers_healed.len(), 1);

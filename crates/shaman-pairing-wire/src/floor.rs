@@ -6,10 +6,27 @@
 //! SHA-256 digest, and locked build command for the oldest Pairing protocol
 //! version this build still speaks with (`PROTOCOL_FLOOR`).
 //!
-//! When a coordinated cutover raises `PROTOCOL_FLOOR` (for example Layer 1 in
-//! #1177), [`rebind_floor`] shifts the outgoing `current_floor` into
-//! `preceding_floor` and installs the new floor build, retaining the preceding
-//! binary for bidirectional refusal and trust-preserving healing checks.
+//! ## Cutover workflow (such as Layer 1 in #1177)
+//!
+//! Because `AGENTS.md` raises `PROTOCOL_FLOOR` in the same pull request as the
+//! wire break — before the pull request has a final merged commit SHA on
+//! `main` — a cutover pull request runs:
+//!
+//! ```text
+//! cargo run -p shaman-pairing-wire -- rebind-floor \
+//!     --protocol-floor <NEW_FLOOR> --protocol-version <NEW_VERSION> \
+//!     --package-version <NEW_PKG_VERSION> --pending-cutover \
+//!     --toolchain <TOOLCHAIN> --cargo-lock-sha256 <LOCK_SHA256>
+//! ```
+//!
+//! That shifts the outgoing `current_floor` (a concrete 40-hex commit SHA) into
+//! `preceding_floor` and sets `current_floor.revision = "HEAD"` for the
+//! duration of the cutover PR so CI exercises bidirectional refusal and
+//! trust-preserving healing against the real preceding binary while validating
+//! the PR's new floor. Immediately once the cutover lands on `main`, a pin
+//! commit replaces `"HEAD"` with the exact merged 40-hex commit SHA via
+//! `rebind-floor --pin-revision <SHA>`. `"HEAD"` is only permitted when
+//! `preceding_floor` is present and is never permitted for `preceding_floor`.
 
 use std::{fmt, fs, path::Path};
 
@@ -20,6 +37,10 @@ pub const FLOOR_MANIFEST_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/pair
 
 /// Current schema version of `pairing-floor.json`.
 pub const FLOOR_MANIFEST_SCHEMA_VERSION: u32 = 1;
+
+/// Sentinel revision allowed ONLY for `current_floor` during an in-flight
+/// cutover pull request before its final merged commit SHA exists on `main`.
+pub const PENDING_CUTOVER_REVISION: &str = "HEAD";
 
 /// Reproducible build metadata for one pinned Pairing floor release.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -92,10 +113,22 @@ pub fn written_floor_manifest(manifest: &PairingFloorManifest) -> String {
     out
 }
 
-/// Validates a single pinned floor build entry.
+/// Validates a single pinned floor build entry, requiring a 40-character commit SHA.
 pub fn validate_pinned_build(
     slot: &str,
     build: &PinnedFloorBuild,
+) -> Result<(), FloorManifestError> {
+    validate_pinned_build_in_slot(slot, build, false)
+}
+
+/// Validates a single pinned floor build entry.
+///
+/// `allow_pending_cutover` may only be `true` for `current_floor` when a
+/// concrete `preceding_floor` is retained during an in-flight cutover PR.
+pub fn validate_pinned_build_in_slot(
+    slot: &str,
+    build: &PinnedFloorBuild,
+    allow_pending_cutover: bool,
 ) -> Result<(), FloorManifestError> {
     if build.protocol_floor == 0 {
         return Err(FloorManifestError::new(format!(
@@ -113,9 +146,15 @@ pub fn validate_pinned_build(
             "{slot}.package_version must not be empty"
         )));
     }
-    if !is_lowercase_hex(&build.revision, 40) {
+    let pending_ok = allow_pending_cutover && build.revision == PENDING_CUTOVER_REVISION;
+    if !pending_ok && !is_lowercase_hex(&build.revision, 40) {
         return Err(FloorManifestError::new(format!(
-            "{slot}.revision must be a full 40-character lowercase hex git commit SHA, got {:?}",
+            "{slot}.revision must be a full 40-character lowercase hex git commit SHA{}, got {:?}",
+            if allow_pending_cutover {
+                " (or \"HEAD\" during an in-flight cutover PR)"
+            } else {
+                ""
+            },
             build.revision
         )));
     }
@@ -171,7 +210,8 @@ pub fn validate_floor_manifest(
             manifest.schema_version
         )));
     }
-    validate_pinned_build("current_floor", &manifest.current_floor)?;
+    let allow_pending = manifest.preceding_floor.is_some();
+    validate_pinned_build_in_slot("current_floor", &manifest.current_floor, allow_pending)?;
     if manifest.current_floor.protocol_floor != current_protocol_floor {
         return Err(FloorManifestError::new(format!(
             "current_floor.protocol_floor ({}) does not match PROTOCOL_FLOOR ({current_protocol_floor}); \
@@ -206,12 +246,16 @@ pub fn validate_floor_manifest(
 /// Rebinds `manifest` to a higher floor at a deliberate cutover, preserving the
 /// outgoing `current_floor` as `preceding_floor` for bidirectional refusal and
 /// trust-preserving healing checks.
+///
+/// The outgoing `current_floor` must already have a concrete 40-hex commit SHA.
+/// `new_floor.revision` may be either a concrete 40-hex commit SHA or
+/// [`PENDING_CUTOVER_REVISION`] (`"HEAD"`) while the cutover PR is in flight.
 pub fn rebind_floor(
     manifest: &PairingFloorManifest,
     new_floor: PinnedFloorBuild,
 ) -> Result<PairingFloorManifest, FloorManifestError> {
     validate_pinned_build("current_floor", &manifest.current_floor)?;
-    validate_pinned_build("new_floor", &new_floor)?;
+    validate_pinned_build_in_slot("new_floor", &new_floor, true)?;
     if new_floor.protocol_floor <= manifest.current_floor.protocol_floor {
         return Err(FloorManifestError::new(format!(
             "new_floor.protocol_floor ({}) must be strictly greater than existing current_floor.protocol_floor ({})",
@@ -241,6 +285,34 @@ pub fn rebind_floor(
         rebound.current_floor.protocol_version,
     )?;
     Ok(rebound)
+}
+
+/// Replaces a pending-cutover `"HEAD"` revision in `manifest.current_floor`
+/// with the exact merged 40-hex commit SHA (and updated `Cargo.lock` SHA-256
+/// if supplied).
+pub fn pin_cutover_revision(
+    manifest: &PairingFloorManifest,
+    revision: String,
+    cargo_lock_sha256: Option<String>,
+) -> Result<PairingFloorManifest, FloorManifestError> {
+    if manifest.current_floor.revision != PENDING_CUTOVER_REVISION {
+        return Err(FloorManifestError::new(format!(
+            "current_floor.revision is already pinned to {:?}, not {PENDING_CUTOVER_REVISION:?}",
+            manifest.current_floor.revision
+        )));
+    }
+    let mut updated = manifest.clone();
+    updated.current_floor.revision = revision;
+    if let Some(lock_sha) = cargo_lock_sha256 {
+        updated.current_floor.cargo_lock_sha256 = lock_sha;
+    }
+    validate_pinned_build("current_floor", &updated.current_floor)?;
+    validate_floor_manifest(
+        &updated,
+        updated.current_floor.protocol_floor,
+        updated.current_floor.protocol_version,
+    )?;
+    Ok(updated)
 }
 
 fn is_lowercase_hex(value: &str, expected_len: usize) -> bool {

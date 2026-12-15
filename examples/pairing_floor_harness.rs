@@ -29,10 +29,10 @@
 //! personal paths in `--json` summaries).
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env, fs,
     io::{BufRead, BufReader},
-    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    net::{Ipv4Addr, TcpListener},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -49,14 +49,7 @@ use shaman::wsl_helpers::BuildInfo;
 use shaman_pairing::invite_v2::{encode_invite_v2_binary, parse_invite_v2};
 use shaman_pairing_wire::{
     FLOOR_MANIFEST_FILE, PairingFloorManifest, PinnedFloorBuild, load_floor_manifest,
-    validate_pinned_build,
-};
-use shaman_protocol::{
-    AdmitPromptRequest, AgentSelection, Decision, ExecutionDirectory, InitialPrompt, InviteText,
-    IssueInviteRequest, IssuedInvite, ModelCatalog, ModelId, Peer, PeerCapability,
-    PreviewInviteRequest, PromptDelivery, PromptId, ProviderId, RedeemInviteRequest, Remote,
-    RemoteHealth, RemoteStatus, SessionListing, SessionSnapshot, SessionUpdate, TurnStatus, Way,
-    session_projection::apply_update,
+    validate_pinned_build_in_slot,
 };
 use tempfile::TempDir;
 use uuid::Uuid;
@@ -155,15 +148,6 @@ impl From<&BuildInfo> for PublicBinarySummary {
 struct DirectionResult {
     direction: String,
     elapsed_ms: u64,
-    enrolment_ok: bool,
-    unknown_way_skipped_ok: bool,
-    unknown_only_refusal_ok: bool,
-    health_ok: bool,
-    live_updates_ok: bool,
-    listing_ok: bool,
-    live_session_sse_ok: bool,
-    intervention_approval_ok: bool,
-    follow_up_prompt_ok: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -172,8 +156,7 @@ struct RefusalAndHealResult {
     elapsed_ms: u64,
     refusal_status: String,
     peer_marked_behind_on_server: Option<bool>,
-    identity_preserved_across_upgrade: bool,
-    healed_without_second_ceremony: bool,
+    grant_preserved_across_upgrade: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -184,7 +167,6 @@ struct HarnessReport {
     preceding_binary: Option<PublicBinarySummary>,
     compatible_directions: Vec<DirectionResult>,
     refusal_and_heal_directions: Vec<RefusalAndHealResult>,
-    passed: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -195,16 +177,16 @@ struct RuntimeDescriptor {
 
 /// An isolated disposable Shaman Server channel managed strictly via its own
 /// matching local executable (`server start` / `server stop` / `server status`
-/// / `serve peers`). Stops cleanly on drop even when a check fails.
+/// / `serve invite` / `serve peers`). Stops cleanly on drop even when a check
+/// fails.
 struct DisposableNode {
     bin: PathBuf,
     channel: String,
-    root: TempDir,
+    _root: TempDir,
     state_dir: PathBuf,
     data_dir: PathBuf,
     config_dir: PathBuf,
     workspace_dir: PathBuf,
-    serving_port: Option<u16>,
     running: bool,
 }
 
@@ -225,12 +207,11 @@ impl DisposableNode {
         let node = Self {
             bin: bin.to_path_buf(),
             channel,
-            root,
+            _root: root,
             state_dir,
             data_dir,
             config_dir,
             workspace_dir,
-            serving_port,
             running: false,
         };
         node.write_config(serving_port, with_acp)?;
@@ -388,13 +369,6 @@ impl DisposableNode {
             )
         })
     }
-
-    fn serving_way(&self) -> Result<Way> {
-        let port = self
-            .serving_port
-            .ok_or_else(|| anyhow!("node has no serving port configured"))?;
-        Ok(Way::Direct(pick_reachable_local_addr(port)?))
-    }
 }
 
 impl Drop for DisposableNode {
@@ -408,7 +382,6 @@ impl Drop for DisposableNode {
                 .status();
             self.running = false;
         }
-        let _ = &self.root;
     }
 }
 
@@ -581,9 +554,6 @@ async fn main() -> Result<()> {
             } else {
                 print_human_report(&report);
             }
-            if !report.passed {
-                bail!("pairing floor harness failed");
-            }
             Ok(())
         }
     }
@@ -625,19 +595,10 @@ async fn run_harness(
     let old_info = read_build_info(old_bin)?;
     let current_info = read_build_info(current_bin)?;
 
-    // Never fake a floor: confirm the real binaries match the pinned floor and
-    // current build's protocol ranges.
-    if old_info.protocol_version < manifest.current_floor.protocol_floor
-        || old_info.protocol_floor > manifest.current_floor.protocol_floor
-    {
-        bail!(
-            "old binary protocol ({}/floor {}) does not match pinned floor {} in {}",
-            old_info.protocol_version,
-            old_info.protocol_floor,
-            manifest.current_floor.protocol_floor,
-            manifest_path.display()
-        );
-    }
+    // Never fake a floor: confirm the real binaries match the pinned manifest
+    // (package version, protocol version, and protocol floor) and are mutually
+    // compatible.
+    verify_binary_matches_manifest("old", &old_info, &manifest.current_floor, manifest_path)?;
     if old_info.protocol_version < current_info.protocol_floor
         || current_info.protocol_version < old_info.protocol_floor
     {
@@ -655,7 +616,6 @@ async fn run_harness(
         exercise_compatible_direction(
             "old-peer -> current-server",
             old_bin,
-            &old_info,
             current_bin,
             &current_info,
             timeout,
@@ -667,7 +627,6 @@ async fn run_harness(
         exercise_compatible_direction(
             "current-peer -> old-server",
             current_bin,
-            &current_info,
             old_bin,
             &old_info,
             timeout,
@@ -680,6 +639,9 @@ async fn run_harness(
     let mut refusal_and_heal_directions = Vec::new();
     if let Some(prec_path) = preceding_bin {
         let prec_info = read_build_info(prec_path)?;
+        if let Some(pinned_prec) = &manifest.preceding_floor {
+            verify_binary_matches_manifest("preceding", &prec_info, pinned_prec, manifest_path)?;
+        }
         if prec_info.protocol_version >= current_info.protocol_floor {
             bail!(
                 "preceding binary protocol {} is not strictly below current floor {}; cannot test refusal",
@@ -719,14 +681,36 @@ async fn run_harness(
         preceding_binary: preceding_summary,
         compatible_directions,
         refusal_and_heal_directions,
-        passed: true,
     })
+}
+
+fn verify_binary_matches_manifest(
+    role: &str,
+    info: &BuildInfo,
+    pinned: &PinnedFloorBuild,
+    manifest_path: &Path,
+) -> Result<()> {
+    if info.version != pinned.package_version
+        || info.protocol_version != pinned.protocol_version
+        || info.protocol_floor != pinned.protocol_floor
+    {
+        bail!(
+            "{role} binary (v{}, protocol {}/floor {}) does not match pinned manifest entry (v{}, protocol {}/floor {}) in {}",
+            info.version,
+            info.protocol_version,
+            info.protocol_floor,
+            pinned.package_version,
+            pinned.protocol_version,
+            pinned.protocol_floor,
+            manifest_path.display()
+        );
+    }
+    Ok(())
 }
 
 async fn exercise_compatible_direction(
     label: &str,
     peer_bin: &Path,
-    _peer_info: &BuildInfo,
     server_bin: &Path,
     server_info: &BuildInfo,
     timeout: Duration,
@@ -742,28 +726,29 @@ async fn exercise_compatible_direction(
     server_api.mark_onboarded().await?;
     peer_api.mark_onboarded().await?;
 
-    // 1. Issue a real `shaman-v2-` Invite from the serving server.
-    let direct_way = server_node.serving_way()?;
-    let issued: IssuedInvite = server_api
-        .post_json(
-            "/v1/pairing/invites",
-            &IssueInviteRequest::offering(vec![direct_way]),
-        )
-        .await
-        .context("issue real v2 invite")?;
+    // 1. Issue a real `shaman-v2-` Invite through the serving server's own
+    //    matching local CLI (`shaman serve invite --no-relays --json`).
+    let issued_json = server_node
+        .cli_json(&["serve", "invite", "--no-relays", "--json"])
+        .context("issue real v2 invite via server CLI")?;
+    let issued_invite = issued_json
+        .get("invite")
+        .and_then(Value::as_str)
+        .filter(|s| s.starts_with("shaman-v2-"))
+        .ok_or_else(|| {
+            anyhow!("server CLI `serve invite --json` did not emit a shaman-v2- invite")
+        })?;
 
     // 2. Verify unknown way-record tolerance on the real peer binary:
     //    - Appending an unknown future way record (type 99) previews cleanly and
     //      still enrols over the known direct way.
     //    - An invite containing ONLY unknown way records is refused with
     //      update guidance naming the side to update and never "version"/"floor".
-    let invite_with_unknown_way = append_unknown_way_record(&issued.invite.0)?;
+    let invite_with_unknown_way = append_unknown_way_record(issued_invite)?;
     let (preview_status, _preview_val) = peer_api
         .post_json_raw(
             "/v1/pairing/invites/preview",
-            &PreviewInviteRequest {
-                invite: InviteText(invite_with_unknown_way.clone()),
-            },
+            &json!({ "invite": invite_with_unknown_way }),
         )
         .await
         .context("preview invite with appended unknown way record")?;
@@ -775,77 +760,72 @@ async fn exercise_compatible_direction(
     let (refuse_status, refuse_val) = peer_api
         .post_json_raw(
             "/v1/pairing/invites/preview",
-            &PreviewInviteRequest {
-                invite: InviteText(unknown_only_invite),
-            },
+            &json!({ "invite": unknown_only_invite }),
         )
         .await
         .context("preview unknown-only invite")?;
     if refuse_status.is_success() {
         bail!("peer unexpectedly accepted an invite containing only unknown way types");
     }
-    let refuse_msg = refuse_val
-        .get("message")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    assert_update_guidance_without_jargon(refuse_msg, "unknown-only invite preview")?;
+    let refuse_msg = extract_error_message(&refuse_val, "unknown-only invite preview")?;
+    assert_update_guidance_without_jargon(refuse_msg, None, "unknown-only invite preview")?;
 
     // 3. Enrolment: redeem the real invite (carrying the appended unknown way
     //    record) on the peer -> full PQ mTLS 1.3 Prepare + Commit.
     let remote_name = "floor-target";
-    let redeemed: Remote = peer_api
+    let redeemed: Value = peer_api
         .post_json(
             "/v1/pairing/remotes",
-            &RedeemInviteRequest {
-                invite: InviteText(invite_with_unknown_way),
-                name: Some(remote_name.to_owned()),
-                ways: Vec::new(),
-                pair_back: false,
-            },
+            &json!({
+                "invite": invite_with_unknown_way,
+                "name": remote_name,
+                "ways": [],
+                "pair_back": false,
+            }),
         )
         .await
         .context("redeem invite across real binaries")?;
-    if redeemed.status != RemoteStatus::Available {
-        bail!(
-            "expected redeemed remote status Available, got {:?}",
-            redeemed.status
-        );
+    let redeemed_status = redeemed
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("<missing>");
+    if redeemed_status != "available" {
+        bail!("expected redeemed remote status `available`, got `{redeemed_status}`");
     }
 
     // Confirm server's matching local CLI (`serve peers --json`) sees the peer.
-    let peers_json = server_node.cli_json(&["serve", "peers", "--json"])?;
-    let peers_arr = peers_json
-        .get("peers")
-        .and_then(Value::as_array)
-        .or_else(|| peers_json.as_array())
-        .ok_or_else(|| anyhow!("expected `peers` JSON array from `serve peers --json`"))?;
-    if peers_arr.len() != 1 {
+    let peers_list = read_cli_peers(&server_node)?;
+    if peers_list.len() != 1 {
         bail!(
             "expected 1 enrolled peer on server, got {}",
-            peers_arr.len()
+            peers_list.len()
         );
     }
-    let peer_fingerprint = peers_arr[0]
-        .get("fingerprint")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("peer entry missing fingerprint"))?
-        .to_owned();
+    let peer_fingerprint = peers_list[0].fingerprint.clone();
 
     // 4. Health probe across the pairing.
-    let health: RemoteHealth = peer_api
+    let health: Value = peer_api
         .post_json(
             &format!("/v1/pairing/remotes/{remote_name}/health"),
             &json!({}),
         )
         .await
         .context("probe remote health")?;
-    if health.status != RemoteStatus::Available {
-        bail!("expected healthy Available remote, got {:?}", health.status);
+    let health_status = health
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("<missing>");
+    if health_status != "available" {
+        bail!("expected healthy `available` remote, got `{health_status}`");
     }
-    if health.protocol_version != Some(server_info.protocol_version) {
+    let health_protocol = health
+        .get("protocol_version")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    if health_protocol != Some(server_info.protocol_version) {
         bail!(
             "health protocol_version {:?} did not match server binary {}",
-            health.protocol_version,
+            health_protocol,
             server_info.protocol_version
         );
     }
@@ -880,15 +860,9 @@ async fn exercise_compatible_direction(
         "full",
         "--json",
     ])?;
-    wait_for_remote_capability(
-        &peer_api,
-        remote_name,
-        PeerCapability::AgentsRemote,
-        true,
-        timeout,
-    )
-    .await
-    .context("wait for live pairing update adding agents:remote")?;
+    wait_for_remote_capability(&peer_api, remote_name, "agents:remote", true, timeout)
+        .await
+        .context("wait for live pairing update adding agents:remote")?;
 
     let _ = server_node.cli_json(&[
         "serve",
@@ -899,78 +873,90 @@ async fn exercise_compatible_direction(
         "operate",
         "--json",
     ])?;
-    wait_for_remote_capability(
-        &peer_api,
-        remote_name,
-        PeerCapability::AgentsRemote,
-        false,
-        timeout,
-    )
-    .await
-    .context("wait for live pairing update returning to operate preset")?;
+    wait_for_remote_capability(&peer_api, remote_name, "agents:remote", false, timeout)
+        .await
+        .context("wait for live pairing update returning to operate preset")?;
     drop(catalog_sse);
 
     // 6. Listing: sessions and models (refreshing to load synthetic-acp).
-    let _initial_listing: SessionListing = peer_api
+    let _initial_listing: Value = peer_api
         .get_json(&format!("/v1/remotes/{remote_name}/v1/sessions"))
         .await
         .context("list remote sessions")?;
 
-    let catalog: ModelCatalog = peer_api
+    let catalog: Value = peer_api
         .post_json(
             &format!("/v1/remotes/{remote_name}/v1/models/refresh"),
             &json!({}),
         )
         .await
         .context("refresh remote model catalog")?;
-    if !catalog
-        .providers
-        .iter()
-        .any(|p| p.provider.as_str() == SYNTHETIC_ACP_ID)
-    {
+    let has_synthetic = catalog
+        .get("providers")
+        .and_then(Value::as_array)
+        .is_some_and(|providers| {
+            providers
+                .iter()
+                .any(|p| p.get("provider").and_then(Value::as_str) == Some(SYNTHETIC_ACP_ID))
+        });
+    if !has_synthetic {
         bail!("synthetic-acp provider missing from remote model catalog");
     }
 
-    // 7. Live session + Approval intervention + Follow-up prompt over pairing:
+    // 7. Live session + approval intervention + follow-up prompt over pairing:
     //    Omit optional CreateSessionRequest fields (`session_id`,
     //    `approval_posture`, `linked_issues`, `linked_pull_requests`) to verify
     //    omitted-field tolerance end-to-end.
     let create_body = json!({
-        "agent_selection": AgentSelection {
-            provider: ProviderId::new(SYNTHETIC_ACP_ID),
-            model: ModelId::new("default"),
-            options: Vec::new(),
+        "agent_selection": {
+            "provider": SYNTHETIC_ACP_ID,
+            "model": "default",
+            "options": [],
         },
-        "execution_directory": ExecutionDirectory {
-            path: server_node.workspace_dir.clone(),
+        "execution_directory": {
+            "path": server_node.workspace_dir,
         },
-        "prompt": InitialPrompt {
-            id: PromptId::new(),
-            text: "require-approval: run synthetic check".to_owned(),
-            skill_invocations: Vec::new(),
-            attachments: Vec::new(),
-        }
+        "prompt": {
+            "id": Uuid::new_v4().to_string(),
+            "text": "require-approval: run synthetic check",
+            "skill_invocations": [],
+            "attachments": [],
+        },
     });
-    let created: SessionSnapshot = peer_api
+    let created: Value = peer_api
         .post_json(
             &format!("/v1/remotes/{remote_name}/v1/sessions"),
             &create_body,
         )
         .await
         .context("create remote session on synthetic-acp")?;
-    let session_id = created.session.id;
+    let session_id = created
+        .get("session")
+        .and_then(|s| s.get("id"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("created session snapshot missing `session.id`"))?
+        .to_owned();
 
     // Confirm listing now contains the created session.
-    let after_listing: SessionListing = peer_api
+    let after_listing: Value = peer_api
         .get_json(&format!("/v1/remotes/{remote_name}/v1/sessions"))
         .await
         .context("list remote sessions after creation")?;
-    if !after_listing.0.iter().any(|s| s.id() == session_id) {
+    let listed = after_listing.as_array().is_some_and(|items| {
+        items.iter().any(|item| {
+            item.get("summary")
+                .and_then(|s| s.get("id"))
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+                == Some(session_id.as_str())
+        })
+    });
+    if !listed {
         bail!("newly created remote session {session_id} not found in remote listing");
     }
 
-    // Open live SSE stream across the pairing and drive Approval intervention +
-    // Turn 1 settlement + follow-up Prompt + Turn 2 settlement.
+    // Open live SSE stream across the pairing and drive approval intervention +
+    // Turn 1 settlement + follow-up prompt + Turn 2 settlement.
     let events_url = peer_api.url(&format!(
         "/v1/remotes/{remote_name}/v1/sessions/{session_id}/events"
     ));
@@ -989,91 +975,75 @@ async fn exercise_compatible_direction(
     }
 
     let mut sse = SseReader::new(sse_resp);
-    let mut snapshot: Option<SessionSnapshot> = None;
+    let mut live_state = LiveSessionState::default();
     let deadline = tokio::time::Instant::now() + timeout;
 
-    // Wait for pending Approval intervention on the live stream.
+    // Wait for pending approval intervention on the live stream.
     let approval_id = loop {
-        if let Some(snap) = snapshot.as_ref()
-            && let Some(&approval_id) = snap.pending_approvals.first()
-        {
-            break approval_id;
+        if let Some(id) = live_state.first_pending_approval() {
+            break id;
         }
         let event = tokio::time::timeout_at(deadline, sse.next_event())
             .await
-            .context("timed out waiting for pending Approval on live SSE stream")??
-            .ok_or_else(|| anyhow!("SSE stream closed before Approval arrived"))?;
-        apply_sse_event(&mut snapshot, event)?;
+            .context("timed out waiting for pending approval on live SSE stream")??
+            .ok_or_else(|| anyhow!("SSE stream closed before approval arrived"))?;
+        live_state.apply_sse_event(event)?;
     };
 
-    // Resolve the Approval intervention across the pairing.
+    // Resolve the approval intervention across the pairing.
     peer_api
         .post_empty_expect_ok(
             &format!(
                 "/v1/remotes/{remote_name}/v1/sessions/{session_id}/approvals/{approval_id}/decision"
             ),
-            Some(&serde_json::to_value(Decision::Accept)?),
+            Some(&json!("accept")),
         )
         .await
-        .context("submit Approval decision across pairing")?;
+        .context("submit approval decision across pairing")?;
 
     // Wait for Turn 1 to complete with expected synthetic assistant message.
     loop {
-        if let Some(snap) = snapshot.as_ref()
-            && snap.pending_approvals.is_empty()
-            && snap.turns.iter().any(|t| t.status == TurnStatus::Completed)
-            && snap
-                .messages
-                .iter()
-                .any(|m| m.content.contains("Approved and completed."))
+        if live_state.has_no_pending_approvals()
+            && live_state.completed_turns() >= 1
+            && live_state.any_message_contains("Approved and completed.")
         {
             break;
         }
         let event = tokio::time::timeout_at(deadline, sse.next_event())
             .await
-            .context("timed out waiting for Turn 1 settlement after Approval")??
+            .context("timed out waiting for Turn 1 settlement after approval")??
             .ok_or_else(|| anyhow!("SSE stream closed before Turn 1 settled"))?;
-        apply_sse_event(&mut snapshot, event)?;
+        live_state.apply_sse_event(event)?;
     }
 
-    // Send a follow-up Prompt across the pairing and wait for Turn 2 settlement.
+    // Send a follow-up prompt across the pairing and wait for Turn 2 settlement.
     let follow_up_text = "follow-up synthetic prompt";
     let _: Value = peer_api
         .post_json(
             &format!("/v1/remotes/{remote_name}/v1/sessions/{session_id}/prompts"),
-            &AdmitPromptRequest {
-                prompt: InitialPrompt {
-                    id: PromptId::new(),
-                    text: follow_up_text.to_owned(),
-                    skill_invocations: Vec::new(),
-                    attachments: Vec::new(),
+            &json!({
+                "prompt": {
+                    "id": Uuid::new_v4().to_string(),
+                    "text": follow_up_text,
+                    "skill_invocations": [],
+                    "attachments": [],
                 },
-                delivery: PromptDelivery::Queue,
-            },
+                "delivery": "queue",
+            }),
         )
         .await
         .context("admit follow-up prompt across pairing")?;
 
+    let expected_reply = format!("Synthetic reply: {follow_up_text}");
     loop {
-        if let Some(snap) = snapshot.as_ref()
-            && snap
-                .turns
-                .iter()
-                .filter(|t| t.status == TurnStatus::Completed)
-                .count()
-                >= 2
-            && snap.messages.iter().any(|m| {
-                m.content
-                    .contains(&format!("Synthetic reply: {follow_up_text}"))
-            })
-        {
+        if live_state.completed_turns() >= 2 && live_state.any_message_contains(&expected_reply) {
             break;
         }
         let event = tokio::time::timeout_at(deadline, sse.next_event())
             .await
             .context("timed out waiting for follow-up Turn 2 settlement")??
             .ok_or_else(|| anyhow!("SSE stream closed before Turn 2 settled"))?;
-        apply_sse_event(&mut snapshot, event)?;
+        live_state.apply_sse_event(event)?;
     }
 
     // Cleanly stop both servers through their own matching local binaries.
@@ -1084,15 +1054,6 @@ async fn exercise_compatible_direction(
     Ok(DirectionResult {
         direction: label.to_owned(),
         elapsed_ms: started.elapsed().as_millis() as u64,
-        enrolment_ok: true,
-        unknown_way_skipped_ok: true,
-        unknown_only_refusal_ok: true,
-        health_ok: true,
-        live_updates_ok: true,
-        listing_ok: true,
-        live_session_sse_ok: true,
-        intervention_approval_ok: true,
-        follow_up_prompt_ok: true,
     })
 }
 
@@ -1100,6 +1061,55 @@ async fn exercise_compatible_direction(
 enum UpgradeFirst {
     Server,
     Peer,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CliPeerRecord {
+    fingerprint: String,
+    behind: bool,
+    capabilities: BTreeSet<String>,
+    posture_ceiling: String,
+}
+
+fn read_cli_peers(server_node: &DisposableNode) -> Result<Vec<CliPeerRecord>> {
+    let peers_json = server_node.cli_json(&["serve", "peers", "--json"])?;
+    let peers_arr = peers_json
+        .get("peers")
+        .and_then(Value::as_array)
+        .or_else(|| peers_json.as_array())
+        .ok_or_else(|| anyhow!("expected `peers` JSON array from `serve peers --json`"))?;
+    let mut records = Vec::with_capacity(peers_arr.len());
+    for entry in peers_arr {
+        let fingerprint = entry
+            .get("fingerprint")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("peer entry missing `fingerprint`"))?
+            .to_owned();
+        let behind = entry
+            .get("behind")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let capabilities = entry
+            .get("capabilities")
+            .and_then(Value::as_array)
+            .ok_or_else(|| anyhow!("peer entry missing `capabilities`"))?
+            .iter()
+            .filter_map(Value::as_str)
+            .map(ToOwned::to_owned)
+            .collect();
+        let posture_ceiling = entry
+            .get("posture_ceiling")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("peer entry missing `posture_ceiling`"))?
+            .to_owned();
+        records.push(CliPeerRecord {
+            fingerprint,
+            behind,
+            capabilities,
+            posture_ceiling,
+        });
+    }
+    Ok(records)
 }
 
 async fn exercise_refusal_and_heal(
@@ -1112,7 +1122,8 @@ async fn exercise_refusal_and_heal(
     let started = Instant::now();
     let serving_port = pick_free_tcp_port()?;
 
-    // 1. Pair two preceding-floor binaries on fresh disposable channels.
+    // 1. Pair two preceding-floor binaries on fresh disposable channels with an
+    //    explicit non-default grant via the server's own matching CLI.
     let mut server_node =
         DisposableNode::new("prec-srv", preceding_bin, Some(serving_port), false)?;
     let mut peer_node = DisposableNode::new("prec-peer", preceding_bin, None, false)?;
@@ -1122,61 +1133,87 @@ async fn exercise_refusal_and_heal(
     server_api.mark_onboarded().await?;
     peer_api.mark_onboarded().await?;
 
-    let direct_way = server_node.serving_way()?;
-    let issued: IssuedInvite = server_api
-        .post_json(
-            "/v1/pairing/invites",
-            &IssueInviteRequest::offering(vec![direct_way]),
-        )
-        .await?;
+    let issued_json = server_node
+        .cli_json(&[
+            "serve",
+            "invite",
+            "--no-relays",
+            "--preset",
+            "operate",
+            "--posture-ceiling",
+            "contained",
+            "--json",
+        ])
+        .context("issue custom-grant invite via preceding server CLI")?;
+    let issued_invite = issued_json
+        .get("invite")
+        .and_then(Value::as_str)
+        .filter(|s| s.starts_with("shaman-v2-"))
+        .ok_or_else(|| {
+            anyhow!("preceding `serve invite --json` did not emit a shaman-v2- invite")
+        })?;
+
     let remote_name = "cutover-target";
-    let initial_remote: Remote = peer_api
+    let initial_remote: Value = peer_api
         .post_json(
             "/v1/pairing/remotes",
-            &RedeemInviteRequest {
-                invite: issued.invite,
-                name: Some(remote_name.to_owned()),
-                ways: Vec::new(),
-                pair_back: false,
-            },
+            &json!({
+                "invite": issued_invite,
+                "name": remote_name,
+                "ways": [],
+                "pair_back": false,
+            }),
         )
         .await?;
-    let original_server_pin = initial_remote.fingerprint.clone();
-    let initial_peers: Vec<Peer> = server_api.get_json("/v1/pairing/peers").await?;
-    let original_peer_pin = initial_peers
+    let original_server_pin = initial_remote
+        .get("fingerprint")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("redeemed remote missing `fingerprint`"))?
+        .to_owned();
+
+    let initial_peers = read_cli_peers(&server_node)?;
+    let original_peer = initial_peers
         .first()
         .ok_or_else(|| anyhow!("missing enrolled peer before cutover"))?
-        .fingerprint
         .clone();
+    if original_peer.posture_ceiling != "contained" {
+        bail!(
+            "expected initial peer posture_ceiling `contained`, got `{}`",
+            original_peer.posture_ceiling
+        );
+    }
 
     // 2. Upgrade ONE side in place on its same disposable channel.
-    let (server_api, peer_api, expected_status) = match upgrade_first {
+    let (server_api, peer_api, expected_status, expected_side) = match upgrade_first {
         UpgradeFirst::Server => {
             let new_srv = LoopbackApi::new(server_node.upgrade_in_place(current_bin, timeout)?)?;
-            (new_srv, peer_api, RemoteStatus::Ahead)
+            (new_srv, peer_api, "ahead", "here")
         }
         UpgradeFirst::Peer => {
             let new_peer = LoopbackApi::new(peer_node.upgrade_in_place(current_bin, timeout)?)?;
-            (server_api, new_peer, RemoteStatus::Behind)
+            (server_api, new_peer, "behind", "there")
         }
     };
 
     // Verify refusal status and trust preservation on both sides.
-    let refused_health: RemoteHealth = peer_api
+    let refused_health: Value = peer_api
         .post_json(
             &format!("/v1/pairing/remotes/{remote_name}/health"),
             &json!({}),
         )
         .await?;
-    if refused_health.status != expected_status {
+    let actual_refusal_status = refused_health
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("<missing>");
+    if actual_refusal_status != expected_status {
         bail!(
-            "expected refusal status {expected_status:?} after one-sided cutover, got {:?}",
-            refused_health.status
+            "expected refusal status `{expected_status}` after one-sided cutover, got `{actual_refusal_status}`"
         );
     }
 
-    // Confirm a proxied API call also refuses with update guidance free of
-    // "version"/"floor" jargon.
+    // Confirm a proxied API call also refuses with a non-empty message naming
+    // the exact side to update and free of "version"/"floor" jargon.
     let (proxy_status, proxy_val) = peer_api
         .post_json_raw(
             &format!("/v1/remotes/{remote_name}/v1/models/refresh"),
@@ -1186,23 +1223,42 @@ async fn exercise_refusal_and_heal(
     if proxy_status.is_success() {
         bail!("expected proxied call across incompatible floor to be refused");
     }
-    if let Some(msg) = proxy_val.get("message").and_then(Value::as_str) {
-        assert_update_guidance_without_jargon(msg, "incompatible floor refusal")?;
-    }
+    let refusal_msg = extract_error_message(&proxy_val, "incompatible floor refusal")?;
+    assert_update_guidance_without_jargon(
+        refusal_msg,
+        Some(expected_side),
+        "incompatible floor refusal",
+    )?;
 
-    // Confirm pairing records and pins survived refusal on both sides.
-    let remotes_after_refusal: Vec<Remote> = peer_api.get_json("/v1/pairing/remotes").await?;
-    let peers_after_refusal: Vec<Peer> = server_api.get_json("/v1/pairing/peers").await?;
-    if !remotes_after_refusal
-        .iter()
-        .any(|r| r.name == remote_name && r.fingerprint == original_server_pin)
-    {
+    // Confirm pairing records, pins, AND grants survived refusal on both sides.
+    let remotes_after_refusal: Value = peer_api.get_json("/v1/pairing/remotes").await?;
+    let peer_kept_server_pin = remotes_after_refusal.as_array().is_some_and(|remotes| {
+        remotes.iter().any(|r| {
+            r.get("name").and_then(Value::as_str) == Some(remote_name)
+                && r.get("fingerprint").and_then(Value::as_str)
+                    == Some(original_server_pin.as_str())
+        })
+    });
+    if !peer_kept_server_pin {
         bail!("peer lost remote pairing or server pin during floor refusal");
     }
+
+    let peers_after_refusal = read_cli_peers(&server_node)?;
     let peer_record = peers_after_refusal
         .iter()
-        .find(|p| p.fingerprint == original_peer_pin)
+        .find(|p| p.fingerprint == original_peer.fingerprint)
         .ok_or_else(|| anyhow!("server lost peer pairing during floor refusal"))?;
+    if peer_record.capabilities != original_peer.capabilities
+        || peer_record.posture_ceiling != original_peer.posture_ceiling
+    {
+        bail!(
+            "server mutated peer grant during floor refusal: expected ({:?}, {}), got ({:?}, {})",
+            original_peer.capabilities,
+            original_peer.posture_ceiling,
+            peer_record.capabilities,
+            peer_record.posture_ceiling
+        );
+    }
     let peer_marked_behind =
         matches!(upgrade_first, UpgradeFirst::Server).then_some(peer_record.behind);
     if peer_marked_behind == Some(false) {
@@ -1210,7 +1266,7 @@ async fn exercise_refusal_and_heal(
     }
 
     // 3. Upgrade the OTHER side in place (trust-preserving healing, NO second ceremony).
-    let (server_api, peer_api) = match upgrade_first {
+    let (_server_api, peer_api) = match upgrade_first {
         UpgradeFirst::Server => {
             let new_peer = LoopbackApi::new(peer_node.upgrade_in_place(current_bin, timeout)?)?;
             (server_api, new_peer)
@@ -1221,33 +1277,44 @@ async fn exercise_refusal_and_heal(
         }
     };
 
-    let healed_health: RemoteHealth = peer_api
+    let healed_health: Value = peer_api
         .post_json(
             &format!("/v1/pairing/remotes/{remote_name}/health"),
             &json!({}),
         )
         .await?;
-    if healed_health.status != RemoteStatus::Available {
+    let healed_status = healed_health
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("<missing>");
+    if healed_status != "available" {
+        bail!("expected trust-preserving heal to `available`, got `{healed_status}`");
+    }
+
+    let remotes_healed: Value = peer_api.get_json("/v1/pairing/remotes").await?;
+    let peer_healed_ok = remotes_healed.as_array().is_some_and(|remotes| {
+        remotes.iter().any(|r| {
+            r.get("name").and_then(Value::as_str) == Some(remote_name)
+                && r.get("fingerprint").and_then(Value::as_str)
+                    == Some(original_server_pin.as_str())
+        })
+    });
+    let peers_healed = read_cli_peers(&server_node)?;
+    let server_healed_peer = peers_healed
+        .iter()
+        .find(|p| p.fingerprint == original_peer.fingerprint)
+        .ok_or_else(|| anyhow!("server lost peer record after healing"))?;
+    let grant_preserved = server_healed_peer.capabilities == original_peer.capabilities
+        && server_healed_peer.posture_ceiling == original_peer.posture_ceiling;
+    if !peer_healed_ok || server_healed_peer.behind || !grant_preserved {
         bail!(
-            "expected trust-preserving heal to Available, got {:?}",
-            healed_health.status
+            "trust, grant, or behind-clearing failed after upgrading both sides (peer_ok={peer_healed_ok}, behind={}, grant_preserved={grant_preserved})",
+            server_healed_peer.behind
         );
     }
 
-    let remotes_healed: Vec<Remote> = peer_api.get_json("/v1/pairing/remotes").await?;
-    let peers_healed: Vec<Peer> = server_api.get_json("/v1/pairing/peers").await?;
-    let identity_preserved = remotes_healed
-        .iter()
-        .any(|r| r.name == remote_name && r.fingerprint == original_server_pin)
-        && peers_healed
-            .iter()
-            .any(|p| p.fingerprint == original_peer_pin && !p.behind);
-    if !identity_preserved {
-        bail!("trust or behind-clearing failed after upgrading both sides");
-    }
-
     // Verify proxied listing works again immediately without a second ceremony.
-    let _: SessionListing = peer_api
+    let _: Value = peer_api
         .get_json(&format!("/v1/remotes/{remote_name}/v1/sessions"))
         .await
         .context("remote session listing after trust-preserving heal")?;
@@ -1258,47 +1325,92 @@ async fn exercise_refusal_and_heal(
     Ok(RefusalAndHealResult {
         direction: label.to_owned(),
         elapsed_ms: started.elapsed().as_millis() as u64,
-        refusal_status: format!("{expected_status:?}"),
+        refusal_status: expected_status.to_owned(),
         peer_marked_behind_on_server: peer_marked_behind,
-        identity_preserved_across_upgrade: true,
-        healed_without_second_ceremony: true,
+        grant_preserved_across_upgrade: true,
     })
 }
 
 async fn wait_for_remote_capability(
     peer_api: &LoopbackApi,
     remote_name: &str,
-    capability: PeerCapability,
+    capability: &str,
     expected_present: bool,
     timeout: Duration,
 ) -> Result<()> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        let remotes: Vec<Remote> = peer_api.get_json("/v1/pairing/remotes").await?;
-        if let Some(remote) = remotes.iter().find(|r| r.name == remote_name)
-            && let Some(caps) = &remote.capabilities
-            && caps.contains(&capability) == expected_present
+        let remotes: Value = peer_api.get_json("/v1/pairing/remotes").await?;
+        if let Some(arr) = remotes.as_array()
+            && let Some(remote) = arr
+                .iter()
+                .find(|r| r.get("name").and_then(Value::as_str) == Some(remote_name))
+            && let Some(caps) = remote.get("capabilities").and_then(Value::as_array)
+            && caps.iter().any(|c| c.as_str() == Some(capability)) == expected_present
         {
             return Ok(());
         }
         if tokio::time::Instant::now() >= deadline {
             bail!(
-                "timed out waiting for remote `{remote_name}` capability {capability:?} present={expected_present}"
+                "timed out waiting for remote `{remote_name}` capability `{capability}` present={expected_present}"
             );
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
-fn assert_update_guidance_without_jargon(message: &str, context_label: &str) -> Result<()> {
-    let lower = message.to_ascii_lowercase();
+fn extract_error_message<'a>(value: &'a Value, context_label: &str) -> Result<&'a str> {
+    let msg = value
+        .get("message")
+        .and_then(Value::as_str)
+        .or_else(|| value.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    msg.ok_or_else(|| anyhow!("{context_label}: expected a non-empty refusal message, got {value}"))
+}
+
+fn assert_update_guidance_without_jargon(
+    message: &str,
+    expected_side: Option<&str>,
+    context_label: &str,
+) -> Result<()> {
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        bail!("{context_label}: refusal message must not be empty");
+    }
+    let lower = trimmed.to_ascii_lowercase();
     if lower.contains("version") || lower.contains("floor") {
         bail!(
             "{context_label}: update guidance must never say 'version' or 'floor', got: {message:?}"
         );
     }
-    if !lower.contains("update shaman") {
-        bail!("{context_label}: refusal must name the side to update, got: {message:?}");
+    match expected_side {
+        Some("here") => {
+            if !lower.contains("update shaman here") && !lower.contains("update shaman on this") {
+                bail!("{context_label}: refusal must tell this side to update, got: {message:?}");
+            }
+        }
+        Some("there") => {
+            if !lower.contains("update shaman there")
+                && !lower.contains("update shaman on the remote")
+            {
+                bail!(
+                    "{context_label}: refusal must tell the remote side to update, got: {message:?}"
+                );
+            }
+        }
+        Some(other) => {
+            if !lower.contains(&format!("update shaman {other}")) {
+                bail!(
+                    "{context_label}: refusal must name `{other}` as the side to update, got: {message:?}"
+                );
+            }
+        }
+        None => {
+            if !lower.contains("update shaman") {
+                bail!("{context_label}: refusal must name the side to update, got: {message:?}");
+            }
+        }
     }
     Ok(())
 }
@@ -1326,12 +1438,43 @@ fn run_build_floor(
             )
         })?,
     };
-    validate_pinned_build("selected_floor", pinned).map_err(|e| anyhow!("{e}"))?;
+    validate_pinned_build_in_slot(
+        "selected_floor",
+        pinned,
+        slot == ManifestSlot::Current && manifest.preceding_floor.is_some(),
+    )
+    .map_err(|e| anyhow!("{e}"))?;
 
     let repo_root = match repo {
         Some(path) => path.to_path_buf(),
         None => env::current_dir().context("resolve current directory")?,
     };
+
+    // Hash `Cargo.lock` directly from the git object (`git show <rev>:Cargo.lock`)
+    // rather than from a checked-out worktree file so Windows `core.autocrlf=true`
+    // CRLF translation never alters the digest.
+    let lock_bytes = git_show_blob(&repo_root, &pinned.revision, "Cargo.lock")?;
+    let actual_lock_sha = hex_encode(digest::digest(&digest::SHA256, &lock_bytes).as_ref());
+    if actual_lock_sha != pinned.cargo_lock_sha256 {
+        bail!(
+            "Cargo.lock SHA-256 mismatch at {}: expected {}, got {}",
+            pinned.revision,
+            pinned.cargo_lock_sha256,
+            actual_lock_sha
+        );
+    }
+
+    // Verify `rust-toolchain.toml` from the git object pins the expected toolchain.
+    let toolchain_bytes = git_show_blob(&repo_root, &pinned.revision, "rust-toolchain.toml")?;
+    let toolchain_toml = String::from_utf8(toolchain_bytes)
+        .context("decode rust-toolchain.toml from pinned revision")?;
+    let expected_channel = format!("channel = \"{}\"", pinned.toolchain);
+    if !toolchain_toml.contains(&expected_channel) {
+        bail!(
+            "rust-toolchain.toml at {} does not contain `{expected_channel}`",
+            pinned.revision
+        );
+    }
 
     // Check out the pinned revision cleanly into an isolated temporary worktree.
     let worktree_parent = TempDir::new().context("create temp dir for floor build worktree")?;
@@ -1352,30 +1495,6 @@ fn run_build_floor(
     }
 
     let build_result = (|| -> Result<()> {
-        // Verify Cargo.lock SHA-256 matches the pinned digest exactly.
-        let lock_bytes = fs::read(worktree_dir.join("Cargo.lock"))
-            .context("read Cargo.lock in pinned worktree")?;
-        let actual_lock_sha = hex_encode(digest::digest(&digest::SHA256, &lock_bytes).as_ref());
-        if actual_lock_sha != pinned.cargo_lock_sha256 {
-            bail!(
-                "Cargo.lock SHA-256 mismatch at {}: expected {}, got {}",
-                pinned.revision,
-                pinned.cargo_lock_sha256,
-                actual_lock_sha
-            );
-        }
-
-        // Verify rust-toolchain.toml pins the expected toolchain channel.
-        let toolchain_toml = fs::read_to_string(worktree_dir.join("rust-toolchain.toml"))
-            .context("read rust-toolchain.toml in pinned worktree")?;
-        let expected_channel = format!("channel = \"{}\"", pinned.toolchain);
-        if !toolchain_toml.contains(&expected_channel) {
-            bail!(
-                "rust-toolchain.toml at {} does not contain `{expected_channel}`",
-                pinned.revision
-            );
-        }
-
         // Execute the pinned locked build command.
         let mut cmd = Command::new(&pinned.build_command[0]);
         cmd.current_dir(&worktree_dir)
@@ -1452,6 +1571,23 @@ fn run_build_floor(
         .status();
 
     build_result
+}
+
+fn git_show_blob(repo_root: &Path, rev: &str, path: &str) -> Result<Vec<u8>> {
+    let spec = format!("{rev}:{path}");
+    let out = Command::new("git")
+        .current_dir(repo_root)
+        .args(["show", &spec])
+        .output()
+        .with_context(|| format!("run git show {spec}"))?;
+    if !out.status.success() {
+        bail!(
+            "git show {spec} failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    Ok(out.stdout)
 }
 
 fn profile_output_dir(build_cmd: &[String]) -> &str {
@@ -1534,23 +1670,176 @@ impl SseReader {
     }
 }
 
-fn apply_sse_event(snapshot: &mut Option<SessionSnapshot>, event: SseEvent) -> Result<()> {
-    match event.event.as_str() {
-        "session_snapshot" => {
-            let snap: SessionSnapshot =
-                serde_json::from_str(&event.data).context("decode session_snapshot SSE event")?;
-            *snapshot = Some(snap);
-        }
-        "session_updated" => {
-            let update: SessionUpdate =
-                serde_json::from_str(&event.data).context("decode session_updated SSE event")?;
-            if let Some(snap) = snapshot.as_mut() {
-                apply_update(snap, &update).context("apply SessionUpdate to SessionSnapshot")?;
-            }
-        }
-        _ => {}
+#[derive(Default)]
+struct LiveSessionState {
+    /// Active pending approvals keyed by `activity_id` -> `approval_id`, plus
+    /// any ids reported directly in `session_snapshot.pending_approvals`.
+    pending_by_activity: BTreeMap<String, String>,
+    snapshot_pending: Vec<String>,
+    turns: BTreeMap<String, String>,
+    messages: BTreeMap<String, String>,
+}
+
+impl LiveSessionState {
+    fn first_pending_approval(&self) -> Option<String> {
+        self.pending_by_activity
+            .values()
+            .next()
+            .or_else(|| self.snapshot_pending.first())
+            .cloned()
     }
-    Ok(())
+
+    fn has_no_pending_approvals(&self) -> bool {
+        self.pending_by_activity.is_empty() && self.snapshot_pending.is_empty()
+    }
+
+    fn completed_turns(&self) -> usize {
+        self.turns
+            .values()
+            .filter(|status| status.as_str() == "completed")
+            .count()
+    }
+
+    fn any_message_contains(&self, needle: &str) -> bool {
+        self.messages
+            .values()
+            .any(|content| content.contains(needle))
+    }
+
+    fn apply_sse_event(&mut self, event: SseEvent) -> Result<()> {
+        match event.event.as_str() {
+            "session_snapshot" => {
+                let snap: Value =
+                    serde_json::from_str(&event.data).context("decode session_snapshot JSON")?;
+                self.pending_by_activity.clear();
+                self.snapshot_pending.clear();
+                self.turns.clear();
+                self.messages.clear();
+
+                if let Some(pending) = snap.get("pending_approvals").and_then(Value::as_array) {
+                    for id in pending.iter().filter_map(Value::as_str) {
+                        self.snapshot_pending.push(id.to_owned());
+                    }
+                }
+                if let Some(activities) = snap.get("activities").and_then(Value::as_array) {
+                    for activity in activities {
+                        self.record_approval_activity(activity);
+                    }
+                }
+                if let Some(turns) = snap.get("turns").and_then(Value::as_array) {
+                    for turn in turns {
+                        if let (Some(id), Some(status)) = (
+                            turn.get("id").and_then(Value::as_str),
+                            turn.get("status").and_then(Value::as_str),
+                        ) {
+                            self.turns.insert(id.to_owned(), status.to_owned());
+                        }
+                    }
+                }
+                if let Some(messages) = snap.get("messages").and_then(Value::as_array) {
+                    for msg in messages {
+                        if let Some(id) = msg.get("id").and_then(Value::as_str) {
+                            let content = msg
+                                .get("content")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            self.messages.insert(id.to_owned(), content.to_owned());
+                        }
+                    }
+                }
+            }
+            "session_updated" => {
+                let update: Value =
+                    serde_json::from_str(&event.data).context("decode session_updated JSON")?;
+                if let Some(changes) = update.get("changes").and_then(Value::as_array) {
+                    for change in changes {
+                        let Some(kind) = change.get("type").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        match kind {
+                            "activity_added" => {
+                                if let Some(activity) = change.get("activity") {
+                                    self.record_approval_activity(activity);
+                                }
+                            }
+                            "approval_settled" => {
+                                if let Some(activity_id) =
+                                    change.get("activity_id").and_then(Value::as_str)
+                                    && let Some(approval_id) =
+                                        self.pending_by_activity.remove(activity_id)
+                                {
+                                    self.snapshot_pending.retain(|id| id != &approval_id);
+                                }
+                            }
+                            "turn_added" => {
+                                if let Some(turn) = change.get("turn")
+                                    && let (Some(id), Some(status)) = (
+                                        turn.get("id").and_then(Value::as_str),
+                                        turn.get("status").and_then(Value::as_str),
+                                    )
+                                {
+                                    self.turns.insert(id.to_owned(), status.to_owned());
+                                }
+                            }
+                            "turn_status_changed" => {
+                                if let (Some(id), Some(status)) = (
+                                    change.get("turn_id").and_then(Value::as_str),
+                                    change.get("status").and_then(Value::as_str),
+                                ) {
+                                    self.turns.insert(id.to_owned(), status.to_owned());
+                                }
+                            }
+                            "message_added" => {
+                                if let Some(msg) = change.get("message")
+                                    && let Some(id) = msg.get("id").and_then(Value::as_str)
+                                {
+                                    let content = msg
+                                        .get("content")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default();
+                                    self.messages.insert(id.to_owned(), content.to_owned());
+                                }
+                            }
+                            "message_content_appended" => {
+                                if let (Some(id), Some(chunk)) = (
+                                    change.get("message_id").and_then(Value::as_str),
+                                    change.get("content").and_then(Value::as_str),
+                                ) {
+                                    self.messages
+                                        .entry(id.to_owned())
+                                        .or_default()
+                                        .push_str(chunk);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn record_approval_activity(&mut self, activity: &Value) {
+        if activity.get("kind").and_then(Value::as_str) != Some("approval") {
+            return;
+        }
+        let outcome = activity.get("outcome").and_then(Value::as_str);
+        if outcome != Some("pending") {
+            return;
+        }
+        if let (Some(activity_id), Some(approval_id)) = (
+            activity.get("id").and_then(Value::as_str),
+            activity
+                .get("approval")
+                .and_then(|a| a.get("id"))
+                .and_then(Value::as_str),
+        ) {
+            self.pending_by_activity
+                .insert(activity_id.to_owned(), approval_id.to_owned());
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1612,31 +1901,6 @@ fn hex_encode(bytes: &[u8]) -> String {
 fn pick_free_tcp_port() -> Result<u16> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).context("bind ephemeral port")?;
     Ok(listener.local_addr()?.port())
-}
-
-/// Prefers a reachable non-loopback local IPv4 address (matching post-Phase 1
-/// direct-candidate rules) and falls back to `127.0.0.1` in isolated sandboxes
-/// with no non-loopback interface.
-fn pick_reachable_local_addr(port: u16) -> Result<SocketAddr> {
-    if let Ok(interfaces) = if_addrs::get_if_addrs() {
-        for iface in interfaces {
-            let IpAddr::V4(ip) = iface.ip() else {
-                continue;
-            };
-            if ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || ip.is_multicast() {
-                continue;
-            }
-            let candidate = SocketAddr::new(IpAddr::V4(ip), port);
-            if TcpStream::connect_timeout(&candidate, Duration::from_millis(250)).is_ok() {
-                return Ok(candidate);
-            }
-        }
-    }
-    let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-    if TcpStream::connect_timeout(&loopback, Duration::from_millis(500)).is_ok() {
-        return Ok(loopback);
-    }
-    bail!("serving listener on port {port} was not reachable on any local interface")
 }
 
 // ---------------------------------------------------------------------------
@@ -1902,13 +2166,13 @@ fn print_human_report(report: &HarnessReport) {
     }
     for dir in &report.compatible_directions {
         println!(
-            "  [PASS] {} ({} ms): enrolment, unknown-way skip/refusal, health, live updates, listing, live SSE session, Approval intervention, follow-up prompt",
+            "  [PASS] {} ({} ms): enrolment, unknown-way skip/refusal, health, live updates, listing, live SSE session, approval intervention, follow-up prompt",
             dir.direction, dir.elapsed_ms
         );
     }
     for dir in &report.refusal_and_heal_directions {
         println!(
-            "  [PASS] {} ({} ms): refused as {}, identity preserved, healed without second ceremony",
+            "  [PASS] {} ({} ms): refused as {}, identity and grant preserved, healed without second ceremony",
             dir.direction, dir.elapsed_ms, dir.refusal_status
         );
     }

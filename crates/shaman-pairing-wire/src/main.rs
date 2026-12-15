@@ -27,12 +27,13 @@ use std::{fs, path::PathBuf, process::ExitCode};
 
 use serde_json::Value;
 use shaman_pairing_wire::{
-    FLOOR_MANIFEST_FILE, PinnedFloorBuild, SCHEMA_FILE, judge, load_floor_manifest, pairing_wire,
-    rebind_floor, validate_floor_manifest, written, written_floor_manifest,
+    FLOOR_MANIFEST_FILE, PENDING_CUTOVER_REVISION, PinnedFloorBuild, SCHEMA_FILE, judge,
+    load_floor_manifest, pairing_wire, pin_cutover_revision, rebind_floor, validate_floor_manifest,
+    written, written_floor_manifest,
 };
 use shaman_protocol::{PROTOCOL_FLOOR, PROTOCOL_VERSION};
 
-const USAGE: &str = "usage: shaman-pairing-wire write | check [--base <schema>] | check-floor [--manifest <path>] | rebind-floor --protocol-floor <N> --protocol-version <N> --package-version <V> --revision <SHA> --toolchain <T> --cargo-lock-sha256 <SHA256> [--notes <TEXT>] [--manifest <path>]";
+const USAGE: &str = "usage: shaman-pairing-wire write | check [--base <schema>] | check-floor [--manifest <path>] | rebind-floor --protocol-floor <N> --protocol-version <N> --package-version <V> (--revision <SHA> | --pending-cutover) --toolchain <T> --cargo-lock-sha256 <SHA256> [--notes <TEXT>] [--manifest <path>] | pin-floor --revision <SHA> [--cargo-lock-sha256 <SHA256>] [--manifest <path>]";
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -44,6 +45,7 @@ fn main() -> ExitCode {
         ["check-floor"] => check_floor(PathBuf::from(FLOOR_MANIFEST_FILE)),
         ["check-floor", "--manifest", path] => check_floor(PathBuf::from(path)),
         ["rebind-floor", ref rest @ ..] => rebind_floor_cmd(rest),
+        ["pin-floor", ref rest @ ..] => pin_floor_cmd(rest),
         _ => Err(USAGE.to_owned()),
     };
     match result {
@@ -59,11 +61,16 @@ fn check_floor(path: PathBuf) -> Result<(), String> {
     let manifest = load_floor_manifest(&path).map_err(|error| error.to_string())?;
     validate_floor_manifest(&manifest, PROTOCOL_FLOOR, PROTOCOL_VERSION)
         .map_err(|error| error.to_string())?;
+    let rev_short = manifest
+        .current_floor
+        .revision
+        .get(..12)
+        .unwrap_or(&manifest.current_floor.revision);
     println!(
         "pairing floor manifest OK: current floor {} (v{}, rev {}, toolchain {}), preceding {}",
         manifest.current_floor.protocol_floor,
         manifest.current_floor.package_version,
-        &manifest.current_floor.revision[..12],
+        rev_short,
         manifest.current_floor.toolchain,
         manifest
             .preceding_floor
@@ -86,6 +93,11 @@ fn rebind_floor_cmd(args: &[&str]) -> Result<(), String> {
     let mut i = 0;
     while i < args.len() {
         let flag = args[i];
+        if flag == "--pending-cutover" {
+            revision = Some(PENDING_CUTOVER_REVISION.to_owned());
+            i += 1;
+            continue;
+        }
         let value = args
             .get(i + 1)
             .copied()
@@ -121,7 +133,7 @@ fn rebind_floor_cmd(args: &[&str]) -> Result<(), String> {
         protocol_floor: protocol_floor.ok_or("--protocol-floor is required")?,
         protocol_version: protocol_version.ok_or("--protocol-version is required")?,
         package_version: package_version.ok_or("--package-version is required")?,
-        revision: revision.ok_or("--revision is required")?,
+        revision: revision.ok_or("--revision or --pending-cutover is required")?,
         toolchain: toolchain.ok_or("--toolchain is required")?,
         cargo_lock_sha256: cargo_lock_sha256.ok_or("--cargo-lock-sha256 is required")?,
         build_command: current.current_floor.build_command.clone(),
@@ -131,14 +143,54 @@ fn rebind_floor_cmd(args: &[&str]) -> Result<(), String> {
     fs::write(&manifest_path, written_floor_manifest(&rebound))
         .map_err(|error| format!("could not write {}: {error}", manifest_path.display()))?;
     println!(
-        "rebound {} to floor {} (retained preceding floor {})",
+        "rebound {} to floor {} (rev {}, retained preceding floor {})",
         manifest_path.display(),
         rebound.current_floor.protocol_floor,
+        rebound.current_floor.revision,
         rebound
             .preceding_floor
             .as_ref()
             .expect("rebind retains preceding floor")
             .protocol_floor,
+    );
+    Ok(())
+}
+
+fn pin_floor_cmd(args: &[&str]) -> Result<(), String> {
+    let mut revision: Option<String> = None;
+    let mut cargo_lock_sha256: Option<String> = None;
+    let mut manifest_path = PathBuf::from(FLOOR_MANIFEST_FILE);
+
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i];
+        let value = args
+            .get(i + 1)
+            .copied()
+            .ok_or_else(|| format!("missing value for {flag}\n{USAGE}"))?;
+        match flag {
+            "--revision" => revision = Some(value.to_owned()),
+            "--cargo-lock-sha256" => cargo_lock_sha256 = Some(value.to_owned()),
+            "--manifest" => manifest_path = PathBuf::from(value),
+            other => return Err(format!("unknown flag {other:?}\n{USAGE}")),
+        }
+        i += 2;
+    }
+
+    let current = load_floor_manifest(&manifest_path).map_err(|error| error.to_string())?;
+    let pinned = pin_cutover_revision(
+        &current,
+        revision.ok_or("--revision is required")?,
+        cargo_lock_sha256,
+    )
+    .map_err(|error| error.to_string())?;
+    fs::write(&manifest_path, written_floor_manifest(&pinned))
+        .map_err(|error| format!("could not write {}: {error}", manifest_path.display()))?;
+    println!(
+        "pinned {} floor {} to revision {}",
+        manifest_path.display(),
+        pinned.current_floor.protocol_floor,
+        pinned.current_floor.revision,
     );
     Ok(())
 }

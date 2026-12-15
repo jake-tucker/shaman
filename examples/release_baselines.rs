@@ -9,17 +9,24 @@
 //!   allowlisted, public-safe JSON snapshot.
 //! - `size-compare`: compares two size snapshots like-for-like against
 //!   Spec #1168 growth budgets (5 MiB stripped `shaman`, 2 MiB stripped
-//!   `shaman-relay`, 5 MiB iOS Rust archive, 3 MiB linked iOS executable).
+//!   `shaman-relay`, 5 MiB iOS Rust archive, 3 MiB linked iOS executable) and
+//!   fails if any baseline-measured artifact is missing in the candidate.
 //! - `relay-load`: exercises an in-process `shaman-relay` (`unstable-2`,
-//!   configured at 8,192 connections / 256 joins per account) with synthetic
-//!   identities to capture steady-state RSS per active join, sustained
-//!   bidirectional byte-join throughput, CPU, handles, and separate relay
-//!   verification vs. endpoint signing counts.
-//! - `load-compare`: compares two relay load snapshots against Spec #1168
-//!   budgets (<= +20% memory per equivalent active join, <= 10% byte throughput
-//!   regression).
+//!   configured at `CONNECTIONS_AT_ONCE` = 8,192 and
+//!   `JOINED_CONNECTIONS_PER_ACCOUNT` = 256) with synthetic identities, holding
+//!   all 256 active byte joins open across multiple serving machines under one
+//!   account and running sustained repeated bidirectional transfer rounds to
+//!   capture stable median throughput, steady-state RSS per active join, CPU,
+//!   handles, and separate relay verification vs. endpoint signing counts.
+//! - `load-compare`: compares two relay load snapshots like-for-like against
+//!   Spec #1168 budgets (<= +20% memory per equivalent active join, <= 10% byte
+//!   throughput regression) and fails on missing memory data or unlike
+//!   workloads.
 //! - `check-public-safe`: scans validation reports and JSON snapshots for
 //!   personal paths, credentials, and non-synthetic invite strings.
+
+#[path = "support/bench_metrics.rs"]
+mod bench_metrics;
 
 use std::{
     collections::{BTreeSet, HashSet},
@@ -35,12 +42,14 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
+use bench_metrics::{
+    capture_cpu_and_peak_rss, capture_current_rss, capture_open_fd_count, log_in_v2,
+};
 use clap::{Parser, Subcommand};
 use futures_util::future::join_all;
 use rustls::pki_types::ServerName;
 use shaman_identity::{
-    CanonicalIdentity, Fingerprint, IdentityKind, IdentitySigner, SignContext,
-    testing::deterministic_signer,
+    CanonicalIdentity, Fingerprint, IdentityKind, SignContext, testing::deterministic_signer,
 };
 use shaman_pairing::{
     MULTIPLEXED, SERVING_IDENTITY_NAME,
@@ -57,7 +66,8 @@ use shaman_pairing_wire::baselines::{
     scan_public_safe_text,
 };
 use shaman_relay::{
-    Admission, AdmissionRule, Identity as RelayIdentity, RelayConfig, ScriptedProvider,
+    Admission, AdmissionRule, CONNECTIONS_AT_ONCE, JOINED_CONNECTIONS_PER_ACCOUNT, RelayConfig,
+    ScriptedProvider,
 };
 use time::OffsetDateTime;
 use tokio::{
@@ -66,9 +76,13 @@ use tokio::{
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-const DEFAULT_MAX_CONNECTIONS: u32 = 8192;
-const DEFAULT_JOINS_PER_ACCOUNT: u32 = 256;
+const DEFAULT_SERVING_MACHINES: usize = 4;
+const DEFAULT_ITERATIONS: usize = 5;
+/// One-way payload MiB per iteration across all active joins (bidirectional = 2x).
+const DEFAULT_PAYLOAD_MIB_PER_ITERATION: usize = 64;
 const CHUNK_BYTES: usize = 32 * 1024;
+/// Respect the relay's per-destination pending join cap (`JOINS_ASKED_PER_SERVER = 16`).
+const MAX_IN_FLIGHT_JOINS_PER_SERVER: usize = 16;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -99,7 +113,7 @@ enum BaselineCommand {
         /// Skip building and measure existing build outputs only.
         #[arg(long)]
         skip_build: bool,
-        /// Anonymous environment category (e.g. `macOS arm64`, `Linux x86_64`).
+        /// Anonymous environment category (e.g. `macOS aarch64`, `Linux x86_64`).
         #[arg(long)]
         environment_category: Option<String>,
         /// Optional path to write the JSON snapshot (always prints JSON if omitted).
@@ -113,21 +127,29 @@ enum BaselineCommand {
         /// Emit JSON instead of Markdown.
         #[arg(long)]
         json: bool,
-        /// Exit nonzero if any artifact exceeds its Spec #1168 growth budget.
+        /// Exit nonzero if any artifact exceeds its Spec #1168 growth budget or is missing.
         #[arg(long)]
         fail_on_budget: bool,
     },
-    /// Capture an `unstable-2` relay byte-throughput and active-join memory rehearsal baseline.
+    /// Capture a sustained, repeated `unstable-2` relay byte-throughput and
+    /// active-join memory rehearsal baseline (default: 256 joins/account across
+    /// 4 serving machines, 5 iterations of 64 MiB one-way / 128 MiB bidirectional).
     RelayLoad {
         /// Phase label recorded in the snapshot (e.g. `pre-phase-1`).
         #[arg(long, default_value = "pre-phase-1")]
         phase: String,
-        /// Number of simultaneous active byte joins to hold open and benchmark.
-        #[arg(long, default_value_t = 32)]
+        /// Number of simultaneous active byte joins under one account (default: 256).
+        #[arg(long, default_value_t = JOINED_CONNECTIONS_PER_ACCOUNT.get() as usize)]
         joins: usize,
-        /// Total bidirectional MiB transferred across the active joins.
-        #[arg(long, default_value_t = 16)]
-        payload_mib: usize,
+        /// Number of serving endpoints sharing the account's joins (default: 4).
+        #[arg(long, default_value_t = DEFAULT_SERVING_MACHINES)]
+        serving_machines: usize,
+        /// Number of repeated sustained bidirectional transfer iterations (default: 5).
+        #[arg(long, default_value_t = DEFAULT_ITERATIONS)]
+        iterations: usize,
+        /// One-way payload MiB transferred per iteration across active joins (bidirectional = 2x).
+        #[arg(long, default_value_t = DEFAULT_PAYLOAD_MIB_PER_ITERATION)]
+        payload_mib_per_iteration: usize,
         /// Anonymous environment category.
         #[arg(long)]
         environment_category: Option<String>,
@@ -142,7 +164,7 @@ enum BaselineCommand {
         /// Emit JSON instead of Markdown.
         #[arg(long)]
         json: bool,
-        /// Exit nonzero if memory or byte throughput misses Spec #1168 budgets.
+        /// Exit nonzero if memory or byte throughput misses Spec #1168 budgets or data is missing.
         #[arg(long)]
         fail_on_budget: bool,
     },
@@ -192,6 +214,12 @@ async fn main() -> Result<()> {
                 print!("{}", render_size_comparison_markdown(&report));
             }
             if fail_on_budget && !report.all_within_budget {
+                if !report.missing_artifacts.is_empty() {
+                    bail!(
+                        "candidate snapshot is missing baseline artifact(s): {}",
+                        report.missing_artifacts.join(", ")
+                    );
+                }
                 bail!("one or more release artifacts exceeded Spec #1168 growth targets");
             }
             Ok(())
@@ -199,13 +227,21 @@ async fn main() -> Result<()> {
         BaselineCommand::RelayLoad {
             phase,
             joins,
-            payload_mib,
+            serving_machines,
+            iterations,
+            payload_mib_per_iteration,
             environment_category,
             out,
         } => {
-            let snapshot =
-                measure_relay_load(&phase, joins, payload_mib, environment_category.as_deref())
-                    .await?;
+            let snapshot = measure_relay_load(
+                &phase,
+                joins,
+                serving_machines,
+                iterations,
+                payload_mib_per_iteration,
+                environment_category.as_deref(),
+            )
+            .await?;
             write_public_safe_json(&snapshot, out.as_deref())?;
             Ok(())
         }
@@ -224,6 +260,9 @@ async fn main() -> Result<()> {
                 print!("{}", render_relay_load_comparison_markdown(&report));
             }
             if fail_on_budget && !report.all_within_budget {
+                if report.memory_missing {
+                    bail!("relay load comparison failed: memory per active join data is missing");
+                }
                 bail!("relay load comparison missed Spec #1168 memory or throughput targets");
             }
             Ok(())
@@ -288,6 +327,7 @@ fn measure_sizes(
                 "shaman",
             ],
             None,
+            false,
         )?;
         run_checked(
             "cargo",
@@ -302,6 +342,7 @@ fn measure_sizes(
                 "shaman-relay",
             ],
             None,
+            false,
         )?;
     }
 
@@ -324,8 +365,8 @@ fn measure_sizes(
                 bail!("--include-ios is only supported on macOS with Xcode installed");
             }
             if !skip_build {
-                run_checked_ios("scripts/build-ios-core.sh", &["device"], None)?;
-                run_checked_ios(
+                run_checked("scripts/build-ios-core.sh", &["device"], None, true)?;
+                run_checked(
                     "xcodebuild",
                     &[
                         "build",
@@ -343,6 +384,7 @@ fn measure_sizes(
                         "-quiet",
                     ],
                     Some(Path::new("ios")),
+                    true,
                 )?;
             }
             let archive = PathBuf::from("target/aarch64-apple-ios/size/libshaman_thin_client.a");
@@ -419,7 +461,7 @@ fn audit_duplicate_dependencies() -> Result<DuplicateDependencyAudit> {
 }
 
 // ---------------------------------------------------------------------------
-// Relay load rehearsal baseline (`unstable-2`, 8192 conns / 256 joins/account)
+// Sustained, repeated relay load rehearsal (`unstable-2`, 256 joins/account)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug)]
@@ -435,59 +477,26 @@ impl ClientEligibility for EnrolledSet {
     }
 }
 
-async fn log_in_v2(
-    dialer: &PqDialer,
-    relay_addr: &str,
-    provider: &ScriptedProvider,
-    subject: &str,
-    user: &str,
-    signer: &IdentitySigner,
-    label: &str,
-) -> Result<()> {
-    let (mut conv, _) = dialer
-        .open(relay_addr, signer, Duration::from_secs(10))
-        .await
-        .map_err(|err| anyhow!("open relay for login ({label}): {err:?}"))?;
-    conv.say(&shaman_relay_protocol::v2::ServerMessage::BeginLogin {
-        hostname: label.to_owned(),
-    })
-    .await
-    .map_err(|err| anyhow!("BeginLogin ({label}): {err:?}"))?;
-    let shaman_relay_protocol::v2::RelayMessage::LoginStarted { user_code, .. } = conv
-        .hear()
-        .await
-        .context("relay closed before LoginStarted")?
-    else {
-        bail!("expected LoginStarted for {label}");
-    };
-    if !provider.approve(
-        &user_code,
-        RelayIdentity {
-            subject: subject.to_owned(),
-            username: user.to_owned(),
-        },
-    ) {
-        bail!("scripted provider rejected approval for {label}");
-    }
-    match conv.hear().await {
-        Some(shaman_relay_protocol::v2::RelayMessage::LoginDone { .. }) => {}
-        other => bail!("expected LoginDone for {label}, got {other:?}"),
-    }
-    conv.close().await;
-    Ok(())
-}
-
 async fn measure_relay_load(
     phase: &str,
     joins: usize,
-    payload_mib: usize,
+    serving_machines: usize,
+    iterations: usize,
+    payload_mib_per_iteration: usize,
     environment_category: Option<&str>,
 ) -> Result<RelayLoadBaselineSnapshot> {
-    if joins == 0 || joins > DEFAULT_JOINS_PER_ACCOUNT as usize {
-        bail!("--joins must be in 1..={DEFAULT_JOINS_PER_ACCOUNT}");
+    let max_joins = JOINED_CONNECTIONS_PER_ACCOUNT.get() as usize;
+    if joins == 0 || joins > max_joins {
+        bail!("--joins must be in 1..={max_joins}");
     }
-    if payload_mib == 0 {
-        bail!("--payload-mib must be >= 1");
+    if serving_machines == 0 || serving_machines > joins {
+        bail!("--serving-machines must be in 1..={joins}");
+    }
+    if iterations == 0 {
+        bail!("--iterations must be >= 1");
+    }
+    if payload_mib_per_iteration == 0 {
+        bail!("--payload-mib-per-iteration must be >= 1");
     }
 
     let revision = git_head_revision()?;
@@ -505,28 +514,15 @@ async fn measure_relay_load(
         .with_connection_log(std::io::sink())
         .with_admission(admission)
         .with_greeting_timeout(Duration::from_secs(10))
-        .with_join_timeout(Duration::from_secs(10));
+        .with_join_timeout(Duration::from_secs(15));
 
     let relay = shaman_relay::start(config, provider.clone())
         .await
         .context("start in-process unstable-2 RunningRelay")?;
 
     let dialer = PqDialer::new();
-    let server_signer = deterministic_signer(IdentityKind::SoftwareMlDsa87, seed_for(0x51, 0));
     let client_signer = deterministic_signer(IdentityKind::SoftwareMlDsa87, seed_for(0x52, 0));
-    let server_pin = server_signer.fingerprint();
     let client_pin = client_signer.fingerprint();
-
-    log_in_v2(
-        &dialer,
-        &relay_addr,
-        &provider,
-        "synthetic-acct-1",
-        "synthetic-user",
-        &server_signer,
-        "synthetic-srv",
-    )
-    .await?;
     log_in_v2(
         &dialer,
         &relay_addr,
@@ -538,98 +534,124 @@ async fn measure_relay_load(
     )
     .await?;
 
-    let mut enrolled = HashSet::new();
-    enrolled.insert(client_pin);
-    let elig = Arc::new(EnrolledSet(enrolled));
-    let direct_tls = pq_server_config(
-        &server_signer,
-        elig.clone(),
-        vec![MULTIPLEXED.to_vec()],
-        false,
-    )?;
-    let carried_tls = pq_server_config(&server_signer, elig, vec![MULTIPLEXED.to_vec()], true)?;
-    let handshake_admission = ServingHandshakeAdmission::default();
-    let mut mux = PqServingMultiplexer::start(
-        handshake_admission.clone(),
-        TlsAcceptor::from(direct_tls.config),
-        TlsAcceptor::from(carried_tls.config),
-        DEFAULT_JOINS_PER_ACCOUNT as usize,
-    );
-    let carried_inbox = mux.carried_inbox();
-
     let stop = Arc::new(Stop::default());
-    let endpoint_sigs = Arc::new(AtomicU64::new(0));
-    let mut presence = PqRelayPresence::start(
-        dialer.clone(),
-        relay_addr.clone(),
-        server_signer.clone(),
-        carried_inbox,
-        Arc::clone(&stop),
-        PqRelayPresenceConfig {
-            answer_timeout: Duration::from_secs(10),
-            handshake_timeout: Duration::from_secs(10),
-            retry_initial: Duration::from_millis(15),
-            retry_max: Duration::from_millis(120),
-            max_take_ups_at_once: RELAY_TAKE_UPS_AT_ONCE,
-            jitter_seed: Some(1),
-        },
-    );
-    if !tokio::time::timeout(Duration::from_secs(10), presence.wait_until_waiting())
-        .await
-        .context("wait for serving relay presence")?
-    {
-        bail!("serving presence never became waiting at relay");
-    }
-    // Count server's Wait proof signature + login proofs (2).
-    endpoint_sigs.fetch_add(3, Ordering::Relaxed);
+    let endpoint_sigs = Arc::new(AtomicU64::new(1)); // client login proof
 
-    // Server acceptor task: echoes received bytes back over each carried PQ mTLS stream.
-    let server_sigs = Arc::clone(&endpoint_sigs);
-    let server_task = tokio::spawn(async move {
-        let mut echo_tasks = Vec::new();
-        while let Some(mut conn) = mux.next_established().await {
-            let sigs = Arc::clone(&server_sigs);
-            echo_tasks.push(tokio::spawn(async move {
-                // 1 relay proof take-up signature + 1 PQ mTLS CertificateVerify signature.
-                sigs.fetch_add(2, Ordering::Relaxed);
-                let mut buf = vec![0u8; CHUNK_BYTES];
-                loop {
-                    match conn.stream.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            if conn.stream.write_all(&buf[..n]).await.is_err() {
-                                break;
+    let mut server_pins = Vec::with_capacity(serving_machines);
+    let mut presences = Vec::with_capacity(serving_machines);
+    let mut admissions = Vec::with_capacity(serving_machines);
+    let mut server_tasks = Vec::with_capacity(serving_machines);
+
+    for s_idx in 0..serving_machines {
+        let server_signer =
+            deterministic_signer(IdentityKind::SoftwareMlDsa87, seed_for(0x51, s_idx));
+        let server_pin = server_signer.fingerprint();
+        log_in_v2(
+            &dialer,
+            &relay_addr,
+            &provider,
+            "synthetic-acct-1",
+            "synthetic-user",
+            &server_signer,
+            &format!("synthetic-srv-{s_idx}"),
+        )
+        .await?;
+
+        let mut enrolled = HashSet::new();
+        enrolled.insert(client_pin);
+        let elig = Arc::new(EnrolledSet(enrolled));
+        let direct_tls = pq_server_config(
+            &server_signer,
+            elig.clone(),
+            vec![MULTIPLEXED.to_vec()],
+            false,
+        )?;
+        let carried_tls = pq_server_config(&server_signer, elig, vec![MULTIPLEXED.to_vec()], true)?;
+        let handshake_admission = ServingHandshakeAdmission::default();
+        let mut mux = PqServingMultiplexer::start(
+            handshake_admission.clone(),
+            TlsAcceptor::from(direct_tls.config),
+            TlsAcceptor::from(carried_tls.config),
+            max_joins,
+        );
+        let carried_inbox = mux.carried_inbox();
+
+        let mut presence = PqRelayPresence::start(
+            dialer.clone(),
+            relay_addr.clone(),
+            server_signer,
+            carried_inbox,
+            Arc::clone(&stop),
+            PqRelayPresenceConfig {
+                answer_timeout: Duration::from_secs(10),
+                handshake_timeout: Duration::from_secs(10),
+                retry_initial: Duration::from_millis(15),
+                retry_max: Duration::from_millis(120),
+                max_take_ups_at_once: RELAY_TAKE_UPS_AT_ONCE,
+                jitter_seed: Some(s_idx as u64 + 1),
+            },
+        );
+        if !tokio::time::timeout(Duration::from_secs(10), presence.wait_until_waiting())
+            .await
+            .context("wait for serving relay presence")?
+        {
+            bail!("serving-{s_idx} never became waiting at relay");
+        }
+        // Login proof + Wait proof per serving machine.
+        endpoint_sigs.fetch_add(2, Ordering::Relaxed);
+
+        let server_sigs = Arc::clone(&endpoint_sigs);
+        let task = tokio::spawn(async move {
+            let mut echo_tasks = Vec::new();
+            while let Some(mut conn) = mux.next_established().await {
+                let sigs = Arc::clone(&server_sigs);
+                echo_tasks.push(tokio::spawn(async move {
+                    // 1 relay proof take-up signature + 1 PQ mTLS CertificateVerify signature.
+                    sigs.fetch_add(2, Ordering::Relaxed);
+                    let mut buf = vec![0u8; CHUNK_BYTES];
+                    loop {
+                        match conn.stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if conn.stream.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
                             }
                         }
                     }
-                }
-                let _ = conn.stream.shutdown().await;
-            }));
-        }
-        mux.shutdown();
-        for task in echo_tasks {
-            let _ = task.await;
-        }
-    });
+                    let _ = conn.stream.shutdown().await;
+                }));
+            }
+            mux.shutdown();
+            for t in echo_tasks {
+                let _ = t.await;
+            }
+        });
+
+        server_pins.push(server_pin);
+        presences.push(presence);
+        admissions.push(handshake_admission);
+        server_tasks.push(task);
+    }
 
     let rss_before_bytes = capture_current_rss();
     let (cpu_u_before, cpu_s_before, _) = capture_cpu_and_peak_rss();
 
-    // 1. Open `joins` byte joins in waves of 16 (respecting the relay's
-    //    per-destination pending-join cap) and hold all `joins` open
-    //    simultaneously so RSS and throughput reflect the full active set.
-    const WAVE_SIZE: usize = 16;
+    // 1. Open all `joins` across `serving_machines` in bounded waves so each
+    //    destination stays within `JOINS_ASKED_PER_SERVER = 16`, holding all
+    //    `joins` open simultaneously on the single account.
+    let wave_capacity = MAX_IN_FLIGHT_JOINS_PER_SERVER * serving_machines;
     let dialer = Arc::new(dialer);
     let mut active_streams = Vec::with_capacity(joins);
     let mut join_latencies = Vec::with_capacity(joins);
     let mut join_failures = 0usize;
 
-    let mut remaining = joins;
-    while remaining > 0 {
-        let wave = remaining.min(WAVE_SIZE);
-        remaining -= wave;
+    let mut opened = 0usize;
+    while opened < joins {
+        let wave = (joins - opened).min(wave_capacity);
         let mut join_futs = Vec::with_capacity(wave);
-        for _ in 0..wave {
+        for offset in 0..wave {
+            let target_pin = server_pins[(opened + offset) % serving_machines];
             let dialer = Arc::clone(&dialer);
             let relay_addr = relay_addr.clone();
             let client_signer = client_signer.clone();
@@ -641,14 +663,14 @@ async fn measure_relay_load(
                     .join(
                         &relay_addr,
                         &client_signer,
-                        server_pin,
+                        target_pin,
                         Duration::from_secs(15),
                         stop,
                     )
                     .await
                     .map_err(|err| anyhow!("relay join failed: {err:?}"))?;
                 let client_tls =
-                    pq_client_config(server_pin, &client_signer, None, vec![MULTIPLEXED.to_vec()])?;
+                    pq_client_config(target_pin, &client_signer, None, vec![MULTIPLEXED.to_vec()])?;
                 let connector = TlsConnector::from(client_tls.config);
                 let server_name = ServerName::try_from(SERVING_IDENTITY_NAME)?;
                 let tls = pq_tls_connect_with_context(
@@ -672,6 +694,7 @@ async fn measure_relay_load(
                 Err(_) => join_failures += 1,
             }
         }
+        opened += wave;
     }
     if active_streams.is_empty() {
         bail!("all {joins} relay joins failed");
@@ -680,48 +703,78 @@ async fn measure_relay_load(
     let rss_active_bytes = capture_current_rss();
     let open_fds_peak = capture_open_fd_count().map(|n| n as u64);
 
-    // 2. Drive sustained bidirectional byte-join traffic across all active joins.
-    let total_target_bytes = (payload_mib as u64) * MIB;
-    let bytes_per_join = (total_target_bytes / active_streams.len() as u64).max(CHUNK_BYTES as u64);
+    // 2. Run `iterations` repeated sustained bidirectional transfer rounds
+    //    across all simultaneously active joins so throughput is stable.
+    let one_way_target_per_iter = (payload_mib_per_iteration as u64) * MIB;
+    let bytes_per_join_per_iter =
+        (one_way_target_per_iter / active_streams.len() as u64).max(CHUNK_BYTES as u64);
     let payload_chunk = Arc::new(vec![0x5A_u8; CHUNK_BYTES]);
 
-    let xfer_start = Instant::now();
-    let xfer_tasks: Vec<_> = active_streams
-        .into_iter()
-        .map(|mut stream| {
-            let chunk = Arc::clone(&payload_chunk);
-            tokio::spawn(async move {
-                let mut sent = 0u64;
-                let mut recv_buf = vec![0u8; CHUNK_BYTES];
-                while sent < bytes_per_join {
-                    let to_send = ((bytes_per_join - sent) as usize).min(CHUNK_BYTES);
-                    stream.write_all(&chunk[..to_send]).await?;
-                    stream.read_exact(&mut recv_buf[..to_send]).await?;
-                    sent += to_send as u64;
-                }
-                let _ = stream.shutdown().await;
-                // Count both directions (client -> relay -> server -> relay -> client).
-                Ok::<u64, anyhow::Error>(sent * 2)
-            })
-        })
-        .collect();
-
+    // Warm up one chunk per join before timed iterations to avoid first-write jitter.
+    let mut streams = active_streams;
+    let mut iteration_throughputs = Vec::with_capacity(iterations);
+    let mut payload_bytes_per_iteration = 0u64;
     let mut payload_bytes_total = 0u64;
-    for task in xfer_tasks {
-        payload_bytes_total += task.await.context("join transfer task")??;
+
+    for iter_idx in 0..iterations {
+        let is_last = iter_idx + 1 == iterations;
+        let xfer_start = Instant::now();
+        let xfer_tasks: Vec<_> = streams
+            .into_iter()
+            .map(|mut stream| {
+                let chunk = Arc::clone(&payload_chunk);
+                tokio::spawn(async move {
+                    let mut sent = 0u64;
+                    let mut recv_buf = vec![0u8; CHUNK_BYTES];
+                    while sent < bytes_per_join_per_iter {
+                        let to_send = ((bytes_per_join_per_iter - sent) as usize).min(CHUNK_BYTES);
+                        stream.write_all(&chunk[..to_send]).await?;
+                        stream.read_exact(&mut recv_buf[..to_send]).await?;
+                        sent += to_send as u64;
+                    }
+                    if is_last {
+                        let _ = stream.shutdown().await;
+                    }
+                    Ok::<_, anyhow::Error>((stream, sent * 2))
+                })
+            })
+            .collect();
+
+        let mut next_streams = Vec::with_capacity(xfer_tasks.len());
+        let mut iter_bytes = 0u64;
+        for task in xfer_tasks {
+            let (stream, bytes) = task.await.context("join transfer task")??;
+            iter_bytes += bytes;
+            next_streams.push(stream);
+        }
+        streams = next_streams;
+        let elapsed = xfer_start.elapsed().max(Duration::from_millis(1));
+        let mib_per_sec = round2((iter_bytes as f64 / MIB as f64) / elapsed.as_secs_f64());
+        iteration_throughputs.push(mib_per_sec);
+        payload_bytes_per_iteration = iter_bytes;
+        payload_bytes_total += iter_bytes;
     }
-    let xfer_elapsed = xfer_start.elapsed().max(Duration::from_millis(1));
-    let byte_throughput_mib_per_sec =
-        round2((payload_bytes_total as f64 / MIB as f64) / xfer_elapsed.as_secs_f64());
+    drop(streams);
+
+    iteration_throughputs.sort_by(|a, b| a.total_cmp(b));
+    let byte_throughput_min_mib_per_sec = *iteration_throughputs.first().unwrap_or(&0.0);
+    let byte_throughput_max_mib_per_sec = *iteration_throughputs.last().unwrap_or(&0.0);
+    let byte_throughput_mib_per_sec = iteration_throughputs[iteration_throughputs.len() / 2];
 
     let (cpu_u_after, cpu_s_after, peak_rss_rusage) = capture_cpu_and_peak_rss();
     let relay_metrics = relay
         .workload_metrics()
         .context("relay workload metrics unavailable")?;
 
-    presence.shutdown();
-    handshake_admission.shutdown();
-    server_task.abort();
+    for presence in presences {
+        presence.shutdown();
+    }
+    for admission in admissions {
+        admission.shutdown();
+    }
+    for task in server_tasks {
+        task.abort();
+    }
     relay.shutdown().await?;
 
     let latency = LatencySummary::from_samples(&join_latencies);
@@ -748,11 +801,16 @@ async fn measure_relay_load(
             .unwrap_or_else(default_environment_category),
         scope: "loopback-rehearsal".to_owned(),
         recorded_date_utc: utc_date_string(),
-        configured_max_connections: DEFAULT_MAX_CONNECTIONS,
-        configured_joins_per_account: DEFAULT_JOINS_PER_ACCOUNT,
+        configured_max_connections: CONNECTIONS_AT_ONCE.get(),
+        configured_joins_per_account: JOINED_CONNECTIONS_PER_ACCOUNT.get(),
+        serving_machines,
         active_joins: join_latencies.len(),
+        iterations,
+        payload_bytes_per_iteration,
         payload_bytes_total,
         byte_throughput_mib_per_sec,
+        byte_throughput_min_mib_per_sec,
+        byte_throughput_max_mib_per_sec,
         join_latency_p50_ms: round3(latency.p50.as_secs_f64() * 1000.0),
         join_latency_p95_ms: round3(latency.p95.as_secs_f64() * 1000.0),
         join_latency_p99_ms: round3(latency.p99.as_secs_f64() * 1000.0),
@@ -783,25 +841,17 @@ fn seed_for(tag: u8, idx: usize) -> [u8; 32] {
 // Helpers (cross-platform, public-safe)
 // ---------------------------------------------------------------------------
 
-fn run_checked(program: &str, args: &[&str], cwd: Option<&Path>) -> Result<()> {
+fn run_checked(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    clear_sdkroot: bool,
+) -> Result<()> {
     let mut cmd = Command::new(program);
     cmd.args(args);
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
+    if clear_sdkroot {
+        cmd.env_remove("SDKROOT");
     }
-    let status = cmd
-        .status()
-        .with_context(|| format!("run {program} {args:?}"))?;
-    if !status.success() {
-        bail!("{program} {args:?} exited with {status}");
-    }
-    Ok(())
-}
-
-/// Runs an iOS build command without inheriting a host macOS `SDKROOT`.
-fn run_checked_ios(program: &str, args: &[&str], cwd: Option<&Path>) -> Result<()> {
-    let mut cmd = Command::new(program);
-    cmd.args(args).env_remove("SDKROOT");
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
@@ -920,102 +970,4 @@ fn round2(v: f64) -> f64 {
 
 fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
-}
-
-fn capture_current_rss() -> Option<u64> {
-    let pid = sysinfo::Pid::from_u32(std::process::id());
-    let mut system = sysinfo::System::new().ok()?;
-    system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
-    system.process(pid).map(sysinfo::Process::memory)
-}
-
-#[cfg(unix)]
-fn capture_cpu_and_peak_rss() -> (Duration, Duration, Option<u64>) {
-    // SAFETY: zero-initialized `libc::rusage` passed to `getrusage(RUSAGE_SELF)`.
-    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
-    if rc != 0 {
-        return (Duration::ZERO, Duration::ZERO, None);
-    }
-    let tv_to_dur = |tv: libc::timeval| -> Duration {
-        let secs = u64::try_from(tv.tv_sec).unwrap_or(0);
-        let micros = u32::try_from(tv.tv_usec).unwrap_or(0);
-        Duration::new(secs, micros.saturating_mul(1_000))
-    };
-    let maxrss_raw = u64::try_from(usage.ru_maxrss).ok();
-    #[cfg(target_os = "macos")]
-    let peak_bytes = maxrss_raw;
-    #[cfg(not(target_os = "macos"))]
-    let peak_bytes = maxrss_raw.map(|kib| kib.saturating_mul(1024));
-    (
-        tv_to_dur(usage.ru_utime),
-        tv_to_dur(usage.ru_stime),
-        peak_bytes,
-    )
-}
-
-#[cfg(windows)]
-fn capture_cpu_and_peak_rss() -> (Duration, Duration, Option<u64>) {
-    use windows_sys::Win32::{
-        Foundation::FILETIME,
-        System::Threading::{GetCurrentProcess, GetProcessTimes},
-    };
-    let mut creation = FILETIME {
-        dwLowDateTime: 0,
-        dwHighDateTime: 0,
-    };
-    let mut exit = FILETIME {
-        dwLowDateTime: 0,
-        dwHighDateTime: 0,
-    };
-    let mut kernel = FILETIME {
-        dwLowDateTime: 0,
-        dwHighDateTime: 0,
-    };
-    let mut user = FILETIME {
-        dwLowDateTime: 0,
-        dwHighDateTime: 0,
-    };
-    // SAFETY: valid out pointers to `GetProcessTimes` for the current process.
-    let ok = unsafe {
-        GetProcessTimes(
-            GetCurrentProcess(),
-            &mut creation,
-            &mut exit,
-            &mut kernel,
-            &mut user,
-        )
-    };
-    if ok == 0 {
-        return (Duration::ZERO, Duration::ZERO, None);
-    }
-    let ft_to_dur = |ft: FILETIME| -> Duration {
-        let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
-        Duration::from_nanos(ticks.saturating_mul(100))
-    };
-    (ft_to_dur(user), ft_to_dur(kernel), None)
-}
-
-#[cfg(target_os = "linux")]
-fn capture_open_fd_count() -> Option<usize> {
-    std::fs::read_dir("/proc/self/fd").ok().map(Iterator::count)
-}
-
-#[cfg(target_os = "macos")]
-fn capture_open_fd_count() -> Option<usize> {
-    std::fs::read_dir("/dev/fd").ok().map(Iterator::count)
-}
-
-#[cfg(windows)]
-fn capture_open_fd_count() -> Option<usize> {
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
-    let mut count: u32 = 0;
-    // SAFETY: valid out pointer for current process handle count.
-    let ok = unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) };
-    (ok != 0).then_some(count as usize)
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn capture_open_fd_count() -> Option<usize> {
-    None
 }
