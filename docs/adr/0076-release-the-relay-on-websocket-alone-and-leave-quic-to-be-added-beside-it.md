@@ -1,5 +1,7 @@
 # Release the Relay on WebSocket alone, and leave QUIC to be added beside it
 
+_ADR-0121 chooses end-to-end QUIC and keeps WebSocket permanently. The first relay release is on hold pending the relay design, implementation and review._
+
 A mobile client is expected to reach its Servers either directly, over a network such as Tailscale, or through a Relay. On a phone, QUIC and HTTP/3 would help in two ways: a connection could survive the phone changing networks, and on a lossy link one lost packet would stall only its own stream rather than everything carried with it. ADR-0047 fixes what a Server and a Relay say to each other once the Relay is released, so whether that first release should already speak QUIC was weighed before it. It need not: the Relay is released speaking only a WebSocket at `/connect`, over HTTP/1.1 and TCP, and QUIC is left to be added later beside the WebSocket, never in its place.
 
 Nothing in version 1 stops that addition. A transport is chosen before any version is agreed, so the WebSocket at `/connect` has to stay for as long as any Server or Relay still speaks only it. But a later Relay can say that it also accepts QUIC, through `Alt-Svc` on the response that accepts the WebSocket or through a field a later version adds to `Challenge`. A Server that understands that can try QUIC first and fall back. Neither an older Server nor an older Relay ever sees a difference, and that is the change by addition ADR-0047 allows.

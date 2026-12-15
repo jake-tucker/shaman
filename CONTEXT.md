@@ -580,8 +580,14 @@ The compact, stable identifier of a whole **identity**, which a **Pairing** pins
 The state in which a Server accepts connections from other Servers — on other machines or across Windows and WSL2 — and from thin Clients, off unless its user turns it on as a Setting, and never extended to the machine's own Clients — they attach the way they always have. A Serving Server is reached by the ways its user turns on, each on its own: by direct ways, through any Relay it holds a Login at and has chosen to Serve through, and — between a Windows host and its WSL2 distros — locally over WSL without exposing the Server to the network. While the network listener is open, the Server shares its current addresses and configured hostnames with every enrolled Peer, even one paused or paired through a Relay alone. Holding a Login opens nothing by itself. Turning Serving off stops the listener and Relay carrying, cuts active Peer connections, and discards any standing Invite, while leaving enrolled Peers and their peer-owned Subagents intact so toggling Serving off and back on is reversible and distinct from removing Peers. A Serving Server streams live changes to its enrolled Peers to every attached Client, and its user may inspect, edit Grants for, and remove Peers — singly or all at once — from the command line, `/serve` (which opens without turning Serving on or issuing an Invite), and the desktop app's settings view. A Serving Server may also carry a user-set description of the machine as a Setting — never derived, unlike a Workspace's Description — shared with its Peers when it answers.
 _Avoid_: Hosting, remote mode, exposing
 
+**Way**:
+One option for reaching a **Serving** Server, directly, through a **Relay** or locally across Windows and WSL. Whichever way answers, the same **Pairing** stands and the **Remote** proves the same **Identity**.
+
 **Direct way**:
-An IP address or hostname together with a port where a **Peer** can reach a **Serving** Server over the network without a **Relay**. The Server proves the same **Identity** whichever way answers.
+An IP address or hostname where a **Peer** can reach a **Serving** Server without a **Relay**, with a TCP port and, when offered, a UDP port for QUIC. Both ports belong to the same **Way** even when their numbers differ.
+
+**Network path**:
+The route a connection takes between a **Peer** and a **Serving** Server. One connection can carry a **Session** directly and have a path through a **Relay** ready to take over.
 
 **LAN discovery**:
 How a **Peer** finds a **Remote** again on the same local network when its address changes. A match gives a temporary place to try, and the **Remote** must still prove its **Identity**.

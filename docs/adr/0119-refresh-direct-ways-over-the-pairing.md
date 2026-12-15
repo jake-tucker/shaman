@@ -2,6 +2,8 @@
 
 _ADR-0120 lets a peer check a fresh LAN discovery match while its saved direct ways remain suspended._
 
+_ADR-0121 includes the optional QUIC port in the same cutover and allows recoverable subscriptions to move to a better connection._
+
 A laptop that changes networks can still answer through a relay while its peers keep trying yesterday's addresses. Let the serving server tell every enrolled peer its current direct ways over the authenticated pairing. The trade-off is disclosure. Turning on the network listener lets even a paused peer or one paired through a relay alone learn the machine's eligible addresses, including VPN addresses, and the hostnames configured for all peers.
 
 ## What the listener offers
