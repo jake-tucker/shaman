@@ -3911,13 +3911,23 @@ async fn probe_remote(
     };
     if let Err(error) = state.wsl.ensure_remote_ready(&name, demand).await {
         return match error.code {
-            SessionErrorCode::PairingAuthenticationFailed => Json(RemoteHealth {
-                protocol_version: None,
-                status: RemoteStatus::Revoked,
-                unreachable: None,
-                host: None,
-            })
-            .into_response(),
+            SessionErrorCode::PairingAuthenticationFailed => {
+                // A recreated WSL distro presenting a wrong pin fails wake fast
+                // with key-mismatch guidance, but never marks the paired Remote
+                // revoked; only an authenticated revocation reports `Revoked`.
+                let status = if state.wsl.is_key_mismatch_remote(&name) {
+                    RemoteStatus::Unavailable
+                } else {
+                    RemoteStatus::Revoked
+                };
+                Json(RemoteHealth {
+                    protocol_version: None,
+                    status,
+                    unreachable: None,
+                    host: None,
+                })
+                .into_response()
+            }
             SessionErrorCode::PairingConnectionFailed => Json(RemoteHealth {
                 protocol_version: None,
                 status: RemoteStatus::Unavailable,

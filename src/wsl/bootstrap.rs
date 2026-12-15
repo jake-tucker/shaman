@@ -704,11 +704,11 @@ impl WslService {
                 Some(WslWakeState::Running | WslWakeState::Starting)
             );
             if server_running
-                && let Ok(health) = self
+                && let Ok(probe) = self
                     .inner
                     .serving
                     .redeemer()
-                    .probe_remote(&record.remote_name)
+                    .probe_remote_with_facts(&record.remote_name)
                     .await
             {
                 let mut state = self
@@ -717,13 +717,16 @@ impl WslService {
                     .lock()
                     .expect("WSL service state lock is not poisoned");
                 let meta = state.meta.entry(record.distro.clone()).or_default();
-                meta.protocol_behind = health.status == RemoteStatus::Behind;
-                if health.status == RemoteStatus::Revoked {
+                meta.protocol_behind = probe.health.status == RemoteStatus::Behind;
+                if probe.health.status == RemoteStatus::Revoked {
                     meta.broken_reason = Some(WslBrokenReason::Revoked {
-                        detail: "the WSL2 server revoked this pairing or its identity key changed"
-                            .to_owned(),
+                        detail: "the WSL2 server revoked this pairing".to_owned(),
                     });
-                } else if health.status == RemoteStatus::Available {
+                } else if probe.wrong_pin {
+                    meta.broken_reason = Some(WslBrokenReason::KeyMismatch {
+                        detail: "the WSL2 server presented a different identity key".to_owned(),
+                    });
+                } else if probe.health.status == RemoteStatus::Available {
                     meta.broken_reason = None;
                 }
                 changed = true;
@@ -2400,13 +2403,16 @@ impl WslService {
                         detail,
                     },
                 }
+            } else if let Some(detail) = self.inner.supervisor.key_mismatch(distro) {
+                WslDistroState::Broken {
+                    reason: WslBrokenReason::KeyMismatch { detail },
+                }
             } else if let Some(broken) = meta.and_then(|m| m.broken_reason.clone()) {
                 WslDistroState::Broken { reason: broken }
             } else if remote_status == RemoteStatus::Revoked {
                 WslDistroState::Broken {
                     reason: WslBrokenReason::Revoked {
-                        detail: "the WSL2 server revoked this pairing or its identity key changed"
-                            .to_owned(),
+                        detail: "the WSL2 server revoked this pairing".to_owned(),
                     },
                 }
             } else if meta.is_some_and(|m| m.wsl_server_running) {

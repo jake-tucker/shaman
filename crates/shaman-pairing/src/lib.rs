@@ -74,7 +74,7 @@ pub use reconnect::{
 };
 pub use redeemer::{
     AWAITED_AT_ONCE, Carried, ConnectionsChecked, REMOTES_FILE, Redeemer, RedeemerHooks,
-    RedeemerTimings, Redemption, StoredMadeOffer, StoredRemote, WayStanding,
+    RedeemerTimings, Redemption, RemoteProbe, StoredMadeOffer, StoredRemote, WayStanding,
 };
 pub use speaking::{Behind, PairingProtocol, stated_version};
 pub use wsl::{

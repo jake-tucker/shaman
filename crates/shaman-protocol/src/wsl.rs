@@ -74,7 +74,8 @@ pub enum WslBrokenReason {
     /// recreated under the same name).
     BinaryMissing { executable: String, detail: String },
     /// The distro's Server presented a different identity key than the paired
-    /// fingerprint (`PairingAuthenticationFailed` / recreated distro).
+    /// fingerprint (attempt-scoped wrong pin / recreated distro; never marks
+    /// the Pairing revoked).
     KeyMismatch { detail: String },
     /// The Pairing was revoked by the WSL2 Server.
     Revoked { detail: String },

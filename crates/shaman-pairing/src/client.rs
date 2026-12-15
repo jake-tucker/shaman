@@ -264,31 +264,25 @@ pub async fn dial_enrollment(
     match enrolled {
         Ok(answered) => Ok((answered.value, answered.server.identity().clone())),
         Err(NoAnswer::Refused(failure)) => Err(failure),
-        Err(NoAnswer::Unreached(failures)) => {
-            if failures.unsupported_strategy {
-                Err(PairingFailure::new(
-                    SessionErrorCode::PairingAuthenticationFailed,
-                    "Update Shaman on this machine to recognise this identity.",
-                ))
-            } else if failures.wrong_pin {
-                Err(PairingFailure::new(
-                    SessionErrorCode::PairingAuthenticationFailed,
-                    "offered address presented a key other than the Invite's pinned key",
-                ))
-            } else if failures.failed_proof {
-                Err(PairingFailure::new(
-                    SessionErrorCode::PairingAuthenticationFailed,
-                    "offered address failed identity verification",
-                ))
-            } else if let Some(refusal) = failures.refused {
-                Err(PairingFailure::refused(refusal))
-            } else {
-                Err(PairingFailure::new(
-                    SessionErrorCode::PairingConnectionFailed,
-                    "could not reach an offered address with the Invite's pinned key",
-                ))
-            }
-        }
+        Err(NoAnswer::Unreached(failures)) => match failures.primary() {
+            PrimaryUnreached::RelayRefused(refusal) => Err(PairingFailure::refused(refusal)),
+            PrimaryUnreached::UnsupportedStrategy => Err(PairingFailure::new(
+                SessionErrorCode::PairingAuthenticationFailed,
+                "Update Shaman on this machine to recognise this identity.",
+            )),
+            PrimaryUnreached::WrongPin => Err(PairingFailure::new(
+                SessionErrorCode::PairingAuthenticationFailed,
+                "offered address presented a key other than the Invite's pinned key",
+            )),
+            PrimaryUnreached::FailedProof => Err(PairingFailure::new(
+                SessionErrorCode::PairingAuthenticationFailed,
+                "offered address failed identity verification",
+            )),
+            PrimaryUnreached::ConnectionFailed => Err(PairingFailure::new(
+                SessionErrorCode::PairingConnectionFailed,
+                "could not reach an offered address with the Invite's pinned key",
+            )),
+        },
     }
 }
 
@@ -388,6 +382,11 @@ pub enum Following {
     Refused,
 }
 
+/// Allocates the next monotonic observation sequence number from `counter`.
+pub fn next_observation(counter: &AtomicU64) -> u64 {
+    counter.fetch_add(1, Ordering::AcqRel) + 1
+}
+
 impl PairingHttpClient {
     /// Takes up following what the Serving Server tells, answering whether
     /// nothing did so already.
@@ -411,7 +410,7 @@ impl PairingHttpClient {
     /// Allocates the next monotonic observation sequence number for a request
     /// sent through this client.
     pub fn next_observation(&self) -> u64 {
-        self.observations.fetch_add(1, Ordering::AcqRel) + 1
+        next_observation(&self.observations)
     }
 }
 
@@ -933,6 +932,18 @@ impl std::error::Error for ConnectFailure {
     }
 }
 
+impl From<PeerAuthFailure> for AttemptFailure {
+    fn from(failure: PeerAuthFailure) -> Self {
+        match failure {
+            PeerAuthFailure::WrongPin { expected, actual } => Self::WrongPin { expected, actual },
+            PeerAuthFailure::Unsupported(decode) => Self::UnsupportedStrategy(decode),
+            PeerAuthFailure::Damaged(_)
+            | PeerAuthFailure::FailedProof(_)
+            | PeerAuthFailure::NotEligible => Self::FailedProof,
+        }
+    }
+}
+
 impl ConnectFailure {
     pub fn connection_failed(io: std::io::Error) -> Self {
         Self {
@@ -953,22 +964,8 @@ impl ConnectFailure {
     }
 
     pub fn from_peer_auth(failure: Option<PeerAuthFailure>, io: std::io::Error) -> Self {
-        let kind = match failure {
-            Some(PeerAuthFailure::WrongPin { expected, actual }) => {
-                AttemptFailure::WrongPin { expected, actual }
-            }
-            Some(PeerAuthFailure::Unsupported(decode)) => {
-                AttemptFailure::UnsupportedStrategy(decode)
-            }
-            Some(
-                PeerAuthFailure::Damaged(_)
-                | PeerAuthFailure::FailedProof(_)
-                | PeerAuthFailure::NotEligible,
-            ) => AttemptFailure::FailedProof,
-            None => AttemptFailure::ConnectionFailed,
-        };
         Self {
-            kind,
+            kind: failure.map_or(AttemptFailure::ConnectionFailed, AttemptFailure::from),
             io: Arc::new(io),
         }
     }
@@ -977,19 +974,9 @@ impl ConnectFailure {
         verifier_failure: Option<PeerAuthFailure>,
         err: ConnectionAuthError,
     ) -> Self {
-        let kind = match verifier_failure {
-            Some(PeerAuthFailure::WrongPin { expected, actual }) => {
-                AttemptFailure::WrongPin { expected, actual }
-            }
-            Some(PeerAuthFailure::Unsupported(decode)) => {
-                AttemptFailure::UnsupportedStrategy(decode)
-            }
-            Some(
-                PeerAuthFailure::Damaged(_)
-                | PeerAuthFailure::FailedProof(_)
-                | PeerAuthFailure::NotEligible,
-            ) => AttemptFailure::FailedProof,
-            None => match &err {
+        let kind = verifier_failure
+            .map(AttemptFailure::from)
+            .unwrap_or_else(|| match &err {
                 ConnectionAuthError::WrongServerPin { expected, actual } => {
                     AttemptFailure::WrongPin {
                         expected: *expected,
@@ -1000,8 +987,7 @@ impl ConnectFailure {
                     AttemptFailure::UnsupportedStrategy(*decode)
                 }
                 _ => AttemptFailure::FailedProof,
-            },
-        };
+            });
         Self {
             kind,
             io: Arc::new(std::io::Error::new(
@@ -1512,6 +1498,22 @@ pub struct AttemptFailures {
     pub refused: Option<RelayRefusal>,
 }
 
+/// The primary failure cause when no way reached the Serving Server.
+#[derive(Clone, Debug)]
+pub enum PrimaryUnreached {
+    /// A Relay refused the join for a user-actionable reason.
+    RelayRefused(RelayRefusal),
+    /// An endpoint presented an unrecognized newer identity format, strategy,
+    /// or algorithm.
+    UnsupportedStrategy,
+    /// An endpoint presented a valid identity with a different full 32-byte pin.
+    WrongPin,
+    /// An endpoint presented a damaged leaf or failed cryptographic proof.
+    FailedProof,
+    /// Only generic transport/connection failures occurred.
+    ConnectionFailed,
+}
+
 impl AttemptFailures {
     /// Records one failed connection attempt's classification.
     pub fn record(&mut self, kind: &AttemptFailure) {
@@ -1530,6 +1532,36 @@ impl AttemptFailures {
         self.unsupported_strategy |= other.unsupported_strategy;
         self.failed_proof |= other.failed_proof;
         self.refused_also(other.refused.clone());
+    }
+
+    /// Selects the primary failure cause across all failed attempts, preferring
+    /// an actionable Relay refusal over attempt-local identity failures so a
+    /// stale direct address presenting another key does not hide a Relay remedy.
+    pub fn primary(&self) -> PrimaryUnreached {
+        if let Some(refusal) = self.actionable_relay_refusal() {
+            PrimaryUnreached::RelayRefused(refusal.clone())
+        } else if self.unsupported_strategy {
+            PrimaryUnreached::UnsupportedStrategy
+        } else if self.wrong_pin {
+            PrimaryUnreached::WrongPin
+        } else if self.failed_proof {
+            PrimaryUnreached::FailedProof
+        } else if let Some(refusal) = &self.refused {
+            PrimaryUnreached::RelayRefused(refusal.clone())
+        } else {
+            PrimaryUnreached::ConnectionFailed
+        }
+    }
+
+    fn actionable_relay_refusal(&self) -> Option<&RelayRefusal> {
+        self.refused.as_ref().filter(|refusal| {
+            matches!(
+                refusal.code,
+                SessionErrorCode::RelayLoginNeeded
+                    | SessionErrorCode::RelayDifferentAccounts
+                    | SessionErrorCode::RelayCapReached
+            )
+        })
     }
 
     /// Holds `refused` as why a Relay way was refused where nothing is held
@@ -2987,47 +3019,6 @@ mod tests {
         (address, task)
     }
 
-    /// Builds a `TlsAcceptor` presenting a well-formed RFC 9925 leaf with an
-    /// unrecognized future identity strategy byte (`0x04`).
-    fn unsupported_strategy_stand_in(identity: &IdentityMaterial) -> TlsAcceptor {
-        let leaf = crate::pq::leaf::testing::custom_unsigned_leaf(
-            0x01,
-            0x04,
-            identity.identity().spki_der(),
-            None,
-        );
-        let certified = crate::pq::tls::certified_custom_leaf(leaf, &identity.signer);
-        let resolver = Arc::new(SingleCertAndKey::from(certified));
-        let pq = crate::pq::pq_server_config_with_resolver(
-            resolver,
-            Arc::new(AllowAnyClient),
-            vec![MULTIPLEXED.to_vec()],
-        )
-        .unwrap();
-        TlsAcceptor::from(pq.config)
-    }
-
-    /// Builds a `TlsAcceptor` presenting `identity`'s exact pinned leaf but
-    /// corrupting every TLS 1.3 `CertificateVerify` signature byte.
-    fn corrupt_proof_stand_in(identity: &IdentityMaterial) -> TlsAcceptor {
-        let honest_signer = identity.signer.clone();
-        let bad_signer = shaman_identity::IdentitySigner::new(
-            shaman_identity::CallbackSigner::new(identity.identity().clone(), move |message| {
-                let mut sig = honest_signer.sign(message)?;
-                sig[0] ^= 0xFF;
-                Ok(sig)
-            }),
-        );
-        let pq = crate::pq::pq_server_config(
-            &bad_signer,
-            Arc::new(AllowAnyClient),
-            vec![MULTIPLEXED.to_vec()],
-            true,
-        )
-        .unwrap();
-        TlsAcceptor::from(pq.config)
-    }
-
     /// A wrong-pin way racing a valid direct way or valid relay way fails only
     /// its own attempt; the valid route wins and attaches its proven
     /// [`AuthenticatedServerConnection`] to the winning carrier and enrollment.
@@ -3210,10 +3201,14 @@ mod tests {
     async fn unsupported_strategy_and_failed_proof_stay_attempt_scoped() {
         let pinned = IdentityMaterial::fresh();
         let valid = DirectStandIn::start(&pinned, Treating::Answering).await;
-        let (unsupported_addr, unsupported_task) =
-            start_custom_tls_stand_in(unsupported_strategy_stand_in(&pinned), "ok").await;
+        let (unsupported_addr, unsupported_task) = start_custom_tls_stand_in(
+            crate::pq::tls::test_acceptors::unsupported_strategy(&pinned),
+            "ok",
+        )
+        .await;
         let (bad_proof_addr, bad_proof_task) =
-            start_custom_tls_stand_in(corrupt_proof_stand_in(&pinned), "ok").await;
+            start_custom_tls_stand_in(crate::pq::tls::test_acceptors::corrupt_proof(&pinned), "ok")
+                .await;
 
         let silent_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await

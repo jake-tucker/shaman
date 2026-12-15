@@ -834,7 +834,6 @@ fn wrong_pin_and_corrupt_server_signature_abort_without_disclosing_client_leaf_o
             actual: impostor_server.fingerprint(),
         })
     );
-    assert_eq!(client_tls.verifier.wrong_pin_rejections(), 1);
     assert_eq!(server_tls.verifier.eligibility_checks(), 0);
     assert_eq!(client_sign_calls.load(Ordering::Acquire), 0);
     assert_client_emitted_only_fatal_alert(&client_reply, &secrets, &token);

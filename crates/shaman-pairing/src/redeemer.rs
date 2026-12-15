@@ -41,9 +41,9 @@ use super::{
     PairingHealth, PairingProtocol, ParsedInvite, RelayWays, STREAMS_AT_ONCE, ToldOffer,
     WslTransport, author_header, canonical_relay,
     client::{
-        Answer, AnswerBody, Answered, CheckedConnection, DirectProxies, Following, NoAnswer,
-        PairingHttpClient, PinnedTls, RequestBody, StrongClient, Unanswered, WayAttempt, WayDialer,
-        dial_enrollment, first_answer,
+        Answer, AnswerBody, Answered, AttemptFailures, CheckedConnection, DirectProxies, Following,
+        NoAnswer, PairingHttpClient, PinnedTls, PrimaryUnreached, RequestBody, StrongClient,
+        Unanswered, WayAttempt, WayDialer, dial_enrollment, first_answer, next_observation,
     },
     compression::{self, Gunzipped},
     internal_pairing_failure, machine_hostname, parse_invite, passed_on, platform_wsl_transport,
@@ -81,21 +81,29 @@ fn saved_identity_details(identity: &CanonicalIdentity) -> SavedIdentityDetails 
     }
 }
 
+/// Identifies one Pairing instance across maps keyed by pairing lifetime:
+/// its pinned full 32-byte Serving fingerprint and its local generation.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct PairingKey(Fingerprint, u64);
+
+impl PairingKey {
+    fn of(remote: &StoredRemote) -> Self {
+        Self(remote.server_pin, remote.generation)
+    }
+}
+
 /// A Remote this Server is removing, from asking it to withdraw until its
-/// record has gone, however that ends. Keyed by `(server_pin, generation)`
-/// with a reference count so overlapping removals or a replacement pairing
-/// cannot interfere with each other.
+/// record has gone, however that ends. Keyed by [`PairingKey`] with a
+/// reference count so overlapping removals or a replacement pairing cannot
+/// interfere with each other.
 struct Withdrawing<'a> {
-    withdrawing: &'a StdMutex<HashMap<(Fingerprint, u64), usize>>,
-    key: (Fingerprint, u64),
+    withdrawing: &'a StdMutex<HashMap<PairingKey, usize>>,
+    key: PairingKey,
 }
 
 impl<'a> Withdrawing<'a> {
-    fn begin(
-        withdrawing: &'a StdMutex<HashMap<(Fingerprint, u64), usize>>,
-        remote: &StoredRemote,
-    ) -> Self {
-        let key = (remote.server_pin, remote.generation);
+    fn begin(withdrawing: &'a StdMutex<HashMap<PairingKey, usize>>, remote: &StoredRemote) -> Self {
+        let key = PairingKey::of(remote);
         *withdrawing
             .lock()
             .expect("withdrawing Remote lock is not poisoned")
@@ -232,6 +240,34 @@ pub trait RedeemerHooks: Send + Sync {
     fn changed(&self, redeemer: &Redeemer);
 }
 
+/// Attempt-scoped outcome of probing a paired Remote: the wire [`RemoteHealth`]
+/// together with attempt-local identity failure facts so internal callers
+/// (such as WSL wake supervision) can distinguish a wrong server pin from a
+/// booting or offline server without marking the Pairing revoked.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RemoteProbe {
+    pub health: RemoteHealth,
+    /// Whether an attempt during this probe observed a valid identity whose
+    /// full 32-byte pin differed from the paired Server's pinned key (and no
+    /// eligible way succeeded).
+    pub wrong_pin: bool,
+    /// Whether an attempt during this probe observed an unrecognized newer
+    /// identity format, strategy, or algorithm (and no eligible way succeeded).
+    pub unsupported_strategy: bool,
+}
+
+impl RemoteProbe {
+    /// A probe that reached the pinned Server (or has no attempt-local identity
+    /// failure flags to attach).
+    pub const fn answered(health: RemoteHealth) -> Self {
+        Self {
+            health,
+            wrong_pin: false,
+            unsupported_strategy: false,
+        }
+    }
+}
+
 /// What checking the connections a Remote is asked over found: how many
 /// answered and are kept, how many stood silent and were given up, and how
 /// many were still being made and were abandoned, each failing whatever
@@ -265,11 +301,6 @@ pub struct StoredMadeOffer {
     pub withdrawn: bool,
 }
 
-/// Latest `(observation_seq, status)` recorded for each Pairing
-/// `(server_pin, generation)` so delayed or obsolete responses from earlier
-/// requests cannot overwrite newer status observations.
-type StatusObservations = HashMap<(Fingerprint, u64), (u64, RemoteStatus)>;
-
 /// The redeeming side of Pairing: what redeems Invites, and owns the Remotes
 /// they form, their records in `remotes.json` under its directory. Cloning
 /// it shares the one redeemer.
@@ -294,17 +325,17 @@ pub struct Redeemer {
     /// Moves on each time a Remote says what this Server may do there, whether
     /// or not that changes what it last said.
     grants_said: Arc<watch::Sender<u64>>,
-    /// How many times each Pairing — keyed by `(server_pin, generation)` — has
-    /// told its Grant over the live stream (`OFFERED_RELAYS_PATH`): a `/health`
-    /// probe begun before a live update cannot overwrite what that stream told.
-    grants_told: Arc<StdMutex<HashMap<(Fingerprint, u64), u64>>>,
+    /// How many times each Pairing has told its Grant over the live stream
+    /// (`OFFERED_RELAYS_PATH`): a `/health` probe begun before a live update
+    /// cannot overwrite what that stream told.
+    grants_told: Arc<StdMutex<HashMap<PairingKey, u64>>>,
     /// Monotonic observation clock shared with every [`PairingHttpClient`] made
     /// by this redeemer, used to fence obsolete status writes.
     observations: Arc<AtomicU64>,
-    /// Latest `(observation_seq, status)` recorded for each Pairing
-    /// `(server_pin, generation)` so delayed or obsolete responses from earlier
-    /// requests cannot overwrite newer status observations.
-    status_seq: Arc<StdMutex<StatusObservations>>,
+    /// Latest `(observation_seq, status)` recorded for each Pairing so delayed
+    /// or obsolete responses from earlier requests cannot overwrite newer
+    /// status observations.
+    status_seq: Arc<StdMutex<HashMap<PairingKey, (u64, RemoteStatus)>>>,
     /// Moves on with every change to what the Remotes' records hold — one
     /// paired, renamed, removed, its Icon chosen, its status or its ways
     /// changed — so what lists them to a reader lists them anew.
@@ -320,11 +351,10 @@ pub struct Redeemer {
     /// The pinned-key TLS each Remote is asked through, by the Remote's
     /// name, kept from one client to the next rather than built for each.
     remote_tls: Arc<StdMutex<HashMap<String, KeptTls>>>,
-    /// The Pairings `(server_pin, generation)` this Server is removing: asked
-    /// to withdraw, their records yet to go. What such a Remote refuses
-    /// meanwhile is its having done as asked, and never its removing this
-    /// Server.
-    withdrawing: Arc<StdMutex<HashMap<(Fingerprint, u64), usize>>>,
+    /// The Pairings this Server is removing: asked to withdraw, their records
+    /// yet to go. What such a Remote refuses meanwhile is its having done as
+    /// asked, and never its removing this Server.
+    withdrawing: Arc<StdMutex<HashMap<PairingKey, usize>>>,
     /// What awaits each Remote's answer, by the Remote's name, for as long as
     /// anything does.
     awaiting: Arc<StdMutex<HashMap<String, Weak<Awaiting>>>>,
@@ -481,7 +511,18 @@ impl Redeemer {
     /// Allocates the next monotonic observation sequence number for fencing
     /// status writes across concurrent requests and probes.
     fn next_observation(&self) -> u64 {
-        self.observations.fetch_add(1, Ordering::AcqRel) + 1
+        next_observation(&self.observations)
+    }
+
+    /// The currently stored [`RemoteStatus`] of `remote`'s exact Pairing, or
+    /// `None` if that Pairing no longer stands.
+    fn current_pairing_status(&self, remote: &StoredRemote) -> Option<RemoteStatus> {
+        self.remotes
+            .read()
+            .expect("Remote record lock is not poisoned")
+            .iter()
+            .find(|stored| same_pairing(stored, remote))
+            .map(|stored| stored.remote.status)
     }
 
     /// Whether this Server is removing `remote`, having asked it to withdraw,
@@ -492,7 +533,7 @@ impl Redeemer {
             .withdrawing
             .lock()
             .expect("withdrawing Remote lock is not poisoned")
-            .contains_key(&(remote.server_pin, remote.generation));
+            .contains_key(&PairingKey::of(remote));
         removing
             || !self
                 .remotes
@@ -700,15 +741,42 @@ impl Redeemer {
         &self,
         name: &str,
     ) -> std::result::Result<RemoteHealth, PairingFailure> {
+        self.probe_remote_with_facts(name)
+            .await
+            .map(|probe| probe.health)
+    }
+
+    /// Like [`Self::probe_remote`], returning [`RemoteProbe`] so internal
+    /// callers can inspect attempt-scoped wrong-pin / unsupported-strategy
+    /// facts without conflating them with an authenticated revocation.
+    pub async fn probe_remote_with_facts(
+        &self,
+        name: &str,
+    ) -> std::result::Result<RemoteProbe, PairingFailure> {
         let remote = self.stored_remote(name)?;
         let _awaiting = self.await_answer(name, 0)?;
         let started = self.next_observation();
-        match self.probe_remote_connection(&remote).await {
-            Ok(health) => Ok(health),
+        match self.probe_remote_connection_with_facts(&remote).await {
+            Ok(health) => Ok(RemoteProbe::answered(health)),
             // Unavailable as any Remote no way reaches is — including wrong-pin
             // or unsupported-identity attempts, which never revoke a Pairing —
             // saying why where its user can do something about it.
-            Err(error)
+            Err(ProbeConnectionError::Unreached(failures)) => {
+                let failure = remote_unreached_failure(&failures);
+                let health = RemoteHealth {
+                    protocol_version: None,
+                    status: RemoteStatus::Unavailable,
+                    unreachable: failure.unreachable,
+                    host: None,
+                };
+                self.record_remote_status(&remote, health.status, started);
+                Ok(RemoteProbe {
+                    health,
+                    wrong_pin: failures.wrong_pin,
+                    unsupported_strategy: failures.unsupported_strategy,
+                })
+            }
+            Err(ProbeConnectionError::Failure(error))
                 if matches!(
                     error.code,
                     SessionErrorCode::PairingConnectionFailed | SessionErrorCode::RelayCapReached
@@ -721,9 +789,9 @@ impl Redeemer {
                     host: None,
                 };
                 self.record_remote_status(&remote, health.status, started);
-                Ok(health)
+                Ok(RemoteProbe::answered(health))
             }
-            Err(error) => Err(error),
+            Err(ProbeConnectionError::Failure(error)) => Err(error),
         }
     }
 
@@ -877,16 +945,11 @@ impl Redeemer {
             async move { judge_carried(answer, repeatable, client) }
         })
         .await?;
-        self.classify_remote_response(
-            &remote,
-            &client,
-            answered.way,
-            &answered.server,
-            answered.observation,
-            answered.value,
-        )
-        .await
-        .map(|answer| Carried::Answered(answer.map(|body| body.until(self.pairing_ended(&remote)))))
+        self.classify_remote_response(&remote, &client, answered)
+            .await
+            .map(|answer| {
+                Carried::Answered(answer.map(|body| body.until(self.pairing_ended(&remote))))
+            })
     }
 
     /// What resolves once the Pairing `remote` was asked under no longer
@@ -1129,7 +1192,7 @@ impl Redeemer {
     }
 
     fn forget_pairing_epochs(&self, remote: &StoredRemote) {
-        let key = (remote.server_pin, remote.generation);
+        let key = PairingKey::of(remote);
         self.grants_told
             .lock()
             .expect("Grant told epoch lock is not poisoned")
@@ -1144,7 +1207,7 @@ impl Redeemer {
         self.grants_told
             .lock()
             .expect("Grant told epoch lock is not poisoned")
-            .get(&(remote.server_pin, remote.generation))
+            .get(&PairingKey::of(remote))
             .copied()
             .unwrap_or(0)
     }
@@ -1615,9 +1678,7 @@ impl Redeemer {
                 .grants_told
                 .lock()
                 .expect("Grant told epoch lock is not poisoned");
-            let epoch = told
-                .entry((followed.server_pin, followed.generation))
-                .or_default();
+            let epoch = told.entry(PairingKey::of(followed)).or_default();
             *epoch = epoch.wrapping_add(1);
         }
         drop(_changing);
@@ -1855,7 +1916,7 @@ impl Redeemer {
         if self.is_withdrawing(remote) {
             return false;
         }
-        let key = (remote.server_pin, remote.generation);
+        let key = PairingKey::of(remote);
         // A Remote answering as it did is the common case: asked of every
         // answer, it costs a look and no more, while still advancing the
         // observation fence so older in-flight responses cannot clobber it.
@@ -1946,7 +2007,19 @@ impl Redeemer {
         &self,
         remote: &StoredRemote,
     ) -> std::result::Result<RemoteHealth, PairingFailure> {
-        let client = self.pairing_client(remote).await?;
+        self.probe_remote_connection_with_facts(remote)
+            .await
+            .map_err(ProbeConnectionError::into_failure)
+    }
+
+    async fn probe_remote_connection_with_facts(
+        &self,
+        remote: &StoredRemote,
+    ) -> std::result::Result<RemoteHealth, ProbeConnectionError> {
+        let client = self
+            .pairing_client(remote)
+            .await
+            .map_err(ProbeConnectionError::Failure)?;
         let told_before = self.grant_told_epoch(remote);
         let protocol = self.protocol;
         let asking = || {
@@ -1963,7 +2036,12 @@ impl Redeemer {
             },
             Revoked,
         }
-        let answered = first_remote_answer(remote, &client, asking, |answer| async {
+        let ways = remote
+            .dialling_order()
+            .into_iter()
+            .filter(|way| client.dialer.dials(way))
+            .collect::<Vec<_>>();
+        let answered = first_answer(&client, &ways, asking, |answer| async {
             match answer {
                 Ok(response) if response.status().is_success() => {
                     match small_answer::<PairingHealth>(response).await {
@@ -2018,11 +2096,15 @@ impl Redeemer {
                 Ok(_) | Err(_) => WayAttempt::TryNext,
             }
         })
-        .await?;
+        .await
+        .map_err(|no_answer| match no_answer {
+            NoAnswer::Refused(failure) => ProbeConnectionError::Failure(failure),
+            NoAnswer::Unreached(failures) => ProbeConnectionError::Unreached(failures),
+        })?;
         match answered.value {
             ProbeAnswer::Revoked => {
                 if self.is_withdrawing(remote) {
-                    return Err(Self::removed_here());
+                    return Err(ProbeConnectionError::Failure(Self::removed_here()));
                 }
                 if self.record_authenticated_revocation(
                     remote,
@@ -2031,10 +2113,23 @@ impl Redeemer {
                     answered.observation,
                 ) {
                     self.refused_by(remote);
+                    return Ok(RemoteHealth {
+                        protocol_version: None,
+                        status: RemoteStatus::Revoked,
+                        unreachable: None,
+                        host: None,
+                    });
+                }
+                // Obsolete or superseded 401: never surface a stale revocation
+                // to callers.
+                if self.is_withdrawing(remote) {
+                    return Err(ProbeConnectionError::Failure(Self::removed_here()));
                 }
                 Ok(RemoteHealth {
                     protocol_version: None,
-                    status: RemoteStatus::Revoked,
+                    status: self
+                        .current_pairing_status(remote)
+                        .unwrap_or(RemoteStatus::Unavailable),
                     unreachable: None,
                     host: None,
                 })
@@ -2183,21 +2278,33 @@ impl Redeemer {
         &self,
         remote: &StoredRemote,
         client: &Arc<PairingHttpClient>,
-        way: Way,
-        server: &AuthenticatedServerConnection,
-        observation: u64,
-        response: http::Response<RemoteBody>,
+        answered: Answered<http::Response<RemoteBody>>,
     ) -> std::result::Result<http::Response<RemoteBody>, PairingFailure> {
+        let Answered {
+            way,
+            server,
+            observation,
+            value: response,
+        } = answered;
         if response.status() == StatusCode::UNAUTHORIZED {
             if self.is_withdrawing(remote) {
                 return Err(Self::removed_here());
             }
-            if self.record_authenticated_revocation(remote, server, Some(way), observation) {
+            if self.record_authenticated_revocation(remote, &server, Some(way), observation) {
                 self.refused_by(remote);
+                return Err(PairingFailure::new(
+                    SessionErrorCode::PairingAuthenticationFailed,
+                    "Remote refused this Server's key",
+                ));
+            }
+            // Obsolete or superseded 401: never surface a stale revocation
+            // (`PairingAuthenticationFailed`) to callers.
+            if self.is_withdrawing(remote) {
+                return Err(Self::removed_here());
             }
             return Err(PairingFailure::new(
-                SessionErrorCode::PairingAuthenticationFailed,
-                "Remote refused this Server's key",
+                SessionErrorCode::PairingConnectionFailed,
+                "Remote authentication response was superseded",
             ));
         }
         // Nothing a Remote too old to be spoken with answers is passed on,
@@ -2701,6 +2808,73 @@ fn behind_status(code: SessionErrorCode) -> Option<RemoteStatus> {
     }
 }
 
+/// Internal error from [`Redeemer::probe_remote_connection_with_facts`]
+/// preserving raw [`AttemptFailures`] so [`Redeemer::probe_remote_with_facts`]
+/// can report both the primary [`PairingFailure`] (including actionable Relay
+/// remedies) and attempt-scoped identity failure flags.
+enum ProbeConnectionError {
+    Unreached(AttemptFailures),
+    Failure(PairingFailure),
+}
+
+impl ProbeConnectionError {
+    fn into_failure(self) -> PairingFailure {
+        match self {
+            Self::Unreached(failures) => remote_unreached_failure(&failures),
+            Self::Failure(failure) => failure,
+        }
+    }
+}
+
+/// Maps attempt-scoped [`AttemptFailures`] for an existing paired Remote into a
+/// [`PairingFailure`].
+///
+/// Prefers actionable Relay refusals over attempt-local identity failures so a
+/// stale direct address never masks a Relay remedy, and never emits
+/// `PairingAuthenticationFailed` so only an authenticated HTTP 401 from the
+/// pinned Serving Server can mark a Pairing revoked.
+fn remote_unreached_failure(failures: &AttemptFailures) -> PairingFailure {
+    match failures.primary() {
+        PrimaryUnreached::RelayRefused(refusal) => {
+            if refusal.code == SessionErrorCode::RelayCapReached {
+                PairingFailure::refused(refusal)
+            } else if matches!(
+                refusal.code,
+                SessionErrorCode::RelayLoginNeeded | SessionErrorCode::RelayDifferentAccounts
+            ) {
+                PairingFailure {
+                    code: SessionErrorCode::PairingConnectionFailed,
+                    message: refusal.message,
+                    unreachable: refusal.unreachable,
+                    said_by_the_other: false,
+                    identity_problem: None,
+                }
+            } else {
+                PairingFailure::new(
+                    SessionErrorCode::PairingConnectionFailed,
+                    "could not reach Remote at any paired address",
+                )
+            }
+        }
+        PrimaryUnreached::UnsupportedStrategy => PairingFailure::new(
+            SessionErrorCode::PairingConnectionFailed,
+            "Update Shaman on this machine to recognise this identity.",
+        ),
+        PrimaryUnreached::WrongPin => PairingFailure::new(
+            SessionErrorCode::PairingConnectionFailed,
+            "Remote presented a key other than its pinned key",
+        ),
+        PrimaryUnreached::FailedProof => PairingFailure::new(
+            SessionErrorCode::PairingConnectionFailed,
+            "Remote failed identity verification",
+        ),
+        PrimaryUnreached::ConnectionFailed => PairingFailure::new(
+            SessionErrorCode::PairingConnectionFailed,
+            "could not reach Remote at any paired address",
+        ),
+    }
+}
+
 /// Asks `remote` as [`first_answer`] does, by those of its ways this Server
 /// dials ([`WayDialer::dials`]), in the order each kind is dialled in.
 ///
@@ -2727,56 +2901,7 @@ where
     match first_answer(client, &ways, asking, judging).await {
         Ok(answered) => Ok(answered),
         Err(NoAnswer::Refused(failure)) => Err(failure),
-        Err(NoAnswer::Unreached(failures)) => {
-            if failures.unsupported_strategy {
-                Err(PairingFailure::new(
-                    SessionErrorCode::PairingConnectionFailed,
-                    "Update Shaman on this machine to recognise this identity.",
-                ))
-            } else if failures.wrong_pin {
-                Err(PairingFailure::new(
-                    SessionErrorCode::PairingConnectionFailed,
-                    "Remote presented a key other than its pinned key",
-                ))
-            } else if failures.failed_proof {
-                Err(PairingFailure::new(
-                    SessionErrorCode::PairingConnectionFailed,
-                    "Remote failed identity verification",
-                ))
-            } else if let Some(refusal) = failures.refused {
-                // A Relay way refused for its cap on the Account says why no way
-                // reached the Remote, where its user can do something about it.
-                if refusal.code == SessionErrorCode::RelayCapReached {
-                    Err(PairingFailure::refused(refusal))
-                } else if matches!(
-                    refusal.code,
-                    SessionErrorCode::RelayLoginNeeded | SessionErrorCode::RelayDifferentAccounts
-                ) {
-                    // So does one refused for want of a Login there, or for the two
-                    // Servers' Logins there standing under different Accounts, though the
-                    // Remote reads Unreachable like any other no way reached, and is
-                    // tried again as one is: another of its ways may answer meanwhile,
-                    // and a login from any Server of either Account may join them.
-                    Err(PairingFailure {
-                        code: SessionErrorCode::PairingConnectionFailed,
-                        message: refusal.message,
-                        unreachable: refusal.unreachable,
-                        said_by_the_other: false,
-                        identity_problem: None,
-                    })
-                } else {
-                    Err(PairingFailure::new(
-                        SessionErrorCode::PairingConnectionFailed,
-                        "could not reach Remote at any paired address",
-                    ))
-                }
-            } else {
-                Err(PairingFailure::new(
-                    SessionErrorCode::PairingConnectionFailed,
-                    "could not reach Remote at any paired address",
-                ))
-            }
-        }
+        Err(NoAnswer::Unreached(failures)) => Err(remote_unreached_failure(&failures)),
     }
 }
 
@@ -3704,10 +3829,12 @@ mod tests {
                 .classify_remote_response(
                     &remote,
                     &client,
-                    way.clone(),
-                    &server_auth,
-                    obs1,
-                    conflict(mismatch),
+                    Answered {
+                        way: way.clone(),
+                        server: server_auth.clone(),
+                        observation: obs1,
+                        value: conflict(mismatch),
+                    },
                 )
                 .await
                 .is_ok_and(|response| response.status() == StatusCode::CONFLICT),
@@ -3718,10 +3845,12 @@ mod tests {
             .classify_remote_response(
                 &remote,
                 &client,
-                way,
-                &server_auth,
-                obs2,
-                conflict(vec![b' '; PAIRING_ANSWER_BUDGET + 1]),
+                Answered {
+                    way,
+                    server: server_auth,
+                    observation: obs2,
+                    value: conflict(vec![b' '; PAIRING_ANSWER_BUDGET + 1]),
+                },
             )
             .await
             .err()
@@ -4531,44 +4660,6 @@ mod tests {
         Way::Direct(address)
     }
 
-    fn unsupported_strategy_tls(identity: &IdentityMaterial) -> tokio_rustls::TlsAcceptor {
-        let leaf = crate::pq::leaf::testing::custom_unsigned_leaf(
-            0x01,
-            0x04,
-            identity.identity().spki_der(),
-            None,
-        );
-        let certified = crate::pq::tls::certified_custom_leaf(leaf, &identity.signer);
-        let resolver = Arc::new(rustls::sign::SingleCertAndKey::from(certified));
-        let pq = crate::pq::pq_server_config_with_resolver(
-            resolver,
-            Arc::new(AllowAnyClient),
-            vec![super::super::MULTIPLEXED.to_vec()],
-        )
-        .unwrap();
-        tokio_rustls::TlsAcceptor::from(pq.config)
-    }
-
-    fn corrupt_proof_tls(identity: &IdentityMaterial) -> tokio_rustls::TlsAcceptor {
-        let honest = identity.signer.clone();
-        let bad = shaman_identity::IdentitySigner::new(shaman_identity::CallbackSigner::new(
-            identity.identity().clone(),
-            move |msg| {
-                let mut sig = honest.sign(msg)?;
-                sig[0] ^= 0xFF;
-                Ok(sig)
-            },
-        ));
-        let pq = crate::pq::pq_server_config(
-            &bad,
-            Arc::new(AllowAnyClient),
-            vec![super::super::MULTIPLEXED.to_vec()],
-            true,
-        )
-        .unwrap();
-        tokio_rustls::TlsAcceptor::from(pq.config)
-    }
-
     fn holding_with_ways(
         redeemer: Redeemer,
         serving: &IdentityMaterial,
@@ -4655,8 +4746,12 @@ mod tests {
                 .unwrap()
         })
         .await;
-        let unsupported_way = custom_tls_way(unsupported_strategy_tls(&serving)).await;
-        let bad_proof_way = custom_tls_way(corrupt_proof_tls(&serving)).await;
+        let unsupported_way = custom_tls_way(crate::pq::tls::test_acceptors::unsupported_strategy(
+            &serving,
+        ))
+        .await;
+        let bad_proof_way =
+            custom_tls_way(crate::pq::tls::test_acceptors::corrupt_proof(&serving)).await;
 
         let saved_grant = PeerGrant::new(
             [
@@ -5039,7 +5134,15 @@ mod tests {
             assert_eq!(healthy.status, RemoteStatus::Available);
 
             release_first.notify_one();
-            let _ = stale_revocation.await.unwrap();
+            let stale_health = stale_revocation
+                .await
+                .unwrap()
+                .unwrap_or_else(|failure| panic!("{}", failure.message));
+            assert_eq!(
+                stale_health.status,
+                RemoteStatus::Available,
+                "obsolete 401 probe must not return RemoteStatus::Revoked to caller"
+            );
             assert_eq!(
                 redeemer
                     .stored_remote("workstation")
@@ -5055,6 +5158,109 @@ mod tests {
                 0,
                 "obsolete 401 must not fire revocation hooks"
             );
+            redeemer.shutdown().await;
+        }
+
+        // 2b. Stale `401 Unauthorized` on `ask_remote` (`classify_remote_response`)
+        //     arriving after a newer `200 OK` must not return
+        //     `PairingAuthenticationFailed`, overwrite `Available`, or fire hooks.
+        {
+            let data = tempfile::tempdir().unwrap();
+            let serving = IdentityMaterial::fresh();
+            let first_reached = Arc::new(tokio::sync::Notify::new());
+            let release_first = Arc::new(tokio::sync::Notify::new());
+            let api_calls = Arc::new(AtomicUsize::new(0));
+            let way = answering_at(&serving, {
+                let first_reached = Arc::clone(&first_reached);
+                let release_first = Arc::clone(&release_first);
+                let api_calls = Arc::clone(&api_calls);
+                move |request| {
+                    let first_reached = Arc::clone(&first_reached);
+                    let release_first = Arc::clone(&release_first);
+                    let api_calls = Arc::clone(&api_calls);
+                    async move {
+                        let base = http::Response::builder().header(
+                            PAIRING_PROTOCOL_HEADER,
+                            PairingProtocol::CURRENT.header_value(),
+                        );
+                        if !request.uri().path().starts_with(PEER_API_PREFIX) {
+                            return base
+                                .status(StatusCode::NOT_FOUND)
+                                .body(Full::<Bytes>::default())
+                                .unwrap();
+                        }
+                        let call = api_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                        if call == 1 {
+                            first_reached.notify_one();
+                            release_first.notified().await;
+                            base.status(StatusCode::UNAUTHORIZED)
+                                .body(Full::<Bytes>::default())
+                                .unwrap()
+                        } else {
+                            base.status(StatusCode::OK)
+                                .body(Full::new(Bytes::from_static(b"ok")))
+                                .unwrap()
+                        }
+                    }
+                }
+            })
+            .await;
+
+            let redeemer = holding(redeemer(&data), &serving, way);
+            let refusals = Arc::new(Refusals::default());
+            redeemer.attach(refusals.clone());
+
+            let stale_ask = tokio::spawn({
+                let redeemer = redeemer.clone();
+                async move {
+                    redeemer
+                        .ask_remote(
+                            "workstation",
+                            Request::get("/v1/sessions")
+                                .body(Full::<Bytes>::default())
+                                .unwrap(),
+                            None,
+                            1024,
+                        )
+                        .await
+                }
+            });
+            first_reached.notified().await;
+
+            let newer_ask = redeemer
+                .ask_remote(
+                    "workstation",
+                    Request::get("/v1/sessions")
+                        .body(Full::<Bytes>::default())
+                        .unwrap(),
+                    None,
+                    1024,
+                )
+                .await
+                .unwrap_or_else(|failure| panic!("{}", failure.message));
+            assert!(matches!(newer_ask, Carried::Answered(_)));
+
+            release_first.notify_one();
+            let stale_err = stale_ask
+                .await
+                .unwrap()
+                .err()
+                .expect("superseded 401 returns a non-revocation failure");
+            assert_eq!(
+                stale_err.code,
+                SessionErrorCode::PairingConnectionFailed,
+                "obsolete 401 on ask_remote must not return PairingAuthenticationFailed"
+            );
+            assert_eq!(
+                redeemer
+                    .stored_remote("workstation")
+                    .ok()
+                    .unwrap()
+                    .remote
+                    .status,
+                RemoteStatus::Available
+            );
+            assert_eq!(refusals.0.load(Ordering::SeqCst), 0);
             redeemer.shutdown().await;
         }
 
@@ -5448,6 +5654,127 @@ mod tests {
                     crate::protocol::PostureCeiling::Ask,
                 ))
             );
+            redeemer.shutdown().await;
+        }
+    }
+
+    /// When a stale direct address presents a wrong pin while the paired Relay
+    /// way returns an actionable refusal (login needed or account cap reached),
+    /// the probe prefers the Relay's actionable `UnreachableReason` while still
+    /// reporting `wrong_pin: true` on [`RemoteProbe`] and never marking the
+    /// remote `Revoked`.
+    #[tokio::test]
+    async fn mixed_wrong_pin_and_relay_refusal_prefers_actionable_relay_remedy() {
+        struct RefusingRelays {
+            refusal: crate::RelayRefusal,
+        }
+
+        impl RelayWays for RefusingRelays {
+            fn served_through(&self, _relay: &str) -> Option<String> {
+                None
+            }
+
+            fn chosen(&self, _relay: &str) -> bool {
+                true
+            }
+
+            fn join(
+                &self,
+                _relay: String,
+                _server: Fingerprint,
+                _wanted: crate::Wanted,
+            ) -> crate::RelayJoin {
+                let refusal = self.refusal.clone();
+                Box::pin(async move { Err(std::io::Error::other(refusal)) })
+            }
+        }
+
+        let serving = IdentityMaterial::fresh();
+        let impostor = IdentityMaterial::fresh();
+        let wrong_way = answering_at(&impostor, |_| async {
+            http::Response::builder()
+                .status(StatusCode::OK)
+                .body(Full::new(Bytes::from_static(b"{}")))
+                .unwrap()
+        })
+        .await;
+        let relay_url = "https://relay.example.com".to_owned();
+        let relay_way = Way::Relay(relay_url.clone());
+
+        for (code, unreachable) in [
+            (
+                SessionErrorCode::RelayLoginNeeded,
+                crate::protocol::UnreachableReason::RelayLoginNeeded {
+                    relay: relay_url.clone(),
+                },
+            ),
+            (
+                SessionErrorCode::RelayCapReached,
+                crate::protocol::UnreachableReason::RelayCapReached {
+                    relay: relay_url.clone(),
+                    limit: 4,
+                },
+            ),
+        ] {
+            let data = tempfile::tempdir().unwrap();
+            let redeemer = holding_with_ways(
+                redeemer(&data),
+                &serving,
+                vec![wrong_way.clone(), relay_way.clone()],
+                PeerGrant::new(
+                    [PeerCapability::SessionsRead],
+                    crate::protocol::PostureCeiling::Ask,
+                ),
+            );
+            redeemer.reach_relays_through(Arc::new(RefusingRelays {
+                refusal: crate::RelayRefusal {
+                    code,
+                    message: "relay refused join".to_owned(),
+                    unreachable: Some(unreachable.clone()),
+                },
+            }));
+            let refusals = Arc::new(Refusals::default());
+            redeemer.attach(refusals.clone());
+
+            let probe = redeemer
+                .probe_remote_with_facts("workstation")
+                .await
+                .unwrap_or_else(|failure| panic!("{}", failure.message));
+            assert_eq!(probe.health.status, RemoteStatus::Unavailable);
+            assert_eq!(
+                probe.health.unreachable,
+                Some(unreachable.clone()),
+                "actionable relay refusal must win over stale wrong-pin direct address"
+            );
+            assert!(
+                probe.wrong_pin,
+                "attempt-scoped wrong_pin fact is still preserved on RemoteProbe"
+            );
+            assert_eq!(refusals.0.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                redeemer
+                    .stored_remote("workstation")
+                    .ok()
+                    .unwrap()
+                    .remote
+                    .status,
+                RemoteStatus::Unavailable
+            );
+
+            let ask_err = redeemer
+                .ask_remote(
+                    "workstation",
+                    Request::get("/v1/sessions")
+                        .body(Full::<Bytes>::default())
+                        .unwrap(),
+                    None,
+                    1024,
+                )
+                .await
+                .err()
+                .expect("mixed wrong pin + relay refusal cannot answer ask_remote");
+            assert_eq!(ask_err.unreachable, Some(unreachable));
+            assert_ne!(ask_err.code, SessionErrorCode::PairingAuthenticationFailed);
             redeemer.shutdown().await;
         }
     }

@@ -10,8 +10,9 @@
 //!   inside WSL
 //! - Non-destructive Windows Server stop/restart and Remote removal (preserving
 //!   WSL2 Server, Sessions/DB, identity key, listener state, and reverse Pairing)
-//! - Recreated-distro key-mismatch refusal (`RemoteStatus::Revoked` /
-//!   `PairingAuthenticationFailed`, preserving Pairing without auto-trust)
+//! - Recreated-distro key-mismatch refusal (`KeyMismatch` / fast-fail
+//!   `PairingAuthenticationFailed` at the WSL wake boundary while keeping the
+//!   paired Remote `Unavailable`, never `Revoked` and never auto-trusting)
 
 use std::{
     path::{Path, PathBuf},
@@ -971,9 +972,10 @@ async fn non_destructive_windows_restart_and_remote_removal() {
 
 /// Verifies recreated-distro key-mismatch refusal: if a WSL2 distro is
 /// recreated under the same name with a fresh identity key, Windows fails
-/// closed as `RemoteStatus::Unavailable` (never falsely marking the pairing
-/// `Revoked` on a wrong pin) without silently trusting the rotated key or
-/// auto-deleting the Pairing.
+/// fast at the WSL wake boundary with ADR-0104 key-mismatch guidance
+/// (`KeyMismatch` / `PairingAuthenticationFailed`) without waiting out
+/// `wake_timeout`, without falsely marking the paired Remote `Revoked`, and
+/// without silently trusting the rotated key or auto-deleting the Pairing.
 #[tokio::test]
 async fn recreated_distro_key_mismatch_refuses_without_auto_trust() {
     let vm1 = VmId(Uuid::new_v4());
@@ -1029,21 +1031,43 @@ async fn recreated_distro_key_mismatch_refuses_without_auto_trust() {
         .expect("enable v2 Serving");
     assert_eq!(distro_v2.wsl_way(), Some(Way::Wsl { port: wsl_port }));
 
-    // Explicit wake attempt against recreated distro_v2 must fail pinned-key TLS 1.3
-    // closed as `Unavailable` (never `Available` and never falsely `Revoked`) —
-    // never auto-trusting K2!
+    // Explicit wake attempt against recreated distro_v2 must fail fast (well
+    // under the 5 s wake_timeout) without auto-trusting K2 and without marking
+    // the paired Remote `Revoked`.
+    let started = std::time::Instant::now();
     let health = win_client
         .probe_remote_with_wake(DISTRO_NAME, true)
         .await
         .expect("probe against recreated distro");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "key mismatch must fail fast instead of waiting out wake_timeout (took {elapsed:?})"
+    );
     assert_eq!(health.status, RemoteStatus::Unavailable);
-    assert_ne!(
+    assert_eq!(
         win_client.list_remotes().await.unwrap()[0].status,
-        RemoteStatus::Revoked,
-        "a wrong pin must never mark a paired Remote revoked"
+        RemoteStatus::Unavailable,
+        "a wrong pin must keep the paired Remote Unavailable, never Revoked"
+    );
+    assert!(
+        win_server
+            .wsl_supervisor()
+            .key_mismatch(DISTRO_NAME)
+            .is_some_and(|detail| detail.contains("different identity key")),
+        "WSL supervisor must record KeyMismatch guidance immediately"
     );
 
-    // Proxied request also fails without auto-trusting K2.
+    // Direct WSL wake boundary fails fast with PairingAuthenticationFailed and
+    // ADR-0104 guidance, and proxied requests also fail without auto-trusting K2.
+    let wake_err = win_server
+        .wsl_supervisor()
+        .ensure_remote_ready(DISTRO_NAME, shaman::wsl::WakeDemand::ExplicitUser)
+        .await
+        .expect_err("wake against recreated distro fails with key mismatch");
+    assert_eq!(wake_err.code, SessionErrorCode::PairingAuthenticationFailed);
+    assert!(wake_err.message.contains("different identity key"));
+
     let proxy_err = win_client
         .outlook(Outlook::Remote(DISTRO_NAME.to_owned()))
         .list_workspaces()
@@ -1236,7 +1260,7 @@ impl shaman::wsl::WslServingBridge for ManagedDetachedBridge {
     async fn probe_remote_direct(
         &self,
         _remote_name: &str,
-    ) -> std::result::Result<shaman::protocol::RemoteHealth, shaman_pairing::PairingFailure> {
+    ) -> std::result::Result<shaman_pairing::RemoteProbe, shaman_pairing::PairingFailure> {
         let runtime_path = self.state_dir.join(&self.channel).join("runtime.json");
         let ready = if let Ok(bytes) = std::fs::read(&runtime_path)
             && let Ok(descriptor) = serde_json::from_slice::<RuntimeDescriptor>(&bytes)
@@ -1250,16 +1274,18 @@ impl shaman::wsl::WslServingBridge for ManagedDetachedBridge {
         } else {
             false
         };
-        Ok(shaman::protocol::RemoteHealth {
-            protocol_version: ready.then_some(shaman::protocol::PROTOCOL_VERSION),
-            status: if ready {
-                RemoteStatus::Available
-            } else {
-                RemoteStatus::Unavailable
+        Ok(shaman_pairing::RemoteProbe::answered(
+            shaman::protocol::RemoteHealth {
+                protocol_version: ready.then_some(shaman::protocol::PROTOCOL_VERSION),
+                status: if ready {
+                    RemoteStatus::Available
+                } else {
+                    RemoteStatus::Unavailable
+                },
+                unreachable: None,
+                host: None,
             },
-            unreachable: None,
-            host: None,
-        })
+        ))
     }
 }
 

@@ -19,8 +19,8 @@ use tokio::{
 };
 
 use crate::{
-    pairing::{PairingFailure, VmId},
-    protocol::{RemoteHealth, RemoteStatus, SessionErrorCode, UnreachableReason},
+    pairing::{PairingFailure, RemoteProbe, VmId},
+    protocol::{RemoteStatus, SessionErrorCode, UnreachableReason},
     wsl::{
         host::{
             SpawnedWslAnchor, WslAnchor, WslAnchorExit, WslCommand, WslHost, WslHostError,
@@ -165,11 +165,13 @@ pub trait WslServingBridge: Send + Sync {
     async fn rebind_wsl_vm_id(&self, vm_id: Option<VmId>) -> Result<()>;
 
     /// Probes paired Remote `remote_name` directly over the Pairing transport
-    /// (bypassing the WSL wake gate).
+    /// (bypassing the WSL wake gate), returning attempt-scoped probe facts so
+    /// wake supervision can fail fast on a rotated distro key without marking
+    /// the paired Remote revoked.
     async fn probe_remote_direct(
         &self,
         remote_name: &str,
-    ) -> std::result::Result<RemoteHealth, PairingFailure>;
+    ) -> std::result::Result<RemoteProbe, PairingFailure>;
 }
 
 #[async_trait::async_trait]
@@ -189,8 +191,8 @@ impl WslServingBridge for crate::serving::ServingController {
     async fn probe_remote_direct(
         &self,
         remote_name: &str,
-    ) -> std::result::Result<RemoteHealth, PairingFailure> {
-        self.redeemer().probe_remote(remote_name).await
+    ) -> std::result::Result<RemoteProbe, PairingFailure> {
+        self.redeemer().probe_remote_with_facts(remote_name).await
     }
 }
 
@@ -243,6 +245,7 @@ struct DistroEntry {
     anchor: Option<Box<dyn WslAnchor>>,
     in_flight: Option<watch::Receiver<Option<WakeOutcome>>>,
     binary_missing: Option<String>,
+    key_mismatch: Option<String>,
 }
 
 impl DistroEntry {
@@ -253,6 +256,7 @@ impl DistroEntry {
             anchor: None,
             in_flight: None,
             binary_missing: None,
+            key_mismatch: None,
         }
     }
 
@@ -362,6 +366,27 @@ impl WslSupervisor {
             .and_then(|entry| entry.binary_missing.clone())
     }
 
+    /// If the last wake attempt for `distro` observed a different identity key
+    /// than its paired pin (e.g. distro recreated with a fresh key), returns
+    /// the detail message.
+    pub fn key_mismatch(&self, distro: &str) -> Option<String> {
+        self.inner
+            .entries
+            .lock()
+            .expect("WSL supervisor lock is not poisoned")
+            .get(distro)
+            .and_then(|entry| entry.key_mismatch.clone())
+    }
+
+    /// Whether the last wake attempt for paired Remote `remote_name` failed due
+    /// to a WSL distro identity key mismatch (rather than revocation).
+    pub fn is_key_mismatch_remote(&self, remote_name: &str) -> bool {
+        self.inner
+            .records
+            .by_remote(remote_name)
+            .is_some_and(|record| self.key_mismatch(&record.distro).is_some())
+    }
+
     /// Registers or updates a configured WSL2 distro record in channel-local
     /// storage and initializes its wake-gate state if not already tracked.
     pub fn register_distro(
@@ -410,6 +435,7 @@ impl WslSupervisor {
             entry.generation = entry.generation.wrapping_add(1);
             entry.state = WslWakeState::Running;
             entry.binary_missing = None;
+            entry.key_mismatch = None;
             entry.in_flight = None;
             let prev = entry.anchor.replace(anchor.handle);
             (prev, entry.generation)
@@ -1002,16 +1028,33 @@ impl WslSupervisor {
             };
 
             match probe_result {
-                Ok(Ok(health)) => match health.status {
+                Ok(Ok(probe)) if probe.wrong_pin => {
+                    // The WSL2 distro presented a different identity key than
+                    // the paired pin (e.g. recreated distro). Fail fast with
+                    // ADR-0104 guidance without auto-trusting the rotated key
+                    // and without marking the paired Remote revoked.
+                    let detail = format!(
+                        "WSL2 distro `{}` presented a different identity key than the paired fingerprint. Remove the remote and set up `{}` again.",
+                        record.distro, record.distro
+                    );
+                    self.kill_anchor_and_fail_with_reasons(
+                        &record.distro,
+                        generation,
+                        WslWakeState::ExternallyStopped,
+                        None,
+                        Some(detail.clone()),
+                    )
+                    .await;
+                    return Err(WakeError::auth_failed(detail));
+                }
+                Ok(Ok(probe)) => match probe.health.status {
                     RemoteStatus::Available | RemoteStatus::Behind | RemoteStatus::Ahead => {
                         self.mark_running(&record.distro, generation);
                         self.spawn_anchor_exit_monitor(record.distro.clone(), generation, exited);
                         return Ok(());
                     }
                     RemoteStatus::Revoked => {
-                        // Pinned-key TLS 1.3 authentication failed (revoked or
-                        // recreated distro with a rotated identity key). Never
-                        // auto-trust a rotated key.
+                        // Authenticated revocation from the pinned WSL2 Server.
                         self.kill_anchor_and_fail(
                             &record.distro,
                             generation,
@@ -1020,7 +1063,7 @@ impl WslSupervisor {
                         )
                         .await;
                         return Err(WakeError::auth_failed(format!(
-                            "WSL2 distro `{}` rejected this pairing or presented a different identity key. Remove the remote and set up `{}` again.",
+                            "WSL2 distro `{}` revoked this pairing. Remove the remote and set up `{}` again.",
                             record.distro, record.distro
                         )));
                     }
@@ -1238,6 +1281,7 @@ impl WslSupervisor {
                 entry.state = WslWakeState::Running;
                 entry.in_flight = None;
                 entry.binary_missing = None;
+                entry.key_mismatch = None;
                 true
             } else {
                 false
@@ -1267,6 +1311,7 @@ impl WslSupervisor {
             entry.in_flight = None;
             entry.anchor = None;
             entry.binary_missing = binary_missing;
+            entry.key_mismatch = None;
         }
         drop(entries);
         self.notify_watcher();
@@ -1278,6 +1323,24 @@ impl WslSupervisor {
         generation: u64,
         next_state: WslWakeState,
         binary_missing: Option<String>,
+    ) {
+        self.kill_anchor_and_fail_with_reasons(
+            distro,
+            generation,
+            next_state,
+            binary_missing,
+            None,
+        )
+        .await;
+    }
+
+    async fn kill_anchor_and_fail_with_reasons(
+        &self,
+        distro: &str,
+        generation: u64,
+        next_state: WslWakeState,
+        binary_missing: Option<String>,
+        key_mismatch: Option<String>,
     ) {
         let anchor = {
             let mut entries = self
@@ -1291,6 +1354,7 @@ impl WslSupervisor {
                 entry.state = next_state;
                 entry.in_flight = None;
                 entry.binary_missing = binary_missing;
+                entry.key_mismatch = key_mismatch;
                 entry.anchor.take()
             } else {
                 None
@@ -1457,9 +1521,9 @@ impl WslSupervisor {
                 self.inner.bridge.probe_remote_direct(&record.remote_name),
             )
             .await;
-            if let Ok(Ok(health)) = probed
+            if let Ok(Ok(probe)) = probed
                 && matches!(
-                    health.status,
+                    probe.health.status,
                     RemoteStatus::Available | RemoteStatus::Behind | RemoteStatus::Ahead
                 )
             {
@@ -1974,6 +2038,7 @@ pub mod testing {
         vm_id: Option<VmId>,
         rebind_history: Vec<Option<VmId>>,
         remote_status: HashMap<String, RemoteStatus>,
+        remote_wrong_pin: HashMap<String, bool>,
     }
 
     impl FakeServingBridge {
@@ -1984,6 +2049,7 @@ pub mod testing {
                     vm_id: None,
                     rebind_history: Vec::new(),
                     remote_status: HashMap::new(),
+                    remote_wrong_pin: HashMap::new(),
                 })),
                 probe_calls: Arc::new(AtomicUsize::new(0)),
             }
@@ -1999,6 +2065,14 @@ pub mod testing {
                 .unwrap()
                 .remote_status
                 .insert(remote_name.to_owned(), status);
+        }
+
+        pub fn set_remote_wrong_pin(&self, remote_name: &str, wrong_pin: bool) {
+            self.state
+                .lock()
+                .unwrap()
+                .remote_wrong_pin
+                .insert(remote_name.to_owned(), wrong_pin);
         }
 
         pub fn rebind_history(&self) -> Vec<Option<VmId>> {
@@ -2036,22 +2110,33 @@ pub mod testing {
         async fn probe_remote_direct(
             &self,
             remote_name: &str,
-        ) -> std::result::Result<RemoteHealth, PairingFailure> {
+        ) -> std::result::Result<RemoteProbe, PairingFailure> {
             self.probe_calls.fetch_add(1, Ordering::AcqRel);
-            let status = self
-                .state
-                .lock()
-                .unwrap()
-                .remote_status
-                .get(remote_name)
-                .copied()
-                .unwrap_or(RemoteStatus::Unavailable);
-            Ok(RemoteHealth {
-                protocol_version: (status == RemoteStatus::Available)
-                    .then_some(crate::protocol::PROTOCOL_VERSION),
-                status,
-                unreachable: None,
-                host: None,
+            let (status, wrong_pin) = {
+                let state = self.state.lock().unwrap();
+                (
+                    state
+                        .remote_status
+                        .get(remote_name)
+                        .copied()
+                        .unwrap_or(RemoteStatus::Unavailable),
+                    state
+                        .remote_wrong_pin
+                        .get(remote_name)
+                        .copied()
+                        .unwrap_or(false),
+                )
+            };
+            Ok(RemoteProbe {
+                health: crate::protocol::RemoteHealth {
+                    protocol_version: (status == RemoteStatus::Available)
+                        .then_some(crate::protocol::PROTOCOL_VERSION),
+                    status,
+                    unreachable: None,
+                    host: None,
+                },
+                wrong_pin,
+                unsupported_strategy: false,
             })
         }
     }
@@ -2550,14 +2635,19 @@ mod tests {
         // Distro record stays intact (never auto-deleted).
         assert!(supervisor.records().by_distro("Ubuntu-24.04").is_some());
 
-        // Now simulate a recreated distro where shaman IS installed but with a rotated identity key (Revoked).
+        // Now simulate a recreated distro where shaman IS installed but with a
+        // rotated identity key: the probe returns Unavailable + wrong_pin (not
+        // Revoked), and the wake supervisor fails fast with KeyMismatch guidance.
         host.set_binary_missing("Ubuntu-24.04", "/home/user/.local/bin/shaman", false);
-        bridge.set_remote_status("Ubuntu-24.04", RemoteStatus::Revoked);
+        bridge.set_remote_status("Ubuntu-24.04", RemoteStatus::Unavailable);
+        bridge.set_remote_wrong_pin("Ubuntu-24.04", true);
         let err = supervisor
             .ensure_remote_ready("Ubuntu-24.04", WakeDemand::ExplicitUser)
             .await
             .unwrap_err();
         assert_eq!(err.code, SessionErrorCode::PairingAuthenticationFailed);
+        assert!(err.message.contains("different identity key"));
+        assert!(supervisor.key_mismatch("Ubuntu-24.04").is_some());
         assert!(supervisor.records().by_distro("Ubuntu-24.04").is_some());
         assert_eq!(host.active_anchor_count(), 0);
     }

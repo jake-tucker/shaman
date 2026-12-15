@@ -483,12 +483,12 @@ impl ResolvesServerCert for MultiplexedServerCert {
 
 /// Client-side `ServerCertVerifier` pinning a Serving Server's full 32-byte
 /// canonical identity fingerprint over RFC 9925 unsigned leaves.
+///
+/// Created fresh per connection attempt by `PinnedTls::for_attempt` so
+/// `last_failure()` belongs strictly to that single handshake attempt.
 pub struct PqPinnedServerVerifier {
     expected_pin: Fingerprint,
     last_failure: StdMutex<Option<PeerAuthFailure>>,
-    wrong_pin_rejections: AtomicU64,
-    unsupported_identity_rejections: AtomicU64,
-    verified_identity: StdMutex<Option<CanonicalIdentity>>,
     cert_verified_count: AtomicU64,
     sig_verified_count: AtomicU64,
 }
@@ -499,9 +499,6 @@ impl PqPinnedServerVerifier {
         Self {
             expected_pin,
             last_failure: StdMutex::new(None),
-            wrong_pin_rejections: AtomicU64::new(0),
-            unsupported_identity_rejections: AtomicU64::new(0),
-            verified_identity: StdMutex::new(None),
             cert_verified_count: AtomicU64::new(0),
             sig_verified_count: AtomicU64::new(0),
         }
@@ -512,31 +509,12 @@ impl PqPinnedServerVerifier {
         self.expected_pin
     }
 
-    /// The most recent structured authentication failure, if any.
+    /// The structured authentication failure recorded for this verifier's
+    /// attempt, if any.
     pub fn last_failure(&self) -> Option<PeerAuthFailure> {
         self.last_failure
             .lock()
             .expect("verifier failure lock is not poisoned")
-            .clone()
-    }
-
-    /// How many times a server presented a valid identity with a different pin.
-    pub fn wrong_pin_rejections(&self) -> u64 {
-        self.wrong_pin_rejections.load(Ordering::Acquire)
-    }
-
-    /// How many times a server presented an unrecognized newer identity format,
-    /// strategy, or algorithm.
-    pub fn unsupported_identity_rejections(&self) -> u64 {
-        self.unsupported_identity_rejections.load(Ordering::Acquire)
-    }
-
-    /// The verified serving [`CanonicalIdentity`] from the last successful
-    /// `CertificateVerify`, if any.
-    pub fn verified_identity(&self) -> Option<CanonicalIdentity> {
-        self.verified_identity
-            .lock()
-            .expect("verified identity lock is not poisoned")
             .clone()
     }
 
@@ -551,10 +529,6 @@ impl PqPinnedServerVerifier {
     }
 
     fn record_failure(&self, failure: PeerAuthFailure) {
-        if matches!(failure, PeerAuthFailure::Unsupported(_)) {
-            self.unsupported_identity_rejections
-                .fetch_add(1, Ordering::AcqRel);
-        }
         *self
             .last_failure
             .lock()
@@ -589,7 +563,6 @@ impl ServerCertVerifier for PqPinnedServerVerifier {
         if let Err(shaman_identity::AuthError::WrongPin { expected, actual }) =
             parsed.identity.check_pin(&self.expected_pin)
         {
-            self.wrong_pin_rejections.fetch_add(1, Ordering::AcqRel);
             self.record_failure(PeerAuthFailure::WrongPin { expected, actual });
             return Err(TlsError::InvalidCertificate(
                 CertificateError::UnknownIssuer,
@@ -624,7 +597,6 @@ impl ServerCertVerifier for PqPinnedServerVerifier {
         if let Err(shaman_identity::AuthError::WrongPin { expected, actual }) =
             parsed.identity.check_pin(&self.expected_pin)
         {
-            self.wrong_pin_rejections.fetch_add(1, Ordering::AcqRel);
             self.record_failure(PeerAuthFailure::WrongPin { expected, actual });
             return Err(TlsError::InvalidCertificate(
                 CertificateError::UnknownIssuer,
@@ -638,10 +610,6 @@ impl ServerCertVerifier for PqPinnedServerVerifier {
             self.record_failure(PeerAuthFailure::FailedProof(err));
             return Err(TlsError::InvalidCertificate(CertificateError::BadSignature));
         }
-        *self
-            .verified_identity
-            .lock()
-            .expect("verified identity lock is not poisoned") = Some(parsed.identity);
         self.sig_verified_count.fetch_add(1, Ordering::AcqRel);
         Ok(HandshakeSignatureValid::assertion())
     }
@@ -1080,30 +1048,92 @@ impl AuthenticatedServerConnection {
 }
 
 #[cfg(test)]
-mod verifier_counter_tests {
+pub(crate) mod test_acceptors {
+    use super::*;
+
+    #[derive(Debug)]
+    struct AllowAnyClient;
+
+    impl ClientEligibility for AllowAnyClient {
+        fn is_eligible(
+            &self,
+            _identity: &CanonicalIdentity,
+            _enrollment_token: Option<&InviteToken>,
+        ) -> bool {
+            true
+        }
+    }
+
+    /// Builds a `TlsAcceptor` presenting a well-formed RFC 9925 leaf with an
+    /// unrecognized future identity strategy byte (`0x04`).
+    pub(crate) fn unsupported_strategy(identity: &crate::IdentityMaterial) -> TlsAcceptor {
+        let leaf = crate::pq::leaf::testing::custom_unsigned_leaf(
+            0x01,
+            0x04,
+            identity.identity().spki_der(),
+            None,
+        );
+        let certified = certified_custom_leaf(leaf, &identity.signer);
+        let resolver = Arc::new(SingleCertAndKey::from(certified));
+        let pq = pq_server_config_with_resolver(
+            resolver,
+            Arc::new(AllowAnyClient),
+            vec![MULTIPLEXED.to_vec()],
+        )
+        .unwrap();
+        TlsAcceptor::from(pq.config)
+    }
+
+    /// Builds a `TlsAcceptor` presenting `identity`'s exact pinned leaf but
+    /// corrupting every TLS 1.3 `CertificateVerify` signature byte.
+    pub(crate) fn corrupt_proof(identity: &crate::IdentityMaterial) -> TlsAcceptor {
+        let honest = identity.signer.clone();
+        let bad = IdentitySigner::new(shaman_identity::CallbackSigner::new(
+            identity.identity().clone(),
+            move |msg| {
+                let mut sig = honest.sign(msg)?;
+                sig[0] ^= 0xFF;
+                Ok(sig)
+            },
+        ));
+        let pq = pq_server_config(
+            &bad,
+            Arc::new(AllowAnyClient),
+            vec![MULTIPLEXED.to_vec()],
+            true,
+        )
+        .unwrap();
+        TlsAcceptor::from(pq.config)
+    }
+}
+
+#[cfg(test)]
+mod verifier_attempt_scope_tests {
     use super::*;
 
     #[test]
-    fn unsupported_identity_rejections_tracks_per_call_deltas_independently_of_other_failures() {
-        let verifier = PqPinnedServerVerifier::new(Fingerprint::from_bytes([0x11; 32]));
-        assert_eq!(verifier.unsupported_identity_rejections(), 0);
-        assert_eq!(verifier.wrong_pin_rejections(), 0);
+    fn pinned_tls_for_attempt_isolates_verifier_failures_between_attempts() {
+        let server_pin = Fingerprint::from_bytes([0x11; 32]);
+        let peer = crate::IdentityMaterial::fresh();
+        let pinned = crate::client::PinnedTls::new(server_pin, &peer, None).unwrap();
 
-        let before = verifier.unsupported_identity_rejections();
-        verifier.record_failure(PeerAuthFailure::Unsupported(
+        let first = pinned.for_attempt().unwrap();
+        let second = pinned.for_attempt().unwrap();
+        assert!(!Arc::ptr_eq(&first.verifier, &second.verifier));
+
+        first.verifier.record_failure(PeerAuthFailure::Unsupported(
             shaman_identity::DecodeError::UnsupportedFormat(99),
         ));
-        assert_eq!(verifier.unsupported_identity_rejections(), before + 1);
-
-        // A subsequent call starts from a new baseline; even though `last_failure`
-        // still remembers `Unsupported`, a non-unsupported error (or timeout that
-        // records nothing) MUST NOT trip the per-call delta.
-        let next_before = verifier.unsupported_identity_rejections();
-        assert_eq!(verifier.unsupported_identity_rejections(), next_before);
-        verifier.record_failure(PeerAuthFailure::WrongPin {
-            expected: Fingerprint::from_bytes([0x11; 32]),
-            actual: Fingerprint::from_bytes([0x22; 32]),
-        });
-        assert_eq!(verifier.unsupported_identity_rejections(), next_before);
+        assert!(matches!(
+            first.verifier.last_failure(),
+            Some(PeerAuthFailure::Unsupported(
+                shaman_identity::DecodeError::UnsupportedFormat(99)
+            ))
+        ));
+        assert_eq!(
+            second.verifier.last_failure(),
+            None,
+            "a failure on one attempt's verifier must not be visible on another attempt"
+        );
     }
 }
