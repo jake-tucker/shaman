@@ -151,6 +151,10 @@ _Avoid_: Account (a Relay's word), login (a Relay's word), GitHub account, profi
 A persisted, causal association between a top-level Session and a pull request on a Forge — recorded when the user links one, checks one out into the Session, or creates one from it, or when an Agent links or creates one through the Broker — rather than inferred passively from whichever branch a Worktree currently sits on. It survives Moves, carries the latest known pull request snapshot alongside the Session, and is what a Server-run Watch on that pull request attaches to; Subagent Sessions hold none.
 _Avoid_: PR attachment, branch PR, linked branch
 
+**Workflow Run**:
+One execution of a workflow in a repository on a **Forge**, whether triggered by a push, a schedule, a manual request or another event. A **Session** can watch a Workflow Run independently of any **Pull Request Link**.
+_Avoid_: Action (a step may use one), job (one part of a run), check (what a pull request reports)
+
 **Issue Tracker**:
 An external system in which issues are tracked — GitHub Issues first, with room for standalone trackers such as Jira or Linear — modelled independently of a Forge so a Repository may track issues outside its code host.
 _Avoid_: Bug tracker, Forge (which holds code and pull requests), ticketing system
@@ -216,7 +220,7 @@ The liveness of a Session that is not Working but still has holding Watches — 
 _Avoid_: Waiting, backgrounded, Working (for this state)
 
 **Watch**:
-Work left running past a Turn whose completion or news may wake the Agent into a Continuation — never a Subagent, which keeps its Session Working. A **Provider-run Watch** is ephemeral, process-bound work an Agent started in its Provider — a background shell, a monitor — whose Command already stands in the Transcript: it belongs to the Session whose Agent started it (including a settled Subagent's), keeps that Session's idle Provider process alive while it runs, always holds Monitoring, and is lost if its Provider process ends. A **Server-run Watch** — starting with a pull request watch attached to a Pull Request Link — is durable work the Server itself polls outside any Provider process, surviving Server restarts and idle Provider process shutdowns without pinning a Provider process open. A Server-run Watch belongs only to a top-level Workspace Session (never a Subagent or a Sidekick's own Session) and carries a hold condition — waiting for **checks** by default, or until **merged** — that holds Monitoring while checks are pending or until merge, then lets the watch poll quietly in the background without holding Monitoring so the Session can settle or have its Managed Worktree Reclaimed while still waking and unsettling the Session on new comments, check changes, conflicts, or merge.
+Work left running past a Turn whose completion or news may wake the Agent into a Continuation — never a Subagent, which keeps its Session Working. A **Provider-run Watch** is ephemeral, process-bound work an Agent started in its Provider — a background shell, a monitor — whose Command already stands in the Transcript: it belongs to the Session whose Agent started it (including a settled Subagent's), keeps that Session's idle Provider process alive while it runs, always holds Monitoring, and is lost if its Provider process ends. A **Server-run Watch** belongs to a top-level Workspace Session and survives Server restarts and idle Provider shutdowns. A watch on a **Pull Request Link** holds Monitoring while checks are pending or until merge, then may continue quietly and wake the Agent on new comments, check changes, conflicts or merge. A watch for a **Workflow Run** holds Monitoring while waiting for a match and through the selected attempt. It ends when that attempt finishes or the search for a match expires.
 _Avoid_: Background task, background Command, job, monitor (for the general concept)
 
 **Watch Outcome**:
