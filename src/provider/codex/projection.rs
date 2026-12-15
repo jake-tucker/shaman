@@ -809,7 +809,7 @@ impl NativeCorrelation {
                 child.model = Some(model.clone());
                 None
             }
-            Some(current) if current == &model => None,
+            Some(current) if current == &model => return Vec::new(),
             Some(_) => {
                 child.model = Some(model.clone());
                 child.estimate_blocked = true;
@@ -1061,6 +1061,7 @@ impl NativeCorrelation {
         name: String,
         description: String,
         delegation: Option<String>,
+        model: Option<ModelId>,
     ) -> Vec<AttributedProviderEvent> {
         if child_thread_id == self.thread_id
             || self.children.contains_key(&child_thread_id)
@@ -1079,16 +1080,21 @@ impl NativeCorrelation {
         );
         self.child_context_turns
             .insert(child_thread_id.clone(), ChildContextTurns::default());
-        self.pending_attaches.push(child_thread_id.clone());
-        vec![AttributedProviderEvent {
+        let mut spawned = vec![AttributedProviderEvent {
             attribution: spawner,
             event: ProviderEvent::SubagentStarted {
-                subagent_id: ProviderSubagentId::new(child_thread_id),
+                subagent_id: ProviderSubagentId::new(child_thread_id.clone()),
                 name,
                 description,
                 delegation,
             },
-        }]
+        }];
+        // The child can report Usage before the attach answers, or even if it fails.
+        if let Some(model) = model {
+            spawned.extend(self.observe_child_model(&child_thread_id, model, false));
+        }
+        self.pending_attaches.push(child_thread_id);
+        spawned
     }
 
     /// Settles one Subagent's open stretch, moving its thread to the settled
@@ -1584,7 +1590,7 @@ impl ChildThreadAttachment {
                 "Codex returned an invalid thread/resume response: thread ID did not match",
             ));
         }
-        Ok((!attached.model.is_empty()).then(|| ModelId::new(attached.model)))
+        Ok(ModelId::named(&attached.model))
     }
 }
 
@@ -1678,8 +1684,8 @@ async fn next_provider_event(
 /// is not a Usage all pass through unchanged, leaving the Cost absent rather
 /// than zero.
 ///
-/// A Subagent is priced only after its own attach/settings evidence establishes
-/// a Model. Usage already observed before that evidence becomes the pricing
+/// A Subagent is priced only after its spawn, attach or settings establish
+/// its Model. Usage already observed before that evidence becomes the pricing
 /// baseline, and an ambiguous later Model change stops further estimates until
 /// a resume begins another stretch.
 ///
@@ -1963,10 +1969,10 @@ fn project_notification(
                     service_tier,
                 )
                 .map(owning)
-            } else if model.is_empty() {
-                Ok(Vec::new())
+            } else if let Some(model) = ModelId::named(&model) {
+                Ok(correlation.observe_child_model(&thread_id, model, false))
             } else {
-                Ok(correlation.observe_child_model(&thread_id, ModelId::new(model), false))
+                Ok(Vec::new())
             }
         }
         NativeNotification::AgentMessageStarted {
@@ -2258,12 +2264,14 @@ fn project_notification(
             kind,
             agent_thread_id,
             agent_path,
+            model,
         } => Ok(project_subagent_activity(
             correlation,
             &thread_id,
             kind,
             agent_thread_id,
             &agent_path,
+            model.as_deref(),
         )),
     }
 }
@@ -2581,7 +2589,7 @@ fn project_child_turn_started(
 /// settle its stretch. An interaction with a settled agent — the V2
 /// `followupTask`, and `sendMessage` too, which reports the same — claims the
 /// native turn it may start as a resume; with a working agent it revises
-/// nothing the row shows. The activity names only the agent, never what it
+/// nothing the row shows. A spawn can name the resolved Model, but never what it
 /// was handed, so a spawn or resume reported this way opens its child Turn
 /// with no Delegation and its row with no description: both wait for the
 /// agent's own first input, which says what it was handed.
@@ -2591,6 +2599,7 @@ fn project_subagent_activity(
     kind: NativeSubagentActivityKind,
     agent_thread_id: String,
     agent_path: &str,
+    model: Option<&str>,
 ) -> Vec<AttributedProviderEvent> {
     let Some(spawner) = correlation.spawner_attribution(thread_id) else {
         return Vec::new();
@@ -2602,6 +2611,7 @@ fn project_subagent_activity(
             subagent_name_from_path(agent_path),
             String::new(),
             None,
+            model.and_then(ModelId::named),
         ),
         NativeSubagentActivityKind::Completed => {
             correlation.settle_child(&agent_thread_id, ProviderSubagentStatus::Completed)
@@ -2715,6 +2725,7 @@ fn project_collab_call_completed(
                 GENERIC_SUBAGENT_NAME.to_owned(),
                 description.clone(),
                 prompt.clone(),
+                None,
             ));
         }
     }
@@ -4757,6 +4768,7 @@ mod tests {
             kind,
             agent_thread_id: CHILD_THREAD.to_owned(),
             agent_path: "/root/scout".to_owned(),
+            model: None,
         }
     }
 
@@ -4773,26 +4785,42 @@ mod tests {
 
         let spawned = project_attributed(
             &mut correlation,
-            child_activity(NativeSubagentActivityKind::Started),
+            NativeNotification::SubagentActivity {
+                thread_id: THREAD.to_owned(),
+                kind: NativeSubagentActivityKind::Started,
+                agent_thread_id: CHILD_THREAD.to_owned(),
+                agent_path: "/root/scout".to_owned(),
+                model: Some("gpt-child".to_owned()),
+            },
         );
         assert_eq!(
             spawned,
-            vec![AttributedProviderEvent {
-                attribution: ProviderEventAttribution::OwningSession,
-                event: ProviderEvent::SubagentStarted {
+            vec![
+                ProviderEvent::SubagentStarted {
                     subagent_id: ProviderSubagentId::new(CHILD_THREAD),
                     name: "scout".to_owned(),
                     description: String::new(),
                     delegation: None,
-                },
-            }],
-            "the spawn rides the spawning conversation, named off the agent path, and carries \
-             no Delegation because the activity never says what the child was handed"
+                }
+                .into(),
+                ProviderEvent::SubagentModelChanged {
+                    subagent_id: ProviderSubagentId::new(CHILD_THREAD),
+                    model: ModelId::new("gpt-child"),
+                }
+                .into(),
+            ],
+            "the spawn opens the child before identifying its Model"
         );
         assert_eq!(
             correlation.take_pending_attaches(),
             [CHILD_THREAD],
             "the spawn queues the child thread for attachment"
+        );
+        assert!(
+            correlation
+                .observe_child_model(CHILD_THREAD, ModelId::new("gpt-child"), true)
+                .is_empty(),
+            "an attach confirming the spawn's Model announces no change"
         );
 
         // The child's items land under its Subagent whatever turn ids the
@@ -4867,6 +4895,7 @@ mod tests {
                     kind: NativeSubagentActivityKind::Started,
                     agent_thread_id: CHILD_THREAD.to_owned(),
                     agent_path: "/root/scout".to_owned(),
+                    model: None,
                 },
             ),
             Vec::new()
@@ -5878,6 +5907,7 @@ mod tests {
                 kind: NativeSubagentActivityKind::Interacted,
                 agent_thread_id: SIBLING_THREAD.to_owned(),
                 agent_path: "/root/scout/reader".to_owned(),
+                model: None,
             },
         );
         project_attributed(

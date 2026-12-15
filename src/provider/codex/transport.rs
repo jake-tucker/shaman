@@ -922,11 +922,13 @@ pub(super) fn decode_notification(
                     kind,
                     agent_thread_id,
                     agent_path,
+                    model,
                 } => Ok(Some(NativeNotification::SubagentActivity {
                     thread_id: params.thread_id,
                     kind,
                     agent_thread_id,
                     agent_path,
+                    model,
                 })),
                 NativeItem::McpToolCall(call) => Ok(tool_use_completed(
                     params.thread_id,

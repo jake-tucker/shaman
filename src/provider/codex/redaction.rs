@@ -397,7 +397,14 @@ impl SecretRedactor {
                     *prompt = self.text(prompt);
                 }
             }
-            Event::SubagentActivity { agent_path, .. } => *agent_path = self.text(agent_path),
+            Event::SubagentActivity {
+                agent_path, model, ..
+            } => {
+                *agent_path = self.text(agent_path);
+                if let Some(model) = model {
+                    *model = self.text(model);
+                }
+            }
             Event::AgentSelectionChanged {
                 model,
                 effort,

@@ -842,6 +842,8 @@ pub(super) enum NativeItem {
         kind: NativeSubagentActivityKind,
         agent_thread_id: String,
         agent_path: String,
+        /// The resolved Model at spawn. Older Codex builds omit it.
+        model: Option<String>,
     },
     /// A call to a Tool an MCP server hosts — a server the user configured,
     /// or the Broker Shaman serves.
@@ -1837,6 +1839,7 @@ pub(super) enum NativeNotification {
         kind: NativeSubagentActivityKind,
         agent_thread_id: String,
         agent_path: String,
+        model: Option<String>,
     },
 }
 

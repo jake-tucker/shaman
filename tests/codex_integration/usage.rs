@@ -121,9 +121,8 @@ while IFS= read -r line; do
 done
 "#;
 
-/// A Codex delegating to a child thread that meters itself. The child's own
-/// readings ride its own thread, so they must land in the child Session rather
-/// than the parent's.
+/// Codex names the child's resolved Model at spawn. Its readings arrive
+/// before the attach fails, so the spawn is the only Model evidence.
 const DELEGATED_METERING_CODEX: &str = r#"
     *'"method":"initialize"'*)
       printf '%s\n' '{"id":1,"result":{}}'
@@ -136,12 +135,11 @@ const DELEGATED_METERING_CODEX: &str = r#"
       ;;
     *'"method":"turn/start"'*)
       printf '%s\n' '{"id":4,"result":{"turn":{"id":"root-turn"}}}'
-      printf '%s\n' '{"method":"item/completed","params":{"threadId":"root-thread","turnId":"root-turn","item":{"type":"subAgentActivity","id":"activity-spawn","kind":"started","agentThreadId":"child-thread","agentPath":"/root/scout"}}}'
+      printf '%s\n' '{"method":"item/completed","params":{"threadId":"root-thread","turnId":"root-turn","item":{"type":"subAgentActivity","id":"activity-spawn","kind":"started","agentThreadId":"child-thread","agentPath":"/root/scout","model":"child-priced-fixture"}}}'
       ;;
     *'"method":"thread/resume"'*)
-      printf '%s\n' '{"id":5,"result":{"thread":{"id":"child-thread","parentThreadId":"root-thread"},"model":"child-priced-fixture"}}'
-      sleep 0.05
       printf '%s\n' '{"method":"thread/tokenUsage/updated","params":{"threadId":"child-thread","turnId":"child-turn","tokenUsage":{"total":{"totalTokens":600,"inputTokens":500,"cachedInputTokens":0,"cacheWriteInputTokens":0,"outputTokens":100,"reasoningOutputTokens":20},"last":{"totalTokens":600,"inputTokens":500,"cachedInputTokens":0,"cacheWriteInputTokens":0,"outputTokens":100,"reasoningOutputTokens":20},"modelContextWindow":272000}}}'
+      printf '%s\n' '{"id":5,"error":{"code":-32602,"message":"child thread unavailable"}}'
       printf '%s\n' '{"method":"turn/completed","params":{"threadId":"child-thread","turn":{"id":"child-turn","status":"completed","items":[]}}}'
       printf '%s\n' '{"method":"item/completed","params":{"threadId":"root-thread","turnId":"root-turn","item":{"type":"subAgentActivity","id":"activity-completed","kind":"completed","agentThreadId":"child-thread","agentPath":"/root/scout"}}}'
       printf '%s\n' '{"method":"thread/tokenUsage/updated","params":{"threadId":"root-thread","turnId":"root-turn","tokenUsage":{"total":{"totalTokens":1350,"inputTokens":1100,"cachedInputTokens":100,"cacheWriteInputTokens":50,"outputTokens":250,"reasoningOutputTokens":50},"last":{"totalTokens":1350,"inputTokens":1100,"cachedInputTokens":100,"cacheWriteInputTokens":50,"outputTokens":250,"reasoningOutputTokens":50},"modelContextWindow":272000}}}'
@@ -678,6 +676,7 @@ async fn a_child_threads_readings_land_in_the_subagents_own_session() {
     );
     let Activity::Subagent {
         session_id: child_id,
+        model,
         ..
     } = parent
         .activities
@@ -705,6 +704,17 @@ async fn a_child_threads_readings_land_in_the_subagents_own_session() {
     assert_eq!(child.session.context_fill.unwrap().occupied_tokens, 600);
     assert_eq!(child.turns[0].cost, Cost::from_usd(0.007));
     assert_eq!(child.turns[0].cost_basis, Some(CostBasis::Estimated));
+    assert_eq!(
+        model.as_ref().map(ModelId::as_str),
+        Some("child-priced-fixture")
+    );
+    assert_eq!(
+        child.turns[0]
+            .agent
+            .as_ref()
+            .map(|agent| &agent.selection.model),
+        model.as_ref()
+    );
     assert_eq!(
         child.turns[0]
             .model_shares
