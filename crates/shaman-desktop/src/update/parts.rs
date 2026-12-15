@@ -61,37 +61,32 @@ fn release_markdown(
     markdown: &str,
     style: &MarkdownStyle,
     styles_version: u64,
-    compact: bool,
     kit: &Kit,
 ) -> El {
     let mut hasher = std::hash::DefaultHasher::new();
     markdown.hash(&mut hasher);
     let revision = hasher.finish();
-    memo(
-        key.clone(),
-        (compact, styles_version, revision, markdown.len()),
-        || {
-            let readable = Readable::of(markdown);
-            let sanitized = rewrite_unmatched_images(&readable.markdown, &[]);
-            col().key(key).w_full().min_w(0.0).child(
-                Markdown::new(sanitized.as_ref())
-                    .style(style.clone())
-                    .missing_image(MissingImage::AltText)
-                    .selectable(true)
-                    .wrap_anywhere(true)
-                    .on_link_tx(|window: &mut Window, url: &str, tx: &mut Tx| {
-                        if let Some(url) = plain::web_url(url) {
-                            window.services.links.open(tx, url);
-                        }
-                    })
-                    .on_link_secondary(|window: &mut Window, url: &str, press, tx: &mut Tx| {
-                        let link = plain::web_url(url).map(str::to_owned);
-                        window.offer_copy(press, link, tx);
-                    })
-                    .build(kit),
-            )
-        },
-    )
+    memo(key.clone(), (styles_version, revision), || {
+        let readable = Readable::of(markdown);
+        let sanitized = rewrite_unmatched_images(&readable.markdown, &[]);
+        col().key(key).w_full().min_w(0.0).child(
+            Markdown::new(sanitized.as_ref())
+                .style(style.clone())
+                .missing_image(MissingImage::AltText)
+                .selectable(true)
+                .wrap_anywhere(true)
+                .on_link_tx(|window: &mut Window, url: &str, tx: &mut Tx| {
+                    if let Some(url) = plain::web_url(url) {
+                        window.services.links.open(tx, url);
+                    }
+                })
+                .on_link_secondary(|window: &mut Window, url: &str, press, tx: &mut Tx| {
+                    let link = plain::web_url(url).map(str::to_owned);
+                    window.offer_copy(press, link, tx);
+                })
+                .build(kit),
+        )
+    })
 }
 
 /// The release notes as the window holds them, at most `max_height` tall and scrolled within it: compact, the newest
@@ -165,7 +160,6 @@ pub(crate) fn release_notes(
                         &entry.markdown,
                         md_style,
                         styles_version,
-                        compact,
                         kit,
                     ));
                 if index > 0 {
@@ -179,6 +173,7 @@ pub(crate) fn release_notes(
                 let compare_url = notes.compare_url.clone();
                 let label = format!("Older releases are left out: {compare_url}");
                 let compare = if let Some(web) = plain::web_url(&compare_url).map(str::to_owned) {
+                    let copy_url = web.clone();
                     kit.interactive(
                         row().px(4.0).py(2.0).radius(kit.radius.sm).child(
                             text(label.clone())
@@ -195,6 +190,11 @@ pub(crate) fn release_notes(
                     .on_press(move |window: &mut Window, tx: &mut Tx| {
                         window.services.links.open(tx, &web);
                     })
+                    .on_secondary_press(
+                        move |window: &mut Window, press, tx| {
+                            window.offer_copy(press, Some(copy_url.clone()), tx);
+                        },
+                    )
                 } else {
                     text(label)
                         .key(format!("{key}-compare"))

@@ -3333,8 +3333,11 @@ impl TuiState {
     /// Browser takes every step over its box, the Aside and the Sidebar every
     /// step over their own columns, and the Transcript every other.
     fn wheel_at(&mut self, position: Position, direction: ScrollDirection) {
-        if self.update.is_open() && !self.metrics_view.is_open() {
-            self.update.wheel_at(position, direction, WHEEL_SCROLL_ROWS);
+        // While `/update` is open, the wheel scrolls its release notes and
+        // never leaks to what stands behind it.
+        if !self.metrics_view.is_open()
+            && self.update.wheel_at(position, direction, WHEEL_SCROLL_ROWS)
+        {
             return;
         }
         // Over the Directory Browser the wheel moves its tree, and never

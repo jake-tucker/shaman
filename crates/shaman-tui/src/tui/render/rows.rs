@@ -55,7 +55,7 @@ impl RenderedBodies {
             .bodies
             .entry((width, body.to_owned()))
             .or_insert_with(|| {
-                let mut lines = markdown::render_issue(body, theme, width);
+                let mut lines = markdown::render_web_markdown(body, theme, width);
                 for span in lines.iter_mut().flat_map(|line| &mut line.spans) {
                     if let Cow::Owned(content) = drawn(&span.content) {
                         span.content = content;

@@ -33,11 +33,11 @@ pub(super) fn render_with_hyperlinks(
     render_prose(content, theme, false, width, hyperlinks)
 }
 
-/// An issue's Markdown, as anyone may have written it: a link is followed
-/// only to a web page, and an image is a link to one — `[image: alt ↗]`, by
-/// its file's name where it has no words of its own — since an issue's thread
-/// scrolls and draws no picture. Nothing of it is drawn for a copy to read.
-pub(super) fn render_issue(content: &str, theme: &Theme, width: u16) -> Vec<StyledLine> {
+/// External Markdown (issues, release notes): a link is followed only to a
+/// web page, and an image is a link to one — `[image: alt ↗]`, by its file's
+/// name where it has no words of its own — since these views scroll and draw
+/// no picture. Nothing of it is drawn for a copy to read.
+pub(super) fn render_web_markdown(content: &str, theme: &Theme, width: u16) -> Vec<StyledLine> {
     let events = html::normalize(Parser::new_ext(content, options()));
     let footnotes = footnote_numbers(&events);
     let mut renderer = Renderer::new(theme, false, width, true, list_plans(content), footnotes);
@@ -2130,7 +2130,7 @@ pub(super) mod tests {
     #[test]
     fn an_issues_images_are_links_named_by_their_words_or_their_file() {
         let theme = Theme::system();
-        let lines = super::render_issue(
+        let lines = super::render_web_markdown(
             "![The menu](https://github.com/user-attachments/assets/menu.png) and \
              <img width=\"90\" alt=\"\" src=\"https://github.com/user-attachments/assets/9f.png?raw=1\" />\n\n\
              ![](/relative.png) [mail](mailto:a@b.test) [page](https://b.test)",

@@ -1116,13 +1116,17 @@ fn joined_text(rt: &Runtime<Window>, key: &str) -> String {
         .join("\n")
 }
 
-fn click_text_within(rt: &mut Runtime<Window>, key: &str, needle: &str) {
+fn point_of_text_within(rt: &Runtime<Window>, key: &str, needle: &str) -> (f32, f32) {
     let element = crate::testing::within(rt, key)
         .into_iter()
         .find(|element| element.text.as_deref() == Some(needle))
         .unwrap_or_else(|| panic!("no element saying {needle:?} within {key:?}"));
     let [x, y, _, h] = element.rect;
-    let point = (x + 4.0, y + h / 2.0);
+    (x + 4.0, y + h / 2.0)
+}
+
+fn click_text_within(rt: &mut Runtime<Window>, key: &str, needle: &str) {
+    let point = point_of_text_within(rt, key, needle);
     rt.pointer_down(point.0, point.1);
     rt.frame(1.0 / 60.0);
     rt.pointer_up(point.0, point.1);
@@ -1130,12 +1134,7 @@ fn click_text_within(rt: &mut Runtime<Window>, key: &str, needle: &str) {
 }
 
 fn secondary_click_text_within(rt: &mut Runtime<Window>, key: &str, needle: &str) {
-    let element = crate::testing::within(rt, key)
-        .into_iter()
-        .find(|element| element.text.as_deref() == Some(needle))
-        .unwrap_or_else(|| panic!("no element saying {needle:?} within {key:?}"));
-    let [x, y, _, h] = element.rect;
-    let point = (x + 4.0, y + h / 2.0);
+    let point = point_of_text_within(rt, key, needle);
     rt.secondary_down(point.0, point.1);
     rt.secondary_up(point.0, point.1);
     rt.frame(0.0);
@@ -1257,6 +1256,36 @@ fn the_split_sheet_renders_markdown_safely_and_opens_or_copies_web_links() {
             image_url.to_owned(),
             compare_url.to_owned(),
         ]
+    );
+
+    let compare_at = window
+        .rt
+        .find("update-sheet-notes-compare")
+        .expect("compare link");
+    window.rt.secondary_down(compare_at.0, compare_at.1);
+    window.rt.secondary_up(compare_at.0, compare_at.1);
+    window.rt.frame(0.0);
+    let compare_copy_id = window
+        .rt
+        .popup_menu()
+        .expect("secondary press on compare link opens a copy menu")
+        .entries()
+        .iter()
+        .find_map(|entry| match entry {
+            rune::PopupEntry::Item(item) if item.title() == "Copy link" => {
+                Some(item.id().to_owned())
+            }
+            _ => None,
+        })
+        .expect("compare menu offers Copy link");
+    window
+        .rt
+        .resolve_popup(Some(&compare_copy_id))
+        .expect("resolve compare popup");
+    window.rt.frame(0.0);
+    assert_eq!(
+        window.recorded.copied.borrow().as_slice(),
+        [commit_url.to_owned(), compare_url.to_owned()]
     );
 }
 

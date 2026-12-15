@@ -119,57 +119,88 @@ fn reasoning_markdown(kit: &Kit) -> MarkdownStyle {
         .syntax_highlight(false)
 }
 
+/// Typography and spacing parameters for a release-notes Markdown surface.
+struct ReleaseNotesMetrics {
+    body_line_height: f32,
+    headings: [(f32, f32); 3],
+    heading_margins: [(f32, f32); 3],
+    paragraph_bottom: f32,
+    code_margin: (f32, f32),
+    list: (f32, f32),
+}
+
+fn release_notes_markdown_with(
+    kit: &Kit,
+    base_body: rune::TextStyle,
+    metrics: ReleaseNotesMetrics,
+) -> MarkdownStyle {
+    let body = rune::TextStyle {
+        line_height: kit.text_size(metrics.body_line_height),
+        ..base_body
+    };
+    let heading = |(size, lh)| rune::TextStyle {
+        size: kit.text_size(size),
+        weight: 600.0,
+        line_height: kit.text_size(lh),
+        ..body
+    };
+    MarkdownStyle::from_kit(kit)
+        .body_font(body)
+        .heading_font(1, heading(metrics.headings[0]))
+        .heading_font(2, heading(metrics.headings[1]))
+        .heading_font(3, heading(metrics.headings[2]))
+        .heading_color(kit.c.text_muted)
+        .heading_margin(
+            1,
+            metrics.heading_margins[0].0,
+            metrics.heading_margins[0].1,
+        )
+        .heading_margin(
+            2,
+            metrics.heading_margins[1].0,
+            metrics.heading_margins[1].1,
+        )
+        .heading_margin(
+            3,
+            metrics.heading_margins[2].0,
+            metrics.heading_margins[2].1,
+        )
+        .paragraph_margin(0.0, metrics.paragraph_bottom)
+        .code_margin(metrics.code_margin.0, metrics.code_margin.1)
+        .list(metrics.list.0, metrics.list.1)
+}
+
 /// Tightened Markdown style for the split update sheet so `###` section headings stay subordinate to each release's
 /// `vX.Y.Z` heading.
 fn release_notes_markdown(kit: &Kit) -> MarkdownStyle {
-    let body = rune::TextStyle {
-        line_height: kit.text_size(20.0),
-        ..kit.ty.body
-    };
-    let heading = |size, lh| rune::TextStyle {
-        size: kit.text_size(size),
-        weight: 600.0,
-        line_height: kit.text_size(lh),
-        ..body
-    };
-    MarkdownStyle::from_kit(kit)
-        .body_font(body)
-        .heading_font(1, heading(14.0, 20.0))
-        .heading_font(2, heading(13.0, 19.0))
-        .heading_font(3, heading(12.0, 18.0))
-        .heading_color(kit.c.text_muted)
-        .heading_margin(1, 10.0, 4.0)
-        .heading_margin(2, 10.0, 4.0)
-        .heading_margin(3, 8.0, 4.0)
-        .paragraph_margin(0.0, 6.0)
-        .code_margin(6.0, 8.0)
-        .list(20.0, 3.0)
+    release_notes_markdown_with(
+        kit,
+        kit.ty.body,
+        ReleaseNotesMetrics {
+            body_line_height: 20.0,
+            headings: [(14.0, 20.0), (13.0, 19.0), (12.0, 18.0)],
+            heading_margins: [(10.0, 4.0), (10.0, 4.0), (8.0, 4.0)],
+            paragraph_bottom: 6.0,
+            code_margin: (6.0, 8.0),
+            list: (20.0, 3.0),
+        },
+    )
 }
 
-/// Compact Markdown style for the band popover's `380 pt` release notes preview.
+/// Compact Markdown style for the `380 pt` wide band popover's release notes preview.
 fn release_notes_compact_markdown(kit: &Kit) -> MarkdownStyle {
-    let body = rune::TextStyle {
-        line_height: kit.text_size(17.5),
-        ..kit.ty.small
-    };
-    let heading = |size, lh| rune::TextStyle {
-        size: kit.text_size(size),
-        weight: 600.0,
-        line_height: kit.text_size(lh),
-        ..body
-    };
-    MarkdownStyle::from_kit(kit)
-        .body_font(body)
-        .heading_font(1, heading(12.0, 16.0))
-        .heading_font(2, heading(11.5, 16.0))
-        .heading_font(3, heading(11.0, 15.0))
-        .heading_color(kit.c.text_muted)
-        .heading_margin(1, 8.0, 3.0)
-        .heading_margin(2, 8.0, 3.0)
-        .heading_margin(3, 6.0, 3.0)
-        .paragraph_margin(0.0, 5.0)
-        .code_margin(5.0, 6.0)
-        .list(16.0, 2.0)
+    release_notes_markdown_with(
+        kit,
+        kit.ty.small,
+        ReleaseNotesMetrics {
+            body_line_height: 17.5,
+            headings: [(12.0, 16.0), (11.5, 16.0), (11.0, 15.0)],
+            heading_margins: [(8.0, 3.0), (8.0, 3.0), (6.0, 3.0)],
+            paragraph_bottom: 5.0,
+            code_margin: (5.0, 6.0),
+            list: (16.0, 2.0),
+        },
+    )
 }
 
 /// The form the window paints in: the one `pinned`, or, where none is (under "system", and before any Settings have
