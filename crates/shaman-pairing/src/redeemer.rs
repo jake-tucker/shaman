@@ -627,11 +627,13 @@ impl Redeemer {
             identity: Some(saved_identity_details(&prepared_identity)),
         };
         remote.hear_grant(grant);
-        // Stored ahead of the commit that makes it, so a crash can leave this
-        // Server an offer the other does not hold, and never the reverse. It
-        // is marked uncommitted until the commit lands, and whatever it
-        // replaces stands until then, so a holder that drops what is
-        // uncommitted as it opens is left as it was before.
+        // Stored ahead of the commit, marked uncommitted, so in-flight
+        // pair-back tellings from the Serving Server recognize the new offer
+        // while keeping it hidden from users and leaving whatever it replaces
+        // standing until the commit lands. If Commit fails or is uncertain,
+        // rollback discards it immediately; if this process stops mid-Commit,
+        // startup `drop_uncommitted` discards it cleanly (ADR-0066 as amended
+        // by #1171).
         let offer_id = offer.as_ref().map(|offer| offer.id);
         let generation = self.persist_remote(&remote, invite.server_pin, offer, replaced, epoch)?;
 
@@ -658,10 +660,6 @@ impl Redeemer {
                 return Err(error);
             }
         };
-        if !self.protocol.speaks_with(enrolled.protocol_version) {
-            self.rollback_remote(generation);
-            return Err(Behind::Server.pairing_refused());
-        }
         let grant = enrolled.grant.grant_spoken_at(enrolled.protocol_version);
         remote.hear_grant(grant.clone());
         let saved_identity = Some(saved_identity_details(&committed_identity));
@@ -680,9 +678,10 @@ impl Redeemer {
     }
 
     /// Drops every Remote whose redemption was caught before its commit
-    /// landed, as one that ends a redemption only by being ended, such as a
-    /// thin Client, does as it opens: what that redemption replaced still
-    /// stands. They are dropped whether or not that can be stored, as
+    /// landed, as every holder — Server and thin Client alike — does as it
+    /// opens: any provisional Remote and its provisional pair-back offer go,
+    /// while whatever that redemption would have replaced still stands. They
+    /// are dropped whether or not that can be stored, as
     /// [`Self::change_remotes_done`] says. Answers whether any was dropped.
     pub fn drop_uncommitted(&self) -> bool {
         let dropped = self.change_remotes_done(|remotes| {
@@ -932,7 +931,11 @@ impl Redeemer {
         // A request that may have reached the Remote is never asked again by
         // another way unless asking twice changes nothing: only one that was
         // never delivered is.
-        let repeatable = parts.method.is_safe();
+        let policy = if parts.method.is_safe() {
+            DeliveryPolicy::Repeatable
+        } else {
+            DeliveryPolicy::AtMostOnce
+        };
         let asking = || {
             let mut request = Request::new(Full::new(body.clone()));
             *request.method_mut() = parts.method.clone();
@@ -940,11 +943,12 @@ impl Redeemer {
             *request.headers_mut() = parts.headers.clone();
             passed_on(request, added.clone())
         };
-        let answered = first_remote_answer(&remote, &client, asking, |answer| {
-            let client = client.clone();
-            async move { judge_carried(answer, repeatable, client) }
-        })
-        .await?;
+        let answered =
+            first_remote_answer_with_policy(&remote, &client, policy, asking, |answer| {
+                let client = client.clone();
+                async move { judge_carried(answer, policy, client) }
+            })
+            .await?;
         self.classify_remote_response(&remote, &client, answered)
             .await
             .map(|answer| {
@@ -2478,6 +2482,19 @@ impl Redeemer {
             .collect()
     }
 
+    /// The offers recorded on in-flight uncommitted Remotes for `pin`, so
+    /// pair-back settlement recognizes an offer the Serving Server announces
+    /// before its Commit reply returns without exposing it as committed.
+    pub fn in_flight_offers_made_to(&self, pin: Fingerprint) -> Vec<StoredMadeOffer> {
+        self.remotes
+            .read()
+            .expect("Remote record lock is not poisoned")
+            .iter()
+            .filter(|stored| stored.uncommitted && stored.server_pin == pin)
+            .filter_map(|stored| stored.offer.clone())
+            .collect()
+    }
+
     /// Whether a committed Remote with full pin `pin` is paired.
     pub fn holds_remote_of(&self, pin: Fingerprint) -> bool {
         self.remotes
@@ -2910,12 +2927,29 @@ where
     F: FnMut(std::result::Result<Answer, Unanswered>) -> Fut,
     Fut: Future<Output = WayAttempt<T>>,
 {
+    first_remote_answer_with_policy(remote, client, DeliveryPolicy::Repeatable, asking, judging)
+        .await
+}
+
+/// Like [`first_remote_answer`], enforcing `policy` between connecting and
+/// delivering via [`super::client::first_answer_with_policy`].
+pub async fn first_remote_answer_with_policy<T, F, Fut>(
+    remote: &StoredRemote,
+    client: &PairingHttpClient,
+    policy: DeliveryPolicy,
+    asking: impl FnMut() -> Request<RequestBody>,
+    judging: F,
+) -> std::result::Result<Answered<T>, PairingFailure>
+where
+    F: FnMut(std::result::Result<Answer, Unanswered>) -> Fut,
+    Fut: Future<Output = WayAttempt<T>>,
+{
     let ways = remote
         .dialling_order()
         .into_iter()
         .filter(|way| client.dialer.dials(way))
         .collect::<Vec<_>>();
-    match first_answer(client, &ways, asking, judging).await {
+    match super::client::first_answer_with_policy(client, &ways, policy, asking, judging).await {
         Ok(answered) => Ok(answered),
         Err(NoAnswer::Refused(failure)) => Err(failure),
         Err(NoAnswer::Uncertain) => Err(undelivered_or_lost(false)),
@@ -3069,20 +3103,14 @@ impl http_body::Body for RemoteBody {
 }
 
 /// How what came of a request carried on to a Remote through `client` is
-/// judged: an answer is passed back as it came; and where none came, the
-/// request is asked by another way only where it never reached the Remote
-/// or asking it twice changes nothing (`repeatable`) — one that may have
-/// reached it is otherwise refused as such.
+/// judged under `policy`: an answer is passed back as it came; and where none
+/// came, the request is asked by another way only when `policy` permits
+/// fallback (repeatable, or provably unsent).
 pub fn judge_carried(
     answer: std::result::Result<Answer, Unanswered>,
-    repeatable: bool,
+    policy: DeliveryPolicy,
     client: StrongClient,
 ) -> WayAttempt<http::Response<RemoteBody>> {
-    let policy = if repeatable {
-        DeliveryPolicy::Repeatable
-    } else {
-        DeliveryPolicy::AtMostOnce
-    };
     match answer {
         Ok(response) => WayAttempt::Answered(remote_answer(response, client)),
         Err(unanswered)

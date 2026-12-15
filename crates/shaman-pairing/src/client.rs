@@ -240,7 +240,8 @@ pub enum DeliveryPolicy {
 }
 
 /// Carrier-agnostic fallback decision after a delivery attempt on one proven
-/// carrier ends without a complete answer.
+/// carrier ends without a complete answer, shared by enrolment (`Prepare` /
+/// `Commit`) and ordinary carried requests.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeliveryDecision {
     /// The request provably did not reach the wire (or is repeatable), so
@@ -345,12 +346,10 @@ pub async fn dial_enrollment(
             Ok(response) => {
                 WayAttempt::Rejected(decode_enrollment_response(response, policy).await)
             }
-            Err(unanswered) => match policy.on_unanswered(unanswered.delivered) {
-                DeliveryDecision::FallbackAllowed => WayAttempt::TryNext,
-                DeliveryDecision::OutcomeUncertain => {
-                    WayAttempt::Rejected(enrollment_outcome_unknown())
-                }
-            },
+            // `first_answer_with_policy` already intercepts `OutcomeUncertain`
+            // before invoking the judge, so any `Err` reaching here is safe to
+            // fall back from (repeatable Prepare, or provably unsent Commit).
+            Err(_) => WayAttempt::TryNext,
         }
     })
     .await;
@@ -3090,11 +3089,11 @@ mod tests {
         let second = DirectStandIn::start(&identity, Treating::Swallowing).await;
         let client = asking_directly(&identity);
         let ways = [Way::Direct(first.address), Way::Direct(second.address)];
-        let judging = |repeatable| {
+        let judging = |policy| {
             let client = client.clone();
             move |answer| {
                 let client = client.clone();
-                async move { judge_carried(answer, repeatable, client) }
+                async move { judge_carried(answer, policy, client) }
             }
         };
 
@@ -3103,7 +3102,8 @@ mod tests {
                 .body(RequestBody::from("{}"))
                 .unwrap()
         };
-        let posted = first_answer(&client, &ways, posting, judging(false)).await;
+        let posted =
+            first_answer(&client, &ways, posting, judging(DeliveryPolicy::AtMostOnce)).await;
         assert!(
             matches!(
                 posted,
@@ -3125,7 +3125,7 @@ mod tests {
                 .body(RequestBody::default())
                 .unwrap()
         };
-        let got = first_answer(&client, &ways, getting, judging(true)).await;
+        let got = first_answer(&client, &ways, getting, judging(DeliveryPolicy::Repeatable)).await;
         assert!(matches!(got, Err(NoAnswer::Unreached(_))));
         assert_eq!(
             (first.counts(), second.counts()),
@@ -4427,5 +4427,129 @@ mod tests {
         assert_eq!(err.code, SessionErrorCode::PairingOutcomeUnknown);
         assert_eq!(backup.counts(), (0, 0), "backup way was never dialled");
         truncated_task.abort();
+    }
+
+    /// A `RelayWays` router dispatching to distinct stand-in relays by address
+    /// so tests can observe per-relay joins and Commit counts independently.
+    struct MultiStandInRelays {
+        primary_url: &'static str,
+        primary: Arc<StandInRelay>,
+        backup: Arc<StandInRelay>,
+    }
+
+    impl RelayWays for MultiStandInRelays {
+        fn served_through(&self, _relay: &str) -> Option<String> {
+            None
+        }
+
+        fn chosen(&self, _relay: &str) -> bool {
+            true
+        }
+
+        fn join(&self, relay: String, server: Fingerprint, wanted: Wanted) -> RelayJoin {
+            if relay == self.primary_url {
+                self.primary.join(relay, server, wanted)
+            } else {
+                self.backup.join(relay, server, wanted)
+            }
+        }
+    }
+
+    /// Enrolment Commit delivered over a Relay byte join whose reply is lost
+    /// immediately after delivery submits exactly once across all ways, returns
+    /// `PairingOutcomeUnknown`, and never falls back to another Relay or way.
+    #[tokio::test]
+    async fn commit_with_lost_reply_over_relay_byte_join_never_retries_another_way() {
+        let pinned = IdentityMaterial::fresh();
+        let peer = IdentityMaterial::fresh();
+
+        // A direct address that refuses TCP immediately, followed by two
+        // eligible Relay byte-join ways: primary swallows Commit after delivery,
+        // backup would answer if retried.
+        let closed = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let refused_addr = closed.local_addr().unwrap();
+        drop(closed);
+
+        let primary_url = "https://relay-primary.invalid";
+        let backup_url = "https://relay-backup.invalid";
+        let primary = Arc::new(StandInRelay {
+            tls: standing_in(&pinned),
+            treating: Treating::Swallowing,
+            body: r#"{"hostname":"desk","protocol_version":147}"#,
+            joined: AtomicU64::new(0),
+            asked: Arc::new(AtomicU64::new(0)),
+        });
+        let backup = Arc::new(StandInRelay {
+            tls: standing_in(&pinned),
+            treating: Treating::Answering,
+            body: r#"{"hostname":"desk","protocol_version":147}"#,
+            joined: AtomicU64::new(0),
+            asked: Arc::new(AtomicU64::new(0)),
+        });
+        let relays = Arc::new(MultiStandInRelays {
+            primary_url,
+            primary: Arc::clone(&primary),
+            backup: Arc::clone(&backup),
+        });
+        let given = GivenRelays::default();
+        let _ = given.set(relays);
+        let dialer = WayDialer {
+            proxies: DirectProxies::given("", ""),
+            relays: given,
+            wsl: Arc::new(crate::UnsupportedWslTransport),
+            server: pinned.fingerprint(),
+            handshake_timeout: tokio::time::Duration::from_secs(5),
+            direct_head_start: tokio::time::Duration::from_millis(20),
+            direct_retry_interval: tokio::time::Duration::from_secs(5),
+            keepalive: TEST_KEEPALIVE,
+        };
+        let token = InviteToken::from_bytes([0x65; InviteToken::LEN]);
+        let commit = EnrollmentRequest {
+            protocol_version: crate::PairingProtocol::CURRENT.version,
+            phase: crate::EnrollmentPhase::Commit,
+            hostname: Some("laptop".to_owned()),
+            offer: None,
+        };
+
+        let err = dial_enrollment(
+            &[
+                Way::Direct(refused_addr),
+                Way::Relay(primary_url.to_owned()),
+                Way::Relay(backup_url.to_owned()),
+            ],
+            pinned.fingerprint(),
+            &token,
+            &peer,
+            dialer,
+            crate::PairingProtocol::CURRENT,
+            &commit,
+        )
+        .await
+        .err()
+        .expect("lost Commit reply over Relay byte join must fail as uncertain");
+
+        assert_eq!(err.code, SessionErrorCode::PairingOutcomeUnknown);
+        assert_eq!(
+            primary.joined.load(Ordering::Acquire),
+            1,
+            "primary relay joined once"
+        );
+        assert_eq!(
+            primary.asked.load(Ordering::Acquire),
+            1,
+            "primary relay received exactly one Commit"
+        );
+        assert_eq!(
+            backup.joined.load(Ordering::Acquire),
+            0,
+            "backup relay was never joined after uncertain Commit"
+        );
+        assert_eq!(
+            backup.asked.load(Ordering::Acquire),
+            0,
+            "backup relay never received a duplicate Commit"
+        );
     }
 }

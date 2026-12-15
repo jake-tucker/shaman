@@ -327,12 +327,23 @@ enum Settle {
     SayWithdrawn { id: Uuid },
     /// It was accepted: the Invite is due.
     Meet { id: Uuid },
+    /// The offer matches an in-flight uncommitted redemption that the peer
+    /// already accepted; re-check once that redemption finishes or rolls back.
+    WaitInFlight,
 }
 
-/// Decides what `A` does, given what it holds under one key and what `B` told.
+/// Decides what `A` does, given its committed offers (`made`) and any in-flight
+/// uncommitted offers (`in_flight`) under one key, and what `B` told.
 /// Only this and what it leads to act on an offer's record, so the record is
 /// never ended on anything but `B`'s word or `A`'s user's.
-fn settling(made: &[StoredMadeOffer], told: Option<ToldOffer>) -> Settle {
+///
+/// An offer announced by `B` that matches `in_flight` is recognized and never
+/// withdrawn while its Commit is still in flight (ADR-0066).
+fn settling(
+    made: &[StoredMadeOffer],
+    in_flight: &[StoredMadeOffer],
+    told: Option<ToldOffer>,
+) -> Settle {
     let Some(told) = told else {
         return if made.is_empty() {
             Settle::Nothing
@@ -340,20 +351,29 @@ fn settling(made: &[StoredMadeOffer], told: Option<ToldOffer>) -> Settle {
             Settle::Sweep { keep: None }
         };
     };
-    let Some(ours) = made.iter().find(|made| made.id == told.id) else {
-        return Settle::SayWithdrawn { id: told.id };
-    };
-    if ours.withdrawn {
-        Settle::SayWithdrawn { id: ours.id }
-    } else if made.len() > 1 {
-        Settle::Sweep {
-            keep: Some(ours.id),
-        }
-    } else if told.accepted {
-        Settle::Meet { id: ours.id }
-    } else {
-        Settle::Nothing
+    if let Some(ours) = made.iter().find(|made| made.id == told.id) {
+        return if ours.withdrawn {
+            Settle::SayWithdrawn { id: ours.id }
+        } else if made.len() > 1 {
+            Settle::Sweep {
+                keep: Some(ours.id),
+            }
+        } else if told.accepted {
+            Settle::Meet { id: ours.id }
+        } else {
+            Settle::Nothing
+        };
     }
+    if let Some(ours) = in_flight.iter().find(|made| made.id == told.id) {
+        return if ours.withdrawn {
+            Settle::SayWithdrawn { id: ours.id }
+        } else if told.accepted {
+            Settle::WaitInFlight
+        } else {
+            Settle::Nothing
+        };
+    }
+    Settle::SayWithdrawn { id: told.id }
 }
 
 /// What came of settling once.
@@ -741,7 +761,8 @@ impl PairBack {
         client: &StrongClient,
     ) -> Settled {
         let made = redeemer.offers_made_to(pin);
-        match settling(&made, told.offer) {
+        let in_flight = redeemer.in_flight_offers_made_to(pin);
+        match settling(&made, &in_flight, told.offer) {
             Settle::Nothing => {
                 if let Some(offer) = told.offer {
                     self.start_afresh(offer.id);
@@ -749,6 +770,7 @@ impl PairBack {
                 }
                 Settled::Done
             }
+            Settle::WaitInFlight => Settled::TryAgain,
             Settle::Sweep { keep } => match (redeemer.keep_only_offer(pin, keep), keep) {
                 (false, _) => Settled::TryAgain,
                 (true, Some(_)) => Settled::LookAgain,
@@ -1340,6 +1362,7 @@ fn redemption_failure_of(failure: &PairingFailure) -> RedemptionFailure {
     }
     match failure.code {
         SessionErrorCode::PairingConnectionFailed => RedemptionFailure::NotReached,
+        SessionErrorCode::PairingOutcomeUnknown => RedemptionFailure::OutcomeUnknown,
         SessionErrorCode::RelayLoginNeeded => RedemptionFailure::RelayLoginNeeded,
         SessionErrorCode::RelayDifferentAccounts => RedemptionFailure::RelayAccountsDiffer,
         SessionErrorCode::RelayCapReached => RedemptionFailure::RelayFull,
@@ -1894,47 +1917,66 @@ mod tests {
 
     #[test]
     fn what_is_settled_of_an_offer_follows_from_what_each_side_holds() {
-        assert_eq!(settling(&[], None), Settle::Nothing);
+        assert_eq!(settling(&[], &[], None), Settle::Nothing);
         assert_eq!(
-            settling(&[made(1, false)], None),
+            settling(&[made(1, false)], &[], None),
             Settle::Sweep { keep: None },
             "the other side holds none: declined, formed, or ended there"
         );
         assert_eq!(
-            settling(&[made(1, true)], None),
+            settling(&[], &[made(1, false)], None),
+            Settle::Nothing,
+            "an in-flight uncommitted offer is not swept before Commit finishes"
+        );
+        assert_eq!(
+            settling(&[made(1, true)], &[], None),
             Settle::Sweep { keep: None },
             "a withdrawal needs no saying once the other side holds nothing"
         );
         assert_eq!(
-            settling(&[], told(1, false)),
+            settling(&[], &[], told(1, false)),
             Settle::SayWithdrawn {
                 id: Uuid::from_u128(1)
             },
             "the other side holds one this side knows nothing of"
         );
         assert_eq!(
-            settling(&[made(1, false)], told(2, true)),
+            settling(&[made(1, false)], &[], told(2, true)),
             Settle::SayWithdrawn {
                 id: Uuid::from_u128(2)
             },
             "no acceptance of another offer issues anything for this one"
         );
-        assert_eq!(settling(&[made(1, false)], told(1, false)), Settle::Nothing);
         assert_eq!(
-            settling(&[made(1, false)], told(1, true)),
+            settling(&[made(1, false)], &[made(2, false)], told(2, false)),
+            Settle::Nothing,
+            "an offer announced by the server before its Commit reply arrives is recognized and \
+             not withdrawn"
+        );
+        assert_eq!(
+            settling(&[made(1, false)], &[made(2, false)], told(2, true)),
+            Settle::WaitInFlight,
+            "an already-accepted in-flight offer waits for Commit rather than being withdrawn"
+        );
+        assert_eq!(
+            settling(&[made(1, false)], &[], told(1, false)),
+            Settle::Nothing
+        );
+        assert_eq!(
+            settling(&[made(1, false)], &[], told(1, true)),
             Settle::Meet {
                 id: Uuid::from_u128(1)
             }
         );
         assert_eq!(
-            settling(&[made(1, true)], told(1, true)),
+            settling(&[made(1, true)], &[], told(1, true)),
             Settle::SayWithdrawn {
                 id: Uuid::from_u128(1)
             },
             "a withdrawal stands over an acceptance, whichever came first"
         );
         assert_eq!(
-            settling(&[made(1, false), made(2, false)], told(2, true)),
+            settling(&[made(1, false), made(2, false)], &[], told(2, true)),
             Settle::Sweep {
                 keep: Some(Uuid::from_u128(2))
             },
@@ -2099,5 +2141,253 @@ mod tests {
                 && !persisted.contains("provisional-new"),
             "persisted remotes.json drops all provisional entries on startup: {persisted}"
         );
+    }
+
+    /// When `A` re-pairs with `B` carrying a pair-back offer while `A` already
+    /// follows `B` over an existing pairing, `B` announces the new offer as
+    /// soon as Commit lands — potentially before Commit's HTTP reply reaches
+    /// `A` (while `A`'s replacement remote is still `uncommitted`). `A` must
+    /// recognize the in-flight offer rather than sending `Withdrawn`, and once
+    /// Commit finishes and `B` accepts, the offer must settle cleanly.
+    #[tokio::test]
+    async fn in_flight_pair_back_offer_announced_before_commit_reply_is_not_withdrawn() {
+        let a_data = tempfile::tempdir().unwrap();
+        let b_data = tempfile::tempdir().unwrap();
+        let a = server(&a_data).offering_loopback(true);
+        let b = server(&b_data).offering_loopback(true);
+        let way_a = serving(&a).await;
+        let way_b = serving(&b).await;
+
+        // Initial pairing: A pairs with B (no pair-back offer yet).
+        let first_invite = b
+            .issue_invite(IssueInviteRequest::offering(vec![way_b.clone()]))
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message))
+            .invite;
+        a.redeemer()
+            .redeem_invite(RedeemInviteRequest {
+                invite: first_invite,
+                name: Some("b".to_owned()),
+                ways: Vec::new(),
+                pair_back: false,
+            })
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message));
+
+        let pin_a = a.identity().await.unwrap().fingerprint();
+        let pin_b = b.identity().await.unwrap().fingerprint();
+
+        // Probe B from A so A holds a live StrongClient to B.
+        a.redeemer()
+            .probe_remote("b")
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        let client_to_b = a.redeemer().client_of("b").expect("live client to B");
+
+        // Simulate the exact mid-Commit window of a re-pairing with pair_back:
+        // A has persisted an uncommitted replacement remote with `new_offer_id`,
+        // B has written `new_offer_id` on A's StoredPeer, and B announces
+        // `ToldOffer { id: new_offer_id, accepted: false }` to A BEFORE A
+        // receives the Commit reply.
+        let new_offer_id = Uuid::new_v4();
+        let provisional = StoredRemote {
+            remote: Remote {
+                name: "b-new".to_owned(),
+                fingerprint: pin_b.to_hex(),
+                ways: vec![way_b.clone()],
+                status: crate::protocol::RemoteStatus::Available,
+                icon: None,
+                capabilities: None,
+                posture_ceiling: None,
+                identity: None,
+            },
+            server_pin: pin_b,
+            answered: Vec::new(),
+            generation: 99,
+            offer: Some(StoredMadeOffer {
+                id: new_offer_id,
+                made_at: SessionTimestamp::now(),
+                withdrawn: false,
+            }),
+            uncommitted: true,
+        };
+        a.redeemer()
+            .change_remotes(|remotes| {
+                remotes.push(provisional);
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        b.peers
+            .change(|peers| {
+                if let Some(peer) = peers.iter_mut().find(|p| p.pin == pin_a) {
+                    peer.offer = Some(StoredHeldOffer::taken(new_offer_id));
+                }
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("{}", e.message));
+
+        // Provisional offer stays hidden from UI listings while uncommitted.
+        assert!(
+            a.offers().borrow().made.is_empty(),
+            "uncommitted offer must not be shown in UI before Commit lands"
+        );
+
+        // B's early telling arrives at A's PairBack while `uncommitted == true`.
+        let existing_remote = a
+            .redeemer()
+            .stored_remote("b")
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        let told = LastHeard {
+            remote: existing_remote.clone(),
+            client: Arc::downgrade(&client_to_b),
+            offer: Some(ToldOffer {
+                id: new_offer_id,
+                accepted: false,
+            }),
+        };
+        let settled = a
+            .pair_back
+            .settle_once(a.redeemer(), pin_b, &told, &client_to_b)
+            .await;
+        assert!(matches!(settled, Settled::Done));
+
+        // B must STILL hold `new_offer_id` (A must NOT have sent Withdrawn!).
+        assert_eq!(
+            b.pair_back.told_offer(pin_a),
+            Some(ToldOffer {
+                id: new_offer_id,
+                accepted: false,
+            }),
+            "in-flight offer announced before Commit reply must not be withdrawn"
+        );
+
+        // Once Commit completes (uncommitted -> false, replacing old remote) and
+        // B accepts, settling meets the offer and forms the pair-back pairing.
+        a.redeemer()
+            .change_remotes(|remotes| {
+                remotes.retain(|r| r.remote.name == "b-new");
+                remotes[0].uncommitted = false;
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        assert_eq!(a.offers().borrow().made.len(), 1);
+        assert_eq!(a.offers().borrow().made[0].id, new_offer_id);
+
+        b.answer_offer(
+            new_offer_id,
+            AnswerOfferRequest::Accept {
+                name: "a".to_owned(),
+            },
+        )
+        .unwrap_or_else(|e| panic!("{}", e.message));
+        let committed_remote = a
+            .redeemer()
+            .stored_remote("b-new")
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        let accepted_told = LastHeard {
+            remote: committed_remote,
+            client: Arc::downgrade(&client_to_b),
+            offer: Some(ToldOffer {
+                id: new_offer_id,
+                accepted: true,
+            }),
+        };
+        let _ = way_a;
+        let met = a
+            .pair_back
+            .settle_once(a.redeemer(), pin_b, &accepted_told, &client_to_b)
+            .await;
+        assert!(matches!(met, Settled::Done));
+        assert_eq!(
+            b.redeemer()
+                .list_remotes()
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>(),
+            ["a"],
+            "offer settles cleanly and forms pair-back pairing"
+        );
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    /// A lost Commit reply during bound pair-back redemption records
+    /// `RedemptionFailure::OutcomeUnknown` (never `Refused`), submits Commit
+    /// once across all ways, and reverts the offer from `Redeeming` back to
+    /// `Accepted` so a fresh bound invite can complete it.
+    #[tokio::test]
+    async fn pair_back_lost_commit_reply_reports_outcome_unknown_not_refused() {
+        assert_eq!(
+            redemption_failure_of(&shaman_pairing::enrollment_outcome_unknown()),
+            RedemptionFailure::OutcomeUnknown
+        );
+
+        let b_data = tempfile::tempdir().unwrap();
+        let b = server(&b_data);
+        let peer_a = shaman_pairing::EnrollmentStandIn::start("peer-a").await;
+        let pin_a = peer_a.pin();
+        let offer_id = Uuid::new_v4();
+
+        // Record peer_a on B with an accepted pair-back offer.
+        b.peers
+            .change(|peers| {
+                peers.push(StoredPeer {
+                    id: pin_a.to_hex(),
+                    pin: pin_a,
+                    name: "peer-a".to_owned(),
+                    offer: Some(StoredHeldOffer {
+                        id: offer_id,
+                        made_at: SessionTimestamp::now(),
+                        standing: Standing::Accepted {
+                            name: "peer-a".to_owned(),
+                        },
+                        notice: Notice::Passed,
+                    }),
+                    arrived_via_wsl: false,
+                    capabilities: crate::protocol::PeerGrantPreset::Operate
+                        .grant()
+                        .capabilities()
+                        .to_vec(),
+                    posture_ceiling: crate::protocol::PeerGrantPreset::Operate
+                        .grant()
+                        .posture_ceiling(),
+                    paired_at: Some(SessionTimestamp::now()),
+                    last_seen_at: Some(SessionTimestamp::now()),
+                    identity: None,
+                    grant_edits: 0,
+                });
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("{}", e.message));
+
+        let ways = vec![
+            Way::Direct(peer_a.primary_addr()),
+            Way::Direct(peer_a.backup_addr()),
+        ];
+        let (_, encoded_invite) = peer_a.issue_invite(ways);
+        peer_a.set_drop_reply_after_spend(true);
+
+        let answer = b
+            .pair_back
+            .redeem_offered(b.redeemer(), pin_a, offer_id, encoded_invite.into())
+            .await;
+        assert_eq!(answer, OfferAnswer::NotFormed);
+        assert_eq!(peer_a.commits(), 1, "exactly one Commit across all ways");
+        assert_eq!(peer_a.health_checks(), 0, "no /health inference");
+        assert!(b.redeemer().list_remotes().is_empty());
+
+        let offers = b.offers().borrow().clone();
+        assert_eq!(offers.held.len(), 1);
+        assert_eq!(
+            offers.held[0]
+                .answer
+                .as_ref()
+                .and_then(|a| a.held_up.clone()),
+            Some(OfferHeldUp::RedemptionFailed {
+                why: RedemptionFailure::OutcomeUnknown,
+            }),
+            "lost Commit reply must surface OutcomeUnknown, not Refused"
+        );
+        b.shutdown().await;
     }
 }

@@ -109,6 +109,9 @@ pub enum RedemptionFailure {
     TooManyWays,
     /// It did not finish pairing in time.
     TimedOut,
+    /// Pairing confirmation may have reached the peer, and its answer was lost,
+    /// so a fresh invite is needed to pair.
+    OutcomeUnknown,
     /// It refused, for whatever it said.
     Refused,
 }

@@ -275,12 +275,13 @@ pub(crate) async fn confirm(
                 // No way answered, or the one a Relay way's join was asked
                 // at refused it for want of the login.
                 Some(hint)
-                    if matches!(
-                        failure.code,
-                        SessionErrorCode::PairingConnectionFailed
-                            | SessionErrorCode::RelayLoginNeeded
-                            | SessionErrorCode::RelayDifferentAccounts
-                    ) =>
+                    if (failure.code == SessionErrorCode::PairingConnectionFailed
+                        && !failure.said_by_the_other)
+                        || matches!(
+                            failure.code,
+                            SessionErrorCode::RelayLoginNeeded
+                                | SessionErrorCode::RelayDifferentAccounts
+                        ) =>
                 {
                     login_needed(&hint)
                 }
@@ -465,6 +466,12 @@ fn failed(failure: PairingFailure) -> PairingOutcome {
         };
     }
     match failure.code {
+        SessionErrorCode::PairingConnectionFailed if failure.said_by_the_other => {
+            PairingOutcome::Failed {
+                message: failure.message,
+                again: TryInstead::ScanAgain,
+            }
+        }
         SessionErrorCode::PairingConnectionFailed => PairingOutcome::Failed {
             message: "No way this invite offers answered. Check that the server is serving and \
                       that this phone can reach it."
@@ -685,5 +692,41 @@ mod tests {
         assert_eq!(message, "Invite payload is malformed");
 
         drop(core);
+    }
+
+    #[test]
+    fn failed_maps_outcome_unknown_and_server_refusal_to_scan_again() {
+        let uncertain = failed(shaman_pairing::enrollment_outcome_unknown());
+        assert!(matches!(
+            uncertain,
+            PairingOutcome::Failed {
+                again: TryInstead::ScanAgain,
+                ..
+            }
+        ));
+
+        let server_refusal = failed(PairingFailure::said_by_the_other(
+            SessionErrorCode::PairingConnectionFailed,
+            "Serving server refused enrollment with HTTP 500",
+        ));
+        assert_eq!(
+            server_refusal,
+            PairingOutcome::Failed {
+                message: "Serving server refused enrollment with HTTP 500".to_owned(),
+                again: TryInstead::ScanAgain,
+            }
+        );
+
+        let local_unreached = failed(PairingFailure::new(
+            SessionErrorCode::PairingConnectionFailed,
+            "could not reach",
+        ));
+        assert!(matches!(
+            local_unreached,
+            PairingOutcome::Failed {
+                again: TryInstead::TryAgain,
+                ..
+            }
+        ));
     }
 }

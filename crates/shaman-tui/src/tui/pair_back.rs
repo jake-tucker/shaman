@@ -446,6 +446,10 @@ fn failure_said(why: RedemptionFailure, peer: &str) -> String {
             format!("{peer} offered more ways than this machine tries")
         }
         RedemptionFailure::TimedOut => format!("{peer} did not finish pairing in time"),
+        RedemptionFailure::OutcomeUnknown => format!(
+            "pairing confirmation may have reached {peer}, and its answer was lost; waiting for a \
+             fresh invite"
+        ),
         RedemptionFailure::Refused => format!("{peer} refused it"),
     }
 }
