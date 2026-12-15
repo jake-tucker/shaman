@@ -1499,7 +1499,8 @@ async fn create_with_relationships_preflights_and_reports_post_create_failures()
                 .unwrap();
             if st.fail_add_blocker == Some(b) {
                 return Some(FakeResponse::json(json!({
-                    "errors": [{ "message": "Circular dependency detected" }]
+                    "data": { "addBlockedBy": null },
+                    "errors": [{ "type": "USER_ERROR", "message": "Circular dependency detected" }]
                 })));
             }
             st.mutations.push(format!("addBlockedBy:{b}"));
@@ -1728,7 +1729,8 @@ async fn update_partial_relationship_failure_reports_what_landed_and_what_failed
             let blocker = request.variables["blocker"].as_str().unwrap();
             m.lock().unwrap().push(format!("addBlockedBy:{blocker}"));
             return Some(FakeResponse::json(json!({
-                "errors": [{ "message": "Cycle detected" }]
+                "data": { "addBlockedBy": null },
+                "errors": [{ "type": "USER_ERROR", "message": "Cycle detected" }]
             })));
         }
         None
@@ -1782,5 +1784,200 @@ async fn update_partial_relationship_failure_reports_what_landed_and_what_failed
     assert_eq!(
         *mutations.lock().unwrap(),
         vec!["addSubIssue", "addBlockedBy:I_3"]
+    );
+}
+
+#[tokio::test]
+async fn existing_parent_outside_writable_scopes_is_never_mutated() {
+    let fixture = Fixture::new().await;
+    fixture.fake.on_graphql_field(
+        "repository",
+        |_, _| json!({ "nameWithOwner": "acme/widgets", "hasIssuesEnabled": true }),
+    );
+    fixture.fake.on_graphql_request(|request| {
+        if is(request, "IssueParentState") {
+            return Some(FakeResponse::graphql_data(json!({
+                "repository": {
+                    "issue": {
+                        "parent": {
+                            "id": "I_999",
+                            "number": 999,
+                            "repository": { "nameWithOwner": "other/repo" },
+                        }
+                    }
+                }
+            })));
+        }
+        None
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let trackers = fixture.trackers(vec![repository(
+        directory.path(),
+        "w",
+        &[("origin", "https://github.com/acme/widgets")],
+    )]);
+    let own = issue("acme/widgets", 7);
+
+    // Clear, replace_parent, and child_order without parent would all mutate
+    // other/repo#999's sub-issue list and must be refused as ReadOnly.
+    for relationships in [
+        UpdateIssueRelationships {
+            parent: Some(IssueParentChange::Clear),
+            ..Default::default()
+        },
+        UpdateIssueRelationships {
+            parent: Some(IssueParentChange::Set {
+                parent: issue("acme/widgets", 10),
+                replace_parent: true,
+            }),
+            ..Default::default()
+        },
+        UpdateIssueRelationships {
+            child_order: Some(IssueChildOrder::First),
+            ..Default::default()
+        },
+    ] {
+        let err = trackers
+            .update(
+                &UpdateIssueRequest {
+                    issue: own.clone(),
+                    title: None,
+                    body: None,
+                    labels: None,
+                    assignees: None,
+                    relationships: Some(relationships),
+                },
+                Priority::Interactive,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, IssueErrorKind::ReadOnly, "{}", err.message);
+    }
+    let mutation_count = fixture
+        .fake
+        .graphql_requests()
+        .iter()
+        .filter(|request| request.query.trim_start().starts_with("mutation"))
+        .count();
+    assert_eq!(mutation_count, 0);
+}
+
+#[tokio::test]
+async fn silent_field_drop_names_skipped_relationships_and_landed_rel_update_survives_reread_error()
+{
+    let fixture = Fixture::new().await;
+    fixture.fake.on_graphql_request(|request| {
+        if is(request, "IssueNodeKind") {
+            let n = request.variables["number"].as_u64().unwrap();
+            return Some(FakeResponse::graphql_data(json!({
+                "repository": {
+                    "issueOrPullRequest": {
+                        "__typename": "Issue",
+                        "id": format!("I_{n}"),
+                        "repository": { "nameWithOwner": "acme/widgets" },
+                    }
+                }
+            })));
+        }
+        if is(request, "IssueParentState") {
+            return Some(FakeResponse::graphql_data(json!({
+                "repository": { "issue": { "parent": null } }
+            })));
+        }
+        if is(request, "AddSubIssue") {
+            return Some(FakeResponse::graphql_data(json!({
+                "addSubIssue": { "issue": { "id": "I_10" }, "subIssue": { "id": "I_7" } }
+            })));
+        }
+        if is(request, "IssueDetail") {
+            return Some(FakeResponse::status(502));
+        }
+        if is(request, "IssueRelationships") {
+            return Some(FakeResponse::graphql_data(json!({
+                "repository": {
+                    "issue": {
+                        "parent": {
+                            "number": 10, "title": "Parent", "state": "OPEN", "stateReason": null,
+                            "url": "https://github.com/acme/widgets/issues/10",
+                            "repository": { "nameWithOwner": "acme/widgets" },
+                        },
+                        "issueDependenciesSummary": { "blockedBy": 0 },
+                        "blockedBy": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] },
+                        "blocking": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] },
+                    }
+                }
+            })));
+        }
+        None
+    });
+    fixture.fake.on(
+        Method::PATCH,
+        PATH,
+        FakeResponse::json(json!({ "number": 7, "labels": [], "assignees": [] })),
+    );
+
+    // SilentWriteRejected names the unapplied relationship step.
+    let err = fixture
+        .issues
+        .update(
+            &UpdateIssueRequest {
+                issue: issue("acme/widgets", 7),
+                title: None,
+                body: None,
+                labels: Some(vec!["triage".into()]),
+                assignees: None,
+                relationships: Some(UpdateIssueRelationships {
+                    parent: Some(IssueParentChange::Set {
+                        parent: issue("acme/widgets", 10),
+                        replace_parent: false,
+                    }),
+                    ..Default::default()
+                }),
+            },
+            Priority::Interactive,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, IssueErrorKind::SilentWriteRejected);
+    assert!(
+        err.message.contains("Not attempted: set parent to #10"),
+        "{}",
+        err.message
+    );
+
+    // Relationship-only update whose post-write IssueDetail read returns 502
+    // still returns Ok with fresh relationships instead of reporting failure.
+    let updated = fixture
+        .issues
+        .update(
+            &UpdateIssueRequest {
+                issue: issue("acme/widgets", 7),
+                title: None,
+                body: None,
+                labels: None,
+                assignees: None,
+                relationships: Some(UpdateIssueRelationships {
+                    parent: Some(IssueParentChange::Set {
+                        parent: issue("acme/widgets", 10),
+                        replace_parent: false,
+                    }),
+                    ..Default::default()
+                }),
+            },
+            Priority::Interactive,
+        )
+        .await
+        .expect("landed relationship update must not fail on transient detail reread");
+    assert_eq!(
+        updated
+            .summary
+            .relationships
+            .as_deref()
+            .unwrap()
+            .parent
+            .as_ref()
+            .unwrap()
+            .display_key,
+        "#10"
     );
 }

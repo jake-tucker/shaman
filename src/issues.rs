@@ -219,6 +219,18 @@ pub trait IssueTrackerService: Send + Sync {
         priority: Priority,
     ) -> Result<IssueRelationships, IssueError>;
 
+    /// The direct parent of `issue`, where one is set: asked before a write
+    /// that would detach from or reorder under an existing parent, so
+    /// [`IssueTrackers`] holds that parent's scope to the caller's write
+    /// boundary as well (ADR-0112).
+    async fn parent(
+        &self,
+        _issue: &IssueRef,
+        _priority: Priority,
+    ) -> Result<Option<IssueRef>, IssueError> {
+        Ok(None)
+    }
+
     /// `issue` as its tracker says now and never as it was lately read, for
     /// a change made of what it holds.
     async fn detail_to_change(
@@ -821,42 +833,32 @@ impl IssueTrackers {
             }
             Ok(sibling)
         };
-        match order {
-            IssueChildOrder::Before { sibling } => {
-                let sibling = self
-                    .check_related(
-                        origin_scope,
-                        target_issue,
-                        sibling,
-                        "an issue cannot be ordered before itself",
-                        priority,
-                    )
-                    .await?;
-                Ok(IssueChildOrder::Before {
-                    sibling: check_sibling(sibling)?,
-                })
+        let (sibling, is_before) = match order {
+            IssueChildOrder::Before { sibling } => (sibling, true),
+            IssueChildOrder::After { sibling } => (sibling, false),
+            IssueChildOrder::First => return Ok(IssueChildOrder::First),
+            IssueChildOrder::Last => return Ok(IssueChildOrder::Last),
+            IssueChildOrder::Unknown => {
+                return Err(IssueError::new(
+                    IssueErrorKind::InvalidInput,
+                    "this server does not know that child ordering",
+                ));
             }
-            IssueChildOrder::After { sibling } => {
-                let sibling = self
-                    .check_related(
-                        origin_scope,
-                        target_issue,
-                        sibling,
-                        "an issue cannot be ordered after itself",
-                        priority,
-                    )
-                    .await?;
-                Ok(IssueChildOrder::After {
-                    sibling: check_sibling(sibling)?,
-                })
-            }
-            IssueChildOrder::First => Ok(IssueChildOrder::First),
-            IssueChildOrder::Last => Ok(IssueChildOrder::Last),
-            IssueChildOrder::Unknown => Err(IssueError::new(
-                IssueErrorKind::InvalidInput,
-                "this server does not know that child ordering",
-            )),
-        }
+        };
+        let self_refusal = if is_before {
+            "an issue cannot be ordered before itself"
+        } else {
+            "an issue cannot be ordered after itself"
+        };
+        let sibling = self
+            .check_related(origin_scope, target_issue, sibling, self_refusal, priority)
+            .await?;
+        let sibling = check_sibling(sibling)?;
+        Ok(if is_before {
+            IssueChildOrder::Before { sibling }
+        } else {
+            IssueChildOrder::After { sibling }
+        })
     }
 
     async fn check_blockers(
@@ -937,6 +939,7 @@ impl IssueTrackers {
 
     async fn check_update_relationships(
         &self,
+        tracker: &Arc<dyn IssueTrackerService>,
         issue: &IssueRef,
         relationships: &UpdateIssueRelationships,
         priority: Priority,
@@ -1020,10 +1023,27 @@ impl IssueTrackers {
             return Err(IssueError::new(
                 IssueErrorKind::InvalidInput,
                 format!(
-                    "{}#{} cannot be both added and removed as a blocker in one update",
-                    both.scope, both.key
+                    "{}{} cannot be both added and removed as a blocker in one update",
+                    both.scope,
+                    tracker.display_key(both)
                 ),
             ));
+        }
+        // Any edit that detaches from, replaces, or reorders under the issue's
+        // existing parent mutates that parent's child list too, so its scope
+        // must belong to the caller's writable scopes (ADR-0112).
+        if (parent.is_some() || child_order.is_some())
+            && let Some(existing) = tracker.parent(issue, priority).await?
+        {
+            let touches_existing = match &parent {
+                Some(IssueParentChange::Clear) | None => true,
+                Some(IssueParentChange::Set { parent: next, .. }) => !existing.same_issue(next),
+                Some(IssueParentChange::Unknown) => false,
+            };
+            if touches_existing {
+                self.writable_or_refused(&existing.scope_ref(), priority)
+                    .await?;
+            }
         }
         Ok(Some(UpdateIssueRelationships {
             parent,
@@ -1096,7 +1116,7 @@ impl IssueTrackers {
         let (tracker, issue) = self.asked_to_write(&request.issue, priority).await?;
         let relationships = match &request.relationships {
             Some(relationships) => {
-                self.check_update_relationships(&issue, relationships, priority)
+                self.check_update_relationships(tracker, &issue, relationships, priority)
                     .await?
             }
             None => None,

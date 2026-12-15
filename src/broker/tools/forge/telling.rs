@@ -370,9 +370,23 @@ pub(super) fn write_refusal(refusal: WriteRefusal) -> ToolRefusal {
     }
 }
 
+/// Room for multi-step partial-failure summaries (what landed, failed, and
+/// was skipped across up to 50 targets) without truncating away skipped work.
+const PARTIAL_REFUSAL_CHARS: usize = 2048;
+
 pub(super) fn issue_refusal(error: &IssueError) -> ToolRefusal {
-    let words = said(&error.message);
+    let partial =
+        error.message.contains("Already applied:") || error.message.contains("Not attempted:");
+    let words = if partial {
+        clean_line(&error.message, PARTIAL_REFUSAL_CHARS)
+    } else {
+        said(&error.message)
+    };
     ToolRefusal::new(match &error.kind {
+        IssueErrorKind::RateLimited { retry_at, .. } if partial => format!(
+            "The tracker's rate limit is spent for now: {}. {words}",
+            until(*retry_at)
+        ),
         IssueErrorKind::RateLimited { retry_at, .. } => format!(
             "The tracker's rate limit is spent for now: {}.",
             until(*retry_at)
@@ -513,5 +527,32 @@ mod tests {
             unknown.to_string().contains("may have been done"),
             "{unknown}"
         );
+    }
+
+    #[test]
+    fn partial_relationship_refusal_survives_rate_limit_and_long_lists() {
+        let skipped = (1..=30)
+            .map(|n| format!("add blocker #{n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let message = format!(
+            "Already applied: set parent to #10. Failed to add blocker #0: rate limited. Not \
+             attempted: {skipped}."
+        );
+        assert!(message.len() > SAID_CHARS);
+        let limited = issue_refusal(&IssueError::new(
+            IssueErrorKind::RateLimited {
+                retry_at: Some(SessionTimestamp(5_000)),
+                secondary: false,
+            },
+            message,
+        ))
+        .to_string();
+        assert!(limited.contains("1970-01-01T00:00:05Z"), "{limited}");
+        assert!(
+            limited.contains("Already applied: set parent to #10"),
+            "{limited}"
+        );
+        assert!(limited.contains("add blocker #30"), "{limited}");
     }
 }

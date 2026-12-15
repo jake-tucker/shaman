@@ -446,6 +446,16 @@ impl IssueTrackerService for GitHubIssues {
         self.read_relationships(&asking, &at, cursors).await
     }
 
+    async fn parent(
+        &self,
+        issue: &IssueRef,
+        priority: Priority,
+    ) -> Result<Option<IssueRef>, IssueError> {
+        let at = Coordinates::of(issue)?;
+        let asking = self.asking(&at.host, priority).await?;
+        self.current_parent_ref(&asking, &at).await
+    }
+
     async fn detail_to_change(
         &self,
         issue: &IssueRef,

@@ -168,6 +168,17 @@ impl GitHubIssues {
         at: &Coordinates,
         cursors: &BTreeMap<String, String>,
     ) -> Result<IssueRelationships, IssueError> {
+        self.read_relationships_with_children(asking, at, cursors, true)
+            .await
+    }
+
+    pub(super) async fn read_relationships_with_children(
+        &self,
+        asking: &Asking,
+        at: &Coordinates,
+        cursors: &BTreeMap<String, String>,
+        include_children: bool,
+    ) -> Result<IssueRelationships, IssueError> {
         let mut result = IssueRelationships::default();
         let mut pending = cursors.clone();
         // Two pages of 100 per collection per tool call. Ask only for
@@ -179,7 +190,9 @@ impl GitHubIssues {
                 ("blocked_by", "readBlockedBy"),
                 ("blocking", "readBlocking"),
             ] {
-                variables[flag] = json!(pending.is_empty() || pending.contains_key(key));
+                let want = (include_children || key != "children")
+                    && (pending.is_empty() || pending.contains_key(key));
+                variables[flag] = json!(want);
                 variables[key] = json!(pending.get(key));
             }
             let data = match self.relationship_query(asking, query, &variables).await {

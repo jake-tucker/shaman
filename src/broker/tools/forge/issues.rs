@@ -200,6 +200,7 @@ fn tell_relationships(
     told: &mut Value,
     summary: &IssueSummary,
     cursors: Option<&BTreeMap<String, String>>,
+    include_children: bool,
 ) {
     let unavailable = Default::default();
     let rel = summary.relationships.as_deref().unwrap_or(&unavailable);
@@ -209,7 +210,7 @@ fn tell_relationships(
     let mut incomplete = !rel.parent_known || rel.open_blocker_count.is_none();
     if let Some(cursors) = cursors {
         let requested = |field: &str| cursors.is_empty() || cursors.contains_key(field);
-        if requested("children") {
+        if include_children && requested("children") {
             told["children"] = json!(
                 rel.children
                     .as_ref()
@@ -232,7 +233,7 @@ fn tell_relationships(
             );
             incomplete |= items.is_none();
         }
-        if !rel.next_cursors.is_empty() {
+        if include_children && !rel.next_cursors.is_empty() {
             told["relationship_cursors"] = json!(rel.next_cursors);
         }
     }
@@ -409,7 +410,7 @@ fn told_changed(detail: &IssueDetail) -> Value {
     let mut told = told_summary(&detail.summary);
     told["note"] = json!(telling::note(ISSUE, "on its tracker"));
     if detail.summary.relationships.is_some() {
-        tell_relationships(&mut told, &detail.summary, Some(&BTreeMap::new()));
+        tell_relationships(&mut told, &detail.summary, Some(&BTreeMap::new()), false);
     }
     told
 }
@@ -760,6 +761,7 @@ impl BrokerTools {
             &mut told,
             &detail.summary,
             request.relationship_cursors.as_ref(),
+            true,
         );
         Ok(told)
     }
@@ -888,7 +890,7 @@ impl BrokerTools {
             };
             issues.extend(listing.entries.iter().take(MOST_LISTED).map(|entry| {
                 let mut told = told_summary(entry);
-                tell_relationships(&mut told, entry, None);
+                tell_relationships(&mut told, entry, None, false);
                 telling::with(&mut told, "origin", named.clone());
                 (entry.updated_at, told)
             }));
@@ -1009,6 +1011,24 @@ impl BrokerTools {
         Ok(default_scope.issue(digits))
     }
 
+    async fn resolve_related_issues(
+        &self,
+        trackers: &IssueTrackers,
+        given: super::arguments::Arguments<'_>,
+        field: &str,
+        raws: &[String],
+        default_scope: &IssueScopeRef,
+    ) -> Result<Vec<IssueRef>, ToolRefusal> {
+        let mut resolved = Vec::with_capacity(raws.len());
+        for raw in raws {
+            resolved.push(
+                self.resolve_related_issue(trackers, given, field, raw, default_scope)
+                    .await?,
+            );
+        }
+        Ok(resolved)
+    }
+
     async fn resolve_child_order(
         &self,
         trackers: &IssueTrackers,
@@ -1084,13 +1104,15 @@ impl BrokerTools {
                  create_issue.",
             ));
         }
-        let mut blocked_by = Vec::with_capacity(blocked_by_raw.len());
-        for raw in &blocked_by_raw {
-            blocked_by.push(
-                self.resolve_related_issue(&trackers, given, "blocked_by", raw, default_scope)
-                    .await?,
-            );
-        }
+        let blocked_by = self
+            .resolve_related_issues(
+                &trackers,
+                given,
+                "blocked_by",
+                &blocked_by_raw,
+                default_scope,
+            )
+            .await?;
         let relationships = CreateIssueRelationships {
             parent,
             child_order,
@@ -1131,13 +1153,17 @@ impl BrokerTools {
                 detail
                     .relationship_errors
                     .iter()
-                    .map(
-                        |error| telling::issue_refusal(&crate::issues::IssueError::new(
-                            error.kind.clone(),
-                            error.message.clone(),
-                        ))
-                        .to_string()
-                    )
+                    .map(|error| {
+                        let kind = telling::word(&error.kind)["kind"].clone();
+                        json!({
+                            "kind": kind,
+                            "message": telling::issue_refusal(&crate::issues::IssueError::new(
+                                error.kind.clone(),
+                                error.message.clone(),
+                            ))
+                            .to_string(),
+                        })
+                    })
                     .collect::<Vec<_>>()
             );
             notes.push(
@@ -1209,26 +1235,24 @@ impl BrokerTools {
         } else {
             None
         };
-        let mut add_blocked_by = Vec::with_capacity(add_blocked_by_raw.len());
-        for raw in &add_blocked_by_raw {
-            add_blocked_by.push(
-                self.resolve_related_issue(&trackers, given, "add_blocked_by", raw, &default_scope)
-                    .await?,
-            );
-        }
-        let mut remove_blocked_by = Vec::with_capacity(remove_blocked_by_raw.len());
-        for raw in &remove_blocked_by_raw {
-            remove_blocked_by.push(
-                self.resolve_related_issue(
-                    &trackers,
-                    given,
-                    "remove_blocked_by",
-                    raw,
-                    &default_scope,
-                )
-                .await?,
-            );
-        }
+        let add_blocked_by = self
+            .resolve_related_issues(
+                &trackers,
+                given,
+                "add_blocked_by",
+                &add_blocked_by_raw,
+                &default_scope,
+            )
+            .await?;
+        let remove_blocked_by = self
+            .resolve_related_issues(
+                &trackers,
+                given,
+                "remove_blocked_by",
+                &remove_blocked_by_raw,
+                &default_scope,
+            )
+            .await?;
         let relationships = UpdateIssueRelationships {
             parent,
             child_order,

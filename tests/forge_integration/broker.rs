@@ -461,7 +461,8 @@ impl World {
             let blocker_num = blocker.trim_start_matches("I_").parse::<u64>().ok();
             if blocker_num.is_some() && blocker_num == self.fail_add_blocker {
                 return Some(FakeResponse::json(json!({
-                    "errors": [{ "message": "Cycle detected" }]
+                    "data": { "addBlockedBy": null },
+                    "errors": [{ "type": "USER_ERROR", "message": "Cycle detected" }]
                 })));
             }
             self.relationship_mutations
@@ -2587,6 +2588,8 @@ async fn create_and_update_issue_manage_parent_order_and_blockers_through_broker
     assert_eq!(created["parent"]["display_key"], "#10");
     assert_eq!(created["open_blocker_count"], 3);
     assert_eq!(created["blocked_by"].as_array().unwrap().len(), 3);
+    assert!(created.get("children").is_none());
+    assert!(created.get("relationship_cursors").is_none());
     assert!(created.get("relationship_errors").is_none());
     let mut logged = Vec::new();
     shaman.hub.stands(|world| {
@@ -2702,6 +2705,14 @@ async fn create_and_update_issue_manage_parent_order_and_blockers_through_broker
     assert_eq!(partial["created"], true);
     assert_eq!(partial["parent"]["display_key"], "#10");
     assert_eq!(partial["relationship_errors"].as_array().unwrap().len(), 1);
+    assert_eq!(partial["relationship_errors"][0]["kind"], "invalid_input");
+    assert!(
+        partial["relationship_errors"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Failed to add blocker #8"),
+        "{partial}"
+    );
     assert!(
         partial["detail"]
             .as_str()

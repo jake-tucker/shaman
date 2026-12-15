@@ -8,10 +8,11 @@ use serde_json::{Value, json};
 
 use super::{Asking, Coordinates, GitHubIssues, Pages, parse, planning::Rejections};
 use crate::{
+    forge::{ForgeHost, hygiene},
     issues::IssueError,
     protocol::{
         CreateIssueRelationships, IssueChildOrder, IssueErrorKind, IssueParentChange, IssueRef,
-        IssueRelationships, UpdateIssueRelationships,
+        IssueRelationships, IssueTrackerKind, UpdateIssueRelationships,
     },
 };
 
@@ -52,17 +53,43 @@ const REMOVE_BLOCKED_BY: &str = "mutation RemoveBlockedBy($issue: ID!, $blocker:
      removeBlockedBy(input: { issueId: $issue, blockingIssueId: $blocker }) { \
      issue { id } blockingIssue { id } } }";
 
+const SUB_ISSUES_UNSUPPORTED: &str = "This GitHub host does not support sub-issues.";
+const DEPENDENCIES_UNSUPPORTED: &str =
+    "This GitHub host does not support native issue dependencies.";
+
+/// The host and repository (`owner/name`, lower-cased) an issue lives in or
+/// will be filed in.
+pub(super) struct IssueRepo<'a> {
+    pub(super) host: &'a ForgeHost,
+    pub(super) repository: String,
+}
+
+impl<'a> IssueRepo<'a> {
+    pub(super) fn of(coordinates: &'a Coordinates) -> Self {
+        Self {
+            host: &coordinates.host,
+            repository: coordinates.repository(),
+        }
+    }
+}
+
+/// An issue verified via GraphQL (not a pull request, still in its named
+/// repository), paired with its compact human-readable label.
+#[derive(Clone, Debug)]
+pub(super) struct VerifiedIssue {
+    id: String,
+    label: String,
+}
+
 /// One verified relationship mutation ready to execute in deterministic order.
 #[derive(Debug)]
 pub(super) enum RelationshipStep {
     AddParent {
-        parent_id: String,
-        parent_label: String,
+        parent: VerifiedIssue,
         replace_parent: bool,
     },
     RemoveParent {
-        parent_id: String,
-        parent_label: String,
+        parent: VerifiedIssue,
     },
     ReorderBefore {
         parent_id: String,
@@ -75,39 +102,25 @@ pub(super) enum RelationshipStep {
         description: String,
     },
     RemoveBlocker {
-        blocker_id: String,
-        blocker_label: String,
+        blocker: VerifiedIssue,
     },
     AddBlocker {
-        blocker_id: String,
-        blocker_label: String,
+        blocker: VerifiedIssue,
     },
 }
 
 impl RelationshipStep {
-    fn describe(&self) -> String {
+    pub(super) fn describe(&self) -> String {
         match self {
-            Self::AddParent { parent_label, .. } => format!("set parent to {parent_label}"),
-            Self::RemoveParent { parent_label, .. } => {
-                format!("clear parent {parent_label}")
-            }
+            Self::AddParent { parent, .. } => format!("set parent to {}", parent.label),
+            Self::RemoveParent { parent } => format!("clear parent {}", parent.label),
             Self::ReorderBefore { description, .. } | Self::ReorderAfter { description, .. } => {
                 description.clone()
             }
-            Self::RemoveBlocker { blocker_label, .. } => {
-                format!("remove blocker {blocker_label}")
-            }
-            Self::AddBlocker { blocker_label, .. } => {
-                format!("add blocker {blocker_label}")
-            }
+            Self::RemoveBlocker { blocker } => format!("remove blocker {}", blocker.label),
+            Self::AddBlocker { blocker } => format!("add blocker {}", blocker.label),
         }
     }
-}
-
-/// Verified current parent of an issue.
-struct CurrentParent {
-    id: String,
-    label: String,
 }
 
 fn label_of(target_repo: &str, coordinates: &Coordinates) -> String {
@@ -127,6 +140,44 @@ fn parent_label(target_repo: &str, parent: &Value) -> String {
     } else {
         format!("{repo}#{number}")
     }
+}
+
+fn is_schema_error_code(code: Option<&str>) -> bool {
+    matches!(
+        code,
+        Some("undefinedField" | "argumentNotAccepted" | "undefinedType")
+    )
+}
+
+/// Parses a GraphQL mutation answer's `errors` array. GitHub returns
+/// `{"data": {"<field>": null}, "errors": [...]}` for refused mutations, so
+/// mutations must inspect `errors` before trusting a non-null `data` object.
+fn mutation_error(errors: &[Value], unsupported_message: &str) -> IssueError {
+    let first = errors.first().cloned().unwrap_or(Value::Null);
+    let code = first
+        .get("extensions")
+        .and_then(|ext| ext.get("code"))
+        .and_then(Value::as_str);
+    if is_schema_error_code(code) {
+        return IssueError::new(IssueErrorKind::UnsupportedFeature, unsupported_message);
+    }
+    let joined = errors
+        .iter()
+        .filter_map(|error| error.get("message").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let message = hygiene::refusal(if joined.is_empty() {
+        "the host refused the relationship change"
+    } else {
+        &joined
+    });
+    let kind = match first.get("type").and_then(Value::as_str) {
+        Some("NOT_FOUND") => IssueErrorKind::NotFound,
+        Some("FORBIDDEN") => IssueErrorKind::Forbidden,
+        Some("USER_ERROR" | "UNPROCESSABLE") => IssueErrorKind::InvalidInput,
+        _ => IssueErrorKind::UpstreamUnavailable,
+    };
+    IssueError::new(kind, message)
 }
 
 impl GitHubIssues {
@@ -169,7 +220,7 @@ impl GitHubIssues {
         self.graphql_guarded(
             asking,
             &self.inner.hierarchy,
-            "This GitHub host does not support sub-issues.",
+            SUB_ISSUES_UNSUPPORTED,
             query,
             variables,
         )
@@ -185,36 +236,81 @@ impl GitHubIssues {
         self.graphql_guarded(
             asking,
             &self.inner.dependencies,
-            "This GitHub host does not support native issue dependencies.",
+            DEPENDENCIES_UNSUPPORTED,
             query,
             variables,
         )
         .await
     }
 
+    /// Runs a GraphQL mutation, refusing whenever `errors` is non-empty or
+    /// `data[field]` is null (even when `data` itself is a non-null JSON
+    /// object).
+    async fn mutate_graphql(
+        &self,
+        asking: &Asking,
+        rejections: &Rejections,
+        unsupported_message: &str,
+        mutation: &str,
+        field: &str,
+        variables: Value,
+    ) -> Result<(), IssueError> {
+        let key = (
+            asking.host.as_str().to_owned(),
+            asking.credential.fingerprint().to_owned(),
+        );
+        if rejections.rejected(&key, self.inner.clock.now()) {
+            return Err(IssueError::new(
+                IssueErrorKind::UnsupportedFeature,
+                unsupported_message,
+            ));
+        }
+        let response = self
+            .forge()
+            .call(asking.graphql(mutation, variables))
+            .await?;
+        let payload = response.json::<Value>()?;
+        if let Some(errors) = payload.get("errors").and_then(Value::as_array)
+            && !errors.is_empty()
+        {
+            let error = mutation_error(errors, unsupported_message);
+            if error.kind == IssueErrorKind::UnsupportedFeature {
+                rejections.reject(key, self.inner.clock.now());
+            }
+            return Err(error);
+        }
+        if payload["data"][field].is_null() {
+            return Err(IssueError::new(
+                IssueErrorKind::UpstreamUnavailable,
+                "GitHub did not confirm the relationship change",
+            ));
+        }
+        Ok(())
+    }
+
     async fn guard_related(
         &self,
         asking: &Asking,
-        target: &Coordinates,
+        origin: &IssueRepo<'_>,
         related: &IssueRef,
-    ) -> Result<(Coordinates, String, String), IssueError> {
+    ) -> Result<VerifiedIssue, IssueError> {
         let coordinates = Coordinates::of(related)?;
-        if coordinates.host != target.host {
+        if coordinates.host != *origin.host {
             return Err(IssueError::new(
                 IssueErrorKind::InvalidInput,
                 "related issues must live on the same GitHub host",
             ));
         }
         let id = self.guard_write(asking, &coordinates).await?;
-        let label = label_of(&target.repository(), &coordinates);
-        Ok((coordinates, id, label))
+        let label = label_of(&origin.repository, &coordinates);
+        Ok(VerifiedIssue { id, label })
     }
 
-    async fn current_parent(
+    async fn current_parent_node(
         &self,
         asking: &Asking,
         target: &Coordinates,
-    ) -> Result<Option<CurrentParent>, IssueError> {
+    ) -> Result<Option<Value>, IssueError> {
         let data = self
             .graphql_hierarchy(asking, PARENT_STATE_QUERY, target.variables())
             .await?;
@@ -222,13 +318,52 @@ impl GitHubIssues {
         if parent.is_null() {
             return Ok(None);
         }
+        Ok(Some(parent.clone()))
+    }
+
+    /// Reads the issue's current parent as a protocol [`IssueRef`] so
+    /// [`crate::issues::IssueTrackers`] can enforce write containment on the
+    /// parent's scope before detaching or reordering.
+    pub(super) async fn current_parent_ref(
+        &self,
+        asking: &Asking,
+        target: &Coordinates,
+    ) -> Result<Option<IssueRef>, IssueError> {
+        let Some(parent) = self.current_parent_node(asking, target).await? else {
+            return Ok(None);
+        };
+        let Some(number) = parent["number"].as_u64() else {
+            return Ok(None);
+        };
+        let scope = parse::text(&parent["repository"]["nameWithOwner"]).to_ascii_lowercase();
+        if scope.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(IssueRef {
+            tracker: IssueTrackerKind::GitHub,
+            host: asking.host.as_str().to_owned(),
+            site: String::new(),
+            scope,
+            key: number.to_string(),
+            connection_id: None,
+        }))
+    }
+
+    async fn current_parent(
+        &self,
+        asking: &Asking,
+        target: &Coordinates,
+    ) -> Result<Option<VerifiedIssue>, IssueError> {
+        let Some(parent) = self.current_parent_node(asking, target).await? else {
+            return Ok(None);
+        };
         let id = parse::text(&parent["id"]);
         if id.is_empty() {
             return Ok(None);
         }
-        Ok(Some(CurrentParent {
+        Ok(Some(VerifiedIssue {
             id,
-            label: parent_label(&target.repository(), parent),
+            label: parent_label(&target.repository(), &parent),
         }))
     }
 
@@ -289,54 +424,47 @@ impl GitHubIssues {
             .collect())
     }
 
-    pub(super) async fn plan_child_order(
+    async fn plan_child_order(
         &self,
         asking: &Asking,
-        target: &Coordinates,
+        origin: &IssueRepo<'_>,
         child_id: Option<&str>,
-        parent_id: &str,
-        parent_label: &str,
+        parent: &VerifiedIssue,
         order: &IssueChildOrder,
     ) -> Result<Option<RelationshipStep>, IssueError> {
-        let children = self.parent_child_ids(asking, parent_id).await?;
+        let children = self.parent_child_ids(asking, &parent.id).await?;
         let child_pos = child_id.and_then(|id| children.iter().position(|entry| entry == id));
         match order {
-            IssueChildOrder::Before { sibling } => {
-                let (_, sibling_id, sibling_label) =
-                    self.guard_related(asking, target, sibling).await?;
-                let Some(sibling_pos) = children.iter().position(|entry| entry == &sibling_id)
+            IssueChildOrder::Before { sibling } | IssueChildOrder::After { sibling } => {
+                let is_before = matches!(order, IssueChildOrder::Before { .. });
+                let anchor = self.guard_related(asking, origin, sibling).await?;
+                let Some(sibling_pos) = children.iter().position(|entry| entry == &anchor.id)
                 else {
                     return Err(IssueError::new(
                         IssueErrorKind::InvalidInput,
-                        format!("{sibling_label} is not a child of {parent_label}"),
+                        format!("{} is not a child of {}", anchor.label, parent.label),
                     ));
                 };
-                if child_pos.is_some_and(|pos| pos + 1 == sibling_pos) {
-                    return Ok(None);
-                }
-                Ok(Some(RelationshipStep::ReorderBefore {
-                    parent_id: parent_id.to_owned(),
-                    anchor_id: sibling_id,
-                    description: format!("place before {sibling_label}"),
-                }))
-            }
-            IssueChildOrder::After { sibling } => {
-                let (_, sibling_id, sibling_label) =
-                    self.guard_related(asking, target, sibling).await?;
-                let Some(sibling_pos) = children.iter().position(|entry| entry == &sibling_id)
-                else {
-                    return Err(IssueError::new(
-                        IssueErrorKind::InvalidInput,
-                        format!("{sibling_label} is not a child of {parent_label}"),
-                    ));
+                let already_placed = if is_before {
+                    child_pos.is_some_and(|pos| pos + 1 == sibling_pos)
+                } else {
+                    child_pos.is_some_and(|pos| sibling_pos + 1 == pos)
                 };
-                if child_pos.is_some_and(|pos| sibling_pos + 1 == pos) {
+                if already_placed {
                     return Ok(None);
                 }
-                Ok(Some(RelationshipStep::ReorderAfter {
-                    parent_id: parent_id.to_owned(),
-                    anchor_id: sibling_id,
-                    description: format!("place after {sibling_label}"),
+                Ok(Some(if is_before {
+                    RelationshipStep::ReorderBefore {
+                        parent_id: parent.id.clone(),
+                        anchor_id: anchor.id,
+                        description: format!("place before {}", anchor.label),
+                    }
+                } else {
+                    RelationshipStep::ReorderAfter {
+                        parent_id: parent.id.clone(),
+                        anchor_id: anchor.id,
+                        description: format!("place after {}", anchor.label),
+                    }
                 }))
             }
             IssueChildOrder::First => {
@@ -347,7 +475,7 @@ impl GitHubIssues {
                     return Ok(None);
                 }
                 Ok(Some(RelationshipStep::ReorderBefore {
-                    parent_id: parent_id.to_owned(),
+                    parent_id: parent.id.clone(),
                     anchor_id: first_id.clone(),
                     description: "move to first child".to_owned(),
                 }))
@@ -360,7 +488,7 @@ impl GitHubIssues {
                     return Ok(None);
                 }
                 Ok(Some(RelationshipStep::ReorderAfter {
-                    parent_id: parent_id.to_owned(),
+                    parent_id: parent.id.clone(),
                     anchor_id: last_id.clone(),
                     description: "move to last child".to_owned(),
                 }))
@@ -377,21 +505,19 @@ impl GitHubIssues {
     pub(super) async fn plan_create_relationships(
         &self,
         asking: &Asking,
-        scope_coords: &Coordinates,
+        origin: &IssueRepo<'_>,
         relationships: &CreateIssueRelationships,
     ) -> Result<Vec<RelationshipStep>, IssueError> {
         let mut steps = Vec::new();
         if let Some(parent) = &relationships.parent {
-            let (_, parent_id, parent_label) =
-                self.guard_related(asking, scope_coords, parent).await?;
+            let parent = self.guard_related(asking, origin, parent).await?;
             steps.push(RelationshipStep::AddParent {
-                parent_id: parent_id.clone(),
-                parent_label: parent_label.clone(),
+                parent: parent.clone(),
                 replace_parent: false,
             });
             if let Some(order) = &relationships.child_order
                 && let Some(step) = self
-                    .plan_child_order(asking, scope_coords, None, &parent_id, &parent_label, order)
+                    .plan_child_order(asking, origin, None, &parent, order)
                     .await?
             {
                 steps.push(step);
@@ -403,12 +529,8 @@ impl GitHubIssues {
             ));
         }
         for blocker in &relationships.blocked_by {
-            let (_, blocker_id, blocker_label) =
-                self.guard_related(asking, scope_coords, blocker).await?;
-            steps.push(RelationshipStep::AddBlocker {
-                blocker_id,
-                blocker_label,
-            });
+            let blocker = self.guard_related(asking, origin, blocker).await?;
+            steps.push(RelationshipStep::AddBlocker { blocker });
         }
         Ok(steps)
     }
@@ -423,8 +545,8 @@ impl GitHubIssues {
         relationships: &UpdateIssueRelationships,
     ) -> Result<Vec<RelationshipStep>, IssueError> {
         let mut steps = Vec::new();
-        let target_repo = target.repository();
-        let mut effective_parent: Option<CurrentParent> = None;
+        let origin = IssueRepo::of(target);
+        let mut effective_parent: Option<VerifiedIssue> = None;
 
         if relationships.parent.is_some() || relationships.child_order.is_some() {
             let current = self.current_parent(asking, target).await?;
@@ -433,41 +555,33 @@ impl GitHubIssues {
                     parent,
                     replace_parent,
                 }) => {
-                    let (_, parent_id, label) = self.guard_related(asking, target, parent).await?;
+                    let parent = self.guard_related(asking, &origin, parent).await?;
                     match current {
-                        Some(existing) if existing.id == parent_id => {
+                        Some(existing) if existing.id == parent.id => {
                             // Already under this parent: idempotent no-op.
                         }
                         Some(existing) if !replace_parent => {
                             return Err(IssueError::new(
                                 IssueErrorKind::InvalidInput,
                                 format!(
-                                    "{target_repo}#{} already has parent {}; pass \
-                                     `replace_parent: true` to move it to {label}, or clear its \
-                                     parent first",
-                                    target.number, existing.label
+                                    "{}#{} already has parent {}; pass `replace_parent: true` to \
+                                     move it to {}, or clear its parent first",
+                                    origin.repository, target.number, existing.label, parent.label
                                 ),
                             ));
                         }
                         _ => {
                             steps.push(RelationshipStep::AddParent {
-                                parent_id: parent_id.clone(),
-                                parent_label: label.clone(),
+                                parent: parent.clone(),
                                 replace_parent: *replace_parent,
                             });
                         }
                     }
-                    effective_parent = Some(CurrentParent {
-                        id: parent_id,
-                        label,
-                    });
+                    effective_parent = Some(parent);
                 }
                 Some(IssueParentChange::Clear) => {
                     if let Some(existing) = current {
-                        steps.push(RelationshipStep::RemoveParent {
-                            parent_id: existing.id,
-                            parent_label: existing.label,
-                        });
+                        steps.push(RelationshipStep::RemoveParent { parent: existing });
                     }
                 }
                 Some(IssueParentChange::Unknown) => {
@@ -487,20 +601,13 @@ impl GitHubIssues {
                 return Err(IssueError::new(
                     IssueErrorKind::InvalidInput,
                     format!(
-                        "{target_repo}#{} has no parent, so it cannot be reordered among siblings",
-                        target.number
+                        "{}#{} has no parent, so it cannot be reordered among siblings",
+                        origin.repository, target.number
                     ),
                 ));
             };
             if let Some(step) = self
-                .plan_child_order(
-                    asking,
-                    target,
-                    Some(child_id),
-                    &parent.id,
-                    &parent.label,
-                    order,
-                )
+                .plan_child_order(asking, &origin, Some(child_id), &parent, order)
                 .await?
             {
                 steps.push(step);
@@ -510,29 +617,21 @@ impl GitHubIssues {
         if !relationships.remove_blocked_by.is_empty() || !relationships.add_blocked_by.is_empty() {
             let mut to_remove = Vec::with_capacity(relationships.remove_blocked_by.len());
             for blocker in &relationships.remove_blocked_by {
-                let (_, id, label) = self.guard_related(asking, target, blocker).await?;
-                to_remove.push((id, label));
+                to_remove.push(self.guard_related(asking, &origin, blocker).await?);
             }
             let mut to_add = Vec::with_capacity(relationships.add_blocked_by.len());
             for blocker in &relationships.add_blocked_by {
-                let (_, id, label) = self.guard_related(asking, target, blocker).await?;
-                to_add.push((id, label));
+                to_add.push(self.guard_related(asking, &origin, blocker).await?);
             }
             let existing = self.current_blocker_ids(asking, target).await?;
-            for (blocker_id, blocker_label) in to_remove {
-                if existing.contains(&blocker_id) {
-                    steps.push(RelationshipStep::RemoveBlocker {
-                        blocker_id,
-                        blocker_label,
-                    });
+            for blocker in to_remove {
+                if existing.contains(&blocker.id) {
+                    steps.push(RelationshipStep::RemoveBlocker { blocker });
                 }
             }
-            for (blocker_id, blocker_label) in to_add {
-                if !existing.contains(&blocker_id) {
-                    steps.push(RelationshipStep::AddBlocker {
-                        blocker_id,
-                        blocker_label,
-                    });
+            for blocker in to_add {
+                if !existing.contains(&blocker.id) {
+                    steps.push(RelationshipStep::AddBlocker { blocker });
                 }
             }
         }
@@ -548,77 +647,93 @@ impl GitHubIssues {
     ) -> Result<(), IssueError> {
         match step {
             RelationshipStep::AddParent {
-                parent_id,
+                parent,
                 replace_parent,
-                ..
             } => {
-                self.graphql_hierarchy(
+                self.mutate_graphql(
                     asking,
+                    &self.inner.hierarchy,
+                    SUB_ISSUES_UNSUPPORTED,
                     ADD_SUB_ISSUE,
+                    "addSubIssue",
                     json!({
-                        "parent": parent_id,
+                        "parent": parent.id,
                         "child": child_id,
                         "replace": replace_parent,
                     }),
                 )
-                .await?;
+                .await
             }
-            RelationshipStep::RemoveParent { parent_id, .. } => {
-                self.graphql_hierarchy(
+            RelationshipStep::RemoveParent { parent } => {
+                self.mutate_graphql(
                     asking,
+                    &self.inner.hierarchy,
+                    SUB_ISSUES_UNSUPPORTED,
                     REMOVE_SUB_ISSUE,
-                    json!({ "parent": parent_id, "child": child_id }),
+                    "removeSubIssue",
+                    json!({ "parent": parent.id, "child": child_id }),
                 )
-                .await?;
+                .await
             }
             RelationshipStep::ReorderBefore {
                 parent_id,
                 anchor_id,
                 ..
             } => {
-                self.graphql_hierarchy(
+                self.mutate_graphql(
                     asking,
+                    &self.inner.hierarchy,
+                    SUB_ISSUES_UNSUPPORTED,
                     REPRIORITIZE_BEFORE,
+                    "reprioritizeSubIssue",
                     json!({ "parent": parent_id, "child": child_id, "before": anchor_id }),
                 )
-                .await?;
+                .await
             }
             RelationshipStep::ReorderAfter {
                 parent_id,
                 anchor_id,
                 ..
             } => {
-                self.graphql_hierarchy(
+                self.mutate_graphql(
                     asking,
+                    &self.inner.hierarchy,
+                    SUB_ISSUES_UNSUPPORTED,
                     REPRIORITIZE_AFTER,
+                    "reprioritizeSubIssue",
                     json!({ "parent": parent_id, "child": child_id, "after": anchor_id }),
                 )
-                .await?;
+                .await
             }
-            RelationshipStep::RemoveBlocker { blocker_id, .. } => {
-                self.graphql_dependencies(
+            RelationshipStep::RemoveBlocker { blocker } => {
+                self.mutate_graphql(
                     asking,
+                    &self.inner.dependencies,
+                    DEPENDENCIES_UNSUPPORTED,
                     REMOVE_BLOCKED_BY,
-                    json!({ "issue": child_id, "blocker": blocker_id }),
+                    "removeBlockedBy",
+                    json!({ "issue": child_id, "blocker": blocker.id }),
                 )
-                .await?;
+                .await
             }
-            RelationshipStep::AddBlocker { blocker_id, .. } => {
-                self.graphql_dependencies(
+            RelationshipStep::AddBlocker { blocker } => {
+                self.mutate_graphql(
                     asking,
+                    &self.inner.dependencies,
+                    DEPENDENCIES_UNSUPPORTED,
                     ADD_BLOCKED_BY,
-                    json!({ "issue": child_id, "blocker": blocker_id }),
+                    "addBlockedBy",
+                    json!({ "issue": child_id, "blocker": blocker.id }),
                 )
-                .await?;
+                .await
             }
         }
-        Ok(())
     }
 
-    /// Executes `steps` fail-fast in order. If a step fails after earlier
-    /// changes (`prior_landed` or earlier steps) already succeeded, the
-    /// returned error explicitly lists what landed, what failed, and what
-    /// remained unapplied.
+    /// Executes `steps` fail-fast in order, invalidating caches after every
+    /// mutation attempt (even a failed one, which may have landed before a
+    /// timeout). If a step fails, the returned error explicitly names what
+    /// landed, what failed, and what remained unapplied.
     pub(super) async fn apply_relationship_steps(
         &self,
         asking: &Asking,
@@ -629,32 +744,37 @@ impl GitHubIssues {
     ) -> Result<(), IssueError> {
         for (index, step) in steps.iter().enumerate() {
             let result = self.run_relationship_step(asking, issue_id, step).await;
-            if result.is_ok() {
-                self.forget_issue(asking, target);
-                landed.push(step.describe());
-                continue;
+            self.forget_issue(asking, target);
+            match result {
+                Ok(()) => landed.push(step.describe()),
+                Err(error) => {
+                    let remaining: Vec<_> = steps[index + 1..]
+                        .iter()
+                        .map(RelationshipStep::describe)
+                        .collect();
+                    let message = format_partial_failure(
+                        &landed,
+                        &step.describe(),
+                        &error.message,
+                        &remaining,
+                    );
+                    return Err(IssueError::new(error.kind, message));
+                }
             }
-            let error = result.unwrap_err();
-            let remaining: Vec<_> = steps[index + 1..]
-                .iter()
-                .map(RelationshipStep::describe)
-                .collect();
-            let message =
-                format_partial_failure(&landed, &step.describe(), &error.message, &remaining);
-            return Err(IssueError::new(error.kind, message));
         }
         Ok(())
     }
 
-    /// Reads back fresh relationships after a relationship write, capturing
-    /// any read-back failure inside `IssueRelationships::error` so a landed
-    /// write is never reported as failed.
+    /// Reads back fresh relationships after a relationship write (skipping
+    /// children, which are not edited here), capturing any read-back failure
+    /// inside `IssueRelationships::error` so a landed write is never reported
+    /// as failed.
     pub(super) async fn fresh_relationships(
         &self,
         asking: &Asking,
         target: &Coordinates,
     ) -> IssueRelationships {
-        self.read_relationships(asking, target, &BTreeMap::new())
+        self.read_relationships_with_children(asking, target, &BTreeMap::new(), false)
             .await
             .unwrap_or_else(|error| IssueRelationships {
                 error: Some(Box::new(error.kind)),
@@ -663,7 +783,7 @@ impl GitHubIssues {
     }
 }
 
-fn format_partial_failure(
+pub(super) fn format_partial_failure(
     landed: &[String],
     failed_action: &str,
     reason: &str,

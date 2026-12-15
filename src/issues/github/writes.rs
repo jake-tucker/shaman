@@ -25,14 +25,18 @@ use std::collections::BTreeSet;
 use reqwest::Method;
 use serde_json::{Map, Value, json};
 
-use super::{Asking, Coordinates, GitHubIssues, parse};
+use super::{
+    Asking, Coordinates, GitHubIssues, parse,
+    relationship_writes::{IssueRepo, RelationshipStep, format_partial_failure},
+};
 use crate::{
     forge::Priority,
     issues::IssueError,
     protocol::{
         CommentOnIssueRequest, CreateIssueRequest, IssueComment, IssueDetail, IssueErrorKind,
         IssueReactionRequest, IssueReactions, IssueRelationshipError, IssueState,
-        IssueStateCategory, SetIssueStateRequest, UpdateIssueRequest,
+        IssueStateCategory, IssueSummary, IssueViewerPermissions, SessionTimestamp,
+        SetIssueStateRequest, UpdateIssueRequest,
     },
 };
 
@@ -105,6 +109,51 @@ fn moved_away(coordinates: &Coordinates, holder: &str) -> IssueError {
             coordinates.number
         ),
     )
+}
+
+/// Fallback detail built from verified coordinates if detail read-back
+/// fails transiently after relationship mutations have already landed.
+fn minimal_detail(coordinates: &Coordinates) -> IssueDetail {
+    let issue = coordinates.issue();
+    let state = IssueState {
+        category: IssueStateCategory::Open,
+        name: parse::OPEN.to_owned(),
+        close_reason: None,
+    };
+    IssueDetail {
+        states: parse::standard_states(&state),
+        summary: IssueSummary {
+            relationships: None,
+            display_key: format!("#{}", coordinates.number),
+            url: format!(
+                "https://{}/{}/issues/{}",
+                coordinates.host.as_str(),
+                coordinates.repository(),
+                coordinates.number
+            ),
+            issue,
+            title: String::new(),
+            state,
+            author: None,
+            labels: Vec::new(),
+            assignees: Vec::new(),
+            comment_count: 0,
+            created_at: SessionTimestamp(0),
+            updated_at: SessionTimestamp(0),
+            writable: true,
+        },
+        body: String::new(),
+        capabilities: super::capabilities(),
+        viewer_permissions: IssueViewerPermissions::default(),
+        comment_audiences: Vec::new(),
+        linked_pull_requests: Vec::new(),
+        reactions: Vec::new(),
+        comments: Vec::new(),
+        comments_cursor: None,
+        timeline: Vec::new(),
+        closed_at: None,
+        relationship_errors: Vec::new(),
+    }
 }
 
 impl GitHubIssues {
@@ -201,15 +250,13 @@ impl GitHubIssues {
         let (host, owner, name) = super::repository_of(&request.scope)?;
         let asking = self.asking(&host, priority).await?;
         let relationships = request.relationships.as_ref().filter(|rel| !rel.is_empty());
-        let scope_coords = Coordinates {
-            host: host.clone(),
-            owner: owner.clone(),
-            name: name.clone(),
-            number: 0,
+        let origin = IssueRepo {
+            host: &host,
+            repository: format!("{owner}/{name}").to_ascii_lowercase(),
         };
         let steps = match relationships {
             Some(rel) => {
-                self.plan_create_relationships(&asking, &scope_coords, rel)
+                self.plan_create_relationships(&asking, &origin, rel)
                     .await?
             }
             None => Vec::new(),
@@ -336,7 +383,24 @@ impl GitHubIssues {
                 )
                 .await;
             self.forget_issue(&asking, &coordinates);
-            let answer = answer?;
+            let answer = match answer {
+                Ok(answer) => answer,
+                Err(error) => {
+                    if steps.is_empty() {
+                        return Err(error);
+                    }
+                    let remaining: Vec<_> = steps.iter().map(RelationshipStep::describe).collect();
+                    return Err(IssueError::new(
+                        error.kind,
+                        format_partial_failure(
+                            &[],
+                            "update issue fields",
+                            &error.message,
+                            &remaining,
+                        ),
+                    ));
+                }
+            };
             let mut silently = Vec::new();
             if let Some(labels) = &request.labels {
                 silently.extend(dropped(&answer, "labels", "name", labels));
@@ -345,12 +409,24 @@ impl GitHubIssues {
                 silently.extend(dropped(&answer, "assignees", "login", assignees));
             }
             if !silently.is_empty() {
+                let reason = format!(
+                    "GitHub took the change but left out {}: this account may not set them there",
+                    silently.join(", ")
+                );
+                let message = if steps.is_empty() {
+                    reason
+                } else {
+                    let remaining: Vec<_> = steps.iter().map(RelationshipStep::describe).collect();
+                    format_partial_failure(
+                        &["updated issue fields (some labels/assignees dropped)".to_owned()],
+                        "apply all issue fields",
+                        &reason,
+                        &remaining,
+                    )
+                };
                 return Err(IssueError::new(
                     IssueErrorKind::SilentWriteRejected,
-                    format!(
-                        "GitHub took the change but left out {}: this account may not set them there",
-                        silently.join(", ")
-                    ),
+                    message,
                 ));
             }
             landed.push("updated issue fields".to_owned());
@@ -369,10 +445,16 @@ impl GitHubIssues {
                 })
                 .await
             }
-            None => {
+            None if steps.is_empty() => {
                 self.read_issue(&request.issue, false, priority)
                     .await?
                     .detail
+            }
+            None => {
+                // Relationship mutations already landed: never turn a transient
+                // detail read-back failure into a failed write.
+                self.reread(&asking, &coordinates, || minimal_detail(&coordinates))
+                    .await
             }
         };
         if relationships.is_some() {
