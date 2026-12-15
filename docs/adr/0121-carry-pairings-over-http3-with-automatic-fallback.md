@@ -1,5 +1,7 @@
 # Carry pairings over HTTP/3 with automatic fallback
 
+_ADR-0123 defines active viewing on a phone and when to refresh a session even if its connection survives._
+
 A phone watching a session leaves home Wi-Fi. The laptop's private address disappears from reach even if the phone reports connectivity the whole time. Changing the phone's source address alone cannot restore that route. Let the phone keep the same authenticated connection over a second, validated path when it can, and recover the view over a fresh connection when it cannot.
 
 ## One connection can use more than one path
