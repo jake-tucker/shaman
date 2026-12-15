@@ -57,6 +57,35 @@ fn job(workflow: &str, name: &str) -> String {
         .1
 }
 
+/// An environment secret omitted by the caller resolves to an empty string, even when the called job
+/// deploys to that environment. A direct dispatch of the signing test cannot catch that omission.
+#[test]
+fn release_callers_forward_the_windows_signing_secrets() {
+    for (caller, job_name, callee) in [
+        ("release.yml", "build", "build.yml"),
+        ("release.yml", "desktop", "desktop.yml"),
+        ("relay-release.yml", "build", "relay-build.yml"),
+    ] {
+        let call = job(&workflow(caller), job_name);
+        let interface = trigger(&workflow(callee), "workflow_call");
+        for secret in [
+            "ES_USERNAME",
+            "ES_PASSWORD",
+            "ES_CREDENTIAL_ID",
+            "ES_TOTP_SECRET",
+        ] {
+            assert!(
+                call.contains(&format!("{secret}: ${{{{ secrets.{secret} }}}}")),
+                "{caller}'s {job_name} job must forward {secret} to {callee}"
+            );
+            assert!(
+                interface.contains(&format!("{secret}:")),
+                "{callee} must declare {secret} in workflow_call"
+            );
+        }
+    }
+}
+
 /// The lines of the step named `name` in a job as [`job`] returns it.
 fn step(job: &str, name: &str) -> String {
     let header = format!("- name: {name}");

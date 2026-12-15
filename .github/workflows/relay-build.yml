@@ -38,6 +38,11 @@ on:
         description: Draft Relay release to attach the archives to.
         type: string
         required: true
+    secrets:
+      ES_USERNAME: { required: true }
+      ES_PASSWORD: { required: true }
+      ES_CREDENTIAL_ID: { required: true }
+      ES_TOTP_SECRET: { required: true }
 
 concurrency:
   # A new push supersedes a PR's build; anything else, a release above all, runs to the end.

@@ -137,7 +137,7 @@ jobs:
     uses: ./.github/workflows/build.yml
     with:
       tag: ${{ needs.prepare.outputs.tag }}
-    # For signing and notarizing the macOS binary; scripts/macos-signing-wizard.sh creates them.
+    # GitHub requires the caller to pass even the secrets that only Windows jobs resolve from their environment.
     secrets:
       APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
       APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
@@ -145,6 +145,10 @@ jobs:
       APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
       APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
       APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+      ES_USERNAME: ${{ secrets.ES_USERNAME }}
+      ES_PASSWORD: ${{ secrets.ES_PASSWORD }}
+      ES_CREDENTIAL_ID: ${{ secrets.ES_CREDENTIAL_ID }}
+      ES_TOTP_SECRET: ${{ secrets.ES_TOTP_SECRET }}
     # Attesting the archives' build provenance needs the run's OIDC token and leave to store attestations.
     permissions:
       contents: write
@@ -161,7 +165,7 @@ jobs:
     uses: ./.github/workflows/desktop.yml
     with:
       tag: ${{ needs.prepare.outputs.tag }}
-    # For signing and notarizing the macOS app bundle and disk image; scripts/macos-signing-wizard.sh creates them.
+    # As in build, forward both the Apple and eSigner secret names.
     secrets:
       APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
       APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
@@ -169,6 +173,10 @@ jobs:
       APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
       APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
       APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+      ES_USERNAME: ${{ secrets.ES_USERNAME }}
+      ES_PASSWORD: ${{ secrets.ES_PASSWORD }}
+      ES_CREDENTIAL_ID: ${{ secrets.ES_CREDENTIAL_ID }}
+      ES_TOTP_SECRET: ${{ secrets.ES_TOTP_SECRET }}
     permissions:
       contents: write
       id-token: write
@@ -182,7 +190,7 @@ jobs:
     uses: ./.github/workflows/manifest.yml
     with:
       tag: ${{ needs.prepare.outputs.tag }}
-    # Reusable workflows only resolve the `release` environment's secrets when the caller passes `secrets: inherit`.
+    # Inherit to pass the signing secrets from the `release` environment, including the optional rotation key.
     # Only `manifest.yml`'s `sign` job deploys to that environment, so no other job can read the signing keys.
     secrets: inherit
     permissions:

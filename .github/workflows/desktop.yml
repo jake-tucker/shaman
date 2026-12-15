@@ -97,11 +97,11 @@ on:
       APPLE_API_ISSUER_ID:
         description: The App Store Connect API key's Issuer ID.
         required: true
-      # Provided by the job's windows-signing environment, never required of the caller.
-      ES_USERNAME: { required: false }
-      ES_PASSWORD: { required: false }
-      ES_CREDENTIAL_ID: { required: false }
-      ES_TOTP_SECRET: { required: false }
+      # The caller passes the names. Only the Windows release jobs select the windows-signing environment.
+      ES_USERNAME: { required: true }
+      ES_PASSWORD: { required: true }
+      ES_CREDENTIAL_ID: { required: true }
+      ES_TOTP_SECRET: { required: true }
 
 concurrency:
   # A new push supersedes a PR's run; a release packaging run runs to the end.
