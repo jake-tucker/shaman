@@ -167,6 +167,18 @@ struct StageRun {
 struct RunsUnderWay {
     check: Option<CheckRun>,
     stage: Option<StageRun>,
+    /// A replacement stage must wait for the previous writer and its cleanup.
+    cleanup: Option<Run>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BackgroundStop {
+    /// The connection became restricted. Leave local verification alone.
+    Download,
+    /// The mode changed to check only.
+    Stage,
+    /// The mode changed to off, or the server is shutting down.
+    All,
 }
 
 /// How the updater stands in memory: what it stores, what the last check found, its failures in a row, and the state
@@ -199,6 +211,29 @@ impl UpdaterStanding {
                 | UpdateState::Downloading { .. }
                 | UpdateState::Verifying { .. }
         )
+    }
+
+    /// A release the server may stage on its own, excluding manual installs,
+    /// transfers already in progress and releases that failed verification.
+    fn stageable(&self) -> Option<&DiscoveredRelease> {
+        self.discovered.as_ref().filter(|release| {
+            release.manual.is_none()
+                && !self.held()
+                && self.stored.failed_version != Some(release.version)
+        })
+    }
+
+    /// Show the last release found, preserving one already staged.
+    fn show_found(&mut self) {
+        if let Some(release) = &self.discovered {
+            self.state = match self.staged_as(release.version) {
+                Some(staged) => ready(staged),
+                None => UpdateState::Available {
+                    release: release.summary.clone(),
+                    manual_only: release.manual.clone(),
+                },
+            };
+        }
     }
 
     /// The staged update, where it is of `version`.
@@ -486,7 +521,7 @@ impl UpdateService {
             tokio::select! {
                 biased;
                 () = wait_for_shutdown(&mut shutdown) => {
-                    self.cancel_background(true);
+                    self.cancel_background(BackgroundStop::All);
                     return;
                 }
                 changed = settings.changed() => {
@@ -518,20 +553,16 @@ impl UpdateService {
                 // Revisit the local data preference without repeating the release
                 // check or changing the deadline for the next one.
                 () = tokio::time::sleep(timings.network_recheck),
-                    if mode == UpdateMode::Auto && self.download_deferred() => {
-                    if self.download_deferred() {
-                        self.stage_in_background().await;
-                    }
+                    if mode == UpdateMode::Auto && self.download_available(&self.standing()) => {
+                    self.stage_in_background().await;
                 }
                 () = tokio::time::sleep(timings.download_network_recheck), if downloading => {
                     // A client may have taken over the transfer, or verification
                     // may have begun, while the system answered.
                     if let Some(updater) = self.updater()
                         && updater.access().network_restricted().await
-                        && self.background_downloading()
-                        && self.cancel_background(false)
                     {
-                        self.show_found();
+                        self.cancel_background(BackgroundStop::Download);
                     }
                 }
             }
@@ -555,14 +586,20 @@ impl UpdateService {
         });
         match (previous, next) {
             (UpdateMode::Off, _) => return true,
-            (UpdateMode::CheckOnly, UpdateMode::Auto) => self.stage_in_background().await,
+            (UpdateMode::CheckOnly, UpdateMode::Auto) => {
+                // Turning auto back on also forgets a transient staging failure.
+                self.change(|standing| {
+                    if standing.stageable().is_some() {
+                        standing.show_found();
+                    }
+                });
+                self.stage_in_background().await;
+            }
             (UpdateMode::Auto, UpdateMode::CheckOnly) => {
-                if self.cancel_background(false) {
-                    self.show_found();
-                }
+                self.cancel_background(BackgroundStop::Stage);
             }
             (_, UpdateMode::Off) => {
-                self.cancel_background(true);
+                self.cancel_background(BackgroundStop::All);
                 self.change(|standing| {
                     let unasked = match &standing.state {
                         UpdateState::Checking
@@ -588,54 +625,47 @@ impl UpdateService {
         backing_off && next != UpdateMode::Off
     }
 
-    /// After a background stage stops, shows what the last check found: ready where it stands staged, available
-    /// otherwise.
-    fn show_found(&self) {
-        self.change(|standing| {
-            if matches!(standing.state, UpdateState::Applying { .. }) {
-                return;
-            }
-            let Some(release) = &standing.discovered else {
-                return;
-            };
-            standing.state = match standing.staged_as(release.version) {
-                Some(staged) => ready(staged),
-                None => UpdateState::Available {
-                    release: release.summary.clone(),
-                    manual_only: release.manual.clone(),
-                },
-            };
-        });
-    }
-
-    /// Stops the stage the Server began of its own accord, and, where `checks_too`, the check no Client waits on,
-    /// answering whether a stage was stopped. What a stopped stage left is removed, its release notes kept.
-    fn cancel_background(&self, checks_too: bool) -> bool {
+    /// Stop and publish the result under the same locks used by a client
+    /// joining the transfer and by progress advancing to verification.
+    fn cancel_background(&self, stop: BackgroundStop) {
         let mut runs = self.runs();
-        let stage = runs
-            .stage
-            .take_if(|stage| stage.background && stage.run.running());
-        if let Some(stage) = &stage {
-            stage.run.cancel();
-        }
-        if checks_too
+        if stop == BackgroundStop::All
             && let Some(check) = runs
                 .check
                 .take_if(|check| check.run.running() && !check.asked.load(Ordering::SeqCst))
         {
             check.run.cancel();
         }
-        drop(runs);
-        let Some(stage) = stage else {
-            return false;
-        };
-        let staged = self.standing().staged_as(stage.version).is_some();
-        if !staged && let Some(store) = self.updater().and_then(Updater::store).cloned() {
-            tokio::task::spawn_blocking(move || {
-                let _ = store.clear_staged(stage.version);
-            });
+        let cancelled = self.change(|standing| {
+            if stop == BackgroundStop::Download
+                && !matches!(standing.state, UpdateState::Downloading { .. })
+            {
+                return None;
+            }
+            let stage = runs
+                .stage
+                .take_if(|stage| stage.background && stage.run.running())?;
+            stage.run.cancel();
+            if stop != BackgroundStop::All {
+                standing.show_found();
+            }
+            standing.staged_as(stage.version).is_none().then_some(stage)
+        });
+        if let Some(stage) = cancelled
+            && let Some(store) = self.updater().and_then(Updater::store).cloned()
+        {
+            // Cancellation is asynchronous. Even an immediate manual restart
+            // must not write into the directory this task is about to clear.
+            let previous = runs.cleanup.take();
+            runs.cleanup = Some(Run::start(move |_| async move {
+                if let Some(previous) = previous {
+                    previous.finished.await;
+                }
+                stage.run.finished.await;
+                let _ =
+                    tokio::task::spawn_blocking(move || store.clear_staged(stage.version)).await;
+            }));
         }
-        true
     }
 
     fn stage_running(&self) -> bool {
@@ -748,21 +778,11 @@ impl UpdateService {
                 Ok(CheckOutcome::Available(release)) => {
                     standing.check_failures = 0;
                     standing.stored.clear_moot(running, Some(release.version));
-                    if !standing.held() {
-                        standing.state = match standing.staged_as(release.version) {
-                            Some(staged) => ready(staged),
-                            None => UpdateState::Available {
-                                release: release.summary.clone(),
-                                manual_only: release.manual.clone(),
-                            },
-                        };
-                    }
-                    let stage = release.manual.is_none()
-                        && !standing.held()
-                        && standing.staged_as(release.version).is_none()
-                        && standing.stored.failed_version != Some(release.version);
                     standing.discovered = Some(*release);
-                    Some(stage)
+                    if !standing.held() {
+                        standing.show_found();
+                    }
+                    Some(self.download_available(standing))
                 }
                 Err(error) => {
                     let (phase, message, wait) = match error {
@@ -818,43 +838,38 @@ impl UpdateService {
         self.inner.install.eligibility.stages()
     }
 
-    fn download_deferred(&self) -> bool {
-        let standing = self.standing();
-        matches!(
-            standing.state,
-            UpdateState::Available {
-                manual_only: None,
-                ..
-            }
-        ) && standing
-            .discovered
-            .as_ref()
-            .is_some_and(|release| standing.stored.failed_version != Some(release.version))
-            && self.install_stages()
-    }
-
-    /// The release found, where one stands to be staged here and has not failed as no release should.
-    fn stageable(&self) -> Option<DiscoveredRelease> {
-        let standing = self.standing();
-        let release = standing.discovered.as_ref()?;
-        (release.manual.is_none()
-            && self.install_stages()
-            && !standing.held()
-            && standing.stored.failed_version != Some(release.version))
-        .then(|| release.clone())
+    fn download_available(&self, standing: &UpdaterStanding) -> bool {
+        self.install_stages()
+            && matches!(standing.state, UpdateState::Available { .. })
+            && standing.stageable().is_some()
     }
 
     /// Only automatic downloads consult the system's data preference. Re-read
-    /// the mode and release after the probe, which can outlive either.
+    /// the mode and release under the runs lock after the probe, so cancellation
+    /// either prevents this start or sees the run it must stop.
     async fn stage_in_background(&self) {
-        if let Some(updater) = self.updater()
-            && !updater.access().network_restricted().await
-            && self.mode() == UpdateMode::Auto
-            && !*self.inner.shutdown.borrow()
-            && let Some(release) = self.stageable()
-            && !self.ready_if_staged(&release)
-        {
-            drop(self.start_stage(release, false));
+        let Some(updater) = self.updater() else {
+            return;
+        };
+        if !self.download_available(&self.standing()) {
+            return;
+        }
+        if updater.access().network_restricted().await {
+            return;
+        }
+        let mut runs = self.runs();
+        if self.mode() != UpdateMode::Auto || *self.inner.shutdown.borrow() {
+            return;
+        }
+        let release = {
+            let standing = self.standing();
+            if !matches!(standing.state, UpdateState::Available { .. }) {
+                return;
+            }
+            standing.stageable().cloned()
+        };
+        if let Some(release) = release {
+            drop(self.start_stage(&mut runs, release, false));
         }
     }
 
@@ -896,9 +911,14 @@ impl UpdateService {
             }
             release
         };
-        if !self.ready_if_staged(&release) {
-            self.start_stage(release, true).await;
-        }
+        let finished = {
+            let mut runs = self.runs();
+            if self.ready_if_staged(&release) {
+                return Ok(());
+            }
+            self.start_stage(&mut runs, release, true)
+        };
+        finished.await;
         Ok(())
     }
 
@@ -906,10 +926,10 @@ impl UpdateService {
     /// one the Server may stop of its own accord. Its Clients are told it is downloading as it begins.
     fn start_stage(
         &self,
+        runs: &mut RunsUnderWay,
         release: DiscoveredRelease,
         asked: bool,
     ) -> Shared<BoxFuture<'static, ()>> {
-        let mut runs = self.runs();
         if let Some(stage) = runs.stage.as_mut().filter(|stage| stage.run.running()) {
             stage.background &= !asked;
             return stage.run.finished.clone();
@@ -927,7 +947,13 @@ impl UpdateService {
         });
         let version = release.version;
         let service = self.clone();
-        let run = Run::start(move |flags| service.run_stage(release, asked, flags));
+        let cleanup = runs.cleanup.clone();
+        let run = Run::start(move |flags| async move {
+            if let Some(cleanup) = cleanup {
+                cleanup.finished.await;
+            }
+            service.run_stage(release, asked, flags).await;
+        });
         let finished = run.finished.clone();
         runs.stage = Some(StageRun {
             run,
@@ -976,6 +1002,7 @@ impl UpdateService {
         };
         let outcome = updater.stage(&release, progress).await;
         let staged = self.change(|standing| match outcome {
+            _ if flags.cancelled() => None,
             Ok(staged) => {
                 flags.settle();
                 standing.stage_failures = 0;
@@ -992,9 +1019,6 @@ impl UpdateService {
                 message,
                 transient,
             }) => {
-                if flags.cancelled() {
-                    return None;
-                }
                 flags.settle();
                 tracing::info!("staging Shaman {} failed: {message}", release.version);
                 let retry_at = if transient {

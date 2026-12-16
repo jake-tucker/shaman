@@ -8,13 +8,13 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(super) async fn restricted() -> bool {
     matches!(
-        tokio::time::timeout(PROBE_TIMEOUT, current_path()).await,
+        tokio::time::timeout(PROBE_TIMEOUT, default_connection_restricted()).await,
         Ok(Some(true))
     )
 }
 
 #[cfg(target_os = "macos")]
-async fn current_path() -> Option<bool> {
+async fn default_connection_restricted() -> Option<bool> {
     use std::{ffi::c_void, sync::mpsc};
 
     use block2::{Block, RcBlock};
@@ -63,7 +63,7 @@ async fn current_path() -> Option<bool> {
 }
 
 #[cfg(windows)]
-async fn current_path() -> Option<bool> {
+async fn default_connection_restricted() -> Option<bool> {
     use windows::Networking::Connectivity::{NetworkCostType, NetworkInformation};
     tokio::task::spawn_blocking(|| {
         let profile = NetworkInformation::GetInternetConnectionProfile().ok()?;
@@ -84,7 +84,7 @@ async fn current_path() -> Option<bool> {
 }
 
 #[cfg(target_os = "linux")]
-async fn current_path() -> Option<bool> {
+async fn default_connection_restricted() -> Option<bool> {
     let bus = zbus::Connection::system().await.ok()?;
     let manager = zbus::Proxy::new(
         &bus,
@@ -94,12 +94,13 @@ async fn current_path() -> Option<bool> {
     )
     .await
     .ok()?;
-    // NMMetered YES and GUESS_YES on the primary connection.
+    const NM_METERED_YES: u32 = 1;
+    const NM_METERED_GUESS_YES: u32 = 3;
     let metered: u32 = manager.get_property("Metered").await.ok()?;
-    Some(matches!(metered, 1 | 3))
+    Some(matches!(metered, NM_METERED_YES | NM_METERED_GUESS_YES))
 }
 
 #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
-async fn current_path() -> Option<bool> {
+async fn default_connection_restricted() -> Option<bool> {
     None
 }

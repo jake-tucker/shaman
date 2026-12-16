@@ -1235,7 +1235,11 @@ async fn leaving_low_data_stages_the_available_release_without_another_check() {
     let posed =
         access(&releases, &[&key], dirs.install.path()).with_network_restricted(restricted.clone());
     let running = spawn_in(&dirs, "updates-resume", posed).await;
+    running.set_mode(UpdateMode::CheckOnly).await;
     assert!(is_available(&running.check().await));
+    running.set_mode(UpdateMode::Auto).await;
+    // Allow several network rechecks while the preference still applies.
+    sleep(Duration::from_millis(100)).await;
     assert_eq!(releases.downloads_of(&release.archive), 0);
 
     restricted.store(false, Ordering::Relaxed);
