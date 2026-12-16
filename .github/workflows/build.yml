@@ -281,7 +281,7 @@ jobs:
       # The Linux TPM's tests are ignored where they run by default, as they need swtpm on PATH (ADR-0097); each starts an
       # swtpm of its own over a state directory of its own, which nothing outlives, so they run side by side. Runs on both
       # x86_64 (ubuntu-24.04) and aarch64 (ubuntu-24.04-arm), covering sealing under the TPM parent, restart, wrong-parent
-      # refusal, corrupt blobs, and wipe recovery.
+      # refusal, corrupt blobs, wipe recovery, and live rotation and reset over TLS and relay logins.
       - name: Test Linux TPM (swtpm)
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && runner.os == 'Linux' }}
         run: cargo nextest run --locked --tests --no-fail-fast --target "$TARGET" --no-tests=fail --run-ignored only -E 'test(swtpm)'

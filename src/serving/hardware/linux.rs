@@ -5214,6 +5214,7 @@ mod tests {
     #[cfg(unix)]
     mod swtpm {
         use std::{
+            net::Ipv4Addr,
             os::unix::net::UnixStream,
             path::{Path, PathBuf},
             process::{Child, Command as Process, Stdio},
@@ -5221,9 +5222,24 @@ mod tests {
             time::Instant,
         };
 
+        use shaman_relay::{Admission, AdmissionRule, RelayConfig, RunningRelay, ScriptedProvider};
         use tpm2_protocol::frame::{TpmEvictControlCommand, TpmEvictControlResponse};
 
         use super::*;
+        use crate::{
+            identity_admin::{AdminRun, IdentityAdmin},
+            pairing::relay::RELAYS_FILE,
+            protocol::{
+                IdentityBacking, IdentityCleared, IssueInviteRequest, RedeemInviteRequest,
+                RelayLoginOutcome, RelayLoginStanding, RemoteStatus, ServingSettings,
+                SettingsSnapshot, Way, WorkspacePaths,
+            },
+            relays::{RelayController, RelayTimings},
+            serving::{
+                IdentityKeeping, IdentityKey, Selection, ServingController,
+                identity_custody::IDENTITY_MARKER_FILE,
+            },
+        };
 
         /// An `swtpm` of a test's own, killed once dropped, its state kept
         /// in a directory removed with it.
@@ -5437,6 +5453,300 @@ mod tests {
                 Arc::new(NoSecretStore),
                 false,
             ))
+        }
+
+        struct TestRelay {
+            address: String,
+            provider: Arc<ScriptedProvider>,
+            running: RunningRelay,
+            forwarding: tokio::task::JoinHandle<()>,
+        }
+
+        impl TestRelay {
+            /// The proof covers the relay's public address, which must be known
+            /// before startup. Keep that port bound and forward it to the relay.
+            async fn start(directory: &Path) -> Self {
+                let provider = Arc::new(ScriptedProvider::new());
+                let route = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                    .await
+                    .unwrap();
+                let address = format!("http://{}", route.local_addr().unwrap());
+                let config = RelayConfig::new(
+                    (Ipv4Addr::LOCALHOST, 0).into(),
+                    directory.join("relay.db"),
+                    &address,
+                )
+                .with_connection_log(std::io::sink())
+                .with_admission(Admission::by([provider.clone() as Arc<dyn AdmissionRule>]));
+                let relay = shaman_relay::start(config, provider.clone()).await.unwrap();
+                let destination = relay.address();
+                let forwarding = tokio::spawn(async move {
+                    while let Ok((mut incoming, _)) = route.accept().await {
+                        tokio::spawn(async move {
+                            let mut onward =
+                                tokio::net::TcpStream::connect(destination).await.unwrap();
+                            let _ = tokio::io::copy_bidirectional(&mut incoming, &mut onward).await;
+                        });
+                    }
+                });
+                Self {
+                    address,
+                    running: relay,
+                    forwarding,
+                    provider,
+                }
+            }
+
+            /// A device login exercises the relay's challenge and proof over a
+            /// fresh connection. Check the pin the relay itself authenticated.
+            async fn log_in(&self, relays: &RelayController, pin: &str) {
+                let lead = relays.log_in(&self.address, false).await.unwrap();
+                let RelayLoginStanding::Begun { login } = lead.standing else {
+                    panic!("expected a fresh login");
+                };
+                let mut progress = relays.follow_login(&self.address).unwrap();
+                assert!(self.provider.approve(
+                    &login.user_code,
+                    shaman_relay::Identity {
+                        subject: "swtpm".to_owned(),
+                        username: "swtpm".to_owned(),
+                    },
+                ));
+                let done = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    progress.wait_for(|login| login.outcome.is_settled()),
+                )
+                .await
+                .expect("relay login timed out")
+                .unwrap();
+                assert!(
+                    matches!(done.outcome, RelayLoginOutcome::Done { .. }),
+                    "{done:?}"
+                );
+                drop(done);
+                let logins = self.running.store().logins().await.unwrap();
+                assert!(
+                    logins.iter().any(|login| login.fingerprint == pin),
+                    "relay did not authenticate {pin}"
+                );
+            }
+
+            async fn shutdown(self) {
+                self.forwarding.abort();
+                self.running.shutdown().await.unwrap();
+            }
+        }
+
+        /// Redeeming and then probing requires two fresh pinned TLS 1.3
+        /// handshakes with the live listener.
+        async fn pair(
+            serving: &ServingController,
+            pin: &str,
+        ) -> (ServingController, tempfile::TempDir) {
+            let data = tempfile::tempdir().unwrap();
+            let peer = ServingController::for_tests(
+                data.path(),
+                IdentityKey::new(data.path()),
+                "http://127.0.0.1:9",
+            );
+            let invite = serving
+                .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(
+                    serving.address().unwrap(),
+                )]))
+                .await
+                .unwrap_or_else(|failure| panic!("{}", failure.message))
+                .invite;
+            let remote = peer
+                .redeemer()
+                .redeem_invite(RedeemInviteRequest {
+                    invite,
+                    name: Some("workstation".to_owned()),
+                    ways: Vec::new(),
+                    pair_back: false,
+                })
+                .await
+                .unwrap_or_else(|failure| panic!("{}", failure.message));
+            assert_eq!(remote.fingerprint, pin);
+            assert_eq!(serving.peer_count(), 1);
+            assert_eq!(probe(&peer).await, RemoteStatus::Available);
+            (peer, data)
+        }
+
+        async fn assert_revoked(serving: &ServingController, peer: &ServingController) {
+            // Follow the restarted listener to its new ephemeral port, keeping
+            // the old pin. A connection failure alone does not prove revocation.
+            peer.redeemer()
+                .change_remotes(|remotes| {
+                    remotes[0].remote.ways = vec![Way::Direct(serving.address().unwrap())];
+                    remotes[0].answered.clear();
+                    Ok(())
+                })
+                .unwrap_or_else(|failure| panic!("{}", failure.message));
+            assert_eq!(probe(peer).await, RemoteStatus::Revoked);
+        }
+
+        async fn probe(peer: &ServingController) -> RemoteStatus {
+            peer.redeemer()
+                .probe_remote("workstation")
+                .await
+                .unwrap_or_else(|failure| panic!("{}", failure.message))
+                .status
+        }
+
+        /// Rotate a running server from a software file to the Linux hybrid
+        /// identity, then reset it and let first use create a new TPM key.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[ignore = "requires swtpm on PATH"]
+        async fn swtpm_live_rotate_and_reset_over_tls_and_relay() {
+            let swtpm = Swtpm::start();
+            let data = tempfile::tempdir().unwrap();
+            let dir = data.path();
+            let identity = IdentityKey::kept_in(
+                dir,
+                IdentityKeeping {
+                    backend: swtpm_backend(&swtpm),
+                    selection: Selection::ReleaseBuild,
+                    ..IdentityKeeping::in_file()
+                },
+            );
+            let serving = ServingController::for_tests(dir, identity.clone(), "http://127.0.0.1:9");
+            let mut settings = SettingsSnapshot::default();
+            settings.settings.serving = ServingSettings {
+                enabled: true,
+                listener: true,
+                port: 0,
+                bind_address: Ipv4Addr::LOCALHOST.into(),
+                relays: Vec::new(),
+            };
+            let (settings, current) = tokio::sync::watch::channel(settings);
+            let relays = RelayController::new(
+                dir,
+                WorkspacePaths::default(),
+                serving.clone(),
+                RelayTimings {
+                    answer_timeout: Duration::from_secs(5),
+                    retry_initial: Duration::from_millis(10),
+                    retry_max: Duration::from_millis(100),
+                    heartbeat_interval: Duration::from_secs(30),
+                    heartbeat_timeout: Duration::from_secs(5),
+                },
+                uuid::Uuid::new_v4(),
+            )
+            .unwrap();
+            let admin = IdentityAdmin::new(
+                identity.clone(),
+                serving.clone(),
+                relays.clone(),
+                AdminRun {
+                    settings: Some(current),
+                    release_build: true,
+                    forget_budget: Duration::from_millis(500),
+                },
+            );
+            let marker = dir.join(IDENTITY_MARKER_FILE);
+            let read_marker = || IdentityMarker::read_file(&marker).unwrap().unwrap().marker;
+            let read = |file: &str| {
+                serde_json::from_slice::<serde_json::Value>(&std::fs::read(dir.join(file)).unwrap())
+                    .unwrap()
+            };
+            let relay = TestRelay::start(dir).await;
+            relays.add(&relay.address).unwrap();
+            relays.set_serve_through(&relay.address, true).unwrap();
+            let logged_out = serde_json::json!([{
+                "address": relay.address, "logged_in": false, "login_needed": false, "serve_through": true,
+            }]);
+
+            identity
+                .ensure_with(
+                    Some(StrategyControl::Software),
+                    Some(SoftwareStoreControl::File),
+                )
+                .await
+                .unwrap();
+            let old = read_marker();
+            let StorageReference::SoftwareFile { file_name } = old.storage else {
+                panic!("expected a file-backed software identity");
+            };
+            let seed = dir.join(file_name);
+            assert!(seed.exists());
+            assert!(
+                PqIdentityPolicy::read(dir)
+                    .unwrap()
+                    .allows_software(SoftwareFallbackTier::File)
+            );
+            let listener = settings.borrow().settings.serving.clone();
+            serving.adopt(listener.clone()).await.unwrap();
+            let (first, _first_data) = pair(&serving, &old.fingerprint).await;
+            relay.log_in(&relays, &old.fingerprint).await;
+
+            let rotated = admin.rotate().await.unwrap();
+            assert_eq!(rotated.old_fingerprint, Some(old.fingerprint.clone()));
+            assert_eq!(
+                rotated.cleared,
+                IdentityCleared {
+                    peers_cleared: 1,
+                    relay_logins_cleared: 1,
+                    relay_forgets_attempted: 1,
+                    ..IdentityCleared::default()
+                }
+            );
+            let hybrid = read_marker();
+            assert!(matches!(
+                hybrid.storage,
+                StorageReference::LinuxHybrid { .. }
+            ));
+            assert_ne!(hybrid.fingerprint, old.fingerprint);
+            assert_eq!(
+                rotated.status.backing.fingerprint(),
+                Some(hybrid.fingerprint.as_str())
+            );
+            assert!(!seed.exists());
+            assert!(
+                !PqIdentityPolicy::read(dir)
+                    .unwrap()
+                    .allows_software(SoftwareFallbackTier::File)
+            );
+            assert_eq!(read("peers.json"), serde_json::json!([]));
+            assert_eq!(read(RELAYS_FILE), logged_out);
+            assert!(serving.is_serving());
+
+            assert_revoked(&serving, &first).await;
+            let (second, _second_data) = pair(&serving, &hybrid.fingerprint).await;
+            relay.log_in(&relays, &hybrid.fingerprint).await;
+
+            let reset = admin.reset().await.unwrap();
+            assert_eq!(reset.old_fingerprint, Some(hybrid.fingerprint.clone()));
+            assert_eq!(
+                reset.cleared,
+                IdentityCleared {
+                    peers_cleared: 1,
+                    relay_logins_cleared: 1,
+                    ..IdentityCleared::default()
+                }
+            );
+            assert_eq!(reset.status.backing, IdentityBacking::None);
+            assert!(!marker.exists());
+            assert_eq!(read("peers.json"), serde_json::json!([]));
+            assert_eq!(read(RELAYS_FILE), logged_out);
+            assert!(!serving.is_serving());
+            assert!(serving.address().is_none());
+
+            serving.adopt(listener).await.unwrap();
+            let fresh = read_marker();
+            assert!(matches!(
+                fresh.storage,
+                StorageReference::LinuxHybrid { .. }
+            ));
+            assert_ne!(fresh.fingerprint, hybrid.fingerprint);
+            assert_revoked(&serving, &second).await;
+            let (third, _third_data) = pair(&serving, &fresh.fingerprint).await;
+            relay.log_in(&relays, &fresh.fingerprint).await;
+
+            relays.shutdown();
+            for server in [first, second, third, serving] {
+                server.shutdown().await;
+            }
+            relay.shutdown().await;
         }
 
         /// Isolated `swtpm` round-trip under both transient derived SRK and
