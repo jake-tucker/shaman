@@ -690,6 +690,7 @@ async fn real_browser_captures_useful_screenshots_diagnostics_and_enforces_stric
       animation: { duration: 1500 },
       transitions: { active: { animation: { duration: 400 } } },
     };
+    FakeChart.register = () => {};
     window.Chart = FakeChart;
 
     const ctx = document.getElementById('bars').getContext('2d');
@@ -712,7 +713,7 @@ async fn real_browser_captures_useful_screenshots_diagnostics_and_enforces_stric
             Duration::from_secs(20),
         )
         .await
-        .expect("Chart.js suppression + broken image fixture renders");
+        .expect("Chart.js suppression fixture renders");
     let chartjs_vp = &chartjs_res.viewports[0];
     assert!(
         chartjs_vp.readiness.chart_animation_suppressed,
@@ -747,4 +748,147 @@ async fn real_browser_captures_useful_screenshots_diagnostics_and_enforces_stric
             .any(|p| p.0[0] < 40 && p.0[1] > 120 && p.0[2] > 110),
         "expected full teal bar pixels rendered immediately with Chart.js animation suppressed"
     );
+
+    // 11. Non-Chart.js global `function Chart(el, data)` must NOT be wrapped or clobbered.
+    let non_chartjs_html = r#"<!doctype html>
+<html>
+<body style="margin:0; padding:16px; background:#ffffff;">
+  <div id="out"></div>
+  <script>
+    function UserChart(el, data) {
+      console.log('same-ref=' + (window.Chart === UserChart));
+      console.log('is-array=' + Array.isArray(data));
+      console.log('data-len=' + data.length);
+      el.textContent = data.join(',');
+    }
+    window.Chart = UserChart;
+    new window.Chart(document.getElementById('out'), [10, 20, 30]);
+  </script>
+</body>
+</html>"#;
+    let non_chartjs_res = runner
+        .render(
+            &PreviewRequest::single(
+                non_chartjs_html.to_owned(),
+                DEFAULT_VIEWPORT_WIDTH_PX,
+                PreviewAppearance::Light,
+                Vec::new(),
+            ),
+            Duration::from_secs(20),
+        )
+        .await
+        .expect("non-Chart.js global Chart function renders cleanly");
+    let non_chartjs_vp = &non_chartjs_res.viewports[0];
+    assert!(
+        !non_chartjs_vp.readiness.chart_animation_suppressed,
+        "non-Chart.js function Chart must not be reported as Chart.js"
+    );
+    assert!(
+        non_chartjs_vp
+            .console
+            .iter()
+            .any(|e| e.text.contains("same-ref=true")),
+        "non-Chart.js global Chart must not be wrapped in a Proxy: {:?}",
+        non_chartjs_vp.console
+    );
+    assert!(
+        non_chartjs_vp
+            .console
+            .iter()
+            .any(|e| e.text.contains("is-array=true"))
+            && non_chartjs_vp
+                .console
+                .iter()
+                .any(|e| e.text.contains("data-len=3")),
+        "non-Chart.js array argument must arrive untouched: {:?}",
+        non_chartjs_vp.console
+    );
+
+    // 12. Dedicated incomplete/broken image load fixture in real Chrome Headless Shell.
+    let incomplete_load_html = r#"<!doctype html>
+<html>
+<body style="margin:0; padding:16px; background:#ffffff;">
+  <img id="corrupt" src="data:image/png;base64,corrupt-bytes!!!" alt="Corrupt">
+  <img id="revoked" alt="Revoked blob">
+  <img id="late" alt="Incomplete late">
+  <script>
+    const blobUrl = URL.createObjectURL(new Blob(['not a png'], { type: 'image/png' }));
+    URL.revokeObjectURL(blobUrl);
+    document.getElementById('revoked').src = blobUrl;
+    // Empty/corrupt SVG data URI also fails to decode cleanly.
+    document.getElementById('late').src = 'data:image/svg+xml;base64,invalid!!!';
+  </script>
+</body>
+</html>"#;
+    let incomplete_res = runner
+        .render(
+            &PreviewRequest::single(
+                incomplete_load_html.to_owned(),
+                DEFAULT_VIEWPORT_WIDTH_PX,
+                PreviewAppearance::Light,
+                Vec::new(),
+            ),
+            Duration::from_secs(20),
+        )
+        .await
+        .expect("incomplete/broken image load fixture renders with diagnostics");
+    let incomplete_vp = &incomplete_res.viewports[0];
+    assert!(
+        incomplete_vp.missing_resources.len() >= 2,
+        "expected broken/incomplete images reported in missing_resources, got: {:?}",
+        incomplete_vp.missing_resources
+    );
+    assert!(
+        incomplete_vp
+            .missing_resources
+            .iter()
+            .any(|r| r.url.starts_with("data:image/png;base64,corrupt")),
+        "expected corrupt data: image in missing_resources: {:?}",
+        incomplete_vp.missing_resources
+    );
+    assert!(
+        incomplete_vp
+            .missing_resources
+            .iter()
+            .any(|r| r.url.starts_with("blob:") || r.url.starts_with("data:image/svg+xml")),
+        "expected revoked blob or invalid SVG image in missing_resources: {:?}",
+        incomplete_vp.missing_resources
+    );
+
+    // 13. Six viewports of a stuck `shaman.ready()` page budget readiness across all
+    //     viewports and finish with `deadline` diagnostics inside a tight overall timeout.
+    let six_viewports: Vec<PreviewViewportSpec> = [320, 480, 640, 760, 1024, 1440]
+        .into_iter()
+        .enumerate()
+        .map(|(idx, width)| PreviewViewportSpec {
+            label: format!("vp-{idx}"),
+            width,
+            appearance: if idx % 2 == 0 {
+                PreviewAppearance::Light
+            } else {
+                PreviewAppearance::Dark
+            },
+        })
+        .collect();
+    let six_res = runner
+        .render(
+            &PreviewRequest {
+                html: stuck_ready_html.to_owned(),
+                viewports: six_viewports,
+                assets: Vec::new(),
+                readiness_timeout: Duration::from_secs(3),
+                auto_animation_settle: Duration::from_millis(350),
+            },
+            Duration::from_secs(10),
+        )
+        .await
+        .expect(
+            "6 stuck viewports must budget readiness and return deadline diagnostics inside 10s",
+        );
+    assert_eq!(six_res.viewports.len(), 6);
+    for vp in &six_res.viewports {
+        assert_eq!(vp.readiness.kind, PreviewReadinessKind::Deadline);
+        assert!(vp.readiness.timed_out);
+        assert!(vp.png.len() > 100);
+    }
 }

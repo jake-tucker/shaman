@@ -43,7 +43,7 @@ scope, up to 2 MiB). Defaults to one desktop transcript viewport (760 CSS pixels
 appearance). Optionally pass \"viewport_width\" (integer 240-1600 CSS pixels) and/or \
 \"appearance\" (\"light\" or \"dark\") for a single viewport, OR pass \"viewports\" (1 to 6 \
 objects with \"width\" 240-1600, optional \"appearance\" \"light\"/\"dark\", and optional \
-\"label\") to inspect responsive layouts and light/dark themes in one preview. The first included \
+\"label\") to inspect responsive layouts and light/dark appearances in one preview. The first included \
 viewport supplies the still preview if you publish the returned preview_id with publish_visual. \
 Permitted local PNG, JPEG, GIF, and WebP images within the session's scope (up to 10 MiB each; \
 25 MiB complete document excluding bundled libraries) are captured at preview time so the visual \

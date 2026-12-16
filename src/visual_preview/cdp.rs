@@ -108,6 +108,11 @@ const ISOLATED_WORLD_NAME: &str = "shaman_preview_probe";
 /// IIFE before any page script executes.
 const PREVIEW_SIGNAL_BINDING: &str = "__shaman_preview_signal";
 
+/// Per-viewport headroom reserved for target creation, dynamic viewport-height
+/// probing, and PNG screenshot capture when budgeting readiness waits across
+/// multiple viewports inside a single preview execution timeout.
+const CAPTURE_HEADROOM_PER_VIEWPORT: Duration = Duration::from_millis(750);
+
 /// Maximum stderr bytes retained for launch failure diagnostics.
 const MAX_STDERR_BYTES: usize = 16 * 1024;
 
@@ -238,6 +243,9 @@ async fn run_cdp_preview(
     request: &PreviewRequest,
     timeout: Duration,
 ) -> Result<PreviewRenderOutput, PreviewError> {
+    let started_at = Instant::now();
+    let overall_deadline = started_at + timeout;
+
     let profile_dir = tempfile::tempdir().map_err(|error| {
         PreviewError::ExecutionFailed(format!(
             "could not create isolated browser profile directory: {error}"
@@ -299,8 +307,7 @@ async fn run_cdp_preview(
         }
     });
 
-    let overall_deadline = Instant::now() + timeout;
-    let outcome = drive_cdp_session(&ws_url, request, overall_deadline).await;
+    let outcome = drive_cdp_session(&ws_url, request, overall_deadline, timeout).await;
 
     let _ = tree.terminate();
     drain_task.abort();
@@ -979,27 +986,50 @@ impl CdpClient {
     }
 }
 
+/// Computes the readiness wait budget for the next viewport so multi-viewport
+/// calls (up to 6 viewports) leave enough capture headroom for every remaining
+/// viewport inside the overall preview execution deadline.
+pub(crate) fn viewport_readiness_budget(
+    remaining_overall: Duration,
+    remaining_viewports: usize,
+    configured_readiness_timeout: Duration,
+) -> Duration {
+    let remaining_count = u32::try_from(remaining_viewports.max(1)).unwrap_or(u32::MAX);
+    let reserved_headroom = CAPTURE_HEADROOM_PER_VIEWPORT.saturating_mul(remaining_count);
+    let available_for_readiness = remaining_overall.saturating_sub(reserved_headroom);
+    let fair_share = available_for_readiness / remaining_count;
+    fair_share.min(configured_readiness_timeout)
+}
+
 async fn drive_cdp_session(
     ws_url: &str,
     request: &PreviewRequest,
     overall_deadline: Instant,
+    execution_timeout: Duration,
 ) -> Result<PreviewRenderOutput, PreviewError> {
     let mut cdp = CdpClient::connect(ws_url, &request.html, &request.assets).await?;
     let uses_explicit_ready = document_references_shaman_ready(&request.html);
-    let mut viewports = Vec::with_capacity(request.viewports.len());
+    let total_viewports = request.viewports.len();
+    let mut viewports = Vec::with_capacity(total_viewports);
 
-    for spec in &request.viewports {
-        if Instant::now() >= overall_deadline {
-            return Err(PreviewError::TimedOut(
-                overall_deadline.saturating_duration_since(Instant::now()),
-            ));
-        }
+    for (idx, spec) in request.viewports.iter().enumerate() {
+        let Some(remaining_overall) = overall_deadline.checked_duration_since(Instant::now())
+        else {
+            return Err(PreviewError::TimedOut(execution_timeout));
+        };
+        let remaining_viewports = total_viewports.saturating_sub(idx);
+        let readiness_budget = viewport_readiness_budget(
+            remaining_overall,
+            remaining_viewports,
+            request.readiness_timeout,
+        );
+        let animation_settle_budget = request.auto_animation_settle.min(readiness_budget);
         let rendered = render_single_viewport(
             &mut cdp,
             spec,
             uses_explicit_ready,
-            request.readiness_timeout,
-            request.auto_animation_settle,
+            readiness_budget,
+            animation_settle_budget,
             overall_deadline,
         )
         .await?;
@@ -1665,15 +1695,26 @@ pub(crate) fn preview_page_bootstrap_js(appearance: PreviewAppearance) -> String
     notifyChartSuppressed();
     return Object.assign({{}}, config, {{ options: nextOptions }});
   }};
+  const isChartJsCtor = (Ctor) => {{
+    if (typeof Ctor !== 'function') return false;
+    const defaults = Ctor.defaults;
+    if (!defaults || typeof defaults !== 'object') return false;
+    return (
+      typeof Ctor.register === 'function' ||
+      (Ctor.controllers && typeof Ctor.controllers === 'object') ||
+      (Ctor.registry && typeof Ctor.registry === 'object') ||
+      (defaults.global && typeof defaults.global === 'object')
+    );
+  }};
   const wrapChartCtor = (Ctor) => {{
-    if (typeof Ctor !== 'function') return Ctor;
+    if (!isChartJsCtor(Ctor)) return Ctor;
     if (Ctor.__shamanPreviewPatched) return Ctor;
     patchChartDefaults(Ctor);
     const PatchedChart = new Proxy(Ctor, {{
       construct(target, argArray, newTarget) {{
         patchChartDefaults(target);
         const args = Array.isArray(argArray) ? argArray.slice() : [];
-        if (args.length >= 2 && args[1] && typeof args[1] === 'object') {{
+        if (args.length >= 2 && args[1] && typeof args[1] === 'object' && !Array.isArray(args[1])) {{
           args[1] = disableConfigAnimation(args[1]);
         }}
         return Reflect.construct(target, args, newTarget === PatchedChart ? target : newTarget);
@@ -2014,11 +2055,43 @@ mod tests {
         assert!(dark_js.contains("isPreview: true"));
         assert!(dark_js.contains("appearance: 'dark'"));
         assert!(dark_js.contains("delete globalThis.__shaman_preview_signal"));
+        assert!(dark_js.contains("const isChartJsCtor ="));
+        assert!(dark_js.contains("if (!isChartJsCtor(Ctor)) return Ctor;"));
+        assert!(dark_js.contains("!Array.isArray(args[1])"));
         assert!(dark_js.contains("Ctor.defaults.animation = false"));
         assert!(dark_js.contains("nextOptions.animation = false"));
         assert!(dark_js.contains("Object.defineProperty(globalThis, 'Chart'"));
 
         let light_js = preview_page_bootstrap_js(PreviewAppearance::Light);
         assert!(light_js.contains("appearance: 'light'"));
+    }
+
+    #[test]
+    fn viewport_readiness_budget_reserves_capture_headroom_across_six_viewports() {
+        let configured = Duration::from_secs(3);
+
+        // Single viewport keeps full configured 3s readiness timeout.
+        assert_eq!(
+            viewport_readiness_budget(Duration::from_secs(19), 1, configured),
+            Duration::from_secs(3)
+        );
+
+        // Six stuck viewports with 19s remaining divide remaining time minus
+        // 6 * 750ms capture headroom evenly (~2.41s each), staying safely inside 20s.
+        let six_share = viewport_readiness_budget(Duration::from_secs(19), 6, configured);
+        assert!(
+            six_share > Duration::from_secs(2) && six_share < configured,
+            "expected fair share between 2s and 3s, got {six_share:?}"
+        );
+        assert!(
+            six_share * 6 + CAPTURE_HEADROOM_PER_VIEWPORT * 6 <= Duration::from_secs(19),
+            "total budgeted readiness + capture headroom must fit inside remaining timeout"
+        );
+
+        // Very tight remaining time gracefully clamps to zero without underflow.
+        assert_eq!(
+            viewport_readiness_budget(Duration::from_millis(200), 6, configured),
+            Duration::ZERO
+        );
     }
 }

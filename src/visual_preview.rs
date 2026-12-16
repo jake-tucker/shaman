@@ -2224,8 +2224,7 @@ mod tests {
     fn sized_png(min_bytes: usize) -> Vec<u8> {
         let mut png = minimal_png();
         if png.len() < min_bytes {
-            // Append an inert PNG tEXt-like trailing padding chunk after IEND? Better:
-            // use a real RGBA image with pseudo-random pixels so PNG bytes remain a real image.
+            // Encode a pseudo-random RGBA image so the PNG stays valid and incompressible.
             let side = ((min_bytes as f64) / 3.0).sqrt().ceil() as u32 + 4;
             let mut img = image::RgbaImage::new(side, side);
             let mut state = 0x9e37_79b9_u32;
