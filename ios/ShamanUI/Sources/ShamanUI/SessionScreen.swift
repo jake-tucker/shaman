@@ -100,17 +100,17 @@ struct SessionScreen: View {
       ToolbarItem(placement: .principal) {
         SessionHeader(frame: model.frame)
       }
-      if model.frame?.watchControls != nil {
-        ToolbarItem(placement: .topBarTrailing) {
-          Button("Watches", systemImage: "eye") { model.showingWatches = true }
-            .accessibilityIdentifier("session.watches")
-        }
-      }
       if let tree = model.frame?.tree {
         ToolbarItem(placement: .topBarTrailing) {
           TreeButtonView(button: tree) { showTree() }
         }
         .visibilityPriority(.high)
+      }
+      if model.frame?.watchControls != nil {
+        ToolbarItem(placement: .topBarTrailing) {
+          Button("Watches", systemImage: "eye") { model.showingWatches = true }
+            .accessibilityIdentifier("session.watches")
+        }
       }
       if let aside = stack?.aside, aside.hasRoom {
         ToolbarItem(placement: .topBarTrailing) {
