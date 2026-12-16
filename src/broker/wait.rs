@@ -80,7 +80,7 @@ pub(super) fn kept_timeout(timeout_seconds: f64) -> u64 {
 /// How a wait ended.
 #[derive(Debug)]
 pub(super) enum WaitOutcome {
-    Inactivity(Vec<String>),
+    Inactivity(Vec<crate::provider::Report>),
     /// Every Subagent waited on that has settled, as each now stands: at
     /// least one.
     Settled(Vec<Waited>),

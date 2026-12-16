@@ -1,7 +1,8 @@
 //! Reports: the accounts Shaman gives an Agent unasked, as that Agent's own
 //! input — at the head of a Turn's input beside a Prompt, alone to wake a
 //! Continuation, or as a steer of a Turn still working — through the start
-//! and steer every Provider already takes (ADR 0035). There are three: the
+//! and steer every Provider already takes (ADR 0035). These include a notice of a quiet
+//! subagent (ADR-0126) and the
 //! Subagent Report a delegating Agent is given when a brokered Subagent's Turn
 //! settles — and a Sidekick besides when a Questionnaire is asked anywhere
 //! beneath a brokered Subagent it delegated to (see
@@ -22,6 +23,7 @@ use std::fmt;
 
 use crate::protocol::{ExecutionDirectory, QuestionnaireId, SessionId};
 
+mod inactivity;
 mod issues;
 mod pull_request_watch;
 mod pull_requests;
@@ -29,6 +31,8 @@ pub(crate) mod quoted;
 mod sidekick;
 mod snippet;
 
+pub use inactivity::SubagentInactivityNotice;
+pub(crate) use inactivity::SubagentProgress;
 pub use issues::{IssueAccount, IssueContext, IssueReading};
 pub use pull_request_watch::{PullRequestWatchReport, PullRequestWatchUpdate};
 pub use pull_requests::{PullRequestContext, PullRequestDescription};
@@ -43,7 +47,7 @@ pub use sidekick::{
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Report {
     /// A quiet turn is still open. Only its delegating agent decides whether to act.
-    SubagentInactivity { subagent: SessionId, notice: String },
+    SubagentInactivity(SubagentInactivityNotice),
     /// Of a brokered Subagent's settled stretch of work, to the Agent that
     /// delegated it.
     Subagent(SubagentReport),
@@ -120,7 +124,7 @@ impl From<IssueContext> for Report {
 impl fmt::Display for Report {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::SubagentInactivity { notice, .. } => formatter.write_str(notice),
+            Self::SubagentInactivity(notice) => notice.fmt(formatter),
             Self::Subagent(report) => report.fmt(formatter),
             Self::SubagentWorkEnded(report) => report.fmt(formatter),
             Self::SubagentQuestionnaire(report) => report.fmt(formatter),

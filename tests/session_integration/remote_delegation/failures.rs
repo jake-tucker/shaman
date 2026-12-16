@@ -832,7 +832,7 @@ async fn inactivity_is_still_reported_across_repeated_reconnects() {
         } => unreachable!(),
     };
     assert!(
-        matches!(reports.as_slice(), [Report::SubagentInactivity {subagent, ..}] if *subagent == id),
+        matches!(reports.as_slice(), [Report::SubagentInactivity(notice)] if notice.subagent == id),
         "{reports:?}"
     );
     paired.serving.route_mut().set_online(false).await;

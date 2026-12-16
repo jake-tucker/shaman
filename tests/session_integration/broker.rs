@@ -588,6 +588,8 @@ async fn a_session_lists_every_hosted_provider_through_the_broker_with_the_token
                 .contains("Call list_workspaces to learn where the user's other work lives")),
         "the Broker's own instructions say what list_workspaces is for: {initialized}"
     );
+    let guidance = initialized["instructions"].as_str().unwrap();
+    assert!(guidance.contains("inactivity") && guidance.contains("inactivity_timeout_seconds"));
 
     let tools = client.request("tools/list", json!({})).await;
     let tools = tools["tools"].as_array().expect("tools/list lists Tools");

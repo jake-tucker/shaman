@@ -181,10 +181,14 @@ impl BrokerServer {
             Some(caller) => any_forge_tool_offered(self.tools.profile(caller).await),
             None => false,
         };
+        let note = format!(
+            "{INSTRUCTIONS} {}",
+            super::instructions::INACTIVITY_GUIDANCE
+        );
         if reaches_a_forge {
-            format!("{INSTRUCTIONS} {FORGE_INSTRUCTIONS}")
+            format!("{note} {FORGE_INSTRUCTIONS}")
         } else {
-            INSTRUCTIONS.to_owned()
+            note
         }
     }
 }

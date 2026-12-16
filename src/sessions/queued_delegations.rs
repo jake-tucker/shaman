@@ -51,12 +51,12 @@ use super::{
 /// The server that delegated work owns its countdown. A peer uses
 /// its act ID to apply the override when the queued work starts there.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum DelegationContext {
+pub(crate) enum DelegationSupervision {
     Peer(ActId),
     Interval(u64),
 }
 
-impl DelegationContext {
+impl DelegationSupervision {
     pub(crate) fn interval(self) -> Option<u64> {
         match self {
             Self::Interval(seconds) => Some(seconds),
@@ -75,7 +75,7 @@ struct QueuedDelegation {
     text: NormalizedText,
     summary: Option<String>,
     arrived: u64,
-    context: Option<DelegationContext>,
+    context: Option<DelegationSupervision>,
 }
 
 /// Why queued Delegations were dropped before they began, as the Agent that
@@ -223,7 +223,7 @@ impl SessionStore {
         text: NormalizedText,
         summary: Option<String>,
         arrived: u64,
-        context: Option<DelegationContext>,
+        context: Option<DelegationSupervision>,
     ) -> Result<(), BrokeredReadError> {
         let mut state = self
             .state
@@ -312,9 +312,9 @@ impl SessionStore {
                             state.set_interval(
                                 caller,
                                 subagent,
-                                queued.context.and_then(DelegationContext::interval),
+                                queued.context.and_then(DelegationSupervision::interval),
                             );
-                            if let Some(DelegationContext::Peer(act)) = queued.context {
+                            if let Some(DelegationSupervision::Peer(act)) = queued.context {
                                 state.tell_delegation_started(subagent, act, resumed.turn_id);
                             }
                             return Some(QueuedResume {

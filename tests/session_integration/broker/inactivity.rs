@@ -88,10 +88,11 @@ async fn a_silent_command_wakes_an_idle_parent_then_repeats_without_settling_the
     let wake = timeout(PROGRESS_DEADLINE, parent.caller_provider.next_turn())
         .await
         .expect("a silent child wakes the parent");
-    let [Report::SubagentInactivity { subagent, notice }] = wake.reports() else {
+    let [Report::SubagentInactivity(notice)] = wake.reports() else {
         panic!("one inactivity notice: {:?}", wake.reports());
     };
-    assert_eq!(*subagent, id);
+    assert_eq!(notice.subagent, id);
+    let notice = notice.to_string();
     assert!(
         notice.contains("cargo test") && notice.contains(&tail),
         "{notice}"
@@ -107,7 +108,7 @@ async fn a_silent_command_wakes_an_idle_parent_then_repeats_without_settling_the
         .await
         .expect("silence continues");
     assert!(
-        matches!(repeat.reports(), [Report::SubagentInactivity {subagent, ..}] if *subagent == id)
+        matches!(repeat.reports(), [Report::SubagentInactivity(notice)] if notice.subagent == id)
     );
     repeat.succeed();
     let snapshot = read_session(&parent.descriptor, parent.caller).await;
@@ -163,10 +164,14 @@ async fn a_wait_returns_an_inactivity_notice_and_the_final_report_still_arrives(
     parent.hosted.server.shutdown().await.unwrap();
 }
 
-#[tokio::test]
-async fn a_notice_only_continuation_does_not_wake_the_grandparent() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut parent = supervised(dir.path(), "broker-inactivity-nested").await;
+async fn notice_continuation(
+    parent: &mut Delegating,
+) -> (
+    SessionId,
+    ControlledProviderSession,
+    SessionId,
+    ControlledProviderSession,
+) {
     let id = parent
         .client
         .spawn_subagent(researcher("codex", "gpt-5.5", json!({})))
@@ -179,7 +184,7 @@ async fn a_notice_only_continuation_does_not_wake_the_grandparent() {
         .spawn_subagent(researcher("claude", "haiku", json!({})))
         .await;
     let (leaf_provider, _) = run_child(&mut parent.hosted.claude, stops::haiku_selection()).await;
-    settle_callers_turn(&parent, "the grandparent is idle").await;
+    settle_callers_turn(parent, "the grandparent is idle").await;
     child
         .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
         .await;
@@ -197,9 +202,46 @@ async fn a_notice_only_continuation_does_not_wake_the_grandparent() {
         .await
         .expect("the child checks its own delegation");
     assert!(
-        matches!(check.reports(), [Report::SubagentInactivity {subagent, ..}] if *subagent == leaf)
+        matches!(check.reports(), [Report::SubagentInactivity(notice)] if notice.subagent == leaf)
     );
     check.succeed();
+    (id, child, leaf, leaf_provider)
+}
+
+#[tokio::test]
+async fn a_new_delegation_interrupts_the_notice_continuation_and_begins_a_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut parent = supervised(dir.path(), "broker-inactivity-steered").await;
+    let (id, mut child, leaf, _leaf_provider) = notice_continuation(&mut parent).await;
+    say(&parent.descriptor, id, &child, "Checking progress").await;
+    let (answer, ()) = tokio::join!(
+        parent.client.send_to_subagent(id, "Tell me what you found"),
+        async {
+            timeout(PROGRESS_DEADLINE, child.next_interrupt())
+                .await
+                .unwrap()
+                .succeed();
+            child
+                .emit_and_wait_until_observed(ProviderEvent::TurnInterrupted)
+                .await;
+            let resumed = timeout(PROGRESS_DEADLINE, child.next_turn()).await.unwrap();
+            assert!(resumed.prompt().contains("Tell me what you found"));
+            resumed.succeed();
+        }
+    );
+    assert_eq!(answer["delivered"], "resumed");
+    let snapshot = read_session(&parent.descriptor, id).await;
+    assert_eq!(snapshot.turns[1].status, TurnStatus::Interrupted);
+    assert_eq!(snapshot.turns[2].status, TurnStatus::Active);
+    assert_eq!(parent.client.read_subagent(leaf).await["status"], "working");
+    parent.hosted.server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_notice_only_continuation_does_not_wake_the_grandparent() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut parent = supervised(dir.path(), "broker-inactivity-nested").await;
+    let (id, mut child, leaf, leaf_provider) = notice_continuation(&mut parent).await;
     child
         .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
         .await;
@@ -261,5 +303,83 @@ async fn disabling_notices_overrides_an_agents_choice_until_the_user_reenables_t
             assert_eq!(refused["isError"], true);
         }
     }
+    parent.hosted.server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn progress_includes_redacted_tool_output_and_excludes_reasoning() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut parent = delegating(dir.path(), "broker-inactivity-redaction", None).await;
+    let (id, child) = spawn_working_child(&mut parent).await;
+    let tool = ProviderActivityId::new("tool");
+    let reasoning = ProviderActivityId::new("reasoning");
+    for event in [
+        ProviderEvent::ToolCallStarted {
+            activity_id: tool.clone(),
+            name: "read_logs".into(),
+            server: None,
+            input: None,
+            read: None,
+        },
+        ProviderEvent::ToolCallOutputDelta {
+            activity_id: tool,
+            content: "Authorization: Bearer abcdef0123456789\n".into(),
+        },
+        ProviderEvent::ReasoningStarted {
+            activity_id: reasoning.clone(),
+        },
+        ProviderEvent::ReasoningDelta {
+            activity_id: reasoning,
+            content: "private thoughts".into(),
+        },
+    ] {
+        child.emit_and_wait_until_observed(event).await;
+    }
+    let reading = parent.client.read_subagent(id).await;
+    assert_eq!(reading["progress"]["activity"], "read_logs");
+    assert_eq!(reading["progress"]["output"], "Authorization: Bearer ***\n");
+    assert!(!reading.to_string().contains("private thoughts"));
+    assert!(!reading.to_string().contains("abcdef0123456789"));
+    parent.hosted.server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_ancestor_steering_a_leaf_adjusts_the_live_delegations_interval() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut parent = delegating(dir.path(), "broker-inactivity-ancestor", None).await;
+    parent
+        .client
+        .spawn_subagent(researcher("codex", "gpt-5.5", json!({})))
+        .await;
+    let (_child, handoff) =
+        stops::run_handed_child(&mut parent.hosted.codex, codex_selection("high")).await;
+    let mut client = McpClient::handed(&handoff);
+    client.initialize().await;
+    let mut spawn = researcher("claude", "haiku", json!({}));
+    spawn["inactivity_timeout_seconds"] = json!(750);
+    let leaf = client.spawn_subagent(spawn).await;
+    let (mut provider, _) = run_child(&mut parent.hosted.claude, stops::haiku_selection()).await;
+    let before = parent.client.read_subagent(leaf).await;
+    let (answer, ()) = tokio::join!(
+        parent.client.call_tool(
+            "send_to_subagent",
+            json!({"id":leaf, "message":"Run the long suite", "inactivity_timeout_seconds":1200})
+        ),
+        async {
+            timeout(PROGRESS_DEADLINE, provider.next_steer())
+                .await
+                .unwrap()
+                .succeed()
+        }
+    );
+    assert_eq!(answer["structuredContent"]["delivered"], "steered");
+    let effective = client.read_subagent(leaf).await;
+    assert_eq!(
+        (
+            &before["inactivity_timeout_seconds"],
+            &effective["inactivity_timeout_seconds"]
+        ),
+        (&json!(750), &json!(1200))
+    );
     parent.hosted.server.shutdown().await.unwrap();
 }

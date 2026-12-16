@@ -30,6 +30,7 @@ mod brokered_events;
 mod inactivity;
 pub(crate) use brokered_events::BrokeredEventsFeed;
 pub(crate) use forge_stand::{ForgeStand, MovedRemotes, PinnedRemote, spelled_repository};
+pub(crate) use inactivity::SupervisionReading;
 mod catalog;
 mod checkouts;
 pub(crate) use checkouts::CheckoutActivity;
@@ -152,7 +153,7 @@ pub(crate) use prompts::{
     PromptAdmissionDisposition, PromptMutationError, SteerSupport, earliest_pending_prompt,
     effective_delivery,
 };
-pub(crate) use queued_delegations::{DelegationContext, QueuedResume};
+pub(crate) use queued_delegations::{DelegationSupervision, QueuedResume};
 pub(crate) use selection::AgentSelectionMutationError;
 pub(crate) use settled::SettleSessionError;
 pub(crate) use settlement::{

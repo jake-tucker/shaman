@@ -8,6 +8,8 @@ Follow ADR-0035's delivery rules across providers for local and remote brokered 
 
 Measure silence from the start of the open turn or its latest observable output, using the same evidence Shaman already records for the turn. Repeat once per interval while silence continues and give the total time quiet. Suspend the clock during known waits for an approval, a questionnaire or the subagent's own subagents. Start a fresh interval when the wait clears. Each delegating agent supervises its own work so one quiet leaf need not wake the whole tree.
 
+An open `wait_subagents` call with no other activity is a known wait. A provider can run a native subagent alongside a command. An active native subagent alone gives Shaman no evidence that the caller is blocked waiting for it.
+
 The Orchestration setting `broker.subagentInactivityTimeout` defaults to five minutes. A delegating agent expecting a long silent command can override it with `inactivity_timeout_seconds` on `spawn_subagent` or `send_to_subagent` and can adjust it during work without sending the subagent a message.
 
 ## What the agent learns

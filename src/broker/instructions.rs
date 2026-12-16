@@ -131,6 +131,10 @@ pub(crate) fn refresh_for(
     ))
 }
 
+pub(super) const INACTIVITY_GUIDANCE: &str = "Investigate inactivity notices. \
+    Increase inactivity_timeout_seconds for expected delays. Consider intervening if repeated \
+    notices show no progress.";
+
 /// What every Agent handed the Broker is told: the Tools through which it reaches any Provider,
 /// the one through which it learns where the user's other work lives, and — where `profile`
 /// reaches them — that its Subagents may work in other directories or on Remotes.
@@ -139,7 +143,8 @@ fn agent_note(
     native_subagents: NativeSubagents,
     tool_name: &impl Fn(&str) -> String,
 ) -> String {
-    let note = delegation_note(profile, native_subagents, tool_name);
+    let delegation = delegation_note(profile, native_subagents, tool_name);
+    let note = format!("{delegation} {INACTIVITY_GUIDANCE}");
     match reach_note(profile, tool_name) {
         Some(reach) => format!("{note} {reach}"),
         None => note,
@@ -191,25 +196,21 @@ fn delegation_note(
     match native_subagents {
         NativeSubagents::Reported => format!(
             "Shaman, the app hosting this session, offers you Tools of its own through its Broker: \
-             {tools}. With them you can spawn Subagents on any Provider Shaman hosts, on the Model \
-             you choose, then check on them, send them more work and stop them. Prefer them when \
+             {tools}. Spawn subagents on any hosted provider and model, check on them, send them more work and stop them. Prefer them when \
              the user names another Provider or Model, or a task suits another one better; call \
-             {list_providers} first to learn what may be chosen. A Subagent's settling reaches you \
-             as a new message that wakes you if your turn has ended, so once you are only waiting \
-             on Subagents, end your turn rather than calling {wait_subagents}. Your own tools for \
+             {list_providers} first to learn what may be chosen. Subagent reports wake you if your turn has ended. \
+             When only waiting on subagents, end your turn rather than calling {wait_subagents}. Your own tools for \
              spawning Subagents remain available, and Shaman never re-routes them. Call \
              {list_workspaces} to learn where the user's other work lives: the Workspaces on this \
              machine (often called \"projects\"), each with what it is for."
         ),
         NativeSubagents::Unreported => format!(
             "Shaman, the app hosting this session, offers you Tools of its own through its Broker: \
-             {tools}. With them you can spawn Subagents on any Provider Shaman hosts, on the Model \
-             you choose, then check on them, send them more work and stop them. Shaman cannot \
+             {tools}. Spawn subagents on any hosted provider and model, check on them, send them more work and stop them. Shaman cannot \
              track Subagents from your own tools, so prefer {spawn_subagent} for Subagents — even \
              on your own Provider and Model; call {list_providers} first to learn what may be \
-             chosen. A Subagent's settling reaches you as a new message that wakes you if your turn \
-             has ended, so once you are only waiting on Subagents, end your turn rather than \
-             calling {wait_subagents}. Call {list_workspaces} to learn where the user's other work \
+             chosen. Subagent reports wake you if your turn has ended. \
+             When only waiting on subagents, end your turn rather than calling {wait_subagents}. Call {list_workspaces} to learn where the user's other work \
              lives: the Workspaces on this machine (often called \"projects\"), each with what it \
              is for."
         ),

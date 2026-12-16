@@ -7,7 +7,7 @@ use crate::{
         Activity, ActivityId, ActivityStatus, BrokeredProgress, SessionChange, SessionId,
         SessionSnapshot, SessionTimestamp, TranscriptItem, TurnId, TurnStatus,
     },
-    provider::Report,
+    provider::{Report, SubagentInactivityNotice, SubagentProgress},
     redaction::shown,
 };
 use std::{
@@ -16,26 +16,33 @@ use std::{
 };
 use tokio::sync::watch;
 
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+struct Delegation {
+    caller: SessionId,
+    child: SessionId,
+}
+
 #[derive(Default)]
 pub(super) struct Supervision {
     active: HashSet<SessionId>,
     default: Option<u64>,
-    clocks: HashMap<(SessionId, SessionId), Countdown>,
-    overrides: HashMap<(SessionId, SessionId), u64>,
+    clocks: HashMap<Delegation, Countdown>,
+    overrides: HashMap<Delegation, u64>,
     commands: HashMap<(SessionId, ActivityId), SessionTimestamp>,
-    checks: HashMap<SessionId, TurnId>,
+    notice_only_turns: HashMap<SessionId, TurnId>,
 }
 
 impl Supervision {
     pub(super) fn forget(&mut self, deleted: &[SessionId]) {
         self.active.retain(|id| !deleted.contains(id));
         self.overrides
-            .retain(|(caller, child), _| !deleted.contains(caller) && !deleted.contains(child));
+            .retain(|key, _| !deleted.contains(&key.caller) && !deleted.contains(&key.child));
         self.clocks
-            .retain(|(caller, child), _| !deleted.contains(caller) && !deleted.contains(child));
+            .retain(|key, _| !deleted.contains(&key.caller) && !deleted.contains(&key.child));
         self.commands
             .retain(|(child, _), _| !deleted.contains(child));
-        self.checks.retain(|caller, _| !deleted.contains(caller));
+        self.notice_only_turns
+            .retain(|caller, _| !deleted.contains(caller));
     }
 }
 
@@ -60,10 +67,10 @@ pub(super) struct Observation<'a> {
     pub progress: Option<&'a BrokeredProgress>,
 }
 
+#[derive(Debug, serde::Serialize)]
 pub(crate) struct SupervisionReading {
-    pub interval: Option<u64>,
-    pub progress: Option<Box<BrokeredProgress>>,
-    pub unreachable_since: Option<SessionTimestamp>,
+    inactivity_timeout_seconds: Option<u64>,
+    progress: SubagentProgress,
 }
 
 fn elapsed(now: SessionTimestamp, then: SessionTimestamp) -> u64 {
@@ -130,7 +137,7 @@ fn excerpt(text: &str) -> String {
 /// Prefer the most recent visible output, including that of a finished command.
 fn latest_excerpt(snapshot: &SessionSnapshot, turn: TurnId) -> Option<String> {
     let message = latest_agent_message(snapshot, turn);
-    let command = snapshot
+    let activity_output = snapshot
         .activities
         .iter()
         .rev()
@@ -140,10 +147,16 @@ fn latest_excerpt(snapshot: &SessionSnapshot, turn: TurnId) -> Option<String> {
                 turn_id,
                 output,
                 ..
+            }
+            | Activity::ToolCall {
+                id,
+                turn_id,
+                output,
+                ..
             } if *turn_id == turn && !output.is_empty() => Some((*id, output)),
             _ => None,
         });
-    match (message, command) {
+    match (message, activity_output) {
         (Some(message), Some((id, output))) => {
             snapshot.transcript.iter().rev().find_map(|row| match row {
                 TranscriptItem::Message { message_id } if *message_id == message.id => {
@@ -201,8 +214,8 @@ impl SessionStoreState {
     }
 
     pub(super) fn pause_inactivity(&mut self, child: SessionId) {
-        for ((_, target), clock) in &mut self.supervision.clocks {
-            if *target == child {
+        for (key, clock) in &mut self.supervision.clocks {
+            if key.child == child {
                 clock.paused = true;
                 clock.pending = false;
             }
@@ -278,11 +291,22 @@ impl SessionStoreState {
         local.chain(self.remote_subagents.observations())
     }
 
-    fn interval(&self, caller: SessionId, child: SessionId) -> Option<u64> {
+    // An ancestor can inspect or steer work without taking over its reports.
+    fn active_delegation(&self, caller: SessionId, child: SessionId) -> Option<Delegation> {
+        self.observations()
+            .filter(|o| o.child == child)
+            .max_by_key(|o| o.recipient == caller)
+            .map(|o| Delegation {
+                caller: o.recipient,
+                child,
+            })
+    }
+
+    fn interval(&self, key: Delegation) -> Option<u64> {
         self.supervision.default.map(|default| {
             self.supervision
                 .overrides
-                .get(&(caller, child))
+                .get(&key)
                 .copied()
                 .unwrap_or(default)
         })
@@ -294,7 +318,7 @@ impl SessionStoreState {
         child: SessionId,
         seconds: Option<u64>,
     ) {
-        let key = (caller, child);
+        let key = Delegation { caller, child };
         self.supervision.overrides.remove(&key);
         if let Some(seconds) = seconds
             && self.supervision.default.is_some()
@@ -328,17 +352,20 @@ impl SessionStoreState {
         let mut clocks = HashMap::new();
         let mut wake = HashSet::new();
         for observation in self.observations() {
-            let key = (observation.recipient, observation.child);
+            let key = Delegation {
+                caller: observation.recipient,
+                child: observation.child,
+            };
             let mut clock = previous.remove(&key).unwrap_or_default();
-            clock.observe(&observation, self.interval(key.0, key.1), now);
+            clock.observe(&observation, self.interval(key), now);
             if clock.due(now, second) {
                 clock.pending = true;
                 if !self
                     .sessions
-                    .get(&key.0)
-                    .is_some_and(|record| record.notify_wait(key.1))
+                    .get(&key.caller)
+                    .is_some_and(|record| record.notify_wait(key.child))
                 {
-                    wake.insert(key.0);
+                    wake.insert(key.caller);
                 }
             }
             clocks.insert(key, clock);
@@ -351,47 +378,23 @@ impl SessionStoreState {
         }
     }
 
-    fn notice(&self, observation: &Observation<'_>, now: SessionTimestamp) -> String {
+    fn notice(
+        &self,
+        observation: &Observation<'_>,
+        now: SessionTimestamp,
+    ) -> SubagentInactivityNotice {
         let child = observation.child;
-        let name = self.subagent_name(observation.recipient, child);
-        let origin = observation
-            .remote
-            .map(|remote| format!(" on {remote}"))
-            .unwrap_or_default();
-        let mut text = format!("Subagent inactivity notice for {name} ({child}){origin}. ");
-        if let Some(lost) = observation.unreachable {
-            text.push_str(&format!(
-                "Remote unreachable for {}s. Progress is unknown.",
-                elapsed(now, lost) / 1000
-            ));
-        } else if let Some(progress) = observation
+        let progress = observation
             .progress
             .cloned()
             .map(Box::new)
-            .or_else(|| self.progress(child))
-        {
-            text.push_str(&format!(
-                "Running for {}s. No output for {}s.",
-                elapsed(now, progress.started_at) / 1000,
-                elapsed(now, observation.evidence) / 1000
-            ));
-            if let Some(activity) = progress.activity {
-                text.push_str(&format!(" {activity}"));
-            }
-            if let Some(start) = progress.command_started_at {
-                text.push_str(&format!(" for {}s", elapsed(now, start) / 1000));
-            }
-            if let Some(command) = progress.command {
-                text.push_str(&format!("\nCommand: {command}"));
-            }
-            if let Some(output) = progress.output {
-                text.push_str(&format!("\nLast output: {output}"));
-            }
-        } else {
-            text.push_str("The remote cannot report recent activity. Progress is unknown.");
+            .or_else(|| self.progress(child));
+        SubagentInactivityNotice {
+            subagent: child,
+            name: self.subagent_name(observation.recipient, child),
+            origin: observation.remote.map(str::to_owned),
+            progress: SubagentProgress::at(now, progress, observation.unreachable),
         }
-        text.push_str("\nWork remains open. Investigate with read_subagent. You can steer, stop or allow more time.");
-        text
     }
 
     /// Reconcile just before a steer, wake or tool answer. A pending flag
@@ -405,7 +408,7 @@ impl SessionStoreState {
             .supervision
             .clocks
             .iter()
-            .any(|((recipient, _), c)| *recipient == caller && c.pending)
+            .any(|(key, c)| key.caller == caller && c.pending)
         {
             return Vec::new();
         }
@@ -414,7 +417,7 @@ impl SessionStoreState {
         let mut clocks = std::mem::take(&mut self.supervision.clocks);
         for observation in self.observations().filter(|o| o.recipient == caller) {
             let child = observation.child;
-            let Some(clock) = clocks.get_mut(&(caller, child)) else {
+            let Some(clock) = clocks.get_mut(&Delegation { caller, child }) else {
                 continue;
             };
             if !clock.pending
@@ -427,12 +430,13 @@ impl SessionStoreState {
             {
                 continue;
             }
-            clock.observe(&observation, self.interval(caller, child), now);
+            clock.observe(
+                &observation,
+                self.interval(Delegation { caller, child }),
+                now,
+            );
             if clock.pending {
-                reports.push(Report::SubagentInactivity {
-                    subagent: child,
-                    notice: self.notice(&observation, now),
-                });
+                reports.push(Report::SubagentInactivity(self.notice(&observation, now)));
                 clock.pending = false;
                 clock.last_notice = Some(now);
             }
@@ -443,13 +447,9 @@ impl SessionStoreState {
 
     pub(super) fn reroute_notices(&self, caller: SessionId) {
         if let Some(record) = self.sessions.get(&caller)
-            && self
-                .supervision
-                .clocks
-                .iter()
-                .any(|((recipient, child), clock)| {
-                    *recipient == caller && clock.pending && !record.notify_wait(*child)
-                })
+            && self.supervision.clocks.iter().any(|(key, clock)| {
+                key.caller == caller && clock.pending && !record.notify_wait(key.child)
+            })
             && let Some(tx) = &self.report_notices
         {
             let _ = tx.send(caller);
@@ -457,31 +457,44 @@ impl SessionStoreState {
     }
 
     pub(super) fn retry_notice(&mut self, caller: SessionId, child: SessionId) {
-        if let Some(clock) = self.supervision.clocks.get_mut(&(caller, child)) {
+        if let Some(clock) = self
+            .supervision
+            .clocks
+            .get_mut(&Delegation { caller, child })
+        {
             clock.pending = true;
         }
     }
 
-    pub(super) fn notice_input(&mut self, caller: SessionId, reports: &[Report]) {
+    pub(super) fn clear_notice_only_on_other_input(
+        &mut self,
+        caller: SessionId,
+        reports: &[Report],
+    ) {
         if reports
             .iter()
-            .any(|r| !matches!(r, Report::SubagentInactivity { .. }))
+            .any(|r| !matches!(r, Report::SubagentInactivity(_)))
         {
-            self.supervision.checks.remove(&caller);
+            self.supervision.notice_only_turns.remove(&caller);
         }
     }
 
-    pub(super) fn begin_check(&mut self, caller: SessionId, turn: TurnId, reports: &[Report]) {
+    pub(super) fn track_notice_only_continuation(
+        &mut self,
+        caller: SessionId,
+        turn: TurnId,
+        reports: &[Report],
+    ) {
         if reports
             .iter()
-            .all(|report| matches!(report, Report::SubagentInactivity { .. }))
+            .all(|report| matches!(report, Report::SubagentInactivity(_)))
         {
-            self.supervision.checks.insert(caller, turn);
+            self.supervision.notice_only_turns.insert(caller, turn);
         }
     }
 
-    pub(super) fn checking(&self, caller: SessionId, turn: TurnId) -> bool {
-        self.supervision.checks.get(&caller) == Some(&turn)
+    pub(super) fn is_notice_only_continuation(&self, caller: SessionId, turn: TurnId) -> bool {
+        self.supervision.notice_only_turns.get(&caller) == Some(&turn)
     }
 }
 
@@ -525,17 +538,14 @@ impl SessionStore {
             .supervision
             .clocks
             .iter()
-            .any(|((recipient, _), clock)| *recipient == caller && clock.pending)
+            .any(|(key, clock)| key.caller == caller && clock.pending)
     }
 
-    pub(crate) fn wait_notices(&self, caller: SessionId, targets: &[SessionId]) -> Vec<String> {
+    pub(crate) fn wait_notices(&self, caller: SessionId, targets: &[SessionId]) -> Vec<Report> {
         self.state
             .lock()
             .expect("Session store lock is not poisoned")
             .take_notices(caller, Some(targets))
-            .into_iter()
-            .map(|r| r.to_string())
-            .collect()
     }
 }
 
@@ -563,14 +573,13 @@ impl SessionStore {
             .state
             .lock()
             .expect("Session store lock is not poisoned");
-        if state.supervision.default.is_none()
-            || !state
-                .observations()
-                .any(|o| o.child == child && o.recipient == caller)
-        {
+        let Some(key) = state.active_delegation(caller, child) else {
+            return false;
+        };
+        if state.supervision.default.is_none() {
             return false;
         }
-        state.set_interval(caller, child, Some(seconds));
+        state.set_interval(key.caller, child, Some(seconds));
         true
     }
 
@@ -583,16 +592,24 @@ impl SessionStore {
             .state
             .lock()
             .expect("Session store lock is not poisoned");
+        let progress = state.progress(child).or_else(|| {
+            state
+                .remote_subagents
+                .progress(child)
+                .cloned()
+                .map(Box::new)
+        });
         SupervisionReading {
-            interval: state.interval(caller, child),
-            unreachable_since: state.remote_subagents.unreachable_since(child),
-            progress: state.progress(child).or_else(|| {
+            inactivity_timeout_seconds: state.interval(
                 state
-                    .remote_subagents
-                    .progress(child)
-                    .cloned()
-                    .map(Box::new)
-            }),
+                    .active_delegation(caller, child)
+                    .unwrap_or(Delegation { caller, child }),
+            ),
+            progress: SubagentProgress::at(
+                SessionTimestamp::now(),
+                progress,
+                state.remote_subagents.unreachable_since(child),
+            ),
         }
     }
 }

@@ -45,7 +45,7 @@ use super::{
 use crate::ansi::{NormalizedText, normalize_provider_text};
 use crate::protocol::{ProviderId, SessionId, TurnId};
 use crate::provider::{ProviderInput, ProviderPrompt, ProviderSession, ProviderSteerInput};
-use crate::sessions::DelegationContext;
+use crate::sessions::DelegationSupervision;
 use crate::sessions::{
     BrokeredReadError, BrokeredResumeError, BrokeredSpawnCap, DeliveredDelegation, QueuedResume,
     SessionStore,
@@ -102,7 +102,7 @@ pub(super) struct SentDelegation {
     mode: DeliveryMode,
     /// A local inactivity override or the peer's act ID, echoed when
     /// a queued delegation begins so the peer can apply its override.
-    context: Option<DelegationContext>,
+    context: Option<DelegationSupervision>,
     /// When it was sent, among every Delegation this Server is sent: what
     /// orders it against those queued in the store, first sent first begun.
     arrived: u64,
@@ -191,7 +191,7 @@ impl ProviderOrchestrator {
         message: &str,
         summary: Option<&str>,
         mode: DeliveryMode,
-        context: Option<DelegationContext>,
+        context: Option<DelegationSupervision>,
     ) -> Result<DeliveryOutcome, BrokeredSendRefusal> {
         self.sessions
             .reach_brokered_subagent(caller, subagent)
@@ -334,7 +334,7 @@ pub(super) fn open_resume(
         connector.sessions.configure_interval(
             delegation.caller,
             connector.session_id,
-            delegation.context.and_then(DelegationContext::interval),
+            delegation.context.and_then(DelegationSupervision::interval),
         );
     }
     let _ = response.send(answer);
@@ -448,8 +448,8 @@ pub(super) async fn steer_with_delegation(
     }) {
         tracing::warn!(%session_id, "a steering Delegation could not be recorded: {error:#}");
     }
-    if let Some(DelegationContext::Interval(seconds)) = delegation.context {
-        sessions.configure_interval(delegation.caller, session_id, Some(seconds));
+    if let Some(DelegationSupervision::Interval(seconds)) = delegation.context {
+        sessions.adjust_interval(delegation.caller, session_id, seconds);
     }
     let _ = response.send(Ok(DeliveryOutcome::Steered));
     SteerOutcome::Answered

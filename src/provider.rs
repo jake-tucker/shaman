@@ -66,6 +66,7 @@ pub(crate) use orchestration::{
 };
 pub(crate) use registry::same_runtime;
 pub use registry::{AcpRuntimeFactory, HostedProviders, ProviderRegistry, RuntimeLease};
+pub(crate) use report::SubagentProgress;
 pub(crate) use report::quoted;
 pub(crate) use report::quoted::{Quoted, within as quoted_within};
 pub use report::{
@@ -73,8 +74,8 @@ pub use report::{
     PullRequestContext, PullRequestDescription, PullRequestWatchReport, PullRequestWatchUpdate,
     Report, SettledMessage, SidekickIntervention, SidekickOriginLoss, SidekickOriginLost,
     SidekickReport, SidekickReportOccasion, SidekickReportSubject, SidekickTurnOutcome,
-    SubagentQuestionnaire, SubagentReport, SubagentReportOutcome, SubagentStretch,
-    SubagentWorkEnded, WorkEnding,
+    SubagentInactivityNotice, SubagentQuestionnaire, SubagentReport, SubagentReportOutcome,
+    SubagentStretch, SubagentWorkEnded, WorkEnding,
 };
 
 /// What one successful Provider catalog discovery found. Models are the

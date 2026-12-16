@@ -377,7 +377,7 @@ _Avoid_: Task notification, completion notification, callback, wake-up message
 
 **Subagent Inactivity Notice**:
 A recurring account to the delegating Agent of how long a brokered **Subagent**'s open **Turn** has been quiet or its progress unknown. The delegating Agent judges whether to intervene.
-_Avoid_: Heartbeat, stall, timeout
+_Avoid_: Heartbeat, stall, timeout (for the notice itself)
 
 **Skill**:
 A Provider-offered body of task-specific guidance that an Agent may use and a user may explicitly select for a Prompt. Shaman identifies an offered Skill to clients by an opaque identity and safe presentation metadata, leaving its native path or command inside the Provider. Distinct from a Tool, which performs work; a Skill guides how work is approached.

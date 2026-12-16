@@ -114,8 +114,8 @@ impl SessionStore {
                 return;
             };
             match report {
-                Report::SubagentInactivity { subagent, .. } => {
-                    state.retry_notice(session_id, subagent)
+                Report::SubagentInactivity(notice) => {
+                    state.retry_notice(session_id, notice.subagent)
                 }
                 Report::Move(note) => record.owe_move_note(note.from),
                 Report::IssueContext(context) => record.owe_issue_context(context),
@@ -148,7 +148,7 @@ impl SessionStore {
             .state
             .lock()
             .expect("Session store lock is not poisoned");
-        state.notice_input(session_id, reports);
+        state.clear_notice_only_on_other_input(session_id, reports);
         state.record_watch_outcomes(&self.storage, session_id, turn_id, reports);
         state.watch_report_taken(&self.storage, session_id);
         state.bring_back(&self.storage, session_id);
@@ -218,7 +218,7 @@ impl SessionStore {
         if continues && let Some(Report::Move(note)) = reports.first_mut() {
             note.continues = true;
         }
-        state.begin_check(session_id, turn_id, &reports);
+        state.track_notice_only_continuation(session_id, turn_id, &reports);
         Ok(ReportContinuation::Began(turn_id, reports))
     }
 }

@@ -365,7 +365,7 @@ impl SessionStoreState {
                     recipient,
                     session_id,
                     turn_id,
-                } if self.checking(session_id, turn_id)
+                } if self.is_notice_only_continuation(session_id, turn_id)
                     && self.sessions.get(&session_id).is_some_and(|record| {
                         record
                             .snapshot
@@ -446,7 +446,7 @@ impl SessionStoreState {
         };
         let running = self.still_running(child, &self.reporting_for(child, delegating));
         if turn.status == TurnStatus::Completed
-            && self.checking(child, turn_id)
+            && self.is_notice_only_continuation(child, turn_id)
             && is_continuation(snapshot, turn)
             && !running.subagents.is_empty()
         {

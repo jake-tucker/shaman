@@ -750,8 +750,8 @@ impl SessionOperations {
                     .queue_remote_delegation(caller, subagent, act, description, seconds);
             }
             _ => {
-                if seconds.is_some() {
-                    self.sessions.configure_interval(caller, subagent, seconds);
+                if let Some(seconds) = seconds {
+                    self.sessions.adjust_interval(caller, subagent, seconds);
                 }
                 self.sessions.remote_delegated(caller, subagent);
             }
