@@ -52,6 +52,7 @@ mod continuations;
 mod cost;
 mod cross_workspace;
 mod deletion;
+mod inactivity;
 mod interventions;
 mod late_output;
 mod limits;
@@ -1173,7 +1174,10 @@ async fn delegating_timed(
     config_dir: Option<&Path>,
     wait_second: Duration,
 ) -> Delegating {
-    let mut hosted = host_providers_timed(state_dir, channel, config_dir, wait_second).await;
+    start_delegating(host_providers_timed(state_dir, channel, config_dir, wait_second).await).await
+}
+
+async fn start_delegating(mut hosted: HostedProviders) -> Delegating {
     let descriptor = hosted.server.descriptor().clone();
     let workspace = hosted.workspace.path().to_owned();
     let (caller, handoff, caller_provider) = start_session(

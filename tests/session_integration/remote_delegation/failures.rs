@@ -802,3 +802,58 @@ async fn a_spawn_whose_first_answer_is_lost_is_asked_again_and_spawns_once() {
     );
     paired.shutdown().await;
 }
+
+#[tokio::test]
+async fn inactivity_is_still_reported_across_repeated_reconnects() {
+    use std::time::Duration;
+    let mut paired = PairedServers::start(
+        "remote-inactivity-reconnect",
+        timings().with_subagent_inactivity_second(Duration::from_millis(3)),
+    )
+    .await;
+    let mut parent = delegating(&mut paired.peer).await;
+    let (id, provider) = working_remote(&mut paired, &mut parent).await;
+    write_agent_message(&provider, "Starting tests").await;
+    let reading = parent.client.read_subagent(id).await;
+    assert_eq!(reading["progress"]["output"], "Starting tests");
+    let caller = parent.caller;
+    // Keep taking the link down and back up faster than a full interval.
+    // A timer that restarts on reconnect never reaches the provider here.
+    let reports = tokio::select! {
+        reports = steered_reports(&mut parent.caller_provider) => reports,
+        () = async {
+            loop {
+                paired.serving.route_mut().set_online(false).await;
+                tree_until(&paired.peer, caller, "contact is lost", |tree| tree.subagents.iter().any(|entry| entry.unanswered)).await;
+                paired.serving.route_mut().set_online(true).await;
+                tree_until(&paired.peer, caller, "the stream resumes", |tree| tree.subagents.iter().any(|entry| !entry.unanswered)).await;
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+        } => unreachable!(),
+    };
+    assert!(
+        matches!(reports.as_slice(), [Report::SubagentInactivity {subagent, ..}] if *subagent == id),
+        "{reports:?}"
+    );
+    paired.serving.route_mut().set_online(false).await;
+    tree_until(&paired.peer, caller, "contact is lost again", |tree| {
+        tree.subagents.iter().any(|entry| entry.unanswered)
+    })
+    .await;
+    let notice = steered_reports(&mut parent.caller_provider).await;
+    let words = notice[0].to_string();
+    assert!(
+        words.contains("Remote unreachable for") && words.contains("Progress is unknown"),
+        "{words}"
+    );
+    assert!(!words.contains("Starting tests"));
+    let reading = parent.client.read_subagent(id).await;
+    assert_eq!(reading["progress"]["unknown"], true);
+    assert!(reading["progress"]["unreachable_ms"].is_u64());
+
+    complete(&provider).await;
+    paired.serving.route_mut().set_online(true).await;
+    let settled = steered_reports(&mut parent.caller_provider).await;
+    assert_eq!(as_subagent(&settled[0]).subagent, id);
+    paired.shutdown().await;
+}
