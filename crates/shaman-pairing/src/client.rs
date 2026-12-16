@@ -596,6 +596,20 @@ pub async fn dial_enrollment(
     }
 }
 
+/// Coalesced state for bounded suspended-listener LAN recovery probes.
+///
+/// While one probe pass is running (`in_flight == true`), a fresh LAN match
+/// arriving mid-probe sets `pending_followup = true` and returns immediately.
+/// If the active pass finishes without proving a connection, the probe runs
+/// ONE bounded follow-up pass with the latest fresh LAN candidates so
+/// separately-delivered IPv4/IPv6 or multi-interface announcements are never
+/// lost.
+#[derive(Default)]
+pub struct SuspendedLanProbeState {
+    pub in_flight: bool,
+    pub pending_followup: bool,
+}
+
 /// The pinned-key client a Serving Server is asked through. Over each way it
 /// is asked by, it keeps one connection — dialled to a direct way, or joined
 /// at a Relay way's Relay — runs the pinned-key PQ mTLS 1.3 over it, and has
@@ -617,9 +631,9 @@ pub struct PairingHttpClient {
     /// `remotes.json`), cleared on wake, network/interface/policy change,
     /// listener closure, or membership change.
     pub standing_direct_lan: StdMutex<Option<(DiscoveryCandidateKey, Carrier)>>,
-    /// Coalesced in-flight guard preventing duplicate concurrent bounded LAN
+    /// Coalesced in-flight guard and single follow-up latch for bounded LAN
     /// recovery probes while a Remote's listener is suspended (`Closed`).
-    pub suspended_lan_probe_active: Arc<tokio::sync::Mutex<()>>,
+    pub suspended_lan_probe: Arc<StdMutex<SuspendedLanProbeState>>,
     /// Single per-remote direct-attempt concurrency budget shared across
     /// active-relay upgrades and suspended-listener LAN probes (default 4).
     pub direct_attempt_permits: StdMutex<(usize, Arc<tokio::sync::Semaphore>)>,
@@ -1249,39 +1263,6 @@ impl PairingHttpClient {
         })
     }
 
-    /// Whether any staged direct way (literal IP, hostname, or WSL) currently
-    /// has a live standing HTTP/2 connection.
-    pub fn has_standing_direct_staged(&self, direct: &[StagedWay]) -> bool {
-        let standing_host = {
-            let mut slot = self
-                .standing_direct_hostname
-                .lock()
-                .expect("standing hostname direct lock is not poisoned");
-            match slot.as_ref() {
-                Some((key, _, carrier)) if !carrier.sender.is_closed() => Some(key.clone()),
-                Some(_) => {
-                    *slot = None;
-                    None
-                }
-                None => None,
-            }
-        };
-        direct.iter().any(|way| match way {
-            StagedWay::Wsl { port } => {
-                let w = Way::Wsl { port: *port };
-                self.dialer.dials(&w) && self.over(&w).standing().is_some()
-            }
-            StagedWay::Direct(StagedDirectWay::Ip(ip)) => {
-                let w = Way::Direct(ip.tcp_socket_addr());
-                self.dialer.dials(&w) && self.over(&w).standing().is_some()
-            }
-            StagedWay::Direct(StagedDirectWay::Hostname(host)) => {
-                standing_host.as_ref() == Some(&host.key())
-            }
-            StagedWay::Relay(_) => false,
-        })
-    }
-
     /// Whether any direct candidate in `input` (WSL, recent/unproven saved
     /// direct ways, or ephemeral LAN) currently has a live standing HTTP/2
     /// connection.
@@ -1331,50 +1312,27 @@ impl PairingHttpClient {
     }
 
     /// Coalesces ONE bounded active direct retry when a `PairingUpdate` changes
-    /// direct ways (IPs, hostnames, or WSL) during active Relay use
-    /// (Spec #1168, ADR-0119, #507).
+    /// direct ways (IPs, hostnames, or WSL) or a fresh LAN candidate arrives
+    /// during active Relay use (Spec #1168, ADR-0119, ADR-0120, #507, #1174).
     ///
     /// Guarantees:
     /// - Never probes idle remotes: returns `false` unless a Relay connection
     ///   is currently standing and no direct connection is standing.
-    /// - Uses [`dial_staged_ways`] with [`DirectDialLimits`] (4 concurrent
-    ///   direct attempts, 250 ms stagger, per-attempt timeout, 2 s DNS lookup,
-    ///   16 interleaved addresses per hostname) under ONE shared total
-    ///   `handshake_timeout` budget covering connect + TLS + HTTP/2 + full
-    ///   authenticated `GET /health` including response body read.
+    /// - Uses [`dial_staged_input_with_permits`] with [`DirectDialLimits`]
+    ///   (sharing this client's per-remote 4-attempt direct concurrency budget,
+    ///   250 ms stagger, per-attempt timeout, 2 s DNS lookup, 16 interleaved
+    ///   addresses per hostname) under ONE shared total `handshake_timeout`
+    ///   budget covering connect + TLS + HTTP/2 + full authenticated
+    ///   `GET /health` including response body read.
     /// - Immediately cancels and supersedes any in-flight pass when a newer
     ///   offer arrives (coalescing rapid updates into the single worker loop),
     ///   and cancels cleanly when [`Self::cancel_direct_retry`] is called (e.g.
     ///   on listener `Closed`).
     /// - Holds only a `Weak` reference to `self`, stopping immediately if
     ///   interest in the Remote ends.
-    pub fn retry_direct_on_changed_offer(
-        self: &Arc<Self>,
-        direct: &[StagedWay],
-        relayed: &[Way],
-        protocol: PairingProtocol,
-        resolver: Arc<dyn HostResolver>,
-        limits: DirectDialLimits,
-        on_success: Option<DirectRetrySuccessHook>,
-    ) -> bool {
-        self.retry_direct_on_changed_offer_with_lan(ChangedOfferRetryRequest {
-            dial_input: StagedDialInput::from_staged_ways_and_lan(direct, Vec::new()),
-            relayed: relayed.to_vec(),
-            protocol,
-            resolver,
-            limits,
-            on_success,
-        })
-    }
-
-    /// Like [`Self::retry_direct_on_changed_offer`], taking a prioritized
-    /// [`ChangedOfferRetryRequest`] (recent successes, fresh interface-confined
-    /// LAN candidates, unproven saved direct ways, and WSL) sharing this
-    /// client's per-remote 4-attempt direct concurrency budget.
-    ///
-    /// A winning LAN candidate is installed strictly as an ephemeral
-    /// `standing_direct_lan` carrier (never passed to `on_success` and never
-    /// persisted to `remotes.json`).
+    /// - A winning LAN candidate is installed strictly as an ephemeral
+    ///   `standing_direct_lan` carrier (never passed to `on_success` and never
+    ///   persisted to `remotes.json`).
     pub fn retry_direct_on_changed_offer_with_lan(
         self: &Arc<Self>,
         mut request: ChangedOfferRetryRequest,
@@ -1463,9 +1421,10 @@ impl PairingHttpClient {
                 let deadline = tokio::time::Instant::now() + handshake_timeout;
                 let (pass_wanted_tx, pass_wanted_rx) = watch::channel(());
 
-                // Run the entire pass (dial_staged_ways + authenticated
-                // GET /health + body read) under ONE shared total deadline and
-                // cancel immediately on client drop, supersession, or Closed.
+                // Run the entire pass (dial_staged_input_with_permits +
+                // authenticated GET /health + body read) under ONE shared total
+                // deadline and cancel immediately on client drop, supersession,
+                // or Closed.
                 let attempt = async {
                     let client = weak_client.upgrade()?;
                     if client.has_standing_direct_for_input(&current_req.dial_input)
@@ -2021,8 +1980,8 @@ impl SharedConnection {
     }
 
     /// Installs an already-verified [`Carrier`] (for example from
-    /// [`crate::dial_staged_ways`] + authenticated `GET /health`) as the
-    /// standing connection for this way so subsequent requests reuse it
+    /// [`crate::dial_staged_input_with_permits`] + authenticated `GET /health`)
+    /// as the standing connection for this way so subsequent requests reuse it
     /// immediately.
     pub fn install_standing(&self, carrier: Carrier) {
         let number = self.made.fetch_add(1, Ordering::Relaxed) + 1;
@@ -2845,7 +2804,7 @@ impl PairingHttpClient {
             over_ways: StdMutex::default(),
             standing_direct_hostname: StdMutex::default(),
             standing_direct_lan: StdMutex::default(),
-            suspended_lan_probe_active: Arc::new(tokio::sync::Mutex::new(())),
+            suspended_lan_probe: Arc::default(),
             direct_attempt_permits: StdMutex::new((
                 MAX_CONCURRENT_DIRECT_ATTEMPTS,
                 Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DIRECT_ATTEMPTS)),

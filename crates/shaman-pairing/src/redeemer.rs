@@ -1108,6 +1108,17 @@ impl Redeemer {
             false
         };
 
+        // Once an authenticated `PairingUpdate` confirms the listener is no
+        // longer suspended (`Open` or `OpenUnavailable`), drop any strong
+        // recovery reference retained solely for unsupervised suspended-LAN
+        // recovery.
+        if !direct_suspended {
+            self.recovered_lan_clients
+                .lock()
+                .expect("recovered LAN clients lock is not poisoned")
+                .remove(&key);
+        }
+
         PairingUpdateApplyOutcome::Applied {
             ways_changed,
             direct_changed,
@@ -1676,125 +1687,215 @@ impl Redeemer {
         };
 
         // Coalesce concurrent suspended-listener probes for this Remote:
-        // only ONE bounded probe runs at a time per client.
-        let Ok(_probe_guard) = client.suspended_lan_probe_active.try_lock() else {
-            return LanSuspendedProbeOutcome::AlreadyInFlight;
+        // only ONE bounded probe runs at a time per client. If a fresh LAN
+        // match arrives mid-probe (for example IPv4/IPv6 or a second interface
+        // delivered separately), latch ONE coalesced follow-up pass so the
+        // newer candidate is not lost if the current pass fails.
+        struct SuspendedLanProbeGuard {
+            state: Arc<StdMutex<crate::client::SuspendedLanProbeState>>,
+        }
+        impl Drop for SuspendedLanProbeGuard {
+            fn drop(&mut self) {
+                let mut state = self
+                    .state
+                    .lock()
+                    .expect("suspended LAN probe state lock is not poisoned");
+                state.in_flight = false;
+                state.pending_followup = false;
+            }
+        }
+        {
+            let mut state = client
+                .suspended_lan_probe
+                .lock()
+                .expect("suspended LAN probe state lock is not poisoned");
+            if state.in_flight {
+                state.pending_followup = true;
+                return LanSuspendedProbeOutcome::AlreadyInFlight;
+            }
+            state.in_flight = true;
+            state.pending_followup = false;
+        }
+        let _probe_guard = SuspendedLanProbeGuard {
+            state: Arc::clone(&client.suspended_lan_probe),
         };
 
-        let probe_network_gen = self.network_generation();
-        let probe_browse_gen = self.lan_discovery_cache.browse_generation();
-        let observation = client.next_observation();
-        let deadline = tokio::time::Instant::now() + client.dialer.handshake_timeout;
-        let (wanted_tx, wanted_rx) = watch::channel(());
         let mut client_interest = client.interest.subscribe();
+        let mut followup_used = false;
+        let mut current_remote = remote;
+        let mut current_candidates = lan_candidates;
 
-        let permits =
-            client.direct_attempt_permits(self.direct_dial_limits.max_concurrent_direct_attempts);
-        let probing = async {
-            let winner = crate::dial_staged_input_with_permits(
-                crate::StagedDialInput::lan_only(lan_candidates),
-                client.tls.clone(),
-                client.dialer.clone(),
-                Arc::clone(&self.host_resolver),
-                self.direct_dial_limits,
-                crate::Wanted(wanted_rx),
-                Some(permits),
-            )
-            .await;
-            let winner = match winner {
-                Ok(winner) => winner,
-                Err(failed) => {
-                    return LanSuspendedProbeOutcome::Unreached(failed.failures);
-                }
-            };
-            let Some(lan_key) = winner.lan_candidate else {
-                winner.carrier.give_up();
-                return LanSuspendedProbeOutcome::Unreached(AttemptFailures::default());
-            };
+        loop {
+            let probe_network_gen = self.network_generation();
+            let probe_browse_gen = self.lan_discovery_cache.browse_generation();
+            let observation = client.next_observation();
+            let deadline = tokio::time::Instant::now() + client.dialer.handshake_timeout;
+            let (wanted_tx, wanted_rx) = watch::channel(());
 
-            let mut health_req = Request::get("/health")
-                .body(RequestBody::default())
-                .expect("health request is well formed");
-            health_req.headers_mut().extend(self.protocol.stated());
-            match winner.carrier.clone().send(health_req).await {
-                Ok(response) if response.status() == StatusCode::UNAUTHORIZED => {
-                    // Authenticated revocation from the pinned server!
-                    let revoked = self.record_authenticated_revocation(
-                        &remote,
-                        &winner.carrier.server,
-                        None,
-                        observation,
-                    );
-                    winner.carrier.give_up();
-                    if revoked {
-                        self.hooked(|hooks| hooks.refused(self, remote.server_pin));
+            let permits = client
+                .direct_attempt_permits(self.direct_dial_limits.max_concurrent_direct_attempts);
+            let pass_remote = current_remote.clone();
+            let pass_candidates = current_candidates;
+            let probing = async {
+                let winner = crate::dial_staged_input_with_permits(
+                    crate::StagedDialInput::lan_only(pass_candidates),
+                    client.tls.clone(),
+                    client.dialer.clone(),
+                    Arc::clone(&self.host_resolver),
+                    self.direct_dial_limits,
+                    crate::Wanted(wanted_rx),
+                    Some(permits),
+                )
+                .await;
+                let winner = match winner {
+                    Ok(winner) => winner,
+                    Err(failed) => {
+                        return LanSuspendedProbeOutcome::Unreached(failed.failures);
                     }
-                    LanSuspendedProbeOutcome::Revoked
-                }
-                Ok(response)
-                    if response.status().is_success()
-                        && self.protocol.speaks_with_stated(response.headers()) =>
-                {
-                    match small_answer::<PairingHealth>(response).await {
-                        Some(health) if self.protocol.speaks_with(health.protocol_version) => {
-                            // Fence against wake / network / policy change or
-                            // pairing removal while the probe was in flight.
-                            let still_valid = self.network_generation() == probe_network_gen
-                                && self.lan_discovery_cache.browse_generation() == probe_browse_gen
-                                && !self.is_withdrawing(&remote)
-                                && self
-                                    .remotes
-                                    .read()
-                                    .expect("Remote record lock is not poisoned")
-                                    .iter()
-                                    .any(|stored| {
-                                        !stored.uncommitted
-                                            && same_pairing(stored, &remote)
-                                            && stored.remote.status != RemoteStatus::Revoked
-                                    });
-                            if !still_valid {
+                };
+                let Some(lan_key) = winner.lan_candidate else {
+                    winner.carrier.give_up();
+                    return LanSuspendedProbeOutcome::Unreached(AttemptFailures::default());
+                };
+
+                let mut health_req = Request::get("/health")
+                    .body(RequestBody::default())
+                    .expect("health request is well formed");
+                health_req.headers_mut().extend(self.protocol.stated());
+                match winner.carrier.clone().send(health_req).await {
+                    Ok(response) if response.status() == StatusCode::UNAUTHORIZED => {
+                        // Authenticated revocation from the pinned server!
+                        let revoked = self.record_authenticated_revocation(
+                            &pass_remote,
+                            &winner.carrier.server,
+                            None,
+                            observation,
+                        );
+                        winner.carrier.give_up();
+                        if revoked {
+                            self.hooked(|hooks| hooks.refused(self, pass_remote.server_pin));
+                        }
+                        LanSuspendedProbeOutcome::Revoked
+                    }
+                    Ok(response)
+                        if response.status().is_success()
+                            && self.protocol.speaks_with_stated(response.headers()) =>
+                    {
+                        match small_answer::<PairingHealth>(response).await {
+                            Some(health) if self.protocol.speaks_with(health.protocol_version) => {
+                                // Fence against wake / network / policy change or
+                                // pairing removal while the probe was in flight.
+                                let still_valid = self.network_generation() == probe_network_gen
+                                    && self.lan_discovery_cache.browse_generation()
+                                        == probe_browse_gen
+                                    && !self.is_withdrawing(&pass_remote)
+                                    && self
+                                        .remotes
+                                        .read()
+                                        .expect("Remote record lock is not poisoned")
+                                        .iter()
+                                        .any(|stored| {
+                                            !stored.uncommitted
+                                                && same_pairing(stored, &pass_remote)
+                                                && stored.remote.status != RemoteStatus::Revoked
+                                        });
+                                if !still_valid {
+                                    winner.carrier.give_up();
+                                    return LanSuspendedProbeOutcome::Superseded;
+                                }
+                                // Install ephemerally in memory ONLY; saved direct
+                                // ways remain suspended until an authenticated
+                                // `PairingUpdate` confirms reopening!
+                                client.install_standing_lan(lan_key, winner.carrier.clone());
+                                self.recovered_lan_clients
+                                    .lock()
+                                    .expect("recovered LAN clients lock is not poisoned")
+                                    .insert(PairingKey::of(&pass_remote), Arc::clone(&client));
+                                LanSuspendedProbeOutcome::Proved {
+                                    candidate: lan_key,
+                                    health: Box::new(health),
+                                    carrier: Box::new(winner.carrier),
+                                }
+                            }
+                            _ => {
                                 winner.carrier.give_up();
-                                return LanSuspendedProbeOutcome::Superseded;
+                                LanSuspendedProbeOutcome::IncompatibleOrRejected
                             }
-                            // Install ephemerally in memory ONLY; saved direct
-                            // ways remain suspended until an authenticated
-                            // `PairingUpdate` confirms reopening!
-                            client.install_standing_lan(lan_key, winner.carrier.clone());
-                            self.recovered_lan_clients
-                                .lock()
-                                .expect("recovered LAN clients lock is not poisoned")
-                                .insert(PairingKey::of(&remote), Arc::clone(&client));
-                            LanSuspendedProbeOutcome::Proved {
-                                candidate: lan_key,
-                                health: Box::new(health),
-                                carrier: Box::new(winner.carrier),
-                            }
-                        }
-                        _ => {
-                            winner.carrier.give_up();
-                            LanSuspendedProbeOutcome::IncompatibleOrRejected
                         }
                     }
+                    Ok(_) | Err(_) => {
+                        winner.carrier.give_up();
+                        LanSuspendedProbeOutcome::IncompatibleOrRejected
+                    }
                 }
-                Ok(_) | Err(_) => {
-                    winner.carrier.give_up();
-                    LanSuspendedProbeOutcome::IncompatibleOrRejected
-                }
-            }
-        };
+            };
 
-        let outcome = tokio::select! {
-            biased;
-            () = async { while client_interest.changed().await.is_ok() {} } => {
-                drop(wanted_tx);
-                LanSuspendedProbeOutcome::Superseded
+            let outcome = tokio::select! {
+                biased;
+                () = async { while client_interest.changed().await.is_ok() {} } => {
+                    drop(wanted_tx);
+                    LanSuspendedProbeOutcome::Superseded
+                }
+                timed = tokio::time::timeout_at(deadline, probing) => {
+                    drop(wanted_tx);
+                    timed.unwrap_or_else(|_| LanSuspendedProbeOutcome::Unreached(AttemptFailures::default()))
+                }
+            };
+
+            if matches!(
+                outcome,
+                LanSuspendedProbeOutcome::Proved { .. }
+                    | LanSuspendedProbeOutcome::Revoked
+                    | LanSuspendedProbeOutcome::Superseded
+            ) {
+                return outcome;
             }
-            timed = tokio::time::timeout_at(deadline, probing) => {
-                drop(wanted_tx);
-                timed.unwrap_or_else(|_| LanSuspendedProbeOutcome::Unreached(AttemptFailures::default()))
+
+            let run_followup = if !followup_used {
+                let mut state = client
+                    .suspended_lan_probe
+                    .lock()
+                    .expect("suspended LAN probe state lock is not poisoned");
+                if state.pending_followup {
+                    state.pending_followup = false;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !run_followup {
+                return outcome;
             }
-        };
-        outcome
+            followup_used = true;
+
+            // Re-read current Remote state and latest fresh LAN candidates
+            // before starting the single bounded follow-up pass.
+            let Some(refreshed_remote) = self
+                .remotes
+                .read()
+                .expect("Remote record lock is not poisoned")
+                .iter()
+                .find(|stored| {
+                    !stored.uncommitted
+                        && same_pairing(stored, &current_remote)
+                        && stored.remote.status != RemoteStatus::Revoked
+                })
+                .cloned()
+            else {
+                return outcome;
+            };
+            if self.is_withdrawing(&refreshed_remote) || !refreshed_remote.direct_ways_suspended() {
+                return outcome;
+            }
+            let refreshed_candidates = self.fresh_lan_candidates_for(&refreshed_remote);
+            if refreshed_candidates.is_empty() {
+                return outcome;
+            }
+            current_remote = refreshed_remote;
+            current_candidates = refreshed_candidates;
+        }
     }
 
     /// Attaches the offer to pair back, in place of whatever was attached.
@@ -9611,31 +9712,28 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let serving = IdentityMaterial::fresh();
 
-        // Bind 8 stalling TCP listeners that track simultaneous active connections.
-        let in_flight = Arc::new(AtomicUsize::new(0));
-        let max_observed = Arc::new(AtomicUsize::new(0));
+        // Bind 8 stalling TCP listeners that accept connections and hold them
+        // open without replying. With a 5 s per-attempt timeout, no attempt
+        // times out before we sample steady-state saturation, eliminating any
+        // server-side TCP EOF propagation race.
+        let total_accepted = Arc::new(AtomicUsize::new(0));
         let mut addrs = Vec::new();
         let mut tasks = Vec::new();
         for _ in 0..8 {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             addrs.push(listener.local_addr().unwrap());
-            let in_flight = Arc::clone(&in_flight);
-            let max_observed = Arc::clone(&max_observed);
+            let total_accepted = Arc::clone(&total_accepted);
             tasks.push(tokio::spawn(async move {
                 while let Ok((mut stream, _)) = listener.accept().await {
-                    let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-                    max_observed.fetch_max(cur, Ordering::SeqCst);
-                    let in_flight_drop = Arc::clone(&in_flight);
+                    total_accepted.fetch_add(1, Ordering::SeqCst);
                     tokio::spawn(async move {
                         let mut buf = [0u8; 64];
-                        // Wait until peer closes (attempt timeout / cancellation).
                         while let Ok(n) = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await
                         {
                             if n == 0 {
                                 break;
                             }
                         }
-                        in_flight_drop.fetch_sub(1, Ordering::SeqCst);
                     });
                 }
             }));
@@ -9645,16 +9743,23 @@ mod tests {
         let stored = redeemer.stored_remote("workstation").ok().unwrap();
         let client = redeemer.pairing_client(&stored).await.ok().unwrap();
         let shared_permits = client.direct_attempt_permits(crate::MAX_CONCURRENT_DIRECT_ATTEMPTS);
+        assert!(
+            Arc::ptr_eq(
+                &shared_permits,
+                &client.direct_attempt_permits(crate::MAX_CONCURRENT_DIRECT_ATTEMPTS)
+            ),
+            "per-remote callers must share the exact same semaphore instance"
+        );
 
         let limits = DirectDialLimits {
             lookup_timeout: tokio::time::Duration::from_millis(100),
             max_addresses_per_name: 16,
             max_concurrent_direct_attempts: crate::MAX_CONCURRENT_DIRECT_ATTEMPTS,
-            address_attempt_stagger: tokio::time::Duration::from_millis(5),
-            direct_attempt_timeout: tokio::time::Duration::from_millis(180),
+            address_attempt_stagger: tokio::time::Duration::from_millis(2),
+            direct_attempt_timeout: tokio::time::Duration::from_secs(5),
         };
         let mut dialer = client.dialer.clone();
-        dialer.handshake_timeout = tokio::time::Duration::from_millis(250);
+        dialer.handshake_timeout = tokio::time::Duration::from_secs(5);
 
         let make_input = |slice: &[SocketAddr]| crate::StagedDialInput {
             wsl_ports: vec![],
@@ -9677,39 +9782,311 @@ mod tests {
             relays: vec![],
         };
 
-        let (_tx1, rx1) = watch::channel(());
-        let (_tx2, rx2) = watch::channel(());
-        let (r1, r2) = tokio::join!(
-            crate::dial_staged_input_with_permits(
-                make_input(&addrs[..4]),
-                client.tls.clone(),
-                dialer.clone(),
-                Arc::new(OsHostResolver::default()),
-                limits,
-                crate::Wanted(rx1),
-                Some(Arc::clone(&shared_permits)),
-            ),
-            crate::dial_staged_input_with_permits(
-                make_input(&addrs[4..]),
-                client.tls.clone(),
-                dialer,
-                Arc::new(OsHostResolver::default()),
-                limits,
-                crate::Wanted(rx2),
-                Some(Arc::clone(&shared_permits)),
-            ),
+        let (tx1, rx1) = watch::channel(());
+        let (tx2, rx2) = watch::channel(());
+        let dial1 = tokio::spawn(crate::dial_staged_input_with_permits(
+            make_input(&addrs[..4]),
+            client.tls.clone(),
+            dialer.clone(),
+            Arc::new(OsHostResolver::default()),
+            limits,
+            crate::Wanted(rx1),
+            Some(Arc::clone(&shared_permits)),
+        ));
+        let dial2 = tokio::spawn(crate::dial_staged_input_with_permits(
+            make_input(&addrs[4..]),
+            client.tls.clone(),
+            dialer,
+            Arc::new(OsHostResolver::default()),
+            limits,
+            crate::Wanted(rx2),
+            Some(Arc::clone(&shared_permits)),
+        ));
+
+        // Wait until all 4 client-side permits are actively held and all 4
+        // permitted sockets have connected.
+        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(2);
+        while shared_permits.available_permits() > 0
+            || total_accepted.load(Ordering::SeqCst) < crate::MAX_CONCURRENT_DIRECT_ATTEMPTS
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "expected 4 concurrent direct attempts to saturate shared budget"
+            );
+            tokio::time::sleep(tokio::time::Duration::from_millis(2)).await;
+        }
+
+        // Wait well past the 2 ms stagger for the remaining 4 queued targets
+        // (still far below the 5 s timeout so no permit is freed yet).
+        tokio::time::sleep(tokio::time::Duration::from_millis(40)).await;
+        let client_in_use =
+            crate::MAX_CONCURRENT_DIRECT_ATTEMPTS - shared_permits.available_permits();
+        assert_eq!(
+            client_in_use,
+            crate::MAX_CONCURRENT_DIRECT_ATTEMPTS,
+            "all 4 client-side direct permits must be in use"
         );
-        assert!(r1.is_err() && r2.is_err());
-        let peak = max_observed.load(Ordering::SeqCst);
-        assert!(peak >= 1, "expected direct attempts to run");
-        assert!(
-            peak <= crate::MAX_CONCURRENT_DIRECT_ATTEMPTS,
-            "shared per-remote budget must cap concurrent attempts at 4 across simultaneous dials, observed {peak}"
+        assert_eq!(
+            total_accepted.load(Ordering::SeqCst),
+            crate::MAX_CONCURRENT_DIRECT_ATTEMPTS,
+            "shared per-remote budget must block the other 4 queued dials at 4 total connections"
+        );
+
+        // Cancel both simultaneous dials and assert all 4 permits are released.
+        drop(tx1);
+        drop(tx2);
+        let (r1, r2) = tokio::join!(dial1, dial2);
+        assert!(r1.unwrap().is_err() && r2.unwrap().is_err());
+        assert_eq!(
+            shared_permits.available_permits(),
+            crate::MAX_CONCURRENT_DIRECT_ATTEMPTS,
+            "cancelling both dials must release every direct attempt permit"
         );
 
         for task in tasks {
             task.abort();
         }
+        redeemer.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn suspended_lan_probe_coalesces_followup_pass_when_working_candidate_arrives_mid_probe()
+    {
+        use crate::discovery::{DiscoveryInstance, DiscoveryNonce, DiscoverySecret};
+
+        let data = tempfile::tempdir().unwrap();
+        let serving = IdentityMaterial::fresh();
+        let lo = loopback_discovery_interface();
+
+        // Candidate 1 stalls until the pass timeout expires.
+        let stall_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stalled_addr = stall_listener.local_addr().unwrap();
+        let stall_accepted = Arc::new(AtomicUsize::new(0));
+        let stall_accepted_task = Arc::clone(&stall_accepted);
+        let stall_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = stall_listener.accept().await {
+                stall_accepted_task.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    while let Ok(n) = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        // Candidate 2 is the real pinned server answering /health.
+        let working_way = answering_at(&serving, |request| async move {
+            let base = http::Response::builder().header(
+                PAIRING_PROTOCOL_HEADER,
+                PairingProtocol::CURRENT.header_value(),
+            );
+            if request.uri().path() == "/health" {
+                return base
+                    .status(StatusCode::OK)
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .body(Full::new(health_ok_json()))
+                    .unwrap();
+            }
+            base.status(StatusCode::NOT_FOUND)
+                .body(Full::new(Bytes::new()))
+                .unwrap()
+        })
+        .await;
+        let Way::Direct(working_addr) = working_way else {
+            panic!("expected direct LAN server");
+        };
+
+        let timings = RedeemerTimings {
+            handshake_timeout: tokio::time::Duration::from_millis(160),
+            direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
+            ..RedeemerTimings::default()
+        };
+        let dial_limits = DirectDialLimits {
+            address_attempt_stagger: tokio::time::Duration::from_millis(5),
+            direct_attempt_timeout: tokio::time::Duration::from_millis(120),
+            ..DirectDialLimits::default()
+        };
+
+        let redeemer = holding(
+            Redeemer::new(
+                data.path(),
+                PairingProtocol::CURRENT,
+                Arc::new(GivenIdentity(IdentityMaterial::fresh())),
+                timings,
+            )
+            .unwrap()
+            .with_direct_proxies(crate::DirectProxies::given("", "*"))
+            .with_direct_dial_limits(dial_limits),
+            &serving,
+            Way::Direct(stalled_addr),
+        );
+
+        let mut stored = redeemer.stored_remote("workstation").ok().unwrap();
+        let client = redeemer.pairing_client(&stored).await.ok().unwrap();
+        let mut fence = redeemer.begin_update_stream(&stored, &client).unwrap();
+        let secret = DiscoverySecret::from_bytes([0x6E; 32]);
+        let closed_update = StagedPairingUpdate {
+            direct: crate::DirectListenerOffer::Closed,
+            relays: vec![],
+            offer: None,
+            grant: PeerGrant::new(
+                [PeerCapability::SessionsRead],
+                crate::protocol::PostureCeiling::Ask,
+            )
+            .into(),
+            discovery_secret: Some(secret.clone()),
+            transport_support: TransportSupport::empty(),
+        };
+        assert!(matches!(
+            redeemer.apply_staged_pairing_update(
+                &mut stored,
+                &mut fence,
+                &closed_update,
+                PairingProtocol::CURRENT.version
+            ),
+            PairingUpdateApplyOutcome::Applied { .. }
+        ));
+
+        // 1. Ingest ONLY candidate 1 (stalling) and start the suspended probe.
+        let browse_gen = redeemer.lan_discovery_cache().browse_generation();
+        let inst1 = DiscoveryInstance::for_announcement(
+            &secret,
+            &serving.fingerprint(),
+            DiscoveryNonce::from_bytes([0xA1; 16]),
+        )
+        .encode();
+        assert_eq!(
+            redeemer
+                .ingest_lan_discovery(&ObservedLanService {
+                    instance_name: inst1,
+                    tcp_port: stalled_addr.port(),
+                    udp_port: None,
+                    addresses: vec![stalled_addr.ip()],
+                    interface: lo.clone(),
+                    ttl: tokio::time::Duration::from_secs(30),
+                    browse_generation: browse_gen,
+                })
+                .admitted,
+            1
+        );
+
+        let probe_redeemer = redeemer.clone();
+        let probe_task = tokio::spawn(async move {
+            probe_redeemer
+                .probe_suspended_remote_via_lan("workstation")
+                .await
+        });
+
+        // Wait until Pass 1 has genuinely connected to stalled_addr.
+        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(2);
+        while stall_accepted.load(Ordering::SeqCst) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "Pass 1 must dial candidate 1"
+            );
+            tokio::time::sleep(tokio::time::Duration::from_millis(2)).await;
+        }
+
+        // 2. While Pass 1 is in flight, ingest working candidate 2 and trigger
+        //    a probe: must coalesce (AlreadyInFlight) instead of dropping the
+        //    second candidate!
+        let inst2 = DiscoveryInstance::for_announcement(
+            &secret,
+            &serving.fingerprint(),
+            DiscoveryNonce::from_bytes([0xA2; 16]),
+        )
+        .encode();
+        assert_eq!(
+            redeemer
+                .ingest_lan_discovery(&ObservedLanService {
+                    instance_name: inst2,
+                    tcp_port: working_addr.port(),
+                    udp_port: None,
+                    addresses: vec![working_addr.ip()],
+                    interface: lo,
+                    ttl: tokio::time::Duration::from_secs(30),
+                    browse_generation: browse_gen,
+                })
+                .admitted,
+            1
+        );
+        assert!(matches!(
+            redeemer.probe_suspended_remote_via_lan("workstation").await,
+            LanSuspendedProbeOutcome::AlreadyInFlight
+        ));
+
+        // 3. When Pass 1 times out, the coalesced follow-up pass must dial
+        //    candidate 2, verify pinned PQ mTLS 1.3 + /health, and return Proved!
+        let outcome = probe_task.await.unwrap();
+        let LanSuspendedProbeOutcome::Proved {
+            candidate, health, ..
+        } = outcome
+        else {
+            panic!("expected coalesced follow-up pass to prove candidate 2");
+        };
+        assert_eq!(candidate.tcp_socket_addr(), working_addr);
+        assert_eq!(health.protocol_version, PairingProtocol::CURRENT.version);
+        assert!(
+            redeemer
+                .stored_remote("workstation")
+                .ok()
+                .unwrap()
+                .direct_ways_suspended(),
+            "saved ways must remain suspended until authenticated PairingUpdate confirms reopening"
+        );
+        assert!(
+            redeemer
+                .recovered_lan_clients
+                .lock()
+                .unwrap()
+                .contains_key(&PairingKey::of(&stored))
+        );
+
+        // 4. An authenticated reopening PairingUpdate releases the strong
+        //    recovered_lan_clients entry cleanly.
+        let reopen_update = StagedPairingUpdate {
+            direct: crate::DirectListenerOffer::Open {
+                addresses: vec![
+                    DirectIpOffer::from_socket_addr(
+                        working_addr,
+                        DirectAddressPolicy::ALLOWING_LOOPBACK,
+                    )
+                    .unwrap(),
+                ],
+                hostnames: vec![],
+            },
+            relays: vec![],
+            offer: None,
+            grant: PeerGrant::new(
+                [PeerCapability::SessionsRead],
+                crate::protocol::PostureCeiling::Ask,
+            )
+            .into(),
+            discovery_secret: Some(secret),
+            transport_support: TransportSupport::empty(),
+        };
+        assert!(matches!(
+            redeemer.apply_staged_pairing_update(
+                &mut stored,
+                &mut fence,
+                &reopen_update,
+                PairingProtocol::CURRENT.version
+            ),
+            PairingUpdateApplyOutcome::Applied { .. }
+        ));
+        assert!(
+            !redeemer
+                .recovered_lan_clients
+                .lock()
+                .unwrap()
+                .contains_key(&PairingKey::of(&stored)),
+            "authenticated reopening must release recovered_lan_clients entry"
+        );
+
+        stall_task.abort();
         redeemer.shutdown().await;
     }
 }

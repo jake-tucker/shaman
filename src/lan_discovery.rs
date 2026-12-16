@@ -324,8 +324,6 @@ pub(crate) trait MdnsBackend: Send + Sync + 'static {
         service_type: String,
     ) -> BoxFuture<'static, ()>;
 
-    fn shutdown_all(&self) -> BoxFuture<'static, ()>;
-
     /// Non-blocking fire-and-forget teardown used only from synchronous `Drop`
     /// paths when callers did not invoke `stop().await`.
     fn unregister_interface_nowait(&self, interface_index: u32, fullname: &str);
@@ -343,11 +341,91 @@ struct InterfaceDaemonEntry {
     daemon: ServiceDaemon,
     registered_fullnames: HashSet<String>,
     browse_tasks: HashMap<String, JoinHandle<()>>,
+    /// Active startup reservations held between opening/fetching a daemon and
+    /// recording its registration or browse task under the mutex. Prevents a
+    /// concurrent idle release on a shared backend from shutting down a daemon
+    /// mid-startup.
+    in_flight_starts: usize,
 }
 
 impl InterfaceDaemonEntry {
     fn is_idle(&self) -> bool {
-        self.registered_fullnames.is_empty() && self.browse_tasks.is_empty()
+        self.registered_fullnames.is_empty()
+            && self.browse_tasks.is_empty()
+            && self.in_flight_starts == 0
+    }
+}
+
+/// Removes and returns the daemon for `interface_index` iff its combined
+/// registrations, active browse tasks, and startup reservations are all zero.
+fn take_idle_daemon(
+    map: &mut HashMap<u32, InterfaceDaemonEntry>,
+    interface_index: u32,
+) -> Option<ServiceDaemon> {
+    if map
+        .get(&interface_index)
+        .is_some_and(InterfaceDaemonEntry::is_idle)
+    {
+        map.remove(&interface_index).map(|entry| entry.daemon)
+    } else {
+        None
+    }
+}
+
+/// RAII reservation holding `in_flight_starts` for one interface daemon across
+/// `register_interface` / `start_browse_interface` setup outside the mutex.
+/// Committing records the role entry and decrements `in_flight_starts`
+/// atomically under the same lock; dropping without committing releases the
+/// reservation and shuts down the daemon if it became idle.
+struct InterfaceDaemonReservation<'a> {
+    daemons: &'a StdMutex<HashMap<u32, InterfaceDaemonEntry>>,
+    interface_index: u32,
+    daemon: ServiceDaemon,
+    committed: bool,
+}
+
+impl<'a> InterfaceDaemonReservation<'a> {
+    fn daemon(&self) -> &ServiceDaemon {
+        &self.daemon
+    }
+
+    fn commit(mut self, apply: impl FnOnce(&mut InterfaceDaemonEntry)) {
+        self.committed = true;
+        let idle = {
+            let mut map = self
+                .daemons
+                .lock()
+                .expect("mdns-sd daemon map lock is not poisoned");
+            if let Some(entry) = map.get_mut(&self.interface_index) {
+                apply(entry);
+                entry.in_flight_starts = entry.in_flight_starts.saturating_sub(1);
+            }
+            take_idle_daemon(&mut map, self.interface_index)
+        };
+        if let Some(idle) = idle {
+            let _ = idle.shutdown();
+        }
+    }
+}
+
+impl Drop for InterfaceDaemonReservation<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let idle = {
+            let mut map = self
+                .daemons
+                .lock()
+                .expect("mdns-sd daemon map lock is not poisoned");
+            if let Some(entry) = map.get_mut(&self.interface_index) {
+                entry.in_flight_starts = entry.in_flight_starts.saturating_sub(1);
+            }
+            take_idle_daemon(&mut map, self.interface_index)
+        };
+        if let Some(idle) = idle {
+            let _ = idle.shutdown();
+        }
     }
 }
 
@@ -407,13 +485,22 @@ impl MdnsSdBackend {
             .len()
     }
 
-    fn get_or_open_daemon(&self, interface_index: u32) -> Result<ServiceDaemon> {
+    fn reserve_or_open_daemon(
+        &self,
+        interface_index: u32,
+    ) -> Result<InterfaceDaemonReservation<'_>> {
         let mut map = self
             .daemons
             .lock()
             .expect("mdns-sd daemon map lock is not poisoned");
-        if let Some(entry) = map.get(&interface_index) {
-            return Ok(entry.daemon.clone());
+        if let Some(entry) = map.get_mut(&interface_index) {
+            entry.in_flight_starts += 1;
+            return Ok(InterfaceDaemonReservation {
+                daemons: &self.daemons,
+                interface_index,
+                daemon: entry.daemon.clone(),
+                committed: false,
+            });
         }
         if map.len() >= MAX_DISCOVERY_INTERFACES {
             anyhow::bail!(
@@ -426,15 +513,23 @@ impl MdnsSdBackend {
         // other interfaces (including loopback) so PTR/SRV/TXT/ADDR cache,
         // incoming packet acceptance, and outgoing queries are confined to
         // `interface_index` alone.
-        daemon
+        if let Err(err) = daemon
             .disable_interface(IfKind::All)
-            .context("disable all interfaces before per-interface pinning")?;
-        daemon
+            .context("disable all interfaces before per-interface pinning")
+        {
+            let _ = daemon.shutdown();
+            return Err(err);
+        }
+        if let Err(err) = daemon
             .enable_interface(vec![
                 IfKind::IndexV4(interface_index),
                 IfKind::IndexV6(interface_index),
             ])
-            .with_context(|| format!("enable mdns-sd on interface index {interface_index}"))?;
+            .with_context(|| format!("enable mdns-sd on interface index {interface_index}"))
+        {
+            let _ = daemon.shutdown();
+            return Err(err);
+        }
         let cloned = daemon.clone();
         map.insert(
             interface_index,
@@ -442,15 +537,21 @@ impl MdnsSdBackend {
                 daemon,
                 registered_fullnames: HashSet::new(),
                 browse_tasks: HashMap::new(),
+                in_flight_starts: 1,
             },
         );
-        Ok(cloned)
+        Ok(InterfaceDaemonReservation {
+            daemons: &self.daemons,
+            interface_index,
+            daemon: cloned,
+            committed: false,
+        })
     }
 }
 
 impl MdnsBackend for MdnsSdBackend {
     fn register_interface(&self, record: &AdvertisedLanRecord) -> Result<()> {
-        let daemon = self.get_or_open_daemon(record.interface_index)?;
+        let reservation = self.reserve_or_open_daemon(record.interface_index)?;
         let props: Vec<(&str, &str)> = record
             .txt_properties
             .iter()
@@ -476,44 +577,15 @@ impl MdnsBackend for MdnsSdBackend {
             IfKind::IndexV4(record.interface_index),
             IfKind::IndexV6(record.interface_index),
         ]);
-        // Mark registered before calling `register` (rolling back on error) so
-        // concurrent cleanup never mistakes this daemon for idle.
-        {
-            let mut map = self
-                .daemons
-                .lock()
-                .expect("mdns-sd daemon map lock is not poisoned");
-            if let Some(entry) = map.get_mut(&record.interface_index) {
-                entry.registered_fullnames.insert(record.fullname.clone());
-            }
-        }
-        if let Err(err) = daemon.register(info) {
-            let idle_daemon = {
-                let mut map = self
-                    .daemons
-                    .lock()
-                    .expect("mdns-sd daemon map lock is not poisoned");
-                if let Some(entry) = map.get_mut(&record.interface_index) {
-                    entry.registered_fullnames.remove(&record.fullname);
-                    if entry.is_idle() {
-                        map.remove(&record.interface_index).map(|e| e.daemon)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            };
-            if let Some(idle) = idle_daemon {
-                let _ = idle.shutdown();
-            }
-            return Err(err).with_context(|| {
-                format!(
-                    "register {} on interface {}",
-                    record.fullname, record.interface_index
-                )
-            });
-        }
+        reservation.daemon().register(info).with_context(|| {
+            format!(
+                "register {} on interface {}",
+                record.fullname, record.interface_index
+            )
+        })?;
+        reservation.commit(|entry| {
+            entry.registered_fullnames.insert(record.fullname.clone());
+        });
         Ok(())
     }
 
@@ -545,14 +617,8 @@ impl MdnsBackend for MdnsSdBackend {
                     .expect("mdns-sd daemon map lock is not poisoned");
                 if let Some(entry) = map.get_mut(&interface_index) {
                     entry.registered_fullnames.remove(&fullname);
-                    if entry.is_idle() {
-                        map.remove(&interface_index).map(|e| e.daemon)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
                 }
+                take_idle_daemon(&mut map, interface_index)
             };
             if let Some(idle) = idle_daemon
                 && let Ok(rx) = idle.shutdown()
@@ -568,32 +634,11 @@ impl MdnsBackend for MdnsSdBackend {
         interface: &DiscoveryInterface,
         service_type: &str,
     ) -> Result<mpsc::UnboundedReceiver<BrowseBackendEvent>> {
-        let daemon = self.get_or_open_daemon(interface.index)?;
-        let mdns_rx = match daemon.browse(service_type) {
-            Ok(rx) => rx,
-            Err(err) => {
-                let idle_daemon = {
-                    let mut map = self
-                        .daemons
-                        .lock()
-                        .expect("mdns-sd daemon map lock is not poisoned");
-                    if map
-                        .get(&interface.index)
-                        .is_some_and(InterfaceDaemonEntry::is_idle)
-                    {
-                        map.remove(&interface.index).map(|e| e.daemon)
-                    } else {
-                        None
-                    }
-                };
-                if let Some(idle) = idle_daemon {
-                    let _ = idle.shutdown();
-                }
-                return Err(err).with_context(|| {
-                    format!("browse {service_type} on interface {}", interface.index)
-                });
-            }
-        };
+        let reservation = self.reserve_or_open_daemon(interface.index)?;
+        let mdns_rx = reservation
+            .daemon()
+            .browse(service_type)
+            .with_context(|| format!("browse {service_type} on interface {}", interface.index))?;
         let (tx, rx) = mpsc::unbounded_channel();
         let iface_index = interface.index;
 
@@ -655,17 +700,12 @@ impl MdnsBackend for MdnsSdBackend {
             }
         });
 
-        let mut map = self
-            .daemons
-            .lock()
-            .expect("mdns-sd daemon map lock is not poisoned");
-        if let Some(entry) = map.get_mut(&iface_index)
-            && let Some(prev) = entry
-                .browse_tasks
-                .insert(service_type.to_owned(), forwarder)
-        {
-            prev.abort();
-        }
+        let service_type_owned = service_type.to_owned();
+        reservation.commit(|entry| {
+            if let Some(prev) = entry.browse_tasks.insert(service_type_owned, forwarder) {
+                prev.abort();
+            }
+        });
         Ok(rx)
     }
 
@@ -681,20 +721,16 @@ impl MdnsBackend for MdnsSdBackend {
                 let mut map = daemons
                     .lock()
                     .expect("mdns-sd daemon map lock is not poisoned");
-                if let Some(entry) = map.get_mut(&interface_index) {
+                let daemon = if let Some(entry) = map.get_mut(&interface_index) {
                     if let Some(task) = entry.browse_tasks.remove(&service_type) {
                         task.abort();
                     }
-                    let daemon = entry.daemon.clone();
-                    let idle = if entry.is_idle() {
-                        map.remove(&interface_index).map(|e| e.daemon)
-                    } else {
-                        None
-                    };
-                    (Some(daemon), idle)
+                    Some(entry.daemon.clone())
                 } else {
-                    (None, None)
-                }
+                    None
+                };
+                let idle = take_idle_daemon(&mut map, interface_index);
+                (daemon, idle)
             };
             if let Some(daemon) = daemon {
                 let _ = daemon.stop_browse(&service_type);
@@ -707,45 +743,20 @@ impl MdnsBackend for MdnsSdBackend {
         })
     }
 
-    fn shutdown_all(&self) -> BoxFuture<'static, ()> {
-        let daemons = Arc::clone(&self.daemons);
-        let timeout = self.goodbye_timeout;
-        Box::pin(async move {
-            let entries: Vec<InterfaceDaemonEntry> = daemons
-                .lock()
-                .expect("mdns-sd daemon map lock is not poisoned")
-                .drain()
-                .map(|(_, entry)| entry)
-                .collect();
-            for entry in entries {
-                for (_, task) in entry.browse_tasks {
-                    task.abort();
-                }
-                if let Ok(rx) = entry.daemon.shutdown() {
-                    let _ = tokio::time::timeout(timeout, rx.recv_async()).await;
-                }
-            }
-        })
-    }
-
     fn unregister_interface_nowait(&self, interface_index: u32, fullname: &str) {
         let (daemon, idle) = {
             let mut map = self
                 .daemons
                 .lock()
                 .expect("mdns-sd daemon map lock is not poisoned");
-            if let Some(entry) = map.get_mut(&interface_index) {
-                let daemon = entry.daemon.clone();
+            let daemon = if let Some(entry) = map.get_mut(&interface_index) {
                 entry.registered_fullnames.remove(fullname);
-                let idle = if entry.is_idle() {
-                    map.remove(&interface_index).map(|e| e.daemon)
-                } else {
-                    None
-                };
-                (Some(daemon), idle)
+                Some(entry.daemon.clone())
             } else {
-                (None, None)
-            }
+                None
+            };
+            let idle = take_idle_daemon(&mut map, interface_index);
+            (daemon, idle)
         };
         if let Some(daemon) = daemon {
             let _ = daemon.unregister(fullname);
@@ -761,20 +772,16 @@ impl MdnsBackend for MdnsSdBackend {
                 .daemons
                 .lock()
                 .expect("mdns-sd daemon map lock is not poisoned");
-            if let Some(entry) = map.get_mut(&interface_index) {
+            let daemon = if let Some(entry) = map.get_mut(&interface_index) {
                 if let Some(task) = entry.browse_tasks.remove(service_type) {
                     task.abort();
                 }
-                let daemon = entry.daemon.clone();
-                let idle = if entry.is_idle() {
-                    map.remove(&interface_index).map(|e| e.daemon)
-                } else {
-                    None
-                };
-                (Some(daemon), idle)
+                Some(entry.daemon.clone())
             } else {
-                (None, None)
-            }
+                None
+            };
+            let idle = take_idle_daemon(&mut map, interface_index);
+            (daemon, idle)
         };
         if let Some(daemon) = daemon {
             let _ = daemon.stop_browse(service_type);
@@ -1059,7 +1066,8 @@ impl LanAdvertiser {
     }
 
     /// Stops periodic rotation and withdraws all active advertisements with
-    /// best-effort goodbyes.
+    /// best-effort goodbyes, without disturbing any co-resident [`LanBrowser`]
+    /// sharing the same [`MdnsBackend`].
     pub(crate) async fn stop(&self) {
         let _guard = self.reconcile_lock.lock().await;
         let to_withdraw = {
@@ -1070,7 +1078,6 @@ impl LanAdvertiser {
             drain_active_for_goodbye(&mut state)
         };
         self.send_goodbyes(to_withdraw).await;
-        self.backend.shutdown_all().await;
     }
 
     /// Snapshot of currently active advertised records (for status and test
@@ -1529,14 +1536,15 @@ impl LanBrowser {
         self.sync().await;
     }
 
-    /// Stops all active browsers and eligibility watcher cleanly.
+    /// Stops all active browsers and eligibility watcher cleanly, without
+    /// disturbing any co-resident [`LanAdvertiser`] sharing the same
+    /// [`MdnsBackend`].
     pub(crate) async fn stop(&self) {
         let _guard = self.sync_lock.lock().await;
         if let Some(watcher) = self.lock_state().watcher_task.take() {
             watcher.abort();
         }
         self.stop_all_browses().await;
-        self.backend.shutdown_all().await;
     }
 
     /// Currently actively browsed interface indices (for diagnostics & tests).
@@ -1831,16 +1839,6 @@ mod tests {
                 if !has_live {
                     state.active_interfaces.remove(&interface_index);
                 }
-            })
-        }
-
-        fn shutdown_all(&self) -> BoxFuture<'static, ()> {
-            let state_arc = Arc::clone(&self.state);
-            Box::pin(async move {
-                let mut state = state_arc.lock().unwrap();
-                state.browses.clear();
-                state.live.clear();
-                state.active_interfaces.clear();
             })
         }
 
@@ -2883,6 +2881,9 @@ mod tests {
         } else {
             // Some restricted CI sandboxes block multicast loopback; only
             // require wire delivery when multicast loopback is available.
+            eprintln!(
+                "NOTE: multicast loopback did not deliver ServiceResolved within 3s in this environment; skipping real mDNS wire assertions"
+            );
             false
         };
 
@@ -2925,8 +2926,6 @@ mod tests {
             0,
             "idle browser daemon must shut down automatically"
         );
-        responder_a.shutdown_all().await;
-        responder_b.shutdown_all().await;
     }
 
     #[tokio::test]
@@ -3121,5 +3120,168 @@ mod tests {
 
         browser.stop().await;
         redeemer.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shared_backend_stops_advertiser_and_browser_independently() {
+        let data = tempfile::tempdir().unwrap();
+        let client_id = IdentityMaterial::fresh();
+        let server_pin = Fingerprint::from_bytes([0x93; 32]);
+        let stored = seed_remote(data.path(), "mini", server_pin);
+
+        let en0 = iface_v4(4, "en0", "192.168.4.10", 24, true);
+        let scanner = ScriptedLanScanner::new(vec![en0]);
+        let shared_backend = FakeMdnsBackend::new();
+
+        let redeemer = Redeemer::new(
+            data.path(),
+            PairingProtocol::CURRENT,
+            Arc::new(GivenIdentity(client_id)),
+            RedeemerTimings::default(),
+        )
+        .unwrap()
+        .with_direct_proxies(shaman_pairing::DirectProxies::given("", "*"));
+        let secret = DiscoverySecret::from_bytes([0x4D; 32]);
+        let epoch = redeemer.identity_epoch();
+        let seq = redeemer.next_discovery_update_seq();
+        assert_eq!(
+            redeemer.apply_staged_update_discovery(
+                &stored,
+                epoch,
+                seq,
+                &StagedPairingUpdate {
+                    direct: DirectListenerOffer::Closed,
+                    relays: vec![],
+                    offer: None,
+                    grant: PeerGrant::new([PeerCapability::SessionsRead], PostureCeiling::Ask)
+                        .into(),
+                    discovery_secret: Some(secret.clone()),
+                    transport_support: TransportSupport::empty(),
+                },
+            ),
+            DiscoveryApplyOutcome::Applied
+        );
+
+        let advertiser = LanAdvertiser::with_nonce_generator(
+            scanner.clone(),
+            shared_backend.clone(),
+            DirectAddressPolicy::STANDARD,
+            Duration::from_secs(60),
+            sequential_nonce_generator(),
+        );
+        let browser = LanBrowser::new(
+            redeemer.clone(),
+            scanner.clone(),
+            shared_backend.clone(),
+            DirectAddressPolicy::STANDARD,
+        );
+
+        async fn start_advertiser(adv: &LanAdvertiser) {
+            let pin = Fingerprint::from_bytes([0x66; 32]);
+            let sec = DiscoverySecret::from_bytes([0x77; 32]);
+            adv.set_listener(Some(OpenTcpListener {
+                address: "0.0.0.0:7443".parse::<SocketAddr>().unwrap(),
+                dual_stack: false,
+            }))
+            .await;
+            adv.set_enrolled_peers(1).await;
+            adv.set_publication(ServingDiscoveryPublication::Ready {
+                serving_pin: pin,
+                generation: 1,
+                secret: sec,
+            })
+            .await;
+        }
+
+        // 1. Both roles share interface 4 on one backend.
+        start_advertiser(&advertiser).await;
+        browser.sync().await;
+        assert_eq!(advertiser.active_records().len(), 1);
+        assert_eq!(browser.active_interfaces(), vec![4]);
+        assert_eq!(shared_backend.active_interface_count(), 1);
+
+        // 2. Stopping the advertiser must leave browsing active and receiving events.
+        advertiser.stop().await;
+        assert!(advertiser.active_records().is_empty());
+        assert!(shared_backend.live_records().is_empty());
+        assert_eq!(browser.active_interfaces(), vec![4]);
+        assert_eq!(shared_backend.active_interface_count(), 1);
+
+        let inst = DiscoveryInstance::for_announcement(
+            &secret,
+            &server_pin,
+            DiscoveryNonce::from_bytes([0x8A; 16]),
+        )
+        .encode();
+        shared_backend.inject_event(
+            4,
+            BrowseBackendEvent::Resolved {
+                interface_index: 4,
+                instance_name: inst,
+                srv_target: "ephemeral.local.".to_owned(),
+                tcp_port: 7443,
+                txt_properties: vec![],
+                addresses: vec!["192.168.4.55".parse().unwrap()],
+                ttl: DEFAULT_DISCOVERY_CANDIDATE_MAX_TTL,
+            },
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while redeemer.fresh_lan_candidates_for(&stored).is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "browser must stay active and receive events after advertiser stops on a shared backend"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // 3. Re-start advertising, then stop the browser first: advertising must stay active!
+        start_advertiser(&advertiser).await;
+        assert_eq!(advertiser.active_records().len(), 1);
+        assert_eq!(shared_backend.live_records().len(), 1);
+
+        browser.stop().await;
+        assert!(browser.active_interfaces().is_empty());
+        assert_eq!(
+            advertiser.active_records().len(),
+            1,
+            "advertiser must stay active after browser stops on a shared backend"
+        );
+        assert_eq!(shared_backend.live_records().len(), 1);
+        assert_eq!(shared_backend.active_interface_count(), 1);
+
+        // 4. Stopping the remaining role releases all per-interface daemons back to 0.
+        advertiser.stop().await;
+        assert!(shared_backend.live_records().is_empty());
+        assert_eq!(shared_backend.active_interface_count(), 0);
+
+        redeemer.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mdns_sd_backend_reservation_prevents_idle_release_mid_startup() {
+        let backend = MdnsSdBackend::with_port(0).with_goodbye_timeout(Duration::from_millis(50));
+        let Ok(reservation) = backend.reserve_or_open_daemon(42) else {
+            return;
+        };
+        assert_eq!(backend.active_daemon_count(), 1);
+
+        // While the reservation is held, a concurrent idle check on the same
+        // interface must NOT remove or shut down the freshly opened daemon.
+        {
+            let mut map = backend.daemons.lock().unwrap();
+            assert!(
+                take_idle_daemon(&mut map, 42).is_none(),
+                "reserved daemon must not be treated as idle before commit"
+            );
+        }
+        assert_eq!(backend.active_daemon_count(), 1);
+
+        // Dropping an uncommitted reservation releases the daemon immediately.
+        drop(reservation);
+        assert_eq!(
+            backend.active_daemon_count(),
+            0,
+            "dropping uncommitted reservation must release idle daemon"
+        );
     }
 }
