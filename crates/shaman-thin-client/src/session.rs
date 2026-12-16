@@ -50,7 +50,7 @@ use shaman_client_model::remote_access::RemoteAccess;
 use shaman_protocol::{
     AdmitPromptRequest, ApprovalPosture, InitialPrompt, InterruptOutcome, PeerRefusal,
     PromptDelivery, PromptId, QuestionnaireSubmission, SessionId, SessionSnapshot,
-    UpdateApprovalPostureRequest,
+    UpdateApprovalPostureRequest, VisualId,
 };
 use tokio::{runtime::Handle, sync::watch, task::JoinHandle};
 
@@ -65,6 +65,7 @@ use crate::{
     intervention::{self, DecisionKind, GivenAnswer, InterventionId},
     listing::{Listed, Listings},
     tree::{self, InTree, Known, Lease, Pairings, SubagentTree, TreeState, Trees},
+    visuals::{self, VisualFetchError, VisualPayload, VisualSummary},
     watching,
     work::{self, ActivityDetail, TurnWork},
 };
@@ -405,6 +406,81 @@ impl OpenSession {
             .local
             .send_modify(|local| local.dismissed.clear());
     }
+
+    /// Fetches lightweight metadata for one published visual owned by this
+    /// Session from its owning Server.
+    pub async fn visual_summary(
+        &self,
+        visual_id: String,
+    ) -> Result<VisualSummary, VisualFetchError> {
+        let Some(visual_id) = VisualId::parse(&visual_id) else {
+            return Err(visuals::missing_visual());
+        };
+        self.fetch_visual(move |commands, session_id| async move {
+            commands
+                .fetch_visual_summary(session_id, &visual_id)
+                .await
+                .map(VisualSummary::from)
+        })
+        .await
+    }
+
+    /// Fetches the captured still preview bytes for one published visual owned
+    /// by this Session from its owning Server.
+    pub async fn visual_still(&self, visual_id: String) -> Result<VisualPayload, VisualFetchError> {
+        let Some(visual_id) = VisualId::parse(&visual_id) else {
+            return Err(visuals::missing_visual());
+        };
+        self.fetch_visual(move |commands, session_id| async move {
+            commands
+                .fetch_visual_still(session_id, &visual_id)
+                .await
+                .map(|(mime_type, bytes)| VisualPayload { mime_type, bytes })
+        })
+        .await
+    }
+
+    /// Fetches the immutable authored HTML document bytes for one published
+    /// visual owned by this Session from its owning Server.
+    pub async fn visual_document(
+        &self,
+        visual_id: String,
+    ) -> Result<VisualPayload, VisualFetchError> {
+        let Some(visual_id) = VisualId::parse(&visual_id) else {
+            return Err(visuals::missing_visual());
+        };
+        self.fetch_visual(move |commands, session_id| async move {
+            commands
+                .fetch_visual_document(session_id, &visual_id)
+                .await
+                .map(|(mime_type, bytes)| VisualPayload { mime_type, bytes })
+        })
+        .await
+    }
+
+    /// Fetches one captured asset bound to `(this Session, visual_id)` under
+    /// `content_hash` from its owning Server. Never grants access by content
+    /// hash alone.
+    pub async fn visual_asset(
+        &self,
+        visual_id: String,
+        content_hash: String,
+    ) -> Result<VisualPayload, VisualFetchError> {
+        let Some(visual_id) = VisualId::parse(&visual_id) else {
+            return Err(visuals::missing_visual());
+        };
+        let content_hash = content_hash.trim().to_owned();
+        if content_hash.is_empty() {
+            return Err(visuals::missing_visual());
+        }
+        self.fetch_visual(move |commands, session_id| async move {
+            commands
+                .fetch_visual_asset(session_id, &visual_id, &content_hash)
+                .await
+                .map(|(mime_type, bytes)| VisualPayload { mime_type, bytes })
+        })
+        .await
+    }
 }
 
 impl OpenSession {
@@ -450,6 +526,36 @@ impl OpenSession {
             })
             .await
             .map_err(|error| ActError::failed(anyhow::Error::from(error)))?
+    }
+
+    /// Runs one session-scoped visual fetch on the core's Tokio runtime so
+    /// foreign callers need no runtime of their own, tracking the work in
+    /// `Acts` and classifying failures into [`VisualFetchError`].
+    async fn fetch_visual<T, F>(
+        &self,
+        fetch: impl FnOnce(SessionCommands, SessionId) -> F + Send + 'static,
+    ) -> Result<T, VisualFetchError>
+    where
+        T: Send + 'static,
+        F: Future<Output = anyhow::Result<T>> + Send + 'static,
+    {
+        let acting = self.acting.clone();
+        let under_way = self.acting.acts.begin();
+        self.runtime
+            .spawn(async move {
+                let _under_way = under_way;
+                let opening = acting.opening().map_err(|_| VisualFetchError::NotFound {
+                    message: GONE_REMOTE.to_owned(),
+                })?;
+                let access = opening.listed.access.clone();
+                fetch(opening.commands, opening.session_id)
+                    .await
+                    .map_err(|error| visuals::classify_error(error, &access))
+            })
+            .await
+            .map_err(|error| VisualFetchError::Failed {
+                message: format!("This phone could not do that: {error}"),
+            })?
     }
 
     /// Whether the Session is still being read: until it is closed, or its

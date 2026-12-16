@@ -52,6 +52,8 @@ impl fmt::Debug for VisualStillBytes {
 pub enum VisualStillFailure {
     /// The visual or its Session no longer exists on the owning Server.
     NotFound,
+    /// The fetched visual still exceeded the published visual size bound.
+    TooLarge,
     /// The Server refused the request (for example, lacking read capability or
     /// too old to serve visuals).
     Refused(String),
@@ -60,11 +62,18 @@ pub enum VisualStillFailure {
 }
 
 impl VisualStillFailure {
+    /// Whether this failure was a transient connection or timeout failure that
+    /// should be cleared automatically once the owning Server reconnects.
+    pub fn is_transient(&self) -> bool {
+        matches!(self, Self::Unanswered)
+    }
+
     /// Concise reader-facing explanation shown beside the visual's text
     /// alternative when the still cannot be displayed.
     pub fn message(&self) -> &str {
         match self {
             Self::NotFound => "This visual is no longer available on its server.",
+            Self::TooLarge => "This visual preview exceeds the 25 MiB visual size limit.",
             Self::Refused(message) if !message.is_empty() => message.as_str(),
             Self::Refused(_) => "Could not load visual preview.",
             Self::Unanswered => "Could not reach the server to load this visual preview.",

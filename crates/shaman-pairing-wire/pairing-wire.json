@@ -1,5 +1,5 @@
 {
-  "protocol_version": 147,
+  "protocol_version": 148,
   "protocol_floor": 144,
   "headers": {
     "accept-encoding": {
@@ -15815,6 +15815,10 @@
         {
           "type": "string",
           "const": "visual_not_found"
+        },
+        {
+          "type": "string",
+          "const": "visual_too_large"
         },
         {
           "type": "string",

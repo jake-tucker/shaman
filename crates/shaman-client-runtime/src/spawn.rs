@@ -24,8 +24,8 @@ use shaman_client_model::{
     worktree_picker::CheckoutRemovalId,
 };
 use shaman_managed_client::{
-    Administration, NotReached, Parking, RecoveryBackoff, SessionCatalogSubscription,
-    SessionCommands, SessionStreamError, SessionSubscription,
+    Administration, NotReached, Parking, PayloadTooLarge, RecoveryBackoff,
+    SessionCatalogSubscription, SessionCommands, SessionStreamError, SessionSubscription,
 };
 use shaman_protocol::{
     Activity, ActivityId, AdmitPromptRequest, AgentSelection, AgentSelectionOperationId,
@@ -1998,17 +1998,35 @@ pub(crate) fn spawn_visual_still(
                     "could not fetch published visual still: {}",
                     refusal.map_or("its server didn't answer with it", |refusal| &refusal.message)
                 );
-                Err(match refusal {
-                    Some(refusal)
-                        if matches!(
-                            refusal.code,
-                            SessionErrorCode::VisualNotFound | SessionErrorCode::SessionNotFound
-                        ) =>
-                    {
-                        VisualStillFailure::NotFound
+                Err(if error.downcast_ref::<PayloadTooLarge>().is_some() {
+                    VisualStillFailure::TooLarge
+                } else {
+                    match refusal {
+                        Some(refusal)
+                            if matches!(
+                                refusal.code,
+                                SessionErrorCode::VisualNotFound
+                                    | SessionErrorCode::SessionNotFound
+                            ) =>
+                        {
+                            VisualStillFailure::NotFound
+                        }
+                        Some(refusal) if refusal.code == SessionErrorCode::VisualTooLarge => {
+                            VisualStillFailure::TooLarge
+                        }
+                        Some(refusal)
+                            if matches!(
+                                refusal.code,
+                                SessionErrorCode::PairingConnectionFailed
+                                    | SessionErrorCode::PairingOutcomeUnknown
+                                    | SessionErrorCode::ServerUnreachable
+                            ) =>
+                        {
+                            VisualStillFailure::Unanswered
+                        }
+                        Some(refusal) => VisualStillFailure::Refused(refusal.message.clone()),
+                        None => VisualStillFailure::Unanswered,
                     }
-                    Some(refusal) => VisualStillFailure::Refused(refusal.message.clone()),
-                    None => VisualStillFailure::Unanswered,
                 })
             }
         };

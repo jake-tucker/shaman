@@ -60,6 +60,10 @@ const ROUTES: [(&str, &[&str]); 7] = [
             "GET /v1/sessions/{session_id}/title/proposal",
             "GET /v1/sessions/{session_id}/context",
             "GET /v1/sessions/{session_id}/activities/{activity_id}/diffs",
+            "GET /v1/sessions/{session_id}/visuals/{visual_id}",
+            "GET /v1/sessions/{session_id}/visuals/{visual_id}/still",
+            "GET /v1/sessions/{session_id}/visuals/{visual_id}/document",
+            "GET /v1/sessions/{session_id}/visuals/{visual_id}/assets/{content_hash}",
             "POST /v1/issues/linked-sessions",
             "POST /v1/pull-requests/linked-sessions",
             "POST /v1/git/working-tree-status",
@@ -335,7 +339,7 @@ async fn a_paused_peer_is_refused_every_route_naming_what_it_takes_and_its_pairi
         wire.iter().map(String::as_str).collect::<Vec<_>>(),
         "every route on the Pairing wire is swept"
     );
-    assert_eq!(named.len(), 95);
+    assert_eq!(named.len(), 99);
 
     let servers = Granted::holding("grants-paused", &paused()).await;
     let mut peer = hostile(&servers.laptop, &servers.workstation).await;

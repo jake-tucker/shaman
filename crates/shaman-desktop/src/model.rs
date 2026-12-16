@@ -679,11 +679,21 @@ impl Window {
             }
             _ => None,
         };
+        let reattached_snapshot_session = match &event {
+            RuntimeEvent::Session(SessionEvent::Snapshot(snapshot)) => Some(snapshot.session.id),
+            _ => None,
+        };
         let before_origins = self.catalog_origins();
         let Ok(event) = taking::model_event(event, Instant::now()) else {
             return Vec::new();
         };
         let mut applied = self.apply(event);
+        if let Some(session_id) = reattached_snapshot_session
+            && let Some(open) = self.model.open().reference().cloned()
+            && open.session_id == session_id
+        {
+            self.visuals.clear_transient_failures_for(&open);
+        }
         if let Some(revision) = streamed_for_open
             && self
                 .model
@@ -726,6 +736,7 @@ impl Window {
         if let Some(origin) = catalog_was_unreachable
             && !self.model.connection().is_unreachable(&origin)
         {
+            self.visuals.clear_transient_failures_for_origin(&origin);
             self.skill_catalog.clear_origin(&origin);
             self.carry_on_pickers_after_recovery(&origin, &mut asks);
             if *self.model.outlook() == origin

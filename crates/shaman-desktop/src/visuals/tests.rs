@@ -1454,3 +1454,137 @@ fn segmented_markdown_copy_preserves_trailing_reference_definitions() {
         .expect("selection across reference-style visual message");
     assert_eq!(copied_ref, ref_md);
 }
+
+#[test]
+fn transient_remote_visual_failure_retries_on_reconnect_while_permanent_failure_keeps_text_alternative()
+ {
+    let mut opened = crate::testing::opened();
+    let mut replies = running(&mut opened.rt);
+    asked(&mut replies);
+
+    let session = fixtures::session();
+    let remote_origin = Outlook::Remote("studio".to_owned());
+    let session_ref = SessionReference::new(remote_origin, session.id);
+    let mut snapshot = fixtures::snapshot(&session, "Remote visuals");
+    let turn = fixtures::turn(TurnStatus::Completed);
+    let turn_id = turn.id;
+    snapshot.turns.push(turn);
+    let _ = fixtures::say(
+        &mut snapshot,
+        turn_id,
+        MessageRole::User,
+        MessageStatus::Completed,
+        "Show both remote visuals.",
+    );
+    let (_, vis_a) = push_published_visual(
+        &mut snapshot,
+        turn_id,
+        "vis_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "Transient remote chart",
+        "Line chart comparing build latency before and after disconnect.",
+    );
+    let (_, vis_b) = push_published_visual(
+        &mut snapshot,
+        turn_id,
+        "vis_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "Oversized remote chart",
+        "Dense heatmap whose still exceeds the visual size limit.",
+    );
+    let _ = fixtures::say(
+        &mut snapshot,
+        turn_id,
+        MessageRole::Agent,
+        MessageStatus::Completed,
+        &format!(
+            "First:\n\n{}\n\nSecond:\n\n{}",
+            vis_a.markdown_reference("Transient remote chart"),
+            vis_b.markdown_reference("Oversized remote chart"),
+        ),
+    );
+
+    let listed = fixtures::listed(&session, "Remote visuals");
+    opened.rt.update({
+        let reference = session_ref.clone();
+        move |window, _| {
+            fixtures::listing(window, vec![listed]);
+            window.open_session(reference);
+        }
+    });
+    hand(
+        &mut opened.rt,
+        RuntimeEvent::SessionAttached {
+            reference: session_ref.clone(),
+            snapshot: Box::new(snapshot.clone()),
+        },
+    );
+    settle(&mut opened.rt);
+
+    // Collect the two FetchVisualStill asks routed to the Remote origin.
+    let mut req_a = None;
+    let mut req_b = None;
+    for ask in asked(&mut replies) {
+        if let Ask::Runtime(RuntimeRequest::FetchVisualStill {
+            request,
+            session,
+            visual_id,
+        }) = ask
+        {
+            assert_eq!(session, session_ref);
+            if visual_id == vis_a {
+                req_a = Some(request);
+            } else if visual_id == vis_b {
+                req_b = Some(request);
+            }
+        }
+    }
+    let req_a = req_a.expect("fetch asked for vis_a");
+    let req_b = req_b.expect("fetch asked for vis_b");
+
+    // vis_a fails transiently (disconnect); vis_b fails permanently (TooLarge).
+    hand(
+        &mut opened.rt,
+        RuntimeEvent::VisualStillFetched {
+            request: req_a,
+            result: Err(VisualStillFailure::Unanswered),
+        },
+    );
+    hand(
+        &mut opened.rt,
+        RuntimeEvent::VisualStillFetched {
+            request: req_b,
+            result: Err(VisualStillFailure::TooLarge),
+        },
+    );
+    settle(&mut opened.rt);
+
+    // Reconnection delivers a fresh SessionEvent::Snapshot: vis_a retries automatically,
+    // while vis_b remains failed with its size-limit explanation and text alternative.
+    let _ = asked(&mut replies);
+    hand(
+        &mut opened.rt,
+        RuntimeEvent::Session(shaman_client_model::events::SessionEvent::Snapshot(
+            Box::new(snapshot),
+        )),
+    );
+    settle(&mut opened.rt);
+
+    let retried: Vec<VisualId> = asked(&mut replies)
+        .into_iter()
+        .filter_map(|ask| match ask {
+            Ask::Runtime(RuntimeRequest::FetchVisualStill { visual_id, .. }) => Some(visual_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        retried,
+        vec![vis_a.clone()],
+        "only the transient Unanswered failure auto-retries on reconnect"
+    );
+    assert_eq!(
+        opened.rt.state.visuals.failure_message(&super::VisualKey {
+            session: session_ref,
+            visual_id: vis_b,
+        }),
+        Some("This visual preview exceeds the 25 MiB visual size limit.")
+    );
+}

@@ -16,7 +16,7 @@ use axum::{
 };
 
 use super::{AppState, is_authenticated, session_error_response};
-use crate::protocol::{SessionErrorCode, SessionId, VisualId};
+use crate::protocol::{MAX_PUBLISHED_VISUAL_BYTES, SessionErrorCode, SessionId, VisualId};
 
 const IMMUTABLE_PRIVATE_CACHE: HeaderValue = HeaderValue::from_static("private, immutable");
 const NOSNIFF_HEADER: axum::http::HeaderName =
@@ -80,6 +80,9 @@ pub(super) async fn fetch_visual_still(
         .await
     {
         Ok(Some((mime_type, bytes))) => {
+            if bytes.len() > MAX_PUBLISHED_VISUAL_BYTES {
+                return visual_too_large("still preview");
+            }
             let Ok(content_type) = HeaderValue::from_str(&mime_type) else {
                 tracing::warn!(%session_id, %visual_id, "published visual still has unusable mime type");
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -123,19 +126,24 @@ pub(super) async fn fetch_visual_document(
         .published_visual_document(session_id, visual_id.clone())
         .await
     {
-        Ok(Some(html)) => (
-            [
-                (
-                    CONTENT_TYPE,
-                    HeaderValue::from_static("text/html; charset=utf-8"),
-                ),
-                (CACHE_CONTROL, IMMUTABLE_PRIVATE_CACHE),
-                (NOSNIFF_HEADER, NOSNIFF_VALUE),
-                (CSP_HEADER, DOCUMENT_SANDBOX_CSP),
-            ],
-            html,
-        )
-            .into_response(),
+        Ok(Some(html)) => {
+            if html.len() > MAX_PUBLISHED_VISUAL_BYTES {
+                return visual_too_large("document");
+            }
+            (
+                [
+                    (
+                        CONTENT_TYPE,
+                        HeaderValue::from_static("text/html; charset=utf-8"),
+                    ),
+                    (CACHE_CONTROL, IMMUTABLE_PRIVATE_CACHE),
+                    (NOSNIFF_HEADER, NOSNIFF_VALUE),
+                    (CSP_HEADER, DOCUMENT_SANDBOX_CSP),
+                ],
+                html,
+            )
+                .into_response()
+        }
         Ok(None) => visual_not_found(visual_id.as_str()),
         Err(error) => {
             tracing::warn!(%session_id, %visual_id, "published visual document could not be read: {error}");
@@ -166,6 +174,9 @@ pub(super) async fn fetch_visual_asset(
         .await
     {
         Ok(Some((mime_type, bytes))) => {
+            if bytes.len() > MAX_PUBLISHED_VISUAL_BYTES {
+                return visual_too_large("asset");
+            }
             let Ok(content_type) = HeaderValue::from_str(&mime_type) else {
                 tracing::warn!(%session_id, %visual_id, "published visual asset has unusable mime type");
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -201,5 +212,16 @@ fn visual_not_found(visual_id: &str) -> Response {
         StatusCode::NOT_FOUND,
         SessionErrorCode::VisualNotFound,
         format!("Visual {visual_id} is not stored in this session"),
+    )
+}
+
+fn visual_too_large(part: &str) -> Response {
+    session_error_response(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        SessionErrorCode::VisualTooLarge,
+        format!(
+            "This visual {part} exceeds the {} MiB visual size limit",
+            MAX_PUBLISHED_VISUAL_BYTES / (1024 * 1024)
+        ),
     )
 }

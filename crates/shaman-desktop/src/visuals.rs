@@ -150,7 +150,7 @@ pub(crate) struct VisualViewer {
 /// full-window still viewer state.
 pub(crate) struct VisualStore {
     held: HeldImages<VisualKey, VisualStillRequest>,
-    failures: HashMap<VisualKey, String>,
+    failures: HashMap<VisualKey, (String, bool)>,
     pub(crate) viewer: Option<VisualViewer>,
     pub(crate) viewer_zoom: ImageZoom,
     pending_open: Option<VisualViewer>,
@@ -204,7 +204,7 @@ impl VisualStore {
     }
 
     pub(crate) fn failure_message(&self, key: &VisualKey) -> Option<&str> {
-        self.failures.get(key).map(String::as_str)
+        self.failures.get(key).map(|(message, _)| message.as_str())
     }
 
     /// Ensures `key` is cached or queued to fetch from its owning Server.
@@ -239,8 +239,15 @@ impl VisualStore {
                 self.held.land(request, Ok(bytes.0))
             }
             Err(failure) => {
-                self.failures.insert(key, failure.message().to_owned());
-                self.held.land(request, Err(MediaRetry::Never))
+                let transient = failure.is_transient();
+                self.failures
+                    .insert(key, (failure.message().to_owned(), transient));
+                let retry = if transient {
+                    MediaRetry::From(SessionTimestamp(u64::MAX))
+                } else {
+                    MediaRetry::Never
+                };
+                self.held.land(request, Err(retry))
             }
         }
     }
@@ -250,10 +257,46 @@ impl VisualStore {
         self.held.poll_decoded()
     }
 
-    /// Clears in-flight fetches and closes any open viewer when a Server run ends.
+    /// Clears in-flight fetches, transient failures, and closes any open viewer
+    /// when a Server run ends.
     pub(crate) fn end_run(&mut self) {
         self.held.end_run();
+        self.failures.retain(|_, (_, transient)| !*transient);
         self.close_viewer_quietly();
+    }
+
+    /// Clears transient (`Unanswered`) failures for `session` (for example
+    /// after its owning Server reconnects and streams a fresh snapshot) so
+    /// visible visual cards retry automatically.
+    pub(crate) fn clear_transient_failures_for(&mut self, session: &SessionReference) {
+        let retry_keys: Vec<VisualKey> = self
+            .failures
+            .iter()
+            .filter(|(key, (_, transient))| *transient && key.session == *session)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in retry_keys {
+            self.failures.remove(&key);
+            self.held.forget(&key);
+        }
+    }
+
+    /// Clears transient (`Unanswered`) failures for every Session owned by
+    /// `origin` once that Remote recovers.
+    pub(crate) fn clear_transient_failures_for_origin(
+        &mut self,
+        origin: &shaman_protocol::Outlook,
+    ) {
+        let retry_keys: Vec<VisualKey> = self
+            .failures
+            .iter()
+            .filter(|(key, (_, transient))| *transient && key.session.origin == *origin)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in retry_keys {
+            self.failures.remove(&key);
+            self.held.forget(&key);
+        }
     }
 
     pub(crate) fn close_viewer_quietly(&mut self) {
@@ -274,9 +317,9 @@ impl VisualStore {
         self.failures = self
             .failures
             .drain()
-            .map(|(mut key, message)| {
+            .map(|(mut key, entry)| {
                 renames.apply_reference(&mut key.session);
-                (key, message)
+                (key, entry)
             })
             .collect();
         if let Some(viewer) = &mut self.viewer {

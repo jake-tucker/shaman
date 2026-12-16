@@ -94,7 +94,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 147;
+pub const PROTOCOL_VERSION: u32 = 148;
 
 /// The first protocol version whose issue listings take
 /// [`IssueFilter::mentions`] and [`IssueFilter::sort`]: a Server speaking an
@@ -9609,6 +9609,9 @@ pub enum SessionErrorCode {
     GitActionRefused,
     /// No published visual with the named id belongs to the named Session.
     VisualNotFound,
+    /// A published visual's document, still preview, or captured asset exceeds
+    /// the published visual size bound (added at protocol 148).
+    VisualTooLarge,
     /// A code this reader does not know, from a Server newer than it: what
     /// went wrong is whatever the message beside it says (ADR-0078). No
     /// Server sends it; a reader reads every code it was built without as

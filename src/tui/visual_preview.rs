@@ -221,7 +221,10 @@ enum Entry {
         target: VisualDecodeTarget,
     },
     Ready(VisualStill),
-    Failed(String),
+    Failed {
+        message: String,
+        transient: bool,
+    },
 }
 
 /// One ready visual still reserved at a place in the current frame, waiting on
@@ -313,7 +316,7 @@ impl VisualPreviews {
         };
         match self.entries.get(visual_id) {
             Some(Entry::Ready(_)) => VisualPresentationState::Ready { columns, rows },
-            Some(Entry::Failed(message)) => VisualPresentationState::Failed {
+            Some(Entry::Failed { message, .. }) => VisualPresentationState::Failed {
                 message: message.clone(),
             },
             Some(Entry::Fetching { .. }) | None => {
@@ -388,7 +391,7 @@ impl VisualPreviews {
             .values()
             .filter_map(|entry| match entry {
                 Entry::Fetching { request, .. } => Some(*request),
-                Entry::Ready(_) | Entry::Failed(_) => None,
+                Entry::Ready(_) | Entry::Failed { .. } => None,
             })
             .collect()
     }
@@ -445,8 +448,31 @@ impl VisualPreviews {
         }) else {
             return;
         };
-        *entry = Entry::Failed(failure.message().to_owned());
+        *entry = Entry::Failed {
+            message: failure.message().to_owned(),
+            transient: failure.is_transient(),
+        };
         self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Clears transient (`Unanswered`) fetch failures when the owning Session
+    /// reconnects so visible stills retry automatically on the next frame,
+    /// while leaving permanent failures (missing data, capability refusal,
+    /// oversized payload) intact beside the visual's text alternative.
+    pub(super) fn clear_transient_failures(&mut self) {
+        let before = self.entries.len();
+        self.entries.retain(|_, entry| {
+            !matches!(
+                entry,
+                Entry::Failed {
+                    transient: true,
+                    ..
+                }
+            )
+        });
+        if self.entries.len() != before {
+            self.generation = self.generation.wrapping_add(1);
+        }
     }
 
     /// Draws every reserved visual still that stands wholly inside its
@@ -765,5 +791,67 @@ mod tests {
         previews.draw(&mut resized, &[]);
         assert!(resized[(2, 2)].symbol().contains('\u{10EEEE}'));
         assert_eq!(resized[(2, 5)].symbol(), " ");
+    }
+
+    #[test]
+    fn reconnect_clears_transient_failures_while_preserving_permanent_ones() {
+        let mut previews = VisualPreviews::default();
+        previews.hold_for(session_scope(1), KITTY);
+
+        let transient_id = visual_id('a');
+        let permanent_id = visual_id('b');
+        let oversized_id = visual_id('c');
+
+        previews.begin_frame();
+        previews.want(&transient_id, 24, 6);
+        previews.want(&permanent_id, 24, 6);
+        previews.want(&oversized_id, 24, 6);
+
+        let (req_a, _, _) = previews.take_fetch().expect("fetch a");
+        let (req_b, _, _) = previews.take_fetch().expect("fetch b");
+        let (req_c, _, _) = previews.take_fetch().expect("fetch c");
+
+        previews.receive_failure(req_a, &VisualStillFailure::Unanswered);
+        previews.receive_failure(req_b, &VisualStillFailure::NotFound);
+        previews.receive_failure(req_c, &VisualStillFailure::TooLarge);
+
+        assert!(matches!(
+            previews.presentation(&transient_id, measurements(240, 120), 76),
+            VisualPresentationState::Failed { .. }
+        ));
+        assert!(matches!(
+            previews.presentation(&permanent_id, measurements(240, 120), 76),
+            VisualPresentationState::Failed { .. }
+        ));
+        assert!(matches!(
+            previews.presentation(&oversized_id, measurements(240, 120), 76),
+            VisualPresentationState::Failed { ref message } if message.contains("25 MiB")
+        ));
+
+        let gen_before = previews.fingerprint();
+        previews.clear_transient_failures();
+        assert!(previews.fingerprint() > gen_before);
+
+        // Transient failure returns to Loading and can be fetched again on reconnect.
+        assert!(matches!(
+            previews.presentation(&transient_id, measurements(240, 120), 76),
+            VisualPresentationState::Loading { .. }
+        ));
+        previews.begin_frame();
+        previews.want(&transient_id, 24, 6);
+        previews.want(&permanent_id, 24, 6);
+        let (retry_req, _, retry_id) = previews.take_fetch().expect("retries transient failure");
+        assert_eq!(retry_id, transient_id);
+        assert!(
+            previews.take_fetch().is_none(),
+            "permanent failures are not auto-retried"
+        );
+
+        let still = VisualStill::decode(&encoded_bytes(240, 120, ImageFormat::Png)).unwrap();
+        previews.receive(retry_req, still);
+        assert!(matches!(
+            previews.presentation(&transient_id, measurements(240, 120), 76),
+            VisualPresentationState::Ready { .. }
+        ));
     }
 }

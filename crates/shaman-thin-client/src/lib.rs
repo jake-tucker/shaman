@@ -54,6 +54,7 @@ mod relays;
 mod remotes;
 mod session;
 mod tree;
+mod visuals;
 mod window;
 mod work;
 
@@ -95,6 +96,7 @@ pub use session::{
     TreeListener, WorkListener,
 };
 pub use tree::{SubagentTree, TreeButton, TreeRow};
+pub use visuals::{VisualAsset, VisualFetchError, VisualPayload, VisualSummary};
 pub use window::ThinClientWindow;
 pub use work::{
     ActivityDetail, BodyStyle, DetailSection, Fact, Tap, TurnWork, WorkItem, WorkKind, WorkRow,

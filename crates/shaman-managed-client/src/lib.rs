@@ -62,9 +62,9 @@ pub use launcher::launch_detached;
 pub use launcher::{ConnectStage, RestartStage, StartupError, StartupFailure, StoppedDuringLaunch};
 pub use provider_refusal::{ProviderRefusal, ProviderRefusalKind};
 pub use shaman_client::{
-    NotReached, Parking, RecoveryBackoff, SESSION_EVENT_CAPACITY, SessionCatalogEvent,
-    SessionCommandTimings, SessionCommands, SessionStreamError, SessionSubscription,
-    SubagentTreeSubscription,
+    NotReached, Parking, PayloadTooLarge, RecoveryBackoff, SESSION_EVENT_CAPACITY,
+    SessionCatalogEvent, SessionCommandTimings, SessionCommands, SessionStreamError,
+    SessionSubscription, SubagentTreeSubscription,
 };
 // What the managed Client hands a Client is the model's input, which the model defines beneath anything that finds a
 // Server (ADR-0084); it is named here too, where a Client has always found it.

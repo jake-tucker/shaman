@@ -5988,6 +5988,7 @@ impl Application {
             }
             ApplicationEvent::Session(event) => {
                 if let SessionEvent::Snapshot(snapshot) = &event {
+                    self.state.visual_previews.clear_transient_failures();
                     let reference = self.state.model.in_outlook(snapshot.session.id);
                     self.state.approvals.reconcile(&reference, snapshot);
                     for questionnaire in super::questionnaire::pending(snapshot) {
