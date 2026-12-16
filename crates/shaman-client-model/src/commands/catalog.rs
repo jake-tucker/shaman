@@ -27,7 +27,7 @@ pub(crate) const LISTED_ORDER: &[SemanticCommandId] = &[
     SemanticCommandId::LinksToggle,
     SemanticCommandId::LinkAdd,
     SemanticCommandId::WatchesOpen,
-    SemanticCommandId::PullRequestWatch,
+    SemanticCommandId::Watch,
     SemanticCommandId::PullRequestUnwatch,
     SemanticCommandId::QueuedPromptsOpen,
     SemanticCommandId::ApprovalOpen,
@@ -1463,7 +1463,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         window: None,
     },
     SemanticCommandDescriptor {
-        id: SemanticCommandId::PullRequestWatch,
+        id: SemanticCommandId::Watch,
         over_issues: OverIssues::Leaves,
         title: "Watch pull request or workflow run",
         reach: SemanticReach::Origin,

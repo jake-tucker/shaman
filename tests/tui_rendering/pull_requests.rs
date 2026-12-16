@@ -1812,9 +1812,8 @@ fn a_run_can_be_watched_and_stopped_without_a_pull_request() {
     });
     desk.answer(&start, result.clone());
     desk.write("/watches");
-    desk.press(KeyCode::Esc);
     desk.press(KeyCode::Enter);
-    let list = desk.expect("the watches", |request| {
+    let list = desk.expect("the watch list", |request| {
         matches!(request, WorkRequest::SessionWatches { .. })
     });
     desk.answer(&list, result);

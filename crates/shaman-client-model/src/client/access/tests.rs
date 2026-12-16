@@ -1009,7 +1009,7 @@ fn a_remote_can_allow_listing_and_stopping_watches_without_starting_one() {
         None
     );
     assert_eq!(
-        unavailable(&model, SemanticCommandId::PullRequestWatch).as_deref(),
+        unavailable(&model, SemanticCommandId::Watch).as_deref(),
         Some("Reading GitHub is not allowed on studio")
     );
 }

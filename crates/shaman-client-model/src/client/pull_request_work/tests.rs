@@ -164,7 +164,7 @@ fn what_cannot_be_done_from_here_is_refused_by_why() {
     let landing = model();
     for id in [
         SemanticCommandId::LinksToggle,
-        SemanticCommandId::PullRequestWatch,
+        SemanticCommandId::Watch,
         SemanticCommandId::PullRequestUnwatch,
     ] {
         assert_eq!(

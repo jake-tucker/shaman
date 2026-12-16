@@ -110,13 +110,10 @@ pub fn command_matches_for_on(
                 SemanticCommandId::LinksToggle,
                 SemanticCommandId::IssuesToggle,
             ),
-            (
-                SemanticCommandId::PullRequestWatch,
-                SemanticCommandId::LinksToggle,
-            ),
+            (SemanticCommandId::Watch, SemanticCommandId::LinksToggle),
             (
                 SemanticCommandId::PullRequestUnwatch,
-                SemanticCommandId::PullRequestWatch,
+                SemanticCommandId::Watch,
             ),
             (
                 SemanticCommandId::WatchesOpen,

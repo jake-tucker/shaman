@@ -166,7 +166,7 @@ pub enum SemanticCommandId {
     WatchesOpen,
     /// Watches a run by URL, or the open Session's pull request until its checks finish, or
     /// until it is merged where `/watch merged` says so.
-    PullRequestWatch,
+    Watch,
     /// Watches the open Session's pull request no more.
     PullRequestUnwatch,
     /// Opens the stacked git actions on what the branch most wants, or closes
@@ -936,7 +936,8 @@ impl SemanticCommandId {
             Self::LinksToggle => "links.toggle",
             Self::WatchesOpen => "watches.open",
             Self::LinkAdd => "links.add",
-            Self::PullRequestWatch => "pull_request.watch",
+            // Keep the original command key for bindings made before /watch took run URLs.
+            Self::Watch => "pull_request.watch",
             Self::PullRequestUnwatch => "pull_request.unwatch",
             Self::GitActionsToggle => "git.actions.toggle",
             Self::GitCommit => "git.commit",

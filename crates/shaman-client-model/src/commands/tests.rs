@@ -510,7 +510,7 @@ fn every_listed_command_declares_its_group_and_matches_the_specs_table_order() {
         (SemanticCommandId::LinksToggle, CommandGroup::Session),
         (SemanticCommandId::LinkAdd, CommandGroup::Session),
         (SemanticCommandId::WatchesOpen, CommandGroup::Session),
-        (SemanticCommandId::PullRequestWatch, CommandGroup::Session),
+        (SemanticCommandId::Watch, CommandGroup::Session),
         (SemanticCommandId::PullRequestUnwatch, CommandGroup::Session),
         (SemanticCommandId::QueuedPromptsOpen, CommandGroup::Session),
         (SemanticCommandId::ApprovalOpen, CommandGroup::Session),

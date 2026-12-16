@@ -1936,11 +1936,7 @@ fn the_worktree_selector_checks_one_out_beneath_the_new_worktree() {
 fn watching_by_its_command_says_what_it_takes_and_keeps_a_draft_it_refused() {
     let mut desk = Desk::open();
     desk.rt.update(|window, tx| {
-        window.execute_slash_command(
-            SemanticCommandId::PullRequestWatch,
-            Some("merged".to_owned()),
-            tx,
-        );
+        window.execute_slash_command(SemanticCommandId::Watch, Some("merged".to_owned()), tx);
     });
     desk.settle();
     assert_eq!(
@@ -2023,11 +2019,7 @@ fn a_run_watch_can_be_inspected_and_stopped_from_the_watches_dialog() {
     let mut desk = Desk::open();
     let url = "https://github.com/acme/widgets/actions/runs/42";
     desk.rt.update(move |window, tx| {
-        window.execute_slash_command(
-            SemanticCommandId::PullRequestWatch,
-            Some(url.to_owned()),
-            tx,
-        );
+        window.execute_slash_command(SemanticCommandId::Watch, Some(url.to_owned()), tx);
     });
     desk.settle();
     assert!(desk.work.iter().any(|ask| matches!(

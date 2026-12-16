@@ -12725,12 +12725,12 @@ impl Application {
                 self.state.model.open_watches();
                 Ok(self.spend_slash_command())
             }
-            SemanticCommandId::PullRequestWatch | SemanticCommandId::PullRequestUnwatch => {
+            SemanticCommandId::Watch | SemanticCommandId::PullRequestUnwatch => {
                 if self.refuse_if_unavailable(command) {
                     return Ok(ApplicationTransition::Continue);
                 }
                 self.begin_work_command();
-                let asked = if command == SemanticCommandId::PullRequestWatch {
+                let asked = if command == SemanticCommandId::Watch {
                     let until = match &invocation.subject {
                         SemanticSubject::Text(text) => Some(text.as_str()),
                         _ => None,
