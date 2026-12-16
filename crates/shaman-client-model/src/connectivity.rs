@@ -19,10 +19,10 @@
 use std::{collections::HashSet, net::SocketAddr, time::Duration};
 
 use shaman_protocol::{
-    DirectAddressPolicy, DirectEndpointKey, DirectHostnameEndpoint, DirectIpEndpoint, DirectPorts,
-    HostnameProvenance, HostnameSpec, IpProvenance, ListenerState, MAX_DIRECT_ADDRESSES,
-    MAX_DIRECT_HOSTNAMES, MAX_TOLD_RELAYS, ManualIpEndpoint, Remote, RemoteStatus, ServingSettings,
-    UnreachableReason, Way,
+    DirectAddressPolicy, DirectIpEndpoint, DirectPorts, HostnameProvenance, HostnameSpec,
+    IpProvenance, ListenerState, ManualIpEndpoint, Remote, RemoteStatus, ServingSettings,
+    StagedDirectWay, StagedOffer, StagedOfferError, StagedOfferInput, StagedWay, UnreachableReason,
+    Way,
 };
 
 use crate::remote_access::{Barred, RemoteAccess};
@@ -60,10 +60,6 @@ pub const PAUSED_ACCESS_REMEDY: &str = "Access is paused on that server. Ask its
 /// Confirmed local-network permission denial guidance (ADR-0120, #1175).
 pub const LOCAL_NETWORK_PERMISSION_REMEDY: &str = "Local network access is turned off. Allow local \
     network access in Settings to find paired servers on this network.";
-
-/// Closed-listener guidance when direct ways are suspended by the serving peer.
-pub const LISTENER_CLOSED_REMEDY: &str = "The serving listener is off on that server. Turn on the \
-    serving listener there to accept direct connections.";
 
 /// Shared bounded Check connectivity action label (sentence-cased, ADR-0124).
 pub const CHECK_CONNECTIVITY_LABEL: &str = "Check connectivity";
@@ -148,11 +144,12 @@ pub enum ServingDiscoveryState {
 
 impl ServingDiscoveryState {
     /// Computes the passive discovery state from Serving settings, actual TCP
-    /// listener state, peer count, and whether live LAN publication is active.
+    /// listener state, peer count (`None` when peer count could not be read),
+    /// and whether live LAN publication is active.
     pub fn of(
         settings: &ServingSettings,
         listener: &ListenerState,
-        peer_count: usize,
+        peer_count: Option<usize>,
         live_publishing_enabled: bool,
     ) -> Self {
         if !settings.enabled {
@@ -164,7 +161,7 @@ impl ServingDiscoveryState {
         if !listener.reachable_by_others() {
             return Self::WaitingForListener;
         }
-        if peer_count == 0 {
+        if peer_count == Some(0) {
             return Self::WaitingForPeers;
         }
         if live_publishing_enabled {
@@ -197,7 +194,8 @@ pub struct PassiveServingSummary {
     pub discovery: ServingDiscoveryState,
     pub configured_hostnames: Vec<String>,
     pub serving_relays: Vec<String>,
-    pub peer_count: usize,
+    /// Enrolled peer count, or `None` if reading peers failed locally.
+    pub peer_count: Option<usize>,
     pub disclosure: Option<&'static str>,
 }
 
@@ -206,7 +204,7 @@ impl PassiveServingSummary {
         settings: &ServingSettings,
         listener: &ListenerState,
         serving_relays: Vec<String>,
-        peer_count: usize,
+        peer_count: Option<usize>,
         live_publishing_enabled: bool,
     ) -> Self {
         let tcp_listener = TcpListenerSummary::from_listener(listener);
@@ -230,15 +228,12 @@ impl PassiveServingSummary {
     pub fn cli_status_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
         let state = if self.serving_enabled { "on" } else { "off" };
-        lines.push(format!(
-            "Serving: {state} ({} paired {})",
-            self.peer_count,
-            if self.peer_count == 1 {
-                "peer"
-            } else {
-                "peers"
-            }
-        ));
+        let peers_label = match self.peer_count {
+            Some(1) => "1 paired peer".to_owned(),
+            Some(count) => format!("{count} paired peers"),
+            None => "peer count unavailable".to_owned(),
+        };
+        lines.push(format!("Serving: {state} ({peers_label})"));
         lines.push(format!("TCP listener: {}", self.tcp_listener.words()));
         lines.push(format!("LAN discovery: {}", self.discovery.words()));
         let hostnames = if self.configured_hostnames.is_empty() {
@@ -313,18 +308,9 @@ impl FixedIssuedInvite {
         }
     }
 
-    /// Exact fixed invite string used for clipboard copy.
-    pub fn copy_text(&self) -> &str {
-        &self.invite
-    }
-
-    /// Exact fixed invite string encoded into the QR code.
-    pub fn qr_text(&self) -> &str {
-        &self.invite
-    }
-
-    /// Exact fixed invite string delivered over interactive pairing.
-    pub fn interactive_text(&self) -> &str {
+    /// Exact fixed invite string shared verbatim across copy, QR, and
+    /// interactive delivery until explicitly regenerated.
+    pub fn invite(&self) -> &str {
         &self.invite
     }
 
@@ -377,47 +363,6 @@ pub struct PresentedOfferedWay {
     pub origin: PresentedWayOrigin,
 }
 
-/// Why a staged invite draft cannot be issued.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum InviteOfferProblem {
-    NoUsableWays,
-    ListenerClosedForDirectExtras,
-    TooManyAddresses { count: usize, limit: usize },
-    TooManyHostnames { count: usize, limit: usize },
-    TooManyRelays { count: usize, limit: usize },
-    DuplicateWay { address: String },
-}
-
-impl InviteOfferProblem {
-    pub fn message(&self) -> String {
-        match self {
-            Self::NoUsableWays => "This invite has no usable way to reach this server. Turn on \
-                the serving listener, add a hostname or manual address, choose a relay, or \
-                include WSL."
-                .to_owned(),
-            Self::ListenerClosedForDirectExtras => "Direct hostnames and manual IP addresses \
-                cannot be offered while the serving listener is off. Turn on the serving listener \
-                or issue a relay-only or WSL-only invite."
-                .to_owned(),
-            Self::TooManyAddresses { count, limit } => format!(
-                "This invite includes {count} direct addresses, exceeding the limit of {limit}. \
-                 Omit automatic direct ways or reduce manual addresses."
-            ),
-            Self::TooManyHostnames { count, limit } => format!(
-                "This invite includes {count} hostnames, exceeding the limit of {limit}. Remove \
-                 extra hostnames before issuing."
-            ),
-            Self::TooManyRelays { count, limit } => format!(
-                "This invite includes {count} relays, exceeding the limit of {limit}. Choose fewer \
-                 relays before issuing."
-            ),
-            Self::DuplicateWay { address } => {
-                format!("{address} is already listed in this invite.")
-            }
-        }
-    }
-}
-
 /// Staged invite offer draft replacing per-IP checkboxes with a single toggle
 /// to omit automatic direct ways, while supporting configured names,
 /// invite-only names, manual IP endpoints, relays, and WSL opt-in / WSL-only
@@ -440,6 +385,35 @@ pub struct StagedInviteDraft {
 }
 
 impl StagedInviteDraft {
+    /// Parses and adds an invite-only direct hostname (`HOST` or `HOST:PORT`).
+    pub fn add_invite_only_hostname(&mut self, raw: &str) -> Result<(), String> {
+        let spec = HostnameSpec::parse(raw).map_err(|err| err.to_string())?;
+        if self
+            .invite_only_hostnames
+            .iter()
+            .any(|existing| existing.canonical_key() == spec.canonical_key())
+        {
+            return Err(format!("{spec} is already listed in this invite."));
+        }
+        self.invite_only_hostnames.push(spec);
+        Ok(())
+    }
+
+    /// Parses and adds an explicit manual IP endpoint (`IP:PORT` or `[IPV6]:PORT`).
+    pub fn add_manual_ip(&mut self, raw: &str) -> Result<(), String> {
+        let ep = ManualIpEndpoint::parse(raw, DirectAddressPolicy::STANDARD)
+            .map_err(|err| err.to_string())?;
+        if self
+            .manual_ips
+            .iter()
+            .any(|existing| existing.key() == ep.key())
+        {
+            return Err(format!("{ep} is already listed in this invite."));
+        }
+        self.manual_ips.push(ep);
+        Ok(())
+    }
+
     /// Whether the WSL way is selected under the opt-in / WSL-only rule.
     pub fn wsl_selected(&self) -> bool {
         if self.wsl_port.is_none() {
@@ -501,128 +475,59 @@ impl StagedInviteDraft {
         self.open_listener_ports().map(|_| ALL_PEER_DISCLOSURE)
     }
 
-    /// Builds the effective staged offer ways or returns the exact local
-    /// validation failure (never truncating).
-    pub fn materialize_ways(&self) -> Result<Vec<PresentedOfferedWay>, InviteOfferProblem> {
-        let listener_ports = self.open_listener_ports();
-        if listener_ports.is_none()
-            && (!self.invite_only_hostnames.is_empty() || !self.manual_ips.is_empty())
-        {
-            return Err(InviteOfferProblem::ListenerClosedForDirectExtras);
-        }
+    /// Builds the validated [`StagedOffer`] by delegating directly to
+    /// [`StagedOffer::build`] (never truncating).
+    pub fn build_offer(&self) -> Result<StagedOffer, StagedOfferError> {
+        let input = StagedOfferInput {
+            listener_ports: self.open_listener_ports(),
+            automatic_ips: self
+                .eligible_automatic_ips()
+                .into_iter()
+                .map(|ep| ep.tcp_socket_addr())
+                .collect(),
+            persistent_hostnames: self.configured_hostnames.clone(),
+            omit_automatic_direct: self.omit_automatic_direct,
+            invite_only_hostnames: self.invite_only_hostnames.clone(),
+            manual_ips: self.manual_ips.clone(),
+            relays: self.relays.clone(),
+            wsl_port: self.wsl_selected().then_some(self.wsl_port).flatten(),
+            policy: DirectAddressPolicy::STANDARD,
+        };
+        StagedOffer::build(&input)
+    }
 
-        let mut ways = Vec::new();
-        let mut ip_count = 0usize;
-        let mut hostname_count = 0usize;
-
-        if let Some(ports) = listener_ports {
-            if !self.omit_automatic_direct {
-                let auto_ips = self.eligible_automatic_ips();
-                ip_count += auto_ips.len();
-                for ep in auto_ips {
-                    ways.push(PresentedOfferedWay {
-                        address: ep.to_string(),
-                        origin: PresentedWayOrigin::AutomaticIp,
-                    });
-                }
-
-                let mut seen_persistent = HashSet::new();
-                for spec in &self.configured_hostnames {
-                    let Some(ep) = spec.materialize(HostnameProvenance::Persistent, Some(ports))
-                    else {
-                        continue;
-                    };
-                    if !seen_persistent.insert(ep.key()) {
-                        return Err(InviteOfferProblem::DuplicateWay {
-                            address: ep.to_string(),
-                        });
-                    }
-                    hostname_count += 1;
-                    ways.push(PresentedOfferedWay {
-                        address: ep.to_string(),
-                        origin: PresentedWayOrigin::ConfiguredHostname,
-                    });
-                }
-            }
-
-            let mut seen_manual_ip = HashSet::new();
-            for manual in &self.manual_ips {
-                if !seen_manual_ip.insert(manual.key()) {
-                    return Err(InviteOfferProblem::DuplicateWay {
-                        address: manual.to_string(),
-                    });
-                }
-                ip_count += 1;
-                ways.push(PresentedOfferedWay {
-                    address: manual.to_string(),
-                    origin: PresentedWayOrigin::ManualIp,
-                });
-            }
-
-            let mut seen_invite_host = HashSet::new();
-            for spec in &self.invite_only_hostnames {
-                let Some(ep) = spec.materialize(HostnameProvenance::InviteOnly, Some(ports)) else {
-                    continue;
-                };
-                if !seen_invite_host.insert(ep.key()) {
-                    return Err(InviteOfferProblem::DuplicateWay {
-                        address: ep.to_string(),
-                    });
-                }
-                hostname_count += 1;
-                ways.push(PresentedOfferedWay {
-                    address: ep.to_string(),
-                    origin: PresentedWayOrigin::InviteOnlyHostname,
-                });
-            }
-        }
-
-        if ip_count > MAX_DIRECT_ADDRESSES {
-            return Err(InviteOfferProblem::TooManyAddresses {
-                count: ip_count,
-                limit: MAX_DIRECT_ADDRESSES,
-            });
-        }
-        if hostname_count > MAX_DIRECT_HOSTNAMES {
-            return Err(InviteOfferProblem::TooManyHostnames {
-                count: hostname_count,
-                limit: MAX_DIRECT_HOSTNAMES,
-            });
-        }
-
-        let mut seen_relays = HashSet::new();
-        for relay in &self.relays {
-            if !seen_relays.insert(relay.clone()) {
-                return Err(InviteOfferProblem::DuplicateWay {
-                    address: relay.clone(),
-                });
-            }
-            ways.push(PresentedOfferedWay {
-                address: relay.clone(),
-                origin: PresentedWayOrigin::Relay,
-            });
-        }
-        if seen_relays.len() > MAX_TOLD_RELAYS {
-            return Err(InviteOfferProblem::TooManyRelays {
-                count: seen_relays.len(),
-                limit: MAX_TOLD_RELAYS,
-            });
-        }
-
-        if self.wsl_selected()
-            && let Some(port) = self.wsl_port
-        {
-            ways.push(PresentedOfferedWay {
-                address: Way::Wsl { port }.to_string(),
-                origin: PresentedWayOrigin::Wsl,
-            });
-        }
-
-        if ways.is_empty() {
-            return Err(InviteOfferProblem::NoUsableWays);
-        }
-
-        Ok(ways)
+    /// Projects [`Self::build_offer`] into display-ready offered ways with
+    /// provenance labels.
+    pub fn materialize_ways(&self) -> Result<Vec<PresentedOfferedWay>, StagedOfferError> {
+        let offer = self.build_offer()?;
+        Ok(offer
+            .ways
+            .into_iter()
+            .map(|way| match way {
+                StagedWay::Direct(StagedDirectWay::Ip(ip)) => PresentedOfferedWay {
+                    address: ip.to_string(),
+                    origin: match ip.provenance {
+                        IpProvenance::Automatic => PresentedWayOrigin::AutomaticIp,
+                        IpProvenance::Manual => PresentedWayOrigin::ManualIp,
+                    },
+                },
+                StagedWay::Direct(StagedDirectWay::Hostname(host)) => PresentedOfferedWay {
+                    address: host.to_string(),
+                    origin: match host.provenance {
+                        HostnameProvenance::Persistent => PresentedWayOrigin::ConfiguredHostname,
+                        HostnameProvenance::InviteOnly => PresentedWayOrigin::InviteOnlyHostname,
+                    },
+                },
+                StagedWay::Relay(relay) => PresentedOfferedWay {
+                    address: relay,
+                    origin: PresentedWayOrigin::Relay,
+                },
+                StagedWay::Wsl { port } => PresentedOfferedWay {
+                    address: Way::Wsl { port }.to_string(),
+                    origin: PresentedWayOrigin::Wsl,
+                },
+            })
+            .collect())
     }
 
     /// Captures the live direct-way fingerprint for stale-invite detection.
@@ -898,44 +803,6 @@ impl PassiveRemoteDetails {
             remedies,
         }
     }
-
-    /// Formats a compact, passive, secret-free textual summary (zero UDP
-    /// claims, zero discovery material).
-    pub fn summary_lines(&self) -> Vec<String> {
-        let mut lines = vec![
-            format!("Connection: {}", self.connection.label()),
-            format!("Access: {}", self.access.label),
-            format!("LAN discovery: {}", self.discovery.words()),
-        ];
-        if self.ways.is_empty() {
-            lines.push("Ways: none saved".to_owned());
-        } else {
-            lines.push("Ways:".to_owned());
-            for way in &self.ways {
-                lines.push(format!(
-                    "  {} ({}) · {}",
-                    way.address,
-                    way.origin.label(),
-                    way.standing.words()
-                ));
-            }
-        }
-        for remedy in &self.remedies {
-            lines.push(remedy.message().to_owned());
-        }
-        lines
-    }
-}
-
-/// Converts a materialized direct endpoint key into a canonical string for
-/// deduplication across automatic and manual origins.
-pub fn direct_endpoint_label(endpoint: &DirectHostnameEndpoint) -> String {
-    endpoint.to_string()
-}
-
-/// Canonical deduplication key helper for staged direct endpoints.
-pub fn direct_key_of_ip(endpoint: &DirectIpEndpoint) -> DirectEndpointKey {
-    endpoint.direct_key()
 }
 
 #[cfg(test)]
@@ -1060,10 +927,7 @@ mod tests {
             listener: ListenerState::Off,
             ..Default::default()
         };
-        assert_eq!(
-            empty.materialize_ways(),
-            Err(InviteOfferProblem::NoUsableWays)
-        );
+        assert_eq!(empty.materialize_ways(), Err(StagedOfferError::NoUsableWay));
 
         // Listener off rejects explicit manual direct ways.
         let closed_manual = StagedInviteDraft {
@@ -1073,7 +937,7 @@ mod tests {
         };
         assert_eq!(
             closed_manual.materialize_ways(),
-            Err(InviteOfferProblem::ListenerClosedForDirectExtras)
+            Err(StagedOfferError::ListenerClosedForManualDirectWays)
         );
     }
 
@@ -1088,9 +952,7 @@ mod tests {
         );
         let fixed =
             FixedIssuedInvite::new("shaman-v2-FIXEDINVITE".to_owned(), initial.clone(), true);
-        assert_eq!(fixed.copy_text(), "shaman-v2-FIXEDINVITE");
-        assert_eq!(fixed.qr_text(), "shaman-v2-FIXEDINVITE");
-        assert_eq!(fixed.interactive_text(), "shaman-v2-FIXEDINVITE");
+        assert_eq!(fixed.invite(), "shaman-v2-FIXEDINVITE");
         assert!(!fixed.is_stale(&initial));
         assert!(fixed.stale_warning(&initial).is_none());
 
@@ -1104,8 +966,7 @@ mod tests {
         );
         assert!(fixed.is_stale(&moved));
         assert!(fixed.stale_warning(&moved).is_some());
-        assert_eq!(fixed.copy_text(), "shaman-v2-FIXEDINVITE");
-        assert_eq!(fixed.qr_text(), "shaman-v2-FIXEDINVITE");
+        assert_eq!(fixed.invite(), "shaman-v2-FIXEDINVITE");
     }
 
     #[test]
@@ -1126,10 +987,11 @@ mod tests {
             &settings,
             &listener,
             vec!["https://relay.example.com".to_owned()],
-            2,
+            Some(2),
             false,
         );
         let text = summary.cli_status_lines().join("\n");
+        assert!(text.contains("2 paired peers"));
         assert!(text.contains("listening on TCP [::]:7777"));
         assert!(text.contains("LAN discovery: enabled"));
         assert!(text.contains("Workstation.Example"));
@@ -1137,6 +999,18 @@ mod tests {
         assert!(!text.to_ascii_lowercase().contains("udp"));
         assert!(!text.to_ascii_lowercase().contains("quic"));
         assert!(!text.to_ascii_lowercase().contains("secret"));
+
+        // When peer count cannot be fetched, report unavailable rather than 0 paired peers.
+        let unknown_peers = PassiveServingSummary::of(
+            &settings,
+            &listener,
+            vec!["https://relay.example.com".to_owned()],
+            None,
+            false,
+        );
+        let unknown_text = unknown_peers.cli_status_lines().join("\n");
+        assert!(unknown_text.contains("peer count unavailable"));
+        assert!(!unknown_text.contains("0 paired peers"));
     }
 
     #[test]
@@ -1171,13 +1045,16 @@ mod tests {
         assert_eq!(details.connection, RemoteConnectionState::Connected);
         assert!(details.access.paused);
         assert_eq!(details.access.label, "Access paused");
-        let rendered = details.summary_lines().join("\n");
-        assert!(rendered.contains("Connection: Connected"));
-        assert!(rendered.contains("Access: Access paused"));
-        assert!(rendered.contains("Local network access is turned off"));
-        assert!(rendered.contains("Wrong server identity on this attempt"));
-        assert!(!rendered.to_ascii_lowercase().contains("revoked"));
-        assert!(!rendered.to_ascii_lowercase().contains("udp"));
+        let remedy_messages: Vec<&str> = details
+            .remedies
+            .iter()
+            .map(ConnectivityRemedy::message)
+            .collect();
+        let combined = remedy_messages.join("\n");
+        assert!(combined.contains("Local network access is turned off"));
+        assert!(combined.contains("Wrong server identity on this attempt"));
+        assert!(!combined.to_ascii_lowercase().contains("revoked"));
+        assert!(!combined.to_ascii_lowercase().contains("udp"));
 
         // Compatibility remedies never mention "version" or "floor".
         for status in [RemoteStatus::Behind, RemoteStatus::Ahead] {
@@ -1189,7 +1066,13 @@ mod tests {
                 None,
                 false,
             );
-            let out = info.summary_lines().join("\n").to_ascii_lowercase();
+            let out = info
+                .remedies
+                .iter()
+                .map(ConnectivityRemedy::message)
+                .collect::<Vec<_>>()
+                .join("\n")
+                .to_ascii_lowercase();
             assert!(!out.contains("version"), "must not say version: {out}");
             assert!(!out.contains("floor"), "must not say floor: {out}");
         }

@@ -891,7 +891,10 @@ private enum SyntheticVector1 {
     try await until { model.servers?.discoveryRemedy != nil }
     let denied = try #require(model.servers)
     #expect(denied.discoveryStatus == "local network access denied")
-    #expect(denied.discoveryRemedy?.contains("Local Network") == true)
+    #expect(
+      denied.discoveryRemedy
+        == "Local network access is turned off. Allow local network access in Settings to find paired servers on this network."
+    )
     #expect(core.connectivityCheckCount.load(ordering: .relaxed) == 0)
 
     // Explicit Check connectivity coalesces concurrent calls into a single check.

@@ -1298,6 +1298,7 @@ impl shaman::wsl::WslServingBridge for ManagedDetachedBridge {
                     RemoteStatus::Unavailable
                 },
                 unreachable: None,
+                wrong_pin: false,
                 host: None,
             },
         ))

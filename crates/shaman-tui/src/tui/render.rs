@@ -1232,6 +1232,13 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
                 theme.feedback.warning,
             ));
         }
+        if overlay.is_wrong_pin(&remote.name) {
+            details.extend(wrapped_lines(
+                shaman_client_model::connectivity::WRONG_PIN_ATTEMPT_MESSAGE,
+                content_width,
+                theme.feedback.warning,
+            ));
+        }
         details.extend(wrapped_lines(
             &format!(
                 "LAN discovery: {}",

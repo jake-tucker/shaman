@@ -355,6 +355,36 @@ async fn check_connectivity_reports_wrong_pin_without_revoking_saved_pairing() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn coalesced_concurrent_check_connectivity_burst_never_deadlocks() {
+    let desk = ServingServer::start("thin-coalesce-burst").await;
+    let phone = Phone::new();
+    pair(&phone, &desk, "desk").await;
+    let desk_key = reference(&phone, "desk").await;
+
+    // Hammer concurrent check_connectivity calls repeatedly across tight races
+    // where the leader can finish before followers await completion.
+    for _ in 0..10 {
+        let checks = (0..6).map(|_| phone.core.check_connectivity(desk_key.clone()));
+        let results = tokio::time::timeout(
+            support::PROGRESS_DEADLINE,
+            futures_util::future::join_all(checks),
+        )
+        .await
+        .expect("coalesced checks must never miss completion notification or deadlock");
+        for result in results {
+            result.expect("coalesced check succeeds");
+        }
+    }
+
+    assert_eq!(
+        phone.servers().await.remotes[0].ways[0].state,
+        WayState::Answering
+    );
+    desk.shutdown().await;
+    phone.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_name_the_shared_rule_refuses_or_another_remote_holds_is_refused_beside_it() {
     let desk = ServingServer::start("thin-rename-refused-desk").await;
     let lab = ServingServer::start("thin-rename-refused-lab").await;

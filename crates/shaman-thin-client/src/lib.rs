@@ -152,13 +152,9 @@ pub struct CoreTimings {
     /// answer before it reads Unreachable, where every way has not failed
     /// sooner.
     pub unreachable_after: Duration,
-    /// How long a way that did not answer waits before it is asked again,
     /// Total wall-clock budget for an explicit bounded Check connectivity run
     /// (Spec #1168 Phase 1, ADR-0124; defaults to 10 s, injectable in tests).
     pub connectivity_check_deadline: Duration,
-    /// Legacy interval field retained for test timing configuration; automatic
-    /// background way polling is removed in Phase 1 (ADR-0124).
-    pub ways_asked_again: Duration,
     /// How long a draft waits after its last change before it is written to
     /// the core's directory: a moment after typing stops.
     pub draft_written_after: Duration,
@@ -181,7 +177,6 @@ impl Default for CoreTimings {
             check_deadline: Duration::from_secs(2),
             unreachable_after: Duration::from_secs(3),
             connectivity_check_deadline: shaman_client_model::connectivity::CHECK_TOTAL_DEADLINE,
-            ways_asked_again: Duration::from_secs(5),
             draft_written_after: Duration::from_secs(1),
         }
     }
@@ -937,9 +932,10 @@ impl ThinClient {
         // secrets or listing unpaired devices.
         {
             let initial = inner.lan_discovery.directive();
-            let (status, remedy) =
-                discovery_presentation(&initial, inner.lan_discovery.is_staged_enabled());
-            inner.remotes.set_discovery_presentation(status, remedy);
+            inner.remotes.set_discovery_state(discovery_state(
+                &initial,
+                inner.lan_discovery.is_staged_enabled(),
+            ));
             let mut directives = inner.lan_discovery.watch();
             let sync_inner = Arc::downgrade(&inner);
             runtime.spawn(async move {
@@ -948,9 +944,10 @@ impl ThinClient {
                         return;
                     };
                     let directive = directives.borrow().clone();
-                    let (status, remedy) =
-                        discovery_presentation(&directive, inner.lan_discovery.is_staged_enabled());
-                    inner.remotes.set_discovery_presentation(status, remedy);
+                    inner.remotes.set_discovery_state(discovery_state(
+                        &directive,
+                        inner.lan_discovery.is_staged_enabled(),
+                    ));
                 }
             });
         }
@@ -1103,26 +1100,19 @@ impl Drop for ThinClient {
     }
 }
 
-/// Passive LAN discovery status and optional Settings remedy for [`Servers`],
-/// derived strictly from local controller state without leaking secrets or
-/// making UDP claims.
-fn discovery_presentation(
+/// Passive LAN discovery state for [`Servers`], derived strictly from local
+/// controller state without leaking secrets or making UDP claims.
+fn discovery_state(
     directive: &LanDiscoveryDirective,
     staged_enabled: bool,
-) -> (String, Option<String>) {
-    let state = match directive.permission {
-        LanDiscoveryPermission::Denied => {
-            shaman_client_model::connectivity::BrowsingDiscoveryState::PermissionDenied
-        }
-        _ if directive.should_browse => {
-            shaman_client_model::connectivity::BrowsingDiscoveryState::Browsing
-        }
-        _ if !staged_enabled => {
-            shaman_client_model::connectivity::BrowsingDiscoveryState::StagedOff
-        }
-        _ => shaman_client_model::connectivity::BrowsingDiscoveryState::Idle,
-    };
-    (state.words().to_owned(), state.remedy().map(str::to_owned))
+) -> shaman_client_model::connectivity::BrowsingDiscoveryState {
+    use shaman_client_model::connectivity::BrowsingDiscoveryState;
+    match directive.permission {
+        LanDiscoveryPermission::Denied => BrowsingDiscoveryState::PermissionDenied,
+        _ if directive.should_browse => BrowsingDiscoveryState::Browsing,
+        _ if !staged_enabled => BrowsingDiscoveryState::StagedOff,
+        _ => BrowsingDiscoveryState::Idle,
+    }
 }
 
 /// The ways of each Remote of `held`, by its name.

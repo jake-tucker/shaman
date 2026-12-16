@@ -522,6 +522,7 @@ fn turning_to_a_remote_whose_directories_are_not_read_asks_for_none() {
                 protocol_version: Some(shaman::protocol::PROTOCOL_VERSION),
                 status: RemoteStatus::Available,
                 unreachable: None,
+                wrong_pin: false,
                 host: None,
             }),
         })

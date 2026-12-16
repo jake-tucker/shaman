@@ -90,7 +90,6 @@ pub fn timings() -> CoreTimings {
         },
         act_bound: PROGRESS_DEADLINE,
         connectivity_check_deadline: PROGRESS_DEADLINE,
-        ways_asked_again: Duration::from_millis(100),
         ..shaman_thin_client::CoreTimings::default()
     }
 }

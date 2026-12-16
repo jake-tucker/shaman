@@ -30,7 +30,7 @@ use shaman_client_model::{
 };
 use shaman_pairing::{Redeemer, StoredRemote, WayStanding, canonical_relay, relay::undiallable};
 use shaman_protocol::{Remote, Way};
-use tokio::sync::{Notify, watch};
+use tokio::sync::watch;
 
 use crate::{
     device::RememberedWorkspace,
@@ -301,9 +301,13 @@ struct KeptOutlook {
 /// How each way of one Remote stood when last asked.
 type Standings = Vec<(Way, WayStanding)>;
 
-/// Coalesced in-flight connectivity check waiters keyed by `(Remote name,
-/// pairing generation)`.
-type InFlightChecks = Arc<Mutex<HashMap<(String, u64), Arc<Notify>>>>;
+/// Coalesced in-flight connectivity check completion channels keyed by
+/// `(Remote name, pairing generation)`.
+///
+/// Using a `watch::Receiver<bool>` (initialized to `false`, flipped to `true`
+/// on completion or dropped on guard exit) prevents missed-notification
+/// deadlocks if the leader completes between releasing the mutex and awaiting.
+type InFlightChecks = Arc<Mutex<HashMap<(String, u64), watch::Receiver<bool>>>>;
 
 /// What was last shown of how one Remote's ways stood.
 #[derive(Clone, Debug, PartialEq)]
@@ -362,8 +366,8 @@ pub(crate) struct Remotes {
     /// pairing generation)` so concurrent checks for the same pairing coalesce
     /// across windows while a replaced pairing starts its own check cleanly.
     in_flight: InFlightChecks,
-    /// Passive LAN discovery status and optional Settings remedy for `Servers`.
-    discovery: Arc<Mutex<(String, Option<String>)>>,
+    /// Passive LAN discovery state rendered in `Servers`.
+    discovery: Arc<Mutex<BrowsingDiscoveryState>>,
     /// The Remotes, by name, in the order last turned toward by any window,
     /// as last shown: where a new window's Outlook begins, and where one
     /// stands that no Remote it was turned toward is held for.
@@ -382,20 +386,20 @@ impl Remotes {
         turned: &[String],
         workspaces: &BTreeMap<String, RememberedWorkspace>,
     ) -> Self {
-        let initial_status = BrowsingDiscoveryState::StagedOff.words().to_owned();
+        let initial_discovery = BrowsingDiscoveryState::StagedOff;
         let remotes = Self {
             redeemer,
             relays,
             servers: watch::Sender::new(Servers {
                 remotes: Vec::new(),
                 relays: Vec::new(),
-                discovery_status: initial_status.clone(),
-                discovery_remedy: None,
+                discovery_status: initial_discovery.words().to_owned(),
+                discovery_remedy: initial_discovery.remedy().map(str::to_owned),
             }),
             standings: Arc::default(),
             askings: Arc::default(),
             in_flight: Arc::default(),
-            discovery: Arc::new(Mutex::new((initial_status, None))),
+            discovery: Arc::new(Mutex::new(initial_discovery)),
             turned: Arc::default(),
             windows: Arc::default(),
         };
@@ -403,14 +407,14 @@ impl Remotes {
         remotes
     }
 
-    /// Updates the passive LAN discovery presentation shown in [`Servers`].
-    pub fn set_discovery_presentation(&self, status: String, remedy: Option<String>) {
+    /// Updates the passive LAN discovery state rendered in [`Servers`].
+    pub fn set_discovery_state(&self, state: BrowsingDiscoveryState) {
         {
             let mut held = self
                 .discovery
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            *held = (status, remedy);
+            *held = state;
         }
         self.refresh();
     }
@@ -733,11 +737,10 @@ impl Remotes {
             .keys()
             .cloned()
             .collect();
-        let (discovery_status, discovery_remedy) = self
+        let discovery = *self
             .discovery
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clone();
+            .unwrap_or_else(|poison| poison.into_inner());
         let servers = Servers {
             remotes: held
                 .iter()
@@ -752,8 +755,8 @@ impl Remotes {
                 })
                 .collect(),
             relays: self.relays.rows(),
-            discovery_status,
-            discovery_remedy,
+            discovery_status: discovery.words().to_owned(),
+            discovery_remedy: discovery.remedy().map(str::to_owned),
         };
         self.servers.send_if_modified(|shown| {
             let changed = *shown != servers;
@@ -774,41 +777,51 @@ impl Remotes {
             return;
         };
         let key = (name.to_owned(), generation);
-        let waiter = {
+        let role = {
             let mut active = self
                 .in_flight
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
             if let Some(existing) = active.get(&key) {
-                Some(Arc::clone(existing))
+                Err(existing.clone())
             } else {
-                active.insert(key.clone(), Arc::new(Notify::new()));
-                None
+                let (tx, rx) = watch::channel(false);
+                active.insert(key.clone(), rx);
+                Ok(tx)
             }
         };
-        if let Some(notify) = waiter {
-            notify.notified().await;
-            return;
-        }
+        let done_tx = match role {
+            Ok(tx) => tx,
+            Err(mut rx) => {
+                // `watch::Receiver<bool>` retains `true` even if the leader
+                // finished immediately after releasing the lock, preventing
+                // any missed-notification deadlock.
+                while !*rx.borrow_and_update() {
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+                return;
+            }
+        };
         struct InFlightGuard {
             in_flight: InFlightChecks,
             key: (String, u64),
+            done: watch::Sender<bool>,
         }
         impl Drop for InFlightGuard {
             fn drop(&mut self) {
-                let notify = self
-                    .in_flight
+                self.in_flight
                     .lock()
                     .unwrap_or_else(|poison| poison.into_inner())
                     .remove(&self.key);
-                if let Some(notify) = notify {
-                    notify.notify_waiters();
-                }
+                let _ = self.done.send(true);
             }
         }
         let _guard = InFlightGuard {
             in_flight: Arc::clone(&self.in_flight),
             key,
+            done: done_tx,
         };
         self.refresh();
         let asking = self.askings.fetch_add(1, Ordering::SeqCst) + 1;

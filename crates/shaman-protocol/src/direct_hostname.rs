@@ -16,7 +16,10 @@ use std::{
 use idna::uts46::{AsciiDenyList, DnsLength, Hyphens, Uts46};
 use serde::{Deserialize, Serialize};
 
-use crate::direct_address::{DirectAddressPolicy, DirectAddressRejection};
+use crate::{
+    MAX_TOLD_RELAYS,
+    direct_address::{DirectAddressPolicy, DirectAddressRejection, MAX_DIRECT_ADDRESSES},
+};
 
 /// Maximum direct hostnames staged in a single Serving offer or pinned in
 /// `serving.hostnames` (Spec #1168, ADR-0119). Offers exceeding this bound are
@@ -863,4 +866,452 @@ fn ends_in_a_number(last_label: &str) -> bool {
         return hex.bytes().all(|b| b.is_ascii_hexdigit());
     }
     false
+}
+
+/// Maximum Relays staged in a single Serving offer (Spec #1168, ADR-0119).
+/// Matches [`crate::MAX_TOLD_RELAYS`]. Offers exceeding this bound are
+/// rejected locally without truncation.
+pub const MAX_RELAYS: usize = MAX_TOLD_RELAYS;
+
+/// Maximum host-only WSL vsock ways staged in a single Serving offer
+/// (Spec #1168, ADR-0103).
+pub const MAX_WSL_WAYS: usize = 1;
+
+/// One staged direct way (either a literal IP endpoint or a hostname endpoint),
+/// carrying provenance and dual-port readiness.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StagedDirectWay {
+    Ip(DirectIpEndpoint),
+    Hostname(DirectHostnameEndpoint),
+}
+
+impl StagedDirectWay {
+    /// Canonical key used for overlap detection and dial deduplication.
+    pub fn key(&self) -> DirectEndpointKey {
+        match self {
+            Self::Ip(ip) => ip.direct_key(),
+            Self::Hostname(host) => host.direct_key(),
+        }
+    }
+
+    /// Whether this direct way has manual / invite-only provenance.
+    pub const fn is_manual(&self) -> bool {
+        match self {
+            Self::Ip(ip) => ip.provenance.is_manual(),
+            Self::Hostname(host) => host.provenance.is_manual(),
+        }
+    }
+
+    /// Effective ports of this direct way.
+    pub const fn ports(&self) -> DirectPorts {
+        match self {
+            Self::Ip(ip) => ip.ports,
+            Self::Hostname(host) => host.ports,
+        }
+    }
+}
+
+impl fmt::Display for StagedDirectWay {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ip(ip) => ip.fmt(formatter),
+            Self::Hostname(host) => host.fmt(formatter),
+        }
+    }
+}
+
+/// One staged way across all carriers (direct IP/hostname, WSL vsock, or
+/// Relay), staged for `#1172`, `#507`, `#1176`, and `#1177` without altering
+/// the live floor-147 [`crate::Way`] wire enum.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum StagedWay {
+    Direct(StagedDirectWay),
+    Wsl { port: u32 },
+    Relay(String),
+}
+
+impl fmt::Display for StagedWay {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Direct(direct) => direct.fmt(formatter),
+            Self::Wsl { port } => write!(formatter, "WSL vsock {port}"),
+            Self::Relay(address) => write!(formatter, "Relay {address}"),
+        }
+    }
+}
+
+/// Inputs for composing a staged direct + relay + WSL offer shared across
+/// `/serve`, CLI `shaman serve invite`, invite preview, and pair-back fixtures.
+#[derive(Clone, Debug, Default)]
+pub struct StagedOfferInput {
+    /// Actual bound port(s) of the open Serving listener, or `None` when the
+    /// network listener is closed. In Phase 1 `udp` is `None`.
+    pub listener_ports: Option<DirectPorts>,
+    /// Live automatic listener IP addresses (from `DirectAddressMonitor`).
+    pub automatic_ips: Vec<SocketAddr>,
+    /// Persistent configured hostnames (`serving.hostnames` / `/serve`).
+    pub persistent_hostnames: Vec<HostnameSpec>,
+    /// Whether `--no-addresses` (or its `/serve` equivalent) omits automatic
+    /// direct ways from this invite alone while keeping explicit extras,
+    /// relays, and WSL.
+    pub omit_automatic_direct: bool,
+    /// Invite-only manual hostnames (`shaman serve invite --hostname`).
+    pub invite_only_hostnames: Vec<HostnameSpec>,
+    /// Invite-only manual IP endpoints.
+    pub manual_ips: Vec<ManualIpEndpoint>,
+    /// Offered Relay addresses (canonical).
+    pub relays: Vec<String>,
+    /// Optional host-only WSL vsock port.
+    pub wsl_port: Option<u32>,
+    /// Eligibility policy for IP addresses (`STANDARD` in production).
+    pub policy: DirectAddressPolicy,
+}
+
+/// Why staging an offer was rejected locally (never silently truncated).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum StagedOfferError {
+    /// Manual direct ways (manual IP endpoints or invite-only hostnames,
+    /// whether bare or with an explicit port) were requested while the Serving
+    /// listener is closed. Closed listeners advertise no network direct ways
+    /// (Spec #1168, ADR-0119).
+    ListenerClosedForManualDirectWays,
+    /// Two entries within the same provenance resolved to the same canonical key.
+    DuplicateWithinProvenance { display: String },
+    /// Direct IP endpoints exceeded [`MAX_DIRECT_ADDRESSES`] (64).
+    TooManyDirectAddresses { count: usize, limit: usize },
+    /// Direct hostnames exceeded [`MAX_DIRECT_HOSTNAMES`] (16).
+    TooManyHostnames { count: usize, limit: usize },
+    /// Offered Relays exceeded [`MAX_RELAYS`] (16).
+    TooManyRelays { count: usize, limit: usize },
+    /// A manual IP endpoint failed eligibility validation under the active
+    /// [`DirectAddressPolicy`].
+    IneligibleManualAddress {
+        address: SocketAddr,
+        reason: DirectAddressRejection,
+    },
+    /// The offer contains no usable direct, WSL, or Relay way.
+    NoUsableWay,
+}
+
+impl fmt::Display for StagedOfferError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ListenerClosedForManualDirectWays => formatter.write_str(
+                "cannot offer direct ways while the serving listener is off; turn the serving \
+                 listener on, or offer a relay or WSL way instead",
+            ),
+            Self::DuplicateWithinProvenance { display } => {
+                write!(
+                    formatter,
+                    "duplicate direct way {display} in the same offer"
+                )
+            }
+            Self::TooManyDirectAddresses { count, limit } => write!(
+                formatter,
+                "offer has {count} direct addresses, exceeding the {limit}-address limit; omit \
+                 automatic addresses with --no-addresses or reduce manual endpoints"
+            ),
+            Self::TooManyHostnames { count, limit } => write!(
+                formatter,
+                "offer has {count} direct hostnames, exceeding the {limit}-hostname limit; remove \
+                 extra hostnames before issuing"
+            ),
+            Self::TooManyRelays { count, limit } => write!(
+                formatter,
+                "offer has {count} relays, exceeding the {limit}-relay limit; remove extra relays \
+                 before issuing"
+            ),
+            Self::IneligibleManualAddress { address, reason } => {
+                write!(
+                    formatter,
+                    "manual address {address} is not eligible: {reason}"
+                )
+            }
+            Self::NoUsableWay => formatter.write_str(
+                "offer has no usable way; turn the serving listener on or serve through a relay",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for StagedOfferError {}
+
+/// A validated staged offer preserving independent automatic/persistent and
+/// manual/invite-only provenances while deduplicating dial targets by canonical
+/// key.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StagedOffer {
+    pub ways: Vec<StagedWay>,
+}
+
+impl StagedOffer {
+    /// Builds a staged offer from `input`, enforcing listener opt-out,
+    /// provenance-scoped uniqueness, cross-provenance overlap preservation,
+    /// 64-IP / 16-hostname limits (never truncating), and non-emptiness.
+    ///
+    /// When `listener_ports` is `None` (network listener closed), zero direct
+    /// ways are emitted: automatic IPs and persistent hostnames are withheld,
+    /// explicit manual direct ways fail locally with
+    /// [`StagedOfferError::ListenerClosedForManualDirectWays`], and relay-only
+    /// or WSL-only offers remain valid.
+    pub fn build(input: &StagedOfferInput) -> Result<Self, StagedOfferError> {
+        let mut ways = Vec::new();
+        let mut auto_ip_keys = HashSet::new();
+        let mut manual_ip_keys = HashSet::new();
+        let mut persistent_host_keys = HashSet::new();
+        let mut invite_host_keys = HashSet::new();
+        let mut relay_keys = HashSet::new();
+
+        let mut ip_count = 0usize;
+        let mut hostname_count = 0usize;
+
+        match input.listener_ports {
+            None => {
+                // Closed or failed network listeners advertise no direct ways,
+                // including manual IPs or explicit `HOST:PORT` extras (Spec #1168,
+                // ADR-0119). Refuse explicit manual direct requests locally rather
+                // than silently dropping them.
+                if !input.manual_ips.is_empty() || !input.invite_only_hostnames.is_empty() {
+                    return Err(StagedOfferError::ListenerClosedForManualDirectWays);
+                }
+            }
+            Some(listener_ports) => {
+                // 1. Automatic listener IPs and persistent configured hostnames
+                //    (omitted for this invite when `--no-addresses` is set).
+                if !input.omit_automatic_direct {
+                    for &raw_addr in &input.automatic_ips {
+                        let Ok(endpoint) = DirectIpEndpoint::new(
+                            raw_addr,
+                            listener_ports.udp,
+                            IpProvenance::Automatic,
+                            input.policy,
+                        ) else {
+                            continue;
+                        };
+                        if auto_ip_keys.insert(endpoint.key()) {
+                            ip_count += 1;
+                            ways.push(StagedWay::Direct(StagedDirectWay::Ip(endpoint)));
+                        }
+                    }
+
+                    for spec in &input.persistent_hostnames {
+                        if let Some(endpoint) =
+                            spec.materialize(HostnameProvenance::Persistent, Some(listener_ports))
+                        {
+                            if !persistent_host_keys.insert(endpoint.key()) {
+                                return Err(StagedOfferError::DuplicateWithinProvenance {
+                                    display: endpoint.to_string(),
+                                });
+                            }
+                            hostname_count += 1;
+                            ways.push(StagedWay::Direct(StagedDirectWay::Hostname(endpoint)));
+                        }
+                    }
+                }
+
+                // 2. Invite-only manual IP endpoints (kept even with --no-addresses
+                //    while the network listener is open).
+                for manual_ip in &input.manual_ips {
+                    let tcp_addr = manual_ip.tcp_socket_addr();
+                    let endpoint = DirectIpEndpoint::new(
+                        tcp_addr,
+                        manual_ip.ports.udp,
+                        IpProvenance::Manual,
+                        input.policy,
+                    )
+                    .map_err(|reason| {
+                        StagedOfferError::IneligibleManualAddress {
+                            address: tcp_addr,
+                            reason,
+                        }
+                    })?;
+                    if !manual_ip_keys.insert(endpoint.key()) {
+                        return Err(StagedOfferError::DuplicateWithinProvenance {
+                            display: endpoint.to_string(),
+                        });
+                    }
+                    ip_count += 1;
+                    ways.push(StagedWay::Direct(StagedDirectWay::Ip(endpoint)));
+                }
+
+                // 3. Invite-only manual hostnames (kept even with --no-addresses
+                //    while the network listener is open). Bare invite-only names
+                //    default to the listener's actual bound port(s) at issuance.
+                for spec in &input.invite_only_hostnames {
+                    let endpoint = spec
+                        .materialize(HostnameProvenance::InviteOnly, Some(listener_ports))
+                        .expect("open listener_ports always materializes a HostnameSpec");
+                    if !invite_host_keys.insert(endpoint.key()) {
+                        return Err(StagedOfferError::DuplicateWithinProvenance {
+                            display: endpoint.to_string(),
+                        });
+                    }
+                    hostname_count += 1;
+                    ways.push(StagedWay::Direct(StagedDirectWay::Hostname(endpoint)));
+                }
+            }
+        }
+
+        // Enforce offer limits locally with remedies, never silently truncating.
+        if ip_count > MAX_DIRECT_ADDRESSES {
+            return Err(StagedOfferError::TooManyDirectAddresses {
+                count: ip_count,
+                limit: MAX_DIRECT_ADDRESSES,
+            });
+        }
+        if hostname_count > MAX_DIRECT_HOSTNAMES {
+            return Err(StagedOfferError::TooManyHostnames {
+                count: hostname_count,
+                limit: MAX_DIRECT_HOSTNAMES,
+            });
+        }
+
+        // 4. Optional host-only WSL way.
+        if let Some(port) = input.wsl_port.filter(|&port| port != 0) {
+            ways.push(StagedWay::Wsl { port });
+        }
+
+        // 5. Offered Relays.
+        let mut relay_count = 0usize;
+        for relay in &input.relays {
+            if relay_keys.insert(relay.clone()) {
+                relay_count += 1;
+                ways.push(StagedWay::Relay(relay.clone()));
+            }
+        }
+        if relay_count > MAX_RELAYS {
+            return Err(StagedOfferError::TooManyRelays {
+                count: relay_count,
+                limit: MAX_RELAYS,
+            });
+        }
+
+        if ways.is_empty() {
+            return Err(StagedOfferError::NoUsableWay);
+        }
+
+        Ok(Self { ways })
+    }
+
+    /// Produces the deduplicated dial plan for this offer: WSL first, then
+    /// direct ways deduplicated by [`DirectEndpointKey`] (so overlapping
+    /// automatic/persistent and manual/invite-only entries are dialled once),
+    /// then unique Relays.
+    pub fn dial_plan(&self) -> Vec<StagedWay> {
+        deduplicate_for_dialling(&self.ways)
+    }
+
+    /// Projects this offer into uniform display entries shared by `/serve`,
+    /// CLI output, invite previews, and thin-client display fixtures.
+    pub fn display_entries(&self) -> Vec<StagedWayDisplay> {
+        self.ways.iter().map(StagedWayDisplay::from_way).collect()
+    }
+}
+
+/// Deduplicates `ways` for dialling: WSL first, then direct ways deduplicated
+/// by [`DirectEndpointKey`] (preserving first-seen order), then unique Relays.
+///
+/// Overlapping automatic/persistent and manual/invite-only endpoints remain
+/// distinct in offers and stored Remotes, but are dialled only once.
+pub fn deduplicate_for_dialling(ways: &[StagedWay]) -> Vec<StagedWay> {
+    let mut wsl = Vec::new();
+    let mut direct = Vec::new();
+    let mut relays = Vec::new();
+    let mut seen_direct = HashSet::new();
+    let mut seen_relays = HashSet::new();
+    let mut seen_wsl = HashSet::new();
+
+    for way in ways {
+        match way {
+            StagedWay::Wsl { port } => {
+                if seen_wsl.insert(*port) {
+                    wsl.push(way.clone());
+                }
+            }
+            StagedWay::Direct(endpoint) => {
+                if seen_direct.insert(endpoint.key()) {
+                    direct.push(way.clone());
+                }
+            }
+            StagedWay::Relay(relay) => {
+                if seen_relays.insert(relay.clone()) {
+                    relays.push(way.clone());
+                }
+            }
+        }
+    }
+
+    wsl.into_iter().chain(direct).chain(relays).collect()
+}
+
+/// Uniform display projection for a [`StagedWay`], exercised across `/serve`,
+/// CLI, invite preview, and thin-client display fixtures.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StagedWayDisplay {
+    /// Exact user-facing address text preserving hostname spelling (case,
+    /// Unicode IDNA, trailing `.`) and formatted ports.
+    pub address: String,
+    /// Machine-readable kind label (`"direct_ip"`, `"direct_hostname"`,
+    /// `"wsl"`, `"relay"`).
+    pub kind: &'static str,
+    /// Provenance label (`"automatic"`, `"persistent"`, `"manual"`,
+    /// `"invite_only"`, `"wsl"`, `"relay"`).
+    pub provenance: &'static str,
+    /// Port mode description for direct ways (e.g. `"follows listener"`,
+    /// `"explicit TCP"`, `"explicit TCP + UDP"`).
+    pub port_note: Option<&'static str>,
+    /// Whether a thin Client (phone) can dial this way.
+    pub dialable_on_thin_client: bool,
+}
+
+impl StagedWayDisplay {
+    pub fn from_way(way: &StagedWay) -> Self {
+        match way {
+            StagedWay::Direct(StagedDirectWay::Ip(ip)) => Self {
+                address: ip.to_string(),
+                kind: "direct_ip",
+                provenance: match ip.provenance {
+                    IpProvenance::Automatic => "automatic",
+                    IpProvenance::Manual => "manual",
+                },
+                port_note: Some(match (ip.provenance, ip.ports.udp) {
+                    (IpProvenance::Automatic, None) => "listener TCP",
+                    (IpProvenance::Automatic, Some(_)) => "listener TCP + UDP",
+                    (IpProvenance::Manual, None) => "explicit TCP",
+                    (IpProvenance::Manual, Some(_)) => "explicit TCP + UDP",
+                }),
+                dialable_on_thin_client: true,
+            },
+            StagedWay::Direct(StagedDirectWay::Hostname(host)) => Self {
+                address: host.to_string(),
+                kind: "direct_hostname",
+                provenance: match host.provenance {
+                    HostnameProvenance::Persistent => "persistent",
+                    HostnameProvenance::InviteOnly => "invite_only",
+                },
+                port_note: Some(match (host.follows_listener, host.ports.udp) {
+                    (true, None) => "follows listener",
+                    (true, Some(_)) => "follows listener (TCP + UDP)",
+                    (false, None) => "explicit TCP",
+                    (false, Some(_)) => "explicit TCP + UDP",
+                }),
+                dialable_on_thin_client: true,
+            },
+            StagedWay::Wsl { port } => Self {
+                address: format!("WSL vsock {port}"),
+                kind: "wsl",
+                provenance: "wsl",
+                port_note: None,
+                dialable_on_thin_client: false,
+            },
+            StagedWay::Relay(relay) => Self {
+                address: relay.clone(),
+                kind: "relay",
+                provenance: "relay",
+                port_note: None,
+                dialable_on_thin_client: true,
+            },
+        }
+    }
 }

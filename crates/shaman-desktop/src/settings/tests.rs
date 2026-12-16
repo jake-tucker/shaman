@@ -5900,15 +5900,40 @@ fn orchestration_shows_passive_serving_summary_and_coalesced_remote_check() {
                 unreachable: Some(UnreachableReason::RelayLoginNeeded {
                     relay: "https://relay.example.com".to_owned(),
                 }),
+                wrong_pin: false,
                 host: None,
             }),
         },
     );
     assert!(find(&rt, &remote_part_key("studio", "login-remedy")).is_some());
 
-    // Wrong-pin attempt reports mismatch without ever claiming revoked.
-    rt.update(|w, _| w.settings.serving.record_wrong_pin_for_test(&remote));
-    rt.frame(0.0);
+    // Wrong-pin attempt arrives via typed `RemoteHealth::wrong_pin` without
+    // ever claiming revoked or altering the saved pairing.
+    press(&mut rt, &remote_part_key("studio", "check"));
+    let second_check_asks: Vec<_> = asked(&mut replies)
+        .into_iter()
+        .filter_map(|ask| match ask {
+            Ask::Own(OwnRequest::CheckRemoteConnectivity { request_id, remote }) => {
+                Some((request_id, remote))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(second_check_asks.len(), 1);
+    crate::testing::hand_own(
+        &mut rt,
+        OwnAnswer::RemoteConnectivityChecked {
+            request_id: second_check_asks[0].0,
+            remote: "studio".to_owned(),
+            result: Ok(RemoteHealth {
+                protocol_version: None,
+                status: RemoteStatus::Unavailable,
+                unreachable: None,
+                wrong_pin: true,
+                host: None,
+            }),
+        },
+    );
     let wrong_pin = text_of(&rt, &remote_part_key("studio", "wrong-pin"));
     assert_eq!(wrong_pin, WRONG_PIN_ATTEMPT_MESSAGE);
     assert!(!wrong_pin.to_lowercase().contains("revoked"));
@@ -5922,5 +5947,16 @@ fn orchestration_shows_passive_serving_summary_and_coalesced_remote_check() {
     assert!(
         find(&rt, &remote_part_key("studio", "wrong-pin")).is_none(),
         "way change must expire prior check observation"
+    );
+
+    // Turning the listener off hides the open-listener disclosure notice even
+    // while `serving.enabled` stays true (disclosure comes strictly from the model).
+    land(
+        &mut rt,
+        server(ManagedEvent::ServingListener(ListenerState::Off)),
+    );
+    assert!(
+        find(&rt, SUMMARY_DISCLOSURE_KEY).is_none(),
+        "open-listener disclosure must not render when listener is off"
     );
 }

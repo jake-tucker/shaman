@@ -802,6 +802,7 @@ mod tests {
                             status: shaman_protocol::RemoteStatus::Available,
                             unreachable: None,
                             host: None,
+                            wrong_pin: false,
                         })
                         .unwrap();
                         recorded.lock().unwrap().push(format!("end:{target}"));

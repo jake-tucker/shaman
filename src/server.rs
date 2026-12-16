@@ -3987,6 +3987,7 @@ async fn probe_remote(
                 status: RemoteStatus::Unavailable,
                 unreachable: None,
                 host: None,
+                wrong_pin: true,
             })
             .into_response();
         }
@@ -3996,6 +3997,7 @@ async fn probe_remote(
                 status: RemoteStatus::Revoked,
                 unreachable: None,
                 host: None,
+                wrong_pin: false,
             })
             .into_response(),
             SessionErrorCode::PairingConnectionFailed => Json(RemoteHealth {
@@ -4003,6 +4005,7 @@ async fn probe_remote(
                 status: RemoteStatus::Unavailable,
                 unreachable: error.unreachable,
                 host: None,
+                wrong_pin: false,
             })
             .into_response(),
             _ => pairing_error_response(error.into_pairing_failure()),

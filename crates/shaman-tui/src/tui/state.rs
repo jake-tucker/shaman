@@ -2232,13 +2232,17 @@ impl TuiState {
         )
     }
 
+    fn serve_ways_from<'a>(
+        listener: &'a ListenerState,
+        relays: &'a RelayOverlay,
+        model: &'a ClientModel,
+    ) -> ServeWays<'a> {
+        ServeWays::with_hostnames(listener, relays, &model.settings().serving.hostnames)
+    }
+
     /// What the ways `/serve` may offer stand on, as they stand now.
     pub(super) fn serve_ways(&self) -> ServeWays<'_> {
-        ServeWays::with_hostnames(
-            &self.serving_listener,
-            &self.relay_overlay,
-            &self.model.settings().serving.hostnames,
-        )
+        Self::serve_ways_from(&self.serving_listener, &self.relay_overlay, &self.model)
     }
 
     /// Has `/serve`'s overlay do `act` with the ways as they stand now.
@@ -2251,11 +2255,7 @@ impl TuiState {
         &mut self,
         act: impl FnOnce(&mut ServeOverlay, ServeWays<'_>) -> T,
     ) -> T {
-        let ways = ServeWays::with_hostnames(
-            &self.serving_listener,
-            &self.relay_overlay,
-            &self.model.settings().serving.hostnames,
-        );
+        let ways = Self::serve_ways_from(&self.serving_listener, &self.relay_overlay, &self.model);
         act(&mut self.serve_overlay, ways)
     }
 
@@ -2268,11 +2268,7 @@ impl TuiState {
 
     /// Moves the keys `step` rows on in `/serve`'s overlay.
     fn step_serve(&mut self, step: isize) {
-        let ways = ServeWays::with_hostnames(
-            &self.serving_listener,
-            &self.relay_overlay,
-            &self.model.settings().serving.hostnames,
-        );
+        let ways = Self::serve_ways_from(&self.serving_listener, &self.relay_overlay, &self.model);
         self.serve_overlay.step(ways, self.model.peers(), step);
     }
 
@@ -4389,6 +4385,10 @@ pub enum ApplicationEvent {
         /// Why the Server's identity key could not be got, where that is why.
         identity_problem: Option<Box<crate::protocol::IdentityKeyProblem>>,
     },
+    /// Updated live direct listener addresses observed after an invite was
+    /// issued, used for stale-invite detection without mutating the fixed
+    /// invite string.
+    ServingAddressesUpdated(Vec<std::net::SocketAddr>),
     /// The Invite `request` asked for, issued.
     InviteIssued {
         request: ServeRequest,
@@ -5143,6 +5143,10 @@ pub enum ApplicationTransition {
     BeginServing {
         request: ServeRequest,
     },
+    /// Refresh the machine's live direct listener addresses while Serving is
+    /// already open and an invite is displayed, answering with
+    /// [`ApplicationEvent::ServingAddressesUpdated`].
+    RefreshServingAddresses,
     /// Issue a fresh Invite offering exactly the ways the reader chose, and
     /// answer with [`ApplicationEvent::InviteIssued`] or
     /// [`ApplicationEvent::InviteIssuanceFailed`], either naming `request`.
@@ -5554,6 +5558,34 @@ impl Application {
     pub fn with_intervention_arming_delay(mut self, delay: Duration) -> Self {
         self.state.intervention_arming_delay = delay;
         self
+    }
+
+    /// Enables or disables staged Phase 1 direct ways in `/serve` (defaults to
+    /// `false` until the #1177 cutover).
+    pub fn set_staged_serve_direct_ways(&mut self, enabled: bool) {
+        self.state.serve_overlay.set_staged_direct_ways(enabled);
+    }
+
+    /// Adds a validated invite-only hostname (`HOST` or `HOST:PORT`) to the
+    /// active staged `/serve` draft.
+    pub fn add_staged_serve_hostname(&mut self, raw: &str) -> std::result::Result<(), String> {
+        self.state.serve_overlay.add_staged_invite_hostname(raw)
+    }
+
+    /// Adds a validated manual IP endpoint (`IP:PORT` or `[IPV6]:PORT`) to the
+    /// active staged `/serve` draft.
+    pub fn add_staged_serve_manual_ip(&mut self, raw: &str) -> std::result::Result<(), String> {
+        self.state.serve_overlay.add_staged_manual_ip(raw)
+    }
+
+    /// Returns the active [`shaman_client_model::connectivity::StagedInviteDraft`]
+    /// while `/serve` is choosing ways.
+    pub fn staged_serve_draft(
+        &self,
+    ) -> Option<shaman_client_model::connectivity::StagedInviteDraft> {
+        self.state
+            .serve_overlay
+            .staged_draft(self.state.serve_ways())
     }
 
     /// The one-shot delay remaining before an optimistic Session shell should
@@ -6368,6 +6400,12 @@ impl Application {
                     self.state
                         .open_identity_problem(identity_problem, IdentityUse::Serve);
                 }
+                Ok(ApplicationTransition::Continue)
+            }
+            ApplicationEvent::ServingAddressesUpdated(addresses) => {
+                self.state
+                    .serve_overlay
+                    .update_live_direct_addresses(addresses);
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::InviteIssued { request, invite } => {
@@ -10532,8 +10570,17 @@ impl Application {
                 let resolve_launch = matches!(&event, ManagedEvent::Connected(_))
                     && !self.state.initial_context_resolved
                     && *self.state.model.outlook() == Outlook::Local;
+                let refresh_serving_addresses = matches!(
+                    &event,
+                    ManagedEvent::ServingListener(state) if state.reachable_by_others()
+                ) && self.state.serve_overlay.has_live_invite();
                 let had_session = self.state.model.open().projection().is_some();
                 let applied = self.state.apply(event);
+                if refresh_serving_addresses {
+                    self.state
+                        .asked_again
+                        .push(ApplicationTransition::RefreshServingAddresses);
+                }
                 // Answering as another build, the Server was updated under
                 // this Client, which leaves to hand over to the new one.
                 if let Some(handoff) = applied.update_handoff {

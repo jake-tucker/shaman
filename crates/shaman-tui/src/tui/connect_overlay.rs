@@ -183,6 +183,9 @@ enum RemoteProbeStatus {
     Unavailable(String),
     /// Unavailable for a reason its user can do something about.
     Unreachable(UnreachableReason),
+    /// An endpoint answered TLS with a different server identity pin; this
+    /// attempt failed alone without revoking the saved pairing (ADR-0120).
+    WrongPin,
     Revoked,
 }
 
@@ -198,6 +201,9 @@ impl RemoteProbeStatus {
     }
 
     fn probed(health: RemoteHealth) -> Self {
+        if health.wrong_pin {
+            return Self::WrongPin;
+        }
         match (health.status, health.unreachable) {
             (RemoteStatus::Unavailable, Some(reason)) => Self::Unreachable(reason),
             (status, _) => Self::remembered(status),
@@ -1820,8 +1826,18 @@ impl ConnectOverlay {
             Some(RemoteProbeStatus::Unreachable(reason)) => {
                 format!("Unavailable · {}", unreachable_reason::brief(reason))
             }
+            Some(RemoteProbeStatus::WrongPin) => "Unavailable · wrong server identity".to_owned(),
             Some(RemoteProbeStatus::Revoked) => "Revoked".to_owned(),
         }
+    }
+
+    /// Whether the most recent explicit Check connectivity for `name` observed
+    /// a mismatched server identity pin (attempt-scoped; never revoked).
+    pub(super) fn is_wrong_pin(&self, name: &str) -> bool {
+        matches!(
+            self.remote_statuses.get(name),
+            Some(RemoteProbeStatus::WrongPin)
+        )
     }
 
     /// Why the selected Remote cannot be reached, in full, where its user can
@@ -1833,6 +1849,9 @@ impl ConnectOverlay {
         let remote = self.known_remotes.get(selected.checked_sub(1)?)?;
         match self.remote_statuses.get(&remote.name)? {
             RemoteProbeStatus::Unreachable(reason) => Some(unreachable_reason::in_full(reason)),
+            RemoteProbeStatus::WrongPin => {
+                Some(shaman_client_model::connectivity::WRONG_PIN_ATTEMPT_MESSAGE.to_owned())
+            }
             _ => None,
         }
     }

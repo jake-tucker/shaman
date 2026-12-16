@@ -201,6 +201,13 @@ pub struct Redemption {
     pub replacing: bool,
 }
 
+/// Shared default Phase 1 Check connectivity concurrency limit for direct
+/// attempts (Spec #1168 Phase 1, ADR-0119).
+pub const DEFAULT_CHECK_MAX_CONCURRENT_DIRECT: usize = 4;
+
+/// Shared default Phase 1 Check connectivity total deadline (Spec #1168 Phase 1).
+pub const DEFAULT_CHECK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// How one way of a Remote stood when it was last asked.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WayStanding {
@@ -2263,11 +2270,13 @@ impl Redeemer {
             // saying why where its user can do something about it.
             Err(ProbeConnectionError::Unreached(failures)) => {
                 let failure = remote_unreached_failure(&failures);
+                let wrong_pin = matches!(failures.primary(), PrimaryUnreached::WrongPin);
                 let health = RemoteHealth {
                     protocol_version: None,
                     status: RemoteStatus::Unavailable,
                     unreachable: failure.unreachable,
                     host: None,
+                    wrong_pin,
                 };
                 self.record_remote_status(&remote, health.status, started);
                 Ok(RemoteProbe {
@@ -2286,6 +2295,7 @@ impl Redeemer {
                     status: RemoteStatus::Unavailable,
                     unreachable: error.unreachable,
                     host: None,
+                    wrong_pin: false,
                 };
                 self.record_remote_status(&remote, health.status, started);
                 Ok(RemoteProbe::answered(health))
@@ -2304,8 +2314,12 @@ impl Redeemer {
         &self,
         name: &str,
     ) -> std::result::Result<Vec<(Way, WayStanding)>, PairingFailure> {
-        self.probe_ways_bounded(name, 4, std::time::Duration::from_secs(10))
-            .await
+        self.probe_ways_bounded(
+            name,
+            DEFAULT_CHECK_MAX_CONCURRENT_DIRECT,
+            DEFAULT_CHECK_DEADLINE,
+        )
+        .await
     }
 
     /// Bounded connectivity check over each way of Remote `name` alone, using
@@ -3667,6 +3681,7 @@ impl Redeemer {
                                     status,
                                     unreachable: None,
                                     host: health.host,
+                                    wrong_pin: false,
                                 }),
                                 grant,
                             })
@@ -3689,6 +3704,7 @@ impl Redeemer {
                                 status,
                                 unreachable: None,
                                 host: None,
+                                wrong_pin: false,
                             }),
                             grant: None,
                         }),
@@ -3724,6 +3740,7 @@ impl Redeemer {
                         status: RemoteStatus::Revoked,
                         unreachable: None,
                         host: None,
+                        wrong_pin: false,
                     });
                 }
                 // Obsolete or superseded 401: never surface a stale revocation
@@ -3738,6 +3755,7 @@ impl Redeemer {
                         .unwrap_or(RemoteStatus::Unavailable),
                     unreachable: None,
                     host: None,
+                    wrong_pin: false,
                 })
             }
             ProbeAnswer::Health { health, grant } => {

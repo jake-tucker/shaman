@@ -231,8 +231,10 @@ fn serve_enables_serving_and_invites_only_the_selected_candidate_ways() {
         ways.contains("[x] Automatic direct ways (2 addresses)"),
         "{ways}"
     );
-    assert!(ways.contains("direct TCP: 10.0.0.8:7443"), "{ways}");
-    assert!(ways.contains("direct TCP: 192.168.1.24:7443"), "{ways}");
+    assert!(
+        ways.contains("direct TCP: 10.0.0.8:7443, 192.168.1.24:7443"),
+        "{ways}"
+    );
 
     // All eligible automatic direct addresses are offered together unless omitted.
     let ApplicationTransition::IssueInvite { issuance, .. } =
@@ -1249,7 +1251,9 @@ fn serve_disclosure_omission_stale_regenerate_and_passive_summary() {
     );
 
     // Opening invite creation shows all-peer disclosure (including paused peers)
-    // and replaces per-IP selection with automatic direct-way omission.
+    // even at 80 × 24 with many direct addresses, keeps pre-cutover configured
+    // hostnames out of the live offered-ways picker so nothing is silently
+    // dropped, and replaces per-IP selection with automatic direct-way omission.
     let ApplicationTransition::BeginServing { request } =
         press(&mut application, KeyCode::Char('i'))
     else {
@@ -1261,29 +1265,80 @@ fn serve_disclosure_omission_stale_regenerate_and_passive_summary() {
             settings: None,
             candidates: vec![
                 Way::Direct(SocketAddr::from((Ipv4Addr::new(10, 0, 0, 8), 7443))),
+                Way::Direct(SocketAddr::from((Ipv4Addr::new(10, 0, 0, 9), 7443))),
                 Way::Direct(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 24), 7443))),
+                Way::Direct(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 25), 7443))),
             ],
             addresses_unavailable: None,
         })
         .expect("prepare serving candidates");
-    let picker = rendered_application_rows_at(&application, 140, 26)
+    let picker_80x24 = rendered_application_rows_at(&application, 80, 24)
         .join(" ")
         .replace('│', " ")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
     assert!(
-        picker.contains("every enrolled peer, including paused and relay-only peers"),
-        "{picker}"
+        picker_80x24.contains("every enrolled peer, including paused and relay-only peers"),
+        "all-peer disclosure must remain visible at 80×24 with many addresses: {picker_80x24}"
     );
     assert!(
-        picker.contains("Automatic direct ways (2 addresses, 1 configured hostname)"),
-        "{picker}"
+        picker_80x24.contains("Automatic direct ways (4 addresses)"),
+        "live pre-cutover picker must not show unactivated configured hostnames as offered: {picker_80x24}"
     );
     assert!(
-        picker.contains("configured hostname: workstation.home.arpa"),
-        "{picker}"
+        !picker_80x24.contains("1 configured hostname"),
+        "pre-cutover live picker must not display silently dropped hostnames: {picker_80x24}"
     );
+
+    // Staged Phase 1 `/serve` seam enables configured hostnames, invite-only
+    // hostnames, and manual IP endpoints through `StagedInviteDraft` -> `StagedOffer::build`.
+    application.set_staged_serve_direct_ways(true);
+    application
+        .add_staged_serve_hostname("edge.home.arpa:8443")
+        .expect("add invite-only hostname");
+    application
+        .add_staged_serve_manual_ip("198.51.100.10:8443")
+        .expect("add manual IP endpoint");
+    let staged_picker = rendered_application_rows_at(&application, 120, 26)
+        .join(" ")
+        .replace('│', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        staged_picker.contains("Automatic direct ways (4 addresses, 1 configured hostname)"),
+        "{staged_picker}"
+    );
+    assert!(
+        staged_picker.contains("edge.home.arpa:8443"),
+        "{staged_picker}"
+    );
+    assert!(
+        staged_picker.contains("198.51.100.10:8443"),
+        "{staged_picker}"
+    );
+    let staged_ways = application
+        .staged_serve_draft()
+        .expect("staged draft available while choosing")
+        .materialize_ways()
+        .expect("valid staged offer");
+    assert!(
+        staged_ways
+            .iter()
+            .any(|w| w.address == "workstation.home.arpa:7443")
+    );
+    assert!(
+        staged_ways
+            .iter()
+            .any(|w| w.address == "edge.home.arpa:8443")
+    );
+    assert!(
+        staged_ways
+            .iter()
+            .any(|w| w.address == "198.51.100.10:8443")
+    );
+    application.set_staged_serve_direct_ways(false);
 
     // Omitting automatic direct ways with no relay/WSL leaves no usable ways.
     assert_eq!(
@@ -1322,9 +1377,13 @@ fn serve_disclosure_omission_stale_regenerate_and_passive_summary() {
         })
         .expect("receive fixed invite");
 
-    // Changing the listener marks the issued invite stale without mutating the
-    // fixed invite copied across delivery methods; `r` starts regeneration.
-    deliver_listener(&mut application, open_at(7999));
+    // Live address updates through `ServingAddressesUpdated` mark the issued
+    // invite stale without mutating its fixed string (even on the same port).
+    application
+        .handle_event(ApplicationEvent::ServingAddressesUpdated(vec![
+            SocketAddr::from((Ipv4Addr::new(10, 0, 0, 99), 7443)),
+        ]))
+        .expect("update live direct addresses");
     let stale_view = rendered_application_rows_at(&application, 120, 26)
         .join(" ")
         .replace('│', " ")

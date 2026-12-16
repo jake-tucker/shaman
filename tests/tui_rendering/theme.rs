@@ -409,6 +409,7 @@ fn a_remote_outlook_keeps_reading_the_clients_config_root() {
                 protocol_version: Some(1),
                 status: RemoteStatus::Available,
                 unreachable: None,
+                wrong_pin: false,
                 host: None,
             }),
         })

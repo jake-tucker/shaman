@@ -15,9 +15,9 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 use shaman_client_model::{
     connection::{relay_login_command, unreachable_reason_actionable_in_full},
     connectivity::{
-        ALL_PEER_DISCLOSURE, BrowsingDiscoveryState, CHECK_CONNECTIVITY_LABEL,
-        PAUSED_ACCESS_REMEDY, PassiveRemoteDetails, PassiveServingSummary, PresentedWay,
-        PresentedWayOrigin, PresentedWayStanding, WRONG_PIN_ATTEMPT_MESSAGE,
+        BrowsingDiscoveryState, CHECK_CONNECTIVITY_LABEL, PAUSED_ACCESS_REMEDY,
+        PassiveRemoteDetails, PassiveServingSummary, PresentedWay, PresentedWayOrigin,
+        PresentedWayStanding, WRONG_PIN_ATTEMPT_MESSAGE,
     },
     identity_copy::describe_saved_identity,
     status::StatusRole,
@@ -44,8 +44,7 @@ pub(crate) const REMOTES_EMPTY_KEY: &str = "settings-remotes-empty";
 
 pub(crate) const SUMMARY_HEADING: &str = "Serving status";
 pub(crate) const REMOTES_HEADING: &str = "Paired remotes";
-pub(crate) const NO_REMOTES: &str =
-    "No paired remotes yet. Pair another machine from `/connect` or `shaman pair`.";
+pub(crate) const NO_REMOTES: &str = "No paired remotes yet.";
 
 pub(crate) fn remote_row_key(name: &str) -> String {
     format!("settings-remote-{name}")
@@ -78,7 +77,7 @@ pub(crate) struct ServingView {
     /// Remote whose full fingerprint was copied most recently.
     copied_fingerprint: Option<String>,
     /// Optional local-network permission override for browsing discovery
-    /// presentation (defaults to `InactivePreCutover` until Phase 1 cutover).
+    /// presentation (defaults to `StagedOff` until Phase 1 cutover).
     browsing_discovery: Option<BrowsingDiscoveryState>,
     next_request_id: u64,
 }
@@ -99,19 +98,6 @@ impl ServingView {
     #[cfg(test)]
     pub(crate) fn set_browsing_discovery_for_test(&mut self, state: BrowsingDiscoveryState) {
         self.browsing_discovery = Some(state);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn record_wrong_pin_for_test(&mut self, remote: &Remote) {
-        self.observations.insert(
-            remote.name.clone(),
-            RemoteObservation {
-                ways: remote.ways.clone(),
-                base_status: remote.status,
-                health: Err(WRONG_PIN_ATTEMPT_MESSAGE.to_owned()),
-                wrong_pin: true,
-            },
-        );
     }
 }
 
@@ -159,10 +145,7 @@ impl Window {
         };
         let ways = listed.ways.clone();
         let base_status = listed.status;
-        let wrong_pin = matches!(
-            &result,
-            Err(failure) if failure.message.to_lowercase().contains("identity key did not match")
-        );
+        let wrong_pin = result.as_ref().is_ok_and(|health| health.wrong_pin);
         self.settings.serving.observations.insert(
             remote,
             RemoteObservation {
@@ -220,7 +203,7 @@ pub(super) fn summary_section(window: &Window, _stacked: bool, kit: &Kit) -> El 
         serving,
         listener,
         serving.relays.clone(),
-        window.model.peers().len(),
+        Some(window.model.peers().len()),
         false,
     );
 
@@ -263,9 +246,7 @@ pub(super) fn summary_section(window: &Window, _stacked: bool, kit: &Kit) -> El 
                 .wrap(),
         );
 
-    if let Some(disclosure) = summary.disclosure.or_else(|| {
-        (listener.reachable_by_others() || serving.enabled).then_some(ALL_PEER_DISCLOSURE)
-    }) {
+    if let Some(disclosure) = summary.disclosure {
         card = card.child(
             text(disclosure)
                 .key(SUMMARY_DISCLOSURE_KEY)

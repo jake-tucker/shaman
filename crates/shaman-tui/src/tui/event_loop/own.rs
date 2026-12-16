@@ -490,6 +490,9 @@ impl TuiClient {
             ApplicationTransition::BeginServing { request } => {
                 spawn_serving_preparation(managed.administration(), request, pairing());
             }
+            ApplicationTransition::RefreshServingAddresses => {
+                spawn_serving_addresses_refresh(managed.administration(), pairing());
+            }
             ApplicationTransition::IssueInvite { request, issuance } => {
                 spawn_invite_issuance(managed.administration(), request, issuance, pairing());
             }
@@ -805,6 +808,7 @@ pub(super) enum PairingResult {
         error: String,
         identity_problem: Option<Box<crate::protocol::IdentityKeyProblem>>,
     },
+    ServingAddressesRefreshed(Vec<std::net::SocketAddr>),
     InviteIssued {
         request: crate::tui::ServeRequest,
         invite: crate::protocol::IssuedInvite,
@@ -1381,6 +1385,22 @@ fn spawn_serving_preparation(
             },
         };
         let _ = results.send(result);
+    });
+}
+
+fn spawn_serving_addresses_refresh(commands: Administration, results: Answers<PairingResult>) {
+    tokio::spawn(async move {
+        if let Ok(preparation) = commands.prepare_serving().await {
+            let addresses = preparation
+                .addresses
+                .into_iter()
+                .filter_map(|way| match way {
+                    crate::protocol::Way::Direct(addr) => Some(addr),
+                    _ => None,
+                })
+                .collect();
+            let _ = results.send(PairingResult::ServingAddressesRefreshed(addresses));
+        }
     });
 }
 

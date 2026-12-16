@@ -99,8 +99,10 @@ pub use direct_hostname::{
     DirectEndpointKey, DirectHostname, DirectHostnameEndpoint, DirectIpEndpoint, DirectPorts,
     EndpointParseError, HostnameKey, HostnamePortMode, HostnameProvenance, HostnameSpec,
     IpEndpointKey, IpProvenance, MAX_DIRECT_HOSTNAMES, MAX_DNS_LABEL_BYTES,
-    MAX_DNS_NAME_ASCII_BYTES, MAX_HOSTNAME_INPUT_BYTES, ManualEndpoint, ManualIpEndpoint,
-    holdable_serving_hostname, holdable_serving_hostnames, parse_serving_hostname,
+    MAX_DNS_NAME_ASCII_BYTES, MAX_HOSTNAME_INPUT_BYTES, MAX_RELAYS, MAX_WSL_WAYS, ManualEndpoint,
+    ManualIpEndpoint, StagedDirectWay, StagedOffer, StagedOfferError, StagedOfferInput, StagedWay,
+    StagedWayDisplay, deduplicate_for_dialling, holdable_serving_hostname,
+    holdable_serving_hostnames, parse_serving_hostname,
 };
 pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths};
 
@@ -2792,18 +2794,12 @@ pub struct ServingSettings {
     /// Persistent direct hostnames (`HOST` or `HOST:PORT`) offered to paired
     /// Peers while the Serving listener is open (ADR-0119, #506, #1176).
     /// Bare names follow the listener's bound port; explicit ports stay fixed.
-    #[serde(default)]
     pub hostnames: Vec<String>,
     /// Whether this Server advertises itself for private LAN rediscovery
     /// (`_shaman._tcp.local.`) while the Serving listener is open and at least
     /// one Peer is enrolled (ADR-0120, #1176). Turning this off stops LAN
     /// advertising while leaving direct connections available.
-    #[serde(default = "default_serving_discovery")]
     pub discovery: bool,
-}
-
-const fn default_serving_discovery() -> bool {
-    true
 }
 
 /// Settings describing this Server itself.
@@ -3274,10 +3270,8 @@ pub struct ServingStanding {
     pub enabled: bool,
     pub listener: ListenerState,
     /// Configured persistent direct hostnames (`serving.hostnames`).
-    #[serde(default)]
     pub hostnames: Vec<String>,
     /// Whether LAN discovery advertising (`serving.discovery`) is enabled.
-    #[serde(default = "default_serving_discovery")]
     pub discovery: bool,
 }
 
@@ -3765,6 +3759,10 @@ pub struct RemoteHealth {
     /// Machine and build metadata reported by the Remote when it answered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<RemoteHostInfo>,
+    /// Whether this probe observed an endpoint presenting a valid identity
+    /// whose full pin differed from the saved pairing (attempt-scoped; never
+    /// marks the saved pairing revoked, ADR-0120, #1176).
+    pub wrong_pin: bool,
 }
 
 /// Why a paired Remote cannot be reached, where its user can do something

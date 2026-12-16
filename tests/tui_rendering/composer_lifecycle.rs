@@ -659,6 +659,7 @@ fn turn_toward_studio(application: &mut Application) {
                 protocol_version: Some(shaman::protocol::PROTOCOL_VERSION),
                 status: shaman::protocol::RemoteStatus::Available,
                 unreachable: None,
+                wrong_pin: false,
                 host: None,
             }),
         })

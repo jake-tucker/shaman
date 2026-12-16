@@ -946,7 +946,7 @@
         case .denied:
           (
             "local network access denied",
-            "Local network discovery is blocked. Allow Local Network access for Shaman in Settings, or connect by relay or manual address."
+            "Local network access is turned off. Allow local network access in Settings to find paired servers on this network."
           )
         default:
           if lan.stagedEnabled && lan.isForeground && lan.hasPath {

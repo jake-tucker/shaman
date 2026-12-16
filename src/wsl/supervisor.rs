@@ -2190,6 +2190,7 @@ pub mod testing {
                     status,
                     unreachable: None,
                     host: None,
+                    wrong_pin,
                 },
                 wrong_pin_on_wsl: wrong_pin,
             })

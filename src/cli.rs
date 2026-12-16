@@ -324,8 +324,8 @@ impl InviteArguments {
         }
         if has_direct_extras {
             return Err(
-                "invite-only --hostname and --address ways are staged and will activate at the \
-                 phase 1 pairing cutover"
+                "custom --hostname and --address invite options are not yet supported by this \
+                 server; omit them to issue an invite with this server's current ways"
                     .to_owned(),
             );
         }
@@ -421,8 +421,8 @@ pub async fn serving_status_lines(
     let peer_count = administration
         .list_peers()
         .await
-        .map(|peers| peers.len())
-        .unwrap_or(0);
+        .ok()
+        .map(|peers| peers.len());
     let settings = crate::protocol::ServingSettings {
         enabled: standing.enabled,
         hostnames: standing.hostnames,
@@ -485,10 +485,27 @@ async fn invite(mut config: ManagedClientConfig, arguments: InviteArguments) -> 
     {
         return code;
     }
-    match client.offer_invite(request).await {
-        Ok(InviteOfferAnswer::Issued(offered)) => {
-            print_invite(&offered, arguments.json, &mut out, &mut err)
+    // Explain all-peer disclosure BEFORE issuance whenever the serving listener
+    // is already open on the network — including for `--no-addresses` and
+    // relay-only invites (ADR-0119, #1176).
+    let disclosed_before = match client.administration().serving_standing().await {
+        Ok(standing) if standing.listener.reachable_by_others() => {
+            say(
+                &mut err,
+                shaman_client_model::connectivity::ALL_PEER_DISCLOSURE,
+            );
+            true
         }
+        _ => false,
+    };
+    match client.offer_invite(request).await {
+        Ok(InviteOfferAnswer::Issued(offered)) => print_invite(
+            &offered,
+            arguments.json,
+            disclosed_before,
+            &mut out,
+            &mut err,
+        ),
         Ok(refused) => invite_refused(&refused, &mut err),
         Err(error) => failed(&error, &mut err),
     }
@@ -1105,6 +1122,7 @@ fn printed_way(way: &Way) -> PrintedWay {
 fn print_invite(
     offered: &OfferedInvite,
     json: bool,
+    disclosed_before: bool,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> u8 {
@@ -1128,7 +1146,13 @@ fn print_invite(
     for way in &issued.ways {
         say(err, &format!("It offers {way}"));
     }
-    if issued.ways.iter().any(|way| matches!(way, Way::Direct(_))) {
+    // If issuing this invite just opened/recovered the serving listener, show
+    // all-peer disclosure once even if it was off before `offer_invite`.
+    let listener_opened = matches!(
+        offered.serving,
+        Some(ServingChange::TurnedOn | ServingChange::Recovered)
+    ) || issued.ways.iter().any(|way| matches!(way, Way::Direct(_)));
+    if !disclosed_before && listener_opened {
         say(err, shaman_client_model::connectivity::ALL_PEER_DISCLOSURE);
     }
     say(
@@ -1334,7 +1358,7 @@ mod tests {
         // no short code / no QR ANSI escapes on stderr.
         let (mut out, mut err) = (Vec::new(), Vec::new());
         assert_eq!(
-            print_invite(&offered_v2, false, &mut out, &mut err),
+            print_invite(&offered_v2, false, false, &mut out, &mut err),
             SUCCESS
         );
         assert_eq!(said(&out), format!("{}\n", qr_code::SYNTHETIC_V2_LAN_RELAY));
@@ -1347,7 +1371,10 @@ mod tests {
         // JSON output: carries invite, ways, capabilities, posture_ceiling,
         // and explicitly omits `short_code`.
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        assert_eq!(print_invite(&offered_v2, true, &mut out, &mut err), SUCCESS);
+        assert_eq!(
+            print_invite(&offered_v2, true, false, &mut out, &mut err),
+            SUCCESS
+        );
         let parsed = serde_json::from_slice::<serde_json::Value>(&out).unwrap();
         assert!(
             !parsed.as_object().unwrap().contains_key("short_code"),
@@ -1379,7 +1406,7 @@ mod tests {
         // Broken stdout fails cleanly without leaking the v2 invite to stderr.
         let mut err = Vec::new();
         assert_eq!(
-            print_invite(&offered_v2, false, &mut Closed, &mut err),
+            print_invite(&offered_v2, false, false, &mut Closed, &mut err),
             FAILED
         );
         assert!(said(&err).contains("could not print the invite"));
@@ -1480,9 +1507,13 @@ mod tests {
             json: false,
             identity: None,
         };
-        // Live pre-cutover request keeps unavailable wire features out until #1177.
-        let staged_err = args.request().unwrap_err();
-        assert!(staged_err.contains("staged"), "{staged_err}");
+        // Live pre-cutover request keeps unavailable wire features out until #1177
+        // using plain user-facing wording (no internal planning jargon).
+        let err = args.request().unwrap_err();
+        assert!(err.contains("not yet supported"), "{err}");
+        assert!(!err.to_ascii_lowercase().contains("phase 1"), "{err}");
+        assert!(!err.to_ascii_lowercase().contains("cutover"), "{err}");
+        assert!(!err.to_ascii_lowercase().contains("staged"), "{err}");
 
         // Staged offer accepts repeatable --hostname + --address with --no-addresses.
         let offer = args
@@ -1669,5 +1700,45 @@ mod tests {
         .unwrap();
         assert_eq!(relay_only_closed.display_entries().len(), 1);
         assert_eq!(relay_only_closed.display_entries()[0].kind, "relay");
+    }
+
+    #[test]
+    fn cli_disclosure_does_not_duplicate_when_printed_before_issuance_and_applies_on_listener_open()
+    {
+        let offered_relay_opened = OfferedInvite {
+            serving: Some(ServingChange::TurnedOn),
+            issued: IssuedInvite {
+                invite: "shaman-v2-RELAYONLY".to_owned().into(),
+                serial: 1,
+                ways: vec![Way::Relay("https://relay.example.com".to_owned())],
+            },
+            grant: crate::protocol::PeerGrantPreset::Operate.grant(),
+            left_out: Vec::new(),
+            not_answering: Vec::new(),
+            expires_in_seconds: 900,
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(
+            print_invite(&offered_relay_opened, false, false, &mut out, &mut err),
+            SUCCESS
+        );
+        let stderr = said(&err);
+        assert_eq!(
+            stderr
+                .matches(shaman_client_model::connectivity::ALL_PEER_DISCLOSURE)
+                .count(),
+            1,
+            "turning the listener on prints disclosure even on a relay-only invite: {stderr}"
+        );
+
+        let (mut out2, mut err2) = (Vec::new(), Vec::new());
+        assert_eq!(
+            print_invite(&offered_relay_opened, false, true, &mut out2, &mut err2),
+            SUCCESS
+        );
+        assert!(
+            !said(&err2).contains(shaman_client_model::connectivity::ALL_PEER_DISCLOSURE),
+            "already-disclosed pre-issuance notice is not printed a second time"
+        );
     }
 }

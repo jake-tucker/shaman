@@ -1908,6 +1908,9 @@ impl RunLoop {
                 error,
                 identity_problem,
             },
+            PairingResult::ServingAddressesRefreshed(addresses) => {
+                ApplicationEvent::ServingAddressesUpdated(addresses)
+            }
             PairingResult::InviteIssued { request, invite } => {
                 ApplicationEvent::InviteIssued { request, invite }
             }

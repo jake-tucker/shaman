@@ -241,7 +241,7 @@ fn serving_lines(state: &TuiState, width: u16, theme: &Theme) -> Vec<Line<'stati
     let discovery = ServingDiscoveryState::of(
         &state.settings().serving,
         ways.listener,
-        state.model.peers().len(),
+        Some(state.model.peers().len()),
         false,
     );
     let mut meta = format!("LAN discovery: {}", discovery.words());
