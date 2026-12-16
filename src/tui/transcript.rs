@@ -4844,6 +4844,9 @@ fn push_visual_block(
     ]));
 
     let content_width = width.saturating_sub(INDENT);
+    // A chrome-only blank row so layout reserves the still's exact height
+    // while text selection skips it instead of copying blank lines.
+    let reserved_row = || StyledLine::from(vec![StyledSpan::chrome(" ", Style::default())]);
     match visual_previews.presentation(&visual.visual_id, visual.measurements, content_width) {
         VisualPresentationState::TextOnly => {}
         VisualPresentationState::Loading { columns, rows } => {
@@ -4853,7 +4856,7 @@ fn push_visual_block(
                 StyledSpan::chrome("Loading visual preview…", theme.text.subdued),
             ]));
             for _ in 1..rows {
-                lines.push(StyledLine::default());
+                lines.push(reserved_row());
             }
             projected.push(ProjectedVisualStill {
                 start,
@@ -4867,7 +4870,7 @@ fn push_visual_block(
         VisualPresentationState::Ready { columns, rows } => {
             let start = lines.len();
             for _ in 0..rows {
-                lines.push(StyledLine::default());
+                lines.push(reserved_row());
             }
             projected.push(ProjectedVisualStill {
                 start,

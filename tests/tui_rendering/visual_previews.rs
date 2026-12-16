@@ -1,13 +1,13 @@
 //! Still previews of published HTML visuals in the TUI (`#1226`, `#1211`):
 //! Kitty, iTerm2, Sixel, and text-only terminals, `transcript.image_previews`
-//! preference, loading and failure states, unresolved and streaming references,
+//! setting, loading and failure states, unresolved and streaming references,
 //! resize re-encoding without re-fetching, scrolling without partial images,
 //! overlays cleanly obscuring visuals, folded turns and hidden tool calls,
 //! unplaced settled-turn visuals, and Mermaid remaining on mmdflux Unicode
 //! regardless of terminal graphics capability.
 
 use crossterm::event::{
-    Event as InputEvent, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind,
+    Event as InputEvent, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use image::DynamicImage;
 use ratatui::buffer::{Buffer, Cell};
@@ -17,7 +17,8 @@ use shaman::{
         Activity, ActivityId, ActivityStatus, BROKER_SERVER_NAME, EffectiveSettings, Message,
         MessageId, MessageRole, MessageStatus, PUBLISH_VISUAL_TOOL, PublishVisualResult, SessionId,
         SessionReference, SessionRevision, SessionSnapshot, SessionStatus, SidebarVisibility,
-        ToolCallVisibility, TranscriptItem, TurnId, TurnStatus, VisualId, VisualMeasurements,
+        TextSelectionCopy, ToolCallVisibility, TranscriptItem, TurnId, TurnStatus, VisualId,
+        VisualMeasurements,
     },
     tui::{
         Application, ApplicationEvent, ApplicationTransition, CellSize, GraphicsProtocol,
@@ -89,7 +90,7 @@ macro_rules! in_every_protocol {
 
 in_every_protocol!(
     placed_visual_reserves_measured_rows_and_draws_still_without_layout_shift,
-    image_preview_preference_toggles_between_still_and_text_only,
+    image_preview_setting_toggles_between_still_and_text_only,
     failed_still_fetch_preserves_title_readable_reason_and_description,
     partially_scrolled_visual_leaves_reserved_rows_blank_and_draws_when_whole,
     overlays_obscure_intersecting_visuals_cleanly_and_restore_when_closed,
@@ -496,7 +497,7 @@ fn placed_visual_reserves_measured_rows_and_draws_still_without_layout_shift(
     assert!(take_visual_fetches(&mut application).is_empty());
 }
 
-fn image_preview_preference_toggles_between_still_and_text_only(protocol: GraphicsProtocol) {
+fn image_preview_setting_toggles_between_still_and_text_only(protocol: GraphicsProtocol) {
     let workspace = workspace_dir();
     let mut application = build_app(workspace.path(), graphics_facts(protocol), |settings| {
         settings.transcript.image_previews = false;
@@ -530,7 +531,7 @@ fn image_preview_preference_toggles_between_still_and_text_only(protocol: Graphi
     assert_eq!(
         desc_row,
         title_row + 1,
-        "text-only preference reserves no blank image rows"
+        "text-only setting reserves no blank image rows"
     );
 
     // Re-enabling image_previews starts fetching and draws the still.
@@ -1246,4 +1247,71 @@ fn kitty_iterm2_and_sixel_reserve_and_cover_the_same_cells_for_html_visuals() {
     for protocol in [GraphicsProtocol::Iterm2, GraphicsProtocol::Sixel] {
         assert_eq!(normalized_frames(protocol), kitty, "{protocol} parity");
     }
+}
+
+#[test]
+fn copying_across_rendered_visual_skips_reserved_still_rows() {
+    let workspace = workspace_dir();
+    let mut application = build_app(
+        workspace.path(),
+        graphics_facts(GraphicsProtocol::Kitty),
+        |settings| {
+            settings.text_selection.copy = TextSelectionCopy::Release;
+        },
+    );
+    let mut snapshot = base_single_turn_snapshot(workspace.path(), TurnStatus::Completed);
+    let turn_id = snapshot.turns[0].id;
+    push_visual(
+        &mut snapshot,
+        turn_id,
+        VIS_A,
+        "Copyable chart",
+        "Meaningful summary stays intact.",
+        800,
+        400,
+    );
+    push_message(
+        &mut snapshot,
+        turn_id,
+        MessageRole::Agent,
+        MessageStatus::Completed,
+        &format!("[Copyable chart](shaman-visual://{VIS_A})"),
+    );
+    attach(&mut application, &snapshot);
+
+    rendered_application_frame(&application, WIDTH, HEIGHT);
+    let fetches = take_visual_fetches(&mut application);
+    assert_eq!(fetches.len(), 1);
+    answer_visual_fetch(&mut application, &fetches[0], 800, 400);
+
+    let ready = rendered_application_frame(&application, WIDTH, HEIGHT);
+    let start = text_position(&ready, "Copyable chart");
+    let end_anchor = text_position(&ready, "intact.");
+    let end = (end_anchor.0 + "intact.".len() as u16 - 1, end_anchor.1);
+
+    let mouse = |kind: MouseEventKind, pos: (u16, u16)| {
+        InputEvent::Mouse(MouseEvent {
+            kind,
+            column: pos.0,
+            row: pos.1,
+            modifiers: KeyModifiers::NONE,
+        })
+    };
+    application
+        .handle_terminal_event(mouse(MouseEventKind::Down(MouseButton::Left), start))
+        .expect("mouse down");
+    application
+        .handle_terminal_event(mouse(MouseEventKind::Drag(MouseButton::Left), end))
+        .expect("mouse drag");
+    let copied = match application
+        .handle_terminal_event(mouse(MouseEventKind::Up(MouseButton::Left), end))
+        .expect("mouse up")
+    {
+        ApplicationTransition::CopyToClipboard(content) => content.text,
+        other => panic!("expected clipboard copy, got {other:?}"),
+    };
+    assert_eq!(
+        copied, "Copyable chart\nMeaningful summary stays intact.",
+        "reserved still rows are chrome and must not insert blank lines into copies"
+    );
 }

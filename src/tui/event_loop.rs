@@ -1584,30 +1584,15 @@ impl RunLoop {
             // A terminal links a Forge's images rather than drawing them.
             RuntimeEvent::ForgeMediaFetched { .. } => {}
             RuntimeEvent::VisualStillFetched { request, result } => {
-                if !self.application.awaits_visual_still(request) {
+                let Some(target) = self.application.visual_still_decode_target(request) else {
                     return Ok(());
-                }
+                };
                 match result {
-                    Ok(bytes) => {
-                        if let Some(target) = self.application.visual_still_decode_target(request) {
-                            asks.push(Ask::Own(TuiRequest::DecodeVisualStill {
-                                request,
-                                bytes,
-                                target,
-                            }));
-                        } else {
-                            self.needs_redraw = true;
-                            self.apply(
-                                ApplicationEvent::VisualStillFailed {
-                                    request,
-                                    failure: super::visual_preview::VisualStillFailure::Refused(
-                                        "Could not decode visual preview.".to_owned(),
-                                    ),
-                                },
-                                asks,
-                            )?;
-                        }
-                    }
+                    Ok(bytes) => asks.push(Ask::Own(TuiRequest::DecodeVisualStill {
+                        request,
+                        bytes,
+                        target,
+                    })),
                     Err(failure) => {
                         self.needs_redraw = true;
                         self.apply(
