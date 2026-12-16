@@ -2072,16 +2072,16 @@ mod staged_v2 {
                 ],
             ),
             (
-                "auto tcp + dual same ip/tcp violates one record per offered way",
+                "auto dual equal-port ipv4 dup",
                 vec![
-                    auto_ip("192.0.2.10", 7777, None),
+                    auto_ip("192.0.2.10", 7777, Some(7777)),
                     auto_ip("192.0.2.10", 7777, Some(7777)),
                 ],
             ),
             (
-                "manual tcp + dual same ip/tcp",
+                "manual dual distinct-port ipv4 dup",
                 vec![
-                    manual_ip("192.0.2.10", 7777, None),
+                    manual_ip("192.0.2.10", 7777, Some(8443)),
                     manual_ip("192.0.2.10", 7777, Some(8443)),
                 ],
             ),
@@ -2105,7 +2105,7 @@ mod staged_v2 {
                 ],
             ),
             (
-                "persistent hostname Unicode case dup",
+                "persistent hostname Unicode case equal-port dual dup",
                 vec![
                     host_way(
                         "Büro.Example",
@@ -2122,14 +2122,19 @@ mod staged_v2 {
                 ],
             ),
             (
-                "persistent hostname tcp + dual same host/tcp",
+                "invite-only hostname case dual dup",
                 vec![
-                    host_way("Box.Example", 7777, None, HostnameProvenance::Persistent),
+                    host_way(
+                        "Box.Example",
+                        7777,
+                        Some(8443),
+                        HostnameProvenance::InviteOnly,
+                    ),
                     host_way(
                         "box.example",
                         7777,
-                        Some(7777),
-                        HostnameProvenance::Persistent,
+                        Some(8443),
+                        HostnameProvenance::InviteOnly,
                     ),
                 ],
             ),
@@ -2182,9 +2187,10 @@ mod staged_v2 {
                 .concat(),
             ),
             (
-                "decode auto tcp + dual same ip/tcp",
+                "decode auto equal-port dual dup",
                 [
-                    &[WAY_TYPE_IPV4, 6, 192, 0, 2, 10][..],
+                    &[WAY_TYPE_DUAL_IPV4, 8, 192, 0, 2, 10][..],
+                    &7777_u16.to_be_bytes(),
                     &7777_u16.to_be_bytes(),
                     &[WAY_TYPE_DUAL_IPV4, 8, 192, 0, 2, 10],
                     &7777_u16.to_be_bytes(),
@@ -2213,6 +2219,33 @@ mod staged_v2 {
                 "{label}"
             );
         }
+
+        // Distinct effective ports (TCP-only vs TCP+UDP, or different UDP ports)
+        // for the same destination+TCP within one origin are distinct per
+        // DirectPorts / StagedOffer::build (#506, Spec #1168) and round-trip.
+        let distinct_effective_ports = sample_staged(vec![
+            auto_ip("192.0.2.10", 7777, None),
+            auto_ip("192.0.2.10", 7777, Some(7777)),
+            auto_ip("192.0.2.10", 7777, Some(8443)),
+            host_way("Box.Example", 7777, None, HostnameProvenance::Persistent),
+            host_way(
+                "box.example",
+                7777,
+                Some(8443),
+                HostnameProvenance::Persistent,
+            ),
+            host_way(
+                "Box.Example",
+                7777,
+                Some(9443),
+                HostnameProvenance::Persistent,
+            ),
+        ]);
+        let distinct_encoded = encode_staged_invite_v2(&distinct_effective_ports).unwrap();
+        assert_eq!(
+            parse_staged_invite_v2(&distinct_encoded).unwrap(),
+            distinct_effective_ports
+        );
 
         // Cross-origin overlaps + relative vs absolute hostnames + equal dual
         // ports all survive independently and deduplicate for dialling!
@@ -2328,6 +2361,28 @@ mod staged_v2 {
                 count: MAX_DIRECT_ADDRESSES + 1,
                 limit: MAX_DIRECT_ADDRESSES,
             })
+        );
+        // Reader-facing decode error must NOT tell the reader to pass issuer CLI flags.
+        assert!(
+            !dec_err.message().contains("--no-addresses"),
+            "reader decode error must not suggest issuer flags: {}",
+            dec_err.message()
+        );
+        // Issuer-facing encode errors include actionable remedies (including WSL and 32 KiB).
+        let wsl_overflow = WayLimitOverflow {
+            kind: WayLimitKind::Wsl,
+            count: 2,
+            limit: 1,
+        };
+        assert!(wsl_overflow.to_string().contains("at most one WSL way"));
+        let too_large_msg = InviteEncodeError::TooLarge {
+            encoded_bytes: 32_769,
+            max_bytes: MAX_INVITE_ENCODED_BYTES,
+        }
+        .to_string();
+        assert!(
+            too_large_msg.contains("remove extra"),
+            "TooLarge error must include an actionable remedy: {too_large_msg}"
         );
 
         // 2. 17 hostnames

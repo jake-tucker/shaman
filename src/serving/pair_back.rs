@@ -39,8 +39,9 @@ use http_body_util::Full;
 use serde::{Deserialize, Serialize};
 use shaman_identity::Fingerprint;
 use shaman_pairing::{
-    DirectAddressPolicy, DirectPorts, HostnameSpec, MAX_DIRECT_ADDRESSES, MAX_DIRECT_HOSTNAMES,
-    MAX_RELAYS, MAX_WSL_WAYS, StagedOffer, StagedOfferError, StagedOfferInput,
+    DirectAddressPolicy, DirectPorts, HostnamePortMode, HostnameSpec, MAX_DIRECT_ADDRESSES,
+    MAX_DIRECT_HOSTNAMES, MAX_RELAYS, MAX_WSL_WAYS, StagedOffer, StagedOfferError,
+    StagedOfferInput,
     invite_v2::{
         InviteEncodeError, InviteToken, StagedInviteV2, WayLimitOverflow,
         encode_staged_invite_v2_with_policy, parse_staged_invite_v2,
@@ -80,21 +81,13 @@ pub(super) const OFFER_PATH: &str = "/v1/pairing/offer";
 const MOST_WAYS_DIALLED: usize =
     PRE_CUTOVER_DIRECT_WAY_LIMIT + 1 + crate::protocol::MAX_TOLD_RELAYS;
 
-/// Staged Phase 1 per-category pair-back way limits (Spec #1168, ADR-0119, #1172),
-/// activated across live writers and receivers at the coordinated cutover (#1177).
+/// Staged Phase 1 total pair-back way ceiling (`64` IPs + `16` hostnames + `16`
+/// Relays + `1` WSL way = `97`, subject to per-category bounds and 32 KiB
+/// encoded; Spec #1168, ADR-0119, #1172), activated across live writers and
+/// receivers at the coordinated cutover (#1177).
 #[cfg_attr(not(test), allow(dead_code))]
-pub(super) const STAGED_MAX_DIRECT_ADDRESSES: usize = MAX_DIRECT_ADDRESSES;
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) const STAGED_MAX_DIRECT_HOSTNAMES: usize = MAX_DIRECT_HOSTNAMES;
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) const STAGED_MAX_RELAYS: usize = MAX_RELAYS;
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) const STAGED_MAX_WSL_WAYS: usize = MAX_WSL_WAYS;
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) const STAGED_MOST_WAYS_DIALLED: usize = STAGED_MAX_DIRECT_ADDRESSES
-    + STAGED_MAX_DIRECT_HOSTNAMES
-    + STAGED_MAX_RELAYS
-    + STAGED_MAX_WSL_WAYS;
+pub(super) const STAGED_MOST_WAYS_DIALLED: usize =
+    MAX_DIRECT_ADDRESSES + MAX_DIRECT_HOSTNAMES + MAX_RELAYS + MAX_WSL_WAYS;
 
 /// Why building a staged Phase 1 pair-back offer failed locally without
 /// truncating or changing Serving/listener/Relay enablement (#1172).
@@ -729,8 +722,23 @@ impl PairBack {
             })
             .unwrap_or_default();
 
+        // Phase 1 never emits dual-port offers: force any explicit hostname
+        // ports to TCP-only here so the invariant is guaranteed by code.
+        let tcp_only_hostnames: Vec<HostnameSpec> = persistent_hostnames
+            .iter()
+            .map(|spec| HostnameSpec {
+                host: spec.host.clone(),
+                port_mode: match spec.port_mode {
+                    HostnamePortMode::FollowListener => HostnamePortMode::FollowListener,
+                    HostnamePortMode::Explicit(ports) => {
+                        HostnamePortMode::Explicit(DirectPorts::tcp_only(ports.tcp))
+                    }
+                },
+            })
+            .collect();
+
         let has_direct_ways = listener_ports.is_some()
-            && (!automatic_ips.is_empty() || !persistent_hostnames.is_empty());
+            && (!automatic_ips.is_empty() || !tcp_only_hostnames.is_empty());
         let wsl_only = !has_direct_ways && relays.is_empty();
         let wsl_port = if for_wsl_peer || wsl_only {
             match offering.wsl_listening.borrow().open_way() {
@@ -741,10 +749,10 @@ impl PairBack {
             None
         };
 
-        StagedOffer::build(&StagedOfferInput {
+        let offer = StagedOffer::build(&StagedOfferInput {
             listener_ports,
             automatic_ips,
-            persistent_hostnames: persistent_hostnames.to_vec(),
+            persistent_hostnames: tcp_only_hostnames,
             omit_automatic_direct: false,
             invite_only_hostnames: Vec::new(),
             manual_ips: Vec::new(),
@@ -757,7 +765,15 @@ impl PairBack {
                 StagedPairBackOfferError::CannotOffer(CannotOffer::NoWay)
             }
             other => StagedPairBackOfferError::Offer(other),
-        })
+        })?;
+        debug_assert!(
+            offer.ways.iter().all(|way| !matches!(
+                way,
+                shaman_pairing::StagedWay::Direct(direct) if direct.ports().has_udp()
+            )),
+            "Phase 1 staged pair-back offer must never emit dual-port ways"
+        );
+        Ok(offer)
     }
 
     /// Ends every token bound to `pin`, however it stands.
@@ -1034,25 +1050,16 @@ impl PairBack {
         self.offers_changed(redeemer);
     }
 
-    /// An Invite for the offer `id` alone, redeemable by `pin` alone. It
-    /// supersedes nothing, and is issued only while the offer stands
-    /// unwithdrawn; issuing it ends any other bound to `pin`, so at most
-    /// one is alive for a pin.
-    pub(super) async fn issue_bound_invite(
+    /// Records `token` in the Invite ledger bound to `pin` alone for the
+    /// standing unwithdrawn offer `id`, retiring any previous token bound to
+    /// `pin` without disturbing ordinary Invites or other Peers' bound tokens.
+    fn record_bound_token(
         &self,
         redeemer: &Redeemer,
         pin: Fingerprint,
         id: Uuid,
-        ways: &[Way],
-    ) -> std::result::Result<(InviteToken, InviteText), PairingFailure> {
-        let identity = self
-            .offering
-            .identity
-            .material()
-            .await
-            .map_err(super::identity_failure)?;
-        let token = new_token();
-        let invite = invite_text(ways, &identity, &token, self.offering.direct_address_policy)?;
+        token: &InviteToken,
+    ) -> std::result::Result<(), PairingFailure> {
         let standing = || {
             redeemer
                 .offers_made_to(pin)
@@ -1085,6 +1092,29 @@ impl PairBack {
             self.retire_bound_tokens(pin);
             return Err(offer_not_found());
         }
+        Ok(())
+    }
+
+    /// An Invite for the offer `id` alone, redeemable by `pin` alone. It
+    /// supersedes nothing, and is issued only while the offer stands
+    /// unwithdrawn; issuing it ends any other bound to `pin`, so at most
+    /// one is alive for a pin.
+    pub(super) async fn issue_bound_invite(
+        &self,
+        redeemer: &Redeemer,
+        pin: Fingerprint,
+        id: Uuid,
+        ways: &[Way],
+    ) -> std::result::Result<(InviteToken, InviteText), PairingFailure> {
+        let identity = self
+            .offering
+            .identity
+            .material()
+            .await
+            .map_err(super::identity_failure)?;
+        let token = new_token();
+        let invite = invite_text(ways, &identity, &token, self.offering.direct_address_policy)?;
+        self.record_bound_token(redeemer, pin, id, &token)?;
         Ok((token, invite.into()))
     }
 
@@ -1124,34 +1154,7 @@ impl PairBack {
                 "could not encode staged v2 Invite: {other}"
             )),
         })?;
-        let standing = || {
-            redeemer
-                .offers_made_to(pin)
-                .iter()
-                .any(|offer| offer.id == id && !offer.withdrawn)
-        };
-        if !standing() {
-            return Err(offer_not_found());
-        }
-        {
-            let mut invites = self
-                .offering
-                .invites
-                .lock()
-                .expect("Invite ledger lock is not poisoned");
-            invites.issued.retain(|issued| issued.bound_to != Some(pin));
-            invites.issued.push(IssuedToken {
-                token: token.clone(),
-                expires_at: tokio::time::Instant::now() + self.invite_ttl,
-                state: TokenState::Outstanding,
-                bound_to: Some(pin),
-                grant: crate::protocol::PeerGrantPreset::Operate.grant(),
-            });
-        }
-        if !standing() {
-            self.retire_bound_tokens(pin);
-            return Err(offer_not_found());
-        }
+        self.record_bound_token(redeemer, pin, id, &token)?;
         Ok((token, invite))
     }
 
@@ -1801,6 +1804,37 @@ mod tests {
             name: Some("a".to_owned()),
             ways: Vec::new(),
             pair_back: false,
+        }
+    }
+
+    /// Shared controllable `InterfaceScanner` for pair-back tests.
+    struct TestInterfaceScanner(StdMutex<Vec<super::super::direct_addresses::InterfaceAddress>>);
+
+    impl TestInterfaceScanner {
+        fn new(initial: Vec<super::super::direct_addresses::InterfaceAddress>) -> Arc<Self> {
+            Arc::new(Self(StdMutex::new(initial)))
+        }
+
+        fn set(&self, next: Vec<super::super::direct_addresses::InterfaceAddress>) {
+            *self.0.lock().unwrap() = next;
+        }
+    }
+
+    impl super::super::direct_addresses::InterfaceScanner for TestInterfaceScanner {
+        fn scan(
+            &self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = std::io::Result<
+                            Vec<super::super::direct_addresses::InterfaceAddress>,
+                        >,
+                    > + Send
+                    + 'static,
+            >,
+        > {
+            let snapshot = self.0.lock().unwrap().clone();
+            Box::pin(async move { Ok(snapshot) })
         }
     }
 
@@ -2647,46 +2681,14 @@ mod tests {
     /// pair-back pairing with the updated direct way.
     #[tokio::test]
     async fn direct_address_change_wakes_pair_back_and_completes_pairing() {
-        use std::{
-            future::Future,
-            net::{IpAddr, Ipv4Addr, SocketAddr},
-            pin::Pin,
-            sync::{Arc, Mutex},
-        };
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-        use super::super::direct_addresses::{InterfaceAddress, InterfaceScanner};
-
-        struct ControllableScanner {
-            current: Mutex<Vec<InterfaceAddress>>,
-        }
-
-        impl ControllableScanner {
-            fn new(initial: Vec<InterfaceAddress>) -> Arc<Self> {
-                Arc::new(Self {
-                    current: Mutex::new(initial),
-                })
-            }
-
-            fn set(&self, next: Vec<InterfaceAddress>) {
-                *self.current.lock().unwrap() = next;
-            }
-        }
-
-        impl InterfaceScanner for ControllableScanner {
-            fn scan(
-                &self,
-            ) -> Pin<
-                Box<dyn Future<Output = std::io::Result<Vec<InterfaceAddress>>> + Send + 'static>,
-            > {
-                let snapshot = self.current.lock().unwrap().clone();
-                Box::pin(async move { Ok(snapshot) })
-            }
-        }
+        use super::super::direct_addresses::InterfaceAddress;
 
         // Start with an eligible address so A is permitted to make the
         // pair-back offer during initial redemption, then drop to
         // link-local-only before B accepts so settlement parks on NoWay.
-        let scanner = ControllableScanner::new(vec![InterfaceAddress {
+        let scanner = TestInterfaceScanner::new(vec![InterfaceAddress {
             name: "en0".to_owned(),
             ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
             is_up: true,
@@ -2849,12 +2851,7 @@ mod tests {
     #[tokio::test]
     async fn staged_pair_back_allows_full_limits_and_rejects_overflow_without_changing_enablement()
     {
-        use std::{
-            future::Future,
-            net::{IpAddr, Ipv4Addr},
-            pin::Pin,
-            sync::{Arc, Mutex},
-        };
+        use std::net::{IpAddr, Ipv4Addr};
 
         use shaman_pairing::{
             HostnameSpec, MAX_DIRECT_ADDRESSES, MAX_DIRECT_HOSTNAMES, MAX_RELAYS, MAX_WSL_WAYS,
@@ -2865,19 +2862,7 @@ mod tests {
             },
         };
 
-        use super::super::direct_addresses::{InterfaceAddress, InterfaceScanner};
-
-        struct SwappableScanner(Mutex<Vec<InterfaceAddress>>);
-        impl InterfaceScanner for SwappableScanner {
-            fn scan(
-                &self,
-            ) -> Pin<
-                Box<dyn Future<Output = std::io::Result<Vec<InterfaceAddress>>> + Send + 'static>,
-            > {
-                let list = self.0.lock().unwrap().clone();
-                Box::pin(async move { Ok(list) })
-            }
-        }
+        use super::super::direct_addresses::InterfaceAddress;
 
         let ips_64: Vec<InterfaceAddress> = (1..=MAX_DIRECT_ADDRESSES as u8)
             .map(|i| InterfaceAddress {
@@ -2887,7 +2872,7 @@ mod tests {
                 scope_id: None,
             })
             .collect();
-        let scanner = Arc::new(SwappableScanner(Mutex::new(ips_64.clone())));
+        let scanner = TestInterfaceScanner::new(ips_64.clone());
 
         let a_data = tempfile::tempdir().unwrap();
         let b_data = tempfile::tempdir().unwrap();
@@ -3012,7 +2997,7 @@ mod tests {
         });
         let overflow_data = tempfile::tempdir().unwrap();
         let overflow_server = server(&overflow_data)
-            .with_direct_address_scanner(Arc::new(SwappableScanner(Mutex::new(ips_65))))
+            .with_direct_address_scanner(TestInterfaceScanner::new(ips_65))
             .with_direct_address_refresh_interval(60 * SECOND);
         overflow_server
             .adopt(crate::protocol::ServingSettings {
@@ -3134,38 +3119,21 @@ mod tests {
     /// listener move invalidates both ordinary and bound invites (#1172).
     #[tokio::test]
     async fn issued_ordinary_and_bound_invites_stay_fixed_and_invalidate_on_listener_move() {
-        use std::{
-            future::Future,
-            net::{IpAddr, Ipv4Addr, SocketAddr},
-            pin::Pin,
-            sync::{Arc, Mutex},
-        };
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
         use shaman_pairing::{
             DirectIpEndpoint, DirectPorts, HostnameSpec, IpProvenance, StagedDirectWay, StagedWay,
             invite_v2::parse_staged_invite_v2,
         };
 
-        use super::super::direct_addresses::{InterfaceAddress, InterfaceScanner};
+        use super::super::direct_addresses::InterfaceAddress;
 
-        struct MutableScanner(Mutex<Vec<InterfaceAddress>>);
-        impl InterfaceScanner for MutableScanner {
-            fn scan(
-                &self,
-            ) -> Pin<
-                Box<dyn Future<Output = std::io::Result<Vec<InterfaceAddress>>> + Send + 'static>,
-            > {
-                let list = self.0.lock().unwrap().clone();
-                Box::pin(async move { Ok(list) })
-            }
-        }
-
-        let scanner = Arc::new(MutableScanner(Mutex::new(vec![InterfaceAddress {
+        let scanner = TestInterfaceScanner::new(vec![InterfaceAddress {
             name: "en0".to_owned(),
             ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
             is_up: true,
             scope_id: None,
-        }])));
+        }]);
 
         let dirs = [(); 3].map(|()| tempfile::tempdir().unwrap());
         let [a_dir, b_dir, c_dir] = dirs;
@@ -3210,12 +3178,12 @@ mod tests {
             .unwrap_or_else(|e| panic!("{}", e.message));
 
         // Update live addresses to 198.51.100.20 and refresh.
-        *scanner.0.lock().unwrap() = vec![InterfaceAddress {
+        scanner.set(vec![InterfaceAddress {
             name: "en0".to_owned(),
             ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
             is_up: true,
             scope_id: None,
-        }];
+        }]);
         let _ = a.refresh_direct_addresses().await;
 
         // Already-issued strings remain FIXED to what was offered at issuance.
@@ -3536,5 +3504,114 @@ mod tests {
             })
         );
         b.shutdown().await;
+    }
+
+    /// A staged bound invite enforces Phase 1 TCP-only output (stripping any
+    /// explicit UDP port on persistent hostnames), validates with the full
+    /// staged decoder, redeems end-to-end only for its bound peer fingerprint
+    /// (refusing strangers without burning the token, and refusing double
+    /// spend), and expires after its injectable TTL (#1172).
+    #[tokio::test]
+    async fn staged_bound_invite_redeems_only_for_bound_pin_and_expires_after_ttl() {
+        use shaman_pairing::{StagedDirectWay, StagedWay};
+
+        let dirs = [(); 3].map(|()| tempfile::tempdir().unwrap());
+        let [a, b, stranger] = [&dirs[0], &dirs[1], &dirs[2]].map(server);
+        let a = a.offering_loopback(true);
+        let _way = serving(&a).await;
+        let a_pin = a.identity_key().fingerprint_pin().await.unwrap();
+        let b_pin = b.identity_key().fingerprint_pin().await.unwrap();
+        let id = offered_to(&a, b_pin);
+
+        // Even if a caller supplies a persistent HostnameSpec with an explicit
+        // UDP port, Phase 1 staged_offerable_ways strips UDP and emits TCP-only.
+        let dual_spec = HostnameSpec::parse("edge.example:8443")
+            .unwrap()
+            .with_explicit_udp(NonZeroU16::new(9443).unwrap())
+            .unwrap();
+        let offer = a
+            .pair_back
+            .staged_offerable_ways(false, &[dual_spec])
+            .expect("build staged offer");
+        assert!(
+            offer.ways.iter().all(|way| !matches!(
+                way,
+                StagedWay::Direct(direct) if direct.ports().has_udp()
+            )),
+            "Phase 1 staged offer must never emit dual-port ways"
+        );
+        assert!(offer.ways.iter().any(|way| matches!(
+            way,
+            StagedWay::Direct(StagedDirectWay::Hostname(ep))
+                if ep.host.display() == "edge.example"
+                    && ep.ports.tcp.get() == 8443
+                    && ep.ports.udp.is_none()
+        )));
+
+        let (_, bound) = a
+            .pair_back
+            .issue_staged_bound_invite(a.redeemer(), b_pin, id, &offer)
+            .await
+            .unwrap_or_else(|failure| panic!("{}", failure.message));
+
+        // Receiver-side staged validation preserves every way and enforces pin binding.
+        let validated = validate_staged_offered_invite(&bound, a_pin)
+            .expect("staged bound invite validates against issuer pin");
+        assert_eq!(validated.ways, offer.ways);
+        assert_eq!(
+            validate_staged_offered_invite(&bound, b_pin),
+            Err(StagedOfferedInviteError::WrongKey)
+        );
+
+        // Stranger is refused without burning the bound token.
+        let stranger_err = stranger
+            .redeemer()
+            .redeem_invite(RedeemInviteRequest {
+                name: Some("stranger-try".to_owned()),
+                ..redeeming(&bound)
+            })
+            .await
+            .expect_err("stranger must not spend b's staged bound token");
+        assert_eq!(stranger_err.code, SessionErrorCode::PairingConnectionFailed);
+        assert!(a.list_peers().is_empty());
+
+        // Bound peer b redeems the staged bound invite end-to-end and spends it once.
+        b.redeemer()
+            .redeem_invite(redeeming(&bound))
+            .await
+            .unwrap_or_else(|failure| panic!("bound peer redemption failed: {}", failure.message));
+        assert_eq!(a.list_peers().len(), 1);
+        assert_eq!(a.list_peers()[0].fingerprint, b_pin.to_hex());
+
+        let replay = b
+            .redeemer()
+            .redeem_invite(RedeemInviteRequest {
+                name: Some("replay".to_owned()),
+                ..redeeming(&bound)
+            })
+            .await
+            .expect_err("spent staged bound token must not redeem twice");
+        assert_eq!(replay.code, SessionErrorCode::InviteSpent);
+
+        // Expiry: issue a staged bound invite with a 1 ms TTL, wait past expiry,
+        // and verify redemption is refused as InviteExpired.
+        let a_expiring = a.with_pair_back_timings(tokio::time::Duration::from_millis(1), SECOND);
+        let (_, expiring_bound) = a_expiring
+            .pair_back
+            .issue_staged_bound_invite(a_expiring.redeemer(), b_pin, id, &offer)
+            .await
+            .unwrap_or_else(|failure| panic!("{}", failure.message));
+        tokio::time::sleep(tokio::time::Duration::from_millis(5)).await;
+        let expired = b
+            .redeemer()
+            .redeem_invite(RedeemInviteRequest {
+                name: Some("after-expiry".to_owned()),
+                ..redeeming(&expiring_bound)
+            })
+            .await
+            .expect_err("expired staged bound invite must be refused");
+        assert_eq!(expired.code, SessionErrorCode::InviteExpired);
+
+        a_expiring.shutdown().await;
     }
 }
