@@ -486,6 +486,8 @@ pub(crate) fn row(
         } => {
             let label = if activity.is_visual_preview() {
                 shaman_protocol::format_preview_visual_label(input, output)
+            } else if activity.is_visual_publication() {
+                shaman_protocol::format_publish_visual_label(input, output)
             } else {
                 tool_call_label(server.as_deref(), name, input)
             };
@@ -791,6 +793,7 @@ pub(crate) fn detail(
             ..
         } => {
             let is_preview = activity.is_visual_preview();
+            let is_publication = activity.is_visual_publication();
             let tool = server
                 .as_ref()
                 .map_or_else(|| name.clone(), |server| format!("{server}/{name}"));
@@ -803,9 +806,13 @@ pub(crate) fn detail(
             if *input_truncated {
                 sections.push(prose(None, "Input truncated"));
             }
-            let formatted_output = is_preview
-                .then(|| shaman_protocol::format_preview_visual_diagnostics(output))
-                .flatten();
+            let formatted_output = if is_preview {
+                shaman_protocol::format_preview_visual_diagnostics(output)
+            } else if is_publication {
+                shaman_protocol::format_publish_visual_details(output)
+            } else {
+                None
+            };
             sections.push(output_section(
                 *status,
                 formatted_output.as_deref().unwrap_or(output),
@@ -825,6 +832,8 @@ pub(crate) fn detail(
             ActivityDetail {
                 title: if is_preview {
                     "Preview visual".to_owned()
+                } else if is_publication {
+                    "Publish visual".to_owned()
                 } else {
                     name.clone()
                 },

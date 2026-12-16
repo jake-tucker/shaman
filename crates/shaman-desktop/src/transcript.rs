@@ -1765,6 +1765,39 @@ fn activity_row(
             .center_y()
             .child(line_button.grow(1.0))
             .child(sheet_button)
+    } else if let Some(published) = activity.published_visual() {
+        let button_key = crate::visuals::open_button_key(key);
+        let return_key = button_key.clone();
+        let session = drawing.session.clone();
+        let label = format!("Open visual: {}", published.title);
+        let open_button = k
+            .interactive(
+                row()
+                    .h(MARKER_HEIGHT)
+                    .px(8.0)
+                    .center_y()
+                    .radius(k.radius.sm)
+                    .child(text("Open visual").font(k.ty.small).color(c.text_muted)),
+            )
+            .key(button_key)
+            .role("button")
+            .label(label)
+            .preserve_focus_on_press(true)
+            .on_press(move |window: &mut Window, tx: &mut Tx| {
+                window.open_visual(
+                    session.clone(),
+                    published.clone(),
+                    Some(return_key.clone()),
+                    tx,
+                );
+            });
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0)
+            .center_y()
+            .child(line_button.grow(1.0))
+            .child(open_button)
     } else {
         line_button
     };

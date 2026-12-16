@@ -962,6 +962,107 @@ impl SessionCommands {
         }
     }
 
+    /// Lightweight metadata for one published visual owned by `session_id`
+    /// (without raw HTML or still PNG bytes).
+    pub async fn fetch_visual_summary(
+        &self,
+        session_id: SessionId,
+        visual_id: &crate::protocol::VisualId,
+    ) -> Result<crate::protocol::PublishedVisualSummary> {
+        let path = crate::protocol::session_visual_path(session_id, visual_id);
+        self.get_json(&path, "Published visual summary").await
+    }
+
+    /// Fetches the captured still preview bytes for one published visual owned
+    /// by `session_id`, bounded to [`crate::protocol::MAX_PUBLISHED_VISUAL_BYTES`].
+    pub async fn fetch_visual_still(
+        &self,
+        session_id: SessionId,
+        visual_id: &crate::protocol::VisualId,
+    ) -> Result<(String, Vec<u8>)> {
+        let path = crate::protocol::session_visual_still_path(session_id, visual_id);
+        self.within_attachment_deadline("Published visual still fetch", async move {
+            let response = self
+                .send(
+                    bodiless(Method::GET, &path)?,
+                    "Published visual still fetch",
+                )
+                .await?;
+            if !response.status().is_success() {
+                return Err(decode_api_error(response, "Published visual still fetch").await);
+            }
+            typed_bytes(
+                response,
+                crate::protocol::MAX_PUBLISHED_VISUAL_BYTES,
+                "Published visual still fetch",
+                "the fetched visual still exceeds the published visual size limit",
+            )
+            .await
+        })
+        .await
+    }
+
+    /// Fetches the immutable authored HTML document bytes for one published
+    /// visual owned by `session_id`, bounded to
+    /// [`crate::protocol::MAX_PUBLISHED_VISUAL_BYTES`].
+    pub async fn fetch_visual_document(
+        &self,
+        session_id: SessionId,
+        visual_id: &crate::protocol::VisualId,
+    ) -> Result<(String, Vec<u8>)> {
+        let path = crate::protocol::session_visual_document_path(session_id, visual_id);
+        self.within_attachment_deadline("Published visual document fetch", async move {
+            let response = self
+                .send(
+                    bodiless(Method::GET, &path)?,
+                    "Published visual document fetch",
+                )
+                .await?;
+            if !response.status().is_success() {
+                return Err(decode_api_error(response, "Published visual document fetch").await);
+            }
+            typed_bytes(
+                response,
+                crate::protocol::MAX_PUBLISHED_VISUAL_BYTES,
+                "Published visual document fetch",
+                "the fetched visual document exceeds the published visual size limit",
+            )
+            .await
+        })
+        .await
+    }
+
+    /// Fetches one captured asset bound to `(session_id, visual_id)` under
+    /// `content_hash`, bounded to [`crate::protocol::MAX_PUBLISHED_VISUAL_BYTES`].
+    pub async fn fetch_visual_asset(
+        &self,
+        session_id: SessionId,
+        visual_id: &crate::protocol::VisualId,
+        content_hash: &str,
+    ) -> Result<(String, Vec<u8>)> {
+        let encoded_hash = utf8_percent_encode(content_hash, NON_ALPHANUMERIC).to_string();
+        let path = crate::protocol::session_visual_asset_path(session_id, visual_id, &encoded_hash);
+        self.within_attachment_deadline("Published visual asset fetch", async move {
+            let response = self
+                .send(
+                    bodiless(Method::GET, &path)?,
+                    "Published visual asset fetch",
+                )
+                .await?;
+            if !response.status().is_success() {
+                return Err(decode_api_error(response, "Published visual asset fetch").await);
+            }
+            typed_bytes(
+                response,
+                crate::protocol::MAX_PUBLISHED_VISUAL_BYTES,
+                "Published visual asset fetch",
+                "the fetched visual asset exceeds the published visual size limit",
+            )
+            .await
+        })
+        .await
+    }
+
     pub async fn delete_session(&self, session_id: SessionId) -> Result<()> {
         let response = self
             .send(

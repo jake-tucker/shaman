@@ -2887,14 +2887,21 @@ fn render_activity_with_model_names(
             ..
         } => {
             let is_preview = activity.is_visual_preview();
+            let is_publication = activity.is_visual_publication();
             let label = if is_preview {
                 crate::protocol::format_preview_visual_label(input, output)
+            } else if is_publication {
+                crate::protocol::format_publish_visual_label(input, output)
             } else {
                 tool_call_label(server.as_deref(), name, input)
             };
-            let formatted_output = is_preview
-                .then(|| crate::protocol::format_preview_visual_diagnostics(output))
-                .flatten();
+            let formatted_output = if is_preview {
+                crate::protocol::format_preview_visual_diagnostics(output)
+            } else if is_publication {
+                crate::protocol::format_publish_visual_details(output)
+            } else {
+                None
+            };
             Some(push_tool_call_activity(
                 projection,
                 ToolCallActivity {

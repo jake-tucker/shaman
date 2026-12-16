@@ -541,6 +541,7 @@ impl RunLoop {
             thumbnails: application.awaited_thumbnails(),
             // A terminal links a Forge's images rather than drawing them.
             forge_media: Default::default(),
+            visual_stills: Default::default(),
             awaiting_grace: application.origins_awaiting_grace(),
             opening_loading: application.opening_loading_deadline(),
             tree_loading: application.subagent_tree_loading_deadline(),
@@ -1559,7 +1560,7 @@ impl RunLoop {
                 self.apply(ApplicationEvent::Forge(answer), asks)?;
             }
             // Nor is one ever asked for here.
-            RuntimeEvent::ForgeMediaFetched { .. } => {}
+            RuntimeEvent::ForgeMediaFetched { .. } | RuntimeEvent::VisualStillFetched { .. } => {}
             RuntimeEvent::Issues(answer) => {
                 self.needs_redraw = true;
                 self.apply(ApplicationEvent::Issues(*answer), asks)?;

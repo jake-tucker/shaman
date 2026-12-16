@@ -411,10 +411,24 @@ pub async fn tells_a_native_subagent_by_its_tool_use(
         .refusal("move_session", json!({ "directory": "." }))
         .await;
     assert!(refused.contains("could not tell whether you"), "{refused}");
-    // Session-scoped preview_visual requires certain attribution even though
-    // both parent and native subagent are offered it.
+    // Session-scoped preview_visual and publish_visual require certain attribution
+    // even though both parent and native subagent are offered them.
     let refused = nobody
         .refusal("preview_visual", json!({ "html": "<p>Ambiguous</p>" }))
+        .await;
+    assert!(
+        refused.contains("could not confirm which session made this call"),
+        "{refused}"
+    );
+    let refused = nobody
+        .refusal(
+            "publish_visual",
+            json!({
+                "preview_id": "pv_ambiguous",
+                "title": "Ambiguous",
+                "description": "Meaningful description of an ambiguous caller.",
+            }),
+        )
         .await;
     assert!(
         refused.contains("could not confirm which session made this call"),

@@ -654,6 +654,8 @@ impl<C: Client> Runtime<C> {
             .follow_subagent_tree(&self.managed, wants.subagent_tree.clone(), &self.arrivals);
         self.tasks.abort_unawaited_thumbnails(&wants.thumbnails);
         self.tasks.abort_unawaited_forge_media(&wants.forge_media);
+        self.tasks
+            .abort_unawaited_visual_stills(&wants.visual_stills);
         sync_reconnect_grace(
             &mut self.grace,
             &wants.awaiting_grace,
@@ -1538,6 +1540,20 @@ impl<C: Client> Runtime<C> {
                     self.arrivals.clone(),
                 );
                 self.tasks.fetch_forge_media(request, task);
+            }
+            RuntimeRequest::FetchVisualStill {
+                request,
+                session,
+                visual_id,
+            } => {
+                let task = crate::spawn::spawn_visual_still(
+                    self.commands_for(session.origin.clone()),
+                    request,
+                    session.session_id,
+                    visual_id,
+                    self.arrivals.clone(),
+                );
+                self.tasks.fetch_visual_still(request, task);
             }
             RuntimeRequest::Issues(ask) => crate::spawn::spawn_issues_ask(
                 self.managed.administration(),

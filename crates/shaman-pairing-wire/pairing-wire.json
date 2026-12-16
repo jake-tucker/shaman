@@ -1,5 +1,5 @@
 {
-  "protocol_version": 145,
+  "protocol_version": 146,
   "protocol_floor": 144,
   "headers": {
     "accept-encoding": {
@@ -381,6 +381,47 @@
         "json": {
           "$ref": "#/$defs/SessionTitleProposalOffer"
         }
+      }
+    },
+    "GET /v1/sessions/{session_id}/visuals/{visual_id}": {
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/PublishedVisualSummary"
+        }
+      }
+    },
+    "GET /v1/sessions/{session_id}/visuals/{visual_id}/assets/{content_hash}": {
+      "answer": {
+        "bytes": [
+          "application/javascript",
+          "application/octet-stream",
+          "font/ttf",
+          "font/woff",
+          "font/woff2",
+          "image/gif",
+          "image/jpeg",
+          "image/png",
+          "image/svg+xml",
+          "image/webp",
+          "text/css"
+        ]
+      }
+    },
+    "GET /v1/sessions/{session_id}/visuals/{visual_id}/document": {
+      "answer": {
+        "bytes": [
+          "text/html; charset=utf-8"
+        ]
+      }
+    },
+    "GET /v1/sessions/{session_id}/visuals/{visual_id}/still": {
+      "answer": {
+        "bytes": [
+          "image/gif",
+          "image/jpeg",
+          "image/png",
+          "image/webp"
+        ]
       }
     },
     "GET /v1/sessions/{session_id}/with-summary": {
@@ -10416,6 +10457,67 @@
       ],
       "x-unknown-kinds": "tolerated"
     },
+    "PublishedVisualSummary": {
+      "type": "object",
+      "properties": {
+        "visual_id": {
+          "$ref": "#/$defs/VisualId"
+        },
+        "title": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "measurements": {
+          "$ref": "#/$defs/VisualMeasurements"
+        },
+        "document_bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "still_bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "still_mime_type": {
+          "type": "string"
+        },
+        "still_width": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "still_height": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "assets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/VisualAssetBinding"
+          }
+        },
+        "created_at": {
+          "$ref": "#/$defs/SessionTimestamp"
+        }
+      },
+      "required": [
+        "visual_id",
+        "title",
+        "description",
+        "measurements",
+        "document_bytes",
+        "still_bytes",
+        "still_mime_type",
+        "still_width",
+        "still_height",
+        "created_at"
+      ]
+    },
     "PullRequestCheck": {
       "type": "object",
       "properties": {
@@ -15683,6 +15785,10 @@
         },
         {
           "type": "string",
+          "const": "visual_not_found"
+        },
+        {
+          "type": "string",
           "const": "other"
         }
       ],
@@ -19437,6 +19543,71 @@
       },
       "required": [
         "operation_id"
+      ]
+    },
+    "VisualAssetBinding": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "content_hash": {
+          "type": "string"
+        },
+        "mime_type": {
+          "type": "string"
+        },
+        "byte_length": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "key",
+        "content_hash",
+        "mime_type",
+        "byte_length"
+      ]
+    },
+    "VisualId": {
+      "type": "string"
+    },
+    "VisualMeasurements": {
+      "type": "object",
+      "properties": {
+        "viewport_width": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "content_width": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "content_height": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "captured_height": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "horizontal_overflow": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "viewport_width",
+        "content_width",
+        "content_height",
+        "captured_height"
       ]
     },
     "Waiting": {

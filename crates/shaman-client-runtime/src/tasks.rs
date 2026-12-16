@@ -16,6 +16,7 @@ use shaman_client_model::{
     listing::SessionListRequest,
     model_picker::ModelListRequest,
     submission::CreationAttempt,
+    visuals::VisualStillRequest,
     workspaces::{WorkspaceListRequest, WorkspaceResolutionSurface},
 };
 use shaman_managed_client::{Administration, ManagedClient, SessionCommands, SessionSubscription};
@@ -87,6 +88,7 @@ pub(crate) struct SessionTasks {
     /// Each thumbnail fetch in flight, by the request its answer names.
     pub(crate) fetching_thumbnails: HashMap<ThumbnailRequest, JoinHandle<()>>,
     fetching_forge_media: HashMap<ForgeMediaRequest, JoinHandle<()>>,
+    fetching_visual_stills: HashMap<VisualStillRequest, JoinHandle<()>>,
     /// The Session creation request currently in flight, if any; replaced and
     /// aborted whenever a retry supersedes it.
     creating_session: Option<(CreationAttempt, JoinHandle<()>)>,
@@ -241,6 +243,14 @@ impl SessionTasks {
     /// any longer, as [`Self::abort_unawaited_thumbnails`] does.
     pub(crate) fn abort_unawaited_forge_media(&mut self, awaited: &HashSet<ForgeMediaRequest>) {
         abort_unawaited(&mut self.fetching_forge_media, awaited);
+    }
+
+    pub(crate) fn fetch_visual_still(&mut self, request: VisualStillRequest, task: JoinHandle<()>) {
+        self.fetching_visual_stills.insert(request, task);
+    }
+
+    pub(crate) fn abort_unawaited_visual_stills(&mut self, awaited: &HashSet<VisualStillRequest>) {
+        abort_unawaited(&mut self.fetching_visual_stills, awaited);
     }
 
     pub(crate) fn reconcile_catalog_origins(
@@ -694,6 +704,9 @@ impl Drop for SessionTasks {
             task.abort();
         }
         for (_, task) in self.fetching_forge_media.drain() {
+            task.abort();
+        }
+        for (_, task) in self.fetching_visual_stills.drain() {
             task.abort();
         }
         if let Some((_, task)) = self.creating_session.take() {

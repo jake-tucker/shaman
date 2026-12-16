@@ -1662,3 +1662,58 @@ fn a_preview_visual_tool_call_uses_the_compact_label_and_formatted_diagnostics()
         sections(&detail)
     );
 }
+
+#[test]
+fn a_publish_visual_tool_call_uses_the_compact_label_and_formatted_details() {
+    let mut built = Built::new();
+    let turn = built.turn(TurnStatus::Completed, Some(1_000));
+    let id = ActivityId::new();
+    let visual_id =
+        shaman_protocol::VisualId::parse("vis_0123456789abcdef0123456789abcdef").unwrap();
+    let published = shaman_protocol::PublishVisualResult {
+        visual_id: visual_id.clone(),
+        title: "Build latency".to_owned(),
+        description: "Bar chart comparing p50 and p95 build durations across releases.".to_owned(),
+        markdown_reference: visual_id.markdown_reference("Build latency"),
+        measurements: shaman_protocol::VisualMeasurements {
+            viewport_width: 760,
+            content_width: 760,
+            content_height: 420,
+            captured_height: 420,
+            truncated: false,
+            horizontal_overflow: false,
+        },
+        document_bytes: 2_048,
+        still_bytes: 16_384,
+        assets: vec![],
+    };
+    built.activity(Activity::ToolCall {
+        id,
+        turn_id: turn,
+        status: ActivityStatus::Completed,
+        name: shaman_protocol::PUBLISH_VISUAL_TOOL.to_owned(),
+        server: Some("shaman".to_owned()),
+        input: r#"{"preview_id":"pv_1","title":"Build latency"}"#.to_owned(),
+        input_truncated: false,
+        read: None,
+        output: serde_json::to_string(&published).unwrap(),
+        output_truncated: false,
+        omitted_parts: 0,
+        pictures: Vec::new(),
+    });
+
+    let work = built.work(turn);
+    let row = row_of(&work, 0);
+    assert_eq!(row.title, "Publish visual · Build latency");
+
+    let detail = built.detail(id);
+    assert_eq!(detail.title, "Publish visual");
+    assert!(
+        sections(&detail)
+            .iter()
+            .any(|(_, body, _)| body.contains("Title: Build latency")
+                && body.contains("shaman-visual://vis_0123456789abcdef0123456789abcdef")),
+        "{:?}",
+        sections(&detail)
+    );
+}

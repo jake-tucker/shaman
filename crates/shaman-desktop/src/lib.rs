@@ -86,6 +86,7 @@ mod theme;
 mod transcript;
 mod unreachable;
 mod update;
+mod visuals;
 mod whole_window;
 mod window;
 mod wsl;

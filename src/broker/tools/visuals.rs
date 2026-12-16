@@ -7,9 +7,16 @@ use base64::Engine as _;
 use serde_json::{Map, Value, json};
 
 use super::{BrokerTool, BrokerTools, ToolAnswer, ToolCall, ToolImage, ToolRefusal, takes_only};
-use crate::visual_preview::{
-    DEFAULT_VIEWPORT_WIDTH_PX, MAX_CAPTURE_HEIGHT_PX, MAX_INLINE_HTML_BYTES, MAX_VIEWPORT_WIDTH_PX,
-    MIN_VIEWPORT_WIDTH_PX, VIEWPORT_HEIGHT_UNITS_DISPLAY, format_compact_bytes,
+use crate::{
+    protocol::{
+        MAX_VISUAL_DESCRIPTION_CHARS, MAX_VISUAL_TITLE_CHARS, MIN_VISUAL_DESCRIPTION_CHARS,
+        PreviewId,
+    },
+    visual_preview::{
+        DEFAULT_VIEWPORT_WIDTH_PX, MAX_CAPTURE_HEIGHT_PX, MAX_INLINE_HTML_BYTES,
+        MAX_VIEWPORT_WIDTH_PX, MIN_VIEWPORT_WIDTH_PX, VIEWPORT_HEIGHT_UNITS_DISPLAY,
+        format_compact_bytes, truncate_chars,
+    },
 };
 
 pub(super) const DESCRIPTION: &str = "\
@@ -78,6 +85,71 @@ pub(super) fn recorded_preview_arguments(arguments: &Value) -> Value {
     }
     if let Some(width) = obj.get("viewport_width").and_then(Value::as_u64) {
         kept.insert("viewport_width".to_owned(), json!(width));
+    }
+    Value::Object(kept)
+}
+
+pub(super) const PUBLISH_DESCRIPTION: &str = "\
+Commit a checked preview from `preview_visual` as an immutable session-owned visual and return a \
+fresh `visual_id` and labelled Markdown reference (`[Title](shaman-visual://<visual_id>)`) to \
+place in your message. Takes \"preview_id\" (required string returned by a successful \
+`preview_visual` call in this session and turn), \"title\" (required short title, up to 160 \
+characters), and \"description\" (required meaningful plain-text alternative describing what the \
+visual shows and its key takeaways, distinct from `title`, up to 2,000 characters). Saves the \
+exact previewed document, captured assets, measurements, and still preview before returning. \
+Revisions require a new `preview_visual` call and receive a fresh `visual_id`, leaving earlier \
+publications intact.";
+
+pub(super) fn publish_input_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "preview_id": {
+                "type": "string",
+                "description": "Session-scoped preview_id returned by a successful preview_visual call in the current turn.",
+            },
+            "title": {
+                "type": "string",
+                "description": format!(
+                    "Short human-readable title for the published visual (up to {MAX_VISUAL_TITLE_CHARS} characters)."
+                ),
+            },
+            "description": {
+                "type": "string",
+                "description": format!(
+                    "Meaningful plain-text description (text alternative) explaining what the \
+                     visual shows and its key takeaways for screen readers, text-only terminals, \
+                     and fallback views (at least {MIN_VISUAL_DESCRIPTION_CHARS} characters, \
+                     multiple words, distinct from title, up to {MAX_VISUAL_DESCRIPTION_CHARS} \
+                     characters)."
+                ),
+            },
+        },
+        "required": ["preview_id", "title", "description"],
+        "additionalProperties": false,
+    })
+}
+
+/// What a Transcript keeps of `publish_visual`'s arguments: compact metadata
+/// alone, bounding any overly long text.
+pub(super) fn recorded_publish_arguments(arguments: &Value) -> Value {
+    let Some(obj) = arguments.as_object() else {
+        return json!({});
+    };
+    let mut kept = Map::new();
+    if let Some(Value::String(preview_id)) = obj.get("preview_id") {
+        let (compact, _) = truncate_chars(preview_id.trim(), 80);
+        kept.insert("preview_id".to_owned(), Value::String(compact));
+    }
+    if let Some(Value::String(title)) = obj.get("title") {
+        let collapsed = title.split_whitespace().collect::<Vec<_>>().join(" ");
+        let (compact, _) = truncate_chars(&collapsed, MAX_VISUAL_TITLE_CHARS);
+        kept.insert("title".to_owned(), Value::String(compact));
+    }
+    if let Some(Value::String(description)) = obj.get("description") {
+        let collapsed = description.split_whitespace().collect::<Vec<_>>().join(" ");
+        let (compact, _) = truncate_chars(&collapsed, 160);
+        kept.insert("description".to_owned(), Value::String(compact));
     }
     Value::Object(kept)
 }
@@ -158,6 +230,82 @@ impl BrokerTools {
                 mime_type: "image/png",
             }],
         ))
+    }
+
+    /// Answers `publish_visual`: commits the exact previewed document, captured
+    /// assets, measurements, and still preview to immutable session storage
+    /// and returns a compact structured [`PublishVisualResult`].
+    pub(super) async fn publish_visual(&self, call: ToolCall) -> Result<Value, ToolRefusal> {
+        let tool = BrokerTool::PublishVisual;
+        takes_only(
+            tool,
+            &call.arguments,
+            &["preview_id", "title", "description"],
+        )?;
+
+        let raw_preview_id = match call.arguments.get("preview_id") {
+            None | Some(Value::Null) => {
+                return Err(ToolRefusal::new(
+                    "publish_visual needs `preview_id`, returned by a successful `preview_visual` \
+                     call in this session.",
+                ));
+            }
+            Some(Value::String(id)) => id.as_str(),
+            Some(_) => {
+                return Err(ToolRefusal::new(
+                    "publish_visual's `preview_id` must be a string.",
+                ));
+            }
+        };
+        let Some(preview_id) = PreviewId::parse(raw_preview_id) else {
+            return Err(ToolRefusal::new(
+                "publish_visual's `preview_id` is not a valid preview identifier. Call \
+                 `preview_visual` first and pass its returned `preview_id`.",
+            ));
+        };
+
+        let title = match call.arguments.get("title") {
+            None | Some(Value::Null) => {
+                return Err(ToolRefusal::new(
+                    "publish_visual needs `title`, a short human-readable title for the visual.",
+                ));
+            }
+            Some(Value::String(title)) => title.as_str(),
+            Some(_) => {
+                return Err(ToolRefusal::new(
+                    "publish_visual's `title` must be a string.",
+                ));
+            }
+        };
+
+        let description = match call.arguments.get("description") {
+            None | Some(Value::Null) => {
+                return Err(ToolRefusal::new(
+                    "publish_visual needs `description`, a meaningful plain-text description of \
+                     what the visual shows.",
+                ));
+            }
+            Some(Value::String(description)) => description.as_str(),
+            Some(_) => {
+                return Err(ToolRefusal::new(
+                    "publish_visual's `description` must be a string.",
+                ));
+            }
+        };
+
+        let Some(service) = &self.visual_previews else {
+            return Err(ToolRefusal::new(
+                "Visual publication service is unavailable on this server.",
+            ));
+        };
+
+        let session_id = call.caller.session_id();
+        let published = service
+            .publish_preview(session_id, &preview_id, title, description, &self.sessions)
+            .await
+            .map_err(|error| ToolRefusal::new(error.to_string()))?;
+
+        Ok(serde_json::to_value(&published).expect("publish visual result always serializes"))
     }
 }
 

@@ -246,6 +246,16 @@ impl MemberSummary {
                 name,
                 server,
                 input,
+                output,
+                ..
+            } if member.is_visual_publication() => {
+                let _ = (name, server);
+                Self::Invocation(shaman_protocol::format_publish_visual_label(input, output))
+            }
+            Activity::ToolCall {
+                name,
+                server,
+                input,
                 ..
             } => Self::Invocation(tool_call_label(server.as_deref(), name, input)),
             _ => Self::Invocation(String::new()),

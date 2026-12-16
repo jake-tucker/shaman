@@ -14,6 +14,7 @@ use shaman_client_model::{
     forge_media::{ForgeMedia, ForgeMediaRequest},
     listing::SessionListRequest,
     model_picker::ModelListRequest,
+    visuals::VisualStillRequest,
     workspaces::{WorkspaceListRequest, WorkspaceResolutionSurface},
     worktree_picker::CheckoutRemovalId,
 };
@@ -21,7 +22,7 @@ use shaman_protocol::{
     ActivityId, ApprovalPosture, AttachmentId, CheckoutRemovalTarget, InsightsQuery,
     ListDirectoryRequest, Outlook, RecentWorkspaceRequest, RemoveCheckoutRequest,
     ResolveWorkspaceRequest, SessionReference, SettingMutation, SkillCatalogRequest,
-    UpdateApprovalPostureRequest, UsageMetricsQuery, WorkspaceId,
+    UpdateApprovalPostureRequest, UsageMetricsQuery, VisualId, WorkspaceId,
 };
 
 use crate::Client;
@@ -320,6 +321,14 @@ pub enum RuntimeRequest {
         request: ForgeMediaRequest,
         media: ForgeMedia,
     },
+    /// Fetch the captured still preview bytes for one published visual owned
+    /// by `session`, answering with [`crate::RuntimeEvent::VisualStillFetched`]
+    /// under `request`.
+    FetchVisualStill {
+        request: VisualStillRequest,
+        session: SessionReference,
+        visual_id: VisualId,
+    },
     /// Carry out what the Issues browser asks of the Server the ask names,
     /// answering with [`crate::RuntimeEvent::Issues`] under its number.
     Issues(shaman_client_model::issues::IssuesAsk),
@@ -528,6 +537,9 @@ pub struct Wants {
     /// The fetches of a Forge's images whose answers the Client still waits
     /// on; any other in flight is stopped.
     pub forge_media: HashSet<ForgeMediaRequest>,
+    /// The fetches of published visual still previews whose answers the Client
+    /// still waits on; any other in flight is stopped.
+    pub visual_stills: HashSet<VisualStillRequest>,
     /// The Origins whose loss the Client holds back from the reader for a
     /// grace, each of which is answered once with
     /// [`crate::RuntimeEvent::GraceElapsed`].

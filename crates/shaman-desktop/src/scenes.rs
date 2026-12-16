@@ -351,6 +351,62 @@ pub(crate) const SCENES: &[Scene] = &[
             &mut tx,
         );
     }),
+    // Full-window published visual still preview opened from a compact publication activity row.
+    ("visual-viewer", |w| {
+        attached(w, Platform::current());
+        let open = listed(w);
+        let mut snapshot = fixtures::snapshot(&open, "Published visual");
+        let turn = fixtures::turn(shaman_protocol::TurnStatus::Completed);
+        let turn_id = turn.id;
+        snapshot.turns.push(turn);
+        let visual_id =
+            shaman_protocol::VisualId::parse("vis_scene0123456789abcdef0123456789ab").unwrap();
+        let published = shaman_protocol::PublishVisualResult {
+            visual_id: visual_id.clone(),
+            title: "Build latency comparison".to_owned(),
+            description: "Bar chart comparing p50 and p95 build times before and after caching."
+                .to_owned(),
+            markdown_reference: visual_id.markdown_reference("Build latency comparison"),
+            measurements: shaman_protocol::VisualMeasurements {
+                viewport_width: 760,
+                content_width: 760,
+                content_height: 420,
+                captured_height: 420,
+                truncated: false,
+                horizontal_overflow: false,
+            },
+            document_bytes: 2_048,
+            still_bytes: 24_576,
+            assets: vec![],
+        };
+        let activity = shaman_protocol::Activity::ToolCall {
+            id: shaman_protocol::ActivityId::new(),
+            turn_id,
+            status: shaman_protocol::ActivityStatus::Completed,
+            name: shaman_protocol::PUBLISH_VISUAL_TOOL.to_owned(),
+            server: Some(shaman_protocol::BROKER_SERVER_NAME.to_owned()),
+            input: "{\"preview_id\":\"pv_scene\",\"title\":\"Build latency comparison\"}"
+                .to_owned(),
+            input_truncated: false,
+            output: r#"{"visual_id":"vis_scene0123456789abcdef0123456789ab","title":"Build latency comparison","description":"Bar chart comparing p50 and p95 build times before and after caching.","markdown_reference":"[Build latency comparison](shaman-visual://vis_scene0123456789abcdef0123456789ab)","measurements":{"viewport_width":760,"content_width":760,"content_height":420,"captured_height":420},"document_bytes":2048,"still_bytes":24576}"#
+                .to_owned(),
+            output_truncated: false,
+            omitted_parts: 0,
+            read: None,
+            pictures: Vec::new(),
+        };
+        let activity_id = activity.id();
+        snapshot.activities.push(activity);
+        snapshot
+            .transcript
+            .push(shaman_protocol::TranscriptItem::Activity { activity_id });
+        let session_ref = shaman_protocol::SessionReference::new(Default::default(), open.id);
+        fixtures::open(w, snapshot);
+        let png = crate::pictures::assets::solid_png(760, 420, [0x24, 0x5c, 0x99]);
+        w.visuals.seed_ready(session_ref.clone(), visual_id, png);
+        let mut tx = rune::Tx::default();
+        w.open_visual(session_ref, published, None, &mut tx);
+    }),
     // A settled Turn's work behind its fold, between its Prompt and its answer.
     ("fold-shut", |w| {
         worked(w);

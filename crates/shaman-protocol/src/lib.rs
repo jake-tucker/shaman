@@ -94,7 +94,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 145;
+pub const PROTOCOL_VERSION: u32 = 146;
 
 /// The first protocol version whose issue listings take
 /// [`IssueFilter::mentions`] and [`IssueFilter::sort`]: a Server speaking an
@@ -5316,6 +5316,39 @@ impl Activity {
         )
     }
 
+    /// Whether this is a Tool Call of the Broker's [`PUBLISH_VISUAL_TOOL`],
+    /// which renders a compact publication activity with expandable metadata
+    /// and an action to open the published visual's still preview.
+    pub fn is_visual_publication(&self) -> bool {
+        matches!(
+            self,
+            Self::ToolCall {
+                server: Some(server),
+                name,
+                ..
+            } if server == BROKER_SERVER_NAME && name == PUBLISH_VISUAL_TOOL
+        )
+    }
+
+    /// Parsed compact publication metadata when this Activity is a completed
+    /// [`PUBLISH_VISUAL_TOOL`] Tool Call.
+    pub fn published_visual(&self) -> Option<PublishVisualResult> {
+        let Self::ToolCall {
+            status: ActivityStatus::Completed,
+            server: Some(server),
+            name,
+            output,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if server != BROKER_SERVER_NAME || name != PUBLISH_VISUAL_TOOL {
+            return None;
+        }
+        PublishVisualResult::parse(output)
+    }
+
     /// The lifecycle this Activity settles through, or `None` for the kinds
     /// that report a moment rather than work in progress.
     pub const fn status(&self) -> Option<ActivityStatus> {
@@ -9527,6 +9560,8 @@ pub enum SessionErrorCode {
     /// A stacked git action, or the copy written for one, was refused before
     /// anything was done, as its `git_action` says.
     GitActionRefused,
+    /// No published visual with the named id belongs to the named Session.
+    VisualNotFound,
     /// A code this reader does not know, from a Server newer than it: what
     /// went wrong is whatever the message beside it says (ADR-0078). No
     /// Server sends it; a reader reads every code it was built without as

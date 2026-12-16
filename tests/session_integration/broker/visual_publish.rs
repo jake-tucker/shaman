@@ -1,0 +1,1019 @@
+//! Broker `publish_visual` and authorized on-demand visual reader integration
+//! tests at the real Server + Broker + ControlledProvider + real HTTP Session
+//! reader boundary (#1223).
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use shaman::{
+    protocol::{
+        Activity, ApprovalPosture, ClaudePermissionMode, CodexApprovalPolicy, CodexSandboxMode,
+        MoveDestination, MoveSessionRequest, PREVIEW_VISUAL_TOOL, PUBLISH_VISUAL_TOOL, PreviewId,
+        PublishVisualResult, PublishedVisualSummary, SessionErrorCode,
+        session_visual_document_path, session_visual_path, session_visual_still_path,
+    },
+    provider::{
+        ProviderActivityId, ProviderEvent, ProviderSubagentId, ProviderSubagentStatus,
+        ProviderToolCallStatus, ToolCallInput, ToolCallPictures,
+    },
+    server::{ServerClock, ServerTimings, SharedVisualPreviewRunner},
+    visual_preview::{
+        DEFAULT_VIEWPORT_WIDTH_PX, PNG_SIGNATURE, PreviewError, PreviewRenderOutput,
+        PreviewRequest, VisualPreviewConfig, VisualPreviewRunner,
+    },
+};
+use shaman_client_model::transcript::{FoldStep, MemberSummary, Opening};
+
+use super::{
+    attribution::{NATIVE_THREAD, ROOT_THREAD, native_client, spawn_native},
+    sidekick::start_sidekick,
+    *,
+};
+use crate::support;
+
+fn identity_for(selection: AgentSelection) -> AgentIdentity {
+    AgentIdentity {
+        agent: AgentId::new(format!("{}-agent", selection.provider)),
+        selection,
+    }
+}
+
+fn solid_png(rgb: [u8; 4]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let img = image::RgbaImage::from_pixel(12, 8, image::Rgba(rgb));
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .expect("encode test PNG");
+    out
+}
+
+/// Deterministic preview runner returning distinct PNGs per call so revisions
+/// can be verified byte-for-byte.
+struct DistinctPreviewRunner {
+    calls: Arc<AtomicUsize>,
+}
+
+impl DistinctPreviewRunner {
+    fn new() -> (Arc<Self>, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        (
+            Arc::new(Self {
+                calls: Arc::clone(&calls),
+            }),
+            calls,
+        )
+    }
+}
+
+#[async_trait]
+impl VisualPreviewRunner for DistinctPreviewRunner {
+    async fn render(
+        &self,
+        request: &PreviewRequest,
+        _timeout: Duration,
+    ) -> Result<PreviewRenderOutput, PreviewError> {
+        let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+        let shade = ((idx * 37) % 200) as u8;
+        let png = solid_png([0x20 + shade, 0x60, 0xd0, 0xff]);
+        Ok(PreviewRenderOutput {
+            png,
+            viewport_width: request.viewport_width,
+            content_width: request.viewport_width,
+            content_height: 360 + (idx as u32) * 20,
+            captured_height: 360 + (idx as u32) * 20,
+            console: vec![],
+            console_truncated: false,
+            exceptions: vec![],
+            exceptions_truncated: false,
+            blocked_resources: vec![],
+            blocked_resources_truncated: false,
+            missing_resources: vec![],
+            missing_resources_truncated: false,
+        })
+    }
+}
+
+fn timings_with_runner(
+    runner: Arc<dyn VisualPreviewRunner>,
+    clock: ServerClock,
+    config: VisualPreviewConfig,
+) -> ServerTimings {
+    let mut timings = ServerTimings::default().with_clock(clock);
+    timings.visual_preview_runner = Some(SharedVisualPreviewRunner(runner));
+    timings.visual_preview = config;
+    timings
+}
+
+fn preview_id_of(result: &Value) -> PreviewId {
+    assert_ne!(
+        result["isError"],
+        json!(true),
+        "expected successful preview_visual result: {result}"
+    );
+    let raw = result["structuredContent"]["preview_id"]
+        .as_str()
+        .expect("preview_visual returns preview_id");
+    PreviewId::parse(raw).expect("valid PreviewId")
+}
+
+fn parse_publish_result(result: &Value) -> PublishVisualResult {
+    assert_ne!(
+        result["isError"],
+        json!(true),
+        "expected successful publish_visual result: {result}"
+    );
+    serde_json::from_value(result["structuredContent"].clone())
+        .expect("publish_visual structuredContent deserializes as PublishVisualResult")
+}
+
+fn refusal_text(result: &Value) -> &str {
+    assert_eq!(
+        result["isError"],
+        json!(true),
+        "expected refusal error result: {result}"
+    );
+    result["content"][0]["text"]
+        .as_str()
+        .expect("refusal carries text message")
+}
+
+#[tokio::test]
+async fn publish_visual_validates_metadata_commits_immutable_revisions_and_enforces_reader_auth() {
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let (clock, _hand) = ServerClock::manual();
+    let (runner, _) = DistinctPreviewRunner::new();
+    let mut hosted = host_providers_with_timings(
+        state_dir.path(),
+        "broker-publish-core",
+        None,
+        timings_with_runner(runner, clock, VisualPreviewConfig::default()),
+    )
+    .await;
+    let descriptor = hosted.server.descriptor().clone();
+    let workspace = hosted.workspace.path().to_owned();
+
+    let (session_a, handoff_a, _prov_a) = start_session(
+        &descriptor,
+        &mut hosted.claude,
+        &workspace,
+        default_selection(&claude_models()),
+    )
+    .await;
+    let (session_b, handoff_b, _prov_b) = start_session(
+        &descriptor,
+        &mut hosted.claude,
+        &workspace,
+        default_selection(&claude_models()),
+    )
+    .await;
+
+    let mut client_a = McpClient::handed(&handoff_a);
+    client_a.initialize().await;
+    let mut client_b = McpClient::handed(&handoff_b);
+    client_b.initialize().await;
+
+    // Preview v1 in session A.
+    let html_v1 = "<!doctype html><main><h1>Build v1</h1><p>p95 = 120ms</p></main>";
+    let pv1 = preview_id_of(
+        &client_a
+            .call_tool(PREVIEW_VISUAL_TOOL, json!({ "html": html_v1 }))
+            .await,
+    );
+
+    // Invalid metadata is refused WITHOUT consuming the valid preview_id.
+    let blank_title = client_a
+        .call_tool(
+            PUBLISH_VISUAL_TOOL,
+            json!({
+                "preview_id": pv1.as_str(),
+                "title": "   ",
+                "description": "Meaningful bar chart comparing build latency across commits.",
+            }),
+        )
+        .await;
+    assert!(refusal_text(&blank_title).contains("title"));
+
+    let weak_desc = client_a
+        .call_tool(
+            PUBLISH_VISUAL_TOOL,
+            json!({
+                "preview_id": pv1.as_str(),
+                "title": "Build latency",
+                "description": "chart",
+            }),
+        )
+        .await;
+    assert!(refusal_text(&weak_desc).contains("meaningful `description`"));
+
+    let dup_desc = client_a
+        .call_tool(
+            PUBLISH_VISUAL_TOOL,
+            json!({
+                "preview_id": pv1.as_str(),
+                "title": "Build latency comparison",
+                "description": "Build latency comparison",
+            }),
+        )
+        .await;
+    assert!(refusal_text(&dup_desc).contains("repeating `title`"));
+
+    // Foreign session B cannot publish session A's preview_id.
+    let foreign = client_b
+        .call_tool(
+            PUBLISH_VISUAL_TOOL,
+            json!({
+                "preview_id": pv1.as_str(),
+                "title": "Stolen chart",
+                "description": "Attempted cross-session publication of another session preview.",
+            }),
+        )
+        .await;
+    assert!(refusal_text(&foreign).contains("not found for this session"));
+
+    // Session A publishes v1 successfully (preview was NOT lost to failed attempts above).
+    let pub_v1 = parse_publish_result(
+        &client_a
+            .call_tool(
+                PUBLISH_VISUAL_TOOL,
+                json!({
+                    "preview_id": pv1.as_str(),
+                    "title": "Build latency [v1]",
+                    "description": "Bar chart comparing cold and warm build latency for release v1.",
+                }),
+            )
+            .await,
+    );
+    assert!(pub_v1.visual_id.as_str().starts_with("vis_"));
+    assert_eq!(
+        pub_v1.markdown_reference,
+        format!(
+            "[Build latency \\[v1\\]](shaman-visual://{})",
+            pub_v1.visual_id
+        )
+    );
+    assert_eq!(
+        pub_v1.measurements.viewport_width,
+        DEFAULT_VIEWPORT_WIDTH_PX
+    );
+    assert_eq!(pub_v1.document_bytes, html_v1.len() as u64);
+    assert!(pub_v1.still_bytes > 8);
+
+    // Re-publishing the already-consumed preview_id is refused.
+    let replay_consume = client_a
+        .call_tool(
+            PUBLISH_VISUAL_TOOL,
+            json!({
+                "preview_id": pv1.as_str(),
+                "title": "Duplicate",
+                "description": "Trying to publish the same consumed preview identifier again.",
+            }),
+        )
+        .await;
+    assert!(refusal_text(&replay_consume).contains("not found for this session"));
+
+    // Revision v2 gets a brand-new visual_id while v1 stays completely intact.
+    let html_v2 = "<!doctype html><main><h1>Build v2</h1><p>p95 = 84ms</p></main>";
+    let pv2 = preview_id_of(
+        &client_a
+            .call_tool(PREVIEW_VISUAL_TOOL, json!({ "html": html_v2 }))
+            .await,
+    );
+    let pub_v2 = parse_publish_result(
+        &client_a
+            .call_tool(
+                PUBLISH_VISUAL_TOOL,
+                json!({
+                    "preview_id": pv2.as_str(),
+                    "title": "Build latency v2",
+                    "description": "Updated bar chart showing p95 latency dropping from 120ms to 84ms.",
+                }),
+            )
+            .await,
+    );
+    assert_ne!(
+        pub_v1.visual_id, pub_v2.visual_id,
+        "revisions must receive a fresh visual identity"
+    );
+
+    // Real authorized HTTP reader fetches summary, still PNG, and exact document for both v1 and v2.
+    let http = support::loopback_client();
+    let summary_resp = http
+        .get(format!(
+            "{}{}",
+            descriptor.base_url,
+            session_visual_path(session_a, &pub_v1.visual_id)
+        ))
+        .bearer_auth(&descriptor.token)
+        .send()
+        .await
+        .expect("fetch visual summary");
+    assert_eq!(summary_resp.status(), reqwest::StatusCode::OK);
+    let summary: PublishedVisualSummary = summary_resp.json().await.expect("parse summary");
+    assert_eq!(summary.visual_id, pub_v1.visual_id);
+    assert_eq!(summary.title, "Build latency [v1]");
+    assert_eq!(summary.still_mime_type, "image/png");
+    assert_eq!(summary.still_width, 12);
+    assert_eq!(summary.still_height, 8);
+
+    let still_v1 = http
+        .get(format!(
+            "{}{}",
+            descriptor.base_url,
+            session_visual_still_path(session_a, &pub_v1.visual_id)
+        ))
+        .bearer_auth(&descriptor.token)
+        .send()
+        .await
+        .expect("fetch v1 still");
+    assert_eq!(still_v1.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        still_v1
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .unwrap(),
+        "image/png"
+    );
+    let still_v1_bytes = still_v1.bytes().await.expect("v1 still bytes");
+    assert!(still_v1_bytes.starts_with(&PNG_SIGNATURE));
+
+    let doc_v1 = http
+        .get(format!(
+            "{}{}",
+            descriptor.base_url,
+            session_visual_document_path(session_a, &pub_v1.visual_id)
+        ))
+        .bearer_auth(&descriptor.token)
+        .send()
+        .await
+        .expect("fetch v1 document");
+    assert_eq!(doc_v1.status(), reqwest::StatusCode::OK);
+    assert_eq!(doc_v1.text().await.expect("v1 doc text"), html_v1);
+
+    let doc_v2 = http
+        .get(format!(
+            "{}{}",
+            descriptor.base_url,
+            session_visual_document_path(session_a, &pub_v2.visual_id)
+        ))
+        .bearer_auth(&descriptor.token)
+        .send()
+        .await
+        .expect("fetch v2 document");
+    assert_eq!(doc_v2.status(), reqwest::StatusCode::OK);
+    assert_eq!(doc_v2.text().await.expect("v2 doc text"), html_v2);
+
+    // Unauthenticated reader is rejected with 401.
+    let unauth = http
+        .get(format!(
+            "{}{}",
+            descriptor.base_url,
+            session_visual_still_path(session_a, &pub_v1.visual_id)
+        ))
+        .send()
+        .await
+        .expect("unauth request");
+    assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Reading session A's visual through session B's route is strictly refused (404 VisualNotFound).
+    for path in [
+        session_visual_path(session_b, &pub_v1.visual_id),
+        session_visual_still_path(session_b, &pub_v1.visual_id),
+        session_visual_document_path(session_b, &pub_v1.visual_id),
+    ] {
+        let wrong_session = http
+            .get(format!("{}{}", descriptor.base_url, path))
+            .bearer_auth(&descriptor.token)
+            .send()
+            .await
+            .expect("wrong session request");
+        assert_eq!(wrong_session.status(), reqwest::StatusCode::NOT_FOUND);
+        let err: shaman::protocol::SessionError = wrong_session.json().await.expect("parse error");
+        assert_eq!(err.code, SessionErrorCode::VisualNotFound);
+    }
+
+    hosted.server.shutdown().await.expect("shut down server");
+}
+
+#[tokio::test]
+async fn expired_and_turn_settled_preview_ids_are_refused_by_publish_visual() {
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let (clock, hand) = ServerClock::manual();
+    let (runner, _) = DistinctPreviewRunner::new();
+    let config = VisualPreviewConfig {
+        ttl: Duration::from_secs(60),
+        sweep_interval: Duration::ZERO,
+        ..VisualPreviewConfig::default()
+    };
+    let mut hosted = host_providers_with_timings(
+        state_dir.path(),
+        "broker-publish-expiry",
+        None,
+        timings_with_runner(runner, clock, config),
+    )
+    .await;
+    let descriptor = hosted.server.descriptor().clone();
+    let workspace = hosted.workspace.path().to_owned();
+
+    let (_session_id, handoff, provider) = start_session(
+        &descriptor,
+        &mut hosted.claude,
+        &workspace,
+        default_selection(&claude_models()),
+    )
+    .await;
+    let mut client = McpClient::handed(&handoff);
+    client.initialize().await;
+
+    // 1. Expired preview ID is refused.
+    let pv_expired = preview_id_of(
+        &client
+            .call_tool(PREVIEW_VISUAL_TOOL, json!({ "html": "<p>Old draft</p>" }))
+            .await,
+    );
+    hand.advance(Duration::from_secs(61));
+    let expired_refusal = client
+        .call_tool(
+            PUBLISH_VISUAL_TOOL,
+            json!({
+                "preview_id": pv_expired.as_str(),
+                "title": "Expired draft",
+                "description": "Attempt to publish a preview after its lifetime elapsed.",
+            }),
+        )
+        .await;
+    assert!(refusal_text(&expired_refusal).contains("not found for this session"));
+
+    // 2. Preview discarded at Turn settlement is refused on a subsequent attempt.
+    let pv_settled = preview_id_of(
+        &client
+            .call_tool(PREVIEW_VISUAL_TOOL, json!({ "html": "<p>Unpublished</p>" }))
+            .await,
+    );
+    provider
+        .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
+        .await;
+    let settled_refusal = client
+        .call_tool(
+            PUBLISH_VISUAL_TOOL,
+            json!({
+                "preview_id": pv_settled.as_str(),
+                "title": "Too late",
+                "description": "Attempt to publish an unpublished preview after turn settlement.",
+            }),
+        )
+        .await;
+    assert!(refusal_text(&settled_refusal).contains("not found for this session"));
+
+    hosted.server.shutdown().await.expect("shut down server");
+}
+
+#[tokio::test]
+async fn sidekick_subagent_readonly_and_planning_sessions_can_publish_with_strict_isolation() {
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let (clock, _hand) = ServerClock::manual();
+    let (runner, _) = DistinctPreviewRunner::new();
+    let mut hosted = host_providers_with_timings(
+        state_dir.path(),
+        "broker-publish-roles",
+        None,
+        timings_with_runner(runner, clock, VisualPreviewConfig::default()),
+    )
+    .await;
+    let descriptor = hosted.server.descriptor().clone();
+    let workspace = hosted.workspace.path().to_owned();
+
+    // 1. Sidekick can publish.
+    let (sidekick_id, mut sidekick_client, _sidekick_prov) =
+        start_sidekick(&descriptor, &mut hosted.claude).await;
+    assert!(
+        sidekick_client
+            .listed_tools()
+            .await
+            .contains(&PUBLISH_VISUAL_TOOL.to_owned())
+    );
+    let sk_pv = preview_id_of(
+        &sidekick_client
+            .call_tool(
+                PREVIEW_VISUAL_TOOL,
+                json!({ "html": "<p>Sidekick view</p>" }),
+            )
+            .await,
+    );
+    let sk_pub = parse_publish_result(
+        &sidekick_client
+            .call_tool(
+                PUBLISH_VISUAL_TOOL,
+                json!({
+                    "preview_id": sk_pv.as_str(),
+                    "title": "Sidekick summary",
+                    "description": "Summary dashboard published from the Sidekick workspace.",
+                }),
+            )
+            .await,
+    );
+    assert!(sk_pub.visual_id.as_str().starts_with("vis_"));
+
+    // 2. Claude restricted/planning-style (`DontAsk`) session can publish.
+    let mut plan_req = session_request(
+        &workspace,
+        default_selection(&claude_models()),
+        "Plan with a published visual",
+    );
+    plan_req.approval_posture = Some(ApprovalPosture::Claude {
+        permission_mode: ClaudePermissionMode::DontAsk,
+    });
+    let plan_id = create_session(&descriptor, &plan_req).await.session.id;
+    let plan_start = timeout(PROGRESS_DEADLINE, hosted.claude.next_start())
+        .await
+        .expect("plan session starts");
+    let plan_handoff = plan_start.broker().expect("broker").clone();
+    let mut plan_prov = plan_start.succeed(identity_for(default_selection(&claude_models())));
+    timeout(PROGRESS_DEADLINE, plan_prov.next_turn())
+        .await
+        .expect("plan turn starts")
+        .succeed();
+    let mut plan_client = McpClient::handed(&plan_handoff);
+    plan_client.initialize().await;
+    let plan_pv = preview_id_of(
+        &plan_client
+            .call_tool(
+                PREVIEW_VISUAL_TOOL,
+                json!({ "html": "<p>Plan diagram</p>" }),
+            )
+            .await,
+    );
+    let plan_pub = parse_publish_result(
+        &plan_client
+            .call_tool(
+                PUBLISH_VISUAL_TOOL,
+                json!({
+                    "preview_id": plan_pv.as_str(),
+                    "title": "Migration plan",
+                    "description": "Phased rollout timeline generated inside a planning session.",
+                }),
+            )
+            .await,
+    );
+    assert!(plan_pub.visual_id.as_str().starts_with("vis_"));
+
+    // 3. Codex read-only session + native subagent strict bidirectional isolation.
+    let mut ro_req = session_request(
+        &workspace,
+        default_selection(&codex_models()),
+        "Read-only analysis with visuals",
+    );
+    ro_req.approval_posture = Some(ApprovalPosture::Codex {
+        approval_policy: CodexApprovalPolicy::Never,
+        sandbox_mode: CodexSandboxMode::ReadOnly,
+    });
+    let parent_id = create_session(&descriptor, &ro_req).await.session.id;
+    let parent_start = timeout(PROGRESS_DEADLINE, hosted.codex.next_start())
+        .await
+        .expect("read-only parent starts");
+    let parent_handoff = parent_start.broker().expect("broker").clone();
+    let mut parent_prov = parent_start.succeed(identity_for(default_selection(&codex_models())));
+    timeout(PROGRESS_DEADLINE, parent_prov.next_turn())
+        .await
+        .expect("read-only parent turn starts")
+        .succeed();
+    let native_id = spawn_native(&descriptor, parent_id, &parent_prov, NATIVE_THREAD).await;
+
+    let mut root_client = McpClient::handed(&parent_handoff).with_call_meta(json!({
+        "threadId": ROOT_THREAD,
+        "sessionId": ROOT_THREAD,
+    }));
+    root_client.initialize().await;
+    let mut sub_client = native_client(&parent_handoff, NATIVE_THREAD).await;
+
+    let parent_pv = preview_id_of(
+        &root_client
+            .call_tool(PREVIEW_VISUAL_TOOL, json!({ "html": "<p>Parent RO</p>" }))
+            .await,
+    );
+    let sub_pv = preview_id_of(
+        &sub_client
+            .call_tool(PREVIEW_VISUAL_TOOL, json!({ "html": "<p>Subagent RO</p>" }))
+            .await,
+    );
+
+    // Neither parent nor native subagent may publish the other's preview_id.
+    let parent_steals_sub = root_client
+        .call_tool(
+            PUBLISH_VISUAL_TOOL,
+            json!({
+                "preview_id": sub_pv.as_str(),
+                "title": "Stolen subagent preview",
+                "description": "Parent attempting to publish its native subagent preview.",
+            }),
+        )
+        .await;
+    assert!(refusal_text(&parent_steals_sub).contains("not found for this session"));
+
+    let sub_steals_parent = sub_client
+        .call_tool(
+            PUBLISH_VISUAL_TOOL,
+            json!({
+                "preview_id": parent_pv.as_str(),
+                "title": "Stolen parent preview",
+                "description": "Native subagent attempting to publish its parent session preview.",
+            }),
+        )
+        .await;
+    assert!(refusal_text(&sub_steals_parent).contains("not found for this session"));
+
+    // Uncertain attribution (unknown thread) is strictly refused.
+    let mut unknown_thread = McpClient::handed(&parent_handoff).with_call_meta(json!({
+        "threadId": "unknown-thread-999",
+        "sessionId": ROOT_THREAD,
+    }));
+    unknown_thread.initialize().await;
+    let uncertain = unknown_thread
+        .call_tool(
+            PUBLISH_VISUAL_TOOL,
+            json!({
+                "preview_id": parent_pv.as_str(),
+                "title": "Uncertain caller",
+                "description": "Unknown thread attempting to publish under parent connection.",
+            }),
+        )
+        .await;
+    assert!(refusal_text(&uncertain).contains("could not confirm which session made this call"));
+
+    // Each publishes its own preview cleanly inside read-only posture!
+    let parent_pub = parse_publish_result(
+        &root_client
+            .call_tool(
+                PUBLISH_VISUAL_TOOL,
+                json!({
+                    "preview_id": parent_pv.as_str(),
+                    "title": "Parent read-only visual",
+                    "description": "Architecture breakdown published from a read-only Codex session.",
+                }),
+            )
+            .await,
+    );
+    let sub_pub = parse_publish_result(
+        &sub_client
+            .call_tool(
+                PUBLISH_VISUAL_TOOL,
+                json!({
+                    "preview_id": sub_pv.as_str(),
+                    "title": "Subagent read-only visual",
+                    "description": "Module metrics chart published from a read-only native subagent.",
+                }),
+            )
+            .await,
+    );
+
+    // Reader can fetch each published visual ONLY under its own owning session.
+    let http = support::loopback_client();
+    for (owner, foreign, visual_id) in [
+        (sidekick_id, plan_id, &sk_pub.visual_id),
+        (plan_id, sidekick_id, &plan_pub.visual_id),
+        (parent_id, native_id, &parent_pub.visual_id),
+        (native_id, parent_id, &sub_pub.visual_id),
+    ] {
+        let ok = http
+            .get(format!(
+                "{}{}",
+                descriptor.base_url,
+                session_visual_still_path(owner, visual_id)
+            ))
+            .bearer_auth(&descriptor.token)
+            .send()
+            .await
+            .expect("owner still fetch");
+        assert_eq!(ok.status(), reqwest::StatusCode::OK);
+
+        let denied = http
+            .get(format!(
+                "{}{}",
+                descriptor.base_url,
+                session_visual_still_path(foreign, visual_id)
+            ))
+            .bearer_auth(&descriptor.token)
+            .send()
+            .await
+            .expect("foreign still fetch");
+        assert_eq!(denied.status(), reqwest::StatusCode::NOT_FOUND);
+    }
+
+    parent_prov
+        .emit_and_wait_until_observed(ProviderEvent::SubagentCompleted {
+            subagent_id: ProviderSubagentId::new(NATIVE_THREAD),
+            status: ProviderSubagentStatus::Completed,
+        })
+        .await;
+    hosted.server.shutdown().await.expect("shut down server");
+}
+
+#[tokio::test]
+async fn published_visual_survives_interruption_failure_move_restart_and_deletes_with_session() {
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let move_dest = tempfile::tempdir().expect("move destination dir");
+    let (clock, _hand) = ServerClock::manual();
+    let (runner, _) = DistinctPreviewRunner::new();
+    let mut hosted = host_providers_with_timings(
+        state_dir.path(),
+        "broker-publish-lifecycle",
+        None,
+        timings_with_runner(runner, clock, VisualPreviewConfig::default()),
+    )
+    .await;
+    let descriptor = hosted.server.descriptor().clone();
+    let workspace = hosted.workspace.path().to_owned();
+
+    // Session A: publish -> interrupt turn -> verify still survives -> move -> verify still survives.
+    let (session_a, handoff_a, prov_a) = start_session(
+        &descriptor,
+        &mut hosted.claude,
+        &workspace,
+        default_selection(&claude_models()),
+    )
+    .await;
+    // Session B: publish -> fail turn -> verify still survives and is unaffected when Session A is deleted.
+    let (session_b, handoff_b, prov_b) = start_session(
+        &descriptor,
+        &mut hosted.claude,
+        &workspace,
+        default_selection(&claude_models()),
+    )
+    .await;
+
+    let mut client_a = McpClient::handed(&handoff_a);
+    client_a.initialize().await;
+    let mut client_b = McpClient::handed(&handoff_b);
+    client_b.initialize().await;
+
+    let html_a = "<!doctype html><div>SECRET_HTML_A_PERSISTED_OUTSIDE_TRANSCRIPT</div>";
+    let pv_a = preview_id_of(
+        &client_a
+            .call_tool(PREVIEW_VISUAL_TOOL, json!({ "html": html_a }))
+            .await,
+    );
+    let pub_a_args = json!({
+        "preview_id": pv_a.as_str(),
+        "title": "Durable chart A",
+        "description": "Throughput chart verifying survival across cancel, move, and restart.",
+    });
+    let pub_a_raw = client_a
+        .call_tool(PUBLISH_VISUAL_TOOL, pub_a_args.clone())
+        .await;
+    let pub_a = parse_publish_result(&pub_a_raw);
+    let pub_a_text = pub_a_raw["content"][0]["text"]
+        .as_str()
+        .expect("publish result text")
+        .to_owned();
+
+    // Record the publication Tool Call in Session A's transcript as a real Provider does.
+    let call_id = ProviderActivityId::new("call-publish-a");
+    prov_a
+        .emit_and_wait_until_observed(ProviderEvent::ToolCallStarted {
+            activity_id: call_id.clone(),
+            name: PUBLISH_VISUAL_TOOL.to_owned(),
+            server: Some("shaman".to_owned()),
+            input: Some(ToolCallInput::of(
+                Some("shaman"),
+                PUBLISH_VISUAL_TOOL,
+                &pub_a_args,
+            )),
+            read: None,
+        })
+        .await;
+    prov_a
+        .emit_and_wait_until_observed(ProviderEvent::ToolCallOutputDelta {
+            activity_id: call_id.clone(),
+            content: pub_a_text,
+        })
+        .await;
+    prov_a
+        .emit_and_wait_until_observed(ProviderEvent::ToolCallCompleted {
+            activity_id: call_id,
+            status: ProviderToolCallStatus::Completed,
+            omitted_parts: 0,
+            pictures: ToolCallPictures::new(),
+        })
+        .await;
+
+    // Interrupt / cancel Turn on Session A.
+    prov_a
+        .emit_and_wait_until_observed(ProviderEvent::TurnInterrupted)
+        .await;
+
+    // Session B publishes and then its Turn fails.
+    let html_b = "<!doctype html><div>DURABLE_HTML_B</div>";
+    let pv_b = preview_id_of(
+        &client_b
+            .call_tool(PREVIEW_VISUAL_TOOL, json!({ "html": html_b }))
+            .await,
+    );
+    let pub_b = parse_publish_result(
+        &client_b
+            .call_tool(
+                PUBLISH_VISUAL_TOOL,
+                json!({
+                    "preview_id": pv_b.as_str(),
+                    "title": "Durable chart B",
+                    "description": "Error breakdown chart verifying survival after turn failure.",
+                }),
+            )
+            .await,
+    );
+    prov_b
+        .emit_and_wait_until_observed(ProviderEvent::TurnFailed {
+            message: "synthetic provider error".to_owned(),
+        })
+        .await;
+
+    // Wait for both sessions to settle and verify Transcript keeps raw HTML and bytes out.
+    let snap_a = read_until(&descriptor, session_a, "session A interrupted", |s| {
+        s.turns
+            .iter()
+            .any(|t| t.status == shaman::protocol::TurnStatus::Interrupted)
+    })
+    .await;
+    let snap_json = serde_json::to_string(&snap_a).expect("serialize snapshot");
+    assert!(
+        !snap_json.contains("SECRET_HTML_A_PERSISTED_OUTSIDE_TRANSCRIPT"),
+        "raw HTML must never appear in SessionSnapshot or Transcript events"
+    );
+    let pub_activity = snap_a
+        .activities
+        .iter()
+        .find(|a| a.is_visual_publication())
+        .expect("publication activity present");
+    assert_eq!(
+        MemberSummary::of(pub_activity, &workspace).line(),
+        "Publish visual · Durable chart A"
+    );
+    let Opening::Output(expanded) = Opening::of(pub_activity, FoldStep::Expanded) else {
+        panic!("expected expanded publish_visual details");
+    };
+    assert!(expanded.output.contains("Title: Durable chart A"));
+    assert!(expanded.output.contains(pub_a.visual_id.as_str()));
+
+    let _snap_b = read_until(&descriptor, session_b, "session B failed", |s| {
+        s.turns
+            .iter()
+            .any(|t| t.status == shaman::protocol::TurnStatus::Failed)
+    })
+    .await;
+
+    // Move Session A to another directory.
+    let http = support::loopback_client();
+    let move_resp = http
+        .post(format!(
+            "{}/v1/sessions/{session_a}/move",
+            descriptor.base_url
+        ))
+        .bearer_auth(&descriptor.token)
+        .json(&MoveSessionRequest {
+            destination: MoveDestination::Directory {
+                path: move_dest.path().to_owned(),
+            },
+        })
+        .send()
+        .await
+        .expect("move session A");
+    assert!(
+        move_resp.status().is_success(),
+        "move failed: {}",
+        move_resp.status()
+    );
+
+    // Both visuals are readable after cancellation, failure, and Move.
+    let before_restart_still_a = http
+        .get(format!(
+            "{}{}",
+            descriptor.base_url,
+            session_visual_still_path(session_a, &pub_a.visual_id)
+        ))
+        .bearer_auth(&descriptor.token)
+        .send()
+        .await
+        .expect("fetch A still before restart")
+        .bytes()
+        .await
+        .expect("A still bytes");
+    assert!(before_restart_still_a.starts_with(&PNG_SIGNATURE));
+
+    let before_restart_doc_b = http
+        .get(format!(
+            "{}{}",
+            descriptor.base_url,
+            session_visual_document_path(session_b, &pub_b.visual_id)
+        ))
+        .bearer_auth(&descriptor.token)
+        .send()
+        .await
+        .expect("fetch B doc before restart")
+        .text()
+        .await
+        .expect("B doc text");
+    assert_eq!(before_restart_doc_b, html_b);
+
+    // Shut down the Server completely and start a fresh Server on the exact same state dir (restart!).
+    hosted.server.shutdown().await.expect("shut down server");
+
+    let (clock2, _hand2) = ServerClock::manual();
+    let (runner2, _) = DistinctPreviewRunner::new();
+    let restarted = host_providers_with_timings(
+        state_dir.path(),
+        "broker-publish-lifecycle",
+        None,
+        timings_with_runner(runner2, clock2, VisualPreviewConfig::default()),
+    )
+    .await;
+    let desc2 = restarted.server.descriptor().clone();
+
+    // After restart, Session A's replayed snapshot has the publication activity AND both still + document reopen identically!
+    let replayed_a: shaman::protocol::SessionSnapshot = http
+        .get(format!("{}/v1/sessions/{session_a}", desc2.base_url))
+        .bearer_auth(&desc2.token)
+        .send()
+        .await
+        .expect("read replayed session A")
+        .json()
+        .await
+        .expect("parse replayed snapshot A");
+    let replayed_pub = replayed_a
+        .activities
+        .iter()
+        .find_map(Activity::published_visual)
+        .expect("replayed session retains publication activity metadata");
+    assert_eq!(replayed_pub.visual_id, pub_a.visual_id);
+
+    let after_restart_still_a = http
+        .get(format!(
+            "{}{}",
+            desc2.base_url,
+            session_visual_still_path(session_a, &pub_a.visual_id)
+        ))
+        .bearer_auth(&desc2.token)
+        .send()
+        .await
+        .expect("fetch A still after restart")
+        .bytes()
+        .await
+        .expect("A still bytes after restart");
+    assert_eq!(after_restart_still_a, before_restart_still_a);
+
+    let after_restart_doc_a = http
+        .get(format!(
+            "{}{}",
+            desc2.base_url,
+            session_visual_document_path(session_a, &pub_a.visual_id)
+        ))
+        .bearer_auth(&desc2.token)
+        .send()
+        .await
+        .expect("fetch A doc after restart")
+        .text()
+        .await
+        .expect("A doc text after restart");
+    assert_eq!(after_restart_doc_a, html_a);
+
+    // Delete Session A -> Session A's visual is deleted immediately, while Session B's visual remains intact!
+    let del = http
+        .delete(format!("{}/v1/sessions/{session_a}", desc2.base_url))
+        .bearer_auth(&desc2.token)
+        .send()
+        .await
+        .expect("delete session A");
+    assert!(del.status().is_success());
+
+    let gone = http
+        .get(format!(
+            "{}{}",
+            desc2.base_url,
+            session_visual_still_path(session_a, &pub_a.visual_id)
+        ))
+        .bearer_auth(&desc2.token)
+        .send()
+        .await
+        .expect("fetch deleted session A visual");
+    assert_eq!(gone.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let still_alive_b = http
+        .get(format!(
+            "{}{}",
+            desc2.base_url,
+            session_visual_document_path(session_b, &pub_b.visual_id)
+        ))
+        .bearer_auth(&desc2.token)
+        .send()
+        .await
+        .expect("fetch surviving session B visual");
+    assert_eq!(still_alive_b.status(), reqwest::StatusCode::OK);
+    assert_eq!(still_alive_b.text().await.expect("B doc text"), html_b);
+
+    restarted
+        .server
+        .shutdown()
+        .await
+        .expect("shut down restarted server");
+}

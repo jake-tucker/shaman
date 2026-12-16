@@ -245,6 +245,7 @@ impl Window {
             && !self.restart_dialog_open()
             && !self.viewer_open()
             && !self.forge_media.lightbox_open()
+            && !self.visual_viewer_open()
             && !self.mermaid_viewer_open()
             && !self.has_picker_open()
             && !self.update.is_open()

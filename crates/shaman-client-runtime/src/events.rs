@@ -13,6 +13,7 @@ use shaman_client_model::{
     model_picker::ModelListRequest,
     session::AttachFailure,
     submission::{CreationAttempt, PreparationAttempt, PreparationFailure},
+    visuals::{VisualStillBytes, VisualStillFailure, VisualStillRequest},
     workspaces::{WorkspaceListRequest, WorkspaceResolutionSurface},
     worktree_picker::CheckoutRemovalId,
 };
@@ -289,6 +290,12 @@ pub enum RuntimeEvent {
     ForgeMediaFetched {
         request: ForgeMediaRequest,
         result: Result<ForgeMediaBytes, ForgeMediaFailure>,
+    },
+    /// What fetching a published visual's still preview came to: its bytes, or
+    /// why it could not be read.
+    VisualStillFetched {
+        request: VisualStillRequest,
+        result: Result<VisualStillBytes, VisualStillFailure>,
     },
     /// What one of the Issues browser's asks came to.
     Issues(Box<shaman_client_model::issues::IssuesAnswer>),

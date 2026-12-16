@@ -97,6 +97,10 @@ pub(super) enum BrokerTool {
     /// Every Agent's: renders a self-contained inline HTML document privately
     /// in isolated sandboxed Chrome Headless Shell on the owning Server.
     PreviewVisual,
+    /// Every Agent's: commits a checked preview as an immutable session-owned
+    /// visual and returns a fresh visual ID and labelled `shaman-visual`
+    /// Markdown reference.
+    PublishVisual,
     /// A Sidekick's: the Sessions on its own Server, a Remote, or Everywhere,
     /// as compact rows.
     ListSessions,
@@ -146,8 +150,8 @@ impl BrokerTool {
     /// Every Tool, in the order `tools/list` lists those a caller is offered:
     /// every Agent's first, then a Sidekick's own, then those reaching a
     /// Forge.
-    pub(super) const ALL: [Self; 51] = {
-        let mut all = [Self::ListProviders; 51];
+    pub(super) const ALL: [Self; 52] = {
+        let mut all = [Self::ListProviders; 52];
         let mut at = 0;
         while at < Self::OWN.len() {
             all[at] = Self::OWN[at];
@@ -161,7 +165,7 @@ impl BrokerTool {
     };
 
     /// Those that work across Shaman itself.
-    const OWN: [Self; 27] = [
+    const OWN: [Self; 28] = [
         Self::ListProviders,
         Self::SpawnSubagent,
         Self::ReadSubagent,
@@ -172,6 +176,7 @@ impl BrokerTool {
         Self::ListRemotes,
         Self::MoveSession,
         Self::PreviewVisual,
+        Self::PublishVisual,
         Self::ListSessions,
         Self::ReadSession,
         Self::SendPrompt,
@@ -226,6 +231,7 @@ impl BrokerTool {
             | Self::ListRemotes
             | Self::MoveSession
             | Self::PreviewVisual
+            | Self::PublishVisual
             | Self::Forge(_) => false,
         }
     }
@@ -267,6 +273,7 @@ impl BrokerTool {
             | Self::StopSubagent
             | Self::ListRemotes
             | Self::PreviewVisual
+            | Self::PublishVisual
             | Self::ListSettings
             | Self::DescribeSetting
             | Self::SetSetting
@@ -306,6 +313,7 @@ impl BrokerTool {
             | Self::StopSubagent
             | Self::ListRemotes
             | Self::PreviewVisual
+            | Self::PublishVisual
             | Self::ListSettings
             | Self::DescribeSetting
             | Self::SetSetting
@@ -331,7 +339,8 @@ impl BrokerTool {
             | Self::StopSubagent
             | Self::ListWorkspaces
             | Self::MoveSession
-            | Self::PreviewVisual => true,
+            | Self::PreviewVisual
+            | Self::PublishVisual => true,
             Self::ListSessions
             | Self::ReadSession
             | Self::SendPrompt
@@ -370,6 +379,7 @@ impl BrokerTool {
             Self::StopSubagent => "stop_subagent",
             Self::MoveSession => "move_session",
             Self::PreviewVisual => crate::protocol::PREVIEW_VISUAL_TOOL,
+            Self::PublishVisual => crate::protocol::PUBLISH_VISUAL_TOOL,
             Self::ListSessions => "list_sessions",
             Self::ReadSession => "read_session",
             Self::SendPrompt => "send_prompt",
@@ -413,6 +423,7 @@ impl BrokerTool {
             | Self::ListWorkspaces
             | Self::MoveSession
             | Self::PreviewVisual
+            | Self::PublishVisual
             | Self::SetWorkspaceDescription
             | Self::CloneWorkspace
             | Self::ListRemotes
@@ -439,13 +450,13 @@ impl BrokerTool {
     /// authoring workflow and must not be persisted as normal Tool Call
     /// Pictures in the Transcript.
     pub(super) const fn withholds_returned_pictures(self) -> bool {
-        matches!(self, Self::PreviewVisual)
+        matches!(self, Self::PreviewVisual | Self::PublishVisual)
     }
 
     /// Whether invoking this Tool requires confirmed Session attribution (never
     /// falling back to a parent Session when attribution is uncertain).
     pub(super) const fn requires_certain_attribution(self) -> bool {
-        matches!(self, Self::PreviewVisual)
+        matches!(self, Self::PreviewVisual | Self::PublishVisual)
     }
 
     pub(super) fn title(self) -> &'static str {
@@ -458,6 +469,7 @@ impl BrokerTool {
             Self::StopSubagent => "Stop Subagent",
             Self::MoveSession => "Move Session",
             Self::PreviewVisual => "Preview Visual",
+            Self::PublishVisual => "Publish Visual",
             Self::ListSessions => "List Sessions",
             Self::ReadSession => "Read Session",
             Self::SendPrompt => "Send Prompt",
@@ -501,6 +513,7 @@ impl BrokerTool {
                 BrokerRole::Agent | BrokerRole::PeersSubagent => session_moves::DESCRIPTION,
             },
             Self::PreviewVisual => visuals::DESCRIPTION,
+            Self::PublishVisual => visuals::PUBLISH_DESCRIPTION,
             Self::ListSessions => session_listing::DESCRIPTION,
             Self::ReadSession => session_reading::DESCRIPTION,
             Self::SendPrompt => session_acts::SEND_PROMPT_DESCRIPTION,
@@ -613,6 +626,7 @@ impl BrokerTool {
             }),
             Self::MoveSession => session_moves::input_schema(profile.role()),
             Self::PreviewVisual => visuals::input_schema(),
+            Self::PublishVisual => visuals::publish_input_schema(),
             Self::ListSessions => session_listing::input_schema(),
             Self::ReadSession => session_reading::input_schema(),
             Self::SendPrompt => session_acts::send_prompt_schema(),
@@ -651,6 +665,7 @@ impl BrokerTool {
                 Cow::Owned(session_acts::recorded_answer_arguments(arguments))
             }
             Self::PreviewVisual => Cow::Owned(visuals::recorded_preview_arguments(arguments)),
+            Self::PublishVisual => Cow::Owned(visuals::recorded_publish_arguments(arguments)),
             Self::ListProviders
             | Self::SpawnSubagent
             | Self::ReadSubagent
@@ -699,6 +714,7 @@ impl BrokerTool {
             | Self::SendToSubagent
             | Self::StopSubagent
             | Self::MoveSession
+            | Self::PublishVisual
             | Self::SendPrompt
             | Self::InterruptSession
             | Self::SettleSession
@@ -738,7 +754,8 @@ impl BrokerTool {
             | Self::AnswerQuestionnaire
             | Self::CloneWorkspace
             | Self::StoreMemory
-            | Self::PreviewVisual => false,
+            | Self::PreviewVisual
+            | Self::PublishVisual => false,
             Self::Forge(tool) => tool.is_idempotent(),
             _ => true,
         }
@@ -1215,6 +1232,7 @@ impl BrokerTools {
     ) -> Result<Value, ToolRefusal> {
         match tool {
             BrokerTool::PreviewVisual => unreachable!("handled in answer()"),
+            BrokerTool::PublishVisual => self.publish_visual(call).await,
             BrokerTool::ListProviders => self.list_providers(&call).await,
             BrokerTool::SpawnSubagent => self.spawn_subagent(call).await,
             BrokerTool::ReadSubagent => self.read_subagent(call).await,
@@ -3066,6 +3084,7 @@ mod tests {
             "list_workspaces",
             "move_session",
             "preview_visual",
+            "publish_visual",
         ];
         assert_eq!(
             BrokerTool::offered_to(BrokerProfile::SIDEKICK).collect::<Vec<_>>(),
@@ -3090,6 +3109,7 @@ mod tests {
                 "list_remotes",
                 "move_session",
                 "preview_visual",
+                "publish_visual",
             ]
         );
         for confined in [

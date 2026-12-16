@@ -112,6 +112,10 @@ impl<'a> Opening<'a> {
                     shaman_protocol::format_preview_visual_diagnostics(output)
                         .map(Cow::Owned)
                         .unwrap_or_else(|| Cow::Borrowed(output.as_str()))
+                } else if activity.is_visual_publication() {
+                    shaman_protocol::format_publish_visual_details(output)
+                        .map(Cow::Owned)
+                        .unwrap_or_else(|| Cow::Borrowed(output.as_str()))
                 } else {
                     Cow::Borrowed(output.as_str())
                 };
@@ -823,6 +827,45 @@ mod tests {
             output
                 .output
                 .contains("horizontal overflow (820 px > 760 px viewport)")
+        );
+    }
+
+    #[test]
+    fn publish_visual_tool_call_opens_onto_formatted_details() {
+        let output_json = r#"{"visual_id":"vis_0123456789abcdef0123456789abcdef","title":"Cache hit rate","description":"Line chart showing cache hit rate rising from 40% to 92%.","markdown_reference":"[Cache hit rate](shaman-visual://vis_0123456789abcdef0123456789abcdef)","measurements":{"viewport_width":760,"content_width":760,"content_height":360,"captured_height":360},"document_bytes":1536,"still_bytes":12288}"#;
+        let activity = Activity::ToolCall {
+            id: ActivityId::new(),
+            turn_id: TurnId::new(),
+            status: ActivityStatus::Completed,
+            name: shaman_protocol::PUBLISH_VISUAL_TOOL.to_owned(),
+            server: Some(shaman_protocol::BROKER_SERVER_NAME.to_owned()),
+            input: "{\"preview_id\":\"pv_1\",\"title\":\"Cache hit rate\"}".to_owned(),
+            input_truncated: false,
+            output: output_json.to_owned(),
+            output_truncated: false,
+            omitted_parts: 0,
+            read: None,
+            pictures: Vec::new(),
+        };
+
+        let Opening::Output(output) = Opening::of(&activity, FoldStep::Expanded) else {
+            panic!("expected expanded publish_visual details");
+        };
+        assert!(output.output.contains("Title: Cache hit rate"));
+        assert!(
+            output
+                .output
+                .contains("Description: Line chart showing cache hit rate")
+        );
+        assert!(
+            output
+                .output
+                .contains("Visual ID: vis_0123456789abcdef0123456789abcdef")
+        );
+        assert!(
+            output
+                .output
+                .contains("shaman-visual://vis_0123456789abcdef0123456789abcdef")
         );
     }
 }

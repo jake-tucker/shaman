@@ -174,6 +174,8 @@ pub(crate) struct Window {
     pub(crate) pictures: crate::pictures::PictureStore,
     /// The images issues and pull requests show, fetched through their Servers, and the lightbox over them.
     pub(crate) forge_media: crate::forge_media::ForgeMediaStore,
+    /// On-demand still previews and full-window viewer for published session visuals (`#1223`).
+    pub(crate) visuals: crate::visuals::VisualStore,
     /// Per-diagram Mermaid source toggle state for rendered Markdown surfaces.
     pub(crate) mermaid: crate::mermaid::MermaidState,
     /// The notice strip standing across the top of the main view beneath the band.
@@ -310,6 +312,7 @@ impl Window {
             diffs: Box::default(),
             pictures: crate::pictures::PictureStore::new(),
             forge_media: crate::forge_media::ForgeMediaStore::default(),
+            visuals: crate::visuals::VisualStore::new(),
             mermaid: crate::mermaid::MermaidState::default(),
             notices: notice_strip::NoticeStrip::default(),
             shell_env_notices: 0,
@@ -366,6 +369,7 @@ impl Window {
             || self.model.wsl().is_open()
             || self.viewer_open()
             || self.forge_media.lightbox_open()
+            || self.visual_viewer_open()
             || self.mermaid_viewer_open()
             || self.issue_dialog_open()
             || self.model.command_palette().is_open()
@@ -497,6 +501,9 @@ pub(crate) fn app(window: Window) -> App<Window> {
                 .attach_image_cache(rune::ImageCache::new(waker.clone()));
             window
                 .forge_media
+                .attach_image_cache(rune::ImageCache::new(waker.clone()));
+            window
+                .visuals
                 .attach_image_cache(rune::ImageCache::new(waker));
             window
                 .composer_attachments
@@ -555,6 +562,7 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     let counted = transcript::poll(window, tx);
     let pictures = window.poll_pictures(clock, tx);
     let forge_media = window.poll_forge_media(clock, tx);
+    let visuals = window.poll_visuals();
     let mermaid = window.poll_mermaid_viewer(tx);
     let diffs = window.sync_diffs();
     let update = window.poll_update(clock, tx);
@@ -574,6 +582,7 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
         || counted
         || pictures
         || forge_media
+        || visuals
         || mermaid
         || diffs
         || update
@@ -599,6 +608,7 @@ fn sync_focus(window: &mut Window, tx: &mut Tx) -> bool {
         || window.model.wsl().is_open()
         || window.viewer_open()
         || window.forge_media.lightbox_open()
+        || window.visual_viewer_open()
         || window.mermaid_viewer_open()
         || window.update.is_open()
         || window.applying_overlay_open()
@@ -801,6 +811,7 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
             crate::pickers::view(window, kit, &mut layer);
             crate::pictures::viewer::view(window, kit, cx.is_reduced_motion(), &mut layer);
             crate::forge_media::view(window, kit, cx.is_reduced_motion(), &mut layer);
+            crate::visuals::view(window, kit, cx.is_reduced_motion(), &mut layer);
             crate::mermaid::viewer::view(window, &styles, &mut layer);
             crate::update::band::popover(window, kit, &mut layer);
             crate::update::sheet_view(window, kit, &mut layer);

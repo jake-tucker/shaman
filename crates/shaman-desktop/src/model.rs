@@ -121,6 +121,7 @@ impl Window {
                 .filter(|request| !self.has_skill_catalog_for(request)),
             thumbnails: self.pictures.awaited_requests(),
             forge_media: self.forge_media.awaited(),
+            visual_stills: self.visuals.awaited(),
             notification_hold: self.model.next_notification_deadline(),
             ticking: self.model.owes_live_output_growth(),
         }
@@ -207,6 +208,7 @@ impl Window {
         }
         self.pictures.clear_in_flight();
         self.forge_media.end_run();
+        self.visuals.end_run();
         self.mermaid.close_viewer_quietly();
         self.abandon_all_uploads();
         self.composer_attachments.drop_veil = None;
@@ -569,6 +571,10 @@ impl Window {
             // Why one came to nothing is the runtime's Log's: the image stands as a link.
             RuntimeEvent::ForgeMediaFetched { request, result } => {
                 self.land_forge_media(request, result);
+                return Vec::new();
+            }
+            RuntimeEvent::VisualStillFetched { request, result } => {
+                self.land_visual_still(request, result);
                 return Vec::new();
             }
             // The shared Issues state takes what its Servers answer; the
@@ -1060,6 +1066,7 @@ impl Window {
             self.skill_catalog.rename_origins(&renames);
             self.composer_attachments.rename_origins(&renames);
             self.pictures.rename_origins(&renames);
+            self.visuals.rename_origins(&renames);
             self.mermaid.rename_origins(&renames);
             self.metrics.rename_origins(&renames);
         }
@@ -1718,6 +1725,7 @@ impl Window {
             self.pictures.viewer_zoom.reset();
         }
         self.forge_media.close_lightbox_quietly();
+        self.visuals.close_viewer_quietly();
         self.mermaid.close_viewer_quietly();
         if self.has_picker_open() {
             self.close_pickers_and_focus_composer();

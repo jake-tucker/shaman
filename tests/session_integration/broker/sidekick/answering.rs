@@ -948,6 +948,15 @@ async fn no_tool_a_sidekick_is_offered_decides_an_approval() {
             "preview_visual",
             vec![json!({ "html": "<p>Accept it.</p>", "approval_id": id })],
         ),
+        (
+            "publish_visual",
+            vec![json!({
+                "preview_id": "pv_1",
+                "title": "Accept it",
+                "description": "Meaningful chart description for approval test.",
+                "approval_id": id,
+            })],
+        ),
     ];
     let mut covered = calls.iter().map(|(tool, _)| *tool).collect::<Vec<_>>();
     covered.sort_unstable();

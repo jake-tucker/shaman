@@ -32,16 +32,21 @@ use async_trait::async_trait;
 use tokio::sync::Semaphore;
 
 pub use cdp::{RealVisualPreviewRunner, isolated_preview_args};
-pub use store::StoredPreview;
+pub use store::{CapturedVisualAsset, StoredPreview};
 pub(crate) use validation::VIEWPORT_HEIGHT_UNITS_DISPLAY;
 
 use crate::{
+    attachments::describe_picture,
     clock::ServerClock,
     preview_browser::FALLBACK_NOTE,
     protocol::{
-        PreviewConsoleEntry, PreviewId, PreviewResourceIssue, PreviewScriptException,
-        PreviewVisualDiagnostics, SessionId, TurnId,
+        AttachmentKind, MAX_PUBLISHED_VISUAL_BYTES, MAX_VISUAL_DESCRIPTION_CHARS,
+        MAX_VISUAL_TITLE_CHARS, MIN_VISUAL_DESCRIPTION_CHARS, PreviewConsoleEntry, PreviewId,
+        PreviewResourceIssue, PreviewScriptException, PreviewVisualDiagnostics,
+        PublishVisualResult, SessionId, TurnId, VisualAssetBinding, VisualId, VisualMeasurements,
     },
+    sessions::SessionStore,
+    storage::{NewPublishedVisual, NewVisualAsset, StorageRepository},
 };
 
 /// Default viewport width in CSS pixels: Shaman's desktop transcript column width.
@@ -205,6 +210,91 @@ impl Default for VisualPreviewConfig {
     }
 }
 
+/// Actionable failure returned when a visual cannot be published.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PublishError {
+    InvalidInput(String),
+    PreviewNotFound(PreviewId),
+    TooLarge { bytes: usize, limit: usize },
+    StorageUnavailable,
+    StorageFailed(String),
+}
+
+impl fmt::Display for PublishError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInput(reason) => write!(f, "{reason}"),
+            Self::PreviewNotFound(id) => write!(
+                f,
+                "Preview `{id}` was not found for this session: it may have expired, already \
+                 been published, been discarded when a turn settled, or belong to another \
+                 session. Call `preview_visual` in this session and publish the fresh preview_id."
+            ),
+            Self::TooLarge { bytes, limit } => write!(
+                f,
+                "Published visual is {bytes} bytes, exceeding the {} MiB limit ({limit} bytes). \
+                 Reduce the document or embedded media size and preview again.",
+                limit / (1024 * 1024)
+            ),
+            Self::StorageUnavailable => write!(
+                f,
+                "Visual publication storage is unavailable on this server."
+            ),
+            Self::StorageFailed(reason) => {
+                write!(f, "Could not save published visual: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for PublishError {}
+
+/// Validates and normalises `title` and `description` for `publish_visual`.
+pub(crate) fn validate_publish_metadata(
+    raw_title: &str,
+    raw_description: &str,
+) -> Result<(String, String), PublishError> {
+    let title = raw_title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if title.is_empty() {
+        return Err(PublishError::InvalidInput(
+            "publish_visual requires a non-empty `title`.".to_owned(),
+        ));
+    }
+    if title.chars().count() > MAX_VISUAL_TITLE_CHARS {
+        return Err(PublishError::InvalidInput(format!(
+            "publish_visual's `title` must be at most {MAX_VISUAL_TITLE_CHARS} characters."
+        )));
+    }
+
+    let description = raw_description.trim().to_owned();
+    let collapsed_desc = description.split_whitespace().collect::<Vec<_>>().join(" ");
+    let desc_chars = collapsed_desc.chars().count();
+    let desc_words = collapsed_desc.split_whitespace().count();
+    if desc_chars < MIN_VISUAL_DESCRIPTION_CHARS || desc_words < 2 {
+        return Err(PublishError::InvalidInput(format!(
+            "publish_visual requires a meaningful `description` (at least \
+             {MIN_VISUAL_DESCRIPTION_CHARS} characters and multiple words explaining what the \
+             visual shows) so readers using screen readers or text-only terminals understand the \
+             result."
+        )));
+    }
+    if description.chars().count() > MAX_VISUAL_DESCRIPTION_CHARS {
+        return Err(PublishError::InvalidInput(format!(
+            "publish_visual's `description` must be at most {MAX_VISUAL_DESCRIPTION_CHARS} \
+             characters."
+        )));
+    }
+    if collapsed_desc.eq_ignore_ascii_case(&title) {
+        return Err(PublishError::InvalidInput(
+            "publish_visual's `description` must explain what the visual shows rather than \
+             repeating `title` verbatim."
+                .to_owned(),
+        ));
+    }
+
+    Ok((title, description))
+}
+
 /// Server-owned service coordinating validation, concurrency limits, execution
 /// timeouts, bounded diagnostics, and session-scoped unpublished preview storage.
 #[derive(Clone)]
@@ -212,6 +302,7 @@ pub struct VisualPreviewService {
     runner: Arc<dyn VisualPreviewRunner>,
     semaphore: Arc<Semaphore>,
     store: store::PreviewStore,
+    storage: Option<StorageRepository>,
     clock: ServerClock,
     config: VisualPreviewConfig,
 }
@@ -227,12 +318,21 @@ impl VisualPreviewService {
             runner,
             semaphore: Arc::new(Semaphore::new(max_concurrent)),
             store: store::PreviewStore::new(clock.clone(), config.ttl),
+            storage: None,
             clock,
             config: VisualPreviewConfig {
                 max_concurrent,
                 ..config
             },
         }
+    }
+
+    /// Attaches durable Session storage so `publish_visual` can commit
+    /// immutable visuals atomically before returning their `shaman-visual`
+    /// references.
+    pub(crate) fn with_storage(mut self, storage: StorageRepository) -> Self {
+        self.storage = Some(storage);
+        self
     }
 
     pub fn config(&self) -> VisualPreviewConfig {
@@ -366,6 +466,7 @@ impl VisualPreviewService {
             turn_id,
             html: Arc::from(html),
             png: Arc::from(rendered.png.as_slice()),
+            assets: Vec::new(),
             viewport_width,
             content_width,
             content_height,
@@ -420,6 +521,117 @@ impl VisualPreviewService {
         preview_id: &PreviewId,
     ) -> Option<StoredPreview> {
         self.store.take(session_id, preview_id)
+    }
+
+    /// Commits a checked unpublished preview belonging to `session_id` as an
+    /// immutable session-owned visual and returns its fresh [`VisualId`] and
+    /// labelled `shaman-visual` Markdown reference.
+    pub(crate) async fn publish_preview(
+        &self,
+        session_id: SessionId,
+        preview_id: &PreviewId,
+        raw_title: &str,
+        raw_description: &str,
+        sessions: &SessionStore,
+    ) -> Result<PublishVisualResult, PublishError> {
+        let (title, description) = validate_publish_metadata(raw_title, raw_description)?;
+        let Some(storage) = &self.storage else {
+            return Err(PublishError::StorageUnavailable);
+        };
+        let Some(preview) = self.store.take(session_id, preview_id) else {
+            return Err(PublishError::PreviewNotFound(preview_id.clone()));
+        };
+
+        let document_bytes = preview.html.len();
+        let still_bytes = preview.png.len();
+        let assets_bytes: usize = preview
+            .assets
+            .iter()
+            .fold(0usize, |acc, asset| acc.saturating_add(asset.bytes.len()));
+        let total_bytes = document_bytes
+            .saturating_add(still_bytes)
+            .saturating_add(assets_bytes);
+        if total_bytes > MAX_PUBLISHED_VISUAL_BYTES {
+            return Err(PublishError::TooLarge {
+                bytes: total_bytes,
+                limit: MAX_PUBLISHED_VISUAL_BYTES,
+            });
+        }
+
+        let still_descriptor = describe_picture(&preview.png).ok_or_else(|| {
+            PublishError::StorageFailed(
+                "captured still preview is not a readable PNG image".to_owned(),
+            )
+        })?;
+        let (still_width, still_height) = match still_descriptor.kind {
+            AttachmentKind::Image { width, height } => (width, height),
+            AttachmentKind::Unknown => (preview.viewport_width, preview.captured_height),
+        };
+
+        sessions
+            .ensure_persisted(session_id)
+            .await
+            .map_err(|error| PublishError::StorageFailed(error.to_string()))?;
+
+        let visual_id = VisualId::fresh();
+        let measurements = VisualMeasurements {
+            viewport_width: preview.viewport_width,
+            content_width: preview.content_width,
+            content_height: preview.content_height,
+            captured_height: preview.captured_height,
+            truncated: preview.truncated,
+            horizontal_overflow: preview.horizontal_overflow,
+        };
+        let asset_bindings: Vec<VisualAssetBinding> = preview
+            .assets
+            .iter()
+            .map(|asset| VisualAssetBinding {
+                key: asset.key.clone(),
+                content_hash: asset.content_hash.clone(),
+                mime_type: asset.mime_type.clone(),
+                byte_length: asset.bytes.len() as u64,
+            })
+            .collect();
+        let new_assets: Vec<NewVisualAsset> = preview
+            .assets
+            .iter()
+            .map(|asset| NewVisualAsset {
+                key: asset.key.clone(),
+                content_hash: asset.content_hash.clone(),
+                mime_type: asset.mime_type.clone(),
+                bytes: asset.bytes.to_vec(),
+            })
+            .collect();
+
+        storage
+            .store_published_visual(NewPublishedVisual {
+                id: visual_id.clone(),
+                session_id,
+                title: title.clone(),
+                description: description.clone(),
+                measurements,
+                still_mime_type: still_descriptor.mime_type,
+                still_width,
+                still_height,
+                still_bytes: preview.png.to_vec(),
+                document_html: preview.html.as_bytes().to_vec(),
+                assets: new_assets,
+                created_at: self.clock.now(),
+            })
+            .await
+            .map_err(|error| PublishError::StorageFailed(error.to_string()))?;
+
+        let markdown_reference = visual_id.markdown_reference(&title);
+        Ok(PublishVisualResult {
+            visual_id,
+            title,
+            description,
+            markdown_reference,
+            measurements,
+            document_bytes: document_bytes as u64,
+            still_bytes: still_bytes as u64,
+            assets: asset_bindings,
+        })
     }
 
     /// Discards all unpublished previews belonging to `session_id` (called when

@@ -115,6 +115,7 @@ pub mod text_binding;
 pub mod transcript;
 pub mod update;
 pub mod view;
+pub mod visuals;
 pub mod working;
 pub mod workspace_picker;
 pub mod workspaces;

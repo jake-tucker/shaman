@@ -24,8 +24,19 @@ const MAX_PREVIEWS_PER_SESSION: usize = 16;
 /// Maximum total unpublished previews kept across the entire Server at once.
 const MAX_PREVIEWS_TOTAL: usize = 128;
 
+/// One captured asset held beside an unpublished preview (for example, an
+/// embedded local image or a pinned bundled library asset) so publication
+/// persists the exact previewed bytes without rereading the filesystem.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CapturedVisualAsset {
+    pub key: String,
+    pub content_hash: String,
+    pub mime_type: String,
+    pub bytes: Arc<[u8]>,
+}
+
 /// One unpublished preview stored privately on the owning Server until either
-/// consumed by publication (future `#1223`), discarded at Turn settlement, or
+/// consumed by publication (`#1223`), discarded at Turn settlement, or
 /// expired as abandoned work.
 #[derive(Clone, Debug)]
 pub struct StoredPreview {
@@ -34,6 +45,7 @@ pub struct StoredPreview {
     pub turn_id: Option<TurnId>,
     pub html: Arc<str>,
     pub png: Arc<[u8]>,
+    pub assets: Vec<CapturedVisualAsset>,
     pub viewport_width: u32,
     pub content_width: u32,
     pub content_height: u32,
@@ -283,6 +295,7 @@ mod tests {
             turn_id: Some(TurnId::new()),
             html: Arc::from("<p>hi</p>"),
             png: Arc::from(&[0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'][..]),
+            assets: Vec::new(),
             viewport_width: 760,
             content_width: 760,
             content_height: 200,

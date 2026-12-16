@@ -43,7 +43,10 @@ mod remote_subagent_table;
 pub(crate) use remote_subagent_table::RemoteSubagentRow;
 mod rows;
 mod unsaved;
+mod visual_table;
 mod writer;
+
+pub(crate) use visual_table::{NewPublishedVisual, NewVisualAsset};
 
 pub(crate) use activity_rows::{ActivityRowSink, ActivityTallyRow, Spelled};
 pub(crate) use unsaved::{
@@ -61,7 +64,7 @@ use rows::{
 };
 
 const DATABASE_FILE: &str = "shaman.db";
-const CURRENT_SCHEMA_VERSION: &str = "20261211000000";
+const CURRENT_SCHEMA_VERSION: &str = "20261217000000";
 const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");
 
 diesel::table! {
@@ -230,6 +233,51 @@ diesel::table! {
         payload -> Text,
     }
 }
+
+diesel::table! {
+    session_visuals (id) {
+        id -> Text,
+        session_id -> Text,
+        title -> Text,
+        description -> Text,
+        viewport_width -> BigInt,
+        content_width -> BigInt,
+        content_height -> BigInt,
+        captured_height -> BigInt,
+        truncated -> Integer,
+        horizontal_overflow -> Integer,
+        still_mime_type -> Text,
+        still_width -> BigInt,
+        still_height -> BigInt,
+        still_bytes -> Binary,
+        document_html -> Binary,
+        created_at -> BigInt,
+    }
+}
+
+diesel::table! {
+    visual_asset_blobs (content_hash) {
+        content_hash -> Text,
+        mime_type -> Text,
+        byte_length -> BigInt,
+        bytes -> Binary,
+        created_at -> BigInt,
+    }
+}
+
+diesel::table! {
+    session_visual_assets (visual_id, asset_key) {
+        visual_id -> Text,
+        asset_key -> Text,
+        content_hash -> Text,
+    }
+}
+
+diesel::allow_tables_to_appear_in_same_query!(
+    session_visuals,
+    session_visual_assets,
+    visual_asset_blobs
+);
 
 #[derive(Clone)]
 pub(crate) struct StorageRepository {
@@ -1080,13 +1128,24 @@ impl StorageRepository {
         let referenced_before = self.grace_cutoff();
         in_transaction(&mut connection, |connection| {
             let joined = attachment_table::session_attachment_ids(connection, &id)?;
+            let visual_hashes = visual_table::session_visual_asset_hashes(connection, &id)?;
             diesel::delete(sessions::table.filter(sessions::id.eq(&id))).execute(connection)?;
-            attachment_table::delete_unjoined_attachments(connection, &joined, referenced_before)
+            attachment_table::delete_unjoined_attachments(connection, &joined, referenced_before)?;
+            visual_table::delete_unreferenced_visual_assets(connection, &visual_hashes)?;
+            Ok(())
         })
         .map_err(|message| StorageError::Write {
             session_id,
             message,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn delete_session_for_tests(
+        &self,
+        session_id: SessionId,
+    ) -> Result<(), StorageError> {
+        self.delete_session(session_id)
     }
 
     fn save_landing_agent_selection(&self, selection: AgentSelection) -> Result<(), StorageError> {

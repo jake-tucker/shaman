@@ -19,6 +19,7 @@ use shaman_client_model::{
     pull_request_work::{WorkAnswer, WorkAsk, WorkFailure, WorkRequest, WorkResponse},
     session::AttachFailure,
     submission::{CreationAttempt, PreparationAttempt, PreparationFailure},
+    visuals::{VisualStillBytes, VisualStillFailure, VisualStillRequest},
     workspaces::{WorkspaceListRequest, WorkspaceResolutionSurface},
     worktree_picker::CheckoutRemovalId,
 };
@@ -1971,6 +1972,47 @@ pub(crate) fn spawn_forge_media(
             }
         };
         let _ = arrivals.send(Arrival::Answer(RuntimeEvent::ForgeMediaFetched {
+            request,
+            result,
+        }));
+    })
+}
+
+/// Fetches the captured still preview bytes for one published visual owned by
+/// `session_id` through `commands`.
+pub(crate) fn spawn_visual_still(
+    commands: SessionCommands,
+    request: VisualStillRequest,
+    session_id: SessionId,
+    visual_id: shaman_protocol::VisualId,
+    arrivals: Arrivals,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let result = match commands.fetch_visual_still(session_id, &visual_id).await {
+            Ok((_, bytes)) => Ok(VisualStillBytes(bytes.into())),
+            Err(error) => {
+                let refusal = error.downcast_ref::<SessionError>();
+                tracing::warn!(
+                    %session_id,
+                    %visual_id,
+                    "could not fetch published visual still: {}",
+                    refusal.map_or("its server didn't answer with it", |refusal| &refusal.message)
+                );
+                Err(match refusal {
+                    Some(refusal)
+                        if matches!(
+                            refusal.code,
+                            SessionErrorCode::VisualNotFound | SessionErrorCode::SessionNotFound
+                        ) =>
+                    {
+                        VisualStillFailure::NotFound
+                    }
+                    Some(refusal) => VisualStillFailure::Refused(refusal.message.clone()),
+                    None => VisualStillFailure::Unanswered,
+                })
+            }
+        };
+        let _ = arrivals.send(Arrival::Answer(RuntimeEvent::VisualStillFetched {
             request,
             result,
         }));

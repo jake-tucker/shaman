@@ -875,6 +875,69 @@ impl SessionStore {
         }
     }
 
+    /// Whether `session_id` is currently a live Session held by this Server
+    /// (whether hydrated or deferred, and immediately `false` once deleted).
+    pub(crate) fn has_session(&self, session_id: SessionId) -> bool {
+        self.state
+            .lock()
+            .expect("Session store lock is not poisoned")
+            .sessions
+            .contains_key(&session_id)
+    }
+
+    /// Ensures `session_id` (and any unsaved ancestor Sessions) have landed in
+    /// durable storage so session-owned rows with foreign keys to `sessions(id)`
+    /// — such as published visuals — can commit synchronously before returning.
+    pub(crate) async fn ensure_persisted(&self, session_id: SessionId) -> anyhow::Result<()> {
+        let saves = {
+            let mut state = self
+                .state
+                .lock()
+                .expect("Session store lock is not poisoned");
+            if !state.sessions.contains_key(&session_id) {
+                anyhow::bail!("Session {session_id} does not exist");
+            }
+            let mut chain = Vec::new();
+            let mut cursor = Some(session_id);
+            while let Some(id) = cursor {
+                if chain.contains(&id) {
+                    break;
+                }
+                chain.push(id);
+                cursor = state
+                    .sessions
+                    .get(&id)
+                    .and_then(|record| record.snapshot.session.parent);
+            }
+            chain.reverse();
+
+            let mut saves = Vec::new();
+            for id in chain {
+                if let Some(record) = state.sessions.get_mut(&id)
+                    && record.unsaved.owes_save()
+                    && let Some(save) = record.take_save()?
+                {
+                    saves.push(save);
+                }
+            }
+            saves
+        };
+
+        if saves.is_empty() {
+            return Ok(());
+        }
+        let storage = self.storage.clone();
+        let landed = tokio::task::spawn_blocking(move || storage.save(saves))
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!("flush Session before visual publication: {error}")
+            })??;
+        if !landed {
+            anyhow::bail!("Session {session_id} could not be persisted to storage");
+        }
+        Ok(())
+    }
+
     /// Follows the live Server Settings rather than the built-in defaults a
     /// store starts with, so every history hydrated from here on reconciles
     /// against what the server is actually running under. The server always

@@ -96,6 +96,7 @@ mod root_discovery;
 mod serve;
 mod signals;
 mod updates;
+mod visuals;
 mod wsl;
 
 pub(crate) use git_actions::{AgentPullRequest, ForAgent, GitActions};
@@ -1960,6 +1961,8 @@ struct ServerParts {
     identity: crate::identity_admin::IdentityAdmin,
     shutdown: ShutdownController,
     timings: ServerTimings,
+    /// Durable Session and published visual repository.
+    storage: StorageRepository,
     /// The Attachments uploaded to this server, stored beside its Sessions.
     attachments: crate::attachments::AttachmentStore,
     /// The Workspace this Server owns, whose Sessions' Agents are Sidekicks.
@@ -2374,7 +2377,7 @@ async fn started(
     let clone_staging = crate::source_control::CloneStaging::new(Arc::new(repository.clone()));
     let remote_subagent_records = repository.clone();
     let saved_views = crate::storage::SavedViews::new(repository.clone());
-    let (storage_writer, storage) = StorageWriter::spawn(repository);
+    let (storage_writer, storage) = StorageWriter::spawn(repository.clone());
     let preparations = crate::source_control::PreparationStore::new(config.data_dir());
     let declaring = registry.clone();
     let sessions = SessionStore::new_with_cache_declarations(
@@ -2828,7 +2831,8 @@ async fn started(
         visual_preview_runner,
         timings.clock.clone(),
         timings.visual_preview,
-    );
+    )
+    .with_storage(repository.clone());
     sessions.set_visual_previews(visual_previews.clone());
     if !timings.visual_preview.sweep_interval.is_zero() {
         let sweep_previews = visual_previews.clone();
@@ -2949,6 +2953,7 @@ async fn started(
         identity: identity_admin.clone(),
         shutdown: shutdown.clone(),
         timings,
+        storage: repository,
         attachments: attachment_store,
         sidekick_workspace,
         // One read of a path is outstanding at once whatever the limit, so
@@ -4647,6 +4652,22 @@ fn served_routes(state: Option<&AppState>) -> Routes<AppState> {
                 .post("/v1/sessions/{session_id}/compact", compact_session)
                 .get("/v1/sessions/{session_id}/context", context_breakdown)
                 .get(FILE_CHANGE_DIFFS_PATH, file_change_diffs)
+                .get(
+                    crate::protocol::SESSION_VISUAL_PATH,
+                    visuals::fetch_visual_summary,
+                )
+                .get(
+                    crate::protocol::SESSION_VISUAL_STILL_PATH,
+                    visuals::fetch_visual_still,
+                )
+                .get(
+                    crate::protocol::SESSION_VISUAL_DOCUMENT_PATH,
+                    visuals::fetch_visual_document,
+                )
+                .get(
+                    crate::protocol::SESSION_VISUAL_ASSET_PATH,
+                    visuals::fetch_visual_asset,
+                )
                 .get(
                     crate::protocol::BROKERED_READING_PATH,
                     brokered::read_brokered_subagent,

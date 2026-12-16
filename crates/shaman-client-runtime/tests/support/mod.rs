@@ -561,6 +561,7 @@ impl Held {
         Wants {
             ticking: self.ticking,
             forge_media: self.awaited_media.clone(),
+            visual_stills: Default::default(),
             ..Wants::default()
         }
     }
@@ -606,6 +607,9 @@ impl Held {
             RuntimeEvent::ForgeMediaFetched { request, result } => {
                 self.awaited_media.remove(&request);
                 self.media.push((request, result));
+                return Vec::new();
+            }
+            RuntimeEvent::VisualStillFetched { .. } => {
                 return Vec::new();
             }
             RuntimeEvent::PullRequestStatuses(answer) => {
