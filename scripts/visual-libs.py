@@ -47,6 +47,7 @@ ALLOWED_KINDS = {"script", "module", "style", "font", "asset"}
 ALLOWED_MIME_TYPES = {
     "application/javascript",
     "text/css",
+    "text/plain; charset=utf-8",
     "image/png",
     "image/jpeg",
     "image/gif",
@@ -116,7 +117,7 @@ def load_manifest(libs_dir: Path) -> dict[str, Any]:
 def save_manifest(libs_dir: Path, manifest: dict[str, Any]) -> None:
     manifest_path = libs_dir / MANIFEST_FILENAME
     text = json.dumps(manifest, indent=2, ensure_ascii=False) + "\n"
-    manifest_path.write_text(text, encoding="utf-8", newline="\n")
+    manifest_path.write_bytes(text.encode("utf-8"))
 
 
 def validate_manifest_and_files(

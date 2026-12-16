@@ -956,7 +956,7 @@ async fn real_browser_renders_bundled_chartjs_offline_with_animation_suppressed_
     let trap_task = tokio::spawn(async move { axum::serve(trap_listener, trap_app).await });
 
     // 1. Real bundled Chart.js 4.6.3 bar chart with a 2500 ms entrance animation
-    //    renders full bars immediately offline with animation suppressed.
+    //    renders full-height bars immediately offline with animation suppressed.
     let chart_html = r##"<!doctype html>
 <html>
 <head>
@@ -970,13 +970,13 @@ async fn real_browser_renders_bundled_chartjs_offline_with_animation_suppressed_
   <script src="shaman-lib://chart.js"></script>
   <script>
     console.log('chart-version=' + (window.Chart && window.Chart.version));
-    new Chart(document.getElementById('chart').getContext('2d'), {
+    const chart = new Chart(document.getElementById('chart').getContext('2d'), {
       type: 'bar',
       data: {
         labels: ['Alpha', 'Beta', 'Gamma'],
         datasets: [{
           label: 'Throughput',
-          data: [95, 80, 90],
+          data: [100, 90, 95],
           backgroundColor: ['#e11d48', '#2563eb', '#16a34a'],
           borderWidth: 0
         }]
@@ -987,6 +987,9 @@ async fn real_browser_renders_bundled_chartjs_offline_with_animation_suppressed_
         scales: { y: { beginAtZero: true, max: 100 } }
       }
     });
+    const bar0 = chart.getDatasetMeta(0).data[0];
+    const props = bar0.getProps(['y', 'base'], true);
+    console.log('chart-bar0-height=' + Math.round(props.base - props.y));
   </script>
 </body>
 </html>"##;
@@ -1045,21 +1048,43 @@ async fn real_browser_renders_bundled_chartjs_offline_with_animation_suppressed_
         "expected real Chart.js entrance animation suppression to trigger"
     );
 
+    // Verify Chart.js's own bar element reached full final height (>= 200 px),
+    // and verify the actual rendered vertical pixel span of every bar in the PNG
+    // (a mid-animation frame of a 2500 ms animation would only be a few pixels tall).
+    let reported_bar0_height: u32 = vp
+        .console
+        .iter()
+        .find_map(|entry| entry.text.strip_prefix("chart-bar0-height="))
+        .and_then(|val| val.trim().parse().ok())
+        .unwrap_or_else(|| panic!("missing chart-bar0-height in console: {:?}", vp.console));
+    assert!(
+        reported_bar0_height >= 200,
+        "expected Chart.js bar 0 final height >= 200 px, got {reported_bar0_height} px"
+    );
+
     let decoded = image::load_from_memory(&vp.png)
         .expect("decode real Chart.js PNG")
         .to_rgba8();
-    let has_crimson = decoded
-        .pixels()
-        .any(|p| p.0[0] > 190 && p.0[1] < 60 && p.0[2] < 100);
-    let has_blue = decoded
-        .pixels()
-        .any(|p| p.0[2] > 190 && p.0[0] < 80 && p.0[1] < 130);
-    let has_green = decoded
-        .pixels()
-        .any(|p| p.0[1] > 140 && p.0[0] < 60 && p.0[2] < 100);
+    let vertical_span = |predicate: fn([u8; 4]) -> bool| -> u32 {
+        let mut min_y = u32::MAX;
+        let mut max_y = 0u32;
+        for (x, y, px) in decoded.enumerate_pixels() {
+            // Exclude legend area at the very top of the chart (y < 60) and margins.
+            if x >= 20 && y >= 55 && predicate(px.0) {
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+        if min_y <= max_y { max_y - min_y + 1 } else { 0 }
+    };
+    let crimson_height = vertical_span(|p| p[0] > 190 && p[1] < 60 && p[2] < 100);
+    let blue_height = vertical_span(|p| p[2] > 190 && p[0] < 80 && p[1] < 130);
+    let green_height = vertical_span(|p| p[1] > 140 && p[0] < 60 && p[2] < 100);
     assert!(
-        has_crimson && has_blue && has_green,
-        "expected all three Chart.js bars (crimson={has_crimson}, blue={has_blue}, green={has_green}) rendered immediately with entrance animation suppressed"
+        crimson_height >= 180 && blue_height >= 160 && green_height >= 170,
+        "expected full-height Chart.js bars rendered immediately with entrance animation \
+         suppressed, got pixel heights crimson={crimson_height}, blue={blue_height}, \
+         green={green_height}"
     );
 
     // 2. Unrequested library isolation: a document that did NOT request Chart.js
@@ -1111,9 +1136,11 @@ async fn real_browser_renders_bundled_chartjs_offline_with_animation_suppressed_
         unreq_vp.console
     );
 
-    // 3. Offline replay with an older pinned library version after a server upgrade:
-    //    bindings captured under an older Chart.js catalog replay offline with that
-    //    exact older version even though the server now ships a newer Chart.js.
+    // 3. Real-browser offline replay of a STORED published visual after a server
+    //    library upgrade: publish under an older Chart.js catalog on Server v1,
+    //    upgrade Server v2 to bundled Chart.js 4.6.3 on the same state dir, fetch
+    //    the stored published document + pinned older-version library bytes from
+    //    Server v2, and render THAT persisted visual offline in real Chrome.
     let older_chart_js = br##"
 (function () {
   function OlderChart(ctx) {
@@ -1132,7 +1159,7 @@ async fn real_browser_renders_bundled_chartjs_offline_with_animation_suppressed_
         "Chart.js",
         "4.0.0-pinned-older",
         "chart.umd.min.js",
-        older_chart_js,
+        older_chart_js.clone(),
         b"MIT License (older)".to_vec(),
     )
     .expect("build older Chart.js catalog");
@@ -1140,35 +1167,218 @@ async fn real_browser_renders_bundled_chartjs_offline_with_animation_suppressed_
 <html>
 <body style="margin:0; padding:16px; background:#ffffff;">
   <canvas id="old" width="300" height="120"></canvas>
-  <script src="libs/chart.js/chart.umd.min.js"></script>
+  <script src="shaman-lib://chart.js"></script>
   <script>
     console.log('replayed-version=' + window.Chart.version);
     new Chart(document.getElementById('old').getContext('2d'), { type: 'bar', data: {} });
   </script>
 </body>
 </html>"#;
-    let older_prepared = shaman::visual_preview::prepare_preview_document_with_catalog(
-        &shaman::visual_preview::PreviewInput::InlineHtml(older_html.to_owned()),
-        DEFAULT_VIEWPORT_WIDTH_PX,
-        Err("no scope"),
-        &older_catalog,
-    )
-    .expect("prepare older chart document");
 
-    // Replay the captured `(html, assets)` directly offline (completely independent
-    // of the server's newer bundled Chart.js 4.6.3).
+    let state_dir = tempfile::tempdir().expect("smoke state dir");
+    let workspace = tempfile::tempdir().expect("smoke workspace");
+    let channel = "smoke-chartjs-upgrade-replay";
+
+    let smoke_models = || {
+        vec![shaman::protocol::ModelDescriptor {
+            provider: shaman::protocol::ProviderId::new("claude"),
+            id: shaman::protocol::ModelId::new("claude-sonnet-4-5"),
+            display_name: "Claude Sonnet 4.5".to_owned(),
+            description: String::new(),
+            is_default: true,
+            availability: shaman::protocol::ModelAvailability::Available,
+            options: Vec::new(),
+            details: Default::default(),
+        }]
+    };
+
+    // Start Server v1 shipping `older_catalog` and backed by the real Chrome runner.
+    let (claude_rt1, mut claude1) = crate::support::provider::ControlledProvider::with_provider(
+        shaman::protocol::ProviderId::new("claude"),
+        smoke_models(),
+    );
+    let timings1 = shaman::server::ServerTimings {
+        visual_preview_runner: Some(shaman::server::SharedVisualPreviewRunner(Arc::new(
+            runner.clone(),
+        ))),
+        visual_libraries: Some(older_catalog),
+        ..Default::default()
+    };
+    let config1 = shaman::server::ServerConfig::new(state_dir.path(), channel)
+        .expect("server v1 config")
+        .with_home_dir(crate::support::own_home(state_dir.path()));
+    let server1 = crate::support::enabled_server::spawn_with_source_control(
+        config1,
+        vec![claude_rt1],
+        timings1,
+        Arc::new(shaman::source_control::GitSourceControl::default()),
+    )
+    .await
+    .expect("spawn server v1");
+    let desc1 = server1.descriptor().clone();
+
+    let selection = smoke_models()[0].default_agent_selection();
+    let http = crate::support::loopback_client();
+    let create_resp: shaman::protocol::SessionSnapshot = http
+        .post(format!("{}/v1/sessions", desc1.base_url))
+        .bearer_auth(&desc1.token)
+        .json(&shaman::protocol::CreateSessionRequest {
+            linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
+            session_id: None,
+            preparation_id: None,
+            agent_selection: Some(selection.clone()),
+            execution_directory: shaman::protocol::ExecutionDirectory {
+                path: workspace.path().to_owned(),
+            },
+            prompt: shaman::protocol::InitialPrompt {
+                id: shaman::protocol::PromptId::new(),
+                text: "Publish older Chart.js visual".to_owned(),
+                skill_invocations: Vec::new(),
+                attachments: Vec::new(),
+            },
+            approval_posture: None,
+        })
+        .send()
+        .await
+        .expect("create smoke session")
+        .json()
+        .await
+        .expect("parse smoke session");
+    let session_id = create_resp.session.id;
+
+    let start1 = tokio::time::timeout(crate::support::PROGRESS_DEADLINE, claude1.next_start())
+        .await
+        .expect("smoke session starts");
+    let handoff1 = start1.broker().expect("broker handoff").clone();
+    let mut prov1 = start1.succeed(shaman::protocol::AgentIdentity {
+        agent: shaman::protocol::AgentId::new("claude-agent"),
+        selection,
+    });
+    tokio::time::timeout(crate::support::PROGRESS_DEADLINE, prov1.next_turn())
+        .await
+        .expect("smoke turn starts")
+        .succeed();
+
+    let mut mcp1 = crate::support::broker::McpClient::handed(&handoff1);
+    mcp1.initialize().await;
+    let pv_res = mcp1
+        .call_tool(
+            shaman::protocol::PREVIEW_VISUAL_TOOL,
+            serde_json::json!({ "html": older_html }),
+        )
+        .await;
+    assert_ne!(
+        pv_res["isError"],
+        serde_json::json!(true),
+        "preview on server v1 must succeed: {pv_res}"
+    );
+    let preview_id = pv_res["structuredContent"]["preview_id"]
+        .as_str()
+        .expect("preview_id")
+        .to_owned();
+    let pub_res = mcp1
+        .call_tool(
+            shaman::protocol::PUBLISH_VISUAL_TOOL,
+            serde_json::json!({
+                "preview_id": preview_id,
+                "title": "Historical Chart",
+                "description": "Published chart bound to older Chart.js before server upgrade.",
+            }),
+        )
+        .await;
+    let published: shaman::protocol::PublishVisualResult =
+        serde_json::from_value(pub_res["structuredContent"].clone())
+            .expect("parse PublishVisualResult");
+
+    // Shut down Server v1 and start upgraded Server v2 shipping real Chart.js 4.6.3.
+    server1.shutdown().await.expect("shut down server v1");
+
+    let (claude_rt2, _claude2) = crate::support::provider::ControlledProvider::with_provider(
+        shaman::protocol::ProviderId::new("claude"),
+        smoke_models(),
+    );
+    // Uses default BundledLibraryCatalog::bundled() (Chart.js 4.6.3).
+    let timings2 = shaman::server::ServerTimings {
+        visual_preview_runner: Some(shaman::server::SharedVisualPreviewRunner(Arc::new(
+            runner.clone(),
+        ))),
+        ..Default::default()
+    };
+    let config2 = shaman::server::ServerConfig::new(state_dir.path(), channel)
+        .expect("server v2 config")
+        .with_home_dir(crate::support::own_home(state_dir.path()));
+    let server2 = crate::support::enabled_server::spawn_with_source_control(
+        config2,
+        vec![claude_rt2],
+        timings2,
+        Arc::new(shaman::source_control::GitSourceControl::default()),
+    )
+    .await
+    .expect("spawn upgraded server v2");
+
+    // Fetch stored published summary, document HTML, and pinned older-version asset bytes
+    // from upgraded Server v2 via SessionCommands.
+    let client_cfg = shaman_managed_client::ManagedClientConfig::new(state_dir.path(), channel)
+        .expect("managed client config");
+    let shaman_managed_client::Attachment::Attached(attached, _) =
+        shaman_managed_client::ManagedClient::attach_if_running(client_cfg)
+            .await
+            .expect("attach to upgraded server v2")
+    else {
+        panic!("expected upgraded server v2 to attach");
+    };
+    let commands = attached.session_commands();
+    let stored_summary = commands
+        .fetch_visual_summary(session_id, &published.visual_id)
+        .await
+        .expect("fetch stored visual summary after upgrade");
+    let (_doc_mime, stored_doc_bytes) = commands
+        .fetch_visual_document(session_id, &published.visual_id)
+        .await
+        .expect("fetch stored published document after upgrade");
+    let stored_doc_html = String::from_utf8(stored_doc_bytes).expect("stored HTML is UTF-8");
+
+    let mut replayed_assets = Vec::new();
+    for binding in &stored_summary.assets {
+        let (mime, bytes) = commands
+            .fetch_visual_asset(session_id, &published.visual_id, &binding.content_hash)
+            .await
+            .expect("fetch stored bound asset after upgrade");
+        let kind = if binding.key.ends_with("LICENSE.md") {
+            shaman::visual_preview::CapturedAssetKind::BundledLibraryLicense
+        } else {
+            shaman::visual_preview::CapturedAssetKind::BundledLibraryRuntime
+        };
+        replayed_assets.push(shaman::visual_preview::CapturedVisualAsset {
+            key: binding.key.clone(),
+            content_hash: binding.content_hash.clone(),
+            mime_type: mime,
+            bytes: Arc::from(bytes),
+            kind,
+        });
+    }
+    assert!(
+        replayed_assets.iter().any(|asset| {
+            asset.key == "libs/chart.js/chart.umd.min.js"
+                && asset.bytes.as_ref() == older_chart_js.as_slice()
+        }),
+        "upgraded server must serve the exact older Chart.js asset bytes bound at publication"
+    );
+
+    // Replay the STORED document + STORED bound assets directly offline in real Chrome.
     let replay_res = runner
         .render(
             &PreviewRequest::single(
-                older_prepared.html,
+                stored_doc_html,
                 DEFAULT_VIEWPORT_WIDTH_PX,
                 PreviewAppearance::Light,
-                older_prepared.assets,
+                replayed_assets,
             ),
             Duration::from_secs(20),
         )
         .await
-        .expect("offline replay of older Chart.js version renders");
+        .expect("offline replay of stored older Chart.js visual renders in real Chrome");
     let replay_vp = &replay_res.viewports[0];
     assert!(
         replay_vp.exceptions.is_empty()
@@ -1186,7 +1396,7 @@ async fn real_browser_renders_bundled_chartjs_offline_with_animation_suppressed_
             .console
             .iter()
             .any(|e| e.text.contains("replayed-version=4.0.0-pinned-older")),
-        "expected older pinned version during offline replay: {:?}",
+        "expected older pinned version during real-browser replay after upgrade: {:?}",
         replay_vp.console
     );
     let replay_img = image::load_from_memory(&replay_vp.png)
@@ -1196,8 +1406,10 @@ async fn real_browser_renders_bundled_chartjs_offline_with_animation_suppressed_
         replay_img
             .pixels()
             .any(|p| p.0[0] > 200 && p.0[1] > 60 && p.0[1] < 130 && p.0[2] < 40),
-        "expected orange pixels drawn by older pinned Chart.js version"
+        "expected orange pixels drawn by stored older pinned Chart.js version"
     );
+
+    server2.shutdown().await.expect("shut down server v2");
 
     trap_task.abort();
     assert_eq!(

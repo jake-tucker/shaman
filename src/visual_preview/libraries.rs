@@ -25,10 +25,10 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use ring::digest;
 use serde::{Deserialize, Serialize};
 
 use super::store::{CapturedAssetKind, CapturedVisualAsset};
+use crate::{preview_browser::fetch::sha256_bytes, protocol::VISUAL_ASSET_CONTENT_TYPES};
 
 /// Relative URL prefix under which bundled visual libraries are addressed in
 /// authored HTML, served in isolated preview, and bound on publication.
@@ -207,14 +207,23 @@ struct StoredLibrary {
 ///
 /// Cheap to clone (`Arc`-backed) and injectable on `VisualPreviewService` /
 /// `ServerTimings` so tests can simulate library upgrades cleanly across server
-/// restarts.
+/// restarts. If embedded manifest verification ever fails, the catalog enters
+/// a fail-closed state instead of panicking server startup: plain HTML previews
+/// continue working while any bundled library request fails with
+/// [`LibraryResolveError::Unverified`].
 #[derive(Clone, Debug)]
 pub struct BundledLibraryCatalog {
-    inner: Arc<CatalogInner>,
+    state: Arc<CatalogState>,
 }
 
 #[derive(Debug)]
-struct CatalogInner {
+enum CatalogState {
+    Ready(CatalogReady),
+    Failed(String),
+}
+
+#[derive(Debug)]
+struct CatalogReady {
     manifest: BundledLibraryManifest,
     libraries: BTreeMap<String, StoredLibrary>,
     assets_by_key: HashMap<String, StoredLibraryAsset>,
@@ -222,12 +231,41 @@ struct CatalogInner {
 
 impl BundledLibraryCatalog {
     /// Returns the verified library catalog compiled into this Shaman server.
+    ///
+    /// Fails closed (returning a catalog whose `resolve` always yields
+    /// [`LibraryResolveError::Unverified`]) rather than panicking the server if
+    /// embedded verification ever fails.
     pub fn bundled() -> &'static Self {
         static BUNDLED: OnceLock<BundledLibraryCatalog> = OnceLock::new();
         BUNDLED.get_or_init(|| {
-            Self::from_embedded_slice(embedded::EMBEDDED_VISUAL_LIB_FILES)
-                .expect("compiled-in assets/visual-libs/ manifest and SHA-256 pins must be valid")
+            match Self::from_embedded_slice(embedded::EMBEDDED_VISUAL_LIB_FILES) {
+                Ok(catalog) => catalog,
+                Err(error) => {
+                    tracing::error!(
+                        "bundled visual library catalog failed verification; refusing bundled \
+                         library previews: {error}"
+                    );
+                    Self::failed(error.0)
+                }
+            }
         })
+    }
+
+    /// Builds a fail-closed catalog representing a verification failure at load
+    /// time (every bundled library lookup returns [`LibraryResolveError::Unverified`]).
+    pub fn failed(reason: impl Into<String>) -> Self {
+        Self {
+            state: Arc::new(CatalogState::Failed(reason.into())),
+        }
+    }
+
+    /// Returns `Ok(())` when this catalog passed verification, or its
+    /// [`CatalogError`] when in the fail-closed state.
+    pub fn verify_ready(&self) -> Result<(), CatalogError> {
+        match self.state.as_ref() {
+            CatalogState::Ready(_) => Ok(()),
+            CatalogState::Failed(reason) => Err(CatalogError(reason.clone())),
+        }
     }
 
     /// Parses and strictly verifies a catalog from `(relative_path, bytes)`
@@ -388,10 +426,10 @@ impl BundledLibraryCatalog {
                         asset.key
                     )));
                 }
-                if asset.mime_type.trim().is_empty() {
+                if !VISUAL_ASSET_CONTENT_TYPES.contains(&asset.mime_type.as_str()) {
                     return Err(CatalogError(format!(
-                        "asset `{}` has empty MIME type",
-                        asset.key
+                        "asset `{}` has unsupported MIME type `{}`",
+                        asset.key, asset.mime_type
                     )));
                 }
                 let asset_bytes = files.get(&asset.file).cloned().ok_or_else(|| {
@@ -453,11 +491,11 @@ impl BundledLibraryCatalog {
         }
 
         Ok(Self {
-            inner: Arc::new(CatalogInner {
+            state: Arc::new(CatalogState::Ready(CatalogReady {
                 manifest,
                 libraries,
                 assets_by_key,
-            }),
+            })),
         })
     }
 
@@ -470,15 +508,18 @@ impl BundledLibraryCatalog {
         asset_key: &str,
         tampered_bytes: Vec<u8>,
     ) -> Option<Self> {
-        let mut assets_by_key = self.inner.assets_by_key.clone();
+        let CatalogState::Ready(ready) = self.state.as_ref() else {
+            return None;
+        };
+        let mut assets_by_key = ready.assets_by_key.clone();
         let entry = assets_by_key.get_mut(asset_key)?;
         entry.bytes = Arc::from(tampered_bytes);
         Some(Self {
-            inner: Arc::new(CatalogInner {
-                manifest: self.inner.manifest.clone(),
-                libraries: self.inner.libraries.clone(),
+            state: Arc::new(CatalogState::Ready(CatalogReady {
+                manifest: ready.manifest.clone(),
+                libraries: ready.libraries.clone(),
                 assets_by_key,
-            }),
+            })),
         })
     }
 
@@ -537,37 +578,66 @@ impl BundledLibraryCatalog {
         Self::from_manifest_and_files(manifest, files)
     }
 
-    /// Returns the checked-in manifest metadata.
-    pub fn manifest(&self) -> &BundledLibraryManifest {
-        &self.inner.manifest
+    /// Returns the checked-in manifest metadata when the catalog verified cleanly.
+    pub fn manifest(&self) -> Option<&BundledLibraryManifest> {
+        match self.state.as_ref() {
+            CatalogState::Ready(ready) => Some(&ready.manifest),
+            CatalogState::Failed(_) => None,
+        }
     }
 
     /// Looks up a library's manifest specification by canonical `id`.
     pub fn library(&self, id: &str) -> Option<&BundledLibrarySpec> {
-        self.inner.libraries.get(id).map(|entry| &entry.spec)
+        match self.state.as_ref() {
+            CatalogState::Ready(ready) => ready.libraries.get(id).map(|entry| &entry.spec),
+            CatalogState::Failed(_) => None,
+        }
     }
 
     /// Lists available canonical entrypoint references for actionable error
     /// messages.
     pub fn available_entrypoints(&self) -> Vec<&str> {
-        self.inner
-            .libraries
-            .values()
-            .map(|lib| lib.spec.entrypoint.as_str())
-            .collect()
+        match self.state.as_ref() {
+            CatalogState::Ready(ready) => ready
+                .libraries
+                .values()
+                .map(|lib| lib.spec.entrypoint.as_str())
+                .collect(),
+            CatalogState::Failed(_) => Vec::new(),
+        }
+    }
+
+    /// Returns `true` when `reference` uses the explicit `shaman-lib:` scheme.
+    pub fn has_shaman_lib_scheme(reference: &str) -> bool {
+        let trimmed = reference.trim();
+        trimmed
+            .split_once(':')
+            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case(SHAMAN_LIB_SCHEME))
     }
 
     /// Returns `true` when `reference` targets Shaman's bundled library
     /// namespace (`libs/...`, `./libs/...`, `/libs/...`, or `shaman-lib:...`).
     pub fn looks_like_bundled_reference(reference: &str) -> bool {
-        let trimmed = reference.trim();
-        if let Some((scheme, _)) = trimmed.split_once(':')
-            && scheme.eq_ignore_ascii_case(SHAMAN_LIB_SCHEME)
-        {
+        if Self::has_shaman_lib_scheme(reference) {
             return true;
         }
-        let stripped = strip_leading_relative_prefix(trimmed);
+        let stripped = strip_leading_relative_prefix(reference.trim());
         stripped.starts_with(BUNDLED_LIB_PREFIX) || stripped == "libs"
+    }
+
+    /// Returns `true` when `reference` names an asset or library declared in
+    /// this catalog. Used for CSS `url(...)` outside `@font-face` so authored
+    /// local images under a project's own `libs/` folder (e.g.
+    /// `background: url(libs/bg.png)`) embed consistently with `<img src>` while
+    /// known bundled library assets still resolve through the catalog.
+    pub fn matches_known_bundled_asset(&self, reference: &str) -> bool {
+        let CatalogState::Ready(ready) = self.state.as_ref() else {
+            return false;
+        };
+        let Ok(canonical) = self.normalize_reference_to_key(ready, reference.trim()) else {
+            return false;
+        };
+        ready.assets_by_key.contains_key(&canonical)
     }
 
     /// Resolves a bundled library reference (`libs/<id>/<asset>`, `libs/<id>`,
@@ -581,19 +651,26 @@ impl BundledLibraryCatalog {
         usage: BundledAssetUsage,
     ) -> Result<ResolvedBundledLibrary, LibraryResolveError> {
         let trimmed = reference.trim();
-        let canonical_key = self.normalize_reference_to_key(trimmed)?;
+        let ready = match self.state.as_ref() {
+            CatalogState::Ready(ready) => ready,
+            CatalogState::Failed(reason) => {
+                return Err(LibraryResolveError::Unverified {
+                    reference: trimmed.to_owned(),
+                    detail: format!("bundled visual library catalog failed verification: {reason}"),
+                });
+            }
+        };
+        let canonical_key = self.normalize_reference_to_key(ready, trimmed)?;
 
-        let primary = self
-            .inner
-            .assets_by_key
-            .get(&canonical_key)
-            .ok_or_else(|| LibraryResolveError::Unknown {
+        let primary = ready.assets_by_key.get(&canonical_key).ok_or_else(|| {
+            LibraryResolveError::Unknown {
                 reference: trimmed.to_owned(),
                 detail: format!(
                     "unknown bundled library asset `{trimmed}`; available bundled libraries: {}",
                     self.format_available()
                 ),
-            })?;
+            }
+        })?;
 
         if !usage.accepts(primary.kind) {
             return Err(LibraryResolveError::Unknown {
@@ -614,7 +691,7 @@ impl BundledLibraryCatalog {
                 continue;
             }
             ordered_keys.push(key.clone());
-            if let Some(entry) = self.inner.assets_by_key.get(&key) {
+            if let Some(entry) = ready.assets_by_key.get(&key) {
                 for companion in entry.required_assets.iter().rev() {
                     if !seen.contains(companion) {
                         stack.push(companion.clone());
@@ -625,12 +702,14 @@ impl BundledLibraryCatalog {
 
         let mut captured = Vec::with_capacity(ordered_keys.len() + 1);
         for key in ordered_keys {
-            let entry = self.inner.assets_by_key.get(&key).ok_or_else(|| {
-                LibraryResolveError::Unverified {
-                    reference: trimmed.to_owned(),
-                    detail: format!("companion bundled asset `{key}` is missing from catalog"),
-                }
-            })?;
+            let entry =
+                ready
+                    .assets_by_key
+                    .get(&key)
+                    .ok_or_else(|| LibraryResolveError::Unverified {
+                        reference: trimmed.to_owned(),
+                        detail: format!("companion bundled asset `{key}` is missing from catalog"),
+                    })?;
             verify_bytes(
                 &entry.key,
                 &entry.bytes,
@@ -652,14 +731,12 @@ impl BundledLibraryCatalog {
 
         // Bind the library's pinned licence notice so publication and offline
         // export preserve the exact attribution & licence of this version.
-        let lib = self
-            .inner
-            .libraries
-            .get(&primary.library_id)
-            .ok_or_else(|| LibraryResolveError::Unverified {
+        let lib = ready.libraries.get(&primary.library_id).ok_or_else(|| {
+            LibraryResolveError::Unverified {
                 reference: trimmed.to_owned(),
                 detail: format!("library `{}` metadata missing", primary.library_id),
-            })?;
+            }
+        })?;
         verify_bytes(
             &lib.license_key,
             &lib.license_bytes,
@@ -684,7 +761,11 @@ impl BundledLibraryCatalog {
         })
     }
 
-    fn normalize_reference_to_key(&self, trimmed: &str) -> Result<String, LibraryResolveError> {
+    fn normalize_reference_to_key(
+        &self,
+        ready: &CatalogReady,
+        trimmed: &str,
+    ) -> Result<String, LibraryResolveError> {
         if trimmed.contains(['?', '#']) {
             return Err(LibraryResolveError::Unknown {
                 reference: trimmed.to_owned(),
@@ -727,7 +808,7 @@ impl BundledLibraryCatalog {
         // Shorthand `libs/<id>` or `shaman-lib://<id>` resolves to the library's
         // canonical entrypoint.
         if !rel_after_libs.contains('/') {
-            let lib = self.inner.libraries.get(rel_after_libs).ok_or_else(|| {
+            let lib = ready.libraries.get(rel_after_libs).ok_or_else(|| {
                 LibraryResolveError::Unknown {
                     reference: trimmed.to_owned(),
                     detail: format!(
@@ -766,13 +847,7 @@ fn strip_leading_relative_prefix(mut path: &str) -> &str {
 
 /// Computes the lowercase 64-character hexadecimal SHA-256 digest of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = digest::digest(&digest::SHA256, bytes);
-    let mut out = String::with_capacity(64);
-    for byte in digest.as_ref() {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
+    sha256_bytes(bytes)
 }
 
 fn verify_bytes(
@@ -1008,6 +1083,76 @@ mod tests {
                 "libs/katex/fonts/demo.woff2",
                 "libs/katex/LICENSE",
             ]
+        );
+    }
+
+    #[test]
+    fn failed_catalog_fails_closed_without_panicking_and_rejects_unsupported_mime_types() {
+        // Real embedded catalog must always verify cleanly.
+        BundledLibraryCatalog::bundled()
+            .verify_ready()
+            .expect("compiled-in catalog must verify cleanly");
+
+        // A failed catalog does not panic and refuses every bundled lookup as Unverified.
+        let failed = BundledLibraryCatalog::failed("simulated CRLF corruption");
+        assert!(failed.verify_ready().is_err());
+        assert!(failed.manifest().is_none());
+        assert!(failed.library("chart.js").is_none());
+        assert!(failed.available_entrypoints().is_empty());
+        let err = failed
+            .resolve("libs/chart.js/chart.umd.min.js", BundledAssetUsage::Script)
+            .expect_err("failed catalog must refuse bundled library lookups");
+        assert!(
+            matches!(err, LibraryResolveError::Unverified { .. }),
+            "expected Unverified, got {err:?}"
+        );
+
+        // Manifest declaring a MIME type outside VISUAL_ASSET_CONTENT_TYPES is rejected.
+        let payload = b"not-allowed".to_vec();
+        let lic = b"MIT".to_vec();
+        let manifest = BundledLibraryManifest {
+            schema_version: 1,
+            libraries: vec![BundledLibrarySpec {
+                id: "bad-mime".to_owned(),
+                name: "BadMime".to_owned(),
+                version: "1.0.0".to_owned(),
+                homepage: "https://example.invalid/bad-mime".to_owned(),
+                upstream: BundledLibraryUpstream {
+                    package: "bad-mime".to_owned(),
+                    tarball_url: "https://registry.npmjs.org/bad-mime/-/bad-mime-1.0.0.tgz"
+                        .to_owned(),
+                    tarball_bytes: 100,
+                    tarball_sha256: sha256_hex(&payload),
+                },
+                license: BundledLibraryLicense {
+                    spdx: "MIT".to_owned(),
+                    attribution: "Test".to_owned(),
+                    tarball_path: "package/LICENSE".to_owned(),
+                    file: "bad-mime/LICENSE".to_owned(),
+                    bytes: lic.len() as u64,
+                    sha256: sha256_hex(&lic),
+                },
+                entrypoint: "libs/bad-mime/app.exe".to_owned(),
+                assets: vec![BundledAssetSpec {
+                    key: "libs/bad-mime/app.exe".to_owned(),
+                    file: "bad-mime/app.exe".to_owned(),
+                    tarball_path: "package/app.exe".to_owned(),
+                    mime_type: "application/x-msdownload".to_owned(),
+                    kind: BundledAssetKind::Asset,
+                    bytes: payload.len() as u64,
+                    sha256: sha256_hex(&payload),
+                    required_assets: vec![],
+                }],
+            }],
+        };
+        let mut files = HashMap::new();
+        files.insert("bad-mime/app.exe".to_owned(), Arc::from(payload));
+        files.insert("bad-mime/LICENSE".to_owned(), Arc::from(lic));
+        let err = BundledLibraryCatalog::from_manifest_and_files(manifest, files)
+            .expect_err("unsupported MIME type must be rejected");
+        assert!(
+            err.to_string().contains("unsupported MIME type"),
+            "unexpected error: {err}"
         );
     }
 }

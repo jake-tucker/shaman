@@ -1602,7 +1602,16 @@ fn rewrite_css(css: &str, capturer: &mut AssetCapturer<'_>) -> Result<String, Pr
             let trimmed = raw_url.trim();
             let in_font_face = font_face_brace_depth.is_some();
 
-            if BundledLibraryCatalog::looks_like_bundled_reference(trimmed) {
+            // Route explicit `shaman-lib:` references, `@font-face` bundled
+            // library lookups, and known bundled library assets through the
+            // bundled catalog. Plain relative `url(libs/bg.png)` outside
+            // `@font-face` falls through to normal local-image capture so
+            // authored images under a project's own `libs/` directory work
+            // consistently with `<img src="libs/bg.png">`.
+            let use_bundled = BundledLibraryCatalog::has_shaman_lib_scheme(trimmed)
+                || (in_font_face && BundledLibraryCatalog::looks_like_bundled_reference(trimmed))
+                || (!in_font_face && capturer.libraries.matches_known_bundled_asset(trimmed));
+            if use_bundled {
                 let usage = if in_font_face {
                     BundledAssetUsage::Font
                 } else {
@@ -2714,6 +2723,70 @@ mod tests {
         .expect("bundled library larger than 25 MiB must stay outside authored document budget");
         assert_eq!(prepared.assets.len(), 2);
         assert!(prepared.assets[0].bytes.len() > MAX_PUBLISHED_VISUAL_BYTES);
+    }
+
+    #[test]
+    fn css_background_url_in_local_libs_directory_embeds_consistently_with_img_and_failed_catalog_fails_closed()
+     {
+        let workspace = tempfile::tempdir().expect("workspace dir");
+        let local_libs = workspace.path().join("libs");
+        std::fs::create_dir_all(&local_libs).unwrap();
+        let bg_png = sample_png([0x10, 0x80, 0xf0, 0xff]);
+        std::fs::write(local_libs.join("bg.png"), &bg_png).unwrap();
+        let scope = PreviewFileScope::from_directory(workspace.path()).expect("valid scope");
+
+        let html = r#"<!doctype html>
+            <style>.hero { background: url(libs/bg.png); }</style>
+            <img src="libs/bg.png" alt="bg">"#;
+        let prepared =
+            prepare_preview_document(&PreviewInput::InlineHtml(html.to_owned()), 760, Ok(&scope))
+                .expect(
+                    "authored local image in libs/ must embed consistently in CSS url() and <img>",
+                );
+        assert_eq!(prepared.assets.len(), 1);
+        assert_eq!(prepared.assets[0].kind, CapturedAssetKind::EmbeddedImage);
+        let rewritten_key = &prepared.assets[0].key;
+        assert!(prepared.html.contains(&format!("url({rewritten_key})")));
+        assert!(prepared.html.contains(&format!("src=\"{rewritten_key}\"")));
+
+        // Explicit `shaman-lib:` in CSS url() still resolves via bundled catalog and rejects unknowns.
+        let unknown_scheme = prepare_preview_document(
+            &PreviewInput::InlineHtml(
+                r#"<style>.x { background: url(shaman-lib://unknown/bg.png); }</style>"#.to_owned(),
+            ),
+            760,
+            Ok(&scope),
+        )
+        .expect_err("unknown shaman-lib: in CSS url() must fail");
+        assert!(
+            matches!(unknown_scheme, PreviewError::UnknownBundledLibrary { .. }),
+            "{unknown_scheme:?}"
+        );
+
+        // A failed bundled catalog still lets plain HTML preview cleanly while failing bundled
+        // library requests closed with UnverifiedDependency (no panic, no network fallback).
+        let failed_catalog = BundledLibraryCatalog::failed("corrupted manifest");
+        prepare_preview_document_with_catalog(
+            &PreviewInput::InlineHtml("<p>plain html still works</p>".to_owned()),
+            760,
+            Err("no scope"),
+            &failed_catalog,
+        )
+        .expect("plain HTML must still preview when bundled catalog failed verification");
+
+        let failed_err = prepare_preview_document_with_catalog(
+            &PreviewInput::InlineHtml(
+                r#"<script src="libs/chart.js/chart.umd.min.js"></script>"#.to_owned(),
+            ),
+            760,
+            Err("no scope"),
+            &failed_catalog,
+        )
+        .expect_err("bundled library request against failed catalog must fail closed");
+        assert!(
+            matches!(failed_err, PreviewError::UnverifiedDependency { .. }),
+            "{failed_err:?}"
+        );
     }
 
     #[test]
