@@ -402,6 +402,8 @@ const fn needed_by(id: SemanticCommandId) -> Option<PeerCapability> {
         | Id::DiagramViewerFit
         | Id::DiagramViewerReset
         | Id::DiagramViewerClose
+        | Id::VisualOpen
+        | Id::VisualViewerClose
         | Id::TextSelectionCopy
         | Id::TextSelectionClear
         | Id::TextSelectionWord

@@ -1784,7 +1784,7 @@ fn activity_row(
             .label(label)
             .preserve_focus_on_press(true)
             .on_press(move |window: &mut Window, tx: &mut Tx| {
-                window.open_visual(
+                window.dispatch_visual_open(
                     session.clone(),
                     published.clone(),
                     Some(return_key.clone()),

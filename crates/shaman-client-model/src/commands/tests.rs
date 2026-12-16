@@ -673,6 +673,8 @@ fn only_what_opens_over_the_issues_browser_leaves_it_standing() {
             SemanticCommandId::DiagramViewerFit,
             SemanticCommandId::DiagramViewerReset,
             SemanticCommandId::DiagramViewerClose,
+            SemanticCommandId::VisualOpen,
+            SemanticCommandId::VisualViewerClose,
         ])
     );
 }
@@ -742,6 +744,8 @@ fn client_only_commands_declare_their_client() {
         SemanticCommandId::DiagramViewerFit,
         SemanticCommandId::DiagramViewerReset,
         SemanticCommandId::DiagramViewerClose,
+        SemanticCommandId::VisualOpen,
+        SemanticCommandId::VisualViewerClose,
     ]
     .into_iter()
     .collect();

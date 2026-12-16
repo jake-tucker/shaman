@@ -195,6 +195,20 @@ impl PreviewStore {
         session_id: SessionId,
         preview_id: &PreviewId,
     ) -> Option<StoredPreview> {
+        self.take_with_generation(session_id, preview_id)
+            .map(|(preview, _)| preview)
+    }
+
+    /// Removes and returns a stored preview along with its session's current
+    /// discard generation, if and only if it belongs to `session_id` and has
+    /// not expired. Callers can restore the preview with
+    /// [`Self::insert_if_generation`] if a downstream commit fails while the
+    /// turn is still live.
+    pub(crate) fn take_with_generation(
+        &self,
+        session_id: SessionId,
+        preview_id: &PreviewId,
+    ) -> Option<(StoredPreview, u64)> {
         let now = self.clock.now();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         prune_expired_locked(&mut guard, now, self.ttl);
@@ -203,7 +217,14 @@ impl PreviewStore {
             .get(preview_id)
             .is_some_and(|entry| entry.session_id == session_id);
         if owned {
-            guard.entries.remove(preview_id)
+            let generation = guard
+                .generations
+                .get(&session_id)
+                .map_or(0, |(generation, _)| *generation);
+            guard
+                .entries
+                .remove(preview_id)
+                .map(|preview| (preview, generation))
         } else {
             None
         }

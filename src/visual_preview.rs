@@ -538,7 +538,9 @@ impl VisualPreviewService {
         let Some(storage) = &self.storage else {
             return Err(PublishError::StorageUnavailable);
         };
-        let Some(preview) = self.store.take(session_id, preview_id) else {
+        // Inspect and validate before removing from the store so any metadata,
+        // size, image, or persistence error preserves the checked preview.
+        let Some(preview) = self.store.get(session_id, preview_id) else {
             return Err(PublishError::PreviewNotFound(preview_id.clone()));
         };
 
@@ -569,9 +571,16 @@ impl VisualPreviewService {
         };
 
         sessions
-            .ensure_persisted(session_id)
+            .ensure_persisted(session_id, storage)
             .await
             .map_err(|error| PublishError::StorageFailed(error.to_string()))?;
+
+        // Atomically claim the preview so concurrent calls cannot double-publish,
+        // and restore it under its sampled generation if SQLite persistence fails.
+        let Some((preview, generation)) = self.store.take_with_generation(session_id, preview_id)
+        else {
+            return Err(PublishError::PreviewNotFound(preview_id.clone()));
+        };
 
         let visual_id = VisualId::fresh();
         let measurements = VisualMeasurements {
@@ -603,7 +612,7 @@ impl VisualPreviewService {
             })
             .collect();
 
-        storage
+        if let Err(error) = storage
             .store_published_visual(NewPublishedVisual {
                 id: visual_id.clone(),
                 session_id,
@@ -619,7 +628,10 @@ impl VisualPreviewService {
                 created_at: self.clock.now(),
             })
             .await
-            .map_err(|error| PublishError::StorageFailed(error.to_string()))?;
+        {
+            let _ = self.store.insert_if_generation(preview, generation);
+            return Err(PublishError::StorageFailed(error.to_string()));
+        }
 
         let markdown_reference = visual_id.markdown_reference(&title);
         Ok(PublishVisualResult {
@@ -1042,5 +1054,178 @@ mod tests {
             "late preview completing after discard must not be stored"
         );
         assert_eq!(service.count_for_session(session_id), 0);
+    }
+
+    #[tokio::test]
+    async fn failed_publish_preserves_checked_preview_for_retry() {
+        use crate::{
+            protocol::{CreateSessionRequest, ExecutionDirectory, InitialPrompt, PromptId},
+            storage::{StorageRepository, StorageWriter},
+        };
+
+        let data_dir = tempfile::tempdir().expect("temp data dir");
+        let work_dir = tempfile::tempdir().expect("temp workspace dir");
+        let repository = StorageRepository::open(data_dir.path())
+            .await
+            .expect("open storage");
+        let (_writer, sink) = StorageWriter::spawn(repository.clone());
+        let sessions = SessionStore::new(Default::default(), sink, Vec::new(), Default::default());
+
+        let created = sessions
+            .create(CreateSessionRequest {
+                linked_issues: Vec::new(),
+                linked_pull_requests: Vec::new(),
+                session_id: None,
+                preparation_id: None,
+                agent_selection: None,
+                execution_directory: ExecutionDirectory {
+                    path: work_dir.path().to_owned(),
+                },
+                prompt: InitialPrompt {
+                    id: PromptId::new(),
+                    text: "Draw latency chart".to_owned(),
+                    skill_invocations: Vec::new(),
+                    attachments: Vec::new(),
+                },
+                approval_posture: None,
+            })
+            .expect("create session");
+        let crate::sessions::StoreOutcome::Created(snapshot) = created else {
+            panic!("expected created session");
+        };
+        let session_id = snapshot.session.id;
+
+        let runner = Arc::new(StubRunner {
+            output: PreviewRenderOutput {
+                png: minimal_png(),
+                viewport_width: 760,
+                content_width: 760,
+                content_height: 360,
+                captured_height: 360,
+                console: vec![],
+                console_truncated: false,
+                exceptions: vec![],
+                exceptions_truncated: false,
+                blocked_resources: vec![],
+                blocked_resources_truncated: false,
+                missing_resources: vec![],
+                missing_resources_truncated: false,
+            },
+        });
+        let (clock, _hand) = ServerClock::manual();
+        let service = VisualPreviewService::new(runner, clock, VisualPreviewConfig::default())
+            .with_storage(repository.clone());
+
+        let preview = service
+            .preview_inline(
+                session_id,
+                None,
+                "<!doctype html><main><p>Retryable visual</p></main>".to_owned(),
+                None,
+            )
+            .await
+            .expect("preview succeeds");
+        let preview_id = preview.diagnostics.preview_id;
+
+        // 1. A persistence failure (empty SessionStore without this session)
+        //    must NOT consume the checked preview.
+        let other_dir = tempfile::tempdir().expect("other data dir");
+        let other_repo = StorageRepository::open(other_dir.path())
+            .await
+            .expect("open other storage");
+        let (_other_writer, other_sink) = StorageWriter::spawn(other_repo);
+        let empty_sessions = SessionStore::new(
+            Default::default(),
+            other_sink,
+            Vec::new(),
+            Default::default(),
+        );
+
+        let failed = service
+            .publish_preview(
+                session_id,
+                &preview_id,
+                "Build latency",
+                "Bar chart comparing build durations across commits.",
+                &empty_sessions,
+            )
+            .await
+            .expect_err("unregistered session fails persistence");
+        assert!(
+            matches!(failed, PublishError::StorageFailed(_)),
+            "{failed:?}"
+        );
+        assert!(
+            service.get_preview(session_id, &preview_id).is_some(),
+            "checked preview must remain available after failed persistence"
+        );
+
+        // 2. An oversized preview fails TooLarge without consuming the preview.
+        let huge_id = PreviewId::fresh();
+        service.store.insert(StoredPreview {
+            id: huge_id.clone(),
+            session_id,
+            turn_id: None,
+            html: Arc::from("<p>huge</p>"),
+            png: Arc::from(minimal_png()),
+            assets: vec![CapturedVisualAsset {
+                key: "huge.bin".to_owned(),
+                content_hash: "deadbeef".to_owned(),
+                mime_type: "application/octet-stream".to_owned(),
+                bytes: Arc::from(vec![0u8; MAX_PUBLISHED_VISUAL_BYTES + 1]),
+            }],
+            viewport_width: 760,
+            content_width: 760,
+            content_height: 360,
+            captured_height: 360,
+            truncated: false,
+            horizontal_overflow: false,
+            created_at: service.clock.now(),
+        });
+        let too_large = service
+            .publish_preview(
+                session_id,
+                &huge_id,
+                "Oversize visual",
+                "Visual exceeding the maximum persisted byte budget.",
+                &sessions,
+            )
+            .await
+            .expect_err("oversized preview fails");
+        assert!(
+            matches!(too_large, PublishError::TooLarge { .. }),
+            "{too_large:?}"
+        );
+        assert!(
+            service.get_preview(session_id, &huge_id).is_some(),
+            "oversized preview is not destroyed on TooLarge error"
+        );
+
+        // 3. A failed downstream SQLite commit restores the preview under its
+        //    live generation, while a discard prevents resurrection.
+        let (taken, generation) = service
+            .store
+            .take_with_generation(session_id, &preview_id)
+            .expect("preview still held");
+        assert!(service.store.insert_if_generation(taken, generation));
+        assert!(service.get_preview(session_id, &preview_id).is_some());
+
+        // 4. Retrying publication against the real SessionStore now succeeds
+        //    and consumes the preview.
+        let published = service
+            .publish_preview(
+                session_id,
+                &preview_id,
+                "Build latency",
+                "Bar chart comparing build durations across commits.",
+                &sessions,
+            )
+            .await
+            .expect("retry succeeds with preserved preview");
+        assert!(published.visual_id.as_str().starts_with("vis_"));
+        assert!(
+            service.get_preview(session_id, &preview_id).is_none(),
+            "successful publish consumes the preview"
+        );
     }
 }

@@ -493,6 +493,21 @@ impl<K: Clone + Eq + Hash> ByteCache<K> {
         self.entries.get(id).map(|entry| &entry.bytes)
     }
 
+    /// Re-keys every cached entry in place (for example when a paired Remote is
+    /// renamed), preserving byte accounting and recency order.
+    pub fn rekey(&mut self, mut remap: impl FnMut(&mut K)) {
+        let mut entries = HashMap::with_capacity(self.entries.len());
+        let mut by_recency = BTreeMap::new();
+        for (mut key, entry) in self.entries.drain() {
+            remap(&mut key);
+            by_recency.insert(entry.last_shown, key.clone());
+            entries.insert(key, entry);
+        }
+        self.entries = entries;
+        self.by_recency = by_recency;
+        self.total_bytes = self.entries.values().map(|e| e.bytes.len()).sum();
+    }
+
     /// Marks `id` as most recently shown. Returns `true` if `id` is cached.
     pub fn touch(&mut self, id: &K) -> bool {
         let Some(entry) = self.entries.get_mut(id) else {

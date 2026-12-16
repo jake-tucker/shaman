@@ -11179,7 +11179,9 @@ impl Application {
             | SemanticCommandId::DiagramViewerZoomOut
             | SemanticCommandId::DiagramViewerFit
             | SemanticCommandId::DiagramViewerReset
-            | SemanticCommandId::DiagramViewerClose => Ok(ApplicationTransition::Continue),
+            | SemanticCommandId::DiagramViewerClose
+            | SemanticCommandId::VisualOpen
+            | SemanticCommandId::VisualViewerClose => Ok(ApplicationTransition::Continue),
             // Carried out above, by `/update`'s own surface.
             SemanticCommandId::UpdateOpen
             | SemanticCommandId::UpdateCheck

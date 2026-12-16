@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
-use rune::Runtime;
+use rune::{Key, KeyEvent, Mods, Runtime};
+use shaman_client_model::remotes::RemoteRenames;
 use shaman_client_model::transcript::UnitKey;
 use shaman_client_model::visuals::{VisualStillBytes, VisualStillFailure, VisualStillRequest};
 use shaman_client_runtime::{RuntimeEvent, RuntimeRequest};
@@ -286,4 +287,127 @@ fn visual_viewer_debug_scene_draws_ready_still_and_metadata() {
     let image = element(&opened.rt, VIEWER_IMAGE_KEY);
     assert_eq!(image.role, "image");
     assert!(!image.busy);
+}
+
+#[test]
+fn escape_dismisses_visual_viewer_via_semantic_command() {
+    let (mut opened, mut replies, _session_ref, activity_id, _published) =
+        open_with_published_activity(TurnStatus::Active);
+    let unit = UnitKey::Activity(activity_id).to_string();
+    let open_key = open_button_key(&unit);
+
+    press(&mut opened.rt, &open_key);
+    settle(&mut opened.rt);
+    assert!(opened.rt.state.visual_viewer_open());
+    assert_eq!(visual_fetches(&mut replies).len(), 1);
+
+    opened.rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    settle(&mut opened.rt);
+    assert!(
+        !opened.rt.state.visual_viewer_open(),
+        "Esc dismisses the visual viewer through VisualViewerClose"
+    );
+    assert!(find(&opened.rt, VIEWER_SCRIM_KEY).is_none());
+}
+
+#[test]
+fn rename_origins_rekeys_cached_stills_in_flight_fetches_and_open_viewer() {
+    use super::{VisualKey, VisualStore, VisualViewer};
+    use crate::pictures::PictureState;
+    use shaman_client_model::remotes::RemoteRenamed;
+    use shaman_protocol::SessionId;
+
+    let session_id = SessionId::new();
+    let old_session = SessionReference::new(Outlook::Remote("workstation".to_owned()), session_id);
+    let new_session = SessionReference::new(Outlook::Remote("build-box".to_owned()), session_id);
+
+    let cached_id = VisualId::parse("vis_11111111111111111111111111111111").unwrap();
+    let in_flight_id = VisualId::parse("vis_22222222222222222222222222222222").unwrap();
+    let failed_id = VisualId::parse("vis_33333333333333333333333333333333").unwrap();
+
+    let mut store = VisualStore::new();
+    // 1. Seed one ready cached still under the old Remote name.
+    let png = solid_png(64, 48, [0x12, 0x34, 0x56]);
+    store.seed_ready(old_session.clone(), cached_id.clone(), png.clone());
+    // 2. Start one in-flight still fetch under the old Remote name.
+    let ask = store
+        .ensure_fetched(VisualKey {
+            session: old_session.clone(),
+            visual_id: in_flight_id.clone(),
+        })
+        .expect("dispatches initial fetch");
+    let Ask::Runtime(RuntimeRequest::FetchVisualStill { request, .. }) = ask else {
+        panic!("expected FetchVisualStill ask");
+    };
+    // 3. Record one failed fetch under the old Remote name.
+    let fail_ask = store
+        .ensure_fetched(VisualKey {
+            session: old_session.clone(),
+            visual_id: failed_id.clone(),
+        })
+        .expect("dispatches failed fetch");
+    let Ask::Runtime(RuntimeRequest::FetchVisualStill {
+        request: fail_req, ..
+    }) = fail_ask
+    else {
+        panic!("expected FetchVisualStill ask");
+    };
+    assert!(store.finish_fetch(fail_req, Err(VisualStillFailure::Unanswered)));
+    // 4. Open viewer on the old Remote name.
+    store.viewer = Some(VisualViewer {
+        session: old_session.clone(),
+        visual: sample_published(),
+        returns_to: None,
+    });
+
+    // Rename the Remote and verify every structure is re-keyed.
+    let renames = RemoteRenames::from_renamed(&[RemoteRenamed {
+        from: "workstation".to_owned(),
+        to: "build-box".to_owned(),
+    }]);
+    store.rename_origins(&renames);
+
+    assert_eq!(
+        store.viewer.as_ref().map(|v| &v.session),
+        Some(&new_session),
+        "open viewer session is re-keyed"
+    );
+    let new_cached_key = VisualKey {
+        session: new_session.clone(),
+        visual_id: cached_id,
+    };
+    assert!(
+        matches!(store.state_of(&new_cached_key), PictureState::Ready(_)),
+        "cached still remains ready under renamed origin"
+    );
+    assert!(
+        store.ensure_fetched(new_cached_key).is_none(),
+        "already-cached still does not re-fetch after rename"
+    );
+
+    let new_failed_key = VisualKey {
+        session: new_session.clone(),
+        visual_id: failed_id,
+    };
+    assert!(
+        store
+            .failure_message(&new_failed_key)
+            .is_some_and(|msg| msg.contains("Could not reach the server")),
+        "recorded failure message is re-keyed"
+    );
+
+    // Landing the in-flight request started before the rename populates the new origin key.
+    assert!(store.finish_fetch(request, Ok(VisualStillBytes(Arc::from(png)))));
+    store.wait_all_decoded();
+    let new_in_flight_key = VisualKey {
+        session: new_session,
+        visual_id: in_flight_id,
+    };
+    assert!(
+        matches!(store.state_of(&new_in_flight_key), PictureState::Ready(_)),
+        "in-flight still lands under renamed origin"
+    );
 }

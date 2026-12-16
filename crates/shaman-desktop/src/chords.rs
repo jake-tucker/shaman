@@ -634,6 +634,8 @@ impl Window {
             | SemanticCommandId::DiagramViewerClose => {
                 self.dispatch_active_mermaid_viewer_command(id, tx)
             }
+            SemanticCommandId::VisualOpen => self.run_visual_open_command(),
+            SemanticCommandId::VisualViewerClose => self.run_visual_viewer_close_command(tx),
             SemanticCommandId::ApplicationExit => {
                 self.quit(tx);
                 true

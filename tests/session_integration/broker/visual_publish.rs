@@ -145,7 +145,7 @@ fn refusal_text(result: &Value) -> &str {
 async fn publish_visual_validates_metadata_commits_immutable_revisions_and_enforces_reader_auth() {
     let state_dir = tempfile::tempdir().expect("state dir");
     let (clock, _hand) = ServerClock::manual();
-    let (runner, _) = DistinctPreviewRunner::new();
+    let (runner, runner_calls) = DistinctPreviewRunner::new();
     let mut hosted = host_providers_with_timings(
         state_dir.path(),
         "broker-publish-core",
@@ -183,6 +183,7 @@ async fn publish_visual_validates_metadata_commits_immutable_revisions_and_enfor
             .call_tool(PREVIEW_VISUAL_TOOL, json!({ "html": html_v1 }))
             .await,
     );
+    assert_eq!(runner_calls.load(Ordering::SeqCst), 1);
 
     // Invalid metadata is refused WITHOUT consuming the valid preview_id.
     let blank_title = client_a
@@ -261,6 +262,11 @@ async fn publish_visual_validates_metadata_commits_immutable_revisions_and_enfor
     );
     assert_eq!(pub_v1.document_bytes, html_v1.len() as u64);
     assert!(pub_v1.still_bytes > 8);
+    assert_eq!(
+        runner_calls.load(Ordering::SeqCst),
+        1,
+        "publish_visual must persist the checked preview without re-running the preview runner"
+    );
 
     // Re-publishing the already-consumed preview_id is refused.
     let replay_consume = client_a
@@ -297,6 +303,11 @@ async fn publish_visual_validates_metadata_commits_immutable_revisions_and_enfor
     assert_ne!(
         pub_v1.visual_id, pub_v2.visual_id,
         "revisions must receive a fresh visual identity"
+    );
+    assert_eq!(
+        runner_calls.load(Ordering::SeqCst),
+        2,
+        "publishing revision v2 must not re-invoke the preview runner"
     );
 
     // Real authorized HTTP reader fetches summary, still PNG, and exact document for both v1 and v2.
@@ -351,6 +362,20 @@ async fn publish_visual_validates_metadata_commits_immutable_revisions_and_enfor
         .await
         .expect("fetch v1 document");
     assert_eq!(doc_v1.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        doc_v1
+            .headers()
+            .get("content-security-policy")
+            .expect("document route sets sandbox CSP"),
+        "sandbox; default-src 'none'"
+    );
+    assert_eq!(
+        doc_v1
+            .headers()
+            .get("x-content-type-options")
+            .expect("document route sets nosniff"),
+        "nosniff"
+    );
     assert_eq!(doc_v1.text().await.expect("v1 doc text"), html_v1);
 
     let doc_v2 = http
@@ -394,6 +419,48 @@ async fn publish_visual_validates_metadata_commits_immutable_revisions_and_enfor
         let err: shaman::protocol::SessionError = wrong_session.json().await.expect("parse error");
         assert_eq!(err.code, SessionErrorCode::VisualNotFound);
     }
+
+    // Real SessionCommands reader exercises `fetch_visual_still` directly,
+    // including happy path and error mapping for foreign/missing sessions.
+    let client_config =
+        shaman_managed_client::ManagedClientConfig::new(state_dir.path(), "broker-publish-core")
+            .expect("managed client config");
+    let attached = shaman_managed_client::ManagedClient::attach_if_running(client_config)
+        .await
+        .expect("attach to running server");
+    let shaman_managed_client::Attachment::Attached(client, _) = attached else {
+        panic!("expected live server to attach");
+    };
+    let commands = client.session_commands();
+
+    let (still_mime, fetched_still) = commands
+        .fetch_visual_still(session_a, &pub_v1.visual_id)
+        .await
+        .expect("SessionCommands::fetch_visual_still succeeds for owning session");
+    assert_eq!(still_mime, "image/png");
+    assert_eq!(fetched_still.as_slice(), still_v1_bytes.as_ref());
+
+    let foreign_err = commands
+        .fetch_visual_still(session_b, &pub_v1.visual_id)
+        .await
+        .expect_err("SessionCommands::fetch_visual_still refuses foreign session");
+    assert_eq!(
+        foreign_err
+            .downcast_ref::<shaman::protocol::SessionError>()
+            .map(|err| err.code),
+        Some(SessionErrorCode::VisualNotFound)
+    );
+
+    let missing_session_err = commands
+        .fetch_visual_still(SessionId::new(), &pub_v1.visual_id)
+        .await
+        .expect_err("SessionCommands::fetch_visual_still refuses unknown session");
+    assert_eq!(
+        missing_session_err
+            .downcast_ref::<shaman::protocol::SessionError>()
+            .map(|err| err.code),
+        Some(SessionErrorCode::SessionNotFound)
+    );
 
     hosted.server.shutdown().await.expect("shut down server");
 }

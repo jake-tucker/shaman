@@ -12,6 +12,7 @@ use rune::{El, Icon, ImageCache, KeyEvent, Tx, col, el, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, ImageZoom, Kit, Preview,
 };
+use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::forge_media::MediaRetry;
 use shaman_client_model::pictures::DEFAULT_PICTURE_CACHE_BYTES;
 use shaman_client_model::remotes::RemoteRenames;
@@ -77,6 +78,7 @@ pub(crate) struct VisualStore {
     failures: HashMap<VisualKey, String>,
     pub(crate) viewer: Option<VisualViewer>,
     pub(crate) viewer_zoom: ImageZoom,
+    pending_open: Option<VisualViewer>,
 }
 
 impl Default for VisualStore {
@@ -96,6 +98,7 @@ impl VisualStore {
             failures: HashMap::new(),
             viewer: None,
             viewer_zoom: ImageZoom::new(),
+            pending_open: None,
         }
     }
 
@@ -180,13 +183,28 @@ impl VisualStore {
         }
     }
 
-    /// Re-keys the open viewer when paired Remotes are renamed.
+    /// Re-keys cached stills, in-flight fetches, recorded failures, and viewer
+    /// state when paired Remotes are renamed.
     pub(crate) fn rename_origins(&mut self, renames: &RemoteRenames) {
         if renames.is_empty() {
             return;
         }
+        self.held.rekey(|key| {
+            renames.apply_reference(&mut key.session);
+        });
+        self.failures = self
+            .failures
+            .drain()
+            .map(|(mut key, message)| {
+                renames.apply_reference(&mut key.session);
+                (key, message)
+            })
+            .collect();
         if let Some(viewer) = &mut self.viewer {
             renames.apply_reference(&mut viewer.session);
+        }
+        if let Some(pending) = &mut self.pending_open {
+            renames.apply_reference(&mut pending.session);
         }
     }
 
@@ -214,6 +232,43 @@ impl Window {
         self.visuals.viewer_open()
     }
 
+    /// Stages `visual` in `session` and dispatches [`SemanticCommandId::VisualOpen`]
+    /// through [`Window::run_command`].
+    pub(crate) fn dispatch_visual_open(
+        &mut self,
+        session: SessionReference,
+        visual: PublishVisualResult,
+        returns_to: Option<String>,
+        tx: &mut Tx,
+    ) {
+        self.visuals.pending_open = Some(VisualViewer {
+            session,
+            visual,
+            returns_to,
+        });
+        let _ = self.run_command(SemanticCommandId::VisualOpen, tx);
+    }
+
+    /// Executes [`SemanticCommandId::VisualOpen`] against the staged visual
+    /// target (or the currently selected transcript publication row, if any).
+    pub(crate) fn run_visual_open_command(&mut self) -> bool {
+        if let Some(target) = self.visuals.pending_open.take() {
+            self.open_visual(target.session, target.visual, target.returns_to);
+            return true;
+        }
+        false
+    }
+
+    /// Executes [`SemanticCommandId::VisualViewerClose`] if the visual viewer
+    /// is open.
+    pub(crate) fn run_visual_viewer_close_command(&mut self, tx: &mut Tx) -> bool {
+        if !self.visual_viewer_open() {
+            return false;
+        }
+        self.close_visual_viewer(tx);
+        true
+    }
+
     /// Opens the full-window still preview viewer for `visual` in `session`,
     /// fetching its still preview on demand if not already cached.
     pub(crate) fn open_visual(
@@ -221,7 +276,6 @@ impl Window {
         session: SessionReference,
         visual: PublishVisualResult,
         returns_to: Option<String>,
-        _tx: &mut Tx,
     ) {
         // Never stack competing media lightboxes.
         if self.pictures.viewer.take().is_some() {
@@ -394,7 +448,9 @@ pub(crate) fn view(window: &Window, kit: &Kit, reduced_motion: bool, layer: &mut
     });
     // Called via UFCS so `tests/source.rs` distinguishes `Preview::on_close`
     // from `App::on_close`, which remains forbidden everywhere.
-    let preview = Preview::on_close(preview, Window::close_visual_viewer);
+    let preview = Preview::on_close(preview, |window: &mut Window, tx: &mut Tx| {
+        let _ = window.run_command(SemanticCommandId::VisualViewerClose, tx);
+    });
 
     layer.push(
         el().key(VIEWER_SCRIM_KEY)
@@ -426,7 +482,9 @@ fn header_card(visual: &PublishVisualResult, kit: &Kit) -> El {
         .variant(IconButtonVariant::Ghost)
         .control_size(ControlSize::Small)
         .label("Close visual")
-        .on_press(Window::close_visual_viewer)
+        .on_press(|window: &mut Window, tx: &mut Tx| {
+            let _ = window.run_command(SemanticCommandId::VisualViewerClose, tx);
+        })
         .build(kit)
         .key(VIEWER_CLOSE_KEY);
     let card = col()

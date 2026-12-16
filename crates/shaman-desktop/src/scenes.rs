@@ -404,8 +404,7 @@ pub(crate) const SCENES: &[Scene] = &[
         fixtures::open(w, snapshot);
         let png = crate::pictures::assets::solid_png(760, 420, [0x24, 0x5c, 0x99]);
         w.visuals.seed_ready(session_ref.clone(), visual_id, png);
-        let mut tx = rune::Tx::default();
-        w.open_visual(session_ref, published, None, &mut tx);
+        w.open_visual(session_ref, published, None);
     }),
     // A settled Turn's work behind its fold, between its Prompt and its answer.
     ("fold-shut", |w| {

@@ -22,6 +22,9 @@ const IMMUTABLE_PRIVATE_CACHE: HeaderValue = HeaderValue::from_static("private, 
 const NOSNIFF_HEADER: axum::http::HeaderName =
     axum::http::HeaderName::from_static("x-content-type-options");
 const NOSNIFF_VALUE: HeaderValue = HeaderValue::from_static("nosniff");
+const CSP_HEADER: axum::http::HeaderName =
+    axum::http::HeaderName::from_static("content-security-policy");
+const DOCUMENT_SANDBOX_CSP: HeaderValue = HeaderValue::from_static("sandbox; default-src 'none'");
 
 /// `GET /v1/sessions/{session_id}/visuals/{visual_id}`: returns lightweight
 /// metadata for one published visual owned by `session_id`.
@@ -128,6 +131,7 @@ pub(super) async fn fetch_visual_document(
                 ),
                 (CACHE_CONTROL, IMMUTABLE_PRIVATE_CACHE),
                 (NOSNIFF_HEADER, NOSNIFF_VALUE),
+                (CSP_HEADER, DOCUMENT_SANDBOX_CSP),
             ],
             html,
         )

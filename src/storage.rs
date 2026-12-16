@@ -715,6 +715,19 @@ impl StorageRepository {
         on_blocking_task("loading", move || load_sessions(repository)).await
     }
 
+    pub(crate) async fn session_exists(&self, session_id: SessionId) -> Result<bool, StorageError> {
+        let path = self.database_path.clone();
+        on_blocking_task("check session exists", move || {
+            let mut connection = connect(&path)?;
+            diesel::select(diesel::dsl::exists(
+                sessions::table.filter(sessions::id.eq(session_id.to_string())),
+            ))
+            .get_result(&mut connection)
+            .map_err(|error| StorageError::Read(error.to_string()))
+        })
+        .await
+    }
+
     pub(crate) async fn session(
         &self,
         session_id: SessionId,

@@ -888,14 +888,18 @@ impl SessionStore {
     /// Ensures `session_id` (and any unsaved ancestor Sessions) have landed in
     /// durable storage so session-owned rows with foreign keys to `sessions(id)`
     /// — such as published visuals — can commit synchronously before returning.
-    pub(crate) async fn ensure_persisted(&self, session_id: SessionId) -> anyhow::Result<()> {
+    pub(crate) async fn ensure_persisted(
+        &self,
+        session_id: SessionId,
+        repository: &crate::storage::StorageRepository,
+    ) -> anyhow::Result<()> {
         let saves = {
             let mut state = self
                 .state
                 .lock()
                 .expect("Session store lock is not poisoned");
             if !state.sessions.contains_key(&session_id) {
-                anyhow::bail!("Session {session_id} does not exist");
+                anyhow::bail!("session {session_id} does not exist");
             }
             let mut chain = Vec::new();
             let mut cursor = Some(session_id);
@@ -923,17 +927,15 @@ impl SessionStore {
             saves
         };
 
-        if saves.is_empty() {
+        if saves.is_empty() && repository.session_exists(session_id).await? {
             return Ok(());
         }
         let storage = self.storage.clone();
-        let landed = tokio::task::spawn_blocking(move || storage.save(saves))
+        let _landed = tokio::task::spawn_blocking(move || storage.save(saves))
             .await
-            .map_err(|error| {
-                anyhow::anyhow!("flush Session before visual publication: {error}")
-            })??;
-        if !landed {
-            anyhow::bail!("Session {session_id} could not be persisted to storage");
+            .map_err(|error| anyhow::anyhow!("flush session to storage: {error}"))??;
+        if !repository.session_exists(session_id).await? {
+            anyhow::bail!("session {session_id} could not be persisted to storage");
         }
         Ok(())
     }

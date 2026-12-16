@@ -311,6 +311,40 @@ impl<K: Clone + Eq + Hash, R: Copy + Eq + Hash> HeldImages<K, R> {
         self.changed();
     }
 
+    /// Re-keys cached bytes, decoded images, in-flight fetches, failures, and
+    /// visible entries (for example when paired Remotes are renamed).
+    pub(crate) fn rekey(&mut self, mut remap: impl FnMut(&mut K)) {
+        self.bytes.rekey(&mut remap);
+        self.decoded = self
+            .decoded
+            .drain()
+            .map(|(mut key, value)| {
+                remap(&mut key);
+                (key, value)
+            })
+            .collect();
+        for key in self.fetching.values_mut() {
+            remap(key);
+        }
+        self.failed = self
+            .failed
+            .drain()
+            .map(|(mut key, value)| {
+                remap(&mut key);
+                (key, value)
+            })
+            .collect();
+        self.in_view = self
+            .in_view
+            .drain()
+            .map(|mut key| {
+                remap(&mut key);
+                key
+            })
+            .collect();
+        self.changed();
+    }
+
     /// Lands what `request` fetched, or when it may be fetched again where it fetched nothing, answering whether it was
     /// still waited on.
     pub(crate) fn land(&mut self, request: R, fetched: Result<Arc<[u8]>, MediaRetry>) -> bool {

@@ -781,6 +781,10 @@ pub enum SemanticCommandId {
     DiagramViewerReset,
     /// Closes the expanded diagram viewer and restores focus.
     DiagramViewerClose,
+    /// Opens a published visual in the still preview viewer.
+    VisualOpen,
+    /// Closes the published visual preview viewer and restores focus.
+    VisualViewerClose,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -1270,6 +1274,8 @@ impl SemanticCommandId {
             Self::DiagramViewerFit => "diagram.viewer.fit",
             Self::DiagramViewerReset => "diagram.viewer.reset",
             Self::DiagramViewerClose => "diagram.viewer.close",
+            Self::VisualOpen => "visual.open",
+            Self::VisualViewerClose => "visual.viewer.close",
         }
     }
 }
