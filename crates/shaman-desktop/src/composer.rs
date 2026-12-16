@@ -810,7 +810,7 @@ pub(crate) fn key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
         && is(window, ev, "mod+c")
         && let Some(selected) = tx.text_selection()
     {
-        let selected = selected.text().to_owned();
+        let selected = window.copy_selection_text(selected);
         window.services.clipboard.copy(tx, selected);
         return true;
     }

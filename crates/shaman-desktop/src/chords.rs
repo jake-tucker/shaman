@@ -245,6 +245,7 @@ impl Window {
             && !self.restart_dialog_open()
             && !self.viewer_open()
             && !self.forge_media.lightbox_open()
+            && !self.mermaid_viewer_open()
             && !self.has_picker_open()
             && !self.update.is_open()
             && self.settings.is_open()
@@ -619,6 +620,18 @@ impl Window {
                 } else {
                     false
                 }
+            }
+            SemanticCommandId::DiagramSourceToggle
+            | SemanticCommandId::DiagramCopySource
+            | SemanticCommandId::DiagramCopyImage
+            | SemanticCommandId::DiagramSaveSvg
+            | SemanticCommandId::DiagramSavePng
+            | SemanticCommandId::DiagramViewerZoomIn
+            | SemanticCommandId::DiagramViewerZoomOut
+            | SemanticCommandId::DiagramViewerFit
+            | SemanticCommandId::DiagramViewerReset
+            | SemanticCommandId::DiagramViewerClose => {
+                self.dispatch_active_mermaid_viewer_command(id, tx)
             }
             SemanticCommandId::ApplicationExit => {
                 self.quit(tx);

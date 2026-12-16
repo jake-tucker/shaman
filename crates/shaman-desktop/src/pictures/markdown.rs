@@ -262,6 +262,7 @@ pub(crate) fn agent_message_view(
     let mut md = Markdown::new(rewritten.as_ref())
         .style(markdown_style.clone())
         .selectable(true)
+        .copy_source(window.copies_markdown_selection())
         .streaming(streaming)
         .on_link_tx(|window: &mut Window, url: &str, tx: &mut Tx| {
             window.services.links.open(tx, url);

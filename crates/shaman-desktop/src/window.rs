@@ -366,6 +366,7 @@ impl Window {
             || self.model.wsl().is_open()
             || self.viewer_open()
             || self.forge_media.lightbox_open()
+            || self.mermaid_viewer_open()
             || self.issue_dialog_open()
             || self.model.command_palette().is_open()
     }
@@ -554,6 +555,7 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     let counted = transcript::poll(window, tx);
     let pictures = window.poll_pictures(clock, tx);
     let forge_media = window.poll_forge_media(clock, tx);
+    let mermaid = window.poll_mermaid_viewer(tx);
     let diffs = window.sync_diffs();
     let update = window.poll_update(clock, tx);
     let integrations = window.poll_integrations(tx);
@@ -572,6 +574,7 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
         || counted
         || pictures
         || forge_media
+        || mermaid
         || diffs
         || update
         || integrations
@@ -596,6 +599,7 @@ fn sync_focus(window: &mut Window, tx: &mut Tx) -> bool {
         || window.model.wsl().is_open()
         || window.viewer_open()
         || window.forge_media.lightbox_open()
+        || window.mermaid_viewer_open()
         || window.update.is_open()
         || window.applying_overlay_open()
         || window.work_open()
@@ -726,6 +730,7 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
     let form = theme::form(window.pinned(), || {
         window.services.appearance.system(cx.env())
     });
+    window.mermaid.set_form(form);
     let styles = theme::styles(window.theme, form);
     let kit = &styles.kit;
     // An element with no ring of its own takes the kit's, where Rune would draw the OS's accent.
@@ -770,7 +775,7 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
                 crate::update::applying_view(window, kit, &mut layer);
                 return rune_kit::root(root.child(canvas), layer);
             }
-            let version = styles_version(window.theme, form);
+            let version = styles_version(window.theme, form, window.copies_markdown_selection());
             // What stands over the panes: the Sidebar's card and menus, any open sheet or picker dialog, and — last,
             // above everything else — the reconnect overlay when this machine's own Server is lost past its 1-second
             // grace.
@@ -796,6 +801,7 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
             crate::pickers::view(window, kit, &mut layer);
             crate::pictures::viewer::view(window, kit, cx.is_reduced_motion(), &mut layer);
             crate::forge_media::view(window, kit, cx.is_reduced_motion(), &mut layer);
+            crate::mermaid::viewer::view(window, &styles, &mut layer);
             crate::update::band::popover(window, kit, &mut layer);
             crate::update::sheet_view(window, kit, &mut layer);
             crate::update::confirm_view(window, kit, &mut layer);
@@ -913,12 +919,13 @@ fn panes(
         .build(kit)
 }
 
-/// What names the styles a view is drawn in, the theme and its form, so a drawing kept against it is drawn again in
-/// other colours.
-fn styles_version(theme: Theme, form: theme::Form) -> u64 {
+/// What names the styles a view is drawn in, the theme, its form, and whether Markdown selections
+/// copy raw Markdown source, so a drawing kept against it is drawn again when any of those change.
+fn styles_version(theme: Theme, form: theme::Form, copy_markdown: bool) -> u64 {
     let mut hasher = std::hash::DefaultHasher::new();
     theme.identity().hash(&mut hasher);
     form.is_dark().hash(&mut hasher);
+    copy_markdown.hash(&mut hasher);
     hasher.finish()
 }
 

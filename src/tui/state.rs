@@ -11072,6 +11072,19 @@ impl Application {
             // change: a thumbnail's click target reaches it, and it does
             // nothing yet.
             SemanticCommandId::AttachmentOpen => Ok(ApplicationTransition::Continue),
+            // Desktop-only Mermaid diagram and expanded viewer commands
+            // (`only: Some(ClientKind::Desktop)` in the catalog).
+            SemanticCommandId::DiagramExpand
+            | SemanticCommandId::DiagramSourceToggle
+            | SemanticCommandId::DiagramCopySource
+            | SemanticCommandId::DiagramCopyImage
+            | SemanticCommandId::DiagramSaveSvg
+            | SemanticCommandId::DiagramSavePng
+            | SemanticCommandId::DiagramViewerZoomIn
+            | SemanticCommandId::DiagramViewerZoomOut
+            | SemanticCommandId::DiagramViewerFit
+            | SemanticCommandId::DiagramViewerReset
+            | SemanticCommandId::DiagramViewerClose => Ok(ApplicationTransition::Continue),
             // Carried out above, by `/update`'s own surface.
             SemanticCommandId::UpdateOpen
             | SemanticCommandId::UpdateCheck

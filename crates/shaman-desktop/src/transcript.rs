@@ -1388,6 +1388,7 @@ fn reasoning_row(
         let md = Markdown::new(content)
             .style(drawing.reasoning_markdown.clone())
             .selectable(true)
+            .copy_source(window.copies_markdown_selection())
             .streaming(streaming)
             .on_link_tx(|window: &mut Window, url: &str, tx: &mut Tx| {
                 window.services.links.open(tx, url);
@@ -2383,7 +2384,7 @@ impl Window {
     pub(crate) fn offer_copy(&mut self, press: PointerPress, link: Option<String>, tx: &mut Tx) {
         let selected = tx
             .text_selection()
-            .map(|selection| selection.text().to_owned())
+            .map(|selection| self.copy_selection_text(selection))
             .filter(|selected| !selected.is_empty());
         let mut menu = PopupMenu::new();
         if selected.is_some() {

@@ -15,14 +15,14 @@
 #[cfg(any(debug_assertions, test))]
 use std::cell::RefCell;
 #[cfg(any(debug_assertions, test))]
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 #[cfg(any(debug_assertions, test))]
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use rune::{ColorScheme, Env, Tx};
+use rune::{ClipboardContent, ClipboardImage, ColorScheme, Env, FileDialogOptions, Tx};
 use shaman_client_model::attachments::{
     IMAGE_SNIFF_BYTES, is_supported_image_extension, is_supported_image_magic,
 };
@@ -35,6 +35,7 @@ use crate::theme::Form;
 /// The services a window and its handlers reach, each through its own interface.
 pub(crate) struct Services {
     pub(crate) files: Box<dyn RevealFile>,
+    pub(crate) save_file: Box<dyn SaveFile>,
     pub(crate) drops: Box<dyn FileDrop>,
     pub(crate) clipboard: Box<dyn Clipboard>,
     pub(crate) links: Box<dyn OpenLink>,
@@ -95,6 +96,7 @@ impl Services {
         let menu_bar: Box<dyn MenuBar> = Box::new(NoopMenuBar);
         let services = Services {
             files: Box::new(RuneFiles),
+            save_file: Box::new(RuneSaveFile),
             drops: Box::new(OsFileDrop),
             clipboard: Box::new(RuneClipboard),
             links: Box::new(RuneLinks),
@@ -139,6 +141,7 @@ impl Services {
         recorded_notifications: RecordedNotifications,
     ) -> (Services, Recorded) {
         let files = RecordingFiles::default();
+        let save_file = RecordingSaveFile::default();
         let drops = RecordingFileDrop::default();
         let clipboard = RecordingClipboard::default();
         let links = RecordingLinks::default();
@@ -148,10 +151,13 @@ impl Services {
         let menu_bar = RecordingMenuBar::default();
         let recorded = Recorded {
             revealed: files.revealed.clone(),
+            save_requests: save_file.requests.clone(),
+            posed_saves: save_file.posed.clone(),
             dropped_files: drops.dropped.clone(),
             drop_hovers: drops.hovers.clone(),
             posed_files: drops.posed.clone(),
             copied: clipboard.copied.clone(),
+            copied_images: clipboard.copied_images.clone(),
             opened: links.opened.clone(),
             forced_or_read: appearance.forced_or_read.clone(),
             quits: quit.quits.clone(),
@@ -162,6 +168,7 @@ impl Services {
         };
         let services = Services {
             files: Box::new(files),
+            save_file: Box::new(save_file),
             drops: Box::new(drops),
             clipboard: Box::new(clipboard),
             links: Box::new(links),
@@ -306,9 +313,46 @@ impl FileDrop for OsFileDrop {
     }
 }
 
-/// Writing text to the system's clipboard, as "Copy details" does.
+/// Specification for a user-initiated native Save dialog.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct SaveFileRequest {
+    pub(crate) title: String,
+    pub(crate) file_name: String,
+    pub(crate) filter_name: String,
+    pub(crate) extension: String,
+}
+
+/// Outcome of a user-initiated file save operation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum SaveOutcome {
+    Saved(PathBuf),
+    Cancelled,
+    Failed(String),
+}
+
+/// Callback invoked once a native Save dialog and file write finish.
+pub(crate) type SaveDoneCallback =
+    Box<dyn FnOnce(&mut crate::window::Window, SaveOutcome, &mut Tx)>;
+
+/// Presenting a native Save dialog and writing exported bytes to the chosen path.
+pub(crate) trait SaveFile {
+    /// Requests a Save dialog for `request` and writes `bytes` to the chosen destination.
+    ///
+    /// Returns `Some(outcome)` immediately when a recording stand-in resolves synchronously,
+    /// or `None` when the OS dialog will report back on a later frame via `on_done`.
+    fn save(
+        &mut self,
+        tx: &mut Tx,
+        request: SaveFileRequest,
+        bytes: Vec<u8>,
+        on_done: SaveDoneCallback,
+    ) -> Option<SaveOutcome>;
+}
+
+/// Writing text or images to the system's clipboard, as "Copy details" and "Copy image" do.
 pub(crate) trait Clipboard {
     fn copy(&mut self, tx: &mut Tx, text: String);
+    fn copy_image(&mut self, tx: &mut Tx, png: Vec<u8>);
 }
 
 /// Opening a link in the system's browser, as one followed in a Message does.
@@ -442,6 +486,39 @@ impl OpenLink for RuneLinks {
     }
 }
 
+/// Native Save dialogs as Rune presents them, writing exported bytes once the reader chooses a destination.
+struct RuneSaveFile;
+
+impl SaveFile for RuneSaveFile {
+    fn save(
+        &mut self,
+        tx: &mut Tx,
+        request: SaveFileRequest,
+        bytes: Vec<u8>,
+        on_done: SaveDoneCallback,
+    ) -> Option<SaveOutcome> {
+        let ext = request.extension.as_str();
+        let options = FileDialogOptions {
+            title: request.title,
+            file_name: Some(request.file_name),
+            ..Default::default()
+        }
+        .filter(request.filter_name, &[ext]);
+        tx.save_file::<crate::window::Window>(options, move |window, result, tx| {
+            let outcome = match result {
+                Ok(Some(path)) => match std::fs::write(&path, &bytes) {
+                    Ok(()) => SaveOutcome::Saved(path),
+                    Err(err) => SaveOutcome::Failed(err.to_string()),
+                },
+                Ok(None) => SaveOutcome::Cancelled,
+                Err(err) => SaveOutcome::Failed(err.to_string()),
+            };
+            on_done(window, outcome, tx);
+        });
+        None
+    }
+}
+
 /// The clipboard as Rune writes it, once the handler is done.
 struct RuneClipboard;
 
@@ -449,7 +526,33 @@ impl Clipboard for RuneClipboard {
     fn copy(&mut self, tx: &mut Tx, text: String) {
         tx.copy(text);
     }
+
+    fn copy_image(&mut self, tx: &mut Tx, png: Vec<u8>) {
+        if let Some(image) = ClipboardImage::from_png(png) {
+            tx.copy_rich(ClipboardContent::default().with_image(image));
+        }
+    }
 }
+
+/// One recorded Save request and the exported payload handed to [`RecordingSaveFile`].
+#[cfg(any(debug_assertions, test))]
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "scenes take the window's own services")
+)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RecordedSave {
+    pub(crate) request: SaveFileRequest,
+    pub(crate) bytes: Vec<u8>,
+}
+
+/// Scripted Save dialog outcome queued by a test (`Ok(Some(path))` saves, `Ok(None)` cancels, `Err` fails).
+#[cfg(any(debug_assertions, test))]
+pub(crate) type PosedSave = Result<Option<PathBuf>, String>;
+
+/// Queue of scripted Save dialog outcomes shared between [`Recorded`] and [`RecordingSaveFile`].
+#[cfg(any(debug_assertions, test))]
+pub(crate) type PosedSaves = Rc<RefCell<VecDeque<PosedSave>>>;
 
 /// What the recording stand-ins were asked for, which a test reads after acting.
 #[cfg(any(debug_assertions, test))]
@@ -459,6 +562,10 @@ impl Clipboard for RuneClipboard {
 )]
 pub(crate) struct Recorded {
     pub(crate) revealed: Rc<RefCell<Vec<PathBuf>>>,
+    /// Every save dialog request and payload submitted, in order.
+    pub(crate) save_requests: Rc<RefCell<Vec<RecordedSave>>>,
+    /// Scripted Save dialog responses (`Ok(Some(path))` answers Saved without touching disk, `Ok(None)` cancels, `Err` fails).
+    pub(crate) posed_saves: PosedSaves,
     /// Every file path dropped into the window or pasted from a file manager, in order.
     pub(crate) dropped_files: Rc<RefCell<Vec<PathBuf>>>,
     /// Every file-drag hover transition over the main view, in order.
@@ -466,6 +573,8 @@ pub(crate) struct Recorded {
     /// Virtual files posed by a test for [`RecordingFileDrop`] without touching disk.
     pub(crate) posed_files: Rc<RefCell<HashMap<PathBuf, DroppedFileRead>>>,
     pub(crate) copied: Rc<RefCell<Vec<String>>>,
+    /// Every PNG image payload written to the clipboard, in order.
+    pub(crate) copied_images: Rc<RefCell<Vec<Vec<u8>>>>,
     /// Every link asked to be opened, in order.
     pub(crate) opened: Rc<RefCell<Vec<String>>>,
     /// Every form forced on the native frame and every read of the OS's appearance, in order.
@@ -565,14 +674,48 @@ impl FileDrop for RecordingFileDrop {
 
 #[cfg(any(debug_assertions, test))]
 #[derive(Default)]
+struct RecordingSaveFile {
+    requests: Rc<RefCell<Vec<RecordedSave>>>,
+    posed: PosedSaves,
+}
+
+#[cfg(any(debug_assertions, test))]
+impl SaveFile for RecordingSaveFile {
+    fn save(
+        &mut self,
+        _: &mut Tx,
+        request: SaveFileRequest,
+        bytes: Vec<u8>,
+        _: SaveDoneCallback,
+    ) -> Option<SaveOutcome> {
+        self.requests
+            .borrow_mut()
+            .push(RecordedSave { request, bytes });
+        let answer = self.posed.borrow_mut().pop_front().unwrap_or(Ok(None));
+        let outcome = match answer {
+            Ok(Some(path)) => SaveOutcome::Saved(path),
+            Ok(None) => SaveOutcome::Cancelled,
+            Err(err) => SaveOutcome::Failed(err),
+        };
+        Some(outcome)
+    }
+}
+
+#[cfg(any(debug_assertions, test))]
+#[derive(Default)]
 struct RecordingClipboard {
     copied: Rc<RefCell<Vec<String>>>,
+    copied_images: Rc<RefCell<Vec<Vec<u8>>>>,
 }
 
 #[cfg(any(debug_assertions, test))]
 impl Clipboard for RecordingClipboard {
     fn copy(&mut self, _: &mut Tx, text: String) {
         self.copied.borrow_mut().push(text);
+    }
+
+    fn copy_image(&mut self, _: &mut Tx, png: Vec<u8>) {
+        self.copied_images.borrow_mut().push(png);
     }
 }
 

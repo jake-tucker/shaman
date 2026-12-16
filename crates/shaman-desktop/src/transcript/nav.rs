@@ -90,6 +90,18 @@ struct TranscriptStop {
     scroll_selector: String,
     /// What `Return` or `Space` does when this stop holds focus.
     action: TranscriptRowAction,
+    /// Optional horizontal toolbar buttons (e.g. a Mermaid diagram's actions) navigable with `←`/`→`.
+    toolbar: Option<(String, Vec<String>)>,
+}
+
+impl TranscriptStop {
+    fn contains_key(&self, key: &str) -> bool {
+        self.focus_key == key
+            || self
+                .toolbar
+                .as_ref()
+                .is_some_and(|(_, keys)| keys.iter().any(|k| k == key))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -114,6 +126,7 @@ enum TranscriptRowAction {
     OpenPicture(PictureSource),
     OpenSubagentPicker,
     ToggleMermaidSource(crate::mermaid::DiagramId),
+    CopyMermaidSource(String),
 }
 
 fn unit_focus_key(unit: &TranscriptUnit<'_>, unit_key: &str) -> String {
@@ -178,7 +191,7 @@ pub(crate) fn row_contains_stop(
     if !fold_run
         && (target_key == row_key
             || target_key == message_focus_key(row_key)
-            || crate::mermaid::is_toggle_key_for(row_key, target_key))
+            || crate::mermaid::is_control_key_for(row_key, target_key))
     {
         return true;
     }
@@ -190,7 +203,7 @@ pub(crate) fn row_contains_stop(
                     let inner = unwrap_turn_member(unit);
                     let ukey = inner.key().to_string();
                     unit_focus_key(inner, &ukey) == target_key
-                        || crate::mermaid::is_toggle_key_for(&ukey, target_key)
+                        || crate::mermaid::is_control_key_for(&ukey, target_key)
                 })
             } else {
                 match units {
@@ -200,7 +213,7 @@ pub(crate) fn row_contains_stop(
                                 let inner = unwrap_turn_member(unit);
                                 let ukey = inner.key().to_string();
                                 unit_focus_key(inner, &ukey) == target_key
-                                    || crate::mermaid::is_toggle_key_for(&ukey, target_key)
+                                    || crate::mermaid::is_control_key_for(&ukey, target_key)
                             })
                     }
                     _ => false,
@@ -244,6 +257,7 @@ fn transcript_stops(window: &Window) -> Vec<TranscriptStop> {
                         focus_key: unit_focus_key(inner, &unit_key),
                         scroll_selector: format!("{row_key}/{unit_key}"),
                         action: action_for_unit(window, inner, &unit_key),
+                        toolbar: None,
                     });
                     push_mermaid_stops(window, &session, &row_key, inner, &unit_key, &mut stops);
                 }
@@ -258,6 +272,7 @@ fn transcript_stops(window: &Window) -> Vec<TranscriptStop> {
                                 turn_id: marker.turn_id,
                                 marker_key: mkey,
                             },
+                            toolbar: None,
                         });
                         for unit in work {
                             let inner = unwrap_turn_member(unit);
@@ -266,6 +281,7 @@ fn transcript_stops(window: &Window) -> Vec<TranscriptStop> {
                                 focus_key: unit_focus_key(inner, &unit_key),
                                 scroll_selector: format!("{row_key}/{unit_key}"),
                                 action: action_for_unit(window, inner, &unit_key),
+                                toolbar: None,
                             });
                             push_mermaid_stops(
                                 window, &session, &row_key, inner, &unit_key, &mut stops,
@@ -277,6 +293,7 @@ fn transcript_stops(window: &Window) -> Vec<TranscriptStop> {
                             focus_key: unit_focus_key(unit, &row_key),
                             scroll_selector: row_key.clone(),
                             action: action_for_unit(window, unit, &row_key),
+                            toolbar: None,
                         });
                         push_mermaid_stops(window, &session, &row_key, unit, &row_key, &mut stops);
                     }
@@ -295,6 +312,7 @@ fn transcript_stops(window: &Window) -> Vec<TranscriptStop> {
             focus_key: WORKING_INDICATOR.to_owned(),
             scroll_selector: WORKING_INDICATOR.to_owned(),
             action,
+            toolbar: None,
         });
     }
     stops
@@ -323,16 +341,30 @@ fn push_mermaid_stops(
     }
     let styles = crate::theme::styles(window.theme, crate::theme::Form::Dark);
     let scope = crate::mermaid::transcript_scope(session, unit_key);
-    for index in crate::mermaid::toggleable_diagram_indices(content, streaming, &styles.markdown) {
-        let toggle = crate::mermaid::toggle_key(unit_key, index);
-        stops.push(TranscriptStop {
-            scroll_selector: format!("{row_key}/{toggle}"),
-            focus_key: toggle,
-            action: TranscriptRowAction::ToggleMermaidSource(crate::mermaid::DiagramId::new(
-                scope.clone(),
-                index,
-            )),
-        });
+    for stop in crate::mermaid::diagram_keyboard_stops(content, streaming, &styles.markdown) {
+        match stop {
+            crate::mermaid::DiagramKeyboardStop::Rendered { index } => {
+                let keys = crate::mermaid::toolbar_keys(unit_key, index).to_vec();
+                let toggle = keys[0].clone();
+                stops.push(TranscriptStop {
+                    scroll_selector: format!("{row_key}/{toggle}"),
+                    focus_key: toggle,
+                    action: TranscriptRowAction::ToggleMermaidSource(
+                        crate::mermaid::DiagramId::new(scope.clone(), index),
+                    ),
+                    toolbar: Some((row_key.to_owned(), keys)),
+                });
+            }
+            crate::mermaid::DiagramKeyboardStop::Fallback { index, source } => {
+                let copy = crate::mermaid::copy_source_key(unit_key, index);
+                stops.push(TranscriptStop {
+                    scroll_selector: format!("{row_key}/{copy}"),
+                    focus_key: copy,
+                    action: TranscriptRowAction::CopyMermaidSource(source),
+                    toolbar: None,
+                });
+            }
+        }
     }
 }
 
@@ -473,6 +505,33 @@ pub(crate) fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> boo
         return true;
     }
 
+    if bare(ev.mods) && matches!(ev.key, Key::Left | Key::Right) {
+        let delta: isize = if ev.key == Key::Left { -1 } else { 1 };
+        if let Some(active) = window
+            .transcript_focus
+            .active_key(&session)
+            .map(str::to_owned)
+        {
+            let stops = transcript_stops(window);
+            if let Some((row_key, keys)) = stops.iter().find_map(|stop| {
+                let (row_key, keys) = stop.toolbar.as_ref()?;
+                keys.iter().any(|k| k == &active).then_some((row_key, keys))
+            }) && let Some(pos) = keys.iter().position(|k| k == &active)
+            {
+                let next_pos = pos.saturating_add_signed(delta).min(keys.len() - 1);
+                let next_key = &keys[next_pos];
+                scroll_and_focus_key(
+                    window,
+                    &session,
+                    &format!("{row_key}/{next_key}"),
+                    next_key,
+                    tx,
+                );
+                return true;
+            }
+        }
+    }
+
     let step = list_step(window.platform, ev);
     let jump = if bare(ev.mods) {
         match ev.key {
@@ -492,7 +551,7 @@ pub(crate) fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> boo
         let cur = window
             .transcript_focus
             .active_key(&session)
-            .and_then(|key| stops.iter().position(|stop| stop.focus_key == key))
+            .and_then(|key| stops.iter().position(|stop| stop.contains_key(key)))
             .unwrap_or(stops.len() - 1);
         let next = match (step, jump) {
             (_, Some(true)) => 0,
@@ -513,11 +572,10 @@ pub(crate) fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> boo
             return true;
         }
         let stops = transcript_stops(window);
-        let Some(stop) = window
-            .transcript_focus
-            .active_key(&session)
+        let active = window.transcript_focus.active_key(&session);
+        let Some(stop) = active
             .and_then(|key| stops.iter().find(|stop| stop.focus_key == key))
-            .or_else(|| stops.last())
+            .or_else(|| active.is_none().then(|| stops.last()).flatten())
             .cloned()
         else {
             return false;
@@ -571,6 +629,9 @@ fn activate_stop(window: &mut Window, stop: TranscriptStop, tx: &mut Tx) {
         TranscriptRowAction::ToggleMermaidSource(id) => {
             window.toggle_mermaid_source(id);
         }
+        TranscriptRowAction::CopyMermaidSource(source) => {
+            window.copy_mermaid_source(&source, false, tx);
+        }
     }
 }
 
@@ -580,17 +641,33 @@ fn scroll_and_focus_stop(
     target: &TranscriptStop,
     tx: &mut Tx,
 ) {
+    scroll_and_focus_key(
+        window,
+        session,
+        &target.scroll_selector,
+        &target.focus_key,
+        tx,
+    );
+}
+
+fn scroll_and_focus_key(
+    window: &mut Window,
+    session: &SessionReference,
+    scroll_selector: &str,
+    focus_key: &str,
+    tx: &mut Tx,
+) {
     let viewport = viewport_key(session);
-    tx.scroll_into_view_in(viewport, target.scroll_selector.clone());
-    if tx.focused() == Some(target.focus_key.as_str()) {
+    tx.scroll_into_view_in(viewport, scroll_selector.to_owned());
+    if tx.focused() == Some(focus_key) {
         window
             .transcript_focus
-            .note_focused(session.clone(), target.focus_key.clone());
+            .note_focused(session.clone(), focus_key.to_owned());
     } else {
         window
             .transcript_focus
-            .begin_navigation(session.clone(), target.focus_key.clone());
-        tx.focus_when_shown(target.focus_key.clone(), true);
+            .begin_navigation(session.clone(), focus_key.to_owned());
+        tx.focus_when_shown(focus_key.to_owned(), true);
     }
 }
 
@@ -602,14 +679,27 @@ impl Window {
             return false;
         };
         let stops = transcript_stops(self);
-        let Some(target) = self
+        let active = self
             .transcript_focus
             .active_key(&session)
-            .and_then(|key| stops.iter().find(|stop| stop.focus_key == key))
+            .map(str::to_owned);
+        let Some(target) = active
+            .as_deref()
+            .and_then(|key| stops.iter().find(|stop| stop.contains_key(key)))
             .or_else(|| stops.last())
             .cloned()
         else {
             return false;
+        };
+        let (selector, focus_key) = match active.as_deref() {
+            Some(key) if key != target.focus_key => {
+                if let Some((row_key, _)) = &target.toolbar {
+                    (format!("{row_key}/{key}"), key.to_owned())
+                } else {
+                    (target.scroll_selector.clone(), target.focus_key.clone())
+                }
+            }
+            _ => (target.scroll_selector.clone(), target.focus_key.clone()),
         };
         self.leave_aside();
         self.queue.focused = false;
@@ -618,7 +708,7 @@ impl Window {
         self.model.close_subagent_picker();
         self.set_model_focus(FocusedSurface::Transcript);
         self.synced_surface = Some(self.model.key_surface());
-        scroll_and_focus_stop(self, &session, &target, tx);
+        scroll_and_focus_key(self, &session, &selector, &focus_key, tx);
         true
     }
 }

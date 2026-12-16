@@ -19,12 +19,14 @@ use super::*;
 use crate::fixtures;
 use crate::run::Desktop;
 use crate::testing::{
-    Opened, Opening, asked, element, find, hand, land, opened, press, running, settings_as,
-    text_of, within,
+    Opened, Opening, asked, element, find, hand, land, press, running, settings_as, text_of, within,
 };
 use crate::theme::{self, Form, Theme};
 use crate::transcript::message_focus_key;
 use crate::window::Window;
+
+#[path = "export_viewer_tests.rs"]
+mod export_viewer_tests;
 
 const BARE: Mods = Mods {
     shift: false,
@@ -42,11 +44,14 @@ const SHIFT: Mods = Mods {
     logo: false,
 };
 
-fn open_session(
+fn open_session_recorded(
     snapshot: &SessionSnapshot,
+    os: Form,
     edit: impl FnOnce(&mut EffectiveSettings),
-) -> (Runtime<Window>, Replies<Desktop>) {
-    let Opened { mut rt, .. } = opened();
+) -> (Runtime<Window>, Replies<Desktop>, crate::os::Recorded) {
+    let Opened {
+        mut rt, recorded, ..
+    } = Opening::new().os(os).open();
     let mut replies = running(&mut rt);
     land(&mut rt, settings_as(edit));
     let request = asked(&mut replies)
@@ -69,6 +74,14 @@ fn open_session(
         },
     );
     settle_frames(&mut rt);
+    (rt, replies, recorded)
+}
+
+fn open_session(
+    snapshot: &SessionSnapshot,
+    edit: impl FnOnce(&mut EffectiveSettings),
+) -> (Runtime<Window>, Replies<Desktop>) {
+    let (rt, replies, _) = open_session_recorded(snapshot, Form::Light, edit);
     (rt, replies)
 }
 
@@ -77,29 +90,7 @@ fn open_session_with_os(
     os: Form,
     edit: impl FnOnce(&mut EffectiveSettings),
 ) -> Runtime<Window> {
-    let Opened { mut rt, .. } = Opening::new().os(os).open();
-    let mut replies = running(&mut rt);
-    land(&mut rt, settings_as(edit));
-    let request = asked(&mut replies)
-        .into_iter()
-        .find_map(|ask| match ask {
-            Ask::Runtime(RuntimeRequest::ListSessions(request)) => Some(request),
-            _ => None,
-        })
-        .expect("window asks for sessions");
-    let now = shaman_protocol::SessionTimestamp::now();
-    let sessions = vec![fixtures::listed_at(&snapshot.session, &snapshot.title, now)];
-    hand(&mut rt, RuntimeEvent::SessionsListed { request, sessions });
-    let reference = SessionReference::new(Default::default(), snapshot.session.id);
-    press(&mut rt, &crate::sessions::key_of(&reference));
-    hand(
-        &mut rt,
-        RuntimeEvent::SessionAttached {
-            reference,
-            snapshot: Box::new(snapshot.clone()),
-        },
-    );
-    settle_frames(&mut rt);
+    let (rt, _, _) = open_session_recorded(snapshot, os, edit);
     rt
 }
 
@@ -1098,10 +1089,14 @@ fn settled_unclosed_fence_matches_rune_open_fence_rule_and_keeps_source_trimming
 
     // 1. Settled unclosed fence with no trailing newline (e.g. interrupted turn):
     // Rune only evaluates complete lines (`flowchart LR`), so it fails to draw and must route
-    // through our framed fallback with no keyboard stop.
+    // through our framed fallback with a keyboard-reachable Copy source stop.
     let interrupted_md = "```mermaid\nflowchart LR\n  A --> B";
-    assert!(
-        toggleable_diagram_indices(interrupted_md, false, &styles.markdown).is_empty(),
+    assert_eq!(
+        diagram_keyboard_stops(interrupted_md, false, &styles.markdown),
+        vec![DiagramKeyboardStop::Fallback {
+            index: 0,
+            source: "flowchart LR\n  A --> B".to_owned(),
+        }],
         "keyboard stop discovery agrees with fallback for settled unclosed fence"
     );
     let (rt, row) = open_agent(interrupted_md);
@@ -1118,8 +1113,8 @@ fn settled_unclosed_fence_matches_rune_open_fence_rule_and_keeps_source_trimming
     // Rune draws `A --> B` natively, exposes a toggle, and toggling shows full trimmed source.
     let partial_unclosed_md = "```mermaid\nflowchart LR\n  A --> B\n  B --> C";
     assert_eq!(
-        toggleable_diagram_indices(partial_unclosed_md, false, &styles.markdown),
-        vec![0]
+        diagram_keyboard_stops(partial_unclosed_md, false, &styles.markdown),
+        vec![DiagramKeyboardStop::Rendered { index: 0 }]
     );
     let (mut rt, row) = open_agent(partial_unclosed_md);
     let d_key = diagram_key(&row, 0);

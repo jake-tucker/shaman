@@ -1,25 +1,40 @@
-//! Native streaming Mermaid diagrams inside desktop Markdown surfaces (issue #1212).
+//! Native streaming Mermaid diagrams inside desktop Markdown surfaces (issues #1212, #1215).
 //!
 //! Renders supported ```` ```mermaid ```` fences through Rune's native streaming
 //! renderer (`rune_kit::mermaid`) with its default complexity limits, wraps each
 //! rendered diagram with an accessible name derived from type and title plus a
-//! per-diagram source toggle, and turns failed, unsupported, or oversized fences
-//! into syntax-highlighted Mermaid source with a short failure reason.
+//! toolbar, context menu, and keyboard equivalents for Expand, Show source, Copy
+//! source, Copy image, Save as SVG, and Save as PNG, and turns failed, unsupported,
+//! or oversized fences into syntax-highlighted Mermaid source with a short failure
+//! reason.
 
+pub(crate) mod export;
+pub(crate) mod viewer;
+
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
-use rune::{El, Tx, col, rich, row, text};
+use rune::{
+    El, Key, KeyEvent, LiveRegion, PointerPress, PopupItem, PopupMenu, Tx, col, rich, row, text,
+};
 use rune_kit::mermaid::MermaidError;
 use rune_kit::syntax::{Highlight, Highlighter, Paint, Syntax, SyntaxTheme};
+use rune_kit::zoom_pan::ZoomPan;
 use rune_kit::{
     Button, ButtonVariant, ControlSize, InputEdit, InputTransform, Kit, Markdown, MarkdownStyle,
 };
-use shaman_protocol::SessionReference;
+use shaman_client_model::chord::{Chord, Key as ModelKey, Modifiers};
+use shaman_client_model::commands::SemanticCommandId;
+use shaman_protocol::{SessionReference, TextSelectionPlainText};
 
+use crate::chords::matches;
+use crate::composer::bare;
+use crate::os::{SaveFileRequest, SaveOutcome};
 use crate::pictures::markdown::MARKDOWN_OPTIONS;
+use crate::theme::{self, Form};
 use crate::window::Window;
 
 /// Internal fenced-code info tag used by [`fallback_transform`] to route a failed,
@@ -47,13 +62,64 @@ pub(crate) fn toggle_key(key_prefix: &str, index: usize) -> String {
     format!("{key_prefix}-mermaid-{index}-toggle")
 }
 
-/// Whether `target_key` is a Mermaid source toggle button belonging to `key_prefix`.
-pub(crate) fn is_toggle_key_for(key_prefix: &str, target_key: &str) -> bool {
-    target_key
+/// Element key for the per-diagram Expand button.
+pub(crate) fn expand_key(key_prefix: &str, index: usize) -> String {
+    format!("{key_prefix}-mermaid-{index}-expand")
+}
+
+/// Element key for the per-diagram Copy source button.
+pub(crate) fn copy_source_key(key_prefix: &str, index: usize) -> String {
+    format!("{key_prefix}-mermaid-{index}-copy-source")
+}
+
+/// Element key for the per-diagram Copy image button.
+pub(crate) fn copy_image_key(key_prefix: &str, index: usize) -> String {
+    format!("{key_prefix}-mermaid-{index}-copy-image")
+}
+
+/// Element key for the per-diagram Save as SVG button.
+pub(crate) fn save_svg_key(key_prefix: &str, index: usize) -> String {
+    format!("{key_prefix}-mermaid-{index}-save-svg")
+}
+
+/// Element key for the per-diagram Save as PNG button.
+pub(crate) fn save_png_key(key_prefix: &str, index: usize) -> String {
+    format!("{key_prefix}-mermaid-{index}-save-png")
+}
+
+/// Ordered toolbar button keys for one drawable Mermaid diagram, matching left-to-right toolbar
+/// presentation order (with the source toggle first as the primary vertical Transcript stop).
+pub(crate) fn toolbar_keys(key_prefix: &str, index: usize) -> [String; 6] {
+    [
+        toggle_key(key_prefix, index),
+        expand_key(key_prefix, index),
+        copy_source_key(key_prefix, index),
+        copy_image_key(key_prefix, index),
+        save_svg_key(key_prefix, index),
+        save_png_key(key_prefix, index),
+    ]
+}
+
+/// Whether `target_key` is any Mermaid toolbar control button belonging to `key_prefix`.
+pub(crate) fn is_control_key_for(key_prefix: &str, target_key: &str) -> bool {
+    let Some(rest) = target_key
         .strip_prefix(key_prefix)
         .and_then(|rest| rest.strip_prefix("-mermaid-"))
-        .and_then(|rest| rest.strip_suffix("-toggle"))
-        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+    else {
+        return false;
+    };
+    const SUFFIXES: &[&str] = &[
+        "-toggle",
+        "-expand",
+        "-copy-source",
+        "-copy-image",
+        "-save-svg",
+        "-save-png",
+    ];
+    SUFFIXES.iter().any(|suffix| {
+        rest.strip_suffix(suffix)
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+    })
 }
 
 /// Element key for the highlighted Mermaid source block (toggled or fallback).
@@ -82,16 +148,78 @@ impl DiagramId {
     }
 }
 
-/// Window-scoped per-diagram source toggle state. Diagrams render by default;
-/// only diagrams present in `show_source` display their highlighted source instead.
-#[derive(Clone, Debug, Default)]
+/// Target diagram passed into semantic Mermaid commands from toolbar buttons, context menus,
+/// keyboard shortcuts, and the expanded viewer.
+#[derive(Clone, Debug)]
+pub(crate) struct MermaidTarget {
+    pub(crate) id: DiagramId,
+    pub(crate) source: String,
+    pub(crate) meta: DiagramMeta,
+    pub(crate) trigger_key: Option<String>,
+    pub(crate) renderable: bool,
+}
+
+/// Window-scoped Mermaid state: per-diagram source toggles, the expanded vector viewer, its
+/// zoom/pan controller, and the last drawn light/dark form for theme-accurate exports.
+#[derive(Debug)]
 pub(crate) struct MermaidState {
     show_source: HashSet<DiagramId>,
+    pub(crate) viewer: Option<viewer::MermaidViewer>,
+    pub(crate) viewer_zoom: ZoomPan,
+    last_form: Cell<Form>,
+}
+
+impl Default for MermaidState {
+    fn default() -> Self {
+        Self {
+            show_source: HashSet::new(),
+            viewer: None,
+            viewer_zoom: ZoomPan::new(),
+            last_form: Cell::new(Form::Dark),
+        }
+    }
 }
 
 impl MermaidState {
     pub(crate) fn is_empty(&self) -> bool {
         self.show_source.is_empty()
+    }
+
+    pub(crate) fn set_form(&self, form: Form) {
+        self.last_form.set(form);
+    }
+
+    pub(crate) fn form(&self) -> Form {
+        self.last_form.get()
+    }
+
+    pub(crate) fn set_viewer_canvas_size(&mut self, size: [f32; 2]) {
+        if let Some(viewer) = self.viewer.as_mut()
+            && size[0] > 0.0
+            && size[1] > 0.0
+        {
+            viewer.canvas_size = size;
+        }
+    }
+
+    pub(crate) fn close_viewer_quietly(&mut self) {
+        self.viewer = None;
+        self.viewer_zoom = ZoomPan::new();
+    }
+
+    pub(crate) fn rename_origins(&mut self, renames: &shaman_client_model::remotes::RemoteRenames) {
+        if renames.is_empty() {
+            return;
+        }
+        if let Some(viewer) = self.viewer.as_mut()
+            && let Some(session) = viewer.session.as_mut()
+        {
+            renames.apply_reference(session);
+        }
+    }
+
+    pub(crate) fn is_showing_source(&self, id: &DiagramId) -> bool {
+        self.show_source.contains(id)
     }
 
     pub(crate) fn toggle(&mut self, id: DiagramId) -> bool {
@@ -885,28 +1013,41 @@ fn fallback_transform(streaming: bool, style: MarkdownStyle) -> InputTransform {
     .key(streaming)
 }
 
-/// Returns the fence indices of Mermaid blocks in `markdown` that currently draw a
-/// toggleable diagram (used by Transcript keyboard navigation).
-pub(crate) fn toggleable_diagram_indices(
+/// One keyboard-navigable Mermaid diagram stop inside a Markdown body.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum DiagramKeyboardStop {
+    /// Drawable Mermaid diagram with a 6-button toolbar.
+    Rendered { index: usize },
+    /// Failed/fallback Mermaid diagram with a keyboard-reachable `Copy source` button.
+    Fallback { index: usize, source: String },
+}
+
+/// Returns the Mermaid diagram keyboard stops in `markdown` in document order (both rendered
+/// toggleable diagrams and failed/fallback diagrams whose `Copy source` button is reachable by
+/// keyboard).
+pub(crate) fn diagram_keyboard_stops(
     markdown: &str,
     streaming: bool,
     style: &MarkdownStyle,
-) -> Vec<usize> {
+) -> Vec<DiagramKeyboardStop> {
     mermaid_fences(markdown)
         .into_iter()
-        .filter(|fence| {
-            matches!(
-                classify_fence(
-                    &fence.source,
-                    fence.open,
-                    fence.line_ended,
-                    streaming,
-                    style,
-                ),
-                FenceOutcome::Drawn
-            )
+        .filter_map(|fence| {
+            match classify_fence(
+                &fence.source,
+                fence.open,
+                fence.line_ended,
+                streaming,
+                style,
+            ) {
+                FenceOutcome::Drawn => Some(DiagramKeyboardStop::Rendered { index: fence.index }),
+                FenceOutcome::Failed(_) => Some(DiagramKeyboardStop::Fallback {
+                    index: fence.index,
+                    source: fence.source,
+                }),
+                FenceOutcome::Held => None,
+            }
         })
-        .map(|fence| fence.index)
         .collect()
 }
 
@@ -983,12 +1124,17 @@ pub(crate) fn apply(
     let diagram_syntax = syntax;
     let diagram_fences = raw_fences.clone();
     let diagram_shown = shown_indices.clone();
+    let diagram_session = transcript_session.clone();
+    let diagram_selected = transcript_selected.clone();
 
     let code_key_prefix = key_prefix;
+    let code_scope = scope;
     let code_kit = kit;
     let code_syntax = syntax;
     let code_style = style_for_fallback.clone();
     let code_fences = raw_fences;
+    let code_session = transcript_session;
+    let code_selected = transcript_selected;
     let streaming = ctx.streaming;
 
     let frame_cache_key = (
@@ -1016,7 +1162,20 @@ pub(crate) fn apply(
 
             let d_key = diagram_key(&diagram_key_prefix, frame.index);
             let t_key = toggle_key(&diagram_key_prefix, frame.index);
+            let e_key = expand_key(&diagram_key_prefix, frame.index);
+            let cs_key = copy_source_key(&diagram_key_prefix, frame.index);
+            let ci_key = copy_image_key(&diagram_key_prefix, frame.index);
+            let svg_key = save_svg_key(&diagram_key_prefix, frame.index);
+            let png_key = save_png_key(&diagram_key_prefix, frame.index);
             let s_key = source_key(&diagram_key_prefix, frame.index);
+
+            let base_target = MermaidTarget {
+                id: DiagramId::new(diagram_scope.as_ref(), frame.index),
+                source: full_source.to_owned(),
+                meta: meta.clone(),
+                trigger_key: Some(e_key.clone()),
+                renderable: true,
+            };
 
             // Dynamic action label without `aria-pressed` so assistive technology never
             // announces contradictory state like "Show diagram, pressed".
@@ -1025,35 +1184,67 @@ pub(crate) fn apply(
             } else {
                 "Show source"
             };
-            let accessible_toggle = format!("{visible_toggle}, {accessible}");
-            let toggle_id = DiagramId::new(diagram_scope.as_ref(), frame.index);
 
-            let mut toggle_btn = Button::new(accessible_toggle)
-                .variant(ButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .label_with(move |font, ink| text(visible_toggle).font(font).color(ink))
-                .on_press(move |window: &mut Window| {
-                    window.toggle_mermaid_source(toggle_id.clone());
-                })
-                .build(&diagram_kit)
-                .key(t_key.clone())
-                .press_on_return()
-                .preserve_focus_on_press(true);
-
-            if let Some(session) = transcript_session.clone() {
-                let is_selected = transcript_selected.as_deref() == Some(t_key.as_str());
-                let focus_key = t_key.clone();
-                toggle_btn = toggle_btn
-                    .keyboard_focus_only()
-                    .focus_selected(is_selected)
-                    .on_focus_change(move |window: &mut Window, focused: bool, _: &mut Tx| {
-                        if focused {
-                            window
-                                .transcript_focus
-                                .note_focused(session.clone(), focus_key.clone());
-                        }
-                    });
-            }
+            let toggle_btn = toolbar_button(
+                t_key,
+                visible_toggle,
+                format!("{visible_toggle}, {accessible}"),
+                SemanticCommandId::DiagramSourceToggle,
+                &base_target,
+                diagram_session.as_ref(),
+                diagram_selected.as_deref(),
+                &diagram_kit,
+            );
+            let expand_btn = toolbar_button(
+                e_key,
+                "Expand",
+                format!("Expand, {accessible}"),
+                SemanticCommandId::DiagramExpand,
+                &base_target,
+                diagram_session.as_ref(),
+                diagram_selected.as_deref(),
+                &diagram_kit,
+            );
+            let copy_source_btn = toolbar_button(
+                cs_key,
+                "Copy source",
+                format!("Copy source, {accessible}"),
+                SemanticCommandId::DiagramCopySource,
+                &base_target,
+                diagram_session.as_ref(),
+                diagram_selected.as_deref(),
+                &diagram_kit,
+            );
+            let copy_image_btn = toolbar_button(
+                ci_key,
+                "Copy image",
+                format!("Copy image, {accessible}"),
+                SemanticCommandId::DiagramCopyImage,
+                &base_target,
+                diagram_session.as_ref(),
+                diagram_selected.as_deref(),
+                &diagram_kit,
+            );
+            let save_svg_btn = toolbar_button(
+                svg_key,
+                "Save as SVG",
+                format!("Save as SVG, {accessible}"),
+                SemanticCommandId::DiagramSaveSvg,
+                &base_target,
+                diagram_session.as_ref(),
+                diagram_selected.as_deref(),
+                &diagram_kit,
+            );
+            let save_png_btn = toolbar_button(
+                png_key,
+                "Save as PNG",
+                format!("Save as PNG, {accessible}"),
+                SemanticCommandId::DiagramSavePng,
+                &base_target,
+                diagram_session.as_ref(),
+                diagram_selected.as_deref(),
+                &diagram_kit,
+            );
 
             let caption = if showing_source {
                 format!("{} · source", meta.kind)
@@ -1061,12 +1252,24 @@ pub(crate) fn apply(
                 meta.kind.to_owned()
             };
 
+            let actions = row()
+                .gap(2.0)
+                .center_y()
+                .wrap()
+                .child(toggle_btn)
+                .child(expand_btn)
+                .child(copy_source_btn)
+                .child(copy_image_btn)
+                .child(save_svg_btn)
+                .child(save_png_btn);
+
             let header = row()
                 .w_full()
                 .min_w(0.0)
                 .gap(8.0)
                 .center_y()
                 .justify_between()
+                .wrap()
                 .child(
                     text(caption)
                         .font(diagram_kit.ty.small)
@@ -1075,7 +1278,7 @@ pub(crate) fn apply(
                         .min_w(0.0)
                         .a11y_hidden(),
                 )
-                .child(toggle_btn);
+                .child(actions);
 
             let body = if showing_source {
                 highlighted_source_card(
@@ -1092,11 +1295,15 @@ pub(crate) fn apply(
                     .description(full_source.trim().to_owned())
             };
 
+            let menu_target = base_target;
             col()
                 .key(d_key)
                 .w_full()
                 .min_w(0.0)
                 .gap(4.0)
+                .on_secondary_press(move |window: &mut Window, press, tx| {
+                    window.open_mermaid_context_menu(press, menu_target.clone(), false, tx);
+                })
                 .child(header)
                 .child(body)
         })
@@ -1120,16 +1327,42 @@ pub(crate) fn apply(
                 };
             let d_key = diagram_key(&code_key_prefix, frame.index);
             let r_key = reason_key(&code_key_prefix, frame.index);
+            let cs_key = copy_source_key(&code_key_prefix, frame.index);
             let s_key = source_key(&code_key_prefix, frame.index);
 
-            let header = row().w_full().min_w(0.0).gap(8.0).center_y().child(
-                text(reason.clone())
-                    .key(r_key)
-                    .font(code_kit.ty.small)
-                    .color(code_kit.c.text_muted)
-                    .wrap()
-                    .min_w(0.0),
+            let fallback_target = MermaidTarget {
+                id: DiagramId::new(code_scope.as_ref(), frame.index),
+                source: source.to_owned(),
+                meta,
+                trigger_key: Some(cs_key.clone()),
+                renderable: false,
+            };
+            let copy_btn = toolbar_button(
+                cs_key,
+                "Copy source",
+                format!("Copy source, {accessible}"),
+                SemanticCommandId::DiagramCopySource,
+                &fallback_target,
+                code_session.as_ref(),
+                code_selected.as_deref(),
+                &code_kit,
             );
+
+            let header = row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .justify_between()
+                .child(
+                    text(reason.clone())
+                        .key(r_key)
+                        .font(code_kit.ty.small)
+                        .color(code_kit.c.text_muted)
+                        .wrap()
+                        .min_w(0.0),
+                )
+                .child(copy_btn);
 
             let source_card = highlighted_source_card(
                 source,
@@ -1150,15 +1383,116 @@ pub(crate) fn apply(
                     .w_full()
                     .min_w(0.0)
                     .gap(4.0)
+                    .on_secondary_press(move |window: &mut Window, press, tx| {
+                        window.open_mermaid_context_menu(press, fallback_target.clone(), false, tx);
+                    })
                     .child(header)
                     .child(source_card),
             )
         })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn toolbar_button(
+    key: String,
+    visible: &'static str,
+    accessible: String,
+    command: SemanticCommandId,
+    target: &MermaidTarget,
+    transcript_session: Option<&SessionReference>,
+    transcript_selected: Option<&str>,
+    kit: &Kit,
+) -> El {
+    let mut press_target = target.clone();
+    press_target.trigger_key = Some(key.clone());
+    let key_target = press_target.clone();
+
+    let mut btn = Button::new(accessible)
+        .variant(ButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .label_with(move |font, ink| text(visible).font(font).color(ink))
+        .on_press(move |window: &mut Window, tx: &mut Tx| {
+            window.dispatch_mermaid_command(command, &press_target, tx);
+        })
+        .build(kit)
+        .key(key.clone())
+        .press_on_return()
+        .preserve_focus_on_press(true)
+        .on_key(move |window: &mut Window, ev: &KeyEvent, tx: &mut Tx| {
+            handle_inline_diagram_key(window, ev, &key_target, tx)
+        });
+
+    if let Some(session) = transcript_session.cloned() {
+        let is_selected = transcript_selected == Some(key.as_str());
+        let focus_key = key;
+        btn = btn
+            .keyboard_focus_only()
+            .focus_selected(is_selected)
+            .on_focus_change(move |window: &mut Window, focused: bool, _: &mut Tx| {
+                if focused {
+                    window
+                        .transcript_focus
+                        .note_focused(session.clone(), focus_key.clone());
+                }
+            });
+    }
+    btn
+}
+
+/// Keyboard equivalents active when focus rests on any inline Mermaid diagram toolbar button:
+/// `e` Expand, `s` Show source/diagram, `c` Copy source, `i` Copy image, `v`/`mod+s` Save as SVG,
+/// `p`/`mod+shift+s` Save as PNG.
+fn handle_inline_diagram_key(
+    window: &mut Window,
+    ev: &KeyEvent,
+    target: &MermaidTarget,
+    tx: &mut Tx,
+) -> bool {
+    if window.overlay_open() {
+        return false;
+    }
+    let command = if matches(
+        window.platform,
+        ev,
+        Chord::new(ModelKey::Char('s'), Modifiers::PRIMARY | Modifiers::SHIFT),
+    ) {
+        Some(SemanticCommandId::DiagramSavePng)
+    } else if matches(window.platform, ev, Chord::primary('s')) {
+        Some(SemanticCommandId::DiagramSaveSvg)
+    } else if bare(ev.mods) {
+        match &ev.key {
+            Key::Text(ch) => match ch.as_str() {
+                "e" | "E" => Some(SemanticCommandId::DiagramExpand),
+                "s" | "S" => Some(SemanticCommandId::DiagramSourceToggle),
+                "c" | "C" if tx.text_selection().is_none() => {
+                    Some(SemanticCommandId::DiagramCopySource)
+                }
+                "i" | "I" => Some(SemanticCommandId::DiagramCopyImage),
+                "v" | "V" => Some(SemanticCommandId::DiagramSaveSvg),
+                "p" | "P" => Some(SemanticCommandId::DiagramSavePng),
+                _ => None,
+            },
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let Some(command) = command else {
+        return false;
+    };
+    if !target.renderable && command != SemanticCommandId::DiagramCopySource {
+        return false;
+    }
+    if !tx.key_repeat() {
+        window.dispatch_mermaid_command(command, target, tx);
+    }
+    true
+}
+
 /// Syntax-highlighted, selectable Mermaid source block carrying its accessible figure
 /// name (and optional failure reason description).
-fn highlighted_source_card(
+pub(crate) fn highlighted_source_card(
     source: &str,
     key: &str,
     accessible_name: &str,
@@ -1194,10 +1528,658 @@ fn highlighted_source_card(
     card
 }
 
+/// Matches `rune_kit::markdown`'s list-interrupt rule (`N. ` / `N.\t` starting a line inside a
+/// paragraph with non-empty trailing text).
+fn is_list_interrupt_marker(src: &str, range: &std::ops::Range<usize>, text: &str) -> bool {
+    let line_start = src[..range.start].rfind('\n').map_or(0, |i| i + 1);
+    if !src[line_start..range.start]
+        .chars()
+        .all(|c| matches!(c, ' ' | '\t' | '>'))
+    {
+        return false;
+    }
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    if !(1..=9).contains(&digits)
+        || (!text[digits..].starts_with(". ") && !text[digits..].starts_with(".\t"))
+    {
+        return false;
+    }
+    let len = digits + 2;
+    let line_end = src[range.start..]
+        .find('\n')
+        .map_or(src.len(), |i| range.start + i);
+    !src[range.start + len..line_end].trim().is_empty()
+}
+
+/// Top-level Markdown block byte ranges aligned with `rune_kit::Markdown`'s `b0`, `b1`, ...
+/// block numbering (mirroring Rune's paragraph image lifting, `N. ` list interruption, and
+/// default `HtmlBlock` omission), used when resolving Markdown-mode text selection copy from
+/// handlers that bypass Rune's `El::selection_copy` (composer-focused `⌘C`/`Ctrl+C` and
+/// context-menu `"Copy"`).
+///
+/// Returns `None` if the block count disagrees with `expected_blocks` (from
+/// `rune_kit::markdown::parse`) so callers fall back safely rather than slicing a misaligned block.
+// Workaround over Rune: `Tx::text_selection` does not expose `El::selection_copy`'s resolved
+// Markdown slice to key/menu handlers outside Rune's own copy path. Removed once `Tx` exposes a
+// method that runs `El::selection_copy` for the active selection.
+fn top_level_block_ranges(
+    markdown: &str,
+    expected_blocks: usize,
+) -> Option<Vec<std::ops::Range<usize>>> {
+    let mut ranges = Vec::new();
+    let mut block_depth = 0usize;
+    let mut in_top_para = false;
+    let mut para_inline_depth = 0usize;
+    let mut in_lifted_image = false;
+    let mut para_seg_start: Option<usize> = None;
+    let mut interrupted_to_list: Option<usize> = None;
+
+    let mut events = Parser::new_ext(markdown, MARKDOWN_OPTIONS)
+        .into_offset_iter()
+        .peekable();
+
+    while let Some((event, range)) = events.next() {
+        match event {
+            Event::Start(Tag::Paragraph) if block_depth == 0 => {
+                block_depth = 1;
+                in_top_para = true;
+                para_inline_depth = 0;
+                in_lifted_image = false;
+                para_seg_start = None;
+                interrupted_to_list = None;
+            }
+            Event::End(TagEnd::Paragraph) if in_top_para && block_depth == 1 => {
+                if let Some(list_start) = interrupted_to_list.take() {
+                    ranges.push(list_start..range.end);
+                } else if let Some(seg_start) = para_seg_start.take() {
+                    ranges.push(seg_start..range.end);
+                }
+                in_top_para = false;
+                block_depth = 0;
+            }
+            Event::Start(
+                Tag::Heading { .. }
+                | Tag::CodeBlock(_)
+                | Tag::BlockQuote(_)
+                | Tag::List(_)
+                | Tag::Table(_),
+            ) => {
+                if block_depth == 0 {
+                    let line_start = markdown[..range.start].rfind('\n').map_or(0, |i| i + 1);
+                    ranges.push(line_start..range.end);
+                }
+                block_depth += 1;
+            }
+            Event::Start(Tag::HtmlBlock) => {
+                // Default Rune dialect omits raw HTML blocks from `Vec<Block>`.
+                block_depth += 1;
+            }
+            Event::End(
+                TagEnd::Heading(_)
+                | TagEnd::CodeBlock
+                | TagEnd::BlockQuote(_)
+                | TagEnd::List(_)
+                | TagEnd::Table
+                | TagEnd::HtmlBlock,
+            ) => {
+                block_depth = block_depth.saturating_sub(1);
+            }
+            Event::Start(Tag::Paragraph) => {
+                block_depth += 1;
+            }
+            Event::End(TagEnd::Paragraph) => {
+                block_depth = block_depth.saturating_sub(1);
+            }
+            Event::Rule if block_depth == 0 => {
+                let line_start = markdown[..range.start].rfind('\n').map_or(0, |i| i + 1);
+                ranges.push(line_start..range.end);
+            }
+            Event::Start(Tag::Image { dest_url, .. }) if in_top_para => {
+                if !in_lifted_image
+                    && para_inline_depth == 0
+                    && interrupted_to_list.is_none()
+                    && !dest_url.is_empty()
+                {
+                    if let Some(seg_start) = para_seg_start.take() {
+                        ranges.push(seg_start..range.start);
+                    }
+                    ranges.push(range);
+                    in_lifted_image = true;
+                } else {
+                    para_inline_depth += 1;
+                }
+            }
+            Event::End(TagEnd::Image) if in_top_para => {
+                if in_lifted_image {
+                    in_lifted_image = false;
+                } else {
+                    para_inline_depth = para_inline_depth.saturating_sub(1);
+                }
+            }
+            Event::Start(Tag::Emphasis | Tag::Strong | Tag::Strikethrough | Tag::Link { .. })
+                if in_top_para =>
+            {
+                if !in_lifted_image && interrupted_to_list.is_none() {
+                    para_seg_start.get_or_insert(range.start);
+                }
+                para_inline_depth += 1;
+            }
+            Event::End(
+                TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Link,
+            ) if in_top_para => {
+                para_inline_depth = para_inline_depth.saturating_sub(1);
+            }
+            Event::SoftBreak | Event::HardBreak
+                if in_top_para
+                    && !in_lifted_image
+                    && para_inline_depth == 0
+                    && interrupted_to_list.is_none() =>
+            {
+                if let Some((Event::Text(next_text), next_range)) = events.peek()
+                    && is_list_interrupt_marker(markdown, next_range, next_text)
+                {
+                    let list_start = markdown[..next_range.start]
+                        .rfind('\n')
+                        .map_or(0, |i| i + 1);
+                    if let Some(seg_start) = para_seg_start.take() {
+                        ranges.push(seg_start..range.start);
+                    }
+                    interrupted_to_list = Some(list_start);
+                }
+            }
+            Event::Text(ref t)
+                if in_top_para && !in_lifted_image && interrupted_to_list.is_none() =>
+            {
+                if !t.is_empty() {
+                    para_seg_start.get_or_insert(range.start);
+                }
+            }
+            Event::Code(_) | Event::InlineHtml(_)
+                if in_top_para && !in_lifted_image && interrupted_to_list.is_none() =>
+            {
+                para_seg_start.get_or_insert(range.start);
+            }
+            _ => {}
+        }
+    }
+
+    (ranges.len() == expected_blocks).then_some(ranges)
+}
+
+/// Parses the top-level block index (`b0`, `b1`, ...) after `"{unit_key}-text/"` in a Rune
+/// element path (handling optional `g{n}/c{n}/` chunk prefixes).
+fn block_index_in_markdown_path(path: &str, text_root_key: &str) -> Option<usize> {
+    let mut segments = path.split('/');
+    let _ = segments.find(|seg| *seg == text_root_key)?;
+    for seg in segments {
+        if let Some(digits) = seg.strip_prefix('b')
+            && !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(index) = digits.parse::<usize>()
+        {
+            return Some(index);
+        }
+        if seg
+            .strip_prefix('g')
+            .or_else(|| seg.strip_prefix('c'))
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        {
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
 impl Window {
+    /// Whether `textSelection.plainText` is configured to copy Markdown source rather than visible
+    /// rendered text.
+    pub(crate) fn copies_markdown_selection(&self) -> bool {
+        self.model.settings().text_selection.plain_text == TextSelectionPlainText::Markdown
+    }
+
+    /// Resolves the clipboard text for a Transcript text selection, honoring
+    /// `textSelection.plainText`: returns visible text under `Visible`, and slices raw Markdown
+    /// (retaining ```` ```mermaid ```` fences) for whole-block or multi-block selections inside a
+    /// Markdown unit under `Markdown`.
+    pub(crate) fn copy_selection_text(&self, selection: &rune::TextSelection) -> String {
+        if !self.copies_markdown_selection() {
+            return selection.text().to_owned();
+        }
+        self.markdown_selection_slice(selection)
+            .unwrap_or_else(|| selection.text().to_owned())
+    }
+
+    fn markdown_selection_slice(&self, selection: &rune::TextSelection) -> Option<String> {
+        let snapshot = self.model.open().snapshot()?;
+        let mut unit_text_root: Option<&str> = None;
+        let mut touched: Option<(usize, usize)> = None;
+
+        for item in selection.texts().iter().filter(|t| t.is_selected()) {
+            let root = item.path().split('/').find(|seg| seg.ends_with("-text"))?;
+            match unit_text_root {
+                None => unit_text_root = Some(root),
+                Some(prev) if prev != root => return None,
+                Some(_) => {}
+            }
+            let block = block_index_in_markdown_path(item.path(), root)?;
+            touched = Some(match touched {
+                None => (block, block),
+                Some((first, last)) => (first.min(block), last.max(block)),
+            });
+        }
+
+        let root = unit_text_root?;
+        let (first, last) = touched?;
+        let unit_key = root.strip_suffix("-text")?;
+
+        // Single-block partial selection copies visible drawn text, matching `Markdown::copy_source`.
+        if first == last
+            && !selection
+                .texts()
+                .iter()
+                .filter(|t| block_index_in_markdown_path(t.path(), root) == Some(first))
+                .all(|t| t.is_whole() || t.is_empty())
+        {
+            return None;
+        }
+
+        let rendered_markdown = self.rendered_markdown_for_unit_key(snapshot, unit_key)?;
+        let expected_blocks = rune_kit::markdown::parse_cached(rendered_markdown.as_ref()).len();
+        if first == 0 && last + 1 >= expected_blocks && expected_blocks > 0 {
+            return Some(rendered_markdown.trim_end().to_owned());
+        }
+        let blocks = top_level_block_ranges(rendered_markdown.as_ref(), expected_blocks)?;
+        let start = blocks.get(first)?.start;
+        let end = blocks.get(last)?.end;
+        rendered_markdown
+            .get(start..end)
+            .map(|slice| slice.trim_end().to_owned())
+    }
+
+    /// Returns the exact Markdown string handed to `rune_kit::Markdown::new` for `unit_key`
+    /// (applying `rewrite_unmatched_images` for Agent Messages just like `agent_message_view`),
+    /// so `b{n}` block indices align 1-for-1 with the rendered tree.
+    fn rendered_markdown_for_unit_key<'a>(
+        &self,
+        snapshot: &'a shaman_protocol::SessionSnapshot,
+        unit_key: &str,
+    ) -> Option<std::borrow::Cow<'a, str>> {
+        for message in &snapshot.messages {
+            if message.role != shaman_protocol::MessageRole::User
+                && shaman_client_model::transcript::UnitKey::Message(message.id).to_string()
+                    == unit_key
+            {
+                return Some(crate::pictures::markdown::rewrite_unmatched_images(
+                    &message.content,
+                    &message.pictures,
+                ));
+            }
+        }
+        for activity in &snapshot.activities {
+            if let shaman_protocol::Activity::Reasoning { id, content, .. } = activity
+                && shaman_client_model::transcript::UnitKey::Activity(*id).to_string() == unit_key
+            {
+                return Some(std::borrow::Cow::Borrowed(content.as_str()));
+            }
+        }
+        None
+    }
+
     /// Toggles one Mermaid diagram between rendered diagram and highlighted source.
     pub(crate) fn toggle_mermaid_source(&mut self, id: DiagramId) {
         self.mermaid.toggle(id);
+    }
+
+    /// Dispatches a semantic Mermaid command for an inline diagram (`diagram_frame` / `code_frame`).
+    pub(crate) fn dispatch_mermaid_command(
+        &mut self,
+        command: SemanticCommandId,
+        target: &MermaidTarget,
+        tx: &mut Tx,
+    ) {
+        match command {
+            SemanticCommandId::DiagramExpand => {
+                self.open_mermaid_viewer(target.clone(), tx);
+            }
+            SemanticCommandId::DiagramSourceToggle => {
+                if target.renderable {
+                    self.toggle_mermaid_source(target.id.clone());
+                }
+            }
+            SemanticCommandId::DiagramCopySource => {
+                self.copy_mermaid_source(&target.source, false, tx);
+            }
+            SemanticCommandId::DiagramCopyImage => {
+                if target.renderable {
+                    self.copy_mermaid_image(&target.source, false, tx);
+                }
+            }
+            SemanticCommandId::DiagramSaveSvg => {
+                if target.renderable {
+                    self.save_mermaid_svg(&target.source, &target.meta, false, tx);
+                }
+            }
+            SemanticCommandId::DiagramSavePng => {
+                if target.renderable {
+                    self.save_mermaid_png(&target.source, &target.meta, false, tx);
+                }
+            }
+            SemanticCommandId::DiagramViewerZoomIn => self.mermaid_viewer_zoom_in(tx),
+            SemanticCommandId::DiagramViewerZoomOut => self.mermaid_viewer_zoom_out(tx),
+            SemanticCommandId::DiagramViewerFit => self.mermaid_viewer_fit(tx),
+            SemanticCommandId::DiagramViewerReset => self.mermaid_viewer_reset(tx),
+            SemanticCommandId::DiagramViewerClose => self.close_mermaid_viewer(tx),
+            _ => {}
+        }
+    }
+
+    /// Dispatches a semantic Mermaid viewer command against the currently open expanded viewer
+    /// (called from `Window::run_command` and viewer controls/shortcuts).
+    pub(crate) fn dispatch_active_mermaid_viewer_command(
+        &mut self,
+        command: SemanticCommandId,
+        tx: &mut Tx,
+    ) -> bool {
+        let Some(target) = self
+            .mermaid
+            .viewer
+            .as_ref()
+            .map(viewer::MermaidViewer::target)
+        else {
+            return false;
+        };
+        self.dispatch_mermaid_viewer_command(command, &target, tx);
+        true
+    }
+
+    /// Dispatches a semantic Mermaid command while the expanded viewer is open.
+    pub(crate) fn dispatch_mermaid_viewer_command(
+        &mut self,
+        command: SemanticCommandId,
+        target: &MermaidTarget,
+        tx: &mut Tx,
+    ) {
+        match command {
+            SemanticCommandId::DiagramSourceToggle => {
+                if let Some(viewer) = self.mermaid.viewer.as_mut() {
+                    viewer.show_source = !viewer.show_source;
+                }
+            }
+            SemanticCommandId::DiagramCopySource => {
+                self.copy_mermaid_source(&target.source, true, tx);
+            }
+            SemanticCommandId::DiagramCopyImage => {
+                self.copy_mermaid_image(&target.source, true, tx);
+            }
+            SemanticCommandId::DiagramSaveSvg => {
+                self.save_mermaid_svg(&target.source, &target.meta, true, tx);
+            }
+            SemanticCommandId::DiagramSavePng => {
+                self.save_mermaid_png(&target.source, &target.meta, true, tx);
+            }
+            SemanticCommandId::DiagramViewerZoomIn => self.mermaid_viewer_zoom_in(tx),
+            SemanticCommandId::DiagramViewerZoomOut => self.mermaid_viewer_zoom_out(tx),
+            SemanticCommandId::DiagramViewerFit => self.mermaid_viewer_fit(tx),
+            SemanticCommandId::DiagramViewerReset => self.mermaid_viewer_reset(tx),
+            SemanticCommandId::DiagramViewerClose => self.close_mermaid_viewer(tx),
+            _ => {}
+        }
+    }
+
+    /// Opens the secondary-press context menu for a Mermaid diagram (inline or inside the expanded
+    /// viewer), using semantic command IDs for every menu entry.
+    pub(crate) fn open_mermaid_context_menu(
+        &mut self,
+        press: PointerPress,
+        target: MermaidTarget,
+        in_viewer: bool,
+        tx: &mut Tx,
+    ) {
+        let selected = tx
+            .text_selection()
+            .map(|selection| self.copy_selection_text(selection))
+            .filter(|selected| !selected.is_empty());
+
+        let showing_source = if in_viewer {
+            self.mermaid.viewer.as_ref().is_some_and(|v| v.show_source)
+        } else {
+            self.mermaid.is_showing_source(&target.id)
+        };
+        let toggle_label = if showing_source {
+            "Show diagram"
+        } else {
+            "Show source"
+        };
+
+        let mut menu = PopupMenu::new();
+        if selected.is_some() {
+            menu = menu
+                .item(PopupItem::new(
+                    crate::transcript::COPY.0,
+                    crate::transcript::COPY.1,
+                ))
+                .separator();
+        }
+        if target.renderable {
+            if !in_viewer {
+                menu = menu.item(PopupItem::new(
+                    SemanticCommandId::DiagramExpand.as_str(),
+                    "Expand",
+                ));
+            }
+            menu = menu
+                .item(PopupItem::new(
+                    SemanticCommandId::DiagramSourceToggle.as_str(),
+                    toggle_label,
+                ))
+                .separator()
+                .item(PopupItem::new(
+                    SemanticCommandId::DiagramCopySource.as_str(),
+                    "Copy source",
+                ))
+                .item(PopupItem::new(
+                    SemanticCommandId::DiagramCopyImage.as_str(),
+                    "Copy image",
+                ))
+                .separator()
+                .item(PopupItem::new(
+                    SemanticCommandId::DiagramSaveSvg.as_str(),
+                    "Save as SVG",
+                ))
+                .item(PopupItem::new(
+                    SemanticCommandId::DiagramSavePng.as_str(),
+                    "Save as PNG",
+                ));
+            if in_viewer && !showing_source {
+                menu = menu
+                    .separator()
+                    .item(PopupItem::new(
+                        SemanticCommandId::DiagramViewerFit.as_str(),
+                        "Fit to view",
+                    ))
+                    .item(PopupItem::new(
+                        SemanticCommandId::DiagramViewerReset.as_str(),
+                        "Reset zoom",
+                    ));
+            }
+        } else {
+            menu = menu.item(PopupItem::new(
+                SemanticCommandId::DiagramCopySource.as_str(),
+                "Copy source",
+            ));
+        }
+
+        tx.popup_menu(menu, press, move |window: &mut Window, picked, tx| {
+            let Some(id) = picked else {
+                return;
+            };
+            if id == crate::transcript::COPY.0 {
+                if let Some(copied) = selected.clone() {
+                    window.services.clipboard.copy(tx, copied);
+                }
+                return;
+            }
+            let command = match id {
+                id if id == SemanticCommandId::DiagramExpand.as_str() => {
+                    SemanticCommandId::DiagramExpand
+                }
+                id if id == SemanticCommandId::DiagramSourceToggle.as_str() => {
+                    SemanticCommandId::DiagramSourceToggle
+                }
+                id if id == SemanticCommandId::DiagramCopySource.as_str() => {
+                    SemanticCommandId::DiagramCopySource
+                }
+                id if id == SemanticCommandId::DiagramCopyImage.as_str() => {
+                    SemanticCommandId::DiagramCopyImage
+                }
+                id if id == SemanticCommandId::DiagramSaveSvg.as_str() => {
+                    SemanticCommandId::DiagramSaveSvg
+                }
+                id if id == SemanticCommandId::DiagramSavePng.as_str() => {
+                    SemanticCommandId::DiagramSavePng
+                }
+                id if id == SemanticCommandId::DiagramViewerFit.as_str() => {
+                    SemanticCommandId::DiagramViewerFit
+                }
+                id if id == SemanticCommandId::DiagramViewerReset.as_str() => {
+                    SemanticCommandId::DiagramViewerReset
+                }
+                _ => return,
+            };
+            if in_viewer {
+                window.dispatch_mermaid_viewer_command(command, &target, tx);
+            } else {
+                window.dispatch_mermaid_command(command, &target, tx);
+            }
+        });
+    }
+
+    fn report_mermaid_feedback(
+        &mut self,
+        message: impl Into<String>,
+        in_viewer: bool,
+        assertive: bool,
+        tx: &mut Tx,
+    ) {
+        let live = if assertive {
+            LiveRegion::Assertive
+        } else {
+            LiveRegion::Polite
+        };
+        if in_viewer {
+            self.set_mermaid_viewer_status(message, live, tx);
+        } else {
+            tx.announce(message, live);
+        }
+    }
+
+    pub(crate) fn copy_mermaid_source(&mut self, source: &str, in_viewer: bool, tx: &mut Tx) {
+        self.services.clipboard.copy(tx, source.to_owned());
+        let msg = if in_viewer {
+            "Copied source"
+        } else {
+            "Copied Mermaid source"
+        };
+        self.report_mermaid_feedback(msg, in_viewer, false, tx);
+    }
+
+    fn copy_mermaid_image(&mut self, source: &str, in_viewer: bool, tx: &mut Tx) {
+        let form = self.mermaid.form();
+        let styles = theme::styles(self.theme, form);
+        match export::render_png(source, &styles.markdown, form.is_dark()) {
+            Ok(png) => {
+                self.services.clipboard.copy_image(tx, png);
+                let msg = if in_viewer {
+                    "Copied image"
+                } else {
+                    "Copied diagram image"
+                };
+                self.report_mermaid_feedback(msg, in_viewer, false, tx);
+            }
+            Err(err) => {
+                self.report_mermaid_feedback(err, in_viewer, true, tx);
+            }
+        }
+    }
+
+    fn save_mermaid_svg(&mut self, source: &str, meta: &DiagramMeta, in_viewer: bool, tx: &mut Tx) {
+        let form = self.mermaid.form();
+        let styles = theme::styles(self.theme, form);
+        match export::render_svg(source, &styles.markdown) {
+            Ok(svg) => {
+                let request = SaveFileRequest {
+                    title: "Save diagram as SVG".to_owned(),
+                    file_name: export::suggested_filename(meta, "svg"),
+                    filter_name: "SVG image".to_owned(),
+                    extension: "svg".to_owned(),
+                };
+                self.save_mermaid_bytes(request, svg.into_bytes(), in_viewer, tx);
+            }
+            Err(err) => {
+                self.report_mermaid_feedback(short_reason(&err), in_viewer, true, tx);
+            }
+        }
+    }
+
+    fn save_mermaid_png(&mut self, source: &str, meta: &DiagramMeta, in_viewer: bool, tx: &mut Tx) {
+        let form = self.mermaid.form();
+        let styles = theme::styles(self.theme, form);
+        match export::render_png(source, &styles.markdown, form.is_dark()) {
+            Ok(png) => {
+                let request = SaveFileRequest {
+                    title: "Save diagram as PNG".to_owned(),
+                    file_name: export::suggested_filename(meta, "png"),
+                    filter_name: "PNG image".to_owned(),
+                    extension: "png".to_owned(),
+                };
+                self.save_mermaid_bytes(request, png, in_viewer, tx);
+            }
+            Err(err) => {
+                self.report_mermaid_feedback(err, in_viewer, true, tx);
+            }
+        }
+    }
+
+    fn save_mermaid_bytes(
+        &mut self,
+        request: SaveFileRequest,
+        bytes: Vec<u8>,
+        in_viewer: bool,
+        tx: &mut Tx,
+    ) {
+        let immediate = self.services.save_file.save(
+            tx,
+            request,
+            bytes,
+            Box::new(move |window, outcome, tx| {
+                window.finish_mermaid_save(outcome, in_viewer, tx);
+            }),
+        );
+        if let Some(outcome) = immediate {
+            self.finish_mermaid_save(outcome, in_viewer, tx);
+        }
+    }
+
+    fn finish_mermaid_save(&mut self, outcome: SaveOutcome, in_viewer: bool, tx: &mut Tx) {
+        match outcome {
+            SaveOutcome::Saved(path) => {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("diagram");
+                self.report_mermaid_feedback(format!("Saved {name}"), in_viewer, false, tx);
+            }
+            SaveOutcome::Cancelled => {}
+            SaveOutcome::Failed(err) => {
+                self.report_mermaid_feedback(
+                    format!("Could not save diagram: {err}"),
+                    in_viewer,
+                    true,
+                    tx,
+                );
+            }
+        }
     }
 
     /// Digest of toggled Mermaid diagrams inside Transcript virtual row `at`, or `0`

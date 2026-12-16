@@ -207,6 +207,7 @@ impl Window {
         }
         self.pictures.clear_in_flight();
         self.forge_media.end_run();
+        self.mermaid.close_viewer_quietly();
         self.abandon_all_uploads();
         self.composer_attachments.drop_veil = None;
         self.skill_catalog.clear();
@@ -1059,6 +1060,7 @@ impl Window {
             self.skill_catalog.rename_origins(&renames);
             self.composer_attachments.rename_origins(&renames);
             self.pictures.rename_origins(&renames);
+            self.mermaid.rename_origins(&renames);
             self.metrics.rename_origins(&renames);
         }
         if let Some(outlook_renamed) = &changed.outlook_renamed
@@ -1699,7 +1701,7 @@ impl Window {
 
     /// Closes every sheet, picker, modal, and popover standing over the window as Esc would close it, and reconciles
     /// keyboard focus with the main view's foot surface.
-    fn close_sheets_and_pickers(&mut self) {
+    pub(crate) fn close_sheets_and_pickers(&mut self) {
         self.cancel_restart_dialog();
         if let Some(ask) = self.dialogs.close_all() {
             self.reply(vec![ask]);
@@ -1716,6 +1718,7 @@ impl Window {
             self.pictures.viewer_zoom.reset();
         }
         self.forge_media.close_lightbox_quietly();
+        self.mermaid.close_viewer_quietly();
         if self.has_picker_open() {
             self.close_pickers_and_focus_composer();
         }

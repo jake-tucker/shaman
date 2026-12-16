@@ -83,7 +83,7 @@ To add one, push `("name", |w| …)` onto `SCENES`, setting only what the window
 say, it lands in the window's model directly: [`src/fixtures.rs`](src/fixtures.rs), compiled where the scenes are,
 holds Sessions with no Server behind them and puts them in the model as their Server would (`settled`, `listing`,
 `open`); `sessions` and `transcript` are the first window's scenes, a Transcript's states are scenes of their own
-(`fold-shut`, `fold-open`, `group-open`, `activity-open`, `command-colours`, `mermaid`, `opening-loading`, `opening-failed`), the
+(`fold-shut`, `fold-open`, `group-open`, `activity-open`, `command-colours`, `mermaid`, `mermaid-viewer`, `opening-loading`, `opening-failed`), the
 Sidebar is pictured at each row density (`sidebar-detailed`, `sidebar-balanced`, `sidebar-compact`) with the card a one-line row shows
 (`sidebar-card`), a row's menu (`sidebar-menu`, `sidebar-menu-working`, `sidebar-menu-unreadable`), and Remote Outlook / Everywhere / Unreachable states (`sidebar-remote`, `sidebar-outlook-menu`, `sidebar-everywhere`, `sidebar-unreachable`), each state of beginning a Session is one (`landing`, `landing-remote`,
 `provisional`, `provisional-worktree`, `provisional-refused`), queued Prompt cards (`queued-prompts`,
@@ -251,7 +251,8 @@ it does not take, so a run it cannot honour fails rather than passing by running
   implementation that calls Rune or the OS and a recording stand-in a test hands the app instead, then asks what was
   requested of it. A stand-in is compiled where the scenes are, in debug and test builds and never in a release, so a
   scene whose handlers reach a service can be handed one too. The single-instance claim, the App icon handed to Rune,
-  revealing a file, the clipboard, opening a link in the system's browser, the OS's light or dark appearance (read for
+  revealing a file, saving exported files through a native Save dialog (`SaveFile`), the clipboard (text and PNG images
+  via `Clipboard::copy_image`), opening a link in the system's browser, the OS's light or dark appearance (read for
   "system", and forced on the native frame for a pinned form), quitting, updating the macOS menu bar (`MenuBar`),
   posting and withdrawing Notifications (through one process-wide `NotificationPoster` keyed by top-level Session,
   behind `OsNotifications`), and what the OS says of

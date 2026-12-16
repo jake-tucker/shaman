@@ -317,6 +317,40 @@ pub(crate) const SCENES: &[Scene] = &[
         );
         w.toggle_mermaid_source(crate::mermaid::DiagramId::new(scope, 1));
     }),
+    // Expanded full-window Mermaid diagram viewer with vector zoom/pan controls and export toolbar.
+    ("mermaid-viewer", |w| {
+        attached(w, Platform::current());
+        let open = listed(w);
+        let mut snapshot = fixtures::snapshot(&open, "Mermaid diagrams");
+        let turn = fixtures::turn(shaman_protocol::TurnStatus::Completed);
+        let turn_id = turn.id;
+        snapshot.turns.push(turn);
+        let source = "flowchart LR\n  title Sync flow\n  Client[Desktop] --> Server[Local server]\n  Server --> Store[(SQLite)]\n  Server --> Relay[Cloud relay]";
+        let msg_id = fixtures::say(
+            &mut snapshot,
+            turn_id,
+            shaman_protocol::MessageRole::Agent,
+            shaman_protocol::MessageStatus::Completed,
+            &format!("```mermaid\n{source}\n```\n"),
+        );
+        let session_ref = shaman_protocol::SessionReference::new(Default::default(), open.id);
+        fixtures::open(w, snapshot);
+        let scope = crate::mermaid::transcript_scope(
+            &session_ref,
+            &shaman_client_model::transcript::UnitKey::Message(msg_id).to_string(),
+        );
+        let mut tx = rune::Tx::default();
+        w.open_mermaid_viewer(
+            crate::mermaid::MermaidTarget {
+                id: crate::mermaid::DiagramId::new(scope, 0),
+                source: source.to_owned(),
+                meta: crate::mermaid::metadata(source),
+                trigger_key: None,
+                renderable: true,
+            },
+            &mut tx,
+        );
+    }),
     // A settled Turn's work behind its fold, between its Prompt and its answer.
     ("fold-shut", |w| {
         worked(w);

@@ -656,6 +656,17 @@ fn only_what_opens_over_the_issues_browser_leaves_it_standing() {
             SemanticCommandId::WorkspaceList,
             SemanticCommandId::MetricsRefresh,
             SemanticCommandId::MetricsClose,
+            SemanticCommandId::DiagramExpand,
+            SemanticCommandId::DiagramSourceToggle,
+            SemanticCommandId::DiagramCopySource,
+            SemanticCommandId::DiagramCopyImage,
+            SemanticCommandId::DiagramSaveSvg,
+            SemanticCommandId::DiagramSavePng,
+            SemanticCommandId::DiagramViewerZoomIn,
+            SemanticCommandId::DiagramViewerZoomOut,
+            SemanticCommandId::DiagramViewerFit,
+            SemanticCommandId::DiagramViewerReset,
+            SemanticCommandId::DiagramViewerClose,
         ])
     );
 }
@@ -715,6 +726,17 @@ fn client_only_commands_declare_their_client() {
         SemanticCommandId::TranscriptFocus,
         SemanticCommandId::SettingsRowDetailsToggle,
         SemanticCommandId::SettingsRowKeyCopy,
+        SemanticCommandId::DiagramExpand,
+        SemanticCommandId::DiagramSourceToggle,
+        SemanticCommandId::DiagramCopySource,
+        SemanticCommandId::DiagramCopyImage,
+        SemanticCommandId::DiagramSaveSvg,
+        SemanticCommandId::DiagramSavePng,
+        SemanticCommandId::DiagramViewerZoomIn,
+        SemanticCommandId::DiagramViewerZoomOut,
+        SemanticCommandId::DiagramViewerFit,
+        SemanticCommandId::DiagramViewerReset,
+        SemanticCommandId::DiagramViewerClose,
     ]
     .into_iter()
     .collect();

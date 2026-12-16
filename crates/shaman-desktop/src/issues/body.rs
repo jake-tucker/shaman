@@ -409,6 +409,7 @@ fn built(
     let mut markdown = Markdown::new(readable.markdown.as_str())
         .style(drawing.markdown.clone())
         .selectable(true)
+        .copy_source(window.copies_markdown_selection())
         .wrap_anywhere(true)
         .on_link_tx(|window: &mut Window, url: &str, tx: &mut Tx| {
             if let Some(url) = plain::web_url(url) {

@@ -1783,4 +1783,55 @@ fn issue_description_and_comments_render_mermaid_with_independent_keyboard_sourc
             .any(|e| e.key.as_deref() == Some("card")),
         "Return toggles issue description diagram back to rendered view"
     );
+
+    // Issue description diagram exposes Expand, Copy source, Copy image, Save as SVG and Save as PNG;
+    // expanding via keyboard and dismissing via Esc restores focus to the originating button.
+    let desc_e0 = crate::mermaid::expand_key(reader::BODY_KEY, 0);
+    let desc_cs0 = crate::mermaid::copy_source_key(reader::BODY_KEY, 0);
+    let desc_ci0 = crate::mermaid::copy_image_key(reader::BODY_KEY, 0);
+    let desc_svg0 = crate::mermaid::save_svg_key(reader::BODY_KEY, 0);
+    let desc_png0 = crate::mermaid::save_png_key(reader::BODY_KEY, 0);
+    for key in [&desc_e0, &desc_cs0, &desc_ci0, &desc_svg0, &desc_png0] {
+        assert!(
+            find(&desk.rt, key).is_some(),
+            "missing issue diagram toolbar control {key}"
+        );
+    }
+    desk.press(&desc_cs0);
+    assert!(
+        desk.recorded
+            .copied
+            .borrow()
+            .last()
+            .is_some_and(|s| s.contains("stateDiagram-v2") && !s.contains("```")),
+        "Copy source on issue diagram yields raw Mermaid without fence"
+    );
+    desk.rt.update({
+        let key = desc_e0.clone();
+        move |_, tx| tx.focus(key, true)
+    });
+    desk.settle();
+    desk.rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    desk.settle();
+    assert!(desk.rt.state.mermaid_viewer_open());
+    desk.rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    desk.settle();
+    assert!(!desk.rt.state.mermaid_viewer_open());
+    let restored = desk
+        .rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.focused)
+        .and_then(|e| e.key);
+    assert_eq!(
+        restored.as_deref(),
+        Some(desc_e0.as_str()),
+        "dismissing expanded viewer restores focus to issue description Expand button"
+    );
 }
