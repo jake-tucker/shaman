@@ -2,12 +2,12 @@
 //! unit by unit and posture by posture. Which unit a press on screen falls
 //! on is the Client's to resolve; what pressing it does is the model's.
 
-use shaman_protocol::{Activity, ActivityId, TurnStatus};
+use shaman_protocol::{Activity, ActivityId, TurnId, TurnStatus};
 
 use super::ClientModel;
 use crate::{
     transcript::{
-        FoldStep, Grouping, RevealedActivity, TranscriptFolds, TranscriptUnit, UnitKey,
+        FoldStep, Grouping, RevealedActivity, TranscriptFolds, TranscriptUnit, TurnState, UnitKey,
         resolved_fold_step,
     },
     view::{PressedUnit, SessionView, Unfolding},
@@ -51,10 +51,57 @@ impl ClientModel {
             Unfolding::Press(PressedUnit::Group { group_id, press }) => {
                 view.press_group(group_id, press);
             }
-            Unfolding::ToggleTurn(turn_id) => view.toggle_turn(turn_id),
+            Unfolding::ToggleTurn(turn_id) => {
+                view.toggle_turn(turn_id);
+                if !view.is_turn_folded(turn_id) {
+                    self.open_live_groups(turn_id);
+                }
+            }
             Unfolding::ToggleFoldPosture => view.toggle_fold_posture(),
             Unfolding::ToggleGroupPosture => view.toggle_group_posture(),
             Unfolding::ToggleTurnPosture => view.toggle_turn_posture(),
+        }
+    }
+
+    /// A reader opening live work asked to see the individual calls in
+    /// order. Open their groups too, keeping the same disclosure state when
+    /// the turn settles. A reader can still close individual groups.
+    fn open_live_groups(&self, turn_id: TurnId) {
+        if !self.settings.transcript.compact_progress
+            || Grouping::of(&self.settings.transcript) == Grouping::Off
+        {
+            return;
+        }
+        let Some(view) = self
+            .open
+            .reference()
+            .and_then(|reference| self.views.get(reference))
+        else {
+            return;
+        };
+        let groups = self.reading_transcript(|snapshot, _, provisional, disclosure| {
+            if !snapshot
+                .turns
+                .iter()
+                .any(|turn| turn.id == turn_id && turn.status == TurnStatus::Active)
+            {
+                return Vec::new();
+            }
+            self.transcript_plan
+                .units(
+                    self.transcript_generation,
+                    snapshot,
+                    provisional,
+                    disclosure,
+                )
+                .iter()
+                .filter_map(|unit| {
+                    collapsed_group(unit, |members| members[0].turn_id() == Some(turn_id))
+                })
+                .collect()
+        });
+        for id in groups.into_iter().flatten() {
+            view.expand_group(id);
         }
     }
 
@@ -73,8 +120,8 @@ impl ClientModel {
             activity.turn_id().filter(|turn_id| {
                 snapshot.turns.iter().any(|turn| {
                     turn.id == *turn_id
-                        && (turn.status != TurnStatus::Active
-                            || self.settings.transcript.compact_progress)
+                        && TurnState::of(turn.status, self.settings.transcript.compact_progress)
+                            .is_some()
                 })
             })
         };
@@ -91,9 +138,11 @@ impl ClientModel {
                     provisional,
                     disclosure,
                 );
-                units
-                    .iter()
-                    .find_map(|unit| collapsed_group_hiding(unit, activity_id))
+                units.iter().find_map(|unit| {
+                    collapsed_group(unit, |members| {
+                        members.iter().any(|member| member.id() == activity_id)
+                    })
+                })
             })
             .flatten();
         if let Some(group_id) = collapsed_group {
@@ -122,17 +171,17 @@ impl ClientModel {
     }
 }
 
-fn collapsed_group_hiding(
+fn collapsed_group(
     unit: &TranscriptUnit<'_>,
-    activity_id: ActivityId,
+    matches: impl Fn(&[&Activity]) -> bool,
 ) -> Option<ActivityId> {
     match unit {
         TranscriptUnit::Group {
             members,
             expanded: false,
             ..
-        } if members.iter().any(|member| member.id() == activity_id) => Some(members[0].id()),
-        TranscriptUnit::TurnMember(inner) => collapsed_group_hiding(inner, activity_id),
+        } if matches(members) => Some(members[0].id()),
+        TranscriptUnit::TurnMember(inner) => collapsed_group(inner, matches),
         _ => None,
     }
 }

@@ -486,7 +486,7 @@ pub struct TranscriptDisclosure<'a> {
     pub folds: &'a TranscriptFolds,
     pub groups: &'a TranscriptGroups,
     pub turns: &'a TranscriptTurnFolds,
-    pub visibility: ActivityVisibility,
+    pub visibility: TranscriptVisibility,
     pub grouping: Grouping,
 }
 
@@ -515,13 +515,13 @@ impl Grouping {
 /// so the walk deciding which entries are there to be read and the cache key
 /// deciding when to read them again cannot disagree about any kind.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ActivityVisibility {
+pub struct TranscriptVisibility {
     pub compact_progress: bool,
     pub reasoning: ReasoningVisibility,
     pub tool_calls: ToolCallVisibility,
 }
 
-impl ActivityVisibility {
+impl TranscriptVisibility {
     pub const fn of(settings: &TranscriptSettings) -> Self {
         Self {
             compact_progress: settings.compact_progress,
@@ -615,8 +615,8 @@ impl TranscriptUnit<'_> {
             }
             Self::Group { members, .. } => UnitKey::Group(members[0].id()),
             Self::TurnMember(unit) => unit.key(),
-            Self::TurnFold(marker) => match marker.continuation {
-                Some(message) => UnitKey::TurnContinuation(marker.turn_id, message),
+            Self::TurnFold(marker) => match marker.after_steer {
+                Some(message) => UnitKey::TurnFoldAfterSteer(marker.turn_id, message),
                 None => UnitKey::TurnFold(marker.turn_id),
             },
             Self::Provisional(pending) => match &pending.author {
@@ -666,10 +666,30 @@ impl TranscriptUnit<'_> {
 /// The live action or the outcome shown by a turn fold.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum TurnState {
-    Working(std::sync::Arc<str>),
+    Working(LiveProgress),
     Completed,
     Interrupted,
     Failed,
+}
+
+impl TurnState {
+    pub(crate) fn of(status: TurnStatus, compact: bool) -> Option<Self> {
+        Some(match status {
+            TurnStatus::Active if compact => Self::Working(LiveProgress::default()),
+            TurnStatus::Active | TurnStatus::Unknown => return None,
+            TurnStatus::Completed => Self::Completed,
+            TurnStatus::Interrupted => Self::Interrupted,
+            TurnStatus::Failed => Self::Failed,
+        })
+    }
+}
+
+/// The current action, concurrent work and outcomes a live marker reports.
+#[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
+pub struct LiveProgress {
+    action: Option<std::sync::Arc<str>>,
+    running: usize,
+    settled: SettledTally,
 }
 
 /// The marker keeps its identity through expansion and settlement. A steer
@@ -677,7 +697,7 @@ pub enum TurnState {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct TurnMarker {
     pub turn_id: TurnId,
-    continuation: Option<MessageId>,
+    after_steer: Option<MessageId>,
     pub state: TurnState,
     pub duration_ms: Option<u64>,
     pub work: WorkTally,
@@ -686,16 +706,10 @@ pub struct TurnMarker {
 
 impl TurnMarker {
     fn of(turn: &Turn, folded: bool, compact: bool) -> Option<Self> {
-        let state = match turn.status {
-            TurnStatus::Active if compact => TurnState::Working("Earlier updates".into()),
-            TurnStatus::Active | TurnStatus::Unknown => return None,
-            TurnStatus::Completed => TurnState::Completed,
-            TurnStatus::Interrupted => TurnState::Interrupted,
-            TurnStatus::Failed => TurnState::Failed,
-        };
+        let state = TurnState::of(turn.status, compact)?;
         Some(Self {
             turn_id: turn.id,
-            continuation: None,
+            after_steer: None,
             state,
             duration_ms: turn_duration_ms(turn),
             work: WorkTally::default(),
@@ -813,11 +827,11 @@ struct TranscriptContent<'a> {
     activities: HashMap<ActivityId, usize>,
     /// Which kinds of Activity this reader is shown, which the lookup answers
     /// alongside every other reason an entry draws nothing.
-    visibility: ActivityVisibility,
+    visibility: TranscriptVisibility,
 }
 
 impl<'a> TranscriptContent<'a> {
-    fn of(snapshot: &'a SessionSnapshot, visibility: ActivityVisibility) -> Self {
+    fn of(snapshot: &'a SessionSnapshot, visibility: TranscriptVisibility) -> Self {
         Self {
             snapshot,
             visibility,
@@ -898,7 +912,7 @@ impl<'a> TranscriptContent<'a> {
 /// for if it never receives one.
 ///
 /// Model Calls remain recorded but are not shown in the Transcript.
-fn transcript_shows_nothing(activity: &Activity, visibility: ActivityVisibility) -> bool {
+fn transcript_shows_nothing(activity: &Activity, visibility: TranscriptVisibility) -> bool {
     match activity {
         Activity::FileChange { changes, .. } => changes.is_empty(),
         Activity::ModelCalls { .. } => true,
@@ -984,6 +998,9 @@ struct TurnFolding {
     /// A disclosed entry renders in the member gutter, so the disclosure
     /// reads as subordinate to the marker it folds back into.
     disclosed: Vec<bool>,
+    /// A failed action stays visible during live progress, even when its
+    /// neighbouring work would otherwise form a collapsed group.
+    live_failures: HashSet<usize>,
     /// The Turn whose marker stands at a Transcript position, which is the
     /// position of the first entry that Turn's fold covers, or of its final
     /// agent Message when every covered entry trails that — so the marker
@@ -1062,6 +1079,7 @@ impl TurnFolding {
         let mut disclosed = vec![false; snapshot.transcript.len()];
         let mut markers = HashMap::new();
         let mut run_starts = HashMap::new();
+        let mut live_failures = HashSet::new();
         let mut covered_by = HashMap::new();
         for (turn_id, positions) in positions {
             let template = &foldable[&turn_id];
@@ -1086,26 +1104,22 @@ impl TurnFolding {
                 .flatten();
             // Keep the current action below the instruction that caused it.
             // On settlement all segments return to the one historical fold.
-            let mut start = 0;
-            for end in 1..=positions.len() {
-                if end < positions.len()
-                    && !(template.is_live()
-                        && matches!(
-                            role_at(positions[end]),
-                            Some(TurnEntryRole::UserMessage | TurnEntryRole::Delegation)
-                        ))
-                {
-                    continue;
-                }
-                let segment = &positions[start..end];
+            let segments = positions.chunk_by(|_, &next| {
+                !template.is_live()
+                    || !matches!(
+                        role_at(next),
+                        Some(TurnEntryRole::UserMessage | TurnEntryRole::Delegation)
+                    )
+            });
+            let mut has_marker = false;
+            for segment in segments {
                 let mut turn_marker = template.clone();
-                if start > 0
+                if has_marker
                     && let Some(TranscriptEntry::Message(_, message)) =
                         content.entry(&snapshot.transcript[segment[0]])
                 {
-                    turn_marker.continuation = Some(message.id);
+                    turn_marker.after_steer = Some(message.id);
                 }
-                start = end;
                 let mut marker = None;
                 let mut work = Vec::new();
                 for &position in segment {
@@ -1125,9 +1139,13 @@ impl TurnFolding {
                     if let Some(TranscriptEntry::Activity(_, activity)) =
                         content.entry(&snapshot.transcript[position])
                     {
-                        // Interventions, errors, subagent links and notices remain
+                        // Interventions, errors, subagent links and status updates remain
                         // actionable while the agent is working.
                         if template.is_live() {
+                            if activity.status() == Some(shaman_protocol::ActivityStatus::Failed) {
+                                live_failures.insert(position);
+                                continue;
+                            }
                             if WorkKind::of(activity).is_none()
                                 && !matches!(activity, Activity::Reasoning { .. })
                             {
@@ -1146,10 +1164,9 @@ impl TurnFolding {
                     marker.get_or_insert(position);
                 }
                 if let Some(position) = marker {
-                    if let Some(label) =
-                        words::live_action(&work, &snapshot.session.execution_directory.path)
-                    {
-                        turn_marker.state = TurnState::Working(label.into());
+                    if let TurnState::Working(progress) = &mut turn_marker.state {
+                        *progress =
+                            LiveProgress::of(&work, &snapshot.session.execution_directory.path);
                     }
                     // Even if the first call followed the commentary, put the
                     // marker above it, without crossing a steer.
@@ -1157,6 +1174,7 @@ impl TurnFolding {
                         .filter(|answer| *answer >= segment[0])
                         .map_or(position, |answer| position.min(answer));
                     markers.insert(position, turn_marker);
+                    has_marker = true;
                 }
             }
         }
@@ -1225,6 +1243,7 @@ impl TurnFolding {
         Self {
             hidden,
             disclosed,
+            live_failures,
             markers,
             run_starts,
         }
@@ -1419,8 +1438,10 @@ fn plan_units(
                 units.push(in_turn_gutter(PlannedUnit::Message(index), disclosed));
             }
             TranscriptEntry::Activity(index, activity) => match GroupableKind::joined_by(activity)
-                .filter(|_| disclosure.grouping == Grouping::Formed)
-            {
+                .filter(|_| {
+                    disclosure.grouping == Grouping::Formed
+                        && !folding.live_failures.contains(&position)
+                }) {
                 Some(kind) => {
                     if run.as_ref().is_some_and(|open| open.kind != kind) {
                         close_run(&mut units, &mut run, groups);
@@ -1534,7 +1555,7 @@ struct PlanKey {
     generation: u64,
     session_id: SessionId,
     revision: SessionRevision,
-    visibility: ActivityVisibility,
+    visibility: TranscriptVisibility,
     grouping: Grouping,
     groups_stamp: u64,
     turns_stamp: u64,
@@ -1694,7 +1715,7 @@ pub enum UnitKey {
     /// A Turn Fold, identified by the Turn it stands for: the marker keeps its
     /// key as the Turn's hidden work grows behind it.
     TurnFold(TurnId),
-    TurnContinuation(TurnId, MessageId),
+    TurnFoldAfterSteer(TurnId, MessageId),
     Provisional(PromptId),
 }
 

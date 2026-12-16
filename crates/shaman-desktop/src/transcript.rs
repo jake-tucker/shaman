@@ -878,7 +878,7 @@ fn turn_fold(
     let turn_id = marker.turn_id;
     let pressed = marker_key.clone();
     let spoken = marker.spoken();
-    let counts = marker.work.counts();
+    let counts = marker.counts();
     let head = focusable_row(
         k.interactive(
             row()
@@ -2329,7 +2329,7 @@ fn counting(window: &Window) -> Option<(String, Duration)> {
 }
 
 impl Window {
-    /// Flips one settled Turn between its marker and the work behind it, as pressing its marker does.
+    /// Flips one Turn between its marker and the work behind it, as pressing its marker does.
     pub(crate) fn toggle_turn(&mut self, turn_id: TurnId) {
         self.act(ReaderAct::Command(SemanticSessionCommand {
             id: SemanticCommandId::TranscriptTurnToggle,

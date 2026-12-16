@@ -11,7 +11,7 @@ use shaman_protocol::{
     Activity, ActivityStatus, CompactionTrigger, MoveLocation, WatchOutcomeStatus,
 };
 
-use super::{TurnMarker, TurnState, WorkKind, WorkTally, reasoning_heading};
+use super::{LiveProgress, TurnMarker, TurnState, WorkKind, WorkTally, reasoning_heading};
 use crate::figures::compact_count;
 
 /// What an Active Reasoning block shows before the Provider sends a title or
@@ -302,7 +302,7 @@ pub enum CutShort {
 /// How many members of a Group settled short of success, each way. A Group's
 /// Marker and the counts its marker ends on both read this, so every sort of
 /// Group reports its members' outcomes alike.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct SettledTally {
     pub failed: usize,
     pub stopped: usize,
@@ -393,63 +393,62 @@ pub fn spoken_duration(duration_ms: u64) -> String {
     }
 }
 
-/// Prefer running work over a newer call that has already finished. Keep
-/// the last result between calls, without implying it is still running.
-pub(super) fn live_action(work: &[&Activity], workspace: &Path) -> Option<String> {
-    let member = running_member(work).or_else(|| work.last().copied())?;
-    let status = member.status()?;
-    let running = status == ActivityStatus::Active;
-    let action = match member {
-        Activity::Reasoning { .. } => reasoning_label(status).to_owned(),
-        _ => {
-            let (verb, detail) = match member {
-                Activity::Command {
-                    read: Some(read), ..
-                }
-                | Activity::ToolCall {
-                    read: Some(read), ..
-                } => (
-                    if running { "Reading" } else { "Read" },
-                    transcript_path(&read.path, workspace),
-                ),
-                Activity::Command { .. } => (
-                    if running { "Running" } else { "Ran" },
-                    MemberSummary::of(member, workspace).line(),
-                ),
-                Activity::FileChange { .. } => (
-                    if running { "Editing" } else { "Edited" },
-                    MemberSummary::of(member, workspace).line(),
-                ),
-                Activity::ToolCall { name, .. } => {
-                    (if running { "Calling" } else { "Called" }, name.clone())
-                }
-                _ => return None,
-            };
-            let verb = match status {
-                ActivityStatus::Failed => "Failed",
-                ActivityStatus::Interrupted => "Stopped",
-                ActivityStatus::Unknown => "Activity",
-                _ => verb,
-            };
-            format!("{verb} {detail}")
+impl LiveProgress {
+    pub(super) fn of(work: &[&Activity], workspace: &Path) -> Self {
+        // Prefer running work over a newer call that has already finished.
+        // Keep the last result between calls in the past tense.
+        let action = running_member(work)
+            .or_else(|| {
+                work.iter()
+                    .rev()
+                    .copied()
+                    .find(|item| WorkKind::of(item).is_some())
+            })
+            .or_else(|| work.last().copied())
+            .and_then(|member| live_action(member, workspace))
+            .map(|action| shaman_text::shown_text::shown(&action, 240).into());
+        Self {
+            action,
+            running: work
+                .iter()
+                .filter(|item| item.status() == Some(ActivityStatus::Active))
+                .count(),
+            settled: SettledTally::of(work),
         }
-    };
-    let mut parts = vec![
-        action
-            .chars()
-            .filter(|c| !c.is_control())
-            .collect::<String>(),
-    ];
-    let running = work
-        .iter()
-        .filter(|item| item.status() == Some(ActivityStatus::Active))
-        .count();
-    if running > 1 {
-        parts.push(format!("{running} running"));
     }
-    let tally = SettledTally::of(work);
-    parts.extend(tally.counts().into_iter().map(|(_, count)| count));
-    Some(parts.join(" · "))
+}
+
+fn live_action(member: &Activity, workspace: &Path) -> Option<String> {
+    let status = member.status()?;
+    let (present, past, detail) = match member {
+        Activity::Reasoning { .. } => return Some(reasoning_label(status).to_owned()),
+        Activity::Command {
+            read: Some(read), ..
+        }
+        | Activity::ToolCall {
+            read: Some(read), ..
+        } => ("Reading", "Read", transcript_path(&read.path, workspace)),
+        Activity::Command { .. } => (
+            "Running",
+            "Ran",
+            MemberSummary::of(member, workspace).line(),
+        ),
+        Activity::FileChange { .. } => (
+            "Editing",
+            "Edited",
+            MemberSummary::of(member, workspace).line(),
+        ),
+        Activity::ToolCall { name, .. } => ("Calling", "Called", name.clone()),
+        _ => return None,
+    };
+    let verb = match status {
+        ActivityStatus::Active => present,
+        ActivityStatus::Completed => past,
+        ActivityStatus::Failed => "Failed",
+        ActivityStatus::Interrupted => "Stopped",
+        ActivityStatus::Unknown => "Activity",
+    };
+    Some(format!("{verb} {detail}"))
 }
 
 impl TurnMarker {
@@ -465,8 +464,28 @@ impl TurnMarker {
     /// `Worked for 48s · 1 tool · 1 command · 1 edit`.
     pub fn counted(&self) -> String {
         let mut said = vec![self.label()];
-        said.extend(self.work.counts());
+        said.extend(self.counts());
         said.join(" · ")
+    }
+
+    /// Counts are separate from the action so they can be styled or spoken
+    /// independently and stay legible when a long command is shortened.
+    pub fn counts(&self) -> Vec<String> {
+        let mut counts = Vec::new();
+        if let TurnState::Working(progress) = &self.state {
+            if progress.running > 1 {
+                counts.push(format!("{} running", progress.running));
+            }
+            counts.extend(
+                progress
+                    .settled
+                    .counts()
+                    .into_iter()
+                    .map(|(_, count)| count),
+            );
+        }
+        counts.extend(self.work.counts());
+        counts
     }
 
     /// What the counted marker says to a screen reader: the same words, each
@@ -474,7 +493,7 @@ impl TurnMarker {
     /// 48 seconds, 1 tool, 1 command, 1 edit`.
     pub fn spoken(&self) -> String {
         let mut said = vec![self.phrased(spoken_duration)];
-        said.extend(self.work.counts());
+        said.extend(self.counts());
         said.join(", ")
     }
 
@@ -482,7 +501,13 @@ impl TurnMarker {
     /// carries one.
     fn phrased(&self, put: fn(u64) -> String) -> String {
         let (word, preposition) = match &self.state {
-            TurnState::Working(label) => return label.to_string(),
+            TurnState::Working(progress) => {
+                return progress
+                    .action
+                    .as_deref()
+                    .unwrap_or("Earlier updates")
+                    .to_owned();
+            }
             TurnState::Completed => ("Worked", "for"),
             TurnState::Interrupted => ("Stopped", "after"),
             TurnState::Failed => ("Failed", "after"),

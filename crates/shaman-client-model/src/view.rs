@@ -319,7 +319,6 @@ impl SessionView {
     }
 
     /// Whether a Turn stands behind its Turn Fold.
-    #[cfg(test)]
     pub(crate) fn is_turn_folded(&self, turn_id: TurnId) -> bool {
         self.turns.borrow().is_folded(turn_id)
     }

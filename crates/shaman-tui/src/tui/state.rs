@@ -145,9 +145,9 @@ use super::{
     text_editor::CaretMove,
     theme_picker::ThemePicker,
     transcript::{
-        ActivityVisibility, Grouping, InterventionRows, MessageStart, PendingPrompt,
-        TranscriptCache, TranscriptDisclosure, TranscriptFolds, TranscriptGroups,
-        TranscriptModelNames, TranscriptTurnFolds, TranscriptView, UnitKey, UnitStart,
+        Grouping, InterventionRows, MessageStart, PendingPrompt, TranscriptCache,
+        TranscriptDisclosure, TranscriptFolds, TranscriptGroups, TranscriptModelNames,
+        TranscriptTurnFolds, TranscriptView, TranscriptVisibility, UnitKey, UnitStart,
     },
     workspace_picker::{WorkspacePickerChoice, WorkspacePickerView},
     worktree_picker::{
@@ -3307,7 +3307,7 @@ impl TuiState {
                     folds,
                     groups,
                     turns,
-                    visibility: ActivityVisibility::of(&self.settings().transcript),
+                    visibility: TranscriptVisibility::of(&self.settings().transcript),
                     grouping: Grouping::of(&self.settings().transcript),
                 },
                 &self.attachment_previews,
@@ -3533,7 +3533,7 @@ impl TuiState {
             UnitKey::Group(group_id) => {
                 self.press(PressedUnit::Group { group_id, press });
             }
-            UnitKey::TurnFold(turn_id) | UnitKey::TurnContinuation(turn_id, _) => {
+            UnitKey::TurnFold(turn_id) | UnitKey::TurnFoldAfterSteer(turn_id, _) => {
                 return Some(SemanticCommandId::TranscriptTurnToggle.on_turn(turn_id));
             }
             // The whole row is the way into the child Session it names, on
@@ -4036,7 +4036,7 @@ impl TuiState {
                 folds: &folds,
                 groups: &groups,
                 turns: &turns,
-                visibility: ActivityVisibility::of(&self.settings().transcript),
+                visibility: TranscriptVisibility::of(&self.settings().transcript),
                 grouping: Grouping::of(&self.settings().transcript),
             },
             &self.attachment_previews,

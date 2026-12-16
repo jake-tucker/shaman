@@ -2296,6 +2296,7 @@ mod tests {
                 "one of \"shown\" or \"hidden\"".to_owned(),
                 "one of false or a whole number of milliseconds".to_owned(),
                 "one of true or false".to_owned(),
+                "one of true or false".to_owned(),
                 "one of \"fill\" or an integer of at least 50".to_owned(),
                 // A Setting the schema can only partly enumerate names what it
                 // can and describes the rest, in the same breath.

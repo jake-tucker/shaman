@@ -9,8 +9,8 @@ use super::ClientModel;
 use crate::{
     session::EntryRevisions,
     transcript::{
-        ActivityVisibility, Grouping, PendingPrompt, TranscriptDisclosure, TranscriptRows,
-        TranscriptUnit,
+        Grouping, PendingPrompt, TranscriptDisclosure, TranscriptRows, TranscriptUnit,
+        TranscriptVisibility,
     },
 };
 
@@ -120,7 +120,7 @@ impl ClientModel {
                     folds,
                     groups,
                     turns,
-                    visibility: ActivityVisibility::of(transcript),
+                    visibility: TranscriptVisibility::of(transcript),
                     grouping: Grouping::of(transcript),
                 },
             )

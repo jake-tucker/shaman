@@ -40,14 +40,14 @@ use ratatui::{
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use shaman_client_model::status::{StatusRole, WorkStanding};
-pub(super) use shaman_client_model::transcript::{
-    ActivityVisibility, FoldStep, Grouping, PendingPrompt, TranscriptDisclosure, TranscriptFolds,
-    TranscriptGroups, TranscriptPlanner, TranscriptTurnFolds, UnitKey,
-};
 use shaman_client_model::transcript::{
     ChangedPath, GroupableKind, LIVE_TAIL, OUTPUT_TRUNCATED, PEEK_TAIL, RunColour, RunStyle,
     TranscriptUnit, TurnMarker, TurnState, WorkKind, output_disclosure, output_lines,
     reasoning_heading, resolved_fold_step,
+};
+pub(super) use shaman_client_model::transcript::{
+    FoldStep, Grouping, PendingPrompt, TranscriptDisclosure, TranscriptFolds, TranscriptGroups,
+    TranscriptPlanner, TranscriptTurnFolds, TranscriptVisibility, UnitKey,
 };
 
 use crate::{
@@ -517,7 +517,7 @@ struct ViewKey {
     /// Session snapshot all the same, so ADR 0007 puts it in the key: a reader
     /// asking for Reasoning, or hiding Tool Calls, mid-Session moves the
     /// Transcript already on screen.
-    visibility: ActivityVisibility,
+    visibility: TranscriptVisibility,
     /// Whether runs gather into Groups, a Setting acting on the Transcript
     /// already on screen for the same reason visibility does.
     grouping: Grouping,
@@ -2927,7 +2927,14 @@ fn render_work_group(
             row.push(SlotText::new(count, style));
         }
     }
-    lines.push(StyledLine::from(
+    lines.push(disclosure_header(row, width));
+    UnitAnchor::binary(1, !expanded)
+}
+
+/// Group and turn headers fit on one row. The leading glyph is chrome,
+/// so selecting the header copies only the words after it.
+fn disclosure_header(row: Vec<SlotText>, width: u16) -> StyledLine {
+    StyledLine::from(
         truncate_slot_text(row, usize::from(width))
             .into_iter()
             .enumerate()
@@ -2939,8 +2946,7 @@ fn render_work_group(
                 }
             })
             .collect::<Vec<_>>(),
-    ));
-    UnitAnchor::binary(1, !expanded)
+    )
 }
 
 /// A live marker names the current action, then takes on the outcome of
@@ -2959,28 +2965,16 @@ fn render_turn_fold(
     };
     let style = role_style(WorkStanding::of_turn(&marker.state).role(), theme);
     let label = if marker.is_live() {
-        sanitize_content(&marker.counted()).into_owned()
+        marker.counted()
     } else {
         marker.label()
     };
-    lines.push(StyledLine::from(
-        truncate_slot_text(
-            vec![
-                SlotText::new(format!("  {glyph}"), style),
-                SlotText::new(label, theme.action.primary),
-            ],
-            usize::from(width),
-        )
-        .into_iter()
-        .enumerate()
-        .map(|(i, item)| {
-            if i == 0 {
-                StyledSpan::chrome(item.text, item.style)
-            } else {
-                StyledSpan::text(item.text, item.style)
-            }
-        })
-        .collect::<Vec<_>>(),
+    lines.push(disclosure_header(
+        vec![
+            SlotText::new(format!("  {glyph}"), style),
+            SlotText::new(label, theme.action.primary),
+        ],
+        width,
     ));
     UnitAnchor::binary(1, marker.folded)
 }
@@ -4618,12 +4612,12 @@ mod tests {
     };
 
     use super::{
-        ActivityProjection, ActivityVisibility, AttachmentPreviews, AttachmentRows, CappedStream,
-        FoldStep, Grouping, MAX_TRANSCRIPT_SOURCE_LINE_ROWS, StyledLine, StyledSpan, TextBindings,
-        TextPosition, TranscriptCache, TranscriptDisclosure, TranscriptFolds, TranscriptGroups,
-        TranscriptTurnFolds, TranscriptView, UnitAnchor, UnitKey, UnitStart, layout_line,
-        message_fingerprint, push_superseded_message, push_user_message, render_activity,
-        render_message, split_oversized_line,
+        ActivityProjection, AttachmentPreviews, AttachmentRows, CappedStream, FoldStep, Grouping,
+        MAX_TRANSCRIPT_SOURCE_LINE_ROWS, StyledLine, StyledSpan, TextBindings, TextPosition,
+        TranscriptCache, TranscriptDisclosure, TranscriptFolds, TranscriptGroups,
+        TranscriptTurnFolds, TranscriptView, TranscriptVisibility, UnitAnchor, UnitKey, UnitStart,
+        layout_line, message_fingerprint, push_superseded_message, push_user_message,
+        render_activity, render_message, split_oversized_line,
     };
 
     thread_local! {
@@ -4646,7 +4640,7 @@ mod tests {
 
     /// A reader who asked to see every kind a Setting may hide, so a test
     /// about how an entry renders is never about whether it renders at all.
-    const SHOWING_EVERY_KIND: ActivityVisibility = ActivityVisibility {
+    const SHOWING_EVERY_KIND: TranscriptVisibility = TranscriptVisibility {
         compact_progress: false,
         reasoning: ReasoningVisibility::Shown,
         tool_calls: ToolCallVisibility::Shown,

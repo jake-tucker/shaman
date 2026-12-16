@@ -17,7 +17,7 @@ use crate::{
     events::SessionEvent,
     moves::{directory_name, move_pending_acknowledgement},
     session::{SessionEventTaken, UpdateRefused},
-    transcript::{ActivityVisibility, Grouping, TranscriptDisclosure, streams_live_output},
+    transcript::{Grouping, TranscriptDisclosure, TranscriptVisibility, streams_live_output},
 };
 
 impl ClientModel {
@@ -156,7 +156,7 @@ impl ClientModel {
                     folds,
                     groups,
                     turns,
-                    visibility: ActivityVisibility::of(&self.settings.transcript),
+                    visibility: TranscriptVisibility::of(&self.settings.transcript),
                     grouping: Grouping::of(&self.settings.transcript),
                 },
             )

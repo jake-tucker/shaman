@@ -449,7 +449,7 @@ impl fmt::Display for UnitKey {
             Self::SidekickPrompt { prompt, .. } => write!(formatter, "sidekick-prompt-{prompt}"),
             Self::SidekickAnswer { row, .. } => write!(formatter, "sidekick-answer-{row}"),
             Self::Group(id) => write!(formatter, "group-{id}"),
-            Self::TurnContinuation(id, message) => write!(formatter, "turn-fold-{id}-{message}"),
+            Self::TurnFoldAfterSteer(id, message) => write!(formatter, "turn-fold-{id}-{message}"),
             Self::TurnFold(id) => write!(formatter, "turn-fold-{id}"),
             Self::Provisional(id) => write!(formatter, "provisional-{id}"),
         }

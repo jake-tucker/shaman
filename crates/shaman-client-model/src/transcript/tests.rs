@@ -13,8 +13,8 @@ use shaman_protocol::{
 };
 
 use super::{
-    ActivityVisibility, FoldStep, GroupableKind, Grouping, PendingPrompt, TranscriptDisclosure,
-    TranscriptFolds, TranscriptGroups, TranscriptPlanner, TranscriptTurnFolds, TranscriptUnit,
+    FoldStep, GroupableKind, Grouping, PendingPrompt, TranscriptDisclosure, TranscriptFolds,
+    TranscriptGroups, TranscriptPlanner, TranscriptTurnFolds, TranscriptUnit, TranscriptVisibility,
     TurnState, UnitKey, resolved_fold_step,
 };
 
@@ -47,7 +47,7 @@ impl View {
             folds: &self.folds,
             groups: &self.groups,
             turns: &self.turns,
-            visibility: ActivityVisibility::of(&self.settings),
+            visibility: TranscriptVisibility::of(&self.settings),
             grouping: Grouping::of(&self.settings),
         }
     }

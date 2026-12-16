@@ -310,29 +310,27 @@ fn a_stopped_turns_marker_and_an_activity_of_a_kind_unknown_here_say_what_they_c
 }
 
 #[test]
-fn with_compact_progress_off_a_working_turn_shows_its_group_and_opens_in_place() {
+fn a_working_turn_opens_its_group_in_place() {
     let session = fixtures::session();
     let mut snapshot = fixtures::snapshot(&session, "Working");
     fixtures::worked(&mut snapshot);
     let (working, [built, testing]) = fixtures::still_working(&mut snapshot);
-    let (mut rt, _replies, _) = reading_under(&snapshot, |settings| {
-        settings.transcript.compact_progress = false
-    });
-
+    let (mut rt, _replies, _) = read(&snapshot);
+    let progress = marker_key(&fold_key(working));
     assert!(
-        !drawn(&rt, &fold_key(working)),
-        "a Turn still working has no fold"
+        !drawn(&rt, &group_key(built)),
+        "the work starts behind its live marker"
     );
-    let marker = element(&rt, &marker_key(&group_key(built)));
+    let marker = element(&rt, &progress);
     assert_eq!(
         marker.label.as_deref(),
-        Some("2 commands, running cargo test"),
-        "its Spinner said in words, with the member it names"
+        Some("Running cargo test, 2 commands"),
+        "the action leads the live marker"
     );
     assert_eq!(marker.expanded, Some(false));
     assert!(!drawn(&rt, &activity_key(testing)));
 
-    press(&mut rt, &marker_key(&group_key(built)));
+    press(&mut rt, &progress);
     assert_eq!(
         element(&rt, &marker_key(&group_key(built))).expanded,
         Some(true)

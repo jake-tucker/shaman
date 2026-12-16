@@ -580,10 +580,11 @@ fn a_turn_still_working_after_an_open_fold_keeps_its_rows() {
             message_id: replying.id,
         },
     ]);
+    let progress = UnitKey::TurnFold(working.id);
     session.turns.push(working);
     session.messages.extend([next.clone(), replying.clone()]);
-    session.activities.push(shipping.clone());
-    let model = detailed_transcript(&session);
+    session.activities.push(shipping);
+    let model = open_on(&session);
 
     let (_, open) = opens_in_place(&model, settled);
     assert_eq!(
@@ -593,10 +594,7 @@ fn a_turn_still_working_after_an_open_fold_keeps_its_rows() {
                 unit(UnitKey::Message(next.id)),
                 vec![UnitKey::Message(next.id)]
             ),
-            (
-                unit(UnitKey::Group(shipping.id())),
-                vec![UnitKey::Group(shipping.id())]
-            ),
+            (unit(progress), vec![progress]),
             (
                 unit(UnitKey::Message(replying.id)),
                 vec![UnitKey::Message(replying.id)]

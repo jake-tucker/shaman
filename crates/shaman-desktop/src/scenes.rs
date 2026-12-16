@@ -385,10 +385,9 @@ pub(crate) const SCENES: &[Scene] = &[
         let open = listed(w);
         let mut snapshot = fixtures::snapshot(&open, TITLES[0]);
         fixtures::worked(&mut snapshot);
-        let (turn, [built, _]) = fixtures::still_working(&mut snapshot);
+        let (turn, _) = fixtures::still_working(&mut snapshot);
         fixtures::open(w, snapshot);
         w.toggle_turn(turn);
-        w.press_group(built, true);
     }),
     // That Group's members open in place: the file read whole, highlighted; the command onto its last lines; the edit
     // onto its unified diff.
