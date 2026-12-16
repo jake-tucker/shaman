@@ -135,8 +135,8 @@ impl fmt::Display for PreviewError {
             Self::ViewportHeightFeedbackLoop { detail } => write!(
                 f,
                 "Preview rejected: {detail}. Use explicit heights (`px`, `rem`), aspect ratios, \
-                 or content-driven layout instead of viewport-height units (`vh`, `dvh`, `svh`, \
-                 `lvh`, `vb`, `vmin`, `vmax`)."
+                 or content-driven layout instead of viewport-height units \
+                 ({VIEWPORT_HEIGHT_UNITS_DISPLAY})."
             ),
             Self::BrowserUnavailable { reason, remedy } => write!(
                 f,
@@ -267,7 +267,7 @@ impl VisualPreviewService {
         let viewport_width = viewport_width.unwrap_or(DEFAULT_VIEWPORT_WIDTH_PX);
         validation::validate_inline_request(&html, viewport_width)?;
 
-        let start_generation = self.store.session_generation(session_id);
+        let (_in_flight, start_generation) = self.store.begin_render(session_id);
         let started = Instant::now();
         let _permit =
             tokio::time::timeout(self.config.timeout, self.semaphore.clone().acquire_owned())

@@ -140,8 +140,13 @@ fn scan_style_attributes(attrs: &str) -> Option<String> {
     let mut i = 0usize;
 
     while i < bytes.len() {
-        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+        let iter_start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || matches!(bytes[i], b'/' | b'>'))
+        {
             i += 1;
+        }
+        if i >= bytes.len() {
+            break;
         }
         let name_start = i;
         while i < bytes.len()
@@ -155,6 +160,9 @@ fn scan_style_attributes(attrs: &str) -> Option<String> {
             i += 1;
         }
         if i >= bytes.len() || bytes[i] != b'=' {
+            if i == iter_start {
+                i += 1;
+            }
             continue;
         }
         i += 1; // skip '='
@@ -300,14 +308,23 @@ fn is_css_ident_char(byte: u8) -> bool {
 
 fn advance_past_tag_end(bytes: &[u8], mut i: usize) -> usize {
     let mut quote: Option<u8> = None;
+    let mut after_eq = false;
     while i < bytes.len() {
         let b = bytes[i];
         match quote {
-            Some(q) if b == q => quote = None,
+            Some(q) if b == q => {
+                quote = None;
+                after_eq = false;
+            }
             Some(_) => {}
-            None if matches!(b, b'"' | b'\'') => quote = Some(b),
             None if b == b'>' => return i + 1,
-            None => {}
+            None if b == b'=' => after_eq = true,
+            None if b.is_ascii_whitespace() => {}
+            None if after_eq && matches!(b, b'"' | b'\'') => {
+                quote = Some(b);
+                after_eq = false;
+            }
+            None => after_eq = false,
         }
         i += 1;
     }
@@ -424,6 +441,36 @@ mod tests {
             "<div title=\"日本語→🚀\" style=\"content:'→'; block-size: 80dvb\">→</div>",
             "<style>/* 🚀 */ section { min-block-size: 50svb; }</style>",
             "<style>.card { max-block-size: 90lvb; }</style>",
+        ] {
+            let err = validate_inline_request(rejected_html, 760).expect_err(&format!(
+                "expected viewport-height rejection for: {rejected_html}"
+            ));
+            assert!(
+                matches!(err, PreviewError::ViewportHeightFeedbackLoop { .. }),
+                "unexpected error for {rejected_html}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn terminates_on_malformed_and_unquoted_quote_attributes() {
+        for valid_html in [
+            "<p title=don't>text</p>",
+            "<td width=5\" class=x>cell</td>",
+            "<a href=foo\"bar>baz\">x</a>",
+            "<div \"a>b\" x>y</div>",
+            "<div === >ok</div>",
+            "<div data-x=\"a>b\" class=\"ok\">ok</div>",
+        ] {
+            validate_inline_request(valid_html, 760)
+                .unwrap_or_else(|err| panic!("unexpected rejection for {valid_html}: {err}"));
+        }
+
+        // Still detects viewport-height units inside or after malformed/unquoted-quote tags.
+        for rejected_html in [
+            "<p title=don't>text</p><style>body { height: 100vh; }</style>",
+            "<td width=5\" style=\"height: 100vh\">cell</td>",
+            "<div data-x=\"a>b\" style=\"min-height: 80dvh\">tall</div>",
         ] {
             let err = validate_inline_request(rejected_html, 760).expect_err(&format!(
                 "expected viewport-height rejection for: {rejected_html}"

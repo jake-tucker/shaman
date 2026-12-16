@@ -50,6 +50,28 @@ struct StoreInner {
     /// Renders that started under an older generation are discarded on
     /// completion instead of lingering until TTL expiry.
     generations: HashMap<SessionId, (u64, SessionTimestamp)>,
+    /// Count of in-flight preview renders per Session so `prune_expired_locked`
+    /// never evicts a Session's generation counter while a render is active.
+    in_flight: HashMap<SessionId, usize>,
+}
+
+/// RAII guard keeping a Session's generation counter pinned while a preview
+/// render is in flight.
+pub(crate) struct InFlightRenderGuard {
+    inner: Arc<Mutex<StoreInner>>,
+    session_id: SessionId,
+}
+
+impl Drop for InFlightRenderGuard {
+    fn drop(&mut self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = guard.in_flight.get_mut(&self.session_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                guard.in_flight.remove(&self.session_id);
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -65,21 +87,31 @@ impl PreviewStore {
             inner: Arc::new(Mutex::new(StoreInner {
                 entries: HashMap::new(),
                 generations: HashMap::new(),
+                in_flight: HashMap::new(),
             })),
             clock,
             ttl,
         }
     }
 
-    /// Current discard generation for `session_id`, captured before launching a
-    /// preview render so late completions after settlement or deletion can be
-    /// detected and discarded.
-    pub(crate) fn session_generation(&self, session_id: SessionId) -> u64 {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard
+    /// Marks a render as in flight for `session_id` and returns an RAII guard
+    /// alongside the Session's current discard generation. While the guard is
+    /// held, `prune_expired_locked` preserves the Session's generation entry so
+    /// a TTL sweep cannot cause a live render to be falsely dropped.
+    pub(crate) fn begin_render(&self, session_id: SessionId) -> (InFlightRenderGuard, u64) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        *guard.in_flight.entry(session_id).or_insert(0) += 1;
+        let generation = guard
             .generations
             .get(&session_id)
-            .map_or(0, |(generation, _)| *generation)
+            .map_or(0, |(generation, _)| *generation);
+        (
+            InFlightRenderGuard {
+                inner: Arc::clone(&self.inner),
+                session_id,
+            },
+            generation,
+        )
     }
 
     /// Inserts a newly captured preview only if `session_id` has not been
@@ -123,7 +155,7 @@ impl PreviewStore {
     /// Inserts a newly captured preview unconditionally (for unit tests).
     #[cfg(test)]
     pub(crate) fn insert(&self, preview: StoredPreview) {
-        let generation = self.session_generation(preview.session_id);
+        let (_guard, generation) = self.begin_render(preview.session_id);
         let _ = self.insert_if_generation(preview, generation);
     }
 
@@ -211,6 +243,7 @@ fn prune_expired_locked(inner: &mut StoreInner, now: SessionTimestamp, ttl: Dura
         .retain(|_, entry| now.0.saturating_sub(entry.created_at.0) < ttl_ms);
     inner.generations.retain(|session_id, (_, updated_at)| {
         now.0.saturating_sub(updated_at.0) < ttl_ms
+            || inner.in_flight.get(session_id).copied().unwrap_or(0) > 0
             || inner
                 .entries
                 .values()
@@ -291,5 +324,31 @@ mod tests {
         hand.advance(Duration::from_secs(60));
         assert_eq!(store.expire_abandoned(), 1);
         assert!(store.get(session_b, &p_b.id).is_none());
+    }
+
+    #[test]
+    fn in_flight_render_survives_ttl_sweep_of_previous_discard_generation() {
+        let (clock, hand) = ServerClock::manual();
+        let store = PreviewStore::new(clock.clone(), Duration::from_secs(60));
+        let session = SessionId::new();
+
+        // Previous turn settled at t=0, bumping generation to 1.
+        assert_eq!(store.discard_for_session(session), 0);
+
+        // Just before the TTL of that discard record, a new render starts.
+        hand.advance(Duration::from_secs(59));
+        let (guard, start_gen) = store.begin_render(session);
+        assert_eq!(start_gen, 1);
+
+        // Clock crosses TTL and a sweep runs while the render is still in flight.
+        hand.advance(Duration::from_secs(2));
+        store.expire_abandoned();
+
+        // Render completes: generation was pinned by the in-flight guard, so it stores cleanly.
+        let preview = sample_preview(session, clock.now());
+        let id = preview.id.clone();
+        assert!(store.insert_if_generation(preview, start_gen));
+        drop(guard);
+        assert!(store.get(session, &id).is_some());
     }
 }
