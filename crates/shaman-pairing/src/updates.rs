@@ -7,10 +7,9 @@
 //! `OfferedRelays`, `PairingHealth`, and `pairing-wire.json` remain unchanged.
 
 use std::{
-    collections::BTreeSet,
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     fmt,
-    net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6},
+    net::{IpAddr, SocketAddr},
     num::NonZeroU16,
 };
 
@@ -153,7 +152,7 @@ impl DirectIpOffer {
         ports: DirectPorts,
         policy: DirectAddressPolicy,
     ) -> Result<Self, crate::DirectAddressRejection> {
-        let raw = canonical_socket_addr(ip, ports.tcp.get());
+        let raw = IpEndpointKey::new(ip, ports).tcp_socket_addr();
         let normalized = policy.normalize_socket_addr(raw)?;
         Ok(Self {
             ip: normalized.ip(),
@@ -173,7 +172,7 @@ impl DirectIpOffer {
 
     /// TCP socket address for dialing.
     pub fn tcp_socket_addr(&self) -> SocketAddr {
-        canonical_socket_addr(self.ip, self.ports.tcp.get())
+        self.key().tcp_socket_addr()
     }
 
     /// Projects this offer into a [`DirectIpEndpoint`] with `provenance`.
@@ -268,8 +267,9 @@ pub enum DirectListenerOffer {
     },
     Open {
         /// Authoritative sorted, deduplicated automatic IP endpoints (0..=64).
-        /// An empty list explicitly withdraws previously learned automatic IPs.
-        #[serde(default)]
+        /// Required on `Open` (omission is rejected so a malformed payload
+        /// cannot silently withdraw automatic IPs); an explicit empty list
+        /// withdraws previously learned automatic IPs.
         addresses: Vec<DirectIpOffer>,
         /// Authoritative configured persistent hostnames (0..=16).
         #[serde(default)]
@@ -311,8 +311,9 @@ impl DirectListenerOffer {
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 pub struct StagedPairingUpdate {
     /// Current direct listener state, automatic IP endpoints, and configured
-    /// hostnames.
-    #[serde(default)]
+    /// hostnames. Required on every `PairingUpdate` (omission is rejected so a
+    /// malformed payload cannot silently default to `Closed` and suspend manual
+    /// direct ways).
     pub direct: DirectListenerOffer,
     /// Relays this Serving Server currently Serves through.
     pub relays: Vec<String>,
@@ -1164,13 +1165,6 @@ fn reconcile_hostnames(
     kept
 }
 
-fn canonical_socket_addr(ip: IpAddr, port: u16) -> SocketAddr {
-    match ip.to_canonical() {
-        IpAddr::V4(v4) => SocketAddr::V4(SocketAddrV4::new(v4, port)),
-        IpAddr::V6(v6) => SocketAddr::V6(SocketAddrV6::new(v6, port, 0, 0)),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use http_body_util::Full;
@@ -1474,6 +1468,36 @@ mod tests {
         assert_eq!(
             validate_pairing_update(&bad_relay),
             Err(PairingUpdateValidationError::InvalidRelay)
+        );
+    }
+
+    #[test]
+    fn missing_direct_or_missing_open_addresses_are_rejected_instead_of_defaulting() {
+        // Missing `direct` must NOT default to Closed (which would suspend manual ways).
+        let missing_direct =
+            br#"{"relays":[],"capabilities":["sessions:read"],"posture_ceiling":"ask"}"#;
+        assert_eq!(
+            parse_pairing_update_line(missing_direct),
+            Err(PairingUpdateValidationError::MalformedJson)
+        );
+
+        // `direct.state = "open"` without `addresses` must NOT default to empty
+        // (which would withdraw automatic IPs).
+        let missing_open_addresses = br#"{"direct":{"state":"open","hostnames":[]},"relays":[],"capabilities":["sessions:read"],"posture_ceiling":"ask"}"#;
+        assert_eq!(
+            parse_pairing_update_line(missing_open_addresses),
+            Err(PairingUpdateValidationError::MalformedJson)
+        );
+
+        // Explicit empty `addresses: []` on `open` IS valid (authoritative empty).
+        let explicit_empty_open = br#"{"direct":{"state":"open","addresses":[]},"relays":[],"capabilities":["sessions:read"],"posture_ceiling":"ask"}"#;
+        let parsed = parse_pairing_update_line(explicit_empty_open).unwrap();
+        assert_eq!(
+            parsed.direct,
+            DirectListenerOffer::Open {
+                addresses: vec![],
+                hostnames: vec![],
+            }
         );
     }
 }

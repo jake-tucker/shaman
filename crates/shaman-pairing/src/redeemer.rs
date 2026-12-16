@@ -35,13 +35,14 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::{
-    Behind, BoxError, DirectAddressPolicy, DirectEndpointKey, DirectIpOffer, EnrollmentPhase,
-    EnrollmentRequest, FORWARDED_AUTHOR_PROOF_HEADER, FORWARDED_PEER_HEADER, GivenRelays, Identity,
-    IdentityMaterial, IpProvenance, Keepalive, OFFERED_RELAYS_PATH, OfferedRelays,
-    PAIRING_ANSWER_BUDGET, PAIRING_UPDATES_PATH, PAIRING_WITHDRAWAL_PATH, PEER_API_PREFIX,
-    PairingFailure, PairingHealth, PairingProtocol, PairingUpdateStream, PairingUpdateStreamError,
-    ParsedInvite, RelayWays, STREAMS_AT_ONCE, StagedDirectWay, StagedWay, StoredDirectWays,
-    ToldOffer, TransportSupport, WslTransport, author_header, canonical_relay,
+    Behind, BoxError, DirectAddressPolicy, DirectDialLimits, DirectEndpointKey, DirectIpOffer,
+    EnrollmentPhase, EnrollmentRequest, FORWARDED_AUTHOR_PROOF_HEADER, FORWARDED_PEER_HEADER,
+    GivenRelays, HostResolver, HostnameKey, Identity, IdentityMaterial, IpProvenance, Keepalive,
+    OFFERED_RELAYS_PATH, OfferedRelays, OsHostResolver, PAIRING_ANSWER_BUDGET,
+    PAIRING_UPDATES_PATH, PAIRING_WITHDRAWAL_PATH, PEER_API_PREFIX, PairingFailure, PairingHealth,
+    PairingProtocol, PairingUpdateStream, PairingUpdateStreamError, ParsedInvite, RelayWays,
+    STREAMS_AT_ONCE, StagedDirectWay, StagedWay, StoredDirectWays, ToldOffer, TransportSupport,
+    WslTransport, author_header, canonical_relay,
     client::{
         Answer, AnswerBody, Answered, AttemptFailures, CheckedConnection, DeliveryDecision,
         DeliveryPolicy, DirectProxies, Following, NoAnswer, PairingHttpClient, PinnedTls,
@@ -384,6 +385,12 @@ pub struct Redeemer {
     awaited_body_bytes: usize,
     /// Which proxy, if any, each direct way of a Remote is dialled through.
     direct_proxies: DirectProxies,
+    /// Injectable OS hostname resolver for per-dial hostname resolution
+    /// (defaults to [`OsHostResolver`], never caching DNS answers across dials).
+    host_resolver: Arc<dyn HostResolver>,
+    /// Injectable bounds for concurrent direct attempts, stagger, per-attempt
+    /// timeout, and DNS lookup limits.
+    direct_dial_limits: DirectDialLimits,
     /// Whether what it carries to a Remote asks for its answer gzipped.
     asks_gzip: bool,
     /// The Relays a Relay way of a Remote is reached through, once given.
@@ -452,6 +459,8 @@ impl Redeemer {
             awaited_at_once: AWAITED_AT_ONCE,
             awaited_body_bytes: AWAITED_BODY_BYTES,
             direct_proxies: DirectProxies::from_environment(),
+            host_resolver: Arc::new(OsHostResolver::default()),
+            direct_dial_limits: DirectDialLimits::default(),
             asks_gzip: true,
             relays: GivenRelays::default(),
             wsl_transport: platform_wsl_transport(),
@@ -474,6 +483,20 @@ impl Redeemer {
     /// through.
     pub fn with_direct_proxies(mut self, proxies: DirectProxies) -> Self {
         self.direct_proxies = proxies;
+        self
+    }
+
+    /// Sets the [`HostResolver`] used for per-dial hostname resolution during
+    /// staged direct retries (defaults to [`OsHostResolver`]).
+    pub fn with_host_resolver(mut self, resolver: Arc<dyn HostResolver>) -> Self {
+        self.host_resolver = resolver;
+        self
+    }
+
+    /// Sets the [`DirectDialLimits`] used for bounded concurrent direct retries
+    /// (defaults to [`DirectDialLimits::default`]).
+    pub fn with_direct_dial_limits(mut self, limits: DirectDialLimits) -> Self {
+        self.direct_dial_limits = limits;
         self
     }
 
@@ -825,14 +848,7 @@ impl Redeemer {
         if !stored.direct_ways.is_suspended() {
             for direct_key in &stored.direct_ways.answered_direct {
                 if let DirectEndpointKey::Ip(ip_key) = direct_key {
-                    let way = Way::Direct(match ip_key.ip.to_canonical() {
-                        std::net::IpAddr::V4(v4) => std::net::SocketAddr::V4(
-                            std::net::SocketAddrV4::new(v4, ip_key.ports.tcp.get()),
-                        ),
-                        std::net::IpAddr::V6(v6) => std::net::SocketAddr::V6(
-                            std::net::SocketAddrV6::new(v6, ip_key.ports.tcp.get(), 0, 0),
-                        ),
-                    });
+                    let way = Way::Direct(ip_key.tcp_socket_addr());
                     if stored.remote.ways.contains(&way) && !new_answered.contains(&way) {
                         new_answered.push(way);
                     }
@@ -857,13 +873,24 @@ impl Redeemer {
 
         let current_name = stored.remote.name.clone();
         let dialling_ways = stored.dialling_order(policy);
-        let after_direct_candidates: HashSet<DirectEndpointKey> = stored
-            .staged_dialling_order(policy)
-            .into_iter()
+        let staged_plan = stored.staged_dialling_order(policy);
+        let after_direct_candidates: HashSet<DirectEndpointKey> = staged_plan
+            .iter()
             .filter_map(|way| match way {
                 StagedWay::Direct(direct) => Some(direct.key()),
                 StagedWay::Wsl { .. } | StagedWay::Relay(_) => None,
             })
+            .collect();
+        let active_hostname_keys: HashSet<HostnameKey> = staged_plan
+            .iter()
+            .filter_map(|way| match way {
+                StagedWay::Direct(StagedDirectWay::Hostname(host)) => Some(host.key()),
+                _ => None,
+            })
+            .collect();
+        let staged_direct_ways: Vec<StagedWay> = staged_plan
+            .into_iter()
+            .filter(|way| !matches!(way, StagedWay::Relay(_)))
             .collect();
         let direct_candidates_changed = after_direct_candidates != before_direct_candidates;
         let direct_suspended = stored.direct_ways.is_suspended();
@@ -905,6 +932,13 @@ impl Redeemer {
                 update.discovery_secret.as_ref(),
             );
 
+        // Mark `unstored` BEFORE releasing `self.changing()` so a concurrent
+        // `flush_pending_writes_sync()` or `shutdown()` can never miss this
+        // mutation.
+        if ways_changed || grant_changed {
+            self.told.unstored.store(true, Ordering::SeqCst);
+        }
+
         drop(_changing);
 
         // Always tick `grants_said` so equal-final grant edits wake
@@ -914,31 +948,46 @@ impl Redeemer {
             self.told_changes
                 .send_modify(|changes| *changes = changes.wrapping_add(1));
             self.note_listing_change();
-            self.store_told_soon();
+            self.schedule_told_store();
         }
 
-        // Coalesce one bounded active direct retry when the active direct dial
-        // candidates actually changed (or unsuspended) during active Relay use.
-        // Never probe idle remotes, suspended direct ways, or unchanged offers.
-        let direct_retry_triggered = if direct_candidates_changed && !direct_suspended {
-            if let Some(strong_client) = fence.client.upgrade() {
-                let active_direct: Vec<Way> = dialling_ways
-                    .iter()
-                    .filter(|way| matches!(way, Way::Direct(_) | Way::Wsl { .. }))
-                    .cloned()
-                    .collect();
-                let active_relays: Vec<Way> = dialling_ways
-                    .iter()
-                    .filter(|way| matches!(way, Way::Relay(_)))
-                    .cloned()
-                    .collect();
-                strong_client.retry_direct_on_changed_offer(
-                    &active_direct,
-                    &active_relays,
-                    self.protocol,
-                )
-            } else {
+        // Handle active direct retry lifecycle:
+        // - On `Closed` (`direct_suspended`), immediately cancel any in-flight
+        //   retry, clear any queued `pending_offer`, and drop any ephemeral
+        //   standing hostname connection so suspended manual ways are never dialled.
+        // - Otherwise prune withdrawn standing hostname connections and, when
+        //   active direct candidates changed (IPs or hostnames) during active
+        //   Relay use, coalesce one bounded active direct retry via
+        //   `dial_staged_ways`.
+        let direct_retry_triggered = if let Some(strong_client) = fence.client.upgrade() {
+            if direct_suspended {
+                strong_client.cancel_direct_retry(true);
                 false
+            } else {
+                strong_client.prune_standing_hostname(&active_hostname_keys);
+                if direct_candidates_changed {
+                    let active_relays: Vec<Way> = dialling_ways
+                        .iter()
+                        .filter(|way| matches!(way, Way::Relay(_)))
+                        .cloned()
+                        .collect();
+                    let redeemer_for_success = self.clone();
+                    let remote_for_success = followed.clone();
+                    let on_success = Arc::new(move |endpoint_key: DirectEndpointKey| {
+                        let _ = redeemer_for_success
+                            .note_direct_endpoint_success(&remote_for_success, endpoint_key);
+                    });
+                    strong_client.retry_direct_on_changed_offer(
+                        &staged_direct_ways,
+                        &active_relays,
+                        self.protocol,
+                        Arc::clone(&self.host_resolver),
+                        self.direct_dial_limits,
+                        Some(on_success),
+                    )
+                } else {
+                    false
+                }
             }
         } else {
             false
@@ -979,9 +1028,12 @@ impl Redeemer {
         stored.direct_ways.note_direct_success(key);
         let changed = stored.direct_ways != before;
         drop(remotes);
+        if changed {
+            self.told.unstored.store(true, Ordering::SeqCst);
+        }
         drop(_changing);
         if changed {
-            self.store_told_soon();
+            self.schedule_told_store();
         }
         changed
     }
@@ -999,18 +1051,6 @@ impl Redeemer {
         remote: &mut StoredRemote,
         client: Arc<PairingHttpClient>,
     ) -> Followed {
-        self.follow_staged_pairing_updates_at(remote, client, PAIRING_UPDATES_PATH)
-            .await
-    }
-
-    /// Like [`Self::follow_staged_pairing_updates`], targeting `path` (useful
-    /// when a test harness mounts the staged handler on a custom route).
-    pub async fn follow_staged_pairing_updates_at(
-        &self,
-        remote: &mut StoredRemote,
-        client: Arc<PairingHttpClient>,
-        path: &str,
-    ) -> Followed {
         let protocol = self.protocol;
         let held = Arc::downgrade(&client);
         let mut interest = client.interest.subscribe();
@@ -1020,7 +1060,7 @@ impl Redeemer {
 
         let first = tokio::time::timeout(self.timings.handshake_timeout, async {
             let asking = || {
-                let mut request = Request::get(path)
+                let mut request = Request::get(PAIRING_UPDATES_PATH)
                     .body(RequestBody::default())
                     .expect("asking for pairing updates is well formed");
                 request.headers_mut().extend(protocol.stated());
@@ -1072,6 +1112,7 @@ impl Redeemer {
                 self.hooked(|hooks| hooks.told(self, &*remote, &client, initial.offer));
             }
             PairingUpdateApplyOutcome::RejectedInvalidUpdate => return Followed::Refused,
+            PairingUpdateApplyOutcome::RejectedStaleNetwork => return Followed::Lost,
             _ => return Followed::LetGo,
         }
 
@@ -1096,6 +1137,9 @@ impl Redeemer {
                             }
                             PairingUpdateApplyOutcome::RejectedInvalidUpdate => {
                                 return Followed::Refused;
+                            }
+                            PairingUpdateApplyOutcome::RejectedStaleNetwork => {
+                                return Followed::Lost;
                             }
                             _ => return Followed::LetGo,
                         }
@@ -1332,7 +1376,7 @@ impl Redeemer {
         }
         if let Err(error) = write_private_json(&self.data_dir.join(REMOTES_FILE), &self.records()) {
             self.told.unstored.store(true, Ordering::SeqCst);
-            tracing::warn!("could not flush pending Remote records to disk: {error:#}");
+            tracing::warn!("could not flush pending remote records to disk: {error:#}");
         }
     }
 
@@ -2591,6 +2635,9 @@ impl Redeemer {
             let epoch = told.entry(PairingKey::of(followed)).or_default();
             *epoch = epoch.wrapping_add(1);
         }
+        if changed {
+            self.told.unstored.store(true, Ordering::SeqCst);
+        }
         drop(_changing);
         self.note_grant_said();
         if !changed {
@@ -2599,7 +2646,7 @@ impl Redeemer {
         self.told_changes
             .send_modify(|changes| *changes = changes.wrapping_add(1));
         self.note_listing_change();
-        self.store_told_soon();
+        self.schedule_told_store();
         true
     }
 
@@ -2716,14 +2763,13 @@ impl Redeemer {
             .map(|stored| stored.remote.grant())
     }
 
-    /// Has the Remotes' records stored once the store interval has passed,
-    /// where what they told of the Relays they Serve through has yet to be:
-    /// so however often they tell, the records are stored at most once each
-    /// interval, and never on the async workers. What was told meanwhile
-    /// holds at once, and is stored with whatever else is stored first.
-    fn store_told_soon(&self) {
-        self.told.unstored.store(true, Ordering::SeqCst);
-        if self.told.storing.swap(true, Ordering::SeqCst) {
+    /// Schedules a batched background flush once the store interval has passed
+    /// (assuming the caller already set `self.told.unstored = true` while
+    /// holding `self.changing()`).
+    fn schedule_told_store(&self) {
+        if self.told.stopped.load(Ordering::SeqCst)
+            || self.told.storing.swap(true, Ordering::SeqCst)
+        {
             return;
         }
         let controller = self.clone();
@@ -2731,11 +2777,13 @@ impl Redeemer {
             loop {
                 tokio::time::sleep(controller.told.store_interval).await;
                 if controller.told.stopped.load(Ordering::SeqCst) {
+                    controller.told.storing.store(false, Ordering::SeqCst);
                     return;
                 }
                 controller.store_told().await;
                 controller.told.storing.store(false, Ordering::SeqCst);
-                if !controller.told.unstored.load(Ordering::SeqCst)
+                if controller.told.stopped.load(Ordering::SeqCst)
+                    || !controller.told.unstored.load(Ordering::SeqCst)
                     || controller.told.storing.swap(true, Ordering::SeqCst)
                 {
                     return;
@@ -2744,26 +2792,18 @@ impl Redeemer {
         });
     }
 
-    /// Stores the Remotes' records as they stand where what they told of the
-    /// Relays they Serve through has yet to be, on a thread of its own; one
-    /// that cannot be stored is tried again an interval later.
+    /// Stores the Remotes' records on a blocking thread via
+    /// [`Self::flush_pending_writes_sync`], checking and clearing `unstored`
+    /// strictly while holding `self.changing()` so concurrent flushes or
+    /// orderly shutdown can never race and lose a pending write.
     async fn store_told(&self) {
-        if !self.told.unstored.swap(false, Ordering::SeqCst) {
-            return;
-        }
         let controller = self.clone();
-        let stored = tokio::task::spawn_blocking(move || {
-            let _changing = controller.changing();
-            write_private_json(
-                &controller.data_dir.join(REMOTES_FILE),
-                &controller.records(),
-            )
+        if let Err(error) = tokio::task::spawn_blocking(move || {
+            controller.flush_pending_writes_sync();
         })
         .await
-        .unwrap_or_else(|error| Err(anyhow::anyhow!("the store was given up: {error}")));
-        if let Err(error) = stored {
-            self.told.unstored.store(true, Ordering::SeqCst);
-            tracing::warn!("could not store the Relays a Remote Serves through: {error:#}");
+        {
+            tracing::warn!("could not finish scheduled remote records flush: {error}");
         }
     }
 
@@ -3611,14 +3651,7 @@ impl StoredRemote {
         if self.direct_ways.tracked && !self.direct_ways.is_suspended() {
             for key in &self.direct_ways.answered_direct {
                 if let DirectEndpointKey::Ip(ip_key) = key {
-                    let way = Way::Direct(match ip_key.ip.to_canonical() {
-                        std::net::IpAddr::V4(v4) => std::net::SocketAddr::V4(
-                            std::net::SocketAddrV4::new(v4, ip_key.ports.tcp.get()),
-                        ),
-                        std::net::IpAddr::V6(v6) => std::net::SocketAddr::V6(
-                            std::net::SocketAddrV6::new(v6, ip_key.ports.tcp.get(), 0, 0),
-                        ),
-                    });
+                    let way = Way::Direct(ip_key.tcp_socket_addr());
                     if ways.contains(&way) && !answered.contains(&way) {
                         answered.push(way);
                     }
@@ -3754,6 +3787,7 @@ pub struct AwaitingAnswer {
 
 /// What came of following what a Serving Server tells of the Relays it
 /// Serves through.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Followed {
     /// Nothing asks it through the client any longer, or its Pairing no
     /// longer stands as it did: nothing more is followed.

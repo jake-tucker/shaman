@@ -8,7 +8,7 @@
 //! start.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     net::SocketAddr,
     pin::Pin,
@@ -59,7 +59,8 @@ use super::{
     relay_refusal, small_answer,
 };
 use crate::{
-    DirectAddressPolicy, DirectHostname, canonical_relay,
+    DirectAddressPolicy, DirectDialLimits, DirectEndpointKey, DirectHostname, HostResolver,
+    HostnameKey, StagedDirectWay, StagedWay, canonical_relay, dial_staged_ways,
     protocol::{SessionError, SessionErrorCode, Way},
 };
 
@@ -450,6 +451,10 @@ pub struct PairingHttpClient {
     pub dialer: WayDialer,
     /// The connection each way asked by so far is asked over.
     pub over_ways: StdMutex<HashMap<Way, Arc<SharedConnection>>>,
+    /// Ephemeral standing direct HTTP/2 connection established via hostname
+    /// resolution (never persisted to `remotes.json`), cleared when direct ways
+    /// are suspended (`Closed`) or the hostname is withdrawn.
+    pub standing_direct_hostname: StdMutex<Option<(HostnameKey, SocketAddr, Carrier)>>,
     /// In-flight way-race dials coalesced across concurrent callers sharing the
     /// same ways snapshot for this remote, preserving the direct/WSL head start
     /// racing relay ways without aborting concurrent single-way probes.
@@ -583,15 +588,37 @@ pub struct DirectRetry {
     pub trying: bool,
 }
 
+/// Callback invoked when a changed-offer direct retry proves a direct endpoint
+/// healthy, allowing [`crate::Redeemer`] to record the winning endpoint in
+/// surviving success history.
+pub type DirectRetrySuccessHook = Arc<dyn Fn(DirectEndpointKey) + Send + Sync>;
+
+/// Parameters for one coalesced changed-offer direct retry pass.
+pub struct ChangedOfferRetryRequest {
+    pub direct: Vec<StagedWay>,
+    pub relayed: Vec<Way>,
+    pub protocol: PairingProtocol,
+    pub resolver: Arc<dyn HostResolver>,
+    pub limits: DirectDialLimits,
+    pub on_success: Option<DirectRetrySuccessHook>,
+}
+
 /// Coalescing state for bounded active direct retries triggered by changed
 /// `PairingUpdate` offers while actively using a Relay.
 #[derive(Default)]
 pub struct ChangedOfferRetry {
-    /// Whether a changed-offer direct retry pass is currently running.
+    /// Whether a changed-offer direct retry worker task is currently running.
     pub trying: bool,
+    /// Monotonic generation bumped on every new offer or cancellation so an
+    /// in-flight pass is superseded immediately and cannot install a stale or
+    /// suspended carrier.
+    pub generation: u64,
+    /// Cancellation channel for the currently running pass; dropped immediately
+    /// on supersession or listener `Closed`.
+    pub cancel_current: Option<watch::Sender<()>>,
     /// Latest changed direct-way offer queued while a retry pass is already in
     /// flight, coalescing rapid updates into at most one follow-up pass.
-    pub pending_offer: Option<Vec<Way>>,
+    pub pending_offer: Option<ChangedOfferRetryRequest>,
 }
 
 impl PairingHttpClient {
@@ -630,6 +657,9 @@ impl PairingHttpClient {
             if let Some(standing) = self.over(way).standing() {
                 return Some((way.clone(), standing));
             }
+        }
+        if let Some((addr, standing)) = self.standing_hostname_direct() {
+            return Some((Way::Direct(addr), standing));
         }
         for way in &relayed {
             if let Some(standing) = self.over(way).standing() {
@@ -851,6 +881,66 @@ impl PairingHttpClient {
         });
     }
 
+    /// Returns a live ephemeral standing direct connection established via
+    /// hostname resolution, clearing it if closed.
+    pub fn standing_hostname_direct(&self) -> Option<(SocketAddr, Carrier)> {
+        let mut slot = self
+            .standing_direct_hostname
+            .lock()
+            .expect("standing hostname direct lock is not poisoned");
+        match slot.as_ref() {
+            Some((_, addr, carrier)) if !carrier.sender.is_closed() => Some((
+                *addr,
+                Carrier {
+                    standing: true,
+                    ..carrier.clone()
+                },
+            )),
+            Some(_) => {
+                *slot = None;
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Drops any ephemeral standing hostname direct connection whose
+    /// [`HostnameKey`] is no longer in `active_hostnames` (without interrupting
+    /// already in-flight requests).
+    pub fn prune_standing_hostname(&self, active_hostnames: &HashSet<HostnameKey>) {
+        let mut slot = self
+            .standing_direct_hostname
+            .lock()
+            .expect("standing hostname direct lock is not poisoned");
+        if let Some((key, _, _)) = slot.as_ref()
+            && !active_hostnames.contains(key)
+        {
+            *slot = None;
+        }
+    }
+
+    /// Immediately cancels any in-flight changed-offer direct retry pass and
+    /// clears any queued `pending_offer` (for example when the Serving listener
+    /// transitions to `Closed`, ensuring suspended manual ways are never
+    /// dialled). Optionally clears the ephemeral standing hostname connection.
+    pub fn cancel_direct_retry(&self, clear_standing_hostname: bool) {
+        {
+            let mut retry = self
+                .changed_offer_retry
+                .lock()
+                .expect("changed-offer direct retry lock is not poisoned");
+            retry.generation = retry.generation.wrapping_add(1);
+            retry.pending_offer = None;
+            drop(retry.cancel_current.take());
+        }
+        if clear_standing_hostname {
+            *self
+                .standing_direct_hostname
+                .lock()
+                .expect("standing hostname direct lock is not poisoned") = None;
+        }
+    }
+
     /// Whether any direct/WSL way in `direct` currently has a live standing
     /// HTTP/2 connection.
     pub fn has_standing_direct(&self, direct: &[Way]) -> bool {
@@ -858,6 +948,39 @@ impl PairingHttpClient {
             matches!(way, Way::Direct(_) | Way::Wsl { .. })
                 && self.dialer.dials(way)
                 && self.over(way).standing().is_some()
+        })
+    }
+
+    /// Whether any staged direct way (literal IP, hostname, or WSL) currently
+    /// has a live standing HTTP/2 connection.
+    pub fn has_standing_direct_staged(&self, direct: &[StagedWay]) -> bool {
+        let standing_host = {
+            let mut slot = self
+                .standing_direct_hostname
+                .lock()
+                .expect("standing hostname direct lock is not poisoned");
+            match slot.as_ref() {
+                Some((key, _, carrier)) if !carrier.sender.is_closed() => Some(key.clone()),
+                Some(_) => {
+                    *slot = None;
+                    None
+                }
+                None => None,
+            }
+        };
+        direct.iter().any(|way| match way {
+            StagedWay::Wsl { port } => {
+                let w = Way::Wsl { port: *port };
+                self.dialer.dials(&w) && self.over(&w).standing().is_some()
+            }
+            StagedWay::Direct(StagedDirectWay::Ip(ip)) => {
+                let w = Way::Direct(ip.tcp_socket_addr());
+                self.dialer.dials(&w) && self.over(&w).standing().is_some()
+            }
+            StagedWay::Direct(StagedDirectWay::Hostname(host)) => {
+                standing_host.as_ref() == Some(&host.key())
+            }
+            StagedWay::Relay(_) => false,
         })
     }
 
@@ -870,138 +993,252 @@ impl PairingHttpClient {
     }
 
     /// Coalesces ONE bounded active direct retry when a `PairingUpdate` changes
-    /// direct ways during active Relay use (Spec #1168, ADR-0119, #507).
+    /// direct ways (IPs, hostnames, or WSL) during active Relay use
+    /// (Spec #1168, ADR-0119, #507).
     ///
     /// Guarantees:
     /// - Never probes idle remotes: returns `false` unless a Relay connection
     ///   is currently standing and no direct connection is standing.
-    /// - Coalesces rapid offer updates into at most one in-flight retry task
-    ///   (plus at most one coalesced follow-up if the first attempt fails while
-    ///   a newer offer arrived).
-    /// - Verifies a compatible authenticated `GET /health` on the new direct
-    ///   connection before keeping it standing for subsequent requests; existing
-    ///   in-flight requests and streams on the Relay connection finish
-    ///   undisturbed.
+    /// - Uses [`dial_staged_ways`] with [`DirectDialLimits`] (4 concurrent
+    ///   direct attempts, 250 ms stagger, per-attempt timeout, 2 s DNS lookup,
+    ///   16 interleaved addresses per hostname) under ONE shared total
+    ///   `handshake_timeout` budget covering connect + TLS + HTTP/2 + full
+    ///   authenticated `GET /health` including response body read.
+    /// - Immediately cancels and supersedes any in-flight pass when a newer
+    ///   offer arrives (coalescing rapid updates into the single worker loop),
+    ///   and cancels cleanly when [`Self::cancel_direct_retry`] is called (e.g.
+    ///   on listener `Closed`).
     /// - Holds only a `Weak` reference to `self`, stopping immediately if
     ///   interest in the Remote ends.
     pub fn retry_direct_on_changed_offer(
         self: &Arc<Self>,
-        direct: &[Way],
+        direct: &[StagedWay],
         relayed: &[Way],
         protocol: PairingProtocol,
+        resolver: Arc<dyn HostResolver>,
+        limits: DirectDialLimits,
+        on_success: Option<DirectRetrySuccessHook>,
     ) -> bool {
-        let direct: Vec<Way> = direct
+        let direct: Vec<StagedWay> = direct
             .iter()
-            .filter(|way| matches!(way, Way::Direct(_) | Way::Wsl { .. }) && self.dialer.dials(way))
+            .filter(|way| match way {
+                StagedWay::Direct(StagedDirectWay::Ip(ip)) => {
+                    self.dialer.dials(&Way::Direct(ip.tcp_socket_addr()))
+                }
+                StagedWay::Direct(StagedDirectWay::Hostname(_)) => true,
+                StagedWay::Wsl { port } => self.dialer.dials(&Way::Wsl { port: *port }),
+                StagedWay::Relay(_) => false,
+            })
             .cloned()
             .collect();
         if direct.is_empty()
-            || self.has_standing_direct(&direct)
+            || self.has_standing_direct_staged(&direct)
             || !self.has_standing_relay(relayed)
         {
             return false;
         }
-        {
+        let req = ChangedOfferRetryRequest {
+            direct,
+            relayed: relayed.to_vec(),
+            protocol,
+            resolver,
+            limits,
+            on_success,
+        };
+        let (pass_gen, pass_cancel_rx) = {
             let mut retry = self
                 .changed_offer_retry
                 .lock()
                 .expect("changed-offer direct retry lock is not poisoned");
+            retry.generation = retry.generation.wrapping_add(1);
             if retry.trying {
-                retry.pending_offer = Some(direct);
+                // Coalesce onto the active worker AND cancel the superseded
+                // in-flight pass immediately so the newest offer starts at once.
+                retry.pending_offer = Some(req);
+                drop(retry.cancel_current.take());
                 self.direct_retries_coalesced.fetch_add(1, Ordering::AcqRel);
                 return false;
             }
+            let (cancel_tx, cancel_rx) = watch::channel(());
             retry.trying = true;
             retry.pending_offer = None;
-        }
+            retry.cancel_current = Some(cancel_tx);
+            (retry.generation, cancel_rx)
+        };
         self.direct_retries_started.fetch_add(1, Ordering::AcqRel);
 
         let weak_client = Arc::downgrade(self);
         let retry_state = Arc::clone(&self.changed_offer_retry);
         let handshake_timeout = self.dialer.handshake_timeout;
-        let relayed_ways = relayed.to_vec();
-        let mut interest = self.interest.subscribe();
+        let mut client_interest = self.interest.subscribe();
 
         tokio::spawn(async move {
-            let mut current_direct = direct;
+            let mut current_req = req;
+            let mut current_gen = pass_gen;
+            let mut current_cancel = pass_cancel_rx;
+
             loop {
+                let deadline = tokio::time::Instant::now() + handshake_timeout;
+                let (pass_wanted_tx, pass_wanted_rx) = watch::channel(());
+
+                // Run the entire pass (dial_staged_ways + authenticated
+                // GET /health + body read) under ONE shared total deadline and
+                // cancel immediately on client drop, supersession, or Closed.
                 let attempt = async {
-                    let Some(client) = weak_client.upgrade() else {
-                        return false;
-                    };
-                    if client.has_standing_direct(&current_direct)
-                        || !client.has_standing_relay(&relayed_ways)
+                    let client = weak_client.upgrade()?;
+                    if client.has_standing_direct_staged(&current_req.direct)
+                        || !client.has_standing_relay(&current_req.relayed)
                     {
-                        return false;
+                        return None;
                     }
-                    let connections: Vec<Arc<SharedConnection>> =
-                        current_direct.iter().map(|way| client.over(way)).collect();
+                    let tls = client.tls.clone();
+                    let dialer = client.dialer.clone();
                     drop(client);
-                    for connection in connections {
-                        let Ok(Ok(carrier)) =
-                            tokio::time::timeout(handshake_timeout, connection.carrier()).await
-                        else {
-                            continue;
-                        };
-                        let mut health_req = Request::get("/health")
-                            .body(RequestBody::default())
-                            .expect("health request is well formed");
-                        health_req.headers_mut().extend(protocol.stated());
-                        let healthy =
-                            match tokio::time::timeout(handshake_timeout, carrier.send(health_req))
+
+                    let Ok(winner) = dial_staged_ways(
+                        &current_req.direct,
+                        tls,
+                        dialer,
+                        Arc::clone(&current_req.resolver),
+                        current_req.limits,
+                        Wanted(pass_wanted_rx),
+                    )
+                    .await
+                    else {
+                        return None;
+                    };
+
+                    let mut health_req = Request::get("/health")
+                        .body(RequestBody::default())
+                        .expect("health request is well formed");
+                    health_req
+                        .headers_mut()
+                        .extend(current_req.protocol.stated());
+                    let healthy = match winner.carrier.clone().send(health_req).await {
+                        Ok(response)
+                            if response.status().is_success()
+                                && current_req.protocol.speaks_with_stated(response.headers()) =>
+                        {
+                            small_answer::<PairingHealth>(response)
                                 .await
-                            {
-                                Ok(Ok(response))
-                                    if response.status().is_success()
-                                        && protocol.speaks_with_stated(response.headers()) =>
-                                {
-                                    small_answer::<PairingHealth>(response).await.is_some_and(
-                                        |health| protocol.speaks_with(health.protocol_version),
-                                    )
-                                }
-                                _ => false,
-                            };
-                        if healthy {
-                            return true;
+                                .is_some_and(|health| {
+                                    current_req.protocol.speaks_with(health.protocol_version)
+                                })
                         }
-                        // Unhealthy or incompatible candidate: drop this
-                        // direct connection without revoking the pairing and
-                        // continue to the next candidate.
-                        connection.give_up_standing();
+                        _ => false,
+                    };
+                    if healthy {
+                        Some(winner)
+                    } else {
+                        if let Some(liveness) = &winner.carrier.liveness {
+                            liveness.give_up();
+                        }
+                        None
                     }
-                    false
                 };
 
-                let succeeded = tokio::select! {
+                let pass_result = tokio::select! {
                     biased;
-                    () = async { while interest.changed().await.is_ok() {} } => {
+                    () = async { while client_interest.changed().await.is_ok() {} } => {
+                        drop(pass_wanted_tx);
                         let mut retry = retry_state
                             .lock()
                             .expect("changed-offer direct retry lock is not poisoned");
                         retry.trying = false;
                         retry.pending_offer = None;
+                        retry.cancel_current = None;
                         return;
                     }
-                    ok = attempt => ok,
+                    () = async { while current_cancel.changed().await.is_ok() {} } => {
+                        drop(pass_wanted_tx);
+                        None
+                    }
+                    timed = tokio::time::timeout_at(deadline, attempt) => {
+                        drop(pass_wanted_tx);
+                        timed.ok().flatten()
+                    }
                 };
 
-                let next = {
+                let mut success_callback: Option<(DirectRetrySuccessHook, DirectEndpointKey)> =
+                    None;
+                let next_pass = {
                     let mut retry = retry_state
                         .lock()
                         .expect("changed-offer direct retry lock is not poisoned");
-                    if succeeded {
-                        retry.trying = false;
-                        retry.pending_offer = None;
-                        None
+                    let still_current = retry.generation == current_gen;
+                    if let Some(winner) = pass_result {
+                        if still_current && let Some(client) = weak_client.upgrade() {
+                            let endpoint_key = match &winner.way {
+                                StagedWay::Direct(StagedDirectWay::Ip(ip)) => {
+                                    client
+                                        .over(&Way::Direct(ip.tcp_socket_addr()))
+                                        .install_standing(winner.carrier);
+                                    Some(ip.direct_key())
+                                }
+                                StagedWay::Direct(StagedDirectWay::Hostname(host)) => {
+                                    if let Some(resolved_addr) = winner.resolved_address {
+                                        *client.standing_direct_hostname.lock().expect(
+                                            "standing hostname direct lock is not poisoned",
+                                        ) = Some((host.key(), resolved_addr, winner.carrier));
+                                    } else if let Some(liveness) = &winner.carrier.liveness {
+                                        liveness.give_up();
+                                    }
+                                    Some(host.direct_key())
+                                }
+                                StagedWay::Wsl { port } => {
+                                    client
+                                        .over(&Way::Wsl { port: *port })
+                                        .install_standing(winner.carrier);
+                                    None
+                                }
+                                StagedWay::Relay(_) => None,
+                            };
+                            if let (Some(cb), Some(key)) =
+                                (current_req.on_success.clone(), endpoint_key)
+                            {
+                                success_callback = Some((cb, key));
+                            }
+                            retry.trying = false;
+                            retry.pending_offer = None;
+                            retry.cancel_current = None;
+                            None
+                        } else {
+                            // Superseded or cancelled (e.g. Closed) before
+                            // install: drop the carrier without installing it.
+                            if let Some(liveness) = &winner.carrier.liveness {
+                                liveness.give_up();
+                            }
+                            if let Some(pending) = retry.pending_offer.take() {
+                                let (cancel_tx, cancel_rx) = watch::channel(());
+                                retry.cancel_current = Some(cancel_tx);
+                                Some((pending, retry.generation, cancel_rx))
+                            } else {
+                                retry.trying = false;
+                                retry.cancel_current = None;
+                                None
+                            }
+                        }
                     } else if let Some(pending) = retry.pending_offer.take() {
-                        Some(pending)
+                        let (cancel_tx, cancel_rx) = watch::channel(());
+                        retry.cancel_current = Some(cancel_tx);
+                        Some((pending, retry.generation, cancel_rx))
                     } else {
                         retry.trying = false;
+                        retry.cancel_current = None;
                         None
                     }
                 };
-                match next {
-                    Some(pending) => current_direct = pending,
+
+                if let Some((cb, key)) = success_callback {
+                    cb(key);
+                }
+
+                match next_pass {
+                    Some((pending, next_gen, next_cancel)) => {
+                        current_req = pending;
+                        current_gen = next_gen;
+                        current_cancel = next_cancel;
+                    }
                     None => return,
                 }
             }
@@ -1383,6 +1620,30 @@ impl SharedConnection {
             standing: true,
             ..carrier
         })
+    }
+
+    /// Installs an already-verified [`Carrier`] (for example from
+    /// [`crate::dial_staged_ways`] + authenticated `GET /health`) as the
+    /// standing connection for this way so subsequent requests reuse it
+    /// immediately.
+    pub fn install_standing(&self, carrier: Carrier) {
+        let number = self.made.fetch_add(1, Ordering::Relaxed) + 1;
+        let connection: MakingConnection =
+            futures_util::future::ready(Ok(carrier)).boxed().shared();
+        // Poll once synchronously so `connection.peek()` immediately yields
+        // `Some(Ok(carrier))` for `standing()`.
+        let _ = connection.clone().now_or_never();
+        let mut current = self
+            .current
+            .lock()
+            .expect("shared connection lock is not poisoned");
+        *current = Some(CurrentConnection {
+            number,
+            connection,
+            waiting: Weak::new(),
+            carried: true,
+            making: None,
+        });
     }
 
     /// Releases the currently standing connection, if any, without affecting
@@ -2184,6 +2445,7 @@ impl PairingHttpClient {
             tls,
             dialer,
             over_ways: StdMutex::default(),
+            standing_direct_hostname: StdMutex::default(),
             in_flight_dial: Arc::default(),
             remote_dials_started: AtomicU64::default(),
             remote_dials_coalesced: AtomicU64::default(),

@@ -406,6 +406,12 @@ impl IpEndpointKey {
             ports,
         }
     }
+
+    /// Canonical TCP socket address for this IP endpoint (normalized mapped
+    /// IPv4, zero IPv6 scope/flowinfo).
+    pub fn tcp_socket_addr(&self) -> SocketAddr {
+        canonical_socket_addr(self.ip, self.ports.tcp.get())
+    }
 }
 
 /// Canonical key across all direct way kinds (IP or hostname), used to detect
@@ -603,7 +609,7 @@ impl ManualIpEndpoint {
 
     /// TCP socket address of this endpoint.
     pub fn tcp_socket_addr(&self) -> SocketAddr {
-        canonical_socket_addr(self.ip, self.ports.tcp.get())
+        self.key().tcp_socket_addr()
     }
 }
 
@@ -726,7 +732,7 @@ impl DirectIpEndpoint {
 
     /// TCP socket address of this endpoint.
     pub fn tcp_socket_addr(&self) -> SocketAddr {
-        canonical_socket_addr(self.ip, self.ports.tcp.get())
+        self.key().tcp_socket_addr()
     }
 }
 

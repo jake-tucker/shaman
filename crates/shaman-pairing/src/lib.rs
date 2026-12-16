@@ -73,9 +73,9 @@ pub use client::SOCKET_USER_TIMEOUT;
 #[cfg(any(test, feature = "test-support"))]
 pub use client::test_enrollment_stand_in::EnrollmentStandIn;
 pub use client::{
-    AttemptFailure, AttemptFailures, Carrier, DeliveryDecision, DeliveryPolicy, PairingHttpClient,
-    PinnedTls, PrimaryUnreached, SOCKET_KEEPALIVE, SOCKET_KEEPALIVE_PROBES, StrongClient,
-    WayAttempt, WayDialer, enrollment_outcome_unknown,
+    AttemptFailure, AttemptFailures, Carrier, DeliveryDecision, DeliveryPolicy,
+    DirectRetrySuccessHook, PairingHttpClient, PinnedTls, PrimaryUnreached, SOCKET_KEEPALIVE,
+    SOCKET_KEEPALIVE_PROBES, StrongClient, WayAttempt, WayDialer, enrollment_outcome_unknown,
 };
 pub use direct_address::{
     DirectAddressPolicy, DirectAddressRejection, MAX_DIRECT_ADDRESSES, is_local_network_direct_ip,
