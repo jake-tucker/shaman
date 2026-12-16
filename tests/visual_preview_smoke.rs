@@ -804,40 +804,41 @@ async fn real_browser_captures_useful_screenshots_diagnostics_and_enforces_stric
         non_chartjs_vp.console
     );
 
-    // 12. Dedicated incomplete/broken image load fixture in real Chrome Headless Shell.
+    // 12. Incomplete and broken image loads + load-deadline timeout in real Chrome Headless Shell.
+    let lazy_asset = shaman::visual_preview::CapturedVisualAsset {
+        key: "assets/lazy-below-fold.png".to_owned(),
+        content_hash: "fedcba9876543210".to_owned(),
+        mime_type: "image/png".to_owned(),
+        bytes: Arc::from(swatch_png.as_slice()),
+    };
     let incomplete_load_html = r#"<!doctype html>
 <html>
 <body style="margin:0; padding:16px; background:#ffffff;">
   <img id="corrupt" src="data:image/png;base64,corrupt-bytes!!!" alt="Corrupt">
   <img id="revoked" alt="Revoked blob">
-  <img id="late" alt="Incomplete late">
+  <div style="height:4200px;"></div>
+  <img id="lazy" src="assets/lazy-below-fold.png" loading="lazy" width="40" height="40" alt="Deferred">
   <script>
     const blobUrl = URL.createObjectURL(new Blob(['not a png'], { type: 'image/png' }));
     URL.revokeObjectURL(blobUrl);
     document.getElementById('revoked').src = blobUrl;
-    // Empty/corrupt SVG data URI also fails to decode cleanly.
-    document.getElementById('late').src = 'data:image/svg+xml;base64,invalid!!!';
   </script>
 </body>
 </html>"#;
     let incomplete_res = runner
         .render(
-            &PreviewRequest::single(
-                incomplete_load_html.to_owned(),
-                DEFAULT_VIEWPORT_WIDTH_PX,
-                PreviewAppearance::Light,
-                Vec::new(),
-            ),
+            &PreviewRequest {
+                html: incomplete_load_html.to_owned(),
+                viewports: vec![PreviewViewportSpec::default_desktop()],
+                assets: vec![lazy_asset],
+                readiness_timeout: Duration::from_millis(300),
+                auto_animation_settle: Duration::from_millis(150),
+            },
             Duration::from_secs(20),
         )
         .await
         .expect("incomplete/broken image load fixture renders with diagnostics");
     let incomplete_vp = &incomplete_res.viewports[0];
-    assert!(
-        incomplete_vp.missing_resources.len() >= 2,
-        "expected broken/incomplete images reported in missing_resources, got: {:?}",
-        incomplete_vp.missing_resources
-    );
     assert!(
         incomplete_vp
             .missing_resources
@@ -847,12 +848,44 @@ async fn real_browser_captures_useful_screenshots_diagnostics_and_enforces_stric
         incomplete_vp.missing_resources
     );
     assert!(
-        incomplete_vp
-            .missing_resources
-            .iter()
-            .any(|r| r.url.starts_with("blob:") || r.url.starts_with("data:image/svg+xml")),
-        "expected revoked blob or invalid SVG image in missing_resources: {:?}",
+        incomplete_vp.missing_resources.iter().any(|r| {
+            r.url == "assets/lazy-below-fold.png"
+                && r.reason == "image did not finish loading before capture"
+        }),
+        "expected deferred lazy image to exercise incompleteImages path: {:?}",
         incomplete_vp.missing_resources
+    );
+
+    // 12b. Slow inline script exceeding readiness_timeout exercises `load_timed_out`
+    //      (without any `shaman.ready()` reference) and reports Deadline + timed_out.
+    let slow_load_html = r#"<!doctype html>
+<html>
+<body style="margin:0; padding:16px; background:#ffffff;">
+  <div id="slow" style="width:200px; height:60px; background:#0284c7;">slow load</div>
+  <script>
+    const stopAt = performance.now() + 550;
+    while (performance.now() < stopAt) {}
+  </script>
+</body>
+</html>"#;
+    let slow_load_res = runner
+        .render(
+            &PreviewRequest {
+                html: slow_load_html.to_owned(),
+                viewports: vec![PreviewViewportSpec::default_desktop()],
+                assets: Vec::new(),
+                readiness_timeout: Duration::from_millis(150),
+                auto_animation_settle: Duration::from_millis(100),
+            },
+            Duration::from_secs(20),
+        )
+        .await
+        .expect("slow-loading page exceeding readiness_timeout captures with Deadline diagnostic");
+    let slow_load_vp = &slow_load_res.viewports[0];
+    assert_eq!(slow_load_vp.readiness.kind, PreviewReadinessKind::Deadline);
+    assert!(
+        slow_load_vp.readiness.timed_out,
+        "expected load_timed_out to mark readiness.timed_out = true"
     );
 
     // 13. Six viewports of a stuck `shaman.ready()` page budget readiness across all
