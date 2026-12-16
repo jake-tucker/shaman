@@ -121,7 +121,7 @@ impl SessionStore {
                 Report::IssueContext(context) => record.owe_issue_context(context),
                 Report::PullRequest(context) => record.owe_pull_request_context(context),
                 // Owed all along, until a Provider had it.
-                Report::PullRequestWatch(_) => {
+                Report::PullRequestWatch(_) | Report::WorkflowWatch(_) => {
                     state.watch_report_refused(&self.storage, session_id);
                 }
                 report => record.held_reports.push_front(report),
@@ -130,7 +130,7 @@ impl SessionStore {
     }
 
     /// Takes up that `session_id`'s Provider has taken `reports` into
-    /// `turn_id`, which says what of them Watches of pull requests told, and
+    /// `turn_id`, which records what server watches reported, and
     /// brings `session_id` back from being set aside — and every Session above
     /// it, since the one a tree is listed by is its top-level Session — now
     /// that its Provider has taken Reports for its Agent, which is working on

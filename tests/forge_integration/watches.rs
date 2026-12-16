@@ -479,6 +479,16 @@ async fn neither_a_subagent_nor_a_sidekick_watches_a_pull_request() {
         (child, SessionErrorCode::SubagentSession),
         (sidekick, SessionErrorCode::SidekickWorkspaceSession),
     ] {
+        let response = watching
+            .ask(
+                Method::PUT,
+                &format!("/v1/sessions/{refused}/watches"),
+                Some(json!({"url":RUN_PAGE})),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let error: SessionError = response.json().await.unwrap();
+        assert_eq!(error.code, code);
         for method in [Method::PUT, Method::DELETE] {
             let response = watching
                 .ask(
@@ -714,8 +724,13 @@ async fn what_comes_of_a_pull_request_steers_a_turn_at_work() {
     assert_eq!(steered.turns.len(), 1);
     assert_eq!(steered.turns[0].status, TurnStatus::Active);
 
-    // Interrupting the Turn leaves the Watch: it is the Turn that was
-    // stopped.
+    // The two watches coexist. Interrupting active work preserves both.
+    serve_run(&watching, false);
+    let path = format!("/v1/sessions/{session_id}/watches");
+    let both: Value = watching
+        .answer(Method::PUT, &path, Some(json!({"url":RUN_PAGE})))
+        .await;
+    assert_eq!(both["watches"].as_array().unwrap().len(), 2);
     let interrupting = watching.interrupt(session_id);
     let (status, ()) = tokio::join!(interrupting, async {
         connected.next_interrupt().await.succeed();
@@ -729,7 +744,10 @@ async fn what_comes_of_a_pull_request_steers_a_turn_at_work() {
         .await;
     assert!(watched(&stopped.linked_pull_requests).is_some());
 
-    // Interrupting it Monitoring ends the Watch, and the Provider's with it.
+    let preserved: Value = watching.answer(Method::GET, &path, None).await;
+    assert_eq!(preserved, both);
+
+    // Interrupting Monitoring ends both along with the provider's watch.
     connected
         .emit_and_wait_until_observed(ProviderEvent::WatchStarted {
             watch_id: ProviderWatchId::new("build"),
@@ -756,6 +774,9 @@ async fn what_comes_of_a_pull_request_steers_a_turn_at_work() {
         .await;
     assert_eq!(watched(&ended.linked_pull_requests), None);
     assert_eq!(ended.linked_pull_requests.len(), 1);
+
+    let stopped: Value = watching.answer(Method::GET, &path, None).await;
+    assert_eq!(stopped["watches"], json!([]));
 
     // Watched again, it tells nothing of the conflict it told already.
     watching.watch(session_id, 7).await;
@@ -1671,5 +1692,154 @@ async fn a_pull_requests_checks_are_listed_by_name_where_they_are_asked_for() {
         .map(|request| request.query.matches("detailsUrl").count())
         .collect::<Vec<_>>();
     assert!(at_once.iter().all(|read| *read <= 4), "{at_once:?}");
+    watching.stop().await;
+}
+
+#[tokio::test]
+async fn server_watches_include_pull_requests_and_stop_without_unlinking() {
+    let mut watching = Watching::start(|timings| timings).await;
+    let (session, _) = watching.idle().await;
+    watching.watch_until(session, 7, Some("merged")).await;
+    let path = format!("/v1/sessions/{session}/watches");
+    let listed: Value = watching.answer(Method::GET, &path, None).await;
+    let watch = &listed["watches"][0];
+    assert_eq!(watch["kind"], "pull_request");
+    assert_eq!(watch["url"], "https://github.com/acme/widget/pull/7");
+    let after: Value = watching
+        .answer(Method::DELETE, &path, Some(json!({"id":watch["id"]})))
+        .await;
+    assert_eq!(after["watches"], json!([]));
+    assert!(
+        watching.listed(session).await.linked_pull_requests[0]
+            .watch
+            .is_none()
+    );
+    watching.stop().await;
+}
+
+const RUN_PAGE: &str = "https://github.com/acme/widget/actions/runs/41";
+
+fn serve_run(watching: &Watching, done: bool) {
+    let status = if done { "completed" } else { "in_progress" };
+    let run = json!({"id":41,"run_attempt":1,"run_number":42,"workflow_id":7, "name":"Deploy", "head_branch":"main", "head_sha":"a".repeat(40), "status":status, "conclusion":done.then_some("failure"),"event":"push","created_at":"2026-12-01T10:00:00Z","html_url":RUN_PAGE});
+    let jobs = json!({"total_count":1,"jobs":[{"id":72,"name":"publish","status":status,"conclusion":done.then_some("failure"),"html_url":format!("{RUN_PAGE}/job/72")}]});
+    let path = "/repos/acme/widget/actions/runs/41";
+    for suffix in ["", "/attempts/1"] {
+        let endpoint = format!("{path}{suffix}");
+        watching
+            .widget
+            .fake
+            .only_on(Method::GET, &endpoint, FakeResponse::json(run.clone()));
+        watching.widget.fake.only_on(
+            Method::GET,
+            &format!("{endpoint}/jobs"),
+            FakeResponse::json(jobs.clone()),
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_workflow_without_a_pull_request_survives_restart_and_wakes_once() {
+    let mut watching = Watching::start(|timings| timings).await;
+    let (session, _connected) = watching.idle().await;
+    serve_run(&watching, false);
+    let path = format!("/v1/sessions/{session}/watches");
+    let put = || Some(json!({"url":RUN_PAGE}));
+    let first: Value = watching.answer(Method::PUT, &path, put()).await;
+    assert_eq!(first["watches"][0]["kind"], "workflow_run");
+    let again: Value = watching.answer(Method::PUT, &path, put()).await;
+    assert_eq!(first, again);
+    let before = watching.listed(session).await;
+    assert!(before.linked_pull_requests.is_empty());
+    assert!(before.session.monitoring_since.is_some());
+    serve_run(&watching, true);
+    watching.restart().await;
+    let (connected, turn) = watching.woken().await;
+    let report = told(&turn);
+    for word in [
+        "Deploy",
+        RUN_PAGE,
+        "publish",
+        "failure",
+        "main",
+        "attempt 1",
+    ] {
+        assert!(report.contains(word), "{report}");
+    }
+    watching.finish(session, &connected, turn).await;
+    let finished = watching
+        .session_where(session, "watch ends", |snapshot| {
+            snapshot.session.monitoring_since.is_none() && outcomes(snapshot).len() == 1
+        })
+        .await;
+    assert_eq!(outcomes(&finished)[0].0, WatchOutcomeStatus::Failed);
+    let ended: Value = watching.answer(Method::PUT, &path, put()).await;
+    assert_eq!(ended["watches"], json!([]));
+    assert!(ended["detail"].as_str().unwrap().contains("failure"));
+    watching.stop().await;
+}
+
+#[tokio::test]
+async fn workflow_failure_and_approval_steer_once_then_stopping_leaves_the_run_alone() {
+    let mut watching = Watching::start(|timings| timings).await;
+    let directory = watching.directory.path().to_owned();
+    let session = watching.begin(&directory).await;
+    let (mut connected, turn) = watching.woken().await;
+    turn.succeed();
+    let path = format!("/v1/sessions/{session}/watches");
+    let endpoint = "/repos/acme/widget/actions/runs/41";
+    let jobs = format!("{endpoint}/attempts/1/jobs");
+    let pending = format!("{endpoint}/pending_deployments");
+    let fake = &watching.widget.fake;
+    let serve = |reviewers: Value, failed: bool| {
+        fake.only_on(Method::GET,endpoint,FakeResponse::json(json!({
+            "id":41,"run_attempt":1,"name":"Deploy","event":"push","head_branch":"main","head_sha":"a".repeat(40),"created_at":"2026-12-01T10:00:00Z","status":"waiting"
+        })));
+        fake.only_on(Method::GET,&jobs,FakeResponse::json(json!({"jobs":[{"id":72,"name":"upload","status":"completed","conclusion":if failed{"failure"}else{"success"}}]})));
+        fake.only_on(Method::GET,&pending,FakeResponse::json(json!([{"environment":{"name":"production"},"wait_timer":10,"reviewers":reviewers}])));
+    };
+    serve(json!([]), false);
+    let answer: Value = watching
+        .answer(Method::PUT, &path, Some(json!({"url":RUN_PAGE})))
+        .await;
+    serve(json!([{"type":"User","reviewer":{"id":41}}]), true);
+    watching.hand.advance(SWEEP);
+    let steer = timeout(PROGRESS_DEADLINE, connected.next_steer())
+        .await
+        .expect("workflow news");
+    let news = steer.reports()[0].to_string();
+    assert!(
+        news.contains("upload") && news.contains("production"),
+        "{news}"
+    );
+    steer.succeed();
+    watching
+        .session_where(session, "report delivered", |s| outcomes(s).len() == 1)
+        .await;
+    let before = fake.requests_to_path(&pending).len();
+    watching.hand.advance(SWEEP);
+    watching
+        .until("approval seen again", || {
+            fake.requests_to_path(&pending).len() > before
+        })
+        .await;
+    let stopped: Value = watching
+        .answer(
+            Method::DELETE,
+            &path,
+            Some(json!({"id":answer["watches"][0]["id"]})),
+        )
+        .await;
+    assert_eq!(stopped["watches"], json!([]));
+    assert!(
+        fake.requests()
+            .iter()
+            .all(|req| !req.path.ends_with("/cancel"))
+    );
+    watching.settles(session, &connected).await;
+    let snapshot = watching
+        .session_where(session, "no remaining watches", |s| s.watches.is_empty())
+        .await;
+    assert_eq!(outcomes(&snapshot).len(), 1);
     watching.stop().await;
 }

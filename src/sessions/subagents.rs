@@ -700,7 +700,7 @@ impl SessionStoreState {
                 moved_from: None,
                 heard_peers: Default::default(),
                 pull_request_context: None,
-                pull_request_watches: Vec::new(),
+                server_watches: Default::default(),
                 pull_request_closings: Vec::new(),
                 // Storage has never held it, so its first save writes it
                 // whole, with what its spawn fixed about it.

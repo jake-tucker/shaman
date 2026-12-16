@@ -18,7 +18,7 @@ use shaman::{
 use tokio::time::timeout;
 
 use super::{
-    broker::{HEAD, Hub},
+    broker::{HEAD, Hub, LISTS, MERGE, READS, WRITES},
     fixture::access_to,
 };
 use crate::support::{
@@ -326,8 +326,12 @@ async fn a_sidekick_reads_and_links_at_a_remote_with_that_servers_own_sign_in() 
     serving.shutdown().await;
 }
 
-/// How many of the Forge's Tools `client` is offered: five that read and
-/// list, nine more that write, and the merge.
+// A subagent never owns links or watches.
+const READ_ONLY: usize = READS.len() + LISTS.len();
+const NO_MERGE: usize = READ_ONLY + WRITES.len();
+const FULL: usize = NO_MERGE + MERGE.len();
+
+/// How many of the Forge's tools `client` is offered.
 async fn offered(client: &mut McpClient) -> usize {
     client.listed_forge_tools().await.len()
 }
@@ -422,7 +426,11 @@ async fn a_peers_subagent_changes_no_more_than_its_spawner_may() {
     let mut subagent = McpClient::handed(start.broker().unwrap());
     let _connected = at_work(start, "subagent").await;
     let file = json!({ "title": "T", "body": "B" });
-    assert_eq!(offered(&mut subagent).await, 5, "nothing was said of it");
+    assert_eq!(
+        offered(&mut subagent).await,
+        READ_ONLY,
+        "nothing was said of it"
+    );
     let refused = subagent.refusal("create_issue", file.clone()).await;
     assert!(refused.contains("read-only"), "{refused}");
     let watching = subagent
@@ -443,11 +451,11 @@ async fn a_peers_subagent_changes_no_more_than_its_spawner_may() {
     };
     let full = reach(false, "full");
     tells(json!({ "spawner_posture": posture, "spawner_forge": full })).await;
-    assert_eq!(offered(&mut subagent).await, 15);
+    assert_eq!(offered(&mut subagent).await, FULL);
     for (writes, count, says) in [
-        ("noMergeOrApprove", 14, None),
-        ("readOnly", 5, Some("broker.forgeWrites")),
-        ("somethingNewer", 5, Some("broker.forgeWrites")),
+        ("noMergeOrApprove", NO_MERGE, None),
+        ("readOnly", READ_ONLY, Some("broker.forgeWrites")),
+        ("somethingNewer", READ_ONLY, Some("broker.forgeWrites")),
     ] {
         let reach = reach(false, writes);
         tells(json!({ "spawner_posture": posture, "spawner_forge": reach })).await;
@@ -460,7 +468,7 @@ async fn a_peers_subagent_changes_no_more_than_its_spawner_may() {
     // Where the tree above is read-only and its spawner has no posture to say
     // so by, it is said all the same.
     tells(json!({ "spawner_forge": reach(true, "full") })).await;
-    assert_eq!(offered(&mut subagent).await, 5);
+    assert_eq!(offered(&mut subagent).await, READ_ONLY);
     // The tree above may change another repository, and not this one.
     let mut elsewhere = full.clone();
     elsewhere["repositories"][0]["repository"] = json!("acme/other");
@@ -471,7 +479,7 @@ async fn a_peers_subagent_changes_no_more_than_its_spawner_may() {
         "{refused}"
     );
     tells(json!({ "spawner_posture": posture, "spawner_forge": full })).await;
-    assert_eq!(offered(&mut subagent).await, 15);
+    assert_eq!(offered(&mut subagent).await, FULL);
     let local = subagent
         .call_tool_raw(
             "read_pull_request",
@@ -533,7 +541,7 @@ async fn forge_writes_follow_an_agents_work_to_a_remote_and_as_they_change() {
         .expect("the Subagent's Provider is started");
     let mut subagent = McpClient::handed(start.broker().unwrap());
     let _subagent = at_work(start, "subagent").await;
-    assert_eq!(offered(&mut subagent).await, 14, "all but the merge");
+    assert_eq!(offered(&mut subagent).await, NO_MERGE, "all but the merge");
     subagent
         .spawn_subagent(json!({
             "provider": "claude", "model": "haiku", "prompt": "Look at it", "name": "deeper",
@@ -545,16 +553,16 @@ async fn forge_writes_follow_an_agents_work_to_a_remote_and_as_they_change() {
         .expect("the Subagent's own is started");
     let mut deeper = McpClient::handed(start.broker().unwrap());
     let _deeper = at_work(start, "deeper").await;
-    assert_eq!(offered(&mut deeper).await, 14);
+    assert_eq!(offered(&mut deeper).await, NO_MERGE);
 
     writes(Some(BrokerForgeWrites::ReadOnly)).await;
-    comes_to_be_offered(&mut subagent, 5).await;
-    assert_eq!(offered(&mut deeper).await, 5);
+    comes_to_be_offered(&mut subagent, READ_ONLY).await;
+    assert_eq!(offered(&mut deeper).await, READ_ONLY);
     let file = json!({ "title": "T", "body": "B" });
     let refused = deeper.refusal("create_issue", file).await;
     assert!(refused.contains("broker.forgeWrites"), "{refused}");
     writes(None).await;
-    comes_to_be_offered(&mut deeper, 15).await;
+    comes_to_be_offered(&mut deeper, FULL).await;
     assert!(hub.changes().is_empty());
     peer.shutdown().await;
     serving.shutdown().await;

@@ -194,9 +194,7 @@ impl SessionStore {
         // looked at.
         if snapshot.state != crate::protocol::PullRequestState::Open && state.watches(pull_request)
         {
-            state.tell_pull_request_watcher(super::PullRequestWatchNotice::Read(
-                pull_request.clone(),
-            ));
+            state.tell_server_watcher(super::ServerWatchNotice::Read(pull_request.clone()));
         }
     }
 
@@ -289,7 +287,8 @@ impl super::SessionStoreState {
     fn watches(&self, pull_request: &PullRequestRef) -> bool {
         self.sessions.values().any(|record| {
             record
-                .pull_request_watches
+                .server_watches
+                .pull_requests
                 .iter()
                 .any(|held| held.active.is_some() && held.pull_request.same_as(pull_request))
         })
@@ -334,7 +333,7 @@ impl super::SessionStoreState {
                 HoldsNoLinks::SessionNotFound,
             ))?;
         record.dress_links(&mut links, now);
-        let watches = record.pull_request_watches.clone();
+        let watches = record.server_watches.clone();
         let used_at = record.used_at;
         if links == record.snapshot.linked_pull_requests {
             record.unsaved.note_links();

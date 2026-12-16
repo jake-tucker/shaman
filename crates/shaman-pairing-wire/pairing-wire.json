@@ -1,5 +1,5 @@
 {
-  "protocol_version": 149,
+  "protocol_version": 150,
   "protocol_floor": 147,
   "headers": {
     "accept-encoding": {
@@ -182,6 +182,18 @@
       "answer": {
         "json": {
           "$ref": "#/$defs/SessionPullRequestLinks"
+        }
+      }
+    },
+    "DELETE /v1/sessions/{session_id}/watches": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/StopServerWatchRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/SessionWatches"
         }
       }
     },
@@ -377,6 +389,13 @@
       "answer": {
         "json": {
           "$ref": "#/$defs/SessionTitleProposalOffer"
+        }
+      }
+    },
+    "GET /v1/sessions/{session_id}/watches": {
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/SessionWatches"
         }
       }
     },
@@ -1116,6 +1135,18 @@
       "body": {
         "json": {
           "$ref": "#/$defs/UpdateRemoteParentPostureRequest"
+        }
+      }
+    },
+    "PUT /v1/sessions/{session_id}/watches": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/WatchWorkflowRunRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/SessionWatches"
         }
       }
     }
@@ -13292,6 +13323,39 @@
       ],
       "x-unknown-kinds": "tolerated"
     },
+    "ServerWatchSummary": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/WatchKind"
+        },
+        "description": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "started_at": {
+          "$ref": "#/$defs/SessionTimestamp"
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "description",
+        "status",
+        "started_at"
+      ]
+    },
     "Session": {
       "type": "object",
       "properties": {
@@ -17013,6 +17077,26 @@
         "changes"
       ]
     },
+    "SessionWatches": {
+      "type": "object",
+      "properties": {
+        "watches": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ServerWatchSummary"
+          }
+        },
+        "detail": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "watches"
+      ]
+    },
     "SetIssueStateRequest": {
       "type": "object",
       "properties": {
@@ -17803,6 +17887,17 @@
       },
       "required": [
         "action_id"
+      ]
+    },
+    "StopServerWatchRequest": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
       ]
     },
     "SubagentInterventions": {
@@ -19929,6 +20024,10 @@
         },
         {
           "type": "string",
+          "const": "workflow_run"
+        },
+        {
+          "type": "string",
           "const": "unknown"
         }
       ],
@@ -20022,6 +20121,17 @@
         "description",
         "started_at",
         "kind"
+      ]
+    },
+    "WatchWorkflowRunRequest": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "url"
       ]
     },
     "WorkEnding": {

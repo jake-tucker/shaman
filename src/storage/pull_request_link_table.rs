@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use diesel::prelude::*;
 
 use super::{
-    StorageError, StorageRepository, StoredPullRequestWatch, connect,
+    StorageError, StorageRepository, StoredServerWatches, connect,
     pull_request_watch_table::{PullRequestWatchRow, write_watches},
     stamp_column,
 };
@@ -179,6 +179,7 @@ pub(super) fn read_links(
 pub(super) struct PullRequestLinkRows {
     links: Vec<PullRequestLinkRow>,
     watches: Vec<PullRequestWatchRow>,
+    workflows: Option<String>,
 }
 
 impl PullRequestLinkRows {
@@ -186,9 +187,10 @@ impl PullRequestLinkRows {
     pub(super) fn of_session(
         session_id: &str,
         links: &[SessionPullRequestLink],
-        watches: &[StoredPullRequestWatch],
+        watches: &StoredServerWatches,
     ) -> Self {
         let linked = watches
+            .pull_requests
             .iter()
             .filter(|watch| {
                 links
@@ -199,6 +201,9 @@ impl PullRequestLinkRows {
             .collect::<Vec<_>>();
         Self {
             links: PullRequestLinkRow::of_session(session_id, links),
+            workflows: (!watches.workflows.is_empty()).then(|| {
+                serde_json::to_string(&watches.workflows).expect("workflow watches use JSON values")
+            }),
             watches: PullRequestWatchRow::of_session(session_id, &linked),
         }
     }
@@ -219,7 +224,12 @@ pub(super) fn write_links(
             .values(&rows.links)
             .execute(connection)?;
     }
-    write_watches(connection, &rows.watches)
+    write_watches(
+        connection,
+        session_id,
+        &rows.watches,
+        rows.workflows.as_deref(),
+    )
 }
 
 impl StorageRepository {
@@ -230,7 +240,7 @@ impl StorageRepository {
         &self,
         session_id: SessionId,
         links: &[SessionPullRequestLink],
-        watches: &[StoredPullRequestWatch],
+        watches: &StoredServerWatches,
     ) -> Result<(), StorageError> {
         let id = session_id.to_string();
         let rows = PullRequestLinkRows::of_session(&id, links, watches);

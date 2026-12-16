@@ -20,7 +20,7 @@ use shaman::{
         SessionId, SessionSnapshot, SettingMutation,
     },
     provider::ProviderEvent,
-    server::{RunningServer, ServerConfig, ServerTimings},
+    server::{RunningServer, ServerClock, ServerConfig, ServerTimings},
     source_control::GitSourceControl,
 };
 use tokio::{sync::mpsc, time::timeout};
@@ -42,8 +42,19 @@ const MOVED: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 /// Where GitHub's storage keeps a job's log, and what signs the URL.
 const STORAGE: &str = "logs.blob.core.windows.net";
 
-const READS: [&str; 3] = ["read_pull_request", "read_ci_logs", "read_issue"];
-const LISTS: [&str; 2] = ["list_pull_requests", "list_issues"];
+pub(super) const READS: [&str; 5] = [
+    "read_workflow_run",
+    "read_workflow_logs",
+    "read_pull_request",
+    "read_ci_logs",
+    "read_issue",
+];
+pub(super) const LISTS: [&str; 4] = [
+    "list_workflow_runs",
+    "list_workflows",
+    "list_pull_requests",
+    "list_issues",
+];
 const LINKS: [&str; 7] = [
     "link_pull_request",
     "link_pull_requests",
@@ -53,8 +64,16 @@ const LINKS: [&str; 7] = [
     "unlink_issue",
     "list_session_issues",
 ];
-pub(super) const WATCHES: [&str; 2] = ["watch_pull_request", "unwatch_pull_request"];
-pub(super) const WRITES: [&str; 9] = [
+pub(super) const WATCHES: [&str; 5] = [
+    "watch_workflow_run",
+    "unwatch_workflow_run",
+    "list_watches",
+    "watch_pull_request",
+    "unwatch_pull_request",
+];
+pub(super) const WRITES: [&str; 11] = [
+    "dispatch_workflow",
+    "rerun_workflow_run",
     "create_pull_request",
     "update_pull_request",
     "respond_to_pull_request",
@@ -73,6 +92,14 @@ pub(super) fn well_formed(tool: &str, repository: &str) -> Value {
     let pull = format!("https://github.com/{repository}/pull/7");
     let issue = format!("https://github.com/{repository}/issues/12");
     match tool {
+        "list_workflows" | "list_workflow_runs" => json!({"repository":repository}),
+        "read_workflow_run" | "read_workflow_logs" | "watch_workflow_run"
+        | "rerun_workflow_run" => json!({"repository":repository,"run_id":43}),
+        "dispatch_workflow" => {
+            json!({"repository":repository,"workflow":"deploy.yml","ref":"main"})
+        }
+        "unwatch_workflow_run" => json!({"watch_id":"one"}),
+        "list_watches" => json!({}),
         "list_pull_requests" => json!({ "repository": repository }),
         "list_issues" | "list_session_pull_requests" | "list_session_issues" => json!({}),
         "create_pull_request" => json!({ "title": "T", "body": "B" }),
@@ -970,6 +997,10 @@ impl Shaman {
     }
 
     pub(super) async fn with(channel: &str, widget: Widget) -> Self {
+        Self::with_clock(channel, widget, ServerClock::default()).await
+    }
+
+    async fn with_clock(channel: &str, widget: Widget, clock: ServerClock) -> Self {
         let hub = Hub::start().await;
         let gh = FakeGh::new();
         let state = tempfile::tempdir().unwrap();
@@ -978,6 +1009,7 @@ impl Shaman {
             .with_origin(STORAGE, hub.storage.origin())
             .with_gh_program(gh.program());
         let timings = ServerTimings {
+            clock,
             shutdown_grace: Duration::from_millis(5),
             ..ServerTimings::default()
         }
@@ -1728,6 +1760,9 @@ async fn a_pull_request_is_opened_from_the_branch_its_hooks_heard_out() {
             .contains("watch_pull_request")
     );
 
+    assert!(opened["next"].as_str().unwrap().contains("one watch"));
+    assert!(opened["next"].as_str().unwrap().contains("specific run"));
+
     // Nothing to push, and one open already: neither is done again.
     shaman.hub.stands(|world| world.branch_has_one = true);
     let before = shaman.hub.changes();
@@ -2390,6 +2425,7 @@ async fn an_agent_started_with_every_host_off_is_told_nothing_of_them() {
     }
     for said in [&notes[0].0, &notes[0].1] {
         assert!(said.contains("GitHub pull requests"), "{said}");
+        assert!(said.contains("workflow"), "{said}");
     }
     for said in [&notes[1].0, &notes[1].1] {
         assert!(
@@ -2423,6 +2459,10 @@ async fn each_tool_is_annotated_as_what_it_does() {
     };
     for (name, expected) in [
         ("read_pull_request", (true, false, true, true)),
+        ("read_workflow_run", (true, false, true, true)),
+        ("list_watches", (true, false, true, false)),
+        ("rerun_workflow_run", (false, false, false, true)),
+        ("dispatch_workflow", (false, false, false, true)),
         ("merge_pull_request", (false, true, true, true)),
         ("create_pull_request", (false, false, false, true)),
         ("update_issue", (false, true, true, true)),
@@ -2740,5 +2780,258 @@ async fn create_and_update_issue_manage_parent_order_and_blockers_through_broker
         partial_refusal.contains("Failed to add blocker #8"),
         "{partial_refusal}"
     );
+    shaman.stop().await;
+}
+
+#[tokio::test]
+async fn workflows_are_discovered_without_a_pull_request() {
+    let mut shaman = Shaman::start("forge-workflows").await;
+    let mut agent = shaman.agent().await;
+    shaman.hub.fake.on_path(
+        Method::GET,
+        "/repos/acme/widget/actions/workflows",
+        FakeResponse::json(json!({"total_count":1,"workflows":[
+            {"id": 3, "name":"Release", "path":".github/workflows/release.yml", "state":"active"}
+        ]})),
+    );
+    let told = agent.answer("list_workflows", json!({})).await;
+    assert!(
+        told["workflows"][0]["name"]
+            .as_str()
+            .unwrap()
+            .contains("Release")
+    );
+    assert_eq!(told["workflows"][0]["enabled"], true);
+    shaman.stop().await;
+}
+
+fn workflow_run(id: u64, attempt: u32, status: &str) -> Value {
+    json!({"id":id,"run_attempt":attempt,"name":"Deploy","workflow_id":3,"head_branch":"main","head_sha":HEAD,"status":status,
+    "conclusion":(status=="completed").then_some("failure"),"event":"push","created_at":"2026-12-13T18:39:00Z",
+    "html_url":format!("https://github.com/acme/widget/actions/runs/{id}")})
+}
+
+#[tokio::test]
+async fn a_workflow_attempt_keeps_its_own_jobs_and_logs() {
+    let mut shaman = Shaman::start("forge-run-jobs").await;
+    let mut agent = shaman.agent().await;
+    let response = |path: &str, v: Value| {
+        shaman.hub.fake.only_on(
+            Method::GET,
+            &format!("/repos/acme/widget/actions/{path}"),
+            FakeResponse::json(v),
+        );
+    };
+    response(
+        "workflows/deploy.yml/runs",
+        json!({"total_count":1,"workflow_runs":[workflow_run(43,2,"in_progress")]}),
+    );
+    response("runs/43", workflow_run(43, 2, "in_progress"));
+    response("runs/43/attempts/1", workflow_run(43, 1, "completed"));
+    response(
+        "runs/43/attempts/1/jobs",
+        json!({"jobs":[{"id":92,"name":"Publish","status":"completed","conclusion":"failure"}]}),
+    );
+    shaman.hub.fake.on(
+        Method::GET,
+        "/repos/acme/widget/actions/jobs/92/logs",
+        FakeResponse::bytes("text/plain", format!("a\nb {TOKEN}\n")),
+    );
+    let listed = agent
+        .answer(
+            "list_workflow_runs",
+            json!({"workflow":"deploy.yml","head_sha":HEAD,"event":"push"}),
+        )
+        .await;
+    assert_eq!(listed["runs"][0]["id"], 43);
+    let url = format!("{}/attempts/1", listed["runs"][0]["url"].as_str().unwrap());
+    let read = agent.answer("read_workflow_run", json!({"url":url})).await;
+    assert_eq!(read["run"]["attempt"], 1);
+    assert_eq!(read["jobs"][0]["id"], 92);
+    let logs = agent
+        .answer(
+            "read_workflow_logs",
+            json!({"run_id":43,"attempt":1,"tail_lines":1}),
+        )
+        .await;
+    assert!(
+        logs["jobs"][0]["log"]
+            .as_str()
+            .unwrap()
+            .contains("b [credential withheld]")
+    );
+    assert!(!logs.to_string().contains(TOKEN));
+    shaman.stop().await;
+}
+
+#[tokio::test]
+async fn a_workflow_write_returns_its_identity_without_starting_a_watch() {
+    let mut shaman = Shaman::start("forge-run-write").await;
+    let mut agent = shaman.agent().await;
+    let dispatch = "/repos/acme/widget/actions/workflows/release.yml/dispatches";
+    shaman.hub.fake.on(Method::POST,dispatch,FakeResponse::json(json!({"workflow_run_id":43,"html_url":"https://github.com/acme/widget/actions/runs/43"})));
+    shaman
+        .hub
+        .fake
+        .on(Method::POST, dispatch, FakeResponse::status(204));
+    let inputs = json!({"publish":true,"version":"2.3"});
+    let args = json!({"workflow":"release.yml","ref":"v2.3","inputs":inputs});
+    let started = agent.answer("dispatch_workflow", args.clone()).await;
+    assert_eq!(started["run_id"], 43);
+    assert_eq!(
+        shaman.hub.body_of(Method::POST, dispatch),
+        json!({"ref":"v2.3","inputs":inputs,"return_run_details":true})
+    );
+    let unknown = agent.answer("dispatch_workflow", args).await;
+    assert_eq!(unknown["dispatched"], true);
+    assert!(unknown["run_id"].is_null());
+    shaman.hub.fake.only_on(
+        Method::GET,
+        "/repos/acme/widget/actions/runs/43",
+        FakeResponse::json(workflow_run(43, 1, "completed")),
+    );
+    shaman.hub.fake.on(
+        Method::POST,
+        "/repos/acme/widget/actions/runs/43/rerun-failed-jobs",
+        FakeResponse::status(201),
+    );
+    let retry = agent
+        .answer("rerun_workflow_run", json!({"url":started["url"]}))
+        .await;
+    assert_eq!(retry["attempt"], 2);
+    let listed = agent.answer("list_watches", json!({})).await;
+    assert_eq!(listed["watches"], json!([]));
+    shaman.stop().await;
+}
+
+#[tokio::test]
+async fn workflow_watches_select_and_stop_one_attempt_independently() {
+    let mut shaman = Shaman::start("forge-run-watch").await;
+    let mut agent = shaman.agent().await;
+    let serve = |path: &str, v: Value| {
+        shaman.hub.fake.only_on(
+            Method::GET,
+            &format!("/repos/acme/widget/actions/{path}"),
+            FakeResponse::json(v),
+        );
+    };
+    serve(
+        "workflows/deploy.yml/runs",
+        json!({"total_count":2,"workflow_runs":[workflow_run(43,1,"completed"),workflow_run(44,1,"queued")]}),
+    );
+    let ambiguous = agent
+        .answer(
+            "watch_workflow_run",
+            json!({"workflow":"deploy.yml","head_sha":HEAD}),
+        )
+        .await;
+    assert_eq!(ambiguous["candidates"].as_array().unwrap().len(), 2);
+    serve("runs/43", workflow_run(43, 1, "completed"));
+    serve("runs/43/attempts/1/jobs", json!({"jobs":[]}));
+    let completed = agent
+        .answer("watch_workflow_run", json!({"run_id":43}))
+        .await;
+    assert_eq!(completed["watching"], false);
+    assert_eq!(completed["completed"]["run"]["conclusion"], "failure");
+    let next = agent
+        .answer("watch_workflow_run", json!({"run_id":43,"attempt":2}))
+        .await;
+    assert_eq!(next["watching"], true);
+    let watch_id = next["watch_id"].clone();
+    assert!(watch_id.is_string());
+    let duplicate = agent
+        .answer("watch_workflow_run", json!({"run_id":43,"attempt":2}))
+        .await;
+    assert_eq!(duplicate["watch_id"], watch_id);
+    let listed = agent.answer("list_watches", json!({})).await;
+    assert_eq!(listed["watches"].as_array().unwrap().len(), 1);
+    let stopped = agent
+        .answer("unwatch_workflow_run", json!({"watch_id":watch_id}))
+        .await;
+    assert_eq!(stopped["watching"], false);
+    assert!(shaman.hub.changes().is_empty());
+    shaman.stop().await;
+}
+
+#[tokio::test]
+async fn the_next_workflow_matches_an_event_and_ends_the_search_on_timeout() {
+    let (clock, hand) = ServerClock::manual();
+    let mut shaman = Shaman::with_clock("forge-next-run", Widget::new(), clock.clone()).await;
+    let mut agent = shaman.agent().await;
+    let path = "/repos/acme/widget/actions/workflows/release.yml/runs";
+    let fake = &shaman.hub.fake;
+    fake.only_on(
+        Method::GET,
+        path,
+        FakeResponse::json(json!({"total_count":0,"workflow_runs":[]})),
+    );
+    let next = json!({"workflow":"release.yml","branch":"main","event":"push"});
+    let started = agent.answer("watch_workflow_run", next.clone()).await;
+    assert_eq!(started["watching"], true);
+    let run = |id, seconds: i64, event: &str| {
+        let mut v = workflow_run(id, 1, "completed");
+        let at = time::OffsetDateTime::from_unix_timestamp((clock.now().0 / 1000) as i64 + seconds)
+            .unwrap();
+        v["created_at"] = json!(
+            at.format(&time::format_description::well_known::Rfc3339)
+                .unwrap()
+        );
+        v["event"] = json!(event);
+        v
+    };
+    // The old push, a manual dispatch and a second push cannot steal it.
+    let first = run(45, 10, "push");
+    let runs = [
+        run(46, 20, "push"),
+        first.clone(),
+        run(44, 5, "workflow_dispatch"),
+        run(43, -10, "push"),
+    ];
+    fake.only_on(
+        Method::GET,
+        path,
+        FakeResponse::json(json!({"total_count":4,"workflow_runs":runs})),
+    );
+    fake.only_on(
+        Method::GET,
+        "/repos/acme/widget/actions/runs/45",
+        FakeResponse::json(first),
+    );
+    fake.only_on(
+        Method::GET,
+        "/repos/acme/widget/actions/runs/45/attempts/1/jobs",
+        FakeResponse::json(json!({"jobs":[]})),
+    );
+    hand.advance(super::watches::SWEEP);
+    let steer = timeout(PROGRESS_DEADLINE, agent._connected.next_steer())
+        .await
+        .expect("the matching attempt ended");
+    let report = steer.reports()[0].to_string();
+    assert!(report.contains("actions/runs/45"), "{report}");
+    steer.succeed();
+    assert!(fake.requests().iter().any(|req| {
+        req.path == path
+            && req.query.as_deref().is_some_and(|q| {
+                q.contains("branch=main") && q.contains("event=push") && q.contains("created=")
+            })
+    }));
+    fake.only_on(
+        Method::GET,
+        path,
+        FakeResponse::json(json!({"total_count":0,"workflow_runs":[]})),
+    );
+    let mut short = next;
+    short["timeout_seconds"] = json!(5);
+    let pending = agent.answer("watch_workflow_run", short).await;
+    assert_eq!(pending["watching"], true);
+    hand.advance(super::watches::SWEEP);
+    let steer = timeout(PROGRESS_DEADLINE, agent._connected.next_steer())
+        .await
+        .expect("the search expired");
+    let report = steer.reports()[0].to_string();
+    assert!(report.contains("release.yml"), "{report}");
+    steer.succeed();
+    let empty = agent.answer("list_watches", json!({})).await;
+    assert_eq!(empty["watches"], json!([]));
     shaman.stop().await;
 }

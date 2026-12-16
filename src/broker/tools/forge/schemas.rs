@@ -173,6 +173,59 @@ fn session(profile: BrokerProfile) -> Properties {
     ])
 }
 
+fn workflow_repository(profile: BrokerProfile, reads: bool) -> Properties {
+    let mut properties = properties([
+        (
+            "repository",
+            string("GitHub repository as owner/name. Defaults to the workspace's repository."),
+        ),
+        (
+            "host",
+            string("GitHub host, defaulting to the workspace's host or github.com."),
+        ),
+    ]);
+    if reads && profile.reaches_directories() {
+        properties.insert(
+            "workspace_id".to_owned(),
+            string("A workspace of this server as list_workspaces names it."),
+        );
+    }
+    properties
+}
+
+fn workflow_name() -> Value {
+    string("Workflow file name such as release.yml or a numeric workflow ID from list_workflows.")
+}
+
+fn workflow_filters() -> Properties {
+    properties([
+        ("workflow", workflow_name()),
+        ("branch", string("Branch name on the host.")),
+        ("head_sha", string("Full commit SHA.")),
+        (
+            "event",
+            string("Trigger, such as push, schedule or workflow_dispatch."),
+        ),
+    ])
+}
+
+fn run_target() -> Properties {
+    properties([
+        (
+            "url",
+            string("GitHub Actions run URL, including /attempts/N to select an attempt."),
+        ),
+        (
+            "run_id",
+            json!({"type":"integer","minimum":1,"description":"Run ID in the repository, when omitting the URL."}),
+        ),
+        (
+            "attempt",
+            json!({"type":"integer","minimum":1,"description":"Attempt number. Defaults to the latest attempt."}),
+        ),
+    ])
+}
+
 fn head_sha(when: &str) -> Value {
     string(&format!(
         "The head_sha read_pull_request answered with, whole: {when}. It is refused where the \
@@ -182,6 +235,72 @@ fn head_sha(when: &str) -> Value {
 
 pub(super) fn input_schema(tool: ForgeTool, profile: BrokerProfile) -> Value {
     let mut properties = match tool {
+        ForgeTool::DispatchWorkflow => joined([
+            workflow_repository(profile, false),
+            properties([
+                ("workflow", workflow_name()),
+                ("ref", string("Branch or tag on which to run the workflow.")),
+                (
+                    "inputs",
+                    json!({"type":"object","maxProperties":25,"description":"Workflow inputs. Leave credentials in GitHub secrets."}),
+                ),
+            ]),
+        ]),
+        ForgeTool::RerunWorkflowRun => joined([
+            workflow_repository(profile, false),
+            run_target(),
+            properties([(
+                "jobs",
+                choice(
+                    &["failed", "all"],
+                    "Rerun failed jobs by default, or all jobs.",
+                ),
+            )]),
+        ]),
+        ForgeTool::ListWatches => Properties::new(),
+        ForgeTool::UnwatchWorkflowRun => properties([(
+            "watch_id",
+            string("The watch ID from watch_workflow_run or list_watches."),
+        )]),
+        ForgeTool::WatchWorkflowRun => joined([
+            workflow_repository(profile, false),
+            run_target(),
+            workflow_filters(),
+            properties([(
+                "timeout_seconds",
+                json!({"type":"integer","minimum":1,"description":"Seconds to wait for a run or attempt to appear. Defaults to 900 and no longer applies once matched."}),
+            )]),
+        ]),
+        ForgeTool::ListWorkflows => workflow_repository(profile, true),
+        ForgeTool::ListWorkflowRuns => joined([
+            workflow_repository(profile, true),
+            workflow_filters(),
+            properties([
+                (
+                    "status",
+                    string("Run status or conclusion, such as in_progress or failure."),
+                ),
+                (
+                    "page",
+                    json!({"type":"integer","minimum":1,"description":"Page number from next_page."}),
+                ),
+            ]),
+        ]),
+        ForgeTool::ReadWorkflowRun => joined([workflow_repository(profile, true), run_target()]),
+        ForgeTool::ReadWorkflowLogs => joined([
+            workflow_repository(profile, true),
+            run_target(),
+            properties([
+                (
+                    "job_id",
+                    json!({"type":"integer","minimum":1,"description":"A job ID from read_workflow_run. Omit for up to five failed jobs."}),
+                ),
+                (
+                    "tail_lines",
+                    json!({"type":"integer","minimum":1,"maximum":MOST_TAIL_LINES,"description":format!("Lines per job, default {TAIL_LINES}.")}),
+                ),
+            ]),
+        ]),
         ForgeTool::ReadPullRequest => joined([
             target(profile),
             properties([
@@ -692,6 +811,8 @@ pub(super) fn input_schema(tool: ForgeTool, profile: BrokerProfile) -> Value {
         ForgeTool::LinkIssue | ForgeTool::UnlinkIssue => joined([issue(profile), session(profile)]),
     };
     let mut required = match tool {
+        ForgeTool::UnwatchWorkflowRun => vec!["watch_id"],
+        ForgeTool::DispatchWorkflow => vec!["workflow", "ref"],
         ForgeTool::CreatePullRequest | ForgeTool::CreateIssue => vec!["title", "body"],
         ForgeTool::ReviewPullRequest => vec!["verdict"],
         ForgeTool::MergePullRequest => vec!["expected_head_sha"],
@@ -722,6 +843,52 @@ pub(super) fn description(tool: ForgeTool, profile: BrokerProfile) -> String {
     let sidekick = profile.is_sidekick();
     let subagent = profile.forge().subagent;
     let said = match tool {
+        ForgeTool::ListWatches => {
+            "List your session's active pull request and workflow watches, including IDs and \
+             last known status, without asking GitHub."
+                .to_owned()
+        }
+        ForgeTool::WatchWorkflowRun => {
+            "Watch a specific GitHub Actions run by URL or ID, or find one by workflow and \
+             commit SHA or the next run by workflow and branch. Optionally narrow a search by \
+             event. For a pull request's checks and comments use watch_pull_request once. \
+             Never start a separate watch for every check. End your turn once waiting. Shaman \
+             wakes you for job failures, approvals and completion."
+                .to_owned()
+        }
+        ForgeTool::UnwatchWorkflowRun => {
+            "Stop one workflow watch by watch ID. The GitHub run continues.".to_owned()
+        }
+        ForgeTool::DispatchWorkflow => {
+            "Trigger a GitHub Actions workflow in your workspace only when authorized to run \
+             it. Monitoring alone does not authorize dispatch. This can deploy or publish \
+             software. No watch is started."
+                .to_owned()
+        }
+        ForgeTool::RerunWorkflowRun => {
+            "Retry failed jobs or the entire run only when authorized to retry. Read the logs \
+             first. Monitoring alone does not authorize retry. No watch is started."
+                .to_owned()
+        }
+        ForgeTool::ListWorkflowRuns => {
+            "List GitHub Actions runs, newest first. Supply workflow, branch, head_sha, status \
+             or event to narrow the list."
+                .to_owned()
+        }
+        ForgeTool::ReadWorkflowRun => {
+            "Read a GitHub Actions run, its jobs and any deployment approvals still needed. \
+             Leave approvals to the user."
+                .to_owned()
+        }
+        ForgeTool::ReadWorkflowLogs => {
+            "Read log tails from one GitHub Actions run by job ID or for its failed jobs."
+                .to_owned()
+        }
+        ForgeTool::ListWorkflows => {
+            "List a repository's GitHub Actions workflows, with each ID, name, file path and \
+             enabled state."
+                .to_owned()
+        }
         ForgeTool::ReadPullRequest => {
             "Read one pull request: by default only how it stands — \"title\", \"state\", \
              \"is_draft\", \"author\", \"head_branch\", \"base_branch\", \"head_sha\", \
@@ -749,7 +916,8 @@ pub(super) fn description(tool: ForgeTool, profile: BrokerProfile) -> String {
             let after = if subagent {
                 "It cannot be linked to your session: give its URL in your report."
             } else {
-                "Your session links it."
+                "Your session links it. To follow its checks and comments, use watch_pull_request \
+                 once. Reserve watch_workflow_run for a specific run."
             };
             format!(
                 "Open a pull request from the branch your session has checked out, into your own \
@@ -821,10 +989,10 @@ pub(super) fn description(tool: ForgeTool, profile: BrokerProfile) -> String {
             whose(sidekick)
         ),
         ForgeTool::WatchPullRequest => {
-            "Watch a pull request and be woken by what becomes of it: checks that fail or finish, \
-             new comments, a conflict, its merge. It is linked to your session first where it is \
-             not. Shaman watches it whether or not you are working, so end your turn rather than \
-             asking again and again how it stands; nothing need be watched again after a report."
+            "Use one watch per pull request for its checks, comments and reviews. Shaman links \
+             the pull request to your session and wakes you for checks that fail or finish, new \
+             comments, conflicts and merge. End your turn while waiting. You do not need to \
+             poll or register again after a report."
                 .to_owned()
         }
         ForgeTool::UnwatchPullRequest => {

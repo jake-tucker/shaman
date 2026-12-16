@@ -536,7 +536,7 @@ impl StoredRows {
             heard_peers,
             issue_context,
             pull_request_context,
-            pull_request_watches,
+            server_watches,
             file_diffs,
         } = *session;
         let whole = unsaved.is_whole();
@@ -739,7 +739,7 @@ impl StoredRows {
             super::pull_request_link_table::PullRequestLinkRows::of_session(
                 &id,
                 &snapshot.linked_pull_requests,
-                pull_request_watches,
+                server_watches,
             )
         });
         Ok(Self {

@@ -613,7 +613,7 @@ pub(super) fn restored_record(
         moved_from: persisted.moved_from,
         heard_peers: persisted.heard_peers,
         pull_request_context: persisted.pull_request_context,
-        pull_request_watches: persisted.pull_request_watches,
+        server_watches: persisted.server_watches,
         pull_request_closings: Vec::new(),
         unsaved: Unsaved::handed_over(),
         used_at: std::time::Instant::now(),
@@ -668,7 +668,7 @@ impl SessionRecord {
             moved_from: _,
             heard_peers: _,
             pull_request_context: _,
-            pull_request_watches,
+            server_watches,
             pull_request_closings,
             unsaved: _,
             used_at: _,
@@ -693,7 +693,7 @@ impl SessionRecord {
         self.selection_retry_prompt = selection_retry_prompt;
         self.watches = watches;
         // Moved, as the links are, however long ago storage was last told.
-        self.pull_request_watches = pull_request_watches;
+        self.server_watches = server_watches;
         self.pull_request_closings = pull_request_closings;
         self.subagent_waits = subagent_waits;
         self.work_interrupted_at = work_interrupted_at;

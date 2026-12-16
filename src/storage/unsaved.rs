@@ -58,7 +58,7 @@ pub(crate) struct SessionRows<'a> {
     pub(crate) pull_request_context: Option<&'a crate::provider::PullRequestContext>,
     /// The Watches of the pull requests it links, saved with those links
     /// (ADR-0111).
-    pub(crate) pull_request_watches: &'a [super::StoredPullRequestWatch],
+    pub(crate) server_watches: &'a super::StoredServerWatches,
     /// The diffs of its File Changes it holds, by their Activities
     /// (ADR-0085).
     pub(crate) file_diffs: &'a HashMap<ActivityId, HeldDiffs>,

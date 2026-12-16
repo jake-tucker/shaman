@@ -19,7 +19,7 @@ pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 /// Forge Hosts, the Workspace and the Settings as they stand, which the
 /// suite driving them against a fake GitHub tests whole; a test of the
 /// Broker's other Tools passes over them ([`McpClient::listed_tools`]).
-pub const FORGE_TOOLS: [&str; 24] = [
+pub const FORGE_TOOLS: [&str; 33] = [
     "read_pull_request",
     "list_pull_requests",
     "create_pull_request",
@@ -35,6 +35,15 @@ pub const FORGE_TOOLS: [&str; 24] = [
     "unwatch_pull_request",
     "read_ci_logs",
     "rerun_ci_checks",
+    "list_workflows",
+    "list_workflow_runs",
+    "read_workflow_run",
+    "read_workflow_logs",
+    "dispatch_workflow",
+    "rerun_workflow_run",
+    "watch_workflow_run",
+    "unwatch_workflow_run",
+    "list_watches",
     "list_issues",
     "read_issue",
     "create_issue",

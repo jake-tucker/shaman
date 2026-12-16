@@ -1610,7 +1610,7 @@ async fn a_watch_of_a_peers_work_ends_as_the_peer_may_read_github_no_longer() {
         fixture.store.watched_pull_requests().is_empty(),
         "nothing is read of it from then on"
     );
-    fixture.store.end_unreadable_pull_request_watches();
+    fixture.store.end_unreadable_server_watches();
     let snapshot = fixture.store.snapshot(heard).unwrap();
     assert!(
         snapshot.linked_pull_requests[0].watch.is_none(),

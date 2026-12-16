@@ -584,7 +584,7 @@ impl SessionStoreState {
                     .watches
                     .values()
                     .map(|watch| watch.started_at)
-                    .chain(record.pull_requests_hold_since())
+                    .chain(record.server_watches_hold_since())
             })
             .chain(remote_monitoring)
             .min();
@@ -974,7 +974,7 @@ impl SessionRecord {
             heard_peers: &self.heard_peers,
             issue_context: self.issue_context.as_ref(),
             pull_request_context: self.pull_request_context.as_ref(),
-            pull_request_watches: &self.pull_request_watches,
+            server_watches: &self.server_watches,
             file_diffs: &self.file_diffs,
         })?;
         if let Some(save) = &save {

@@ -55,6 +55,7 @@ use shaman_protocol::{
     SessionPullRequestLinks, UnlinkPullRequestRequest, UnwatchPullRequestRequest,
     WatchPullRequestAnswer, WatchPullRequestRequest, WorkingTreeStatus, WorkingTreeStatusRequest,
 };
+use shaman_protocol::{SessionWatches, StopServerWatchRequest, WatchWorkflowRunRequest};
 
 use crate::{HeaderEncoding, HeaderSent, WireSchema};
 
@@ -369,6 +370,13 @@ fn session(wire: &mut WireSchema) {
     wire.api(&at("DELETE /pull-requests"))
         .body::<UnlinkPullRequestRequest>()
         .answer::<SessionPullRequestLinks>();
+    wire.api(&at("GET /watches")).answer::<SessionWatches>();
+    wire.api(&at("PUT /watches"))
+        .body::<WatchWorkflowRunRequest>()
+        .answer::<SessionWatches>();
+    wire.api(&at("DELETE /watches"))
+        .body::<StopServerWatchRequest>()
+        .answer::<SessionWatches>();
     wire.api(&at("PUT /pull-requests/watch"))
         .body::<WatchPullRequestRequest>()
         .answer::<WatchPullRequestAnswer>();

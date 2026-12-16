@@ -38,7 +38,7 @@ pub(crate) use issue_tables::SavedViews;
 mod memory_table;
 mod pull_request_link_table;
 mod pull_request_watch_table;
-pub(crate) use pull_request_watch_table::StoredPullRequestWatch;
+pub(crate) use pull_request_watch_table::{Delivery, StoredPullRequestWatch, StoredServerWatches};
 mod remote_subagent_table;
 pub(crate) use remote_subagent_table::RemoteSubagentRow;
 mod rows;
@@ -61,7 +61,7 @@ use rows::{
 };
 
 pub(crate) const DATABASE_FILE: &str = "shaman.db";
-const CURRENT_SCHEMA_VERSION: &str = "20261211000000";
+const CURRENT_SCHEMA_VERSION: &str = "20261216000000";
 const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");
 
 diesel::table! {
@@ -284,7 +284,7 @@ pub(crate) struct PersistedSession {
     /// first Turn begins.
     pub(crate) pull_request_context: Option<crate::provider::PullRequestContext>,
     /// The Watches of the pull requests it links (ADR-0111).
-    pub(crate) pull_request_watches: Vec<StoredPullRequestWatch>,
+    pub(crate) server_watches: StoredServerWatches,
 }
 
 impl PersistedSession {
@@ -303,7 +303,7 @@ impl PersistedSession {
             heard_peers: Default::default(),
             issue_context: None,
             pull_request_context: None,
-            pull_request_watches: Vec::new(),
+            server_watches: Default::default(),
         }
     }
 }
@@ -1219,7 +1219,7 @@ fn load_sessions(repository: StorageRepository) -> Result<RestoredSessions, Stor
         let turns = by_session.remove(&row.id).unwrap_or_default();
         let linked_issues = links.remove(&row.id).unwrap_or_default();
         let linked = pull_requests.remove(&row.id).unwrap_or_default();
-        let pull_request_watches = watches.remove(&row.id).unwrap_or_default();
+        let server_watches = watches.remove(&row.id).unwrap_or_default();
         let brokered = row.brokered();
         let moved_from = row.moved_from();
         let heard_peers = row.heard_peers();
@@ -1273,7 +1273,7 @@ fn load_sessions(repository: StorageRepository) -> Result<RestoredSessions, Stor
                 heard_peers,
                 issue_context,
                 pull_request_context,
-                pull_request_watches,
+                server_watches,
             })
         })();
         match result {
@@ -1463,7 +1463,7 @@ fn load_session(
         heard_peers,
         issue_context,
         pull_request_context,
-        pull_request_watches: pull_request_watch_table::read_watches(
+        server_watches: pull_request_watch_table::read_watches(
             connection,
             Some(&stored_session_id),
         )?

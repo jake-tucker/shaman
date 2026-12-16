@@ -219,7 +219,7 @@ enum WriterCommand {
     SavePullRequestLinks {
         session_id: SessionId,
         links: Vec<crate::protocol::SessionPullRequestLink>,
-        watches: Vec<super::StoredPullRequestWatch>,
+        watches: super::StoredServerWatches,
     },
     Shutdown,
 }
@@ -840,7 +840,7 @@ impl StorageSink {
                 heard_peers: &persisted.heard_peers,
                 issue_context: persisted.issue_context.as_ref(),
                 pull_request_context: persisted.pull_request_context.as_ref(),
-                pull_request_watches: &persisted.pull_request_watches,
+                server_watches: &persisted.server_watches,
                 file_diffs: &std::collections::HashMap::new(),
             })
             .expect("a fixture encodes");
@@ -1047,7 +1047,7 @@ impl StorageSink {
         &self,
         session_id: SessionId,
         links: Vec<crate::protocol::SessionPullRequestLink>,
-        watches: Vec<super::StoredPullRequestWatch>,
+        watches: super::StoredServerWatches,
     ) {
         let _ = self.commands.send(WriterCommand::SavePullRequestLinks {
             session_id,
@@ -1181,7 +1181,7 @@ mod tests {
                 heard_peers: &persisted.heard_peers,
                 issue_context: persisted.issue_context.as_ref(),
                 pull_request_context: persisted.pull_request_context.as_ref(),
-                pull_request_watches: &persisted.pull_request_watches,
+                server_watches: &persisted.server_watches,
                 file_diffs: &std::collections::HashMap::new(),
             })
             .unwrap()

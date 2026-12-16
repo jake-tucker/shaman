@@ -6,7 +6,7 @@
 //! than among the Watches a Provider runs: no Provider process is held open
 //! for one, none is lost with one, and each is stored, so a restarted Server
 //! says at once which Sessions are Monitoring. What polls the Forge lives
-//! outside this store ([`SessionStore::hear_pull_request_watches`] tells it
+//! outside this store ([`SessionStore::hear_server_watches`] tells it
 //! what is to be looked at now); all it finds lands here, in the one lock
 //! under which a person or an Agent stops a Watch, so whichever came last
 //! stands.
@@ -63,13 +63,14 @@ const OWED_UPDATES: usize = 5;
 /// stored: a Watch is polled far more often than anything comes of it.
 const CHECKED_AT_STEP_MS: u64 = 10 * 60 * 1000;
 
-/// What whatever polls pull requests is to act on at once, rather than at its
-/// next sweep.
+/// Events the server watcher handles between sweeps.
 #[derive(Clone, Debug)]
-pub(crate) enum PullRequestWatchNotice {
+pub(crate) enum ServerWatchNotice {
     /// Read this one now: a Watch of it started, its branch was pushed, or it
     /// was seen to have ended.
     Read(PullRequestRef),
+    /// Reconsider search deadlines and any news found during registration.
+    WorkflowStarted,
     /// The Session's own Agent just ran something that merges or closes a
     /// pull request, so those it watches are read now.
     AgentClosed(SessionId),
@@ -139,7 +140,7 @@ impl AgentClosing {
             .and_then(|record| record.watch_of(&self.pull_request))
             .is_some_and(StoredPullRequestWatch::stop);
         if ended {
-            state.sync_pull_request_watches(&self.sessions.storage, self.session_id);
+            state.sync_server_watches(&self.sessions.storage, self.session_id);
         }
     }
 }
@@ -201,16 +202,12 @@ impl StoredPullRequestWatch {
         self.active
             .as_ref()
             .is_some_and(|watch| merged || watch.holds())
-            || (self.wakes()
+            || (self.delivery.wakes()
                 && self
+                    .delivery
                     .owed
                     .iter()
                     .any(PullRequestWatchUpdate::tells_of_a_merge))
-    }
-
-    /// Whether its Agent is to be woken to be told what it is owed.
-    fn wakes(&self) -> bool {
-        !self.owed.is_empty() && self.failed_wakes < WAKE_ATTEMPTS
     }
 
     /// Ends whatever follows the pull request, the next Watch of it to go on
@@ -229,15 +226,14 @@ impl StoredPullRequestWatch {
     /// to say, a Provider being handed that now or not. Answers whether there
     /// was anything to stop.
     fn stop(&mut self) -> bool {
-        let owed = !self.owed.is_empty();
-        self.owed.clear();
-        self.handed = 0;
+        let owed = !self.delivery.owed.is_empty();
+        self.delivery.owed.clear();
+        self.delivery.handed = 0;
         self.end(None) || owed
     }
 
     fn owe(&mut self, update: PullRequestWatchUpdate) {
-        self.owed.push(update);
-        self.failed_wakes = 0;
+        self.delivery.push(update);
         self.condense();
     }
 
@@ -247,76 +243,105 @@ impl StoredPullRequestWatch {
     /// commit since pushed over, and nothing a Provider is being handed is
     /// moved.
     fn condense(&mut self) {
-        let waiting = self.handed;
-        let newest = self.owed.len().saturating_sub(1);
+        let waiting = self.delivery.handed;
+        let newest = self.delivery.owed.len().saturating_sub(1);
         if newest > waiting
-            && self.owed[newest].tells_of_comments_alone()
+            && self.delivery.owed[newest].tells_of_comments_alone()
             && let Some(earlier) =
-                (waiting..newest).find(|at| self.owed[*at].tells_of_comments_alone())
+                (waiting..newest).find(|at| self.delivery.owed[*at].tells_of_comments_alone())
         {
-            let earlier = self.owed.remove(earlier);
-            let newest = self.owed.len() - 1;
-            self.owed[newest].follow(earlier);
+            let earlier = self.delivery.owed.remove(earlier);
+            let newest = self.delivery.owed.len() - 1;
+            self.delivery.owed[newest].follow(earlier);
         }
-        while self.owed.len() - waiting > OWED_UPDATES {
-            let Some(at) = (waiting + 1..self.owed.len())
-                .find(|at| self.owed[*at].goes_on_from(&self.owed[*at - 1]))
+        while self.delivery.owed.len() - waiting > OWED_UPDATES {
+            let Some(at) = (waiting + 1..self.delivery.owed.len())
+                .find(|at| self.delivery.owed[*at].goes_on_from(&self.delivery.owed[*at - 1]))
             else {
                 return;
             };
-            let earlier = self.owed.remove(at - 1);
-            self.owed[at - 1].follow(earlier);
+            let earlier = self.delivery.owed.remove(at - 1);
+            self.delivery.owed[at - 1].follow(earlier);
         }
     }
 }
 
 impl SessionRecord {
     fn watch_of(&mut self, pull_request: &PullRequestRef) -> Option<&mut StoredPullRequestWatch> {
-        self.pull_request_watches
+        self.server_watches
+            .pull_requests
             .iter_mut()
             .find(|watch| watch.pull_request.same_as(pull_request))
     }
 
     /// Whether any pull request it links is being watched.
     fn watches_pull_requests(&self) -> bool {
-        self.pull_request_watches
+        self.server_watches
+            .pull_requests
             .iter()
             .any(|watch| watch.active.is_some())
     }
 
     /// Whether its Agent is to be woken to be told what a Watch found.
     pub(super) fn owes_watch_wake(&self) -> bool {
-        self.pull_request_watches
+        self.server_watches
+            .pull_requests
             .iter()
-            .any(StoredPullRequestWatch::wakes)
+            .any(|held| held.delivery.wakes())
+            || self
+                .server_watches
+                .workflows
+                .iter()
+                .any(|held| held.delivery.wakes())
     }
 
     /// Whether its Agent has yet to be told anything a Watch found.
     pub(super) fn owes_watch_updates(&self) -> bool {
-        self.pull_request_watches
+        self.server_watches
+            .pull_requests
             .iter()
-            .any(|watch| !watch.owed.is_empty())
+            .any(|watch| !watch.delivery.owed.is_empty())
+            || self
+                .server_watches
+                .workflows
+                .iter()
+                .any(|held| !held.delivery.owed.is_empty())
     }
 
-    /// Since when a Watch of a pull request has held it Monitoring, the
-    /// earliest of those that do.
-    pub(super) fn pull_requests_hold_since(&self) -> Option<SessionTimestamp> {
-        self.pull_request_watches
+    /// When the earliest server watch still holding this session began to hold it.
+    pub(super) fn server_watches_hold_since(&self) -> Option<SessionTimestamp> {
+        self.server_watches
+            .pull_requests
             .iter()
             .filter_map(|watch| watch.holding_since)
+            .chain(
+                self.server_watches
+                    .workflows
+                    .iter()
+                    .filter(|w| !w.ended)
+                    .map(|w| w.summary.started_at),
+            )
             .min()
     }
 
-    /// The Watches of pull requests holding it Monitoring, as its readers are
-    /// told of them.
-    pub(super) fn holding_pull_request_watches(&self) -> impl Iterator<Item = WatchSummary> {
-        self.pull_request_watches.iter().filter_map(|watch| {
-            Some(WatchSummary {
-                description: format!("Watching pull request #{}", watch.pull_request.number),
-                started_at: watch.holding_since?,
-                kind: WatchKind::PullRequest,
+    /// Server watches holding this session in Monitoring.
+    pub(super) fn holding_server_watches(&self) -> impl Iterator<Item = WatchSummary> {
+        self.server_watches
+            .pull_requests
+            .iter()
+            .filter_map(|watch| {
+                Some(WatchSummary {
+                    description: format!("Watching pull request #{}", watch.pull_request.number),
+                    started_at: watch.holding_since?,
+                    kind: WatchKind::PullRequest,
+                })
             })
-        })
+            .chain(
+                self.server_watches
+                    .workflows
+                    .iter()
+                    .filter_map(|w| w.holding()),
+            )
     }
 
     /// Dresses `links`, about to be every pull request it links, in their
@@ -327,7 +352,7 @@ impl SessionRecord {
         links: &mut [SessionPullRequestLink],
         now: SessionTimestamp,
     ) {
-        self.pull_request_watches.retain(|watch| {
+        self.server_watches.pull_requests.retain(|watch| {
             links
                 .iter()
                 .any(|link| link.pull_request.same_as(&watch.pull_request))
@@ -355,17 +380,15 @@ impl SessionRecord {
 }
 
 impl SessionStore {
-    /// Where whatever polls pull requests hears from now on what it is to
-    /// look at before its next sweep, in place of wherever that was told
-    /// before.
-    pub(crate) fn hear_pull_request_watches(
+    /// Replace the channel for events between sweeps.
+    pub(crate) fn hear_server_watches(
         &self,
-    ) -> tokio::sync::mpsc::UnboundedReceiver<PullRequestWatchNotice> {
+    ) -> tokio::sync::mpsc::UnboundedReceiver<ServerWatchNotice> {
         let (notices, heard) = tokio::sync::mpsc::unbounded_channel();
         self.state
             .lock()
             .expect("Session store lock is not poisoned")
-            .pull_request_watch_notices = Some(notices);
+            .server_watch_notices = Some(notices);
         heard
     }
 
@@ -407,10 +430,11 @@ impl SessionStore {
         let Some(record) = state.sessions.get_mut(&session_id) else {
             return Err(PullRequestLinkError::Storage.into());
         };
-        let before = record.pull_request_watches.clone();
+        let before = record.server_watches.pull_requests.clone();
         if record.watch_of(&pull_request).is_none() {
             record
-                .pull_request_watches
+                .server_watches
+                .pull_requests
                 .push(StoredPullRequestWatch::unwatched(pull_request.clone()));
         }
         let held = record.watch_of(&pull_request).expect("it was just added");
@@ -435,14 +459,14 @@ impl SessionStore {
                 held.holding_since = Some(now);
                 // What the last Watch still had to say of it is said by its
                 // being watched again.
-                held.owed.clear();
-                held.handed = 0;
-                held.failed_wakes = 0;
+                held.delivery.owed.clear();
+                held.delivery.handed = 0;
+                held.delivery.failed_wakes = 0;
             }
         }
         let links = state.change_watched_links(&self.storage, session_id, links, before)?;
         if starts {
-            state.tell_pull_request_watcher(PullRequestWatchNotice::Read(pull_request));
+            state.tell_server_watcher(ServerWatchNotice::Read(pull_request));
         }
         Ok(links)
     }
@@ -458,28 +482,17 @@ impl SessionStore {
             .state
             .lock()
             .expect("Session store lock is not poisoned");
-        let links = state.linked_pull_requests(session_id)?;
-        let Some(record) = state.sessions.get_mut(&session_id) else {
-            return Ok(links);
-        };
-        let before = record.pull_request_watches.clone();
-        if !record
-            .watch_of(pull_request)
-            .is_some_and(StoredPullRequestWatch::stop)
-        {
-            return Ok(links);
-        }
-        state.change_watched_links(&self.storage, session_id, links, before)
+        state.stop_link_watch(&self.storage, session_id, pull_request)
     }
 
     /// Stops every Watch of a pull request `session_id` has, its Agent told
     /// nothing more of any: what interrupting a Session that is Monitoring
     /// does, and what becomes of them where its Provider cannot be woken.
-    pub(crate) fn end_pull_request_watches(&self, session_id: SessionId) {
+    pub(crate) fn end_server_watches(&self, session_id: SessionId) {
         self.state
             .lock()
             .expect("Session store lock is not poisoned")
-            .end_pull_request_watches(&self.storage, session_id);
+            .end_server_watches(&self.storage, session_id);
     }
 
     /// Ends the Watches of every Session left alone, as of `now`, for as long
@@ -499,7 +512,7 @@ impl SessionStore {
             .iter()
             .filter(|(_, record)| {
                 record.watches_pull_requests()
-                    && record.pull_requests_hold_since().is_none()
+                    && record.server_watches_hold_since().is_none()
                     && !record.owes_watch_wake()
                     && auto_settle.settles(
                         &SessionListItem::Readable(Box::new(record.summary.clone())),
@@ -509,7 +522,7 @@ impl SessionStore {
             .map(|(session_id, _)| *session_id)
             .collect::<Vec<_>>();
         for session_id in abandoned {
-            state.end_pull_request_watches(&self.storage, session_id);
+            state.end_server_watches(&self.storage, session_id);
         }
     }
 
@@ -517,7 +530,7 @@ impl SessionStore {
     /// a Peer whose work it is having lost `forge:read` or been removed, and
     /// tells the user so in it (ADR-0114). Until it is ended, no such Watch is
     /// read ([`Self::watched_pull_requests`]).
-    pub(crate) fn end_unreadable_pull_request_watches(&self) {
+    pub(crate) fn end_unreadable_server_watches(&self) {
         let mut state = self
             .state
             .lock()
@@ -525,10 +538,13 @@ impl SessionStore {
         let unreadable = state
             .sessions
             .iter()
-            .filter(|(_, record)| record.watches_pull_requests())
+            .filter(|(_, record)| {
+                record.watches_pull_requests() || !record.server_watches.workflows.is_empty()
+            })
             .map(|(session_id, record)| {
                 let watched = record
-                    .pull_request_watches
+                    .server_watches
+                    .pull_requests
                     .iter()
                     .filter(|held| held.active.is_some())
                     .map(|held| {
@@ -537,13 +553,20 @@ impl SessionStore {
                             held.pull_request.repository, held.pull_request.number
                         )
                     })
+                    .chain(
+                        record
+                            .server_watches
+                            .workflows
+                            .iter()
+                            .map(|w| w.summary.description.clone()),
+                    )
                     .collect::<Vec<_>>();
                 (*session_id, watched)
             })
             .filter(|(session_id, _)| !state.peers_read(*session_id))
             .collect::<Vec<_>>();
         for (session_id, watched) in unreadable {
-            state.end_pull_request_watches(&self.storage, session_id);
+            state.end_server_watches(&self.storage, session_id);
             let notice = format!(
                 "Shaman stopped watching {}: this is work for a device paired with this server, \
                  which may no longer read GitHub here.",
@@ -566,23 +589,27 @@ impl SessionStore {
             .iter()
             .filter(|(session_id, _)| state.peers_read(**session_id))
             .flat_map(|(session_id, record)| {
-                record.pull_request_watches.iter().filter_map(|held| {
-                    let snapshot = record
-                        .snapshot
-                        .linked_pull_requests
-                        .iter()
-                        .find(|link| link.pull_request.same_as(&held.pull_request))
-                        .and_then(|link| link.snapshot.as_ref());
-                    Some(WatchedTarget {
-                        session_id: *session_id,
-                        pull_request: held.pull_request.clone(),
-                        watch: held.active.clone()?,
-                        head_branch: snapshot.map(|snapshot| snapshot.head_branch.clone()),
-                        base_branch: snapshot.map(|snapshot| snapshot.base_branch.clone()),
-                        merged: snapshot
-                            .is_some_and(|snapshot| snapshot.state == PullRequestState::Merged),
+                record
+                    .server_watches
+                    .pull_requests
+                    .iter()
+                    .filter_map(|held| {
+                        let snapshot = record
+                            .snapshot
+                            .linked_pull_requests
+                            .iter()
+                            .find(|link| link.pull_request.same_as(&held.pull_request))
+                            .and_then(|link| link.snapshot.as_ref());
+                        Some(WatchedTarget {
+                            session_id: *session_id,
+                            pull_request: held.pull_request.clone(),
+                            watch: held.active.clone()?,
+                            head_branch: snapshot.map(|snapshot| snapshot.head_branch.clone()),
+                            base_branch: snapshot.map(|snapshot| snapshot.base_branch.clone()),
+                            merged: snapshot
+                                .is_some_and(|snapshot| snapshot.state == PullRequestState::Merged),
+                        })
                     })
-                })
             })
             .collect::<Vec<_>>();
         targets.sort_by_key(|target| target.watch.started_at);
@@ -669,7 +696,7 @@ impl SessionStore {
             }
         }
         if landed {
-            state.sync_pull_request_watches(&self.storage, session_id);
+            state.sync_server_watches(&self.storage, session_id);
         }
         owes
     }
@@ -695,7 +722,7 @@ impl SessionStore {
                 continue;
             }
             let links = &record.snapshot.linked_pull_requests;
-            for held in &mut record.pull_request_watches {
+            for held in &mut record.server_watches.pull_requests {
                 let heads = links
                     .iter()
                     .find(|link| link.pull_request.same_as(&held.pull_request))
@@ -711,8 +738,8 @@ impl SessionStore {
             }
         }
         for (session_id, pull_request) in pushed {
-            state.sync_pull_request_watches(&self.storage, session_id);
-            state.tell_pull_request_watcher(PullRequestWatchNotice::Read(pull_request));
+            state.sync_server_watches(&self.storage, session_id);
+            state.tell_server_watcher(ServerWatchNotice::Read(pull_request));
         }
     }
 
@@ -727,7 +754,7 @@ impl SessionStore {
             .expect("Session store lock is not poisoned");
         let mut watched = Vec::new();
         for (session_id, record) in &mut state.sessions {
-            for held in &mut record.pull_request_watches {
+            for held in &mut record.server_watches.pull_requests {
                 if !held.pull_request.same_as(pull_request) {
                     continue;
                 }
@@ -742,10 +769,10 @@ impl SessionStore {
             }
         }
         for session_id in &watched {
-            state.sync_pull_request_watches(&self.storage, *session_id);
+            state.sync_server_watches(&self.storage, *session_id);
         }
         if !watched.is_empty() {
-            state.tell_pull_request_watcher(PullRequestWatchNotice::Read(pull_request.clone()));
+            state.tell_server_watcher(ServerWatchNotice::Read(pull_request.clone()));
         }
     }
 
@@ -838,10 +865,19 @@ impl SessionStore {
             .iter()
             .filter_map(|(session_id, record)| {
                 record
-                    .pull_request_watches
+                    .server_watches
+                    .pull_requests
                     .iter()
-                    .filter(|held| held.wakes())
-                    .map(|held| held.failed_wakes)
+                    .filter(|held| held.delivery.wakes())
+                    .map(|held| held.delivery.failed_wakes)
+                    .chain(
+                        record
+                            .server_watches
+                            .workflows
+                            .iter()
+                            .filter(|held| held.delivery.wakes())
+                            .map(|held| held.delivery.failed_wakes),
+                    )
                     .max()
                     .map(|failed| (*session_id, failed))
             })
@@ -861,12 +897,23 @@ impl SessionStore {
         };
         let mut given_up = false;
         let mut failed = false;
-        for held in &mut record.pull_request_watches {
-            if held.wakes() {
-                failed = true;
-                held.failed_wakes += 1;
-                given_up |= !held.wakes();
-            }
+        let watches = &mut record.server_watches;
+        for attempts in watches
+            .pull_requests
+            .iter_mut()
+            .filter(|w| w.delivery.wakes())
+            .map(|w| &mut w.delivery.failed_wakes)
+            .chain(
+                watches
+                    .workflows
+                    .iter_mut()
+                    .filter(|w| w.delivery.wakes())
+                    .map(|w| &mut w.delivery.failed_wakes),
+            )
+        {
+            failed = true;
+            *attempts += 1;
+            given_up |= *attempts >= WAKE_ATTEMPTS;
         }
         if !failed {
             return;
@@ -874,32 +921,55 @@ impl SessionStore {
         if given_up {
             tracing::warn!(
                 %session_id,
-                "the Session's Agent could not be woken for its pull request after \
+                "the Session's Agent could not be woken for its watch after \
                  {WAKE_ATTEMPTS} attempts, and is told at its next Turn: {why}"
             );
         } else {
             tracing::info!(
                 %session_id,
-                "the Session's Agent could not be woken for its pull request yet: {why}"
+                "the Session's Agent could not be woken for its watch yet: {why}"
             );
         }
-        state.sync_pull_request_watches(&self.storage, session_id);
-        state.tell_pull_request_watcher(PullRequestWatchNotice::WakeFailed(session_id));
+        state.sync_server_watches(&self.storage, session_id);
+        state.tell_server_watcher(ServerWatchNotice::WakeFailed(session_id));
     }
 }
 
 impl SessionStoreState {
-    /// Has every Session restored say what its pull requests' Watches do, as
+    pub(super) fn stop_link_watch(
+        &mut self,
+        storage: &StorageSink,
+        session_id: SessionId,
+        pull_request: &PullRequestRef,
+    ) -> Result<Vec<SessionPullRequestLink>, PullRequestLinkError> {
+        let links = self.linked_pull_requests(session_id)?;
+        let Some(record) = self.sessions.get_mut(&session_id) else {
+            return Ok(links);
+        };
+        let before = record.server_watches.pull_requests.clone();
+        if !record
+            .watch_of(pull_request)
+            .is_some_and(StoredPullRequestWatch::stop)
+        {
+            return Ok(links);
+        }
+        self.change_watched_links(storage, session_id, links, before)
+    }
+
+    /// Has every Session restored say what its server watches do, as
     /// stored, and be Monitoring where one holds it, with no history read:
     /// since it last worked, or since the Watch last began to hold, whichever
     /// came later. A Turn a stop left open is read as ended when it last
     /// showed work, as settling it will say.
-    pub(super) fn restore_pull_request_watches(&mut self) {
+    pub(super) fn restore_server_watches(&mut self) {
         let now = self.next_timestamp();
         let watching = self
             .sessions
             .iter()
-            .filter(|(_, record)| !record.pull_request_watches.is_empty())
+            .filter(|(_, record)| {
+                !record.server_watches.pull_requests.is_empty()
+                    || !record.server_watches.workflows.is_empty()
+            })
             .map(|(session_id, _)| *session_id)
             .collect::<Vec<_>>();
         for session_id in watching {
@@ -918,39 +988,35 @@ impl SessionStoreState {
             record.summary.linked_pull_requests.clone_from(&links);
             record.snapshot.linked_pull_requests = links;
             let monitoring_since = record
-                .pull_requests_hold_since()
+                .server_watches_hold_since()
                 .filter(|_| record.snapshot.session.working_since.is_none())
                 .map(|since| worked_until.map_or(since, |until| until.max(since)));
             record.snapshot.session.monitoring_since = monitoring_since;
             record.summary.session.monitoring_since = monitoring_since;
-            let mut watches = record.holding_pull_request_watches().collect::<Vec<_>>();
+            let mut watches = record.holding_server_watches().collect::<Vec<_>>();
             watches.sort_by_key(|watch| watch.started_at);
             record.snapshot.watches = watches;
         }
     }
 
-    pub(super) fn tell_pull_request_watcher(&mut self, notice: PullRequestWatchNotice) {
-        if let Some(notices) = &self.pull_request_watch_notices
+    pub(super) fn tell_server_watcher(&mut self, notice: ServerWatchNotice) {
+        if let Some(notices) = &self.server_watch_notices
             && notices.send(notice).is_err()
         {
-            self.pull_request_watch_notices = None;
+            self.server_watch_notices = None;
         }
     }
 
     /// Has the links of `session_id` say what their Watches now do, saves
     /// both, and re-derives the Monitoring they hold. A Watch remembering
     /// more with nothing to show for it is saved and announced to nobody.
-    pub(super) fn sync_pull_request_watches(
-        &mut self,
-        storage: &StorageSink,
-        session_id: SessionId,
-    ) {
+    pub(super) fn sync_server_watches(&mut self, storage: &StorageSink, session_id: SessionId) {
         let Some(record) = self.sessions.get(&session_id) else {
             return;
         };
         let links = record.snapshot.linked_pull_requests.clone();
         if let Err(error) = self.change_pull_request_links(storage, session_id, links) {
-            tracing::warn!(%session_id, ?error, "a pull request watch was not recorded");
+            tracing::warn!(%session_id, ?error, "a server watch was not recorded");
         }
     }
 
@@ -968,43 +1034,54 @@ impl SessionStoreState {
         if changed.is_err()
             && let Some(record) = self.sessions.get_mut(&session_id)
         {
-            record.pull_request_watches = before;
+            record.server_watches.pull_requests = before;
         }
         changed
     }
 
-    pub(super) fn end_pull_request_watches(
-        &mut self,
-        storage: &StorageSink,
-        session_id: SessionId,
-    ) {
+    pub(super) fn end_server_watches(&mut self, storage: &StorageSink, session_id: SessionId) {
         let Some(record) = self.sessions.get_mut(&session_id) else {
             return;
         };
-        let mut ended = false;
-        for held in &mut record.pull_request_watches {
+        let mut ended = !record.server_watches.workflows.is_empty();
+        record.server_watches.workflows.clear();
+        for held in &mut record.server_watches.pull_requests {
             ended |= held.stop();
         }
         record.pull_request_closings.clear();
         if ended {
-            self.sync_pull_request_watches(storage, session_id);
+            self.sync_server_watches(storage, session_id);
         }
     }
 
-    /// Everything the Watches of `session_id` have for its Agent, as the one
-    /// Report of it, for a Provider about to be handed it. All of it is owed
+    /// Everything the server watches of `session_id` have for its agent,
+    /// grouped into one report per kind. All of it is owed
     /// still, until [`Self::watch_report_taken`] or
     /// [`Self::watch_report_refused`] says what came of that; asked again
     /// with neither said, the handing over came to nothing anyone saw, and it
     /// is handed over again.
-    pub(super) fn hand_over_watch_report(&mut self, session_id: SessionId) -> Option<Report> {
-        let record = self.sessions.get_mut(&session_id)?;
+    pub(super) fn hand_over_watch_report(&mut self, session_id: SessionId) -> Vec<Report> {
+        let Some(record) = self.sessions.get_mut(&session_id) else {
+            return vec![];
+        };
         let mut updates = Vec::new();
-        for held in &mut record.pull_request_watches {
-            held.handed = held.owed.len();
-            updates.extend(held.owed.iter().cloned());
+        for held in &mut record.server_watches.pull_requests {
+            updates.extend(held.delivery.give());
         }
-        (!updates.is_empty()).then(|| PullRequestWatchReport { updates }.into())
+        let mut reports = Vec::new();
+        if !updates.is_empty() {
+            reports.push(PullRequestWatchReport { updates }.into());
+        }
+        let workflows = record
+            .server_watches
+            .workflows
+            .iter_mut()
+            .flat_map(|w| w.delivery.give())
+            .collect::<Vec<_>>();
+        if !workflows.is_empty() {
+            reports.push(Report::WorkflowWatch(workflows));
+        }
+        reports
     }
 
     /// Takes up that a Provider has what was handed over of `session_id`'s
@@ -1015,13 +1092,15 @@ impl SessionStoreState {
             return;
         };
         let mut taken = false;
-        for held in &mut record.pull_request_watches {
-            let handed = std::mem::take(&mut held.handed);
-            taken |= handed > 0;
-            held.owed.drain(..handed);
+        for held in &mut record.server_watches.pull_requests {
+            taken |= held.delivery.taken();
         }
+        record.server_watches.workflows.retain_mut(|w| {
+            taken |= w.delivery.taken();
+            !w.ended || !w.delivery.owed.is_empty()
+        });
         if taken {
-            self.sync_pull_request_watches(storage, session_id);
+            self.sync_server_watches(storage, session_id);
         }
     }
 
@@ -1031,11 +1110,14 @@ impl SessionStoreState {
         let Some(record) = self.sessions.get_mut(&session_id) else {
             return;
         };
-        for held in &mut record.pull_request_watches {
-            held.handed = 0;
+        for held in &mut record.server_watches.pull_requests {
+            held.delivery.handed = 0;
             held.condense();
         }
-        self.sync_pull_request_watches(storage, session_id);
+        for w in &mut record.server_watches.workflows {
+            w.delivery.handed = 0;
+        }
+        self.sync_server_watches(storage, session_id);
     }
 
     /// Follows the Commands `changes` began or ended in `session_id` for
@@ -1112,7 +1194,7 @@ impl SessionStoreState {
             }
         }
         if ran {
-            self.tell_pull_request_watcher(PullRequestWatchNotice::AgentClosed(session_id));
+            self.tell_server_watcher(ServerWatchNotice::AgentClosed(session_id));
         }
     }
 
@@ -1125,7 +1207,7 @@ impl SessionStoreState {
             .filter(|record| record.watches_pull_requests())
             .and_then(|record| record.summary.session.checkout.clone());
         if let Some(checkout) = checkout {
-            self.tell_pull_request_watcher(PullRequestWatchNotice::TurnSettled {
+            self.tell_server_watcher(ServerWatchNotice::TurnSettled {
                 session_id,
                 checkout,
             });
@@ -1136,23 +1218,42 @@ impl SessionStoreState {
 /// The Watch Outcomes recording in `turn_id`, which carries `reports`, what
 /// of them Watches of pull requests told.
 pub(super) fn watch_outcomes(turn_id: TurnId, reports: &[Report]) -> Vec<SessionChange> {
-    reports
-        .iter()
-        .filter_map(|report| match report {
-            Report::PullRequestWatch(report) => Some(&report.updates),
-            _ => None,
-        })
-        .flatten()
-        .map(|update| SessionChange::ActivityAdded {
+    let mut changes = Vec::new();
+    let mut add = |status, description, summary| {
+        changes.push(SessionChange::ActivityAdded {
             activity: Activity::WatchOutcome {
                 id: ActivityId::new(),
                 turn_id,
-                status: update.outcome(),
-                description: format!("Watching pull request #{}", update.pull_request.number),
-                summary: Some(update.summary()),
+                status,
+                description,
+                summary: Some(summary),
             },
-        })
-        .collect()
+        });
+    };
+    for report in reports {
+        match report {
+            Report::PullRequestWatch(report) => {
+                for update in &report.updates {
+                    add(
+                        update.outcome(),
+                        format!("Watching pull request #{}", update.pull_request.number),
+                        update.summary(),
+                    );
+                }
+            }
+            Report::WorkflowWatch(updates) => {
+                for update in updates {
+                    add(
+                        update.status,
+                        format!("Watching {}", update.description),
+                        update.news.clone(),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    changes
 }
 
 #[cfg(test)]
@@ -1609,7 +1710,7 @@ mod tests {
         type Stop = fn(&SessionStore, SessionId);
         let stops: [(&str, Stop); 4] = [
             ("interrupted", |store, session_id| {
-                store.end_pull_request_watches(session_id);
+                store.end_server_watches(session_id);
             }),
             ("settled", |store, session_id| {
                 store.settle(session_id, true).unwrap();
@@ -1642,7 +1743,7 @@ mod tests {
             store.watch_wake_failed(session_id, "refused");
             assert!(!store.owes_watch_wake(session_id), "{how}");
             assert!(store.take_held_reports(session_id).is_empty(), "{how}");
-            store.end_pull_request_watches(session_id);
+            store.end_server_watches(session_id);
         }
         // What the next Watch finds meanwhile is no part of what was taken.
         store
@@ -1718,7 +1819,8 @@ mod tests {
         };
         let owed = || {
             let state = store.state.lock().unwrap();
-            state.sessions[&session_id].pull_request_watches[0]
+            state.sessions[&session_id].server_watches.pull_requests[0]
+                .delivery
                 .owed
                 .clone()
         };
@@ -1887,7 +1989,7 @@ mod tests {
         drop(second.hydrate(session_id).await.unwrap());
         assert_eq!(target(&second, 7).watch.checks_pending, Some(false));
         assert!(!watched(&second, session_id)[0].unwrap().holding);
-        second.end_pull_request_watches(session_id);
+        second.end_server_watches(session_id);
         second
             .watch_pull_request(session_id, link(7), None, false, None)
             .unwrap();
@@ -1932,9 +2034,9 @@ mod tests {
         let origin = tempfile::tempdir().unwrap();
         let (writer, store) = store(data_dir.path()).await;
         let session_id = idle(&store, origin.path());
-        let mut notices = store.hear_pull_request_watches();
+        let mut notices = store.hear_server_watches();
         let mut read = || match notices.try_recv() {
-            Ok(PullRequestWatchNotice::Read(pull_request)) => Some(pull_request.number),
+            Ok(ServerWatchNotice::Read(pull_request)) => Some(pull_request.number),
             Ok(other) => panic!("{other:?}"),
             Err(_) => None,
         };
@@ -2000,13 +2102,13 @@ mod tests {
             .unwrap();
         store.record_watch_findings(session_id, vec![found(&target(&store, 7), false, None)]);
         assert_eq!(monitoring(&store, session_id), None);
-        let mut notices = store.hear_pull_request_watches();
+        let mut notices = store.hear_server_watches();
         store.checks_run_again(&pull_request(8));
         assert!(notices.try_recv().is_err(), "another's are no news of it");
         store.checks_run_again(&pull_request(7));
         assert!(matches!(
             notices.try_recv(),
-            Ok(PullRequestWatchNotice::Read(read)) if read.number == 7
+            Ok(ServerWatchNotice::Read(read)) if read.number == 7
         ));
         let watch = watched(&store, session_id)[0].unwrap();
         assert_eq!((watch.checks_pending, watch.holding), (None, true));

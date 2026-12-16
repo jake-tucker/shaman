@@ -338,7 +338,8 @@ impl BrokerTools {
         told["next"] = json!(if subagent {
             "Give this URL in your report, so that the session you work for can link or watch it."
         } else {
-            "To hear what its checks and reviewers say, call watch_pull_request and end your turn."
+            "To follow its checks, comments and reviews, start one watch with watch_pull_request \
+             and end your turn. Use watch_workflow_run only for a specific run."
         });
         Ok(told)
     }

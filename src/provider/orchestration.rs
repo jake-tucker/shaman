@@ -1871,13 +1871,13 @@ impl ProviderOrchestrator {
         }
     }
 
-    /// Wakes `session_id`'s Agent to be told what the Watches of its pull
-    /// requests found (ADR-0111), wherever the Session is: its history read
+    /// Wakes `session_id`'s Agent to be told what its server watches
+    /// found (ADRs 0111 and 0125), wherever the Session is: its history read
     /// back in where it waits in storage, and its Provider started where none
     /// runs — by the actor, which steers a Turn at work instead. One whose
     /// Provider the user has turned off, or this Server no longer hosts, has
     /// nobody to wake, so it watches them no more.
-    pub(crate) async fn wake_for_pull_request_watches(&self, session_id: SessionId) {
+    pub(crate) async fn wake_for_server_watches(&self, session_id: SessionId) {
         let mut shutdown = self.shutdown.clone();
         let hydrated = tokio::select! {
             biased;
@@ -1904,8 +1904,8 @@ impl ProviderOrchestrator {
         let runtime = match runtime {
             Ok(runtime) => runtime,
             Err(message) => {
-                tracing::info!(%session_id, "the Session watches no pull request any more: {message}");
-                self.sessions.end_pull_request_watches(session_id);
+                tracing::info!(%session_id, "the session stopped all server watches: {message}");
+                self.sessions.end_server_watches(session_id);
                 return;
             }
         };
@@ -2774,7 +2774,7 @@ impl ProviderOrchestrator {
             // Those of its pull requests the Server runs itself (ADR-0111),
             // and they are stopped here, whatever the Provider does.
             InterruptTarget::Watches => {
-                self.sessions.end_pull_request_watches(session_id);
+                self.sessions.end_server_watches(session_id);
                 self.with_work_beneath(
                     session_id,
                     OwnerStop::Watches,

@@ -55,7 +55,7 @@ impl PeerAccess {
 
 /// Every route of the Session API a Peer may ask, as the Server's route table
 /// spells it, and what asking it takes.
-pub(super) const PEER_ROUTES: [(&str, &str, PeerAccess); 95] = {
+pub(super) const PEER_ROUTES: [(&str, &str, PeerAccess); 98] = {
     use PeerAccess::{Enrolled, Requires, RequiresBoth};
     use PeerCapability::{ForgeRead, SessionsOperate, SessionsRead};
     const READ: PeerAccess = Requires(SessionsRead);
@@ -179,6 +179,9 @@ pub(super) const PEER_ROUTES: [(&str, &str, PeerAccess); 95] = {
         ("DELETE", "/v1/issues/saved-views/{view_id}", FORGE_WRITE),
         // What a Session links and watches, read of GitHub as it is linked or
         // watched, and taken back with what the Session alone takes.
+        ("GET", "/v1/sessions/{session_id}/watches", READ),
+        ("PUT", "/v1/sessions/{session_id}/watches", OPERATE_FORGE),
+        ("DELETE", "/v1/sessions/{session_id}/watches", OPERATE),
         ("POST", "/v1/sessions/{session_id}/issues", OPERATE_FORGE),
         ("DELETE", "/v1/sessions/{session_id}/issues", OPERATE),
         (

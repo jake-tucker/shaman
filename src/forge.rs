@@ -41,6 +41,7 @@ pub mod pull_requests;
 pub mod rate_limit;
 mod tokens;
 pub mod transport;
+pub(crate) mod workflows;
 
 pub use batch::{BatchNode, BatchPolicy};
 pub use branch_status::{BranchKey, BranchStatusTimings, BranchStatuses};

@@ -71,6 +71,15 @@ pub enum Report {
     /// Of what became of the pull requests the Session watches, to its
     /// Agent, which it wakes or steers (ADR-0111).
     PullRequestWatch(PullRequestWatchReport),
+    WorkflowWatch(Vec<WorkflowUpdate>),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct WorkflowUpdate {
+    pub(crate) description: String,
+    pub(crate) status: crate::protocol::WatchOutcomeStatus,
+    pub(crate) news: String,
+    pub(crate) ended: bool,
 }
 
 impl From<PullRequestWatchReport> for Report {
@@ -133,6 +142,23 @@ impl fmt::Display for Report {
             Self::IssueContext(context) => context.fmt(formatter),
             Self::PullRequest(context) => context.fmt(formatter),
             Self::PullRequestWatch(report) => report.fmt(formatter),
+            Self::WorkflowWatch(updates) => {
+                const TAG: &str = "workflow-text";
+                writeln!(
+                    formatter,
+                    "Note from Shaman: {}",
+                    quoted::news_by_others(TAG, "on GitHub")
+                )?;
+                for update in updates {
+                    let state = if update.ended { "ended" } else { "continues" };
+                    writeln!(
+                        formatter,
+                        "Workflow watch {state}.\n{}",
+                        quoted::Quoted::new(TAG, &update.news)
+                    )?;
+                }
+                formatter.write_str("Read workflow logs only if needed. Leave approvals to the user. Watching gives no permission to dispatch or rerun. End your turn if waiting on a continuing watch.")
+            }
         }
     }
 }

@@ -75,7 +75,7 @@ pub use report::{
     Report, SettledMessage, SidekickIntervention, SidekickOriginLoss, SidekickOriginLost,
     SidekickReport, SidekickReportOccasion, SidekickReportSubject, SidekickTurnOutcome,
     SubagentInactivityNotice, SubagentQuestionnaire, SubagentReport, SubagentReportOutcome,
-    SubagentStretch, SubagentWorkEnded, WorkEnding,
+    SubagentStretch, SubagentWorkEnded, WorkEnding, WorkflowUpdate,
 };
 
 /// What one successful Provider catalog discovery found. Models are the

@@ -69,7 +69,7 @@ pub(crate) use posture::{
 };
 pub(crate) use pull_request_links::PullRequestLinkError;
 pub(crate) use pull_request_watches::{
-    AgentClosing, PullRequestWatchNotice, WatchFinding, WatchOutcome, WatchRefused, WatchedTarget,
+    AgentClosing, ServerWatchNotice, WatchFinding, WatchOutcome, WatchRefused, WatchedTarget,
 };
 #[cfg(test)]
 mod posture_ceiling_tests;
@@ -79,10 +79,12 @@ mod projection;
 mod prompt_cache;
 mod pull_request_links;
 mod pull_request_watches;
+mod server_watches;
 pub(crate) use prompt_cache::{
     CacheDeclarations, CacheOutput, CacheRefresh, LapseRateRequest, LapseRateSource, RatesAnswer,
     RatesFor, ReportedLapse,
 };
+pub(crate) use server_watches::{WorkflowAnswer, WorkflowWatch};
 mod prompts;
 mod queued_delegations;
 mod remote_reports;
@@ -350,8 +352,8 @@ struct SessionStoreState {
     /// [`SessionStore::hear_checkout_moves`]).
     checkout_moves: Option<mpsc::UnboundedSender<CheckoutMove>>,
     /// Told of what the polling of pull requests is to act on at once, where
-    /// the Server polls them (see [`SessionStore::hear_pull_request_watches`]).
-    pull_request_watch_notices: Option<mpsc::UnboundedSender<PullRequestWatchNotice>>,
+    /// the Server polls them (see [`SessionStore::hear_server_watches`]).
+    server_watch_notices: Option<mpsc::UnboundedSender<ServerWatchNotice>>,
     /// Where the store finds the prices a Lapse Penalty is forecast at, once
     /// Provider orchestration has said it answers them (see
     /// [`SessionStore::forecast_lapse_penalties_through`]).
@@ -536,7 +538,7 @@ struct SessionRecord {
     /// The Watch of each pull request the Session links that has or had one
     /// (ADR-0111): run by the Server, and stored with those links. Never
     /// among [`Self::watches`], which are the Provider's and die with it.
-    pull_request_watches: Vec<crate::storage::StoredPullRequestWatch>,
+    server_watches: crate::storage::StoredServerWatches,
     /// The pull requests the Session's own Agent is merging or closing, or
     /// has just (see [`pull_request_watches::Closing`]). Never stored: a
     /// restart finds each ended, and wakes the Agent no worse than to say so.
@@ -766,7 +768,7 @@ impl SessionStore {
             worked_order: Vec::new(),
             report_notices: None,
             checkout_moves: None,
-            pull_request_watch_notices: None,
+            server_watch_notices: None,
             lapse_rate_source: None,
             cache_declarations,
             effective_selection_names: None,
@@ -797,7 +799,7 @@ impl SessionStore {
         // be listed or opened, without committing synthetic changes.
         let projection_started = std::time::Instant::now();
         state.restore_projections();
-        state.restore_pull_request_watches();
+        state.restore_server_watches();
         // A history read eagerly rather than on access is withdrawn here
         // instead; a deferred one waits for the hydration that reads it.
         let readable = state.sessions.keys().copied().collect::<Vec<_>>();

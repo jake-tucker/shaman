@@ -4901,7 +4901,11 @@ mod tests {
             .iter()
             .map(|(method, path, _)| format!("{method} {path}"))
             .collect();
-        assert_eq!(named.len(), 95, "each route is named once");
+        assert_eq!(
+            named.len(),
+            peer_access::PEER_ROUTES.len(),
+            "each route is named once"
+        );
 
         let mut asked_by_peers = BTreeSet::new();
         for route in crate::server::served_api_routes() {
@@ -4952,12 +4956,12 @@ mod tests {
             .count();
         assert_eq!(enrolled, 1);
         for (capability, routes) in [
-            (PeerCapability::SessionsRead, 22),
+            (PeerCapability::SessionsRead, 23),
             (PeerCapability::FilesystemRead, 2),
             (PeerCapability::UsageRead, 2),
-            (PeerCapability::ForgeRead, 21),
+            (PeerCapability::ForgeRead, 22),
             (PeerCapability::ForgeWrite, 8),
-            (PeerCapability::SessionsOperate, 39),
+            (PeerCapability::SessionsOperate, 41),
             (PeerCapability::AgentsRemote, 6),
         ] {
             assert_eq!(taking(capability), routes, "{capability:?}");
@@ -4966,7 +4970,7 @@ mod tests {
             .iter()
             .filter(|(_, _, takes)| matches!(takes, PeerAccess::RequiresBoth(..)))
             .count();
-        assert_eq!(both, 6);
+        assert_eq!(both, 7);
     }
 
     /// Every route of pull requests — a Worktree's status and its branch's

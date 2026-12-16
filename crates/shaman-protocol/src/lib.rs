@@ -95,7 +95,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 149;
+pub const PROTOCOL_VERSION: u32 = 150;
 
 /// The first protocol version whose issue listings take
 /// [`IssueFilter::mentions`] and [`IssueFilter::sort`]: a Server speaking an
@@ -8254,9 +8254,48 @@ pub enum WatchKind {
     /// The Server, following a pull request the Session links, however often
     /// it or the Provider restarts.
     PullRequest,
+    /// A workflow run followed by the server (ADR-0125).
+    WorkflowRun,
     /// A kind this build does not know, from a side newer than it.
     #[serde(other)]
     Unknown,
+}
+
+pub const SESSION_WATCHES_PATH: &str = "/v1/sessions/{session_id}/watches";
+
+/// The active server-run watches, including those that are currently quiet.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SessionWatches {
+    pub watches: Vec<ServerWatchSummary>,
+    /// The result of asking to watch an attempt that already finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ServerWatchSummary {
+    /// Opaque to clients, identifies this registration in this session.
+    pub id: String,
+    pub kind: WatchKind,
+    pub description: String,
+    pub status: String,
+    pub started_at: SessionTimestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct WatchWorkflowRunRequest {
+    pub url: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct StopServerWatchRequest {
+    pub id: String,
 }
 
 /// One Watch holding somewhere in a Session's subtree, as a reader viewing

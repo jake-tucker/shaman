@@ -321,6 +321,21 @@ impl Forge {
         told
     }
 
+    /// Tail of a standalone workflow job, with the same credential and log
+    /// handling as checks read through a pull request.
+    pub(crate) async fn workflow_job_log(
+        &self,
+        host: &ForgeHost,
+        repository: &str,
+        job: u64,
+        lines: usize,
+        priority: Priority,
+    ) -> Result<(String, bool), ForgeError> {
+        let log = self.job_log(host, repository, job, priority).await?;
+        let (text, cut) = tail(&log.text, lines);
+        Ok((text, cut || log.cut))
+    }
+
     /// The log of the Actions job `job`, or its end where it is longer than
     /// [`LOG_BYTES`].
     async fn job_log(

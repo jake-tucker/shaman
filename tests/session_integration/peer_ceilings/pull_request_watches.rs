@@ -25,6 +25,20 @@ async fn a_peer_has_no_session_past_its_ceiling_watch_a_pull_request() {
         "routine",
     )
     .await;
+    let workflow = format!("/v1/sessions/{session_id}/watches");
+    refused_past(
+        ask(
+            &paired,
+            Method::PUT,
+            &workflow,
+            Some(&json!({
+                "url": "https://github.com/acme/widget/actions/runs/65"
+            })),
+        )
+        .await,
+        "routine",
+    )
+    .await;
     let after = read(&paired.serving, session_id).await;
     assert!(after.linked_pull_requests.is_empty(), "{after:?}");
 

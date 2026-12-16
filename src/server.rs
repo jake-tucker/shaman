@@ -96,6 +96,7 @@ mod root_discovery;
 mod serve;
 mod signals;
 mod updates;
+mod workflow_watches;
 mod wsl;
 
 pub(crate) use git_actions::{AgentPullRequest, ForAgent, GitActions};
@@ -2886,7 +2887,7 @@ async fn started(
     );
     wsl_service.spawn_background(wsl_shutdown, updates.committed_self_update_on_start());
     pull_requests.follow_checkout_moves();
-    pull_request_watches::PullRequestWatcher {
+    pull_request_watches::ServerWatcher {
         forge: forge.clone(),
         sessions: sessions.clone(),
         providers: providers.clone(),

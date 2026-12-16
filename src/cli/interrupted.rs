@@ -13,8 +13,7 @@ use crate::{
 enum Interrupted {
     Yes,
     No,
-    /// It is Monitoring, and a pull request's Watch holds it, which its
-    /// listing does not tell from one a Provider runs beside that.
+    /// The listing alone cannot distinguish provider watches from durable ones.
     Perhaps,
 }
 
@@ -26,20 +25,14 @@ impl Interrupted {
         if session.monitoring_since().is_none() {
             return Self::No;
         }
-        let holds = session.readable().is_some_and(|summary| {
-            summary
-                .linked_pull_requests
-                .iter()
-                .any(|link| link.watch.is_some_and(|watch| watch.holding))
-        });
-        if holds { Self::Perhaps } else { Self::Yes }
+        Self::Perhaps
     }
 }
 
 fn any_ends_with_its_provider(watches: &[WatchSummary]) -> bool {
     watches
         .iter()
-        .any(|watch| watch.kind != WatchKind::PullRequest)
+        .any(|watch| !matches!(watch.kind, WatchKind::PullRequest | WatchKind::WorkflowRun))
 }
 
 /// How many of `sessions`, as the Server `commands` reaches lists them, its
@@ -100,8 +93,8 @@ mod tests {
     fn a_session_only_a_pull_request_holds_is_not_interrupted() {
         for (session, interrupted) in [
             (listed(true, false, Some(true)), Interrupted::Yes),
-            (listed(false, true, None), Interrupted::Yes),
-            (listed(false, true, Some(false)), Interrupted::Yes),
+            (listed(false, true, None), Interrupted::Perhaps),
+            (listed(false, true, Some(false)), Interrupted::Perhaps),
             (listed(false, true, Some(true)), Interrupted::Perhaps),
             (listed(false, false, Some(false)), Interrupted::No),
         ] {
@@ -112,9 +105,10 @@ mod tests {
             started_at: crate::protocol::SessionTimestamp(1),
             kind,
         };
-        assert!(!any_ends_with_its_provider(&[watch(
-            WatchKind::PullRequest
-        )]));
+        assert!(!any_ends_with_its_provider(&[
+            watch(WatchKind::PullRequest),
+            watch(WatchKind::WorkflowRun)
+        ]));
         assert!(any_ends_with_its_provider(&[
             watch(WatchKind::PullRequest),
             watch(WatchKind::Provider)

@@ -234,18 +234,23 @@ fn forge_note(profile: BrokerProfile, tool_name: &impl Fn(&str) -> String) -> Op
             .map(named)
             .collect::<Vec<_>>()
             .join(", ");
+        let workflows = if ForgeTool::ReadWorkflowRun.is_offered_to(profile) {
+            "Workflow tools read on this server alone. The other tools"
+        } else {
+            "These tools"
+        };
         return Some(format!(
-            "Your tools for GitHub pull requests, their checks and issues only read, list and \
-             link: {tools}. They take an `origin` for a remote's, and {list_issues} takes \
-             `everywhere`; have a session or a subagent of the workspace concerned change \
-             anything on GitHub or watch a pull request."
+            "Your GitHub tools only read, list and link. Use {tools}. {workflows} take an \
+             `origin` for a remote, and {list_issues} takes `everywhere`. Have an agent in the \
+             workspace change anything on GitHub. A workspace session can watch a pull request \
+             or workflow run."
         ));
     }
     let forge = profile.forge();
     let tools = [
-        ForgeTool::ReadPullRequest,
         ForgeTool::ReadCiLogs,
         ForgeTool::ReadIssue,
+        ForgeTool::ReadWorkflowRun,
     ]
     .map(named)
     .join(", ");
@@ -255,10 +260,11 @@ fn forge_note(profile: BrokerProfile, tool_name: &impl Fn(&str) -> String) -> Op
             .to_owned()
     } else {
         format!(
-            "To hear what becomes of a pull request call {} and end your turn rather than asking \
-             again how it stands, and watch, link or list nothing again when that wakes you; link \
-             the ones you work on with {} and {}.",
+            "To follow a pull request's checks, comments and reviews, including after creating it, call {} and end your turn. \
+             Use {} only for a specific run. Never watch every run separately. \
+             Avoid polling or re-registering after a wake. Link your work with {} and {}.",
             named(ForgeTool::WatchPullRequest),
+            named(ForgeTool::WatchWorkflowRun),
             named(ForgeTool::LinkPullRequest),
             named(ForgeTool::LinkIssue),
         )
@@ -271,10 +277,9 @@ fn forge_note(profile: BrokerProfile, tool_name: &impl Fn(&str) -> String) -> Op
         ""
     };
     Some(format!(
-        "For GitHub pull requests, checks and issues prefer Shaman's tools — {tools} and those \
-         beside them — to the gh command line, as they share the user's rate limit and what was \
-         read already. Start {read_pull_request} without `include`, and ask only for the parts you \
-         need. {linking}{held}"
+        "For GitHub pull requests, checks, workflows and issues prefer Shaman's tools ({tools} and related tools) to gh. \
+         They share the user's rate limit. Start {read_pull_request} without `include`. Read only what you need. \
+         {linking} Monitoring alone never authorizes dispatch or retry. Leave deployment approvals to people.{held}"
     ))
 }
 
@@ -591,7 +596,10 @@ mod tests {
     /// is started, and nothing at all where it is offered none.
     #[test]
     fn an_agent_is_told_of_forge_tools_only_where_it_is_offered_any() {
-        use crate::{broker::access::ForgeReach, protocol::BrokerForgeWrites};
+        use crate::{
+            broker::{HYPHEN_SPELLING, MCP_SPELLING, access::ForgeReach},
+            protocol::BrokerForgeWrites,
+        };
         let whole = ForgeReach {
             hosts: true,
             remotes: false,
@@ -628,15 +636,29 @@ mod tests {
             );
             assert!(!note.contains("GitHub"), "{note}");
         }
+        // Codex and Claude, Copilot, and providers using bare tool names.
+        for prefix in [MCP_SPELLING, HYPHEN_SPELLING, ""] {
+            let note = forge_note(BrokerProfile::CONFINED.reaching(whole), &|tool| {
+                format!("{prefix}{tool}")
+            })
+            .unwrap();
+            for expected in [
+                format!("{prefix}read_workflow_run"),
+                format!(
+                    "including after creating it, call {prefix}watch_pull_request and end your turn"
+                ),
+                format!("Use {prefix}watch_workflow_run only for a specific run"),
+            ] {
+                assert!(note.contains(&expected), "{note}");
+            }
+        }
         let agent = told(BrokerProfile::CONFINED, whole);
-        assert!(
-            agent.contains("mcp__shaman__watch_pull_request and end your turn"),
-            "{agent}"
-        );
         assert!(
             !agent.contains("mcp__shaman__merge_pull_request"),
             "the rest say what they do themselves: {agent}"
         );
+        assert!(agent.contains("Never watch every run separately"));
+        assert!(agent.contains("Monitoring alone never authorizes dispatch or retry"));
         let added = agent.split_whitespace().count() - nothing.split_whitespace().count();
         assert!(added <= 130, "it adds {added} words: {agent}");
         assert!(!agent.contains('\n'));
@@ -648,7 +670,9 @@ mod tests {
             },
         );
         assert!(
-            subagent.contains("in your report") && !subagent.contains("watch_pull_request"),
+            subagent.contains("in your report")
+                && !subagent.contains("watch_pull_request")
+                && !subagent.contains("watch_workflow_run"),
             "{subagent}"
         );
         let held = |writes, read_only| {
@@ -671,7 +695,9 @@ mod tests {
         let sidekick = told(BrokerProfile::SIDEKICK, whole);
         assert!(sidekick.contains("only read, list and link"), "{sidekick}");
         assert!(sidekick.contains("mcp__shaman__link_pull_requests"));
+        assert!(sidekick.contains("mcp__shaman__read_workflow_run"));
         assert!(!sidekick.contains("watch_pull_request"), "{sidekick}");
+        assert!(!sidekick.contains("watch_workflow_run"), "{sidekick}");
     }
 
     /// A Provider whose native Subagents Shaman cannot observe steers its Agent toward the

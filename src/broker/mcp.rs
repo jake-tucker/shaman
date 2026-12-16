@@ -88,8 +88,9 @@ session works; its description says which sessions and directories you reach.";
 
 /// What the Broker adds to [`INSTRUCTIONS`] for an Agent offered any Tool
 /// reaching a Forge as the MCP session opens (ADR-0112).
-const FORGE_INSTRUCTIONS: &str = "The Broker also offers tools for GitHub pull requests, their checks \
-and issues; each one's description says what it reaches, and they share the user's rate limit, \
+const FORGE_INSTRUCTIONS: &str = "The Broker also offers tools for GitHub pull requests, their checks, \
+workflows and issues. Where watch tools are available, use one pull request watch for its checks \
+and comments. Reserve workflow watches for specific runs. These tools share the user's rate limit, \
 so ask for no more than you need.";
 
 type Transport = StreamableHttpService<BrokerServer, NeverSessionManager>;

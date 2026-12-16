@@ -1,6 +1,6 @@
 //! The Watches each Session's Agent left running in its Provider, from which
 //! Monitoring is derived (ADR 0030), beside those the Server itself runs of
-//! pull requests ([`super::pull_request_watches`]), which nothing here starts,
+//! pull requests and workflow runs ([`super::server_watches`]), which nothing here starts,
 //! stops or loses.
 //!
 //! A Watch starting or settling moves no Turn and writes no row: it is kept in
@@ -427,7 +427,7 @@ impl SessionStoreState {
                         started_at: watch.started_at,
                         kind: WatchKind::Provider,
                     })
-                    .chain(record.holding_pull_request_watches())
+                    .chain(record.holding_server_watches())
             })
             .collect::<Vec<_>>();
         watches.sort_by(|left, right| {

@@ -360,7 +360,7 @@ impl Forge {
         let mut approvals_unread = false;
         if open && !detail.head_sha.is_empty() {
             match self
-                .workflow_runs(host, pull_request, &detail.head_sha, priority)
+                .pull_request_runs(host, pull_request, &detail.head_sha, priority)
                 .await
             {
                 Ok(runs) => with_workflow_runs(
@@ -443,7 +443,7 @@ impl Forge {
     /// so revalidated, spending none of the quota where nothing changed; but
     /// read whole again past [`FRESHNESS_CEILING`], since what a run says may
     /// move with the host still answering that nothing did.
-    async fn workflow_runs(
+    async fn pull_request_runs(
         &self,
         host: &ForgeHost,
         pull_request: &PullRequestRef,

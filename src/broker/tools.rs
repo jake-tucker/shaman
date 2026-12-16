@@ -142,8 +142,8 @@ impl BrokerTool {
     /// Every Tool, in the order `tools/list` lists those a caller is offered:
     /// every Agent's first, then a Sidekick's own, then those reaching a
     /// Forge.
-    pub(super) const ALL: [Self; 50] = {
-        let mut all = [Self::ListProviders; 50];
+    pub(super) const ALL: [Self; Self::OWN.len() + ForgeTool::ALL.len()] = {
+        let mut all = [Self::ListProviders; Self::OWN.len() + ForgeTool::ALL.len()];
         let mut at = 0;
         while at < Self::OWN.len() {
             all[at] = Self::OWN[at];
@@ -254,7 +254,7 @@ impl BrokerTool {
             | Self::MoveSession
             | Self::SetWorkspaceDescription
             | Self::CloneWorkspace => true,
-            Self::Forge(tool) => tool.is_a_sidekicks(),
+            Self::Forge(tool) => tool.takes_origin(),
             Self::ReadSubagent
             | Self::SendToSubagent
             | Self::WaitSubagents
@@ -292,7 +292,7 @@ impl BrokerTool {
             | Self::MoveSession
             | Self::SetWorkspaceDescription
             | Self::CloneWorkspace => profile.is_sidekick(),
-            Self::Forge(tool) => profile.is_sidekick() && tool.is_a_sidekicks(),
+            Self::Forge(tool) => profile.is_sidekick() && tool.takes_origin(),
             Self::ReadSubagent
             | Self::SendToSubagent
             | Self::WaitSubagents

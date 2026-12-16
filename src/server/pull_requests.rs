@@ -12,6 +12,7 @@
 //! or its Agent linking it, or the Session being begun on it checked out;
 //! never for a branch merely seen.
 
+use crate::protocol::{SESSION_WATCHES_PATH, SessionWatches, StopServerWatchRequest};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -94,6 +95,9 @@ pub(super) fn session_routes() -> crate::route_table::Routes<AppState> {
             "/v1/sessions/{session_id}/pull-requests",
             unlink_pull_request,
         )
+        .get(SESSION_WATCHES_PATH, server_watches)
+        .put(SESSION_WATCHES_PATH, watch_workflow)
+        .delete(SESSION_WATCHES_PATH, stop_server_watch)
         .put(SESSION_PULL_REQUEST_WATCH_PATH, watch_pull_request)
         .delete(SESSION_PULL_REQUEST_WATCH_PATH, unwatch_pull_request)
 }
@@ -1647,6 +1651,112 @@ async fn unlink_pull_request(
         })
         .into_response(),
         Err(error) => link_refusal(error),
+    }
+}
+
+fn watch_refusal(error: PullRequestLinkError) -> Response {
+    let code = match error {
+        PullRequestLinkError::HoldsNone(HoldsNoLinks::Subagent) => {
+            SessionErrorCode::SubagentSession
+        }
+        PullRequestLinkError::HoldsNone(HoldsNoLinks::Sidekick) => {
+            SessionErrorCode::SidekickWorkspaceSession
+        }
+        _ => return link_refusal(error),
+    };
+    session_error_response(
+        StatusCode::CONFLICT,
+        code,
+        "Only a top-level workspace session can manage server watches.",
+    )
+}
+
+fn list_watches(state: &AppState, session_id: SessionId, detail: Option<String>) -> Response {
+    match state.sessions.server_watches(session_id) {
+        Ok(watches) => Json(SessionWatches { watches, detail }).into_response(),
+        Err(error) => watch_refusal(error),
+    }
+}
+
+async fn server_watches(
+    State(state): State<AppState>,
+    AxumPath(session_id): AxumPath<SessionId>,
+) -> Response {
+    list_watches(&state, session_id, None)
+}
+
+async fn stop_server_watch(
+    State(state): State<AppState>,
+    AxumPath(session_id): AxumPath<SessionId>,
+    request: Request,
+) -> Response {
+    let request =
+        match decode_session_command::<StopServerWatchRequest>(&state, request, "stop watch").await
+        {
+            Ok(request) => request,
+            Err(response) => return response,
+        };
+    match state.sessions.stop_server_watch(session_id, &request.id) {
+        Ok(()) => list_watches(&state, session_id, None),
+        Err(error) => watch_refusal(error),
+    }
+}
+
+async fn watch_workflow(
+    State(state): State<AppState>,
+    AxumPath(session_id): AxumPath<SessionId>,
+    request: Request,
+) -> Response {
+    use crate::forge::workflows::{Target, parse_run_url};
+    let peer = match super::brokered::asking_fingerprint(&state, request.headers()) {
+        Ok(peer) => peer,
+        Err(response) => return response,
+    };
+    let request = match decode_session_command::<crate::protocol::WatchWorkflowRunRequest>(
+        &state,
+        request,
+        "workflow watch",
+    )
+    .await
+    {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    let Ok((repo, id, attempt)) = parse_run_url(&request.url) else {
+        return session_error_response(
+            StatusCode::BAD_REQUEST,
+            SessionErrorCode::InvalidCommand,
+            "Enter a GitHub Actions run URL.",
+        );
+    };
+    match state
+        .pull_requests
+        .watch_workflow(
+            session_id,
+            Target::Run { repo, id, attempt },
+            None,
+            Priority::Interactive,
+            peer.as_deref(),
+        )
+        .await
+    {
+        Ok(answer) => list_watches(
+            &state,
+            session_id,
+            answer.completed.map(|d| {
+                format!(
+                    "{} · attempt {} finished ({})",
+                    d.run.name,
+                    d.run.attempt,
+                    d.run.conclusion.as_deref().unwrap_or("completed")
+                )
+            }),
+        ),
+        Err(WatchRefusal::Link(error)) => watch_refusal(error),
+        Err(WatchRefusal::Forge(error)) => forge_error_response(&state, &error),
+        Err(WatchRefusal::PastCeiling(past)) => {
+            super::error_response(StatusCode::FORBIDDEN, past.error())
+        }
     }
 }
 

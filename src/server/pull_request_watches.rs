@@ -1,7 +1,6 @@
-//! What polls the pull requests Sessions watch (ADR-0111), where no Provider
-//! actor runs: one loop for the whole Server, reading each pull request once
-//! however many Sessions watch it, and waking a Session's Agent only where
-//! something came of one.
+//! One scheduler for all server-run watches (ADRs 0111 and 0125). A sweep
+//! shares reads across sessions and wakes agents with pending reports. The
+//! workflow-specific reads live in [`super::workflow_watches`].
 //!
 //! Every sweep asks each Forge Host for every watched pull request's
 //! fingerprint in one batch, and reads a pull request whole only where that
@@ -35,7 +34,7 @@ use crate::{
         SessionTimestamp, SettingsSnapshot,
     },
     provider::{ProviderOrchestrator, PullRequestWatchUpdate},
-    sessions::{PullRequestWatchNotice, SessionStore, WatchFinding, WatchOutcome, WatchedTarget},
+    sessions::{ServerWatchNotice, SessionStore, WatchFinding, WatchOutcome, WatchedTarget},
     source_control::SourceControlService,
 };
 
@@ -43,10 +42,10 @@ use crate::{
 const READS_AT_ONCE: usize = 4;
 /// How many times in a row a Forge Host may refuse to show a pull request
 /// before its Watches end.
-const READ_FAILURES: u32 = 8;
+pub(super) const READ_FAILURES: u32 = 8;
 
 /// What the poller works with.
-pub(super) struct PullRequestWatcher {
+pub(super) struct ServerWatcher {
     pub(super) forge: Forge,
     pub(super) sessions: SessionStore,
     pub(super) providers: ProviderOrchestrator,
@@ -130,24 +129,29 @@ struct Look {
     refused: Option<u32>,
 }
 
-impl PullRequestWatcher {
+impl ServerWatcher {
     /// Polls from now until `shutdown`.
     pub(super) fn spawn(self, shutdown: watch::Receiver<bool>) {
-        let notices = self.sessions.hear_pull_request_watches();
+        let notices = self.sessions.hear_server_watches();
         let watcher = Arc::new(self);
         tokio::spawn(Box::pin(watcher.run(notices, shutdown)));
     }
 
     async fn run(
         self: Arc<Self>,
-        mut notices: mpsc::UnboundedReceiver<PullRequestWatchNotice>,
+        mut notices: mpsc::UnboundedReceiver<ServerWatchNotice>,
         mut shutdown: watch::Receiver<bool>,
     ) {
         let mut known = Known::default();
         let mut waking = Waking::new();
         let mut next_sweep = self.clock.now();
         loop {
-            let wake_at = waking.values().copied().fold(next_sweep, Ord::min);
+            let deadline = self.sessions.workflow_deadline();
+            let wake_at = waking
+                .values()
+                .copied()
+                .chain(deadline)
+                .fold(next_sweep, Ord::min);
             let heard = tokio::select! {
                 biased;
                 _ = crate::provider::wait_for_shutdown(&mut shutdown) => return,
@@ -170,6 +174,10 @@ impl PullRequestWatcher {
                         if now >= next_sweep {
                             next_sweep = later(now, self.timings.sweep);
                             self.sweep(&mut known, &mut waking).await;
+                        } else if deadline.is_some_and(|at| now >= at) {
+                            self.sessions.end_unreadable_server_watches();
+                            super::workflow_watches::poll(&self.forge, &self.sessions, now, true)
+                                .await;
                         }
                         self.wake_owed(&mut waking);
                     }
@@ -186,7 +194,7 @@ impl PullRequestWatcher {
     /// Looks at once at every pull request `heard` tells of.
     async fn act_on(
         self: &Arc<Self>,
-        heard: Vec<PullRequestWatchNotice>,
+        heard: Vec<ServerWatchNotice>,
         known: &mut Known,
         waking: &mut Waking,
     ) {
@@ -194,10 +202,11 @@ impl PullRequestWatcher {
         let mut closed = Vec::new();
         for notice in heard {
             match notice {
-                PullRequestWatchNotice::Read(pull_request) => {
+                ServerWatchNotice::WorkflowStarted => self.wake_owed(waking),
+                ServerWatchNotice::Read(pull_request) => {
                     now.extend(pull_request.normalized());
                 }
-                PullRequestWatchNotice::AgentClosed(session_id) => {
+                ServerWatchNotice::AgentClosed(session_id) => {
                     // What it finished by now is what this pass reads past.
                     closed.push((
                         session_id,
@@ -211,7 +220,7 @@ impl PullRequestWatcher {
                             .map(|target| target.pull_request),
                     );
                 }
-                PullRequestWatchNotice::TurnSettled {
+                ServerWatchNotice::TurnSettled {
                     session_id,
                     checkout,
                 } => {
@@ -219,7 +228,7 @@ impl PullRequestWatcher {
                     let watcher = self.clone();
                     tokio::spawn(async move { watcher.turn_settled(session_id, &checkout).await });
                 }
-                PullRequestWatchNotice::WakeFailed(session_id) => {
+                ServerWatchNotice::WakeFailed(session_id) => {
                     let failed = self
                         .sessions
                         .sessions_owing_watch_wakes()
@@ -286,8 +295,11 @@ impl PullRequestWatcher {
         let auto_settle = self.settings.borrow().settings.sidebar.auto_settle;
         self.sessions
             .end_abandoned_pull_request_watches(auto_settle, self.clock.now());
-        self.sessions.end_unreadable_pull_request_watches();
-        self.pass(None, known, waking).await;
+        self.sessions.end_unreadable_server_watches();
+        tokio::join!(
+            self.pass(None, known, waking),
+            super::workflow_watches::poll(&self.forge, &self.sessions, self.clock.now(), false)
+        );
     }
 
     /// Wakes every Agent owed what a Watch found whose moment has come: one
@@ -310,7 +322,7 @@ impl PullRequestWatcher {
     fn wake(&self, session_id: SessionId, waking: &mut Waking) {
         waking.insert(session_id, later(self.clock.now(), self.timings.sweep));
         let providers = self.providers.clone();
-        tokio::spawn(async move { providers.wake_for_pull_request_watches(session_id).await });
+        tokio::spawn(async move { providers.wake_for_server_watches(session_id).await });
     }
 
     /// Looks at every watched pull request, or at once and whole at those of

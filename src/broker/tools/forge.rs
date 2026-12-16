@@ -1,5 +1,5 @@
-//! The Tools that reach a Forge: pull requests, the checks they run, and
-//! issues (ADR-0112). Twenty-four of them, each described once here — who is
+//! The Tools that reach a Forge: pull requests, checks, workflows and issues
+//! (ADRs 0112 and 0125). Each is described once here — who is
 //! offered it, what it takes, and what it does to what it reaches — and
 //! answered in the modules beneath: reading ([`reading`]), changing
 //! ([`writing`]), a Session's links and Watches ([`links`]), and issues
@@ -20,6 +20,7 @@ mod links;
 mod reading;
 mod schemas;
 mod telling;
+mod workflows;
 mod writing;
 
 pub(super) use telling::{
@@ -55,6 +56,15 @@ pub(in crate::broker) enum ForgeTool {
     UnwatchPullRequest,
     ReadCiLogs,
     RerunCiChecks,
+    ListWorkflows,
+    ListWorkflowRuns,
+    ReadWorkflowRun,
+    ReadWorkflowLogs,
+    DispatchWorkflow,
+    RerunWorkflowRun,
+    WatchWorkflowRun,
+    UnwatchWorkflowRun,
+    ListWatches,
     ListIssues,
     ReadIssue,
     CreateIssue,
@@ -127,7 +137,7 @@ impl Described {
 /// Every Tool, in the order they are listed, which is the order of
 /// [`ForgeTool`] itself.
 #[rustfmt::skip]
-const TOOLS: [Described; 24] = [
+const TOOLS: [Described; 33] = [
     Described::new(ForgeTool::ReadPullRequest, "read_pull_request", "Read pull request", ForgeAct::Read, &[Trait::Reads]),
     Described::new(ForgeTool::ListPullRequests, "list_pull_requests", "List pull requests", ForgeAct::List, &[Trait::Reads]),
     Described::new(ForgeTool::CreatePullRequest, "create_pull_request", "Create pull request", ForgeAct::Write, &[Trait::AddsEachTime]),
@@ -143,6 +153,15 @@ const TOOLS: [Described; 24] = [
     Described::new(ForgeTool::UnwatchPullRequest, "unwatch_pull_request", "Stop watching pull request", ForgeAct::Watch, &[Trait::AsksNoHost]),
     Described::new(ForgeTool::ReadCiLogs, "read_ci_logs", "Read check logs", ForgeAct::Read, &[Trait::Reads]),
     Described::new(ForgeTool::RerunCiChecks, "rerun_ci_checks", "Run checks again", ForgeAct::Write, &[Trait::AddsEachTime]),
+    Described::new(ForgeTool::ListWorkflows, "list_workflows", "List workflows", ForgeAct::List, &[Trait::Reads]),
+    Described::new(ForgeTool::ListWorkflowRuns, "list_workflow_runs", "List workflow runs", ForgeAct::List, &[Trait::Reads]),
+    Described::new(ForgeTool::ReadWorkflowRun, "read_workflow_run", "Read workflow run", ForgeAct::Read, &[Trait::Reads]),
+    Described::new(ForgeTool::ReadWorkflowLogs, "read_workflow_logs", "Read workflow logs", ForgeAct::Read, &[Trait::Reads]),
+    Described::new(ForgeTool::DispatchWorkflow, "dispatch_workflow", "Dispatch workflow", ForgeAct::Write, &[Trait::AddsEachTime]),
+    Described::new(ForgeTool::RerunWorkflowRun, "rerun_workflow_run", "Rerun workflow", ForgeAct::Write, &[Trait::AddsEachTime]),
+    Described::new(ForgeTool::WatchWorkflowRun, "watch_workflow_run", "Watch workflow run", ForgeAct::Watch, &[]),
+    Described::new(ForgeTool::UnwatchWorkflowRun, "unwatch_workflow_run", "Stop watching workflow run", ForgeAct::Watch, &[Trait::AsksNoHost]),
+    Described::new(ForgeTool::ListWatches, "list_watches", "List watches", ForgeAct::Watch, &[Trait::Reads, Trait::AsksNoHost]),
     Described::new(ForgeTool::ListIssues, "list_issues", "List issues", ForgeAct::List, &[Trait::Reads]),
     Described::new(ForgeTool::ReadIssue, "read_issue", "Read issue", ForgeAct::Read, &[Trait::Reads]),
     Described::new(ForgeTool::CreateIssue, "create_issue", "Create issue", ForgeAct::Write, &[Trait::AddsEachTime]),
@@ -205,6 +224,11 @@ impl ForgeTool {
     pub(super) const fn while_held(self) -> super::held_sidekicks::WhileHeld {
         use super::held_sidekicks::WhileHeld;
         match self {
+            Self::ListWatches
+            | Self::ListWorkflows
+            | Self::ListWorkflowRuns
+            | Self::ReadWorkflowRun
+            | Self::ReadWorkflowLogs => WhileHeld::Stays,
             Self::ListIssues => WhileHeld::ListsHereAlone,
             Self::ReadPullRequest
             | Self::ReadCiLogs
@@ -217,6 +241,8 @@ impl ForgeTool {
             | Self::UnlinkPullRequest
             | Self::LinkIssue
             | Self::UnlinkIssue
+            | Self::WatchWorkflowRun
+            | Self::UnwatchWorkflowRun
             | Self::WatchPullRequest
             | Self::UnwatchPullRequest => WhileHeld::Refused(UsersAlone::Links),
             Self::CreatePullRequest
@@ -224,6 +250,8 @@ impl ForgeTool {
             | Self::RespondToPullRequest
             | Self::ReviewPullRequest
             | Self::MergePullRequest
+            | Self::DispatchWorkflow
+            | Self::RerunWorkflowRun
             | Self::RerunCiChecks
             | Self::CreateIssue
             | Self::UpdateIssue
@@ -238,12 +266,27 @@ impl ForgeTool {
         matches!(self.act(), ForgeAct::Read | ForgeAct::List | ForgeAct::Link)
     }
 
+    /// Workflow reads use this server's sign-in. The pairing wire carries
+    /// session watch controls, while raw Actions reads stay on the server.
+    pub(in crate::broker) const fn takes_origin(self) -> bool {
+        self.is_a_sidekicks()
+            && !matches!(
+                self,
+                Self::ListWorkflows
+                    | Self::ListWorkflowRuns
+                    | Self::ReadWorkflowRun
+                    | Self::ReadWorkflowLogs
+            )
+    }
+
     /// Whether a caller offered what `profile` offers may call the Tool.
     pub(in crate::broker) const fn is_offered_to(self, profile: BrokerProfile) -> bool {
         let forge = profile.forge();
         match profile.role() {
             BrokerRole::Sidekick => {
-                forge.peers_read && (forge.hosts || forge.remotes) && self.is_a_sidekicks()
+                forge.peers_read
+                    && ((forge.hosts && self.is_a_sidekicks())
+                        || (forge.remotes && self.takes_origin()))
             }
             BrokerRole::Agent | BrokerRole::PeersSubagent => {
                 let subagent =
@@ -407,6 +450,15 @@ impl BrokerTools {
             ForgeTool::ListSessionPullRequests => self.list_session_pull_requests(&asked).await,
             ForgeTool::WatchPullRequest => self.watch_pull_request(services, &asked).await,
             ForgeTool::UnwatchPullRequest => self.unwatch_pull_request(&asked).await,
+            ForgeTool::ListWorkflows => self.list_workflows(services, &asked).await,
+            ForgeTool::ListWorkflowRuns => self.list_workflow_runs(services, &asked).await,
+            ForgeTool::ReadWorkflowRun => self.read_workflow_run(services, &asked).await,
+            ForgeTool::ReadWorkflowLogs => self.read_workflow_logs(services, &asked).await,
+            ForgeTool::DispatchWorkflow => self.dispatch_workflow(services, &asked).await,
+            ForgeTool::RerunWorkflowRun => self.rerun_workflow_run(services, &asked).await,
+            ForgeTool::WatchWorkflowRun => self.watch_workflow_run(services, &asked).await,
+            ForgeTool::UnwatchWorkflowRun => self.unwatch_workflow_run(&asked),
+            ForgeTool::ListWatches => self.list_watches(&asked),
             ForgeTool::ListIssues => self.list_issues(services, &asked).await,
             ForgeTool::ReadIssue => self.read_issue(services, &asked).await,
             ForgeTool::CreateIssue => self.create_issue(services, &asked).await,
@@ -510,8 +562,19 @@ mod tests {
         peers_write: true,
     };
 
-    const READS: [&str; 3] = ["read_pull_request", "read_ci_logs", "read_issue"];
-    const LISTS: [&str; 2] = ["list_pull_requests", "list_issues"];
+    const READS: [&str; 5] = [
+        "read_workflow_run",
+        "read_workflow_logs",
+        "read_pull_request",
+        "read_ci_logs",
+        "read_issue",
+    ];
+    const LISTS: [&str; 4] = [
+        "list_workflow_runs",
+        "list_workflows",
+        "list_pull_requests",
+        "list_issues",
+    ];
     const LINKS: [&str; 7] = [
         "link_pull_request",
         "link_pull_requests",
@@ -521,8 +584,16 @@ mod tests {
         "unlink_issue",
         "list_session_issues",
     ];
-    const WATCHES: [&str; 2] = ["watch_pull_request", "unwatch_pull_request"];
-    const WRITES: [&str; 9] = [
+    const WATCHES: [&str; 5] = [
+        "watch_workflow_run",
+        "unwatch_workflow_run",
+        "list_watches",
+        "watch_pull_request",
+        "unwatch_pull_request",
+    ];
+    const WRITES: [&str; 11] = [
+        "dispatch_workflow",
+        "rerun_workflow_run",
         "create_pull_request",
         "update_pull_request",
         "respond_to_pull_request",
@@ -702,7 +773,16 @@ mod tests {
             (
                 "a sidekick that may do everything else",
                 BrokerProfile::new(Sidekick, false).reaching(paired),
-                all(&[&READS, &LISTS, &LINKS]),
+                all(&[
+                    &[
+                        "read_pull_request",
+                        "read_ci_logs",
+                        "read_issue",
+                        "list_pull_requests",
+                        "list_issues",
+                    ],
+                    &LINKS,
+                ]),
             ),
             (
                 "a sidekick with every host off and no remote",
@@ -722,7 +802,7 @@ mod tests {
         }
         assert_eq!(
             READS.len() + LISTS.len() + LINKS.len() + WATCHES.len() + WRITES.len() + MERGE.len(),
-            24
+            33
         );
     }
 
@@ -827,7 +907,12 @@ mod tests {
             let reads = matches!(tool.act(), ForgeAct::Read | ForgeAct::List);
             assert_eq!(takes(agent, "workspace_id"), reads, "{}", tool.name());
             if tool.is_a_sidekicks() {
-                assert!(takes(sidekick, "origin"), "{}", tool.name());
+                assert_eq!(
+                    takes(sidekick, "origin"),
+                    tool.takes_origin(),
+                    "{}",
+                    tool.name()
+                );
                 assert_eq!(
                     takes(sidekick, "session_id"),
                     tool.act() == ForgeAct::Link,
