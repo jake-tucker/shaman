@@ -20,7 +20,6 @@ use crate::{
         SubagentPickerRow, SubagentPickerRowKind, working_subagents,
     },
     subagent_tree::{SubagentTreeFollow, TrailCrumb},
-    working::model_named,
 };
 
 impl ClientModel {
@@ -226,9 +225,15 @@ impl ClientModel {
             .unwrap_or_else(|| "Subagent".to_owned());
 
         let model = entry
-            .and_then(|e| e.model.as_ref())
-            .or_else(|| evidenced_subagent_model(snapshot))
-            .map(|m| model_named(m).to_owned());
+            .and_then(|e| Some((e.provider.as_ref(), e.model.as_ref()?)))
+            .or_else(|| {
+                let attribution = evidenced_subagent_model(snapshot)?;
+                Some((Some(&attribution.provider), &attribution.actual))
+            })
+            .map(|(provider, model)| {
+                self.model_picker
+                    .actual_model_display_name_on(&open.origin, provider, model)
+            });
 
         let working = snapshot.working_since().is_some()
             || entry.is_some_and(|e| !e.unanswered && e.status == ActivityStatus::Active);
@@ -385,11 +390,8 @@ impl ClientModel {
                         let kind = SubagentPickerRowKind::Subagent {
                             name: entry.name.clone(),
                             title: entry.title.clone(),
-                            model: entry
-                                .model
-                                .as_ref()
-                                .filter(|_| paired)
-                                .map(|m| model_named(m).to_owned()),
+                            model: entry.model.as_ref().filter(|_| paired).cloned(),
+                            provider: entry.provider.clone(),
                             waiting,
                             location: tree.location_beneath_parent(entry),
                             reach: item.reach,
@@ -450,10 +452,8 @@ impl ClientModel {
                     kind: SubagentPickerRowKind::Subagent {
                         name: entry.name.to_owned(),
                         title: entry.description.to_owned(),
-                        model: entry
-                            .model
-                            .filter(|_| paired)
-                            .map(|m| model_named(m).to_owned()),
+                        model: entry.model.filter(|_| paired).cloned(),
+                        provider: None,
                         waiting: {
                             let waiting = Waiting::counted(
                                 entry.pending_approvals,
@@ -594,13 +594,15 @@ fn one_spaced(title: &str) -> String {
     title.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn evidenced_subagent_model(snapshot: &SessionSnapshot) -> Option<&shaman_protocol::ModelId> {
+fn evidenced_subagent_model(
+    snapshot: &SessionSnapshot,
+) -> Option<&shaman_protocol::ModelAttribution> {
     if let Some(current) = &snapshot.current_model {
-        return Some(&current.model.actual);
+        return Some(&current.model);
     }
     snapshot.activities.iter().rev().find_map(|activity| {
         if let Activity::ModelCalls { calls, .. } = activity {
-            calls.last().map(|call| &call.actual)
+            calls.last()
         } else {
             None
         }

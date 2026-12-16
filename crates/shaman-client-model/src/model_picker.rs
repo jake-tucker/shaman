@@ -1674,19 +1674,19 @@ impl ModelPicker {
             .unwrap_or_else(|| model_named(model).to_owned())
     }
 
-    /// Names an Actual Model under `provider` on `origin` from that Origin's
-    /// catalog using the shared [`actual_model_row`] rule, falling back to
-    /// [`model_named`].
+    /// Names an Actual Model from its Origin's catalog using [`actual_model_row`],
+    /// falling back to [`model_named`]. When a Subagent has no known Provider,
+    /// search all Providers on that Origin in catalog order.
     pub fn actual_model_display_name_on(
         &self,
         origin: &Outlook,
-        provider: &ProviderId,
+        provider: Option<&ProviderId>,
         model: &ModelId,
     ) -> String {
         let rows = self
             .catalog_for(origin)
             .iter()
-            .filter(|catalog| &catalog.provider == provider)
+            .filter(|catalog| provider.is_none_or(|id| &catalog.provider == id))
             .flat_map(|catalog| &catalog.models);
         actual_model_row(rows, model)
             .map(|descriptor| descriptor.display_name.clone())

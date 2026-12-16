@@ -14,7 +14,7 @@
 use std::path::PathBuf;
 
 use shaman_protocol::{
-    Activity, ActivityStatus, ModelId, SessionId, SessionReference, SessionSnapshot,
+    Activity, ActivityStatus, ModelId, ProviderId, SessionId, SessionReference, SessionSnapshot,
     SessionTimestamp, Waiting,
 };
 
@@ -245,7 +245,8 @@ pub enum SubagentPickerRowKind {
     Subagent {
         name: String,
         title: String,
-        model: Option<String>,
+        model: Option<ModelId>,
+        provider: Option<ProviderId>,
         /// What waits on the reader in the Subagent's own Session, where
         /// anything does.
         waiting: Option<Waiting>,

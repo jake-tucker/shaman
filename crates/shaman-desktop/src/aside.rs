@@ -33,7 +33,6 @@ use shaman_client_model::status::{StatusRole, WorkStanding};
 use shaman_client_model::subagent_picker::AsideItemKey;
 use shaman_client_model::subagent_tree::{SubagentTreeReading, SubagentTreeStatus, TreeEntry};
 use shaman_client_model::transcript::humanized_duration;
-use shaman_client_model::working::model_named;
 use shaman_protocol::{
     ActivityStatus, ModelId, ProviderId, SessionReference, SessionTimestamp, SubagentTreeEntry,
     Waiting,
@@ -1108,7 +1107,11 @@ fn subagent_row(
     } else if let Some(not_paired) = &not_paired {
         left_meta.push(not_paired.clone());
     } else if let Some(model) = &subagent.model {
-        left_meta.push(model_named(model).to_owned());
+        left_meta.push(window.model.model_picker().actual_model_display_name_on(
+            &reference.origin,
+            subagent.provider.as_ref(),
+            model,
+        ));
     }
     line2 = line2.child(
         text(left_meta.join(" · "))
@@ -1209,7 +1212,7 @@ fn session_detail_line(
         );
     }
     if let Some(model) = model {
-        parts.push(model_named(model).to_owned());
+        parts.push(picker.actual_model_display_name_on(&reference.origin, provider, model));
     }
     line = line.child(
         text(parts.join(" · "))

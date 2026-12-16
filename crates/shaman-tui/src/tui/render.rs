@@ -25,16 +25,16 @@ use shaman_client_model::sidebar::words::{self as sidebar_words, standing_presen
 use shaman_client_model::status::StatusRole;
 use shaman_client_model::subagent_picker::{SubagentPickerRowKind, queued_words};
 use shaman_client_model::subagent_place::entry_place;
-use shaman_client_model::working::{WorkingState, working_elapsed};
+use shaman_client_model::working::{WorkingState, model_named, working_elapsed};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::{
     protocol::{
         Author, CostTotal, LandingPage, LapsePenalty, ListenerState, MAX_TITLE_CHARS,
-        MAX_WORKSPACE_DESCRIPTION_CHARS, ModelAvailability, ModelId, PeerGrant, RelayState,
-        ServerIdentity, SessionContentWidth, SessionSnapshot, SessionStatus, SessionTimestamp,
-        SidebarRowDensity, Way,
+        MAX_WORKSPACE_DESCRIPTION_CHARS, ModelAvailability, PeerGrant, RelayState, ServerIdentity,
+        SessionContentWidth, SessionSnapshot, SessionStatus, SessionTimestamp, SidebarRowDensity,
+        Way,
     },
     theme::Theme,
 };
@@ -6641,6 +6641,7 @@ fn subagent_picker_entries(state: &TuiState) -> Vec<SubagentPickerEntry> {
                 name,
                 title,
                 model,
+                provider,
                 waiting,
                 location,
                 reach,
@@ -6649,9 +6650,9 @@ fn subagent_picker_entries(state: &TuiState) -> Vec<SubagentPickerEntry> {
             let model = model
                 .map(|model| {
                     let named = catalog
-                        .model(&row.session.origin, None, &ModelId::new(model.clone()))
-                        .map(ToOwned::to_owned);
-                    format!(" · {}", named.unwrap_or(model))
+                        .model(&row.session.origin, provider.as_ref(), &model)
+                        .unwrap_or_else(|| model_named(&model));
+                    format!(" · {named}")
                 })
                 .unwrap_or_default();
             // One this Client cannot reach keeps its place, and says why it

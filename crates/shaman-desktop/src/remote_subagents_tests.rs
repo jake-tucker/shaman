@@ -125,6 +125,55 @@ mod aside {
     }
 
     #[test]
+    fn subagents_name_models_from_each_sessions_own_catalog() {
+        let mut tree = tree();
+        tree.snapshot.top_level.model = Some(shaman_protocol::ModelId::new("claude-sonnet-4-6"));
+        let (mut rt, _replies) = opened_on_p(&tree);
+        for (origin, name) in [
+            (Outlook::Local, "Local Sonnet"),
+            (studio(), "Studio Sonnet"),
+        ] {
+            let mut catalog = fixtures::sample_model_catalog();
+            catalog.providers[0].models[0].display_name = name.to_owned();
+            hand(
+                &mut rt,
+                RuntimeEvent::Catalog {
+                    origin,
+                    event: ManagedEvent::ModelCatalog(catalog),
+                },
+            );
+        }
+        settle(&mut rt);
+
+        for (session, expected) in [
+            (tree.p_ref(), "Claude · Local Sonnet"),
+            (tree.l_ref(), "Builder · Local Sonnet"),
+            (tree.r_ref(), "Scout · Studio Sonnet"),
+        ] {
+            let detail = texts_within(&rt, &detail_key(&session));
+            assert!(
+                detail.iter().any(|text| text == expected),
+                "{expected} missing in {detail:?}"
+            );
+        }
+
+        rt.update(|window, _| assert!(window.open_subagent_picker()));
+        settle(&mut rt);
+        let scout = crate::subagent::picker_row_key(&tree.r_ref());
+        assert!(text_of(&rt, &scout).contains("Scout · Studio Sonnet"));
+        press(&mut rt, &scout);
+        hand_attached(
+            &mut rt,
+            tree.r_ref(),
+            r_snapshot(&tree, SessionTimestamp(crate::testing::NOW)),
+        );
+        assert_eq!(
+            text_of(&rt, crate::subagent::SUBAGENT_BAR_MODEL_KEY),
+            "Studio Sonnet"
+        );
+    }
+
+    #[test]
     fn an_entry_working_elsewhere_than_its_spawner_names_where_on_a_line_of_its_own() {
         let tree = tree();
         let (rt, _replies) = opened_on_p(&tree);

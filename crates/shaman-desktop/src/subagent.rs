@@ -490,13 +490,21 @@ fn picker_row(window: &Window, entry: &SubagentPickerRow, is_selected: bool, kit
         name,
         title,
         model,
+        provider,
         waiting,
         location,
         reach,
         ..
     } = &entry.kind;
     let meta = match model {
-        Some(model) => format!("{name}{}{model}", Separator::Middot.text()),
+        Some(model) => {
+            let named = window.model.model_picker().actual_model_display_name_on(
+                &entry.session.origin,
+                provider.as_ref(),
+                model,
+            );
+            format!("{name}{}{named}", Separator::Middot.text())
+        }
         None => name.clone(),
     };
     let mut details = row()

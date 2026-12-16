@@ -360,7 +360,7 @@ fn transcript(
         let model_name = indicator.model.as_ref().map(|(provider, model)| {
             window.model.model_picker().actual_model_display_name_on(
                 &session.origin,
-                provider,
+                Some(provider),
                 model,
             )
         });
@@ -736,7 +736,11 @@ fn prompt_spoken(said: &str, attachments: usize, pending: bool) -> String {
 fn agent_message_spoken(message: &Message, origin: &Outlook, window: &Window) -> String {
     let picker = window.model.model_picker();
     let agent_name = if let Some(attribution) = &message.model {
-        picker.actual_model_display_name_on(origin, &attribution.provider, &attribution.actual)
+        picker.actual_model_display_name_on(
+            origin,
+            Some(&attribution.provider),
+            &attribution.actual,
+        )
     } else if let Some(selection) = window
         .model
         .open()
@@ -995,7 +999,7 @@ fn drawn_unit(
                     );
                     let actual = picker.actual_model_display_name_on(
                         &drawing.origin,
-                        &attribution.provider,
+                        Some(&attribution.provider),
                         &attribution.actual,
                     );
                     (selected != actual).then(|| format!("{selected} · {actual}"))
@@ -2220,7 +2224,7 @@ fn activity_line_named(
         Activity::Reroute { reroute, .. } => reroute.sentence(provider_name, |model| {
             catalog
                 .map(|(picker, origin)| {
-                    picker.actual_model_display_name_on(origin, &reroute.provider, model)
+                    picker.actual_model_display_name_on(origin, Some(&reroute.provider), model)
                 })
                 .unwrap_or_else(|| model_named(model).to_owned())
         }),
