@@ -2043,6 +2043,7 @@ fn a_pairing_ended_is_ended_for_its_own_generation_alone() {
                     generation,
                     offer: None,
                     uncommitted: false,
+                    direct_ways: Default::default(),
                 });
                 Ok(())
             })

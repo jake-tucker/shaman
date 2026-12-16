@@ -376,7 +376,7 @@ impl DirectHostname {
 /// Canonical deduplication and comparison key for a hostname endpoint:
 /// lowercased UTS #46 ASCII (preserving trailing `.` absolute semantics) plus
 /// effective ports.
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct HostnameKey {
     pub canonical_ascii: String,
     pub ports: DirectPorts,
@@ -393,7 +393,7 @@ impl HostnameKey {
 
 /// Canonical deduplication and comparison key for an IP direct endpoint:
 /// normalized IP address plus effective ports.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct IpEndpointKey {
     pub ip: IpAddr,
     pub ports: DirectPorts,
@@ -411,7 +411,8 @@ impl IpEndpointKey {
 /// Canonical key across all direct way kinds (IP or hostname), used to detect
 /// overlap across origins and deduplicate dial candidates so any matching
 /// endpoint is dialled once.
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DirectEndpointKey {
     Ip(IpEndpointKey),
     Hostname(HostnameKey),

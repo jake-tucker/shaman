@@ -2169,6 +2169,7 @@ impl Listings {
             generation: 0,
             offer: None,
             uncommitted: false,
+            direct_ways: Default::default(),
         };
         self.shared
             .redeemer

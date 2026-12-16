@@ -24,7 +24,7 @@ use shaman_protocol::StatedGrant;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
 
-use crate::ToldOffer;
+pub use crate::updates::StagedPairingUpdate;
 
 /// DNS-SD service type advertised and browsed on the local network (ADR-0120).
 pub const DISCOVERY_SERVICE_TYPE: &str = "_shaman._tcp.local.";
@@ -572,43 +572,7 @@ impl fmt::Debug for StagedEnrollmentResponse {
     }
 }
 
-/// Staged Phase 1 authenticated pairing update snapshot carrying the serving
-/// LAN [`DiscoverySecret`] for all enrolled Peers, including paused ones
-/// (ADR-0120).
-///
-/// Kept staged behind internal interfaces until the coordinated cutover
-/// (#1177); the live floor-147 [`crate::OfferedRelays`] wire type remains
-/// unchanged.
-#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
-pub struct StagedPairingUpdate {
-    pub relays: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub offer: Option<ToldOffer>,
-    #[serde(flatten)]
-    pub grant: StatedGrant,
-    /// Current serving discovery secret for this enrolled Peer (including when
-    /// paused), or `None` when serving discovery is suppressed / unavailable.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "opt_secret_base64url"
-    )]
-    pub discovery_secret: Option<DiscoverySecret>,
-}
-
-impl fmt::Debug for StagedPairingUpdate {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("StagedPairingUpdate")
-            .field("relays", &self.relays)
-            .field("offer", &self.offer)
-            .field("grant", &self.grant)
-            .field(
-                "discovery_secret",
-                &self.discovery_secret.as_ref().map(|_| "[redacted]"),
-            )
-            .finish()
-    }
-}
+// `StagedPairingUpdate` lives in `crate::updates` and is re-exported above.
 
 /// Encodes exactly 16 bytes into 26 lowercase unpadded RFC 4648 Base32 chars.
 fn encode_base32_16(bytes: &[u8; 16]) -> String {
@@ -977,10 +941,12 @@ mod tests {
 
         // Authenticated update includes discovery_secret for paused peers too and redacts Debug.
         let update = StagedPairingUpdate {
+            direct: crate::updates::DirectListenerOffer::Closed,
             relays: vec!["https://relay.example.com".to_owned()],
             offer: None,
             grant: paused_grant.clone().into(),
             discovery_secret: Some(secret.clone()),
+            transport_support: crate::updates::TransportSupport::empty(),
         };
         let update_json = serde_json::to_string(&update).unwrap();
         let decoded_update: StagedPairingUpdate = serde_json::from_str(&update_json).unwrap();

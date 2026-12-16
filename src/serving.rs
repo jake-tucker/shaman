@@ -116,6 +116,7 @@ pub(crate) mod legacy_migration;
 #[cfg(any(windows, target_os = "linux", test))]
 mod p256_der;
 mod pair_back;
+mod pairing_updates;
 mod peer_access;
 mod peer_activity;
 #[allow(dead_code)]
@@ -264,6 +265,14 @@ pub(crate) struct ServingController {
     /// through and it has logged in at, as its Relays last said, which it
     /// tells its Peers of.
     offered_relays: Arc<watch::Sender<Vec<String>>>,
+    /// Staged persistent configured hostnames (`serving.hostnames` / `/serve`,
+    /// ADR-0119, #506/#507/#1176) advertised independently of automatic IP
+    /// scans in `StagedPairingUpdate`.
+    configured_hostnames: Arc<watch::Sender<Vec<shaman_pairing::HostnameSpec>>>,
+    /// Staged independent transport feature support set advertised on
+    /// `StagedPairingUpdate` (always empty in Phase 1 production, separate from
+    /// grants; Spec #1168).
+    transport_support: Arc<watch::Sender<shaman_pairing::TransportSupport>>,
     /// The offer to pair back: what is under way of the offers this Server
     /// holds and has made, beside the records of them on its Peers and
     /// Remotes, attached to the redeemer by its hooks.
@@ -1315,6 +1324,10 @@ impl ServingController {
             awaiting_revocation: Arc::default(),
             forwarded_author_proof: URL_SAFE_NO_PAD.encode(new_token().as_bytes()).into(),
             offered_relays,
+            configured_hostnames: Arc::new(watch::channel(Vec::new()).0),
+            transport_support: Arc::new(
+                watch::channel(shaman_pairing::TransportSupport::empty()).0,
+            ),
             pair_back,
             offered_direct_address_policy,
             channel: None,
@@ -2199,6 +2212,34 @@ impl ServingController {
     }
 
     /// Synchronizes peer membership lookup with serving discovery secret
+    /// authorization/read and `grant_edits` under `peers.changing`, closing any
+    /// TOCTOU window against concurrent removal, withdrawal, or identity
+    /// replacement.
+    fn enrolled_peer_update_state(
+        &self,
+        peer_pin: Fingerprint,
+    ) -> Option<(
+        PeerGrant,
+        u64,
+        Option<shaman_pairing::discovery::DiscoverySecret>,
+    )> {
+        let _changing = self
+            .peers
+            .changing
+            .lock()
+            .expect("Peer change lock is not poisoned");
+        let (grant, grant_edits) = self
+            .peers
+            .find(peer_pin, |peer| (peer.grant(), peer.grant_edits))?;
+        let secret = self.current_serving_pin().and_then(|serving_pin| {
+            self.discovery_secret
+                .secret_for_enrolled_peer(peer_pin, serving_pin)
+                .map(|(_, secret)| secret)
+        });
+        Some((grant, grant_edits, secret))
+    }
+
+    /// Synchronizes peer membership lookup with serving discovery secret
     /// authorization/read under `peers.changing`, closing any TOCTOU window
     /// against concurrent removal, withdrawal, or identity replacement.
     fn enrolled_peer_grant_and_discovery_secret(
@@ -2208,17 +2249,7 @@ impl ServingController {
         PeerGrant,
         Option<shaman_pairing::discovery::DiscoverySecret>,
     )> {
-        let _changing = self
-            .peers
-            .changing
-            .lock()
-            .expect("Peer change lock is not poisoned");
-        let grant = self.peers.find(peer_pin, StoredPeer::grant)?;
-        let secret = self.current_serving_pin().and_then(|serving_pin| {
-            self.discovery_secret
-                .secret_for_enrolled_peer(peer_pin, serving_pin)
-                .map(|(_, secret)| secret)
-        });
+        let (grant, _, secret) = self.enrolled_peer_update_state(peer_pin)?;
         Some((grant, secret))
     }
 
@@ -2289,20 +2320,51 @@ impl ServingController {
     /// (kept internal until #1177).
     ///
     /// Returns `None` if `peer_pin` is not enrolled. Enrolled Peers — including
-    /// paused ones — receive the current serving discovery secret when active,
-    /// or `None` when discovery is suppressed.
+    /// paused and relay-only ones — receive the complete snapshot (direct
+    /// listener state, configured hostnames, relays, flattened grant, peer's
+    /// own pair-back offer only, current serving discovery secret, and
+    /// independent transport support).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn staged_pairing_update(
         &self,
         peer_pin: Fingerprint,
     ) -> Option<shaman_pairing::discovery::StagedPairingUpdate> {
-        let (grant, secret) = self.enrolled_peer_grant_and_discovery_secret(peer_pin)?;
-        Some(shaman_pairing::discovery::StagedPairingUpdate {
-            relays: self.offered_relays.borrow().clone(),
-            offer: self.pair_back.told_offer(peer_pin),
-            grant: grant.into(),
-            discovery_secret: secret,
-        })
+        pairing_updates::build_staged_pairing_update(self, peer_pin).map(|(update, _)| update)
+    }
+
+    /// Updates the staged persistent configured hostnames (`<= 16`, unique)
+    /// offered independently of automatic IP scans in staged `PairingUpdate`
+    /// snapshots (wired to `serving.hostnames` in #1176 and cutover in #1177).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn set_staged_configured_hostnames(
+        &self,
+        hostnames: Vec<shaman_pairing::HostnameSpec>,
+    ) -> std::result::Result<(), shaman_pairing::StagedOfferError> {
+        pairing_updates::validate_configured_hostnames(&hostnames)?;
+        self.configured_hostnames.send_if_modified(|current| {
+            if *current == hostnames {
+                false
+            } else {
+                *current = hostnames;
+                true
+            }
+        });
+        Ok(())
+    }
+
+    /// Updates the staged independent transport feature support set advertised
+    /// in `StagedPairingUpdate` snapshots (always empty in Phase 1 production;
+    /// injectable in tests to exercise independent propagation).
+    #[cfg(test)]
+    pub(crate) fn set_staged_transport_support(&self, support: shaman_pairing::TransportSupport) {
+        self.transport_support.send_if_modified(|current| {
+            if *current == support {
+                false
+            } else {
+                *current = support;
+                true
+            }
+        });
     }
 
     #[cfg(test)]
@@ -2610,6 +2672,7 @@ impl ServingController {
         )
         .await;
         self.peers.store_seen_at_stop();
+        self.redeemer.shutdown().await;
     }
 
     /// Whether the Server is Serving, and the stretch of Serving it is in,
@@ -8657,6 +8720,7 @@ mod tests {
             generation: 0,
             offer: None,
             uncommitted: false,
+            direct_ways: Default::default(),
         };
         let remote_b_on_a = make_stored("server-b", pin_b);
         let remote_a_on_b = make_stored("server-a", pin_a);
@@ -8872,6 +8936,7 @@ mod tests {
             generation: 0,
             offer: None,
             uncommitted: false,
+            direct_ways: Default::default(),
         };
         write_private_json(&dir.path().join(REMOTES_FILE), &vec![stored_remote.clone()]).unwrap();
         serving.shutdown().await;
@@ -8889,10 +8954,12 @@ mod tests {
                 old_epoch,
                 serving.redeemer().next_discovery_update_seq(),
                 &shaman_pairing::discovery::StagedPairingUpdate {
+                    direct: shaman_pairing::DirectListenerOffer::Closed,
                     relays: vec![],
                     offer: None,
                     grant: grant.clone().into(),
                     discovery_secret: Some(remote_secret.clone()),
+                    transport_support: shaman_pairing::TransportSupport::empty(),
                 },
             ),
             DiscoveryApplyOutcome::Applied
@@ -8923,10 +8990,12 @@ mod tests {
                 old_epoch,
                 serving.redeemer().next_discovery_update_seq(),
                 &shaman_pairing::discovery::StagedPairingUpdate {
+                    direct: shaman_pairing::DirectListenerOffer::Closed,
                     relays: vec![],
                     offer: None,
                     grant: grant.into(),
                     discovery_secret: Some(remote_secret),
+                    transport_support: shaman_pairing::TransportSupport::empty(),
                 },
             ),
             DiscoveryApplyOutcome::RejectedStaleIdentity

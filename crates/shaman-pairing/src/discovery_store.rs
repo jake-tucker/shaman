@@ -472,6 +472,7 @@ mod tests {
             generation: 0,
             offer: None,
             uncommitted: false,
+            direct_ways: crate::StoredDirectWays::default(),
         };
         write_private_json(&data_dir.join(REMOTES_FILE), &vec![stored.clone()]).unwrap();
         stored
@@ -587,10 +588,12 @@ mod tests {
         let seq3 = redeemer.next_discovery_update_seq();
 
         let upd = |secret| StagedPairingUpdate {
+            direct: crate::DirectListenerOffer::Closed,
             relays: vec!["https://relay.example.com".to_owned()],
             offer: None,
             grant: PeerGrant::new(Vec::<PeerCapability>::new(), PostureCeiling::Ask).into(),
             discovery_secret: secret,
+            transport_support: crate::TransportSupport::empty(),
         };
 
         // Newer update seq2 lands first (s2); delayed seq1 (s1) MUST be rejected.
@@ -664,10 +667,12 @@ mod tests {
         let epoch = redeemer.identity_epoch();
         let seq1 = redeemer.next_discovery_update_seq();
         let upd = |secret| StagedPairingUpdate {
+            direct: crate::DirectListenerOffer::Closed,
             relays: vec![],
             offer: None,
             grant: PeerGrant::new(Vec::<PeerCapability>::new(), PostureCeiling::Ask).into(),
             discovery_secret: secret,
+            transport_support: crate::TransportSupport::empty(),
         };
         assert_eq!(
             redeemer.apply_staged_update_discovery(&stored, epoch, seq1, &upd(Some(s1.clone()))),
@@ -799,10 +804,12 @@ mod tests {
                 epoch,
                 seq,
                 &StagedPairingUpdate {
+                    direct: crate::DirectListenerOffer::Closed,
                     relays: vec![],
                     offer: None,
                     grant: PeerGrant::new(Vec::<PeerCapability>::new(), PostureCeiling::Ask).into(),
                     discovery_secret: Some(s1),
+                    transport_support: crate::TransportSupport::empty(),
                 },
             ),
             DiscoveryApplyOutcome::Applied

@@ -1513,6 +1513,7 @@ mod tests {
                 generation: 0,
                 offer: None,
                 uncommitted: false,
+                direct_ways: Default::default(),
             };
             self.write("remotes.json", &serde_json::to_value(vec![remote]).unwrap());
             self.write(

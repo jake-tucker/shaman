@@ -64,6 +64,7 @@ pub mod reconnect;
 mod redeemer;
 pub mod relay;
 mod speaking;
+pub mod updates;
 pub mod wsl;
 
 pub use client::DirectProxies;
@@ -104,10 +105,20 @@ pub use reconnect::{
     RelayRecoveryBackoff, RemoteReconnectCoordinator,
 };
 pub use redeemer::{
-    AWAITED_AT_ONCE, Carried, ConnectionsChecked, REMOTES_FILE, Redeemer, RedeemerHooks,
-    RedeemerTimings, Redemption, RemoteProbe, StoredMadeOffer, StoredRemote, WayStanding,
+    AWAITED_AT_ONCE, Carried, ConnectionsChecked, Followed, PairingUpdateApplyOutcome,
+    PairingUpdateFence, REMOTES_FILE, Redeemer, RedeemerHooks, RedeemerTimings, Redemption,
+    RemoteProbe, StoredMadeOffer, StoredRemote, WayStanding,
 };
 pub use speaking::{Behind, PairingProtocol, stated_version};
+pub use updates::{
+    DirectHostnameOffer, DirectIpOffer, DirectListenerOffer, EncodedPairingUpdateLine,
+    MAX_PAIRING_UPDATE_LINE_BYTES, PAIRING_UPDATES_PATH, PairingUpdateEncodeError,
+    PairingUpdateStream, PairingUpdateStreamError, PairingUpdateValidationError,
+    StagedPairingHealth, StagedPairingUpdate, StoredDirectWays, StoredListenerState,
+    TransportFeature, TransportSupport, encode_pairing_update_line,
+    encode_pairing_update_line_with_limit, parse_pairing_update_line,
+    parse_pairing_update_line_with_limit, validate_pairing_update,
+};
 pub use wsl::{
     UnsupportedWslTransport, VmId, WslAccept, WslDial, WslListener, WslTransport, is_wsl_from,
     platform_wsl_transport, running_in_wsl,

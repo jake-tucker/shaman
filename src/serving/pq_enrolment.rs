@@ -998,10 +998,12 @@ impl PqServingCore {
                 .map(|(_, secret)| secret)
         });
         Some(shaman_pairing::discovery::StagedPairingUpdate {
+            direct: shaman_pairing::DirectListenerOffer::Closed,
             relays: Vec::new(),
             offer: None,
             grant: peer.grant.clone().into(),
             discovery_secret: secret,
+            transport_support: shaman_pairing::TransportSupport::empty(),
         })
     }
 

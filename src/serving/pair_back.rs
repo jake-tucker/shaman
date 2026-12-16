@@ -1787,6 +1787,7 @@ mod tests {
                 withdrawn: false,
             }),
             uncommitted: false,
+            direct_ways: Default::default(),
         };
         server
             .redeemer()
@@ -2493,6 +2494,7 @@ mod tests {
                 withdrawn: false,
             }),
             uncommitted: true,
+            direct_ways: Default::default(),
         };
         a.redeemer()
             .change_remotes(|remotes| {

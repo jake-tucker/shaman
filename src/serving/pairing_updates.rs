@@ -1,0 +1,1057 @@
+//! Staged Phase 1 `GET /v1/pairing/updates` NDJSON snapshot producer and HTTP
+//! handler replacing `GET /v1/pairing/offered-relays` at cutover (#1177)
+//! (Spec #1168, ADR-0119, ADR-0120, #507).
+//!
+//! Kept behind internal interfaces until the coordinated Phase 1 wire cutover;
+//! the live floor-147 `listener_routes()` and `pairing-wire.json` stay
+//! unchanged until #1177.
+
+use std::{collections::HashSet, convert::Infallible, net::SocketAddr, num::NonZeroU16};
+
+use axum::{
+    body::{Body, Bytes},
+    extract::{ConnectInfo, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use futures_util::{Stream, stream};
+use shaman_identity::Fingerprint;
+use shaman_pairing::{
+    DirectAddressPolicy, DirectHostnameOffer, DirectIpOffer, DirectListenerOffer, DirectPorts,
+    HostnameSpec, MAX_DIRECT_HOSTNAMES, MAX_PAIRING_UPDATE_LINE_BYTES, StagedOfferError,
+    StagedPairingUpdate, encode_pairing_update_line_with_limit,
+};
+
+use super::{
+    DirectAddressSnapshot, PAIRING_PROTOCOL_HEADER, ServingConnectionInfo, ServingController,
+    ServingState, failure_response,
+};
+
+/// Validates persistent configured hostnames (`<= 16`, no duplicates by
+/// canonical hostname + port mode) before staging them on [`ServingController`].
+pub(super) fn validate_configured_hostnames(
+    hostnames: &[HostnameSpec],
+) -> Result<(), StagedOfferError> {
+    if hostnames.len() > MAX_DIRECT_HOSTNAMES {
+        return Err(StagedOfferError::TooManyHostnames {
+            count: hostnames.len(),
+            limit: MAX_DIRECT_HOSTNAMES,
+        });
+    }
+    let mut seen = HashSet::with_capacity(hostnames.len());
+    for spec in hostnames {
+        let key = (spec.host.canonical_ascii().to_owned(), spec.port_mode);
+        if !seen.insert(key) {
+            return Err(StagedOfferError::DuplicateWithinProvenance {
+                display: spec.to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Materializes persistent configured hostnames against an open Serving TCP
+/// listener's actual bound port (`listener.port()`), keeping explicit external
+/// ports fixed and bounding output to [`MAX_DIRECT_HOSTNAMES`] without
+/// duplicates.
+pub(super) fn materialize_configured_hostnames(
+    configured: &[HostnameSpec],
+    listener: SocketAddr,
+) -> Vec<DirectHostnameOffer> {
+    let listener_ports = NonZeroU16::new(listener.port()).map(DirectPorts::tcp_only);
+    let mut out = Vec::with_capacity(configured.len().min(MAX_DIRECT_HOSTNAMES));
+    let mut seen = HashSet::with_capacity(configured.len());
+    for spec in configured.iter().take(MAX_DIRECT_HOSTNAMES) {
+        let Some(ports) = spec.resolve_effective(listener_ports) else {
+            continue;
+        };
+        let offer = DirectHostnameOffer::new(spec.host.clone(), ports);
+        if seen.insert(offer.key()) {
+            out.push(offer);
+        }
+    }
+    out
+}
+
+/// Builds the [`DirectListenerOffer`] carried in a `StagedPairingUpdate` from
+/// the current [`DirectAddressSnapshot`] and persistent `configured_hostnames`.
+///
+/// Explicitly distinguishes:
+/// - `Closed` -> zero direct ways (suspends all direct ways on peers).
+/// - `OpenUnavailable` -> configured hostnames are still materialized
+///   independently of the failed/overflowed IP scan, while peers preserve
+///   previously learned automatic IPs.
+/// - `Open` -> authoritative automatic IP list (possibly empty to withdraw
+///   automatic IPs) plus authoritative configured hostnames.
+pub(super) fn build_direct_listener_offer(
+    snapshot: &DirectAddressSnapshot,
+    configured_hostnames: &[HostnameSpec],
+    policy: DirectAddressPolicy,
+) -> DirectListenerOffer {
+    match snapshot {
+        DirectAddressSnapshot::Closed => DirectListenerOffer::Closed,
+        DirectAddressSnapshot::OpenUnavailable { listener, .. } => {
+            DirectListenerOffer::OpenUnavailable {
+                hostnames: Some(materialize_configured_hostnames(
+                    configured_hostnames,
+                    *listener,
+                )),
+            }
+        }
+        DirectAddressSnapshot::Open {
+            listener,
+            addresses,
+            ..
+        } => {
+            let mut seen_ips = HashSet::with_capacity(addresses.len());
+            let mut ip_offers = Vec::with_capacity(addresses.len());
+            for &addr in addresses {
+                if let Ok(offer) = DirectIpOffer::from_socket_addr(addr, policy)
+                    && seen_ips.insert(offer.key())
+                {
+                    ip_offers.push(offer);
+                }
+            }
+            DirectListenerOffer::Open {
+                addresses: ip_offers,
+                hostnames: materialize_configured_hostnames(configured_hostnames, *listener),
+            }
+        }
+    }
+}
+
+/// Builds a complete staged [`StagedPairingUpdate`] snapshot for `peer_pin`,
+/// returning `None` if `peer_pin` is not currently enrolled.
+pub(super) fn build_staged_pairing_update(
+    controller: &ServingController,
+    peer_pin: Fingerprint,
+) -> Option<(StagedPairingUpdate, u64)> {
+    let (grant, grant_edits, discovery_secret) = controller.enrolled_peer_update_state(peer_pin)?;
+    let direct_snapshot = controller.direct_addresses.snapshot();
+    let configured_hostnames = controller.configured_hostnames.borrow().clone();
+    let direct = build_direct_listener_offer(
+        &direct_snapshot,
+        &configured_hostnames,
+        controller.offered_direct_address_policy,
+    );
+    let relays = controller.offered_relays.borrow().clone();
+    let offer = controller.pair_back.told_offer(peer_pin);
+    let transport_support = controller.transport_support.borrow().clone();
+    Some((
+        StagedPairingUpdate {
+            direct,
+            relays,
+            offer,
+            grant: grant.into(),
+            discovery_secret,
+            transport_support,
+        },
+        grant_edits,
+    ))
+}
+
+/// Produces the authenticated NDJSON stream of full [`StagedPairingUpdate`]
+/// snapshots for enrolled `peer_pin` (including paused and relay-only peers)
+/// using the standard 64 KiB line limit.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn staged_pairing_updates_stream(
+    controller: ServingController,
+    peer_pin: Fingerprint,
+) -> impl Stream<Item = Result<Bytes, Infallible>> + Send + 'static {
+    staged_pairing_updates_stream_with_limit(controller, peer_pin, MAX_PAIRING_UPDATE_LINE_BYTES)
+}
+
+/// Like [`staged_pairing_updates_stream`], with an injectable byte limit for
+/// deterministic 64 KiB boundary and overflow tests.
+pub(super) fn staged_pairing_updates_stream_with_limit(
+    controller: ServingController,
+    peer_pin: Fingerprint,
+    line_limit: usize,
+) -> impl Stream<Item = Result<Bytes, Infallible>> + Send + 'static {
+    // Subscribe to every live input BEFORE reading the initial snapshot so no
+    // transition between subscribe and first emit can be missed.
+    let direct = controller.direct_addresses.subscribe();
+    let hostnames = controller.configured_hostnames.subscribe();
+    let offered = controller.offered_relays.subscribe();
+    let offers = controller.pair_back.tellings();
+    let peers = controller.peer_changes();
+    let discovery = controller.subscribe_discovery_updates();
+    let transport = controller.transport_support.subscribe();
+
+    stream::unfold(
+        (
+            direct,
+            hostnames,
+            offered,
+            offers,
+            peers,
+            discovery,
+            transport,
+            controller,
+            peer_pin,
+            line_limit,
+            Option::<(Bytes, u64)>::None,
+        ),
+        |(
+            mut direct,
+            mut hostnames,
+            mut offered,
+            mut offers,
+            mut peers,
+            mut discovery,
+            mut transport,
+            controller,
+            peer_pin,
+            line_limit,
+            mut last,
+        )| async move {
+            loop {
+                if last.is_some() {
+                    tokio::select! {
+                        changed = direct.changed() => changed.ok()?,
+                        changed = hostnames.changed() => changed.ok()?,
+                        changed = offered.changed() => changed.ok()?,
+                        changed = offers.changed() => changed.ok()?,
+                        changed = peers.changed() => changed.ok()?,
+                        changed = discovery.changed() => changed.ok()?,
+                        changed = transport.changed() => changed.ok()?,
+                    }
+                }
+                // Mark every watch receiver seen before reading the consistent
+                // snapshot so a concurrent mutation during encoding marks the
+                // receiver dirty for the next loop iteration.
+                let direct_snapshot = direct.borrow_and_update().clone();
+                let configured_hostnames = hostnames.borrow_and_update().clone();
+                let relays = offered.borrow_and_update().clone();
+                offers.borrow_and_update();
+                peers.borrow_and_update();
+                discovery.borrow_and_update();
+                let transport_support = transport.borrow_and_update().clone();
+
+                // A Peer removed or withdrawn since is told nothing more and
+                // NEVER receives a rotated discovery secret.
+                let (grant, grant_edits, discovery_secret) =
+                    controller.enrolled_peer_update_state(peer_pin)?;
+                let direct_offer = build_direct_listener_offer(
+                    &direct_snapshot,
+                    &configured_hostnames,
+                    controller.offered_direct_address_policy,
+                );
+                let update = StagedPairingUpdate {
+                    direct: direct_offer,
+                    relays,
+                    offer: controller.pair_back.told_offer(peer_pin),
+                    grant: grant.into(),
+                    discovery_secret,
+                    transport_support,
+                };
+                let encoded = match encode_pairing_update_line_with_limit(&update, line_limit) {
+                    Ok(encoded) => encoded,
+                    Err(error) => {
+                        // Never emit an oversized line or silently truncate;
+                        // log only the redacted size failure without secret material.
+                        tracing::warn!(%error, "could not encode pairing update within line limit");
+                        continue;
+                    }
+                };
+                // An edit that leaves the Peer's Grant equal to what was last
+                // told still increments `grant_edits`, so the Peer hears it may
+                // ask again.
+                let saying = Some((encoded.bytes.clone(), grant_edits));
+                if last == saying {
+                    continue;
+                }
+                last = saying;
+                return Some((
+                    Ok::<_, Infallible>(encoded.bytes),
+                    (
+                        direct, hostnames, offered, offers, peers, discovery, transport,
+                        controller, peer_pin, line_limit, last,
+                    ),
+                ));
+            }
+        },
+    )
+}
+
+/// Staged Axum HTTP handler for `GET /v1/pairing/updates` (wired into live
+/// `listener_routes()` at the Phase 1 cutover #1177).
+///
+/// Admits any enrolled peer — including paused and relay-only peers — enforces
+/// protocol version compatibility, refuses non-enrolled peers with `401`, and
+/// streams complete `application/x-ndjson` `StagedPairingUpdate` lines bounded
+/// to 64 KiB.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) async fn tell_staged_pairing_updates(
+    State(state): State<ServingState>,
+    ConnectInfo(connection): ConnectInfo<ServingConnectionInfo>,
+    headers: HeaderMap,
+) -> Response {
+    let Some((peer_pin, id)) = connection.peer_pin.and_then(|pin| {
+        let id = state.controller.enrolled_peer(pin)?.fingerprint;
+        Some((pin, id))
+    }) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if let Err(refusal) = state.controller.peer_speaks(&id, &headers) {
+        return failure_response(refusal);
+    }
+    let body = Body::from_stream(staged_pairing_updates_stream(state.controller, peer_pin));
+    let mut response = ([(header::CONTENT_TYPE, "application/x-ndjson")], body).into_response();
+    response.headers_mut().insert(
+        PAIRING_PROTOCOL_HEADER,
+        state
+            .protocol
+            .version
+            .to_string()
+            .parse()
+            .expect("protocol version is a valid header value"),
+    );
+    response
+}
+
+#[cfg(test)]
+pub(super) fn tell_staged_pairing_updates_with_limit(
+    state: ServingState,
+    connection: ServingConnectionInfo,
+    headers: HeaderMap,
+    line_limit: usize,
+) -> Response {
+    let Some((peer_pin, id)) = connection.peer_pin.and_then(|pin| {
+        let id = state.controller.enrolled_peer(pin)?.fingerprint;
+        Some((pin, id))
+    }) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if let Err(refusal) = state.controller.peer_speaks(&id, &headers) {
+        return failure_response(refusal);
+    }
+    let body = Body::from_stream(staged_pairing_updates_stream_with_limit(
+        state.controller,
+        peer_pin,
+        line_limit,
+    ));
+    let mut response = ([(header::CONTENT_TYPE, "application/x-ndjson")], body).into_response();
+    response.headers_mut().insert(
+        PAIRING_PROTOCOL_HEADER,
+        state
+            .protocol
+            .version
+            .to_string()
+            .parse()
+            .expect("protocol version is a valid header value"),
+    );
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        net::{IpAddr, Ipv4Addr, SocketAddr},
+        sync::{Arc, Mutex as StdMutex},
+        time::Duration,
+    };
+
+    use axum::{
+        Router,
+        body::Body,
+        extract::ConnectInfo,
+        http::{Request, StatusCode},
+        routing::get,
+    };
+    use shaman_identity::Fingerprint;
+    use shaman_pairing::{
+        DirectAddressPolicy, DirectHostname, DirectHostnameOffer, DirectIpOffer,
+        DirectListenerOffer, DirectPorts, HostnameSpec, MAX_DIRECT_ADDRESSES,
+        MAX_PAIRING_UPDATE_LINE_BYTES, PAIRING_UPDATES_PATH, PairingProtocol, PairingUpdateStream,
+        StagedPairingUpdate, ToldOffer, TransportFeature, TransportSupport,
+        discovery::DiscoverySecret, parse_invite, parse_pairing_update_line_with_limit,
+    };
+    use uuid::Uuid;
+
+    use crate::{
+        protocol::{
+            IssueInviteRequest, PeerCapability, PeerGrant, PostureCeiling, ServingSettings,
+            UpdatePeerRequest, Way,
+        },
+        serving::{
+            IdentityKey, InterfaceAddress, InterfaceScanner, ServingConnectionInfo,
+            ServingController, ServingState,
+        },
+    };
+
+    use super::*;
+
+    fn pin(label: &[u8]) -> Fingerprint {
+        Fingerprint::from_bytes(*blake3::hash(label).as_bytes())
+    }
+
+    struct ScriptedScanner {
+        next: StdMutex<std::io::Result<Vec<InterfaceAddress>>>,
+    }
+
+    impl ScriptedScanner {
+        fn ok(ips: &[&str]) -> Arc<Self> {
+            Arc::new(Self {
+                next: StdMutex::new(Ok(ips
+                    .iter()
+                    .map(|ip| InterfaceAddress {
+                        name: "en0".to_owned(),
+                        ip: ip.parse().unwrap(),
+                        is_up: true,
+                        scope_id: None,
+                    })
+                    .collect())),
+            })
+        }
+
+        fn err(msg: &str) -> Arc<Self> {
+            Arc::new(Self {
+                next: StdMutex::new(Err(std::io::Error::other(msg))),
+            })
+        }
+
+        fn set_ok(&self, ips: &[&str]) {
+            *self.next.lock().unwrap() = Ok(ips
+                .iter()
+                .map(|ip| InterfaceAddress {
+                    name: "en0".to_owned(),
+                    ip: ip.parse().unwrap(),
+                    is_up: true,
+                    scope_id: None,
+                })
+                .collect());
+        }
+    }
+
+    impl InterfaceScanner for ScriptedScanner {
+        fn scan(
+            &self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = std::io::Result<Vec<InterfaceAddress>>>
+                    + Send
+                    + 'static,
+            >,
+        > {
+            let result = match &*self.next.lock().unwrap() {
+                Ok(v) => Ok(v.clone()),
+                Err(e) => Err(std::io::Error::new(e.kind(), e.to_string())),
+            };
+            Box::pin(async move { result })
+        }
+    }
+
+    fn staged_router(controller: &ServingController, line_limit: usize) -> Router {
+        let state = ServingState {
+            controller: controller.clone(),
+            protocol: controller.protocol,
+            hostname: "test-host".to_owned(),
+        };
+        if line_limit == MAX_PAIRING_UPDATE_LINE_BYTES {
+            Router::new()
+                .route(PAIRING_UPDATES_PATH, get(tell_staged_pairing_updates))
+                .with_state(state)
+        } else {
+            Router::new()
+                .route(
+                    PAIRING_UPDATES_PATH,
+                    get(
+                        move |State(state): State<ServingState>,
+                              ConnectInfo(conn): ConnectInfo<ServingConnectionInfo>,
+                              headers: HeaderMap| async move {
+                            tell_staged_pairing_updates_with_limit(state, conn, headers, line_limit)
+                        },
+                    ),
+                )
+                .with_state(state)
+        }
+    }
+
+    fn conn_info(peer_pin: Option<Fingerprint>) -> ServingConnectionInfo {
+        ServingConnectionInfo {
+            peer_pin,
+            peer_identity: None,
+            enrollment_token: None,
+            arrived_via_wsl: false,
+        }
+    }
+
+    async fn open_updates(
+        router: &Router,
+        peer_pin: Option<Fingerprint>,
+        protocol: PairingProtocol,
+    ) -> Response {
+        let mut builder = Request::builder().method("GET").uri(PAIRING_UPDATES_PATH);
+        for (name, value) in protocol.stated() {
+            if let Some(name) = name {
+                builder = builder.header(name, value);
+            }
+        }
+        let mut req = builder.body(Body::empty()).unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(conn_info(peer_pin)));
+        let mut service = router.clone();
+        std::future::poll_fn(|cx| {
+            <Router as tower_service::Service<Request<Body>>>::poll_ready(&mut service, cx)
+        })
+        .await
+        .unwrap();
+        <Router as tower_service::Service<Request<Body>>>::call(&mut service, req)
+            .await
+            .unwrap()
+    }
+
+    async fn next_line(stream: &mut PairingUpdateStream<Body>) -> StagedPairingUpdate {
+        tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("update line arrived in time")
+            .expect("valid update line")
+    }
+
+    struct StubRelays(String);
+
+    impl shaman_pairing::RelayWays for StubRelays {
+        fn served_through(&self, relay: &str) -> Option<String> {
+            (relay == self.0).then(|| self.0.clone())
+        }
+
+        fn chosen(&self, relay: &str) -> bool {
+            relay == self.0
+        }
+
+        fn join(
+            &self,
+            _relay: String,
+            _server: Fingerprint,
+            _wanted: shaman_pairing::Wanted,
+        ) -> shaman_pairing::RelayJoin {
+            Box::pin(async { Err(std::io::Error::other("unused in unit test")) })
+        }
+    }
+
+    async fn enroll_peer(
+        serving: &ServingController,
+        peer_pin: Fingerprint,
+        name: &str,
+        grant: PeerGrant,
+        offer: Option<Uuid>,
+        ways: Vec<Way>,
+    ) {
+        let issued = serving
+            .issue_invite(IssueInviteRequest {
+                ways,
+                grant: grant.into(),
+            })
+            .await
+            .unwrap_or_else(|e| panic!("issue invite failed: {}", e.message));
+        let parsed = parse_invite(&issued.invite)
+            .unwrap_or_else(|e| panic!("parse invite failed: {}", e.message));
+        serving
+            .enroll(
+                shaman_pairing::EnrollmentRequest {
+                    protocol_version: serving.protocol.version,
+                    phase: shaman_pairing::EnrollmentPhase::Commit,
+                    hostname: Some(name.to_owned()),
+                    offer,
+                },
+                peer_pin,
+                None,
+                Some(parsed.token),
+                false,
+            )
+            .unwrap_or_else(|e| panic!("enroll failed: {}", e.message));
+    }
+
+    #[tokio::test]
+    async fn handler_enforces_auth_and_protocol_and_streams_complete_snapshots_on_every_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let scanner = ScriptedScanner::ok(&["198.51.100.10"]);
+        let serving = ServingController::for_tests(
+            dir.path(),
+            IdentityKey::new(dir.path()),
+            "http://127.0.0.1:9",
+        )
+        .with_direct_address_scanner(scanner.clone())
+        .with_direct_address_refresh_interval(Duration::from_secs(60));
+
+        serving.redeemer().reach_relays_through(Arc::new(StubRelays(
+            "https://relay-init.example.com".to_owned(),
+        )));
+        serving.offer_relays(vec!["https://relay-init.example.com".to_owned()]);
+
+        // Start serving with listener closed first (relay-only / closed state).
+        serving
+            .adopt(ServingSettings {
+                enabled: true,
+                listener: false,
+                port: 0,
+                bind_address: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                relays: vec!["https://relay-init.example.com".to_owned()],
+            })
+            .await
+            .unwrap();
+
+        let peer_a = pin(b"peer-a");
+        let peer_b = pin(b"peer-b");
+        let unknown_peer = pin(b"unknown-peer");
+        let offer_a = Uuid::new_v4();
+        let offer_b = Uuid::new_v4();
+
+        // Enroll Peer A as PAUSED (empty capabilities) and relay-only with its
+        // own pair-back offer, and Peer B with a different pair-back offer.
+        let paused = PeerGrant::new(Vec::<PeerCapability>::new(), PostureCeiling::Ask);
+        let relay_only = vec![Way::Relay("https://relay-init.example.com".to_owned())];
+        enroll_peer(
+            &serving,
+            peer_a,
+            "peer-a",
+            paused.clone(),
+            Some(offer_a),
+            relay_only.clone(),
+        )
+        .await;
+        enroll_peer(
+            &serving,
+            peer_b,
+            "peer-b",
+            PeerGrant::new([PeerCapability::SessionsRead], PostureCeiling::Ask),
+            Some(offer_b),
+            relay_only,
+        )
+        .await;
+
+        let router = staged_router(&serving, MAX_PAIRING_UPDATE_LINE_BYTES);
+
+        // 1. Unenrolled / unknown peer -> 401 Unauthorized.
+        let unauth = open_updates(&router, Some(unknown_peer), PairingProtocol::CURRENT).await;
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+        let no_pin = open_updates(&router, None, PairingProtocol::CURRENT).await;
+        assert_eq!(no_pin.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Behind peer -> 409 Conflict.
+        let behind = open_updates(
+            &router,
+            Some(peer_a),
+            PairingProtocol {
+                version: PairingProtocol::CURRENT.floor.saturating_sub(1),
+                floor: 1,
+            },
+        )
+        .await;
+        assert_eq!(behind.status(), StatusCode::CONFLICT);
+
+        // 3. Paused & relay-only enrolled Peer A subscribes and gets an immediate
+        // full snapshot with Closed direct state, its own offer ONLY, discovery
+        // secret, paused grant, and empty transport support.
+        let resp_a = open_updates(&router, Some(peer_a), PairingProtocol::CURRENT).await;
+        assert_eq!(resp_a.status(), StatusCode::OK);
+        assert_eq!(
+            resp_a.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/x-ndjson"
+        );
+        let mut stream_a = PairingUpdateStream::new(resp_a.into_body());
+        let first = next_line(&mut stream_a).await;
+        assert_eq!(first.direct, DirectListenerOffer::Closed);
+        assert_eq!(
+            first.offer,
+            Some(ToldOffer {
+                id: offer_a,
+                accepted: false
+            }),
+            "Peer A sees its own offer only, never Peer B's"
+        );
+        assert_ne!(
+            first.offer.map(|o| o.id),
+            Some(offer_b),
+            "Peer A must never see Peer B's offer"
+        );
+        assert_eq!(first.grant.grant(), Some(paused.clone()));
+        assert!(
+            first.discovery_secret.is_some(),
+            "paused enrolled peer still receives discovery secret"
+        );
+        assert!(first.transport_support.is_empty());
+        let secret_v1 = first.discovery_secret.clone().unwrap();
+
+        // 4. Open wildcard TCP listener on port 0 + configure a bare hostname
+        // and an explicit-port hostname -> Peer A receives Open snapshot with
+        // actual bound port!
+        serving
+            .set_staged_configured_hostnames(vec![
+                HostnameSpec::parse("Workstation.Example").unwrap(),
+                HostnameSpec::parse("Edge.Example:8443").unwrap(),
+            ])
+            .unwrap();
+        serving
+            .adopt(ServingSettings {
+                enabled: true,
+                listener: true,
+                port: 0,
+                bind_address: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                relays: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let bound_port = match serving.direct_addresses.snapshot() {
+            DirectAddressSnapshot::Open { listener, .. } => listener.port(),
+            other => panic!("expected Open snapshot, got {other:?}"),
+        };
+        let open_upd = next_line(&mut stream_a).await;
+        assert_eq!(
+            open_upd.direct,
+            DirectListenerOffer::Open {
+                addresses: vec![
+                    DirectIpOffer::from_socket_addr(
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)), bound_port),
+                        DirectAddressPolicy::STANDARD,
+                    )
+                    .unwrap()
+                ],
+                hostnames: vec![
+                    DirectHostnameOffer::new(
+                        DirectHostname::parse_exact("Workstation.Example").unwrap(),
+                        DirectPorts::from_tcp(bound_port).unwrap(),
+                    ),
+                    DirectHostnameOffer::new(
+                        DirectHostname::parse_exact("Edge.Example").unwrap(),
+                        DirectPorts::from_tcp(8443).unwrap(),
+                    ),
+                ],
+            }
+        );
+
+        // 5. Authoritative empty scan withdraws automatic IPs while keeping
+        // listener Open and configured hostnames intact!
+        scanner.set_ok(&[]);
+        serving.direct_addresses.refresh().await;
+        let empty_upd = next_line(&mut stream_a).await;
+        match &empty_upd.direct {
+            DirectListenerOffer::Open {
+                addresses,
+                hostnames,
+            } => {
+                assert!(
+                    addresses.is_empty(),
+                    "authoritative empty withdraws automatic IPs"
+                );
+                assert_eq!(hostnames.len(), 2, "configured hostnames stay independent");
+            }
+            other => panic!("expected authoritative empty Open, got {other:?}"),
+        }
+
+        // 6. Relay reconciliation emits a full snapshot with updated relays.
+        serving.offer_relays(vec![
+            "https://relay-1.example.com".to_owned(),
+            "https://relay-2.example.com".to_owned(),
+        ]);
+        let relay_upd = next_line(&mut stream_a).await;
+        assert_eq!(
+            relay_upd.relays,
+            vec![
+                "https://relay-1.example.com".to_owned(),
+                "https://relay-2.example.com".to_owned(),
+            ]
+        );
+
+        // 7. Independent transport support change emits a full snapshot without
+        // touching the paused grant!
+        let synth_support =
+            TransportSupport::from_features([TransportFeature::SyntheticTestTransport]);
+        serving.set_staged_transport_support(synth_support.clone());
+        let transport_upd = next_line(&mut stream_a).await;
+        assert_eq!(transport_upd.transport_support, synth_support);
+        assert_eq!(transport_upd.grant.grant(), Some(paused.clone()));
+
+        // 8. Equal-final grant edits (paused -> sessions:read -> paused coalesced
+        // back to paused) MUST still emit a fresh snapshot because `grant_edits`
+        // moved!
+        let peer_a_id = peer_a.to_hex();
+        serving
+            .update_peer(
+                &peer_a_id,
+                &UpdatePeerRequest {
+                    grant: PeerGrant::new([PeerCapability::SessionsRead], PostureCeiling::Ask)
+                        .into(),
+                    ..UpdatePeerRequest::default()
+                },
+            )
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        serving
+            .update_peer(
+                &peer_a_id,
+                &UpdatePeerRequest {
+                    grant: paused.clone().into(),
+                    ..UpdatePeerRequest::default()
+                },
+            )
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        // Drain until we see the equal-final paused grant emitted after the edits.
+        let mut saw_final_paused = false;
+        for _ in 0..2 {
+            let upd = next_line(&mut stream_a).await;
+            if upd.grant.grant() == Some(paused.clone()) {
+                saw_final_paused = true;
+                break;
+            }
+        }
+        assert!(
+            saw_final_paused,
+            "equal-final grant edit sequence must still emit a fresh snapshot"
+        );
+
+        // 9. Removing Peer B rotates the discovery secret: Peer B's stream ends
+        // immediately without receiving the new secret, while Peer A receives
+        // the rotated secret!
+        let resp_b = open_updates(&router, Some(peer_b), PairingProtocol::CURRENT).await;
+        assert_eq!(resp_b.status(), StatusCode::OK);
+        let mut stream_b = PairingUpdateStream::new(resp_b.into_body());
+        let b_first = next_line(&mut stream_b).await;
+        assert_eq!(
+            b_first.offer,
+            Some(ToldOffer {
+                id: offer_b,
+                accepted: false
+            }),
+            "Peer B sees its own offer only"
+        );
+
+        serving
+            .remove_peer(&peer_b.to_hex())
+            .unwrap_or_else(|e| panic!("{}", e.message));
+
+        // Peer B's stream must terminate cleanly (Lost/EOF) without leaking secret_v2.
+        let b_end = tokio::time::timeout(Duration::from_secs(2), stream_b.next())
+            .await
+            .expect("removed peer stream closes promptly");
+        assert_eq!(b_end, Err(shaman_pairing::PairingUpdateStreamError::Lost));
+
+        // Peer A receives the rotated discovery secret (may receive interim
+        // suppression None first before Ready with secret_v2).
+        let mut rotated_secret: Option<DiscoverySecret> = None;
+        for _ in 0..3 {
+            let upd = next_line(&mut stream_a).await;
+            if let Some(secret) = upd.discovery_secret
+                && secret != secret_v1
+            {
+                rotated_secret = Some(secret);
+                break;
+            }
+        }
+        assert!(
+            rotated_secret.is_some(),
+            "surviving Peer A receives rotated discovery secret after Peer B removal"
+        );
+
+        serving.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn scan_errors_and_overflow_never_starve_hostnames_grants_relays_or_discovery() {
+        let dir = tempfile::tempdir().unwrap();
+        // Start with an initial OS scan error so the listener enters OpenUnavailable!
+        let scanner = ScriptedScanner::err("simulated OS interface failure");
+        let serving = ServingController::for_tests(
+            dir.path(),
+            IdentityKey::new(dir.path()),
+            "http://127.0.0.1:9",
+        )
+        .with_direct_address_scanner(scanner.clone())
+        .with_direct_address_refresh_interval(Duration::from_secs(60));
+
+        serving
+            .adopt(ServingSettings {
+                enabled: true,
+                listener: true,
+                port: 0,
+                bind_address: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                relays: Vec::new(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            serving.direct_addresses.snapshot(),
+            DirectAddressSnapshot::OpenUnavailable { .. }
+        ));
+
+        let peer_a = pin(b"peer-unavailable");
+        enroll_peer(
+            &serving,
+            peer_a,
+            "peer-a",
+            PeerGrant::new([PeerCapability::SessionsRead], PostureCeiling::Ask),
+            None,
+            vec![Way::Direct("192.0.2.1:7777".parse().unwrap())],
+        )
+        .await;
+
+        let router = staged_router(&serving, MAX_PAIRING_UPDATE_LINE_BYTES);
+        let resp = open_updates(&router, Some(peer_a), PairingProtocol::CURRENT).await;
+        let mut stream = PairingUpdateStream::new(resp.into_body());
+
+        // 1. Initial snapshot explicitly reports OpenUnavailable (NOT Closed and
+        // NOT authoritative empty Open!).
+        let initial = next_line(&mut stream).await;
+        assert_eq!(
+            initial.direct,
+            DirectListenerOffer::OpenUnavailable {
+                hostnames: Some(vec![]),
+            }
+        );
+
+        // 2. While scan is STILL failing (OpenUnavailable), configured hostname,
+        // relay, and grant updates all deliver immediately!
+        serving
+            .set_staged_configured_hostnames(vec![
+                HostnameSpec::parse("StillWorks.Example:443").unwrap(),
+            ])
+            .unwrap();
+        let host_upd = next_line(&mut stream).await;
+        assert_eq!(
+            host_upd.direct,
+            DirectListenerOffer::OpenUnavailable {
+                hostnames: Some(vec![DirectHostnameOffer::new(
+                    DirectHostname::parse_exact("StillWorks.Example").unwrap(),
+                    DirectPorts::from_tcp(443).unwrap(),
+                )]),
+            }
+        );
+
+        serving.offer_relays(vec!["https://relay.example.com".to_owned()]);
+        let relay_upd = next_line(&mut stream).await;
+        assert_eq!(
+            relay_upd.relays,
+            vec!["https://relay.example.com".to_owned()]
+        );
+
+        serving
+            .update_peer(
+                &peer_a.to_hex(),
+                &UpdatePeerRequest {
+                    grant: PeerGrant::new(
+                        [
+                            PeerCapability::SessionsRead,
+                            PeerCapability::SessionsOperate,
+                        ],
+                        PostureCeiling::Ask,
+                    )
+                    .into(),
+                    ..UpdatePeerRequest::default()
+                },
+            )
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        let grant_upd = next_line(&mut stream).await;
+        assert_eq!(
+            grant_upd.grant.grant(),
+            Some(PeerGrant::new(
+                [
+                    PeerCapability::SessionsRead,
+                    PeerCapability::SessionsOperate
+                ],
+                PostureCeiling::Ask,
+            ))
+        );
+
+        // 3. >64 IP scan overflow (65 IPs): still OpenUnavailable, never
+        // truncated, and subsequent relay/grant updates still flow!
+        let ips_65: Vec<String> = (1..=65u8).map(|i| format!("198.51.100.{i}")).collect();
+        let ip_refs: Vec<&str> = ips_65.iter().map(String::as_str).collect();
+        scanner.set_ok(&ip_refs);
+        serving.direct_addresses.refresh().await;
+        assert!(matches!(
+            serving.direct_addresses.snapshot(),
+            DirectAddressSnapshot::OpenUnavailable { .. }
+        ));
+
+        serving.offer_relays(vec!["https://relay-overflow.example.com".to_owned()]);
+        let after_overflow = next_line(&mut stream).await;
+        assert_eq!(
+            after_overflow.relays,
+            vec!["https://relay-overflow.example.com".to_owned()]
+        );
+        assert!(matches!(
+            after_overflow.direct,
+            DirectListenerOffer::OpenUnavailable { .. }
+        ));
+
+        // 4. Now inject 64 valid IPs AND open a handler with a tight line_limit
+        // smaller than the 64-IP JSON payload: producer degrades `direct` to
+        // OpenUnavailable without truncating IPs and STILL delivers grant/relay!
+        let ips_64: Vec<String> = (1..=MAX_DIRECT_ADDRESSES as u8)
+            .map(|i| format!("198.51.100.{i}"))
+            .collect();
+        let ip_refs_64: Vec<&str> = ips_64.iter().map(String::as_str).collect();
+        scanner.set_ok(&ip_refs_64);
+        serving.direct_addresses.refresh().await;
+        assert!(matches!(
+            serving.direct_addresses.snapshot(),
+            DirectAddressSnapshot::Open { ref addresses, .. } if addresses.len() == 64
+        ));
+
+        // 64 IPs in JSON is > 1,800 bytes, while OpenUnavailable + relay + grant
+        // is ~350 bytes: setting line_limit = 512 proves non-truncating size
+        // degradation delivers the update cleanly within budget!
+        let tight_limit = 512;
+        let tight_router = staged_router(&serving, tight_limit);
+        let tight_resp = open_updates(&tight_router, Some(peer_a), PairingProtocol::CURRENT).await;
+        let mut tight_stream = PairingUpdateStream::with_limit(tight_resp.into_body(), tight_limit);
+        let degraded = tokio::time::timeout(Duration::from_secs(2), tight_stream.next())
+            .await
+            .expect("degraded snapshot arrived")
+            .expect("degraded snapshot parses within tight limit");
+        assert_eq!(
+            degraded.direct,
+            DirectListenerOffer::OpenUnavailable {
+                hostnames: Some(vec![DirectHostnameOffer::new(
+                    DirectHostname::parse_exact("StillWorks.Example").unwrap(),
+                    DirectPorts::from_tcp(443).unwrap(),
+                )]),
+            },
+            "line overflow degrades automatic IPs to OpenUnavailable without truncation and keeps hostnames + relays + grant"
+        );
+        assert_eq!(
+            degraded.relays,
+            vec!["https://relay-overflow.example.com".to_owned()]
+        );
+        assert_eq!(
+            degraded.grant.grant(),
+            Some(PeerGrant::new(
+                [
+                    PeerCapability::SessionsRead,
+                    PeerCapability::SessionsOperate
+                ],
+                PostureCeiling::Ask,
+            ))
+        );
+
+        // Verify a grant change STILL delivers under the tight line limit!
+        serving
+            .update_peer(
+                &peer_a.to_hex(),
+                &UpdatePeerRequest {
+                    grant: PeerGrant::new([PeerCapability::SessionsRead], PostureCeiling::Ask)
+                        .into(),
+                    ..UpdatePeerRequest::default()
+                },
+            )
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        let grant_under_overflow =
+            tokio::time::timeout(Duration::from_secs(2), tight_stream.next())
+                .await
+                .expect("grant update arrived despite direct-size overflow")
+                .expect("valid update");
+        assert_eq!(
+            grant_under_overflow.grant.grant(),
+            Some(PeerGrant::new(
+                [PeerCapability::SessionsRead],
+                PostureCeiling::Ask
+            ))
+        );
+
+        // Verify parse_pairing_update_line_with_limit enforces exact limit too.
+        let oversized = vec![b' '; tight_limit + 1];
+        assert!(parse_pairing_update_line_with_limit(&oversized, tight_limit).is_err());
+
+        serving.shutdown().await;
+    }
+}

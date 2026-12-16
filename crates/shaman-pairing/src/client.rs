@@ -46,8 +46,9 @@ use tokio_rustls::TlsConnector;
 use super::{
     BoxError, ByteStream, CONNECTION_WINDOW, EnrollmentRequest, EnrollmentResponse, GivenRelays,
     GivenUpUnlessKept, IdentityMaterial, Keepalive, Liveness, MULTIPLEXED, OFFERED_RELAYS_PATH,
-    PairingFailure, Preface, RelayRefusal, SERVING_IDENTITY_NAME, STREAM_WINDOW, STREAMS_AT_ONCE,
-    Wanted, WslTransport, internal_pairing_failure,
+    PAIRING_UPDATES_PATH, PairingFailure, PairingHealth, PairingProtocol, Preface, RelayRefusal,
+    SERVING_IDENTITY_NAME, STREAM_WINDOW, STREAMS_AT_ONCE, Wanted, WslTransport,
+    internal_pairing_failure,
     invite_v2::InviteToken,
     no_longer_wanted,
     pq::{
@@ -464,6 +465,13 @@ pub struct PairingHttpClient {
     pub interest: watch::Sender<()>,
     /// How the direct ways are being tried again in the background.
     pub direct_retry: Arc<StdMutex<DirectRetry>>,
+    /// Coalesced bounded active direct retry triggered by changed
+    /// `PairingUpdate` offers during active Relay use (Spec #1168, #507).
+    pub changed_offer_retry: Arc<StdMutex<ChangedOfferRetry>>,
+    /// How many bounded active direct retry loops were started on changed offers.
+    pub direct_retries_started: AtomicU64,
+    /// How many rapid changed-offer retry requests coalesced into an in-flight retry.
+    pub direct_retries_coalesced: AtomicU64,
     /// Whether what the Serving Server tells of the Relays it Serves through,
     /// and of what this Server may do there, is followed through this client:
     /// watched by what waits to be told, which hears nothing once it is not.
@@ -573,6 +581,17 @@ pub struct DirectRetry {
     pub tried: Option<tokio::time::Instant>,
     /// Whether they are being tried just now.
     pub trying: bool,
+}
+
+/// Coalescing state for bounded active direct retries triggered by changed
+/// `PairingUpdate` offers while actively using a Relay.
+#[derive(Default)]
+pub struct ChangedOfferRetry {
+    /// Whether a changed-offer direct retry pass is currently running.
+    pub trying: bool,
+    /// Latest changed direct-way offer queued while a retry pass is already in
+    /// flight, coalescing rapid updates into at most one follow-up pass.
+    pub pending_offer: Option<Vec<Way>>,
 }
 
 impl PairingHttpClient {
@@ -832,6 +851,164 @@ impl PairingHttpClient {
         });
     }
 
+    /// Whether any direct/WSL way in `direct` currently has a live standing
+    /// HTTP/2 connection.
+    pub fn has_standing_direct(&self, direct: &[Way]) -> bool {
+        direct.iter().any(|way| {
+            matches!(way, Way::Direct(_) | Way::Wsl { .. })
+                && self.dialer.dials(way)
+                && self.over(way).standing().is_some()
+        })
+    }
+
+    /// Whether any Relay way in `relayed` currently has a live standing HTTP/2
+    /// connection.
+    pub fn has_standing_relay(&self, relayed: &[Way]) -> bool {
+        relayed
+            .iter()
+            .any(|way| matches!(way, Way::Relay(_)) && self.over(way).standing().is_some())
+    }
+
+    /// Coalesces ONE bounded active direct retry when a `PairingUpdate` changes
+    /// direct ways during active Relay use (Spec #1168, ADR-0119, #507).
+    ///
+    /// Guarantees:
+    /// - Never probes idle remotes: returns `false` unless a Relay connection
+    ///   is currently standing and no direct connection is standing.
+    /// - Coalesces rapid offer updates into at most one in-flight retry task
+    ///   (plus at most one coalesced follow-up if the first attempt fails while
+    ///   a newer offer arrived).
+    /// - Verifies a compatible authenticated `GET /health` on the new direct
+    ///   connection before keeping it standing for subsequent requests; existing
+    ///   in-flight requests and streams on the Relay connection finish
+    ///   undisturbed.
+    /// - Holds only a `Weak` reference to `self`, stopping immediately if
+    ///   interest in the Remote ends.
+    pub fn retry_direct_on_changed_offer(
+        self: &Arc<Self>,
+        direct: &[Way],
+        relayed: &[Way],
+        protocol: PairingProtocol,
+    ) -> bool {
+        let direct: Vec<Way> = direct
+            .iter()
+            .filter(|way| matches!(way, Way::Direct(_) | Way::Wsl { .. }) && self.dialer.dials(way))
+            .cloned()
+            .collect();
+        if direct.is_empty()
+            || self.has_standing_direct(&direct)
+            || !self.has_standing_relay(relayed)
+        {
+            return false;
+        }
+        {
+            let mut retry = self
+                .changed_offer_retry
+                .lock()
+                .expect("changed-offer direct retry lock is not poisoned");
+            if retry.trying {
+                retry.pending_offer = Some(direct);
+                self.direct_retries_coalesced.fetch_add(1, Ordering::AcqRel);
+                return false;
+            }
+            retry.trying = true;
+            retry.pending_offer = None;
+        }
+        self.direct_retries_started.fetch_add(1, Ordering::AcqRel);
+
+        let weak_client = Arc::downgrade(self);
+        let retry_state = Arc::clone(&self.changed_offer_retry);
+        let handshake_timeout = self.dialer.handshake_timeout;
+        let relayed_ways = relayed.to_vec();
+        let mut interest = self.interest.subscribe();
+
+        tokio::spawn(async move {
+            let mut current_direct = direct;
+            loop {
+                let attempt = async {
+                    let Some(client) = weak_client.upgrade() else {
+                        return false;
+                    };
+                    if client.has_standing_direct(&current_direct)
+                        || !client.has_standing_relay(&relayed_ways)
+                    {
+                        return false;
+                    }
+                    let connections: Vec<Arc<SharedConnection>> =
+                        current_direct.iter().map(|way| client.over(way)).collect();
+                    drop(client);
+                    for connection in connections {
+                        let Ok(Ok(carrier)) =
+                            tokio::time::timeout(handshake_timeout, connection.carrier()).await
+                        else {
+                            continue;
+                        };
+                        let mut health_req = Request::get("/health")
+                            .body(RequestBody::default())
+                            .expect("health request is well formed");
+                        health_req.headers_mut().extend(protocol.stated());
+                        let healthy =
+                            match tokio::time::timeout(handshake_timeout, carrier.send(health_req))
+                                .await
+                            {
+                                Ok(Ok(response))
+                                    if response.status().is_success()
+                                        && protocol.speaks_with_stated(response.headers()) =>
+                                {
+                                    small_answer::<PairingHealth>(response).await.is_some_and(
+                                        |health| protocol.speaks_with(health.protocol_version),
+                                    )
+                                }
+                                _ => false,
+                            };
+                        if healthy {
+                            return true;
+                        }
+                        // Unhealthy or incompatible candidate: drop this
+                        // direct connection without revoking the pairing and
+                        // continue to the next candidate.
+                        connection.give_up_standing();
+                    }
+                    false
+                };
+
+                let succeeded = tokio::select! {
+                    biased;
+                    () = async { while interest.changed().await.is_ok() {} } => {
+                        let mut retry = retry_state
+                            .lock()
+                            .expect("changed-offer direct retry lock is not poisoned");
+                        retry.trying = false;
+                        retry.pending_offer = None;
+                        return;
+                    }
+                    ok = attempt => ok,
+                };
+
+                let next = {
+                    let mut retry = retry_state
+                        .lock()
+                        .expect("changed-offer direct retry lock is not poisoned");
+                    if succeeded {
+                        retry.trying = false;
+                        retry.pending_offer = None;
+                        None
+                    } else if let Some(pending) = retry.pending_offer.take() {
+                        Some(pending)
+                    } else {
+                        retry.trying = false;
+                        None
+                    }
+                };
+                match next {
+                    Some(pending) => current_direct = pending,
+                    None => return,
+                }
+            }
+        });
+        true
+    }
+
     /// The connection the Serving Server is asked over by `way`.
     pub fn over(&self, way: &Way) -> Arc<SharedConnection> {
         self.over_ways
@@ -959,10 +1136,12 @@ impl Carrier {
             .path_and_query()
             .cloned()
             .unwrap_or_else(|| PathAndQuery::from_static("/"));
-        // The stream the Relays are told over takes the place kept for it;
-        // anything else waits its turn for one of the rest, and is never
-        // asked once the connection has ended.
-        let place = if path_and_query.path() == OFFERED_RELAYS_PATH {
+        // The stream the Relays / PairingUpdates are told over takes the place
+        // kept for it; anything else waits its turn for one of the rest, and is
+        // never asked once the connection has ended.
+        let place = if path_and_query.path() == OFFERED_RELAYS_PATH
+            || path_and_query.path() == PAIRING_UPDATES_PATH
+        {
             None
         } else {
             let Ok(place) = places.acquire_owned().await else {
@@ -1204,6 +1383,28 @@ impl SharedConnection {
             standing: true,
             ..carrier
         })
+    }
+
+    /// Releases the currently standing connection, if any, without affecting
+    /// other ways on the client.
+    pub fn give_up_standing(&self) {
+        let taken = {
+            let mut current = self
+                .current
+                .lock()
+                .expect("shared connection lock is not poisoned");
+            current.take()
+        };
+        if let Some(made) = taken {
+            if let Some(making) = made.making {
+                making.abort();
+            }
+            if let Some(Ok(carrier)) = made.connection.peek()
+                && let Some(liveness) = &carrier.liveness
+            {
+                liveness.give_up();
+            }
+        }
     }
 
     /// Asks the connection standing, where one does, whether the Serving
@@ -1988,6 +2189,9 @@ impl PairingHttpClient {
             remote_dials_coalesced: AtomicU64::default(),
             interest: watch::Sender::new(()),
             direct_retry: Arc::default(),
+            changed_offer_retry: Arc::default(),
+            direct_retries_started: AtomicU64::default(),
+            direct_retries_coalesced: AtomicU64::default(),
             following: watch::Sender::new(Following::Unfollowed),
             answers: AtomicU64::default(),
             observations: Arc::new(AtomicU64::new(0)),

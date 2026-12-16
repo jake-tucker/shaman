@@ -35,11 +35,13 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::{
-    Behind, BoxError, DirectAddressPolicy, EnrollmentPhase, EnrollmentRequest,
-    FORWARDED_AUTHOR_PROOF_HEADER, FORWARDED_PEER_HEADER, GivenRelays, Identity, IdentityMaterial,
-    Keepalive, OFFERED_RELAYS_PATH, OfferedRelays, PAIRING_ANSWER_BUDGET, PAIRING_WITHDRAWAL_PATH,
-    PEER_API_PREFIX, PairingFailure, PairingHealth, PairingProtocol, ParsedInvite, RelayWays,
-    STREAMS_AT_ONCE, ToldOffer, WslTransport, author_header, canonical_relay,
+    Behind, BoxError, DirectAddressPolicy, DirectEndpointKey, DirectIpOffer, EnrollmentPhase,
+    EnrollmentRequest, FORWARDED_AUTHOR_PROOF_HEADER, FORWARDED_PEER_HEADER, GivenRelays, Identity,
+    IdentityMaterial, IpProvenance, Keepalive, OFFERED_RELAYS_PATH, OfferedRelays,
+    PAIRING_ANSWER_BUDGET, PAIRING_UPDATES_PATH, PAIRING_WITHDRAWAL_PATH, PEER_API_PREFIX,
+    PairingFailure, PairingHealth, PairingProtocol, PairingUpdateStream, PairingUpdateStreamError,
+    ParsedInvite, RelayWays, STREAMS_AT_ONCE, StagedDirectWay, StagedWay, StoredDirectWays,
+    ToldOffer, TransportSupport, WslTransport, author_header, canonical_relay,
     client::{
         Answer, AnswerBody, Answered, AttemptFailures, CheckedConnection, DeliveryDecision,
         DeliveryPolicy, DirectProxies, Following, NoAnswer, PairingHttpClient, PinnedTls,
@@ -54,7 +56,7 @@ use super::{
     internal_pairing_failure, machine_hostname, parse_invite, passed_on, platform_wsl_transport,
     pq::AuthenticatedServerConnection,
     read_records, remove_hop_by_hop_headers, small_answer, stated_version, undelivered_or_lost,
-    validate_remote_name, write_private_json,
+    validate_pairing_update, validate_remote_name, write_private_json,
 };
 use crate::protocol::{
     AUTHOR_HEADER, Author, IdentityAlgorithmTag, IdentityStrategyTag, MAX_TOLD_RELAY_LEN,
@@ -352,6 +354,18 @@ pub struct Redeemer {
     /// its identity key forgets them: a redemption begun before then, under
     /// the key given up, keeps nothing of what it made.
     identity_epoch: Arc<AtomicU64>,
+    /// Moves on with each meaningful network change (interface switch, VPN,
+    /// wake, path transition) so stale callbacks and superseded update streams
+    /// from an earlier network generation are fenced (Spec #1168, #507).
+    network_generation: Arc<AtomicU64>,
+    /// Monotonic per-pairing stream generation for staged `PairingUpdate`
+    /// streams: once a newer stream opens for a pairing, delayed lines from an
+    /// earlier stream cannot overwrite ways, suspension, grant, or discovery.
+    update_stream_generations: Arc<StdMutex<HashMap<PairingKey, u64>>>,
+    /// Latest independent [`TransportSupport`] advertised per pairing over
+    /// authenticated `PairingUpdate` snapshots (memory-only, separate from
+    /// grants, cleared on removal/replacement/identity reset).
+    latest_transport_support: Arc<StdMutex<HashMap<PairingKey, TransportSupport>>>,
     remote_clients: Arc<StdMutex<HashMap<String, Weak<PairingHttpClient>>>>,
     /// The pinned-key TLS each Remote is asked through, by the Remote's
     /// name, kept from one client to the next rather than built for each.
@@ -428,6 +442,9 @@ impl Redeemer {
             listing_changes: Arc::new(watch::channel(0).0),
             pairings_made: Arc::default(),
             identity_epoch: Arc::default(),
+            network_generation: Arc::default(),
+            update_stream_generations: Arc::default(),
+            latest_transport_support: Arc::default(),
             remote_clients: Arc::default(),
             remote_tls: Arc::default(),
             withdrawing: Arc::default(),
@@ -499,6 +516,595 @@ impl Redeemer {
     /// forgotten on identity replacement/reset.
     pub fn identity_epoch(&self) -> u64 {
         self.identity_epoch.load(Ordering::Acquire)
+    }
+
+    /// Current network generation, incremented on meaningful network changes
+    /// so stale callbacks and superseded update streams are fenced.
+    pub fn network_generation(&self) -> u64 {
+        self.network_generation.load(Ordering::Acquire)
+    }
+
+    /// Records a meaningful network change (Wi-Fi/cellular switch, VPN change,
+    /// wake), advancing the network generation fence and returning the new
+    /// generation.
+    pub fn note_network_change(&self) -> u64 {
+        self.network_generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Latest independent [`TransportSupport`] learned for committed Remote
+    /// `remote_name` over authenticated `PairingUpdate` snapshots (default empty
+    /// when unknown; completely separate from grants).
+    pub fn transport_support_for(&self, remote_name: &str) -> TransportSupport {
+        let Some(remote) = self
+            .remotes
+            .read()
+            .expect("Remote record lock is not poisoned")
+            .iter()
+            .find(|stored| !stored.uncommitted && stored.remote.name == remote_name)
+            .cloned()
+        else {
+            return TransportSupport::empty();
+        };
+        self.latest_transport_support
+            .lock()
+            .expect("transport support lock is not poisoned")
+            .get(&PairingKey::of(&remote))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Whether network direct ways (including manual ways) for `remote_name`
+    /// are currently suspended due to an authenticated `Closed` listener
+    /// update. Only a fresh LAN discovery match may trigger a bounded probe
+    /// until an authenticated update confirms reopening (ADR-0119, ADR-0120).
+    pub fn is_direct_suspended(&self, remote_name: &str) -> bool {
+        self.remotes
+            .read()
+            .expect("Remote record lock is not poisoned")
+            .iter()
+            .find(|stored| !stored.uncommitted && stored.remote.name == remote_name)
+            .is_some_and(StoredRemote::direct_ways_suspended)
+    }
+
+    /// Opens or reuses the pinned [`PairingHttpClient`] for `remote`, exposed
+    /// for staged Phase 1 update-stream consumers and integration tests.
+    pub async fn staged_pairing_client(
+        &self,
+        remote: &StoredRemote,
+    ) -> std::result::Result<Arc<PairingHttpClient>, PairingFailure> {
+        self.pairing_client(remote).await
+    }
+
+    /// Allocates a new monotonic stream generation and captures the full
+    /// seven-axis [`PairingUpdateFence`] (client, pin, identity, pairing,
+    /// network, grant, and stream generation) for a staged `PairingUpdate`
+    /// stream on `(remote, client)`.
+    ///
+    /// Returns `None` if `remote` is no longer standing under `client` or is
+    /// currently withdrawing / revoked.
+    pub fn begin_update_stream(
+        &self,
+        remote: &StoredRemote,
+        client: &Arc<PairingHttpClient>,
+    ) -> Option<PairingUpdateFence> {
+        let _changing = self.changing();
+        let identity_epoch = self.identity_epoch.load(Ordering::Acquire);
+        let network_generation = self.network_generation.load(Ordering::Acquire);
+        let key = PairingKey::of(remote);
+        if self
+            .withdrawing
+            .lock()
+            .expect("withdrawing Remote lock is not poisoned")
+            .contains_key(&key)
+        {
+            return None;
+        }
+        let clients = self
+            .remote_clients
+            .lock()
+            .expect("Remote client lock is not poisoned");
+        let remotes = self
+            .remotes
+            .read()
+            .expect("Remote record lock is not poisoned");
+        let weak_client = Arc::downgrade(client);
+        let mut followed = remote.clone();
+        let index = renamed_followed_at(&clients, &remotes, &mut followed, &weak_client)?;
+        let stored = &remotes[index];
+        if stored.uncommitted || stored.remote.status == RemoteStatus::Revoked {
+            return None;
+        }
+        let grant_generation = self
+            .grants_told
+            .lock()
+            .expect("Grant told epoch lock is not poisoned")
+            .get(&key)
+            .copied()
+            .unwrap_or(0);
+        let stream_generation = {
+            let mut gens = self
+                .update_stream_generations
+                .lock()
+                .expect("update stream generation lock is not poisoned");
+            let entry = gens.entry(key).or_default();
+            *entry = entry.wrapping_add(1);
+            if *entry == 0 {
+                *entry = 1;
+            }
+            *entry
+        };
+        Some(PairingUpdateFence {
+            client: weak_client,
+            server_pin: stored.server_pin,
+            identity_epoch,
+            pairing_generation: stored.generation,
+            network_generation,
+            grant_generation,
+            stream_generation,
+        })
+    }
+
+    /// Validates and applies a staged authenticated [`StagedPairingUpdate`] to
+    /// `followed`, fencing every mutation by client, pin, identity, pairing,
+    /// network, grant, and stream generation (Spec #1168, ADR-0119, #507).
+    ///
+    /// Preserves:
+    /// - original automatic vs manual IP and configured vs invite-only hostname
+    ///   provenance (migrating unmarked legacy IPs as automatic until replaced),
+    /// - surviving success order (pruning withdrawn successes, appending new
+    ///   ways deterministically),
+    /// - WSL ways and relay reconciliation (without touching relay logins),
+    /// - suspended manual direct ways when `direct` is `Closed`,
+    /// - trust and pairing intact even when all ways are lost,
+    /// - equal-final grant edit notifications (`grants_said`),
+    /// - independent [`TransportSupport`] (separate from grants),
+    /// - private LAN discovery secret via [`RemoteDiscoveryStore`],
+    /// - one coalesced bounded active direct retry on changed offers during
+    ///   active Relay use (never probing idle remotes).
+    pub fn apply_staged_pairing_update(
+        &self,
+        followed: &mut StoredRemote,
+        fence: &mut PairingUpdateFence,
+        update: &StagedPairingUpdate,
+        spoken: u32,
+    ) -> PairingUpdateApplyOutcome {
+        if validate_pairing_update(update).is_err() {
+            return PairingUpdateApplyOutcome::RejectedInvalidUpdate;
+        }
+
+        let _changing = self.changing();
+        if self.identity_epoch.load(Ordering::Acquire) != fence.identity_epoch {
+            return PairingUpdateApplyOutcome::RejectedStaleIdentity;
+        }
+        if self.network_generation.load(Ordering::Acquire) != fence.network_generation {
+            return PairingUpdateApplyOutcome::RejectedStaleNetwork;
+        }
+        if followed.server_pin != fence.server_pin
+            || followed.generation != fence.pairing_generation
+        {
+            return PairingUpdateApplyOutcome::RejectedStalePairing;
+        }
+
+        let key = PairingKey(fence.server_pin, fence.pairing_generation);
+        if self
+            .withdrawing
+            .lock()
+            .expect("withdrawing Remote lock is not poisoned")
+            .contains_key(&key)
+        {
+            return PairingUpdateApplyOutcome::RejectedWithdrawing;
+        }
+
+        let clients = self
+            .remote_clients
+            .lock()
+            .expect("Remote client lock is not poisoned");
+        let mut remotes = self
+            .remotes
+            .write()
+            .expect("Remote record lock is not poisoned");
+
+        // Locate by (server_pin, pairing_generation) so a rename keeps the
+        // pairing live under its new name without resurrecting the old name.
+        let Some(index) = remotes.iter().position(|stored| {
+            !stored.uncommitted
+                && stored.server_pin == fence.server_pin
+                && stored.generation == fence.pairing_generation
+        }) else {
+            return PairingUpdateApplyOutcome::RejectedStalePairing;
+        };
+        remotes[index]
+            .remote
+            .name
+            .clone_into(&mut followed.remote.name);
+
+        // Verify the client fence against the current (possibly renamed) name.
+        let client_valid = clients.get(&followed.remote.name).is_some_and(|current| {
+            Weak::ptr_eq(current, &fence.client)
+                && current
+                    .upgrade()
+                    .is_some_and(|strong| strong.pins(fence.server_pin, fence.pairing_generation))
+        });
+        if !client_valid {
+            return PairingUpdateApplyOutcome::RejectedStaleClient;
+        }
+
+        if remotes[index].remote.status == RemoteStatus::Revoked {
+            return PairingUpdateApplyOutcome::RejectedRevoked;
+        }
+
+        // Verify stream generation fence: a newer stream supersedes older ones.
+        let latest_stream = self
+            .update_stream_generations
+            .lock()
+            .expect("update stream generation lock is not poisoned")
+            .get(&key)
+            .copied()
+            .unwrap_or(0);
+        if fence.stream_generation == 0 || fence.stream_generation < latest_stream {
+            return PairingUpdateApplyOutcome::RejectedStaleStream;
+        }
+
+        // Verify grant generation fence: an older update cannot clobber a newer
+        // grant epoch already recorded for this pairing.
+        let current_grant_epoch = self
+            .grants_told
+            .lock()
+            .expect("Grant told epoch lock is not poisoned")
+            .get(&key)
+            .copied()
+            .unwrap_or(0);
+        if fence.grant_generation < current_grant_epoch {
+            return PairingUpdateApplyOutcome::RejectedStaleGrant;
+        }
+
+        let policy = self.timings.direct_address_policy;
+        let stored = &mut remotes[index];
+        let before_remote = stored.remote.clone();
+        let before_direct = stored.direct_ways.clone();
+        let before_answered = stored.answered.clone();
+        let before_direct_candidates: HashSet<DirectEndpointKey> = stored
+            .staged_dialling_order(policy)
+            .into_iter()
+            .filter_map(|way| match way {
+                StagedWay::Direct(direct) => Some(direct.key()),
+                StagedWay::Wsl { .. } | StagedWay::Relay(_) => None,
+            })
+            .collect();
+
+        stored.direct_ways.apply_offer(
+            &update.direct,
+            &before_remote.ways,
+            &before_answered,
+            policy,
+        );
+
+        // Reconcile projected floor-147 `remote.ways`: active (non-suspended)
+        // direct IPs + preserved WSL ways + reconciled Relay ways.
+        let active_direct_ips: Vec<Way> = stored
+            .direct_ways
+            .active_direct_socket_addrs(&before_remote.ways, policy)
+            .into_iter()
+            .map(Way::Direct)
+            .collect();
+        let wsl_ways: Vec<Way> = before_remote
+            .ways
+            .iter()
+            .filter(|way| matches!(way, Way::Wsl { .. }))
+            .cloned()
+            .collect();
+        let told_relays: Vec<Way> = update.relays.iter().cloned().map(Way::Relay).collect();
+        let mut reconciled_relays: Vec<Way> = before_remote
+            .ways
+            .iter()
+            .filter(|way| matches!(way, Way::Relay(_)) && told_relays.contains(way))
+            .cloned()
+            .collect();
+        for relay in told_relays {
+            if !reconciled_relays.contains(&relay) {
+                reconciled_relays.push(relay);
+            }
+        }
+
+        let mut new_ways =
+            Vec::with_capacity(active_direct_ips.len() + wsl_ways.len() + reconciled_relays.len());
+        new_ways.extend(active_direct_ips);
+        new_ways.extend(wsl_ways);
+        new_ways.extend(reconciled_relays);
+        stored.remote.ways = new_ways;
+
+        // Prune withdrawn ways from `answered` while restoring surviving direct
+        // IP success order from `direct_ways.answered_direct` (for example when
+        // manual ways unsuspend after listener Close -> Open).
+        let mut new_answered = Vec::new();
+        for way in &stored.answered {
+            if stored.remote.ways.contains(way) && !new_answered.contains(way) {
+                new_answered.push(way.clone());
+            }
+        }
+        if !stored.direct_ways.is_suspended() {
+            for direct_key in &stored.direct_ways.answered_direct {
+                if let DirectEndpointKey::Ip(ip_key) = direct_key {
+                    let way = Way::Direct(match ip_key.ip.to_canonical() {
+                        std::net::IpAddr::V4(v4) => std::net::SocketAddr::V4(
+                            std::net::SocketAddrV4::new(v4, ip_key.ports.tcp.get()),
+                        ),
+                        std::net::IpAddr::V6(v6) => std::net::SocketAddr::V6(
+                            std::net::SocketAddrV6::new(v6, ip_key.ports.tcp.get(), 0, 0),
+                        ),
+                    });
+                    if stored.remote.ways.contains(&way) && !new_answered.contains(&way) {
+                        new_answered.push(way);
+                    }
+                }
+            }
+        }
+        stored.answered = new_answered;
+
+        stored
+            .remote
+            .hear_grant(update.grant.grant_spoken_at(spoken));
+
+        let direct_changed = stored.direct_ways != before_direct
+            || direct_ways_of(&stored.remote.ways) != direct_ways_of(&before_remote.ways);
+        let relays_changed =
+            relay_ways_of(&stored.remote.ways) != relay_ways_of(&before_remote.ways);
+        let ways_changed = stored.remote.ways != before_remote.ways
+            || stored.direct_ways != before_direct
+            || stored.answered != before_answered;
+        let grant_changed = stored.remote.capabilities != before_remote.capabilities
+            || stored.remote.posture_ceiling != before_remote.posture_ceiling;
+
+        let current_name = stored.remote.name.clone();
+        let dialling_ways = stored.dialling_order(policy);
+        let after_direct_candidates: HashSet<DirectEndpointKey> = stored
+            .staged_dialling_order(policy)
+            .into_iter()
+            .filter_map(|way| match way {
+                StagedWay::Direct(direct) => Some(direct.key()),
+                StagedWay::Wsl { .. } | StagedWay::Relay(_) => None,
+            })
+            .collect();
+        let direct_candidates_changed = after_direct_candidates != before_direct_candidates;
+        let direct_suspended = stored.direct_ways.is_suspended();
+        *followed = stored.clone();
+
+        drop((remotes, clients));
+
+        self.latest_transport_support
+            .lock()
+            .expect("transport support lock is not poisoned")
+            .insert(key, update.transport_support.clone());
+
+        let new_grant_epoch = current_grant_epoch.wrapping_add(1);
+        {
+            let mut told = self
+                .grants_told
+                .lock()
+                .expect("Grant told epoch lock is not poisoned");
+            told.insert(key, new_grant_epoch);
+        }
+        fence.grant_generation = new_grant_epoch;
+
+        let local_identity_pin = self
+            .identity
+            .fingerprint()
+            .ok()
+            .flatten()
+            .and_then(|hex| Fingerprint::from_hex(&hex).ok());
+        let discovery_seq = self.next_discovery_update_seq();
+        let discovery_outcome = self
+            .discovery
+            .lock()
+            .expect("Remote discovery store lock is not poisoned")
+            .apply(
+                &current_name,
+                key,
+                local_identity_pin,
+                discovery_seq,
+                update.discovery_secret.as_ref(),
+            );
+
+        drop(_changing);
+
+        // Always tick `grants_said` so equal-final grant edits wake
+        // `allowed_again()` waiters.
+        self.note_grant_said();
+        if ways_changed || grant_changed {
+            self.told_changes
+                .send_modify(|changes| *changes = changes.wrapping_add(1));
+            self.note_listing_change();
+            self.store_told_soon();
+        }
+
+        // Coalesce one bounded active direct retry when the active direct dial
+        // candidates actually changed (or unsuspended) during active Relay use.
+        // Never probe idle remotes, suspended direct ways, or unchanged offers.
+        let direct_retry_triggered = if direct_candidates_changed && !direct_suspended {
+            if let Some(strong_client) = fence.client.upgrade() {
+                let active_direct: Vec<Way> = dialling_ways
+                    .iter()
+                    .filter(|way| matches!(way, Way::Direct(_) | Way::Wsl { .. }))
+                    .cloned()
+                    .collect();
+                let active_relays: Vec<Way> = dialling_ways
+                    .iter()
+                    .filter(|way| matches!(way, Way::Relay(_)))
+                    .cloned()
+                    .collect();
+                strong_client.retry_direct_on_changed_offer(
+                    &active_direct,
+                    &active_relays,
+                    self.protocol,
+                )
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        PairingUpdateApplyOutcome::Applied {
+            ways_changed,
+            direct_changed,
+            relays_changed,
+            grant_changed,
+            discovery: discovery_outcome,
+            direct_retry_triggered,
+        }
+    }
+
+    /// Records a recent direct-endpoint success (IP or hostname) on `remote`
+    /// and schedules persistence in `remotes.json`.
+    pub fn note_direct_endpoint_success(
+        &self,
+        remote: &StoredRemote,
+        key: DirectEndpointKey,
+    ) -> bool {
+        let _changing = self.changing();
+        if self.is_withdrawing(remote) {
+            return false;
+        }
+        let mut remotes = self
+            .remotes
+            .write()
+            .expect("Remote record lock is not poisoned");
+        let Some(stored) = remotes
+            .iter_mut()
+            .find(|stored| !stored.uncommitted && same_pairing(stored, remote))
+        else {
+            return false;
+        };
+        let before = stored.direct_ways.clone();
+        stored.direct_ways.note_direct_success(key);
+        let changed = stored.direct_ways != before;
+        drop(remotes);
+        drop(_changing);
+        if changed {
+            self.store_told_soon();
+        }
+        changed
+    }
+
+    /// Consumes the staged authenticated NDJSON `GET /v1/pairing/updates`
+    /// stream over `client`, validating every snapshot within the 64 KiB line
+    /// bound, enforcing all seven fence axes, reconciling direct/relay/grant/
+    /// discovery/transport state, notifying pair-back hooks, and coalescing
+    /// active direct retries on changed offers.
+    ///
+    /// Staged internally until cutover (#1177); the live floor-147 `follow_told`
+    /// path stays on `GET /v1/pairing/offered-relays`.
+    pub async fn follow_staged_pairing_updates(
+        &self,
+        remote: &mut StoredRemote,
+        client: Arc<PairingHttpClient>,
+    ) -> Followed {
+        self.follow_staged_pairing_updates_at(remote, client, PAIRING_UPDATES_PATH)
+            .await
+    }
+
+    /// Like [`Self::follow_staged_pairing_updates`], targeting `path` (useful
+    /// when a test harness mounts the staged handler on a custom route).
+    pub async fn follow_staged_pairing_updates_at(
+        &self,
+        remote: &mut StoredRemote,
+        client: Arc<PairingHttpClient>,
+        path: &str,
+    ) -> Followed {
+        let protocol = self.protocol;
+        let held = Arc::downgrade(&client);
+        let mut interest = client.interest.subscribe();
+        let Some(mut fence) = self.begin_update_stream(remote, &client) else {
+            return Followed::LetGo;
+        };
+
+        let first = tokio::time::timeout(self.timings.handshake_timeout, async {
+            let asking = || {
+                let mut request = Request::get(path)
+                    .body(RequestBody::default())
+                    .expect("asking for pairing updates is well formed");
+                request.headers_mut().extend(protocol.stated());
+                request
+            };
+            let answer = first_remote_answer(&*remote, &client, asking, |answer| async move {
+                match answer {
+                    Ok(response) => WayAttempt::Answered(response),
+                    Err(_) => WayAttempt::TryNext,
+                }
+            })
+            .await;
+            let Ok(answered) = answer else {
+                return Err(Followed::Lost);
+            };
+            let response = answered.value;
+            if response.status() == StatusCode::UNAUTHORIZED
+                && self.record_authenticated_revocation(
+                    remote,
+                    &answered.server,
+                    Some(answered.way),
+                    answered.observation,
+                )
+            {
+                self.refused_by(remote);
+            }
+            if !response.status().is_success() || !protocol.speaks_with_stated(response.headers()) {
+                return Err(Followed::Refused);
+            }
+            let spoken =
+                crate::speaking::stated_version(response.headers()).unwrap_or(protocol.version);
+            let mut updates = PairingUpdateStream::new(response.into_body());
+            let first_update = updates.next().await.map_err(|err| match err {
+                PairingUpdateStreamError::Lost => Followed::Lost,
+                PairingUpdateStreamError::Invalid(_) => Followed::Refused,
+            })?;
+            Ok((updates, first_update, spoken))
+        })
+        .await;
+
+        let (mut updates, initial, spoken) = match first {
+            Ok(Ok(first)) => first,
+            Ok(Err(followed)) => return followed,
+            Err(_) => return Followed::Lost,
+        };
+
+        match self.apply_staged_pairing_update(remote, &mut fence, &initial, spoken) {
+            PairingUpdateApplyOutcome::Applied { .. } => {
+                self.hooked(|hooks| hooks.told(self, &*remote, &client, initial.offer));
+            }
+            PairingUpdateApplyOutcome::RejectedInvalidUpdate => return Followed::Refused,
+            _ => return Followed::LetGo,
+        }
+
+        drop(client);
+        let mut pairings = self.pairing_changes();
+        loop {
+            tokio::select! {
+                biased;
+                () = async { while interest.changed().await.is_ok() {} } => return Followed::LetGo,
+                changed = pairings.changed() => {
+                    if changed.is_err() || !self.still_followed(remote, &held) {
+                        return Followed::LetGo;
+                    }
+                }
+                next = updates.next() => match next {
+                    Ok(update) => {
+                        match self.apply_staged_pairing_update(remote, &mut fence, &update, spoken) {
+                            PairingUpdateApplyOutcome::Applied { .. } => {
+                                if let Some(client) = held.upgrade() {
+                                    self.hooked(|hooks| hooks.told(self, &*remote, &client, update.offer));
+                                }
+                            }
+                            PairingUpdateApplyOutcome::RejectedInvalidUpdate => {
+                                return Followed::Refused;
+                            }
+                            _ => return Followed::LetGo,
+                        }
+                    }
+                    Err(PairingUpdateStreamError::Lost) => return Followed::Lost,
+                    Err(PairingUpdateStreamError::Invalid(_)) => return Followed::Refused,
+                },
+            }
+        }
     }
 
     /// Allocates the next monotonic sequence number for fencing staged
@@ -705,10 +1311,37 @@ impl Redeemer {
         }
     }
 
-    /// Stores what Remotes told that has yet to be stored, and nothing after.
+    /// Stores what Remotes told that has yet to be stored, waiting for any
+    /// in-flight background write to finish, and stops future scheduled writes.
     pub async fn shutdown(&self) {
         self.told.stopped.store(true, Ordering::SeqCst);
-        self.store_told().await;
+        let controller = self.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            controller.flush_pending_writes_sync();
+        })
+        .await;
+    }
+
+    /// Synchronously flushes any pending `remotes.json` update writes (and
+    /// waits for any in-flight write holding `self.changing`) without stopping
+    /// future updates — used when an iPhone app leaves the foreground.
+    pub fn flush_pending_writes_sync(&self) {
+        let _changing = self.changing();
+        if !self.told.unstored.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        if let Err(error) = write_private_json(&self.data_dir.join(REMOTES_FILE), &self.records()) {
+            self.told.unstored.store(true, Ordering::SeqCst);
+            tracing::warn!("could not flush pending Remote records to disk: {error:#}");
+        }
+    }
+
+    /// Synchronously stops future scheduled writes and flushes any pending
+    /// `remotes.json` updates — used on orderly synchronous shutdown (such as
+    /// `ThinClient::drop`).
+    pub fn shutdown_sync(&self) {
+        self.told.stopped.store(true, Ordering::SeqCst);
+        self.flush_pending_writes_sync();
     }
 
     /// The Remote `remote` refused this Server's key, proving its own.
@@ -1453,6 +2086,14 @@ impl Redeemer {
         self.status_seq
             .lock()
             .expect("Remote status sequence lock is not poisoned")
+            .remove(&key);
+        self.update_stream_generations
+            .lock()
+            .expect("update stream generation lock is not poisoned")
+            .remove(&key);
+        self.latest_transport_support
+            .lock()
+            .expect("transport support lock is not poisoned")
             .remove(&key);
         self.discovery
             .lock()
@@ -2261,7 +2902,14 @@ impl Redeemer {
             // remembered as answering no longer.
             if let Some(way) = answered.filter(|way| stored.remote.ways.contains(way)) {
                 stored.answered.retain(|known| *known != way);
-                stored.answered.insert(0, way);
+                stored.answered.insert(0, way.clone());
+                if let Way::Direct(addr) = way
+                    && stored.direct_ways.tracked
+                    && let Ok(offer) =
+                        DirectIpOffer::from_socket_addr(addr, self.timings.direct_address_policy)
+                {
+                    stored.direct_ways.note_direct_success(offer.direct_key());
+                }
             }
             applied = true;
             Ok(())
@@ -2645,6 +3293,7 @@ impl Redeemer {
                 generation,
                 offer,
                 uncommitted: true,
+                direct_ways: StoredDirectWays::default(),
             });
             Ok(generation)
         })?;
@@ -2912,14 +3561,31 @@ pub struct StoredRemote {
     /// a Remote the Serving Server may never have made.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub uncommitted: bool,
+    /// Persistent direct-way provenance, configured/manual hostnames and IPs,
+    /// listener suspension state, and surviving direct success order
+    /// (ADR-0119, #507). Omitted on legacy unmarked records until tracked.
+    #[serde(default, skip_serializing_if = "StoredDirectWays::is_legacy_unmarked")]
+    pub direct_ways: StoredDirectWays,
 }
 
 impl StoredRemote {
+    /// Whether network direct ways (including manual ways) are currently
+    /// suspended due to an authenticated `Closed` listener update.
+    pub const fn direct_ways_suspended(&self) -> bool {
+        self.direct_ways.is_suspended()
+    }
+
     /// Normalizes mapped IPv4 and drops ineligible direct entries from stored
     /// ways and recent-success history under `policy` without discarding other
     /// ways or existing trust.
     fn sanitize_ways(&mut self, policy: DirectAddressPolicy) {
+        self.direct_ways.sanitize(policy);
         self.remote.ways = policy.sanitize_ways(&self.remote.ways);
+        if self.direct_ways.is_suspended() {
+            self.remote
+                .ways
+                .retain(|way| !matches!(way, Way::Direct(_)));
+        }
         self.answered = policy
             .sanitize_ways(&self.answered)
             .into_iter()
@@ -2930,21 +3596,134 @@ impl StoredRemote {
     /// The Remote's ways in the order each kind of way is dialled in: those
     /// that have answered, the latest first, and then the rest as the
     /// Invite's redeemer ordered them, filtered and normalized under `policy`.
-    /// However recently either kind answered, a new dial tries the direct ways
-    /// first.
-    fn dialling_order(&self, policy: DirectAddressPolicy) -> Vec<Way> {
-        let ways = policy.sanitize_ways(&self.remote.ways);
-        let answered = policy
+    /// When the Serving listener is known `Closed`, all network direct ways
+    /// (including manual ways) are suspended while WSL and Relays remain active.
+    pub fn dialling_order(&self, policy: DirectAddressPolicy) -> Vec<Way> {
+        let mut ways = policy.sanitize_ways(&self.remote.ways);
+        if self.direct_ways.is_suspended() {
+            ways.retain(|way| !matches!(way, Way::Direct(_)));
+        }
+        let mut answered = policy
             .sanitize_ways(&self.answered)
             .into_iter()
             .filter(|way| ways.contains(way))
             .collect::<Vec<_>>();
+        if self.direct_ways.tracked && !self.direct_ways.is_suspended() {
+            for key in &self.direct_ways.answered_direct {
+                if let DirectEndpointKey::Ip(ip_key) = key {
+                    let way = Way::Direct(match ip_key.ip.to_canonical() {
+                        std::net::IpAddr::V4(v4) => std::net::SocketAddr::V4(
+                            std::net::SocketAddrV4::new(v4, ip_key.ports.tcp.get()),
+                        ),
+                        std::net::IpAddr::V6(v6) => std::net::SocketAddr::V6(
+                            std::net::SocketAddrV6::new(v6, ip_key.ports.tcp.get(), 0, 0),
+                        ),
+                    });
+                    if ways.contains(&way) && !answered.contains(&way) {
+                        answered.push(way);
+                    }
+                }
+            }
+        }
         answered
             .iter()
             .chain(ways.iter().filter(|way| !answered.contains(way)))
             .cloned()
             .collect()
     }
+
+    /// Full staged Phase 1 dial plan including direct IPs, configured and
+    /// invite-only hostnames (deduplicated by canonical key with surviving
+    /// recent successes first, and completely suspended when `Closed`), plus
+    /// preserved WSL and Relay ways.
+    pub fn staged_dialling_order(&self, policy: DirectAddressPolicy) -> Vec<StagedWay> {
+        let mut out = Vec::new();
+        if self.direct_ways.tracked {
+            for direct in self.direct_ways.active_staged_direct_ways(policy) {
+                out.push(StagedWay::Direct(direct));
+            }
+        } else if !self.direct_ways.is_suspended() {
+            for way in self.dialling_order(policy) {
+                if let Way::Direct(addr) = way
+                    && let Ok(offer) = DirectIpOffer::from_socket_addr(addr, policy)
+                {
+                    out.push(StagedWay::Direct(StagedDirectWay::Ip(
+                        offer.into_endpoint(IpProvenance::Automatic),
+                    )));
+                }
+            }
+        }
+        for way in self.dialling_order(policy) {
+            match way {
+                Way::Wsl { port } => out.push(StagedWay::Wsl { port }),
+                Way::Relay(relay) => out.push(StagedWay::Relay(relay)),
+                Way::Direct(_) | Way::Unknown => {}
+            }
+        }
+        out
+    }
+}
+
+/// Seven-axis fencing token binding a staged `PairingUpdate` stream or
+/// snapshot to one exact client, serving pin, local identity epoch, pairing
+/// generation, network generation, grant generation, and stream generation
+/// (Spec #1168, #507).
+#[derive(Clone)]
+pub struct PairingUpdateFence {
+    pub client: Weak<PairingHttpClient>,
+    pub server_pin: Fingerprint,
+    pub identity_epoch: u64,
+    pub pairing_generation: u64,
+    pub network_generation: u64,
+    pub grant_generation: u64,
+    pub stream_generation: u64,
+}
+
+/// Outcome of validating and applying a staged [`StagedPairingUpdate`] to a
+/// [`Redeemer`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PairingUpdateApplyOutcome {
+    /// Update validated and passed every fence check; applied to the pairing.
+    Applied {
+        ways_changed: bool,
+        direct_changed: bool,
+        relays_changed: bool,
+        grant_changed: bool,
+        discovery: DiscoveryApplyOutcome,
+        direct_retry_triggered: bool,
+    },
+    /// Rejected during pre-application validation (malformed/oversized/duplicate).
+    RejectedInvalidUpdate,
+    /// Rejected because local identity epoch changed (identity replaced/reset).
+    RejectedStaleIdentity,
+    /// Rejected because network generation advanced since the stream began.
+    RejectedStaleNetwork,
+    /// Rejected because the client no longer stands for this pairing.
+    RejectedStaleClient,
+    /// Rejected because the `(server_pin, pairing_generation)` pairing ended.
+    RejectedStalePairing,
+    /// Rejected because the pairing is currently withdrawing.
+    RejectedWithdrawing,
+    /// Rejected because a newer update stream superseded this stream.
+    RejectedStaleStream,
+    /// Rejected because a newer grant epoch already landed for this pairing.
+    RejectedStaleGrant,
+    /// Rejected because the pairing was revoked by the pinned Serving Server.
+    RejectedRevoked,
+}
+
+fn direct_ways_of(ways: &[Way]) -> Vec<Way> {
+    ways.iter()
+        .filter(|way| matches!(way, Way::Direct(_)))
+        .cloned()
+        .collect()
+}
+
+fn relay_ways_of(ways: &[Way]) -> Vec<Way> {
+    ways.iter()
+        .filter(|way| matches!(way, Way::Relay(_)))
+        .cloned()
+        .collect()
 }
 
 /// The room there is among what awaits one Remote's answer: for the requests
@@ -3580,6 +4359,7 @@ mod tests {
             generation: 0,
             offer: None,
             uncommitted: false,
+            direct_ways: StoredDirectWays::default(),
         }
     }
 
@@ -3872,6 +4652,7 @@ mod tests {
             generation: 0,
             offer: None,
             uncommitted: false,
+            direct_ways: StoredDirectWays::default(),
         };
         let records = ["protocol_mismatch", "a_status_added_since_this_build"].map(|status| {
             let mut record = serde_json::to_value(stored(status)).expect("encode a record");
@@ -4157,6 +4938,7 @@ mod tests {
             generation: 0,
             offer: None,
             uncommitted: false,
+            direct_ways: StoredDirectWays::default(),
         };
         let server_auth =
             AuthenticatedServerConnection::for_test(serving_identity.identity().clone());
@@ -4379,6 +5161,7 @@ mod tests {
                     generation: 0,
                     offer: None,
                     uncommitted: false,
+                    direct_ways: StoredDirectWays::default(),
                 });
                 Ok(())
             })
@@ -4847,6 +5630,7 @@ mod tests {
                     generation: 0,
                     offer: None,
                     uncommitted: false,
+                    direct_ways: StoredDirectWays::default(),
                 });
                 Ok(())
             })
@@ -5040,6 +5824,7 @@ mod tests {
                     generation: 1,
                     offer: None,
                     uncommitted: false,
+                    direct_ways: StoredDirectWays::default(),
                 });
                 Ok(())
             })
@@ -6715,6 +7500,7 @@ mod tests {
                 generation: 1,
                 offer: None,
                 uncommitted: false,
+                direct_ways: StoredDirectWays::default(),
             },
             StoredRemote {
                 remote: Remote {
@@ -6735,6 +7521,7 @@ mod tests {
                 generation: 2,
                 offer: None,
                 uncommitted: false,
+                direct_ways: StoredDirectWays::default(),
             },
         ];
         write_private_json(&data.path().join(REMOTES_FILE), &stored).unwrap();
@@ -6926,10 +7713,12 @@ mod tests {
         let beacon_s2 = DiscoveryInstance::for_announcement(&s2, &server_pin, nonce).encode();
 
         let upd = |secret| StagedPairingUpdate {
+            direct: crate::DirectListenerOffer::Closed,
             relays: vec![],
             offer: None,
             grant: PeerGrant::new(Vec::<PeerCapability>::new(), PostureCeiling::Ask).into(),
             discovery_secret: secret,
+            transport_support: crate::TransportSupport::empty(),
         };
 
         let seq1 = redeemer.next_discovery_update_seq();

@@ -399,6 +399,7 @@ impl ThinClient {
     /// however iOS ends the app.
     pub fn left_front(&self) {
         self.inner.drafts.write_now();
+        self.inner.redeemer.flush_pending_writes_sync();
         self.inner.relays.leave();
     }
 
@@ -918,6 +919,7 @@ async fn telling<T: Clone>(mut model: watch::Receiver<T>, tell: impl Fn(T)) {
 impl Drop for ThinClient {
     fn drop(&mut self) {
         self.inner.relays.shutdown();
+        self.inner.redeemer.shutdown_sync();
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_background();
         }
@@ -2084,6 +2086,7 @@ mod tests {
                 generation: 1,
                 offer: None,
                 uncommitted: false,
+                direct_ways: Default::default(),
             })
             .collect::<Vec<_>>();
         let kept = core.inner.redeemer.change_remotes(|remotes| {
@@ -2242,5 +2245,173 @@ mod tests {
             "{message}"
         );
         assert_eq!(std::fs::read(&path).unwrap(), b"{ not json");
+    }
+
+    #[test]
+    fn thin_client_flushes_pending_pairing_updates_on_left_front_and_orderly_shutdown_across_restart()
+     {
+        use shaman_pairing::{
+            DirectAddressPolicy, DirectHostname, DirectHostnameOffer, DirectIpEndpoint,
+            DirectIpOffer, DirectListenerOffer, DirectPorts, IpProvenance, PairingProtocol,
+            StagedDirectWay, StagedPairingUpdate, StagedWay, StoredDirectWays, StoredListenerState,
+            TransportSupport,
+        };
+        use shaman_protocol::{PeerCapability, PeerGrant, PostureCeiling, Way};
+
+        let directory = tempfile::tempdir().unwrap();
+        let hw = TestPhoneHardware::new();
+        let policy = DirectAddressPolicy::STANDARD;
+        let server_pin = Fingerprint::from_bytes([0x77; 32]);
+        let manual_ip: std::net::SocketAddr = "203.0.113.42:8443".parse().unwrap();
+        let auto_ip: std::net::SocketAddr = "198.51.100.15:7443".parse().unwrap();
+        let cfg_host = DirectHostnameOffer::new(
+            DirectHostname::parse_exact("PhonePeer.Example").unwrap(),
+            DirectPorts::from_tcp(7443).unwrap(),
+        );
+
+        // Configure a very long store_interval (60 s) so persistence relies
+        // strictly on explicit `left_front` and orderly `Drop` flushing.
+        let mut timings = CoreTimings::default();
+        timings.redeemer.told_relays_store_interval = std::time::Duration::from_secs(60);
+
+        let core = ThinClient::open_with(
+            directory.path().to_string_lossy().into_owned(),
+            hw.enclave.clone(),
+            hw.store.clone(),
+            None,
+            timings,
+        )
+        .unwrap();
+        let _ = core.identity().unwrap();
+
+        let direct_ways = StoredDirectWays::from_staged_ways(
+            &[StagedWay::Direct(StagedDirectWay::Ip(DirectIpEndpoint {
+                ip: manual_ip.ip(),
+                ports: DirectPorts::from_tcp(8443).unwrap(),
+                provenance: IpProvenance::Manual,
+            }))],
+            policy,
+        );
+        let mut stored = shaman_pairing::StoredRemote {
+            remote: shaman_protocol::Remote {
+                name: "workstation".to_owned(),
+                fingerprint: server_pin.to_hex(),
+                ways: vec![
+                    Way::Direct(manual_ip),
+                    Way::Relay("https://relay.example.com".to_owned()),
+                ],
+                status: shaman_protocol::RemoteStatus::Available,
+                icon: None,
+                capabilities: None,
+                posture_ceiling: None,
+                identity: None,
+            },
+            server_pin,
+            answered: vec![Way::Direct(manual_ip)],
+            generation: 1,
+            offer: None,
+            uncommitted: false,
+            direct_ways,
+        };
+        core.inner
+            .redeemer
+            .change_remotes(|remotes| {
+                remotes.push(stored.clone());
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("{}", e.message));
+
+        // Apply update #1 (Open with automatic IP + configured hostname) and
+        // flush via `left_front` (iOS backgrounding).
+        let client = core
+            .runtime()
+            .block_on(core.inner.redeemer.staged_pairing_client(&stored))
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        let mut fence = core
+            .inner
+            .redeemer
+            .begin_update_stream(&stored, &client)
+            .unwrap();
+        let upd_open = StagedPairingUpdate {
+            direct: DirectListenerOffer::Open {
+                addresses: vec![DirectIpOffer::from_socket_addr(auto_ip, policy).unwrap()],
+                hostnames: vec![cfg_host.clone()],
+            },
+            relays: vec!["https://relay.example.com".to_owned()],
+            offer: None,
+            grant: PeerGrant::new([PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
+            discovery_secret: None,
+            transport_support: TransportSupport::empty(),
+        };
+        core.runtime().block_on(async {
+            core.inner.redeemer.apply_staged_pairing_update(
+                &mut stored,
+                &mut fence,
+                &upd_open,
+                PairingProtocol::CURRENT.version,
+            );
+        });
+        core.left_front();
+
+        let after_left_front: Vec<shaman_pairing::StoredRemote> =
+            shaman_pairing::read_records(&directory.path().join(shaman_pairing::REMOTES_FILE))
+                .unwrap();
+        assert_eq!(after_left_front.len(), 1);
+        assert_eq!(
+            after_left_front[0].direct_ways.configured_hostnames,
+            vec![cfg_host]
+        );
+        assert_eq!(after_left_front[0].direct_ways.manual_ips.len(), 1);
+        assert_eq!(after_left_front[0].direct_ways.automatic_ips.len(), 1);
+
+        // Apply update #2 (Closed -> suspends even manual direct ways) and rely
+        // strictly on orderly `Drop for ThinClient` to flush before restart!
+        let upd_closed = StagedPairingUpdate {
+            direct: DirectListenerOffer::Closed,
+            relays: vec!["https://relay.example.com".to_owned()],
+            offer: None,
+            grant: PeerGrant::new([PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
+            discovery_secret: None,
+            transport_support: TransportSupport::empty(),
+        };
+        core.runtime().block_on(async {
+            core.inner.redeemer.apply_staged_pairing_update(
+                &mut stored,
+                &mut fence,
+                &upd_closed,
+                PairingProtocol::CURRENT.version,
+            );
+        });
+        drop(client);
+        drop(core);
+
+        // Cold restart of ThinClient loads the flushed Closed suspension and
+        // preserved manual direct way from `remotes.json`!
+        let reopened = ThinClient::open_with(
+            directory.path().to_string_lossy().into_owned(),
+            hw.enclave.clone(),
+            hw.store.clone(),
+            None,
+            timings,
+        )
+        .unwrap();
+        let reloaded = reopened
+            .inner
+            .redeemer
+            .stored_remote("workstation")
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        assert_eq!(
+            reloaded.direct_ways.listener_state,
+            StoredListenerState::Closed
+        );
+        assert!(reloaded.direct_ways_suspended());
+        assert_eq!(reloaded.direct_ways.manual_ips.len(), 1);
+        assert!(reloaded.direct_ways.automatic_ips.is_empty());
+        assert!(
+            reloaded
+                .dialling_order(policy)
+                .iter()
+                .all(|w| !matches!(w, Way::Direct(_)))
+        );
     }
 }
