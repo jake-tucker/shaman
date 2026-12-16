@@ -254,7 +254,6 @@ pub(crate) fn framed_images(
 fn build_agent_markdown_chunk(
     chunk_markdown: &str,
     row_key: &str,
-    mermaid_key_prefix: &str,
     element_key: String,
     message: &Message,
     session: &SessionReference,
@@ -265,6 +264,7 @@ fn build_agent_markdown_chunk(
     kit: &Kit,
     window: &Window,
     picture_occurrence_offset: usize,
+    mermaid_index_offset: usize,
 ) -> El {
     let streaming = message.status == shaman_protocol::MessageStatus::Streaming;
     let rewritten = rewrite_unmatched_images(chunk_markdown, &message.pictures);
@@ -284,8 +284,9 @@ fn build_agent_markdown_chunk(
         md,
         rewritten.as_ref(),
         crate::mermaid::MermaidContext {
-            scope: crate::mermaid::transcript_scope(session, mermaid_key_prefix),
-            key_prefix: mermaid_key_prefix,
+            scope: crate::mermaid::transcript_scope(session, row_key),
+            key_prefix: row_key,
+            index_offset: mermaid_index_offset,
             streaming,
             transcript_focus: Some(crate::mermaid::TranscriptFocusContext { session, selected }),
             markdown_style,
@@ -443,8 +444,9 @@ pub(crate) fn agent_message_view(
             let mut visual_index = 0usize;
             let mut unresolved_index = 0usize;
             let mut picture_offset = 0usize;
+            let mut mermaid_offset = 0usize;
             for (seg_idx, segment) in segments.into_iter().enumerate() {
-                let seg_key = format!("{row_key}-s{seg_idx}");
+                let seg_key = crate::visuals::segment_key(row_key, seg_idx);
                 match segment.kind {
                     MessageVisualSegmentKind::Markdown(chunk) => {
                         let chunk_images = if message.pictures.is_empty() {
@@ -453,11 +455,11 @@ pub(crate) fn agent_message_view(
                             let rewritten = rewrite_unmatched_images(&chunk, &message.pictures);
                             drawn_images(rewritten.as_ref()).len()
                         };
+                        let chunk_code_blocks = crate::mermaid::count_code_blocks(&chunk);
                         let chunk_el = build_agent_markdown_chunk(
                             &chunk,
                             row_key,
-                            &seg_key,
-                            seg_key.clone(),
+                            seg_key,
                             message,
                             session,
                             selected,
@@ -467,8 +469,10 @@ pub(crate) fn agent_message_view(
                             kit,
                             window,
                             picture_offset,
+                            mermaid_offset,
                         );
                         picture_offset += chunk_images;
+                        mermaid_offset += chunk_code_blocks;
                         container = container.child(chunk_el);
                     }
                     MessageVisualSegmentKind::Visual(placed) => {
@@ -502,7 +506,6 @@ pub(crate) fn agent_message_view(
             build_agent_markdown_chunk(
                 &message.content,
                 row_key,
-                row_key,
                 crate::transcript::text_key(row_key),
                 message,
                 session,
@@ -513,12 +516,12 @@ pub(crate) fn agent_message_view(
                 kit,
                 window,
                 0,
+                0,
             )
         }
     } else {
         build_agent_markdown_chunk(
             &message.content,
-            row_key,
             row_key,
             crate::transcript::text_key(row_key),
             message,
@@ -529,6 +532,7 @@ pub(crate) fn agent_message_view(
             syntax,
             kit,
             window,
+            0,
             0,
         )
     };

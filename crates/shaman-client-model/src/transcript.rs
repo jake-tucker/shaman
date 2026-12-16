@@ -32,7 +32,7 @@ use shaman_protocol::{
     TurnStatus,
 };
 
-use crate::visuals::{UnplacedTurnVisual, unplaced_turn_visuals};
+use crate::visuals::{UnplacedTurnVisual, unplaced_turn_visuals_for_folds};
 
 /// Which way a disclosure axis leans before any per-entry override.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -1380,7 +1380,8 @@ fn plan_units(
     let groups = disclosure.groups;
     let content = TranscriptContent::of(snapshot, disclosure.visibility);
     let folding = TurnFolding::plan(snapshot, &content, disclosure.turns);
-    let unplaced = unplaced_turn_visuals(snapshot);
+    let unplaced =
+        unplaced_turn_visuals_for_folds(snapshot, |turn_id| disclosure.turns.is_folded(turn_id));
     let mut unplaced_after: HashMap<usize, Vec<UnplacedTurnVisual>> = HashMap::new();
     for entry in unplaced {
         unplaced_after

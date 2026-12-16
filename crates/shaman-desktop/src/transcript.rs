@@ -1432,6 +1432,7 @@ fn reasoning_row(
             crate::mermaid::MermaidContext {
                 scope: crate::mermaid::transcript_scope(&drawing.session, key),
                 key_prefix: key,
+                index_offset: 0,
                 streaming,
                 transcript_focus: Some(crate::mermaid::TranscriptFocusContext {
                     session: &drawing.session,

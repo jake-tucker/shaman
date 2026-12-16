@@ -566,6 +566,22 @@ pub(crate) enum DiagramKeyboardStop {
     Fallback { index: usize, source: String },
 }
 
+/// Counts every `Tag::CodeBlock` (fenced or indented, Mermaid or otherwise) in
+/// `markdown`, matching the `source_index` sequence Rune assigns to `diagram_frame`
+/// and `code_frame` so segmented Agent Messages keep whole-message diagram indices.
+pub(crate) fn count_code_blocks(markdown: &str) -> usize {
+    if !markdown.contains("```")
+        && !markdown.contains("~~~")
+        && !markdown.contains("    ")
+        && !markdown.contains('\t')
+    {
+        return 0;
+    }
+    Parser::new_ext(markdown, MARKDOWN_OPTIONS)
+        .filter(|event| matches!(event, Event::Start(Tag::CodeBlock(_))))
+        .count()
+}
+
 /// Returns the Mermaid diagram keyboard stops in `markdown` in document order (both rendered
 /// toggleable diagrams and failed/fallback diagrams whose `Copy source` button is reachable by
 /// keyboard).
@@ -606,6 +622,10 @@ pub(crate) struct TranscriptFocusContext<'a> {
 pub(crate) struct MermaidContext<'a> {
     pub(crate) scope: String,
     pub(crate) key_prefix: &'a str,
+    /// Running count of earlier `Tag::CodeBlock` entries before this Markdown
+    /// chunk in the same unit, keeping diagram IDs and element keys aligned
+    /// with whole-message scanning when a message is segmented around visuals.
+    pub(crate) index_offset: usize,
     pub(crate) streaming: bool,
     pub(crate) transcript_focus: Option<TranscriptFocusContext<'a>>,
     pub(crate) markdown_style: &'a MarkdownStyle,
@@ -680,9 +700,11 @@ pub(crate) fn apply(
     let code_session = transcript_session;
     let code_selected = transcript_selected;
     let streaming = ctx.streaming;
+    let index_offset = ctx.index_offset;
 
     let frame_cache_key = (
         scope_digest,
+        index_offset,
         streaming,
         ctx.kit.dark,
         window.theme.identity(),
@@ -700,21 +722,22 @@ pub(crate) fn apply(
             let full_source = diagram_fences
                 .get(&frame.index)
                 .map_or(frame.source, |(src, _)| src.as_str());
+            let global_index = index_offset + frame.index;
             let meta = metadata(full_source);
             let accessible = meta.accessible_name();
-            let showing_source = diagram_shown.contains(&frame.index);
+            let showing_source = diagram_shown.contains(&global_index);
 
-            let d_key = diagram_key(&diagram_key_prefix, frame.index);
-            let t_key = toggle_key(&diagram_key_prefix, frame.index);
-            let e_key = expand_key(&diagram_key_prefix, frame.index);
-            let cs_key = copy_source_key(&diagram_key_prefix, frame.index);
-            let ci_key = copy_image_key(&diagram_key_prefix, frame.index);
-            let svg_key = save_svg_key(&diagram_key_prefix, frame.index);
-            let png_key = save_png_key(&diagram_key_prefix, frame.index);
-            let s_key = source_key(&diagram_key_prefix, frame.index);
+            let d_key = diagram_key(&diagram_key_prefix, global_index);
+            let t_key = toggle_key(&diagram_key_prefix, global_index);
+            let e_key = expand_key(&diagram_key_prefix, global_index);
+            let cs_key = copy_source_key(&diagram_key_prefix, global_index);
+            let ci_key = copy_image_key(&diagram_key_prefix, global_index);
+            let svg_key = save_svg_key(&diagram_key_prefix, global_index);
+            let png_key = save_png_key(&diagram_key_prefix, global_index);
+            let s_key = source_key(&diagram_key_prefix, global_index);
 
             let base_target = MermaidTarget {
-                id: DiagramId::new(diagram_scope.as_ref(), frame.index),
+                id: DiagramId::new(diagram_scope.as_ref(), global_index),
                 source: full_source.to_owned(),
                 meta: meta.clone(),
                 trigger_key: Some(e_key.clone()),
@@ -869,13 +892,14 @@ pub(crate) fn apply(
                         "Could not render diagram".to_owned()
                     }
                 };
-            let d_key = diagram_key(&code_key_prefix, frame.index);
-            let r_key = reason_key(&code_key_prefix, frame.index);
-            let cs_key = copy_source_key(&code_key_prefix, frame.index);
-            let s_key = source_key(&code_key_prefix, frame.index);
+            let global_index = index_offset + frame.index;
+            let d_key = diagram_key(&code_key_prefix, global_index);
+            let r_key = reason_key(&code_key_prefix, global_index);
+            let cs_key = copy_source_key(&code_key_prefix, global_index);
+            let s_key = source_key(&code_key_prefix, global_index);
 
             let fallback_target = MermaidTarget {
-                id: DiagramId::new(code_scope.as_ref(), frame.index),
+                id: DiagramId::new(code_scope.as_ref(), global_index),
                 source: source.to_owned(),
                 meta,
                 trigger_key: Some(cs_key.clone()),
@@ -1285,10 +1309,87 @@ fn segment_index_in_markdown_path(
     let mut segments = path.split('/');
     let _ = segments.find(|seg| *seg == text_root_key)?;
     let next = segments.next()?;
-    let digits = next.strip_prefix(unit_key)?.strip_prefix("-s")?;
-    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
-        .then(|| digits.parse::<usize>().ok())
-        .flatten()
+    crate::visuals::parse_segment_index(next, unit_key)
+}
+
+/// Returns the `(first_block, last_block)` touched by selected texts inside segment `seg_idx`
+/// of a visual-segmented Agent Message keyed `unit_key`.
+fn touched_blocks_in_segment(
+    selection: &rune::TextSelection,
+    unit_key: &str,
+    seg_idx: usize,
+) -> Option<(usize, usize)> {
+    let seg_root = crate::visuals::segment_key(unit_key, seg_idx);
+    let mut touched: Option<(usize, usize)> = None;
+    for item in selection.texts().iter().filter(|t| t.is_selected()) {
+        if let Some(block) = block_index_in_markdown_path(item.path(), &seg_root) {
+            touched = Some(match touched {
+                None => (block, block),
+                Some((a, b)) => (a.min(block), b.max(block)),
+            });
+        }
+    }
+    touched
+}
+
+/// Returns `(expected_blocks, ranges)` for a `Markdown` visual segment, with each byte range
+/// translated into `message.content` coordinates.
+fn segment_block_ranges(
+    message: &shaman_protocol::Message,
+    segment: &shaman_client_model::visuals::MessageVisualSegment,
+) -> Option<(usize, Vec<std::ops::Range<usize>>)> {
+    let shaman_client_model::visuals::MessageVisualSegmentKind::Markdown(rendered) = &segment.kind
+    else {
+        return None;
+    };
+    let raw_slice = message.content.get(segment.source_range.clone())?;
+    let rewritten =
+        crate::pictures::markdown::rewrite_unmatched_images(rendered, &message.pictures);
+    let expected_blocks = rune_kit::markdown::parse_cached(rewritten.as_ref()).len();
+    let base = segment.source_range.start;
+    let ranges = top_level_block_ranges(raw_slice, expected_blocks)?
+        .into_iter()
+        .map(|r| (base + r.start)..(base + r.end))
+        .collect();
+    Some((expected_blocks, ranges))
+}
+
+/// Slices `full_markdown[range]` (trimmed at end) and appends any CommonMark link reference
+/// definitions referenced inside `range` whose definitions stand outside `range`, preserving
+/// original `[label]: shaman-visual://...` definitions for copied Markdown.
+fn slice_with_missing_reference_definitions(
+    full_markdown: &str,
+    range: std::ops::Range<usize>,
+) -> Option<String> {
+    let core = full_markdown.get(range.clone())?.trim_end();
+    let mut events = Parser::new_ext(full_markdown, MARKDOWN_OPTIONS).into_offset_iter();
+    let mut missing: Vec<(usize, String)> = Vec::new();
+    while let Some((event, ev_span)) = events.next() {
+        if ev_span.end <= range.start || ev_span.start >= range.end {
+            continue;
+        }
+        if let Event::Start(Tag::Link { id, .. } | Tag::Image { id, .. }) = event
+            && let Some(def) = events.reference_definitions().get(&id)
+            && !range.contains(&def.span.start)
+            && missing.iter().all(|(at, _)| *at != def.span.start)
+            && let Some(raw_def) = full_markdown.get(def.span.clone())
+        {
+            let trimmed = raw_def.trim();
+            if !trimmed.is_empty() {
+                missing.push((def.span.start, trimmed.to_owned()));
+            }
+        }
+    }
+    if missing.is_empty() {
+        return Some(core.to_owned());
+    }
+    missing.sort_by_key(|(at, _)| *at);
+    let defs = missing
+        .into_iter()
+        .map(|(_, line)| line)
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(format!("{core}\n\n{defs}"))
 }
 
 impl Window {
@@ -1406,18 +1507,9 @@ impl Window {
                 segment.kind,
                 shaman_client_model::visuals::MessageVisualSegmentKind::Markdown(_)
             ) {
-                let seg_root = format!("{unit_key}-s{first_seg}");
-                let mut touched_blocks: Option<(usize, usize)> = None;
-                for item in selection.texts().iter().filter(|t| t.is_selected()) {
-                    if let Some(block) = block_index_in_markdown_path(item.path(), &seg_root) {
-                        touched_blocks = Some(match touched_blocks {
-                            None => (block, block),
-                            Some((a, b)) => (a.min(block), b.max(block)),
-                        });
-                    }
-                }
-                if let Some((first_b, last_b)) = touched_blocks
-                    && first_b == last_b
+                let seg_root = crate::visuals::segment_key(unit_key, first_seg);
+                let (first_b, last_b) = touched_blocks_in_segment(selection, unit_key, first_seg)?;
+                if first_b == last_b
                     && !selection
                         .texts()
                         .iter()
@@ -1428,23 +1520,67 @@ impl Window {
                 {
                     return Some(None);
                 }
+                let (expected_blocks, ranges) = segment_block_ranges(message, segment)?;
+                if first_seg == 0
+                    && last_seg + 1 == segments.len()
+                    && first_b == 0
+                    && last_b + 1 >= expected_blocks
+                    && expected_blocks > 0
+                {
+                    return Some(Some(message.content.trim_end().to_owned()));
+                }
+                let start = ranges.get(first_b)?.start;
+                let end = ranges.get(last_b)?.end;
+                return Some(slice_with_missing_reference_definitions(
+                    &message.content,
+                    start..end,
+                ));
             }
-            return Some(
-                message
-                    .content
-                    .get(segment.source_range.clone())
-                    .map(|slice| slice.trim_end().to_owned()),
-            );
+            return Some(slice_with_missing_reference_definitions(
+                &message.content,
+                segment.source_range.clone(),
+            ));
         }
-        let slice = &segments[first_seg..=last_seg];
-        let start = slice.iter().map(|s| s.source_range.start).min()?;
-        let end = slice.iter().map(|s| s.source_range.end).max()?;
-        Some(
-            message
-                .content
-                .get(start..end)
-                .map(|raw| raw.trim_end().to_owned()),
-        )
+
+        let first_markdown_info = segment_block_ranges(message, &segments[first_seg]);
+        let first_blocks = touched_blocks_in_segment(selection, unit_key, first_seg);
+        let last_markdown_info = segment_block_ranges(message, &segments[last_seg]);
+        let last_blocks = touched_blocks_in_segment(selection, unit_key, last_seg);
+
+        let starts_at_beginning =
+            first_seg == 0 && first_blocks.is_none_or(|(first_b, _)| first_b == 0);
+        let ends_at_end = last_seg + 1 == segments.len()
+            && match (&last_markdown_info, last_blocks) {
+                (Some((expected, _)), Some((_, last_b))) => {
+                    *expected > 0 && last_b + 1 >= *expected
+                }
+                _ => true,
+            };
+        if starts_at_beginning && ends_at_end {
+            return Some(Some(message.content.trim_end().to_owned()));
+        }
+
+        let first_start = match (&first_markdown_info, first_blocks) {
+            (Some((_, ranges)), Some((first_b, _))) => ranges.get(first_b)?.start,
+            _ => segments[first_seg].source_range.start,
+        };
+        let last_end = match (&last_markdown_info, last_blocks) {
+            (Some((_, ranges)), Some((_, last_b))) => ranges.get(last_b)?.end,
+            _ => segments[last_seg].source_range.end,
+        };
+
+        let mut start = first_start;
+        for seg in &segments[first_seg + 1..=last_seg] {
+            start = start.min(seg.source_range.start);
+        }
+        let mut end = last_end;
+        for seg in &segments[first_seg..last_seg] {
+            end = end.max(seg.source_range.end);
+        }
+        Some(slice_with_missing_reference_definitions(
+            &message.content,
+            start..end,
+        ))
     }
 
     /// Returns the exact Markdown string handed to `rune_kit::Markdown::new` for `unit_key`

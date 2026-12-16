@@ -426,6 +426,7 @@ fn built(
         crate::mermaid::MermaidContext {
             scope: mermaid_scope.to_owned(),
             key_prefix: key,
+            index_offset: 0,
             streaming: false,
             transcript_focus: None,
             markdown_style: &drawing.markdown,

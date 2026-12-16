@@ -92,6 +92,21 @@ pub(crate) fn unresolved_card_key(row_key: &str, index: usize) -> String {
     format!("{row_key}-unresolved-visual-{index}")
 }
 
+/// Element key for the `seg_idx`th segment container inside a visual-segmented
+/// Agent Message keyed `row_key`.
+pub(crate) fn segment_key(row_key: &str, seg_idx: usize) -> String {
+    format!("{row_key}-s{seg_idx}")
+}
+
+/// Parses the segment index from a segment key created by [`segment_key`] for
+/// `unit_key`.
+pub(crate) fn parse_segment_index(segment: &str, unit_key: &str) -> Option<usize> {
+    let digits = segment.strip_prefix(unit_key)?.strip_prefix("-s")?;
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| digits.parse::<usize>().ok())
+        .flatten()
+}
+
 /// Whether `target_key` is a placed visual's `"Expand"` button belonging to
 /// Transcript row/unit `row_key`.
 pub(crate) fn is_inline_control_key_for(row_key: &str, target_key: &str) -> bool {

@@ -225,6 +225,9 @@ fn read_as(items: &[ConversationItem]) -> Vec<String> {
             ItemKind::Error { text } => format!("error: {text}"),
             ItemKind::Compaction { words, .. } => format!("compaction: {words}"),
             ItemKind::Refused { words, .. } => format!("refused: {words}"),
+            ItemKind::Visual {
+                title, description, ..
+            } => format!("visual: {title} — {description}"),
         })
         .collect()
 }
@@ -1075,10 +1078,18 @@ fn settled_turns_preserve_unplaced_visuals_outside_turn_cards_without_duplicates
             "user: Compare charts",
             "card: Worked for 3s",
             "agent: Final: [Chart B](shaman-visual://vis_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb)",
-            "agent: **Chart A**\n\nChart summarizing Chart A.",
+            "visual: Chart A — Chart summarizing Chart A.",
         ]
     );
     assert_eq!(items[3].id, format!("visual:{pub_a}"));
+    assert_eq!(
+        items[3].kind,
+        ItemKind::Visual {
+            visual_id: "vis_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+            title: "Chart A".to_owned(),
+            description: "Chart summarizing Chart A.".to_owned(),
+        }
+    );
 
     // Failed turn: unplaced visual appears at turn end after the terminal Error.
     let t2 = built.turn(TurnStatus::Failed, 4_000, Some(5_000));
@@ -1098,8 +1109,16 @@ fn settled_turns_preserve_unplaced_visuals_outside_turn_cards_without_duplicates
             "user: Try again",
             "card: Failed after 5s",
             "error: Lost connection",
-            "agent: **Chart C**\n\nChart summarizing Chart C.",
+            "visual: Chart C — Chart summarizing Chart C.",
         ]
     );
     assert_eq!(items[7].id, format!("visual:{pub_c}"));
+    assert_eq!(
+        items[7].kind,
+        ItemKind::Visual {
+            visual_id: "vis_cccccccccccccccccccccccccccccccc".to_owned(),
+            title: "Chart C".to_owned(),
+            description: "Chart summarizing Chart C.".to_owned(),
+        }
+    );
 }

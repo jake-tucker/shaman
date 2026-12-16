@@ -530,6 +530,21 @@ private struct ItemView: View {
           .accessibilityElement(children: .combine)
           .accessibilityIdentifier("session.compaction")
       }
+    case .visual(_, let title, let description):
+      VStack(alignment: .leading, spacing: 4) {
+        Text(verbatim: title)
+          .font(.subheadline.weight(.semibold))
+        if !description.isEmpty {
+          Text(verbatim: description)
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+        }
+      }
+      .padding(10)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+      .accessibilityElement(children: .combine)
+      .accessibilityIdentifier("session.visual")
     }
   }
 }

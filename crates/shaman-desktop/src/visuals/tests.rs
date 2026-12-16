@@ -16,15 +16,16 @@ use shaman_protocol::{
 use super::{
     VIEWER_CLOSE_KEY, VIEWER_DESCRIPTION_KEY, VIEWER_ERROR_KEY, VIEWER_IMAGE_KEY, VIEWER_RETRY_KEY,
     VIEWER_SCRIM_KEY, VIEWER_TITLE_KEY, inline_card_key, inline_description_key, inline_expand_key,
-    inline_preview_key, inline_title_key, open_button_key, unresolved_card_key,
+    inline_preview_key, inline_retry_key, inline_title_key, open_button_key, segment_key,
+    unresolved_card_key,
 };
 use crate::fixtures;
 use crate::pictures::assets::solid_png;
 use crate::run::Ask;
 use crate::testing::{
-    Opened, asked, element, find, hand, land, pose, press, running, settings_as, text_of,
+    Opened, asked, element, find, hand, land, pose, press, running, settings_as, text_of, within,
 };
-use crate::transcript::{line_key, opened_key};
+use crate::transcript::{line_key, marker_key, opened_key};
 use crate::window::Window;
 
 type Replies = shaman_client_runtime::Replies<crate::run::Desktop>;
@@ -546,17 +547,47 @@ fn streaming_partial_link_resolves_in_place_once_complete_and_opens_viewer() {
         text_of(&opened.rt, &inline_description_key(&card_key))
             .contains("Bar chart comparing p50 and p95")
     );
+    let expand_key = inline_expand_key(&msg_unit, 0);
+    let expand_btn = element(&opened.rt, &expand_key);
+    assert_eq!(expand_btn.role, "button");
+    assert_eq!(
+        expand_btn.label.as_deref(),
+        Some("Expand visual: Build latency")
+    );
+
     let fetches = visual_fetches(&mut replies);
     assert_eq!(fetches.len(), 1);
     assert_eq!(fetches[0].1, session_ref);
     assert_eq!(fetches[0].2, vis_id);
 
-    // Deliver the PNG and verify the inline still renders ready, then Expand opens the viewer.
-    let png = solid_png(760, 320, [0x24, 0x5c, 0x99]);
+    // Fail the inline fetch first and verify the inline "Try again" control's role/label and retry path.
     hand(
         &mut opened.rt,
         RuntimeEvent::VisualStillFetched {
             request: fetches[0].0,
+            result: Err(VisualStillFailure::Unanswered),
+        },
+    );
+    settle(&mut opened.rt);
+    let retry_key = inline_retry_key(&card_key);
+    let retry_btn = element(&opened.rt, &retry_key);
+    assert_eq!(retry_btn.role, "button");
+    assert_eq!(retry_btn.label.as_deref(), Some("Try again"));
+
+    press(&mut opened.rt, &retry_key);
+    settle(&mut opened.rt);
+    let retried = visual_fetches(&mut replies);
+    assert_eq!(retried.len(), 1);
+    assert_eq!(retried[0].1, session_ref);
+    assert_eq!(retried[0].2, vis_id);
+    assert_ne!(retried[0].0, fetches[0].0);
+
+    // Deliver the PNG on the retried fetch and verify the inline still renders ready, then Expand opens the viewer.
+    let png = solid_png(760, 320, [0x24, 0x5c, 0x99]);
+    hand(
+        &mut opened.rt,
+        RuntimeEvent::VisualStillFetched {
+            request: retried[0].0,
             result: Ok(VisualStillBytes(Arc::from(png))),
         },
     );
@@ -566,7 +597,7 @@ fn streaming_partial_link_resolves_in_place_once_complete_and_opens_viewer() {
     assert_eq!(preview.role, "image");
     assert!(!preview.busy);
 
-    press(&mut opened.rt, &inline_expand_key(&msg_unit, 0));
+    press(&mut opened.rt, &expand_key);
     settle(&mut opened.rt);
     assert!(opened.rt.state.visual_viewer_open());
     assert_eq!(text_of(&opened.rt, VIEWER_TITLE_KEY), "Build latency");
@@ -644,12 +675,23 @@ fn foreign_unresolved_labels_and_raw_html_never_fetch_or_open_external_links() {
         ),
         "Own chart revisited"
     );
+    let reused_expand = element(&opened.rt, &inline_expand_key(&msg2_unit, 0));
+    assert_eq!(reused_expand.role, "button");
+    assert_eq!(
+        reused_expand.label.as_deref(),
+        Some("Expand visual: Own chart revisited")
+    );
     // Raw HTML never becomes a second visual card.
     assert!(find(&opened.rt, &inline_card_key(&msg2_unit, 1)).is_none());
 
     // Foreign reference renders as a readable unresolved label and never triggers a fetch.
     let unresolved_key = unresolved_card_key(&msg2_unit, 0);
-    assert!(find(&opened.rt, &unresolved_key).is_some());
+    let unresolved_el = element(&opened.rt, &unresolved_key);
+    assert_eq!(unresolved_el.role, "group");
+    assert_eq!(
+        unresolved_el.label.as_deref(),
+        Some("Foreign secret: visual unavailable")
+    );
     assert_eq!(
         text_of(&opened.rt, &inline_title_key(&unresolved_key)),
         "Foreign secret"
@@ -708,7 +750,7 @@ fn settled_turn_folding_superseded_work_hidden_tool_calls_and_replay_preserve_un
         "Second chart showing memory footprint reduction.",
     );
     // Intermediate + superseded messages reference vis_a, while the actual final answer places vis_b only.
-    fixtures::say(
+    let interim_msg = fixtures::say(
         &mut snapshot,
         turn_id,
         MessageRole::Agent,
@@ -733,6 +775,7 @@ fn settled_turn_folding_superseded_work_hidden_tool_calls_and_replay_preserve_un
     let listed = fixtures::listed(&session, "Unplaced visuals");
     opened.rt.update({
         let reference = session_ref.clone();
+        let listed = listed.clone();
         move |window, _| {
             fixtures::listing(window, vec![listed]);
             window.open_session(reference);
@@ -748,13 +791,15 @@ fn settled_turn_folding_superseded_work_hidden_tool_calls_and_replay_preserve_un
     settle(&mut opened.rt);
 
     let final_unit = UnitKey::Message(final_msg).to_string();
+    let interim_unit = UnitKey::Message(interim_msg).to_string();
+    let fold_marker = marker_key(&UnitKey::TurnFold(turn_id).to_string());
     let unplaced_a_unit = UnitKey::UnplacedVisual(pub_a).to_string();
     let unplaced_b_unit = UnitKey::UnplacedVisual(pub_b).to_string();
 
     // vis_b is placed in the final answer (no duplicate fallback), vis_a is preserved below it,
     // and the actual final agent message prose stays intact.
     assert!(
-        text_of(&opened.rt, &format!("{final_unit}-s0")).contains("Final answer:"),
+        text_of(&opened.rt, &segment_key(&final_unit, 0)).contains("Final answer:"),
         "actual final agent message prose must stay intact"
     );
     assert!(find(&opened.rt, &inline_card_key(&final_unit, 0)).is_some());
@@ -763,6 +808,39 @@ fn settled_turn_folding_superseded_work_hidden_tool_calls_and_replay_preserve_un
         find(&opened.rt, &unplaced_b_unit).is_none(),
         "already-placed vis_b must not produce a duplicate fallback row"
     );
+    let initial_fetches: Vec<VisualId> = visual_fetches(&mut replies)
+        .into_iter()
+        .map(|(_, _, id)| id)
+        .collect();
+    assert_eq!(initial_fetches.len(), 2);
+    assert!(initial_fetches.contains(&vis_a));
+    assert!(initial_fetches.contains(&vis_b));
+
+    // Expanding the Turn Fold discloses the interim message placing vis_a inline,
+    // so the unplaced fallback row for vis_a is suppressed (no duplicate).
+    opened.rt.update({
+        let viewport = crate::transcript::viewport_key(&session_ref);
+        let target = UnitKey::TurnFold(turn_id).to_string();
+        move |_, tx| {
+            tx.scroll_into_view_in(viewport, target);
+        }
+    });
+    settle(&mut opened.rt);
+    press(&mut opened.rt, &fold_marker);
+    settle(&mut opened.rt);
+    assert!(
+        find(&opened.rt, &inline_card_key(&interim_unit, 0)).is_some(),
+        "disclosed interim message renders vis_a inline"
+    );
+    assert!(
+        find(&opened.rt, &unplaced_a_unit).is_none(),
+        "opening the turn fold must suppress the duplicate unplaced fallback for vis_a"
+    );
+
+    // Collapsing the Turn Fold restores the unplaced fallback row for vis_a.
+    press(&mut opened.rt, &fold_marker);
+    settle(&mut opened.rt);
+    assert!(find(&opened.rt, &unplaced_a_unit).is_some());
 
     // Hiding Tool Calls keeps both the final answer's placed visual and the unplaced fallback visible.
     land(
@@ -775,23 +853,36 @@ fn settled_turn_folding_superseded_work_hidden_tool_calls_and_replay_preserve_un
     assert!(find(&opened.rt, &inline_card_key(&final_unit, 0)).is_some());
     assert!(find(&opened.rt, &unplaced_a_unit).is_some());
 
-    // Replaying the session snapshot after reconnect preserves the exact same state.
+    // Replaying the session snapshot onto a fresh window (cold restart/reconnect)
+    // restores the exact same placements and fetches both vis_a and vis_b cleanly.
+    let mut replayed = crate::testing::opened();
+    let mut replay_replies = running(&mut replayed.rt);
+    asked(&mut replay_replies);
+    replayed.rt.update({
+        let reference = session_ref.clone();
+        move |window, _| {
+            fixtures::listing(window, vec![listed]);
+            window.open_session(reference);
+        }
+    });
     hand(
-        &mut opened.rt,
+        &mut replayed.rt,
         RuntimeEvent::SessionAttached {
             reference: session_ref,
             snapshot: Box::new(snapshot),
         },
     );
-    settle(&mut opened.rt);
-    assert!(find(&opened.rt, &inline_card_key(&final_unit, 0)).is_some());
-    assert!(find(&opened.rt, &unplaced_a_unit).is_some());
-    let fetched_ids: Vec<VisualId> = visual_fetches(&mut replies)
+    settle(&mut replayed.rt);
+    assert!(find(&replayed.rt, &inline_card_key(&final_unit, 0)).is_some());
+    assert!(find(&replayed.rt, &unplaced_a_unit).is_some());
+    assert!(find(&replayed.rt, &unplaced_b_unit).is_none());
+    let replayed_fetches: Vec<VisualId> = visual_fetches(&mut replay_replies)
         .into_iter()
         .map(|(_, _, id)| id)
         .collect();
-    assert!(fetched_ids.contains(&vis_a) || fetched_ids.is_empty());
-    let _ = vis_b;
+    assert_eq!(replayed_fetches.len(), 2);
+    assert!(replayed_fetches.contains(&vis_a));
+    assert!(replayed_fetches.contains(&vis_b));
 }
 
 #[test]
@@ -850,8 +941,8 @@ fn copying_markdown_across_placed_visual_preserves_shaman_visual_reference() {
 
     // Drag across the Agent Message from the paragraph before the visual to the paragraph after.
     let msg_unit = UnitKey::Message(msg_id).to_string();
-    let before_el = element(&opened.rt, &format!("{msg_unit}-s0"));
-    let after_el = element(&opened.rt, &format!("{msg_unit}-s2"));
+    let before_el = element(&opened.rt, &segment_key(&msg_unit, 0));
+    let after_el = element(&opened.rt, &segment_key(&msg_unit, 2));
     let [bx, by, _bw, bh] = before_el.rect;
     let [ax, ay, aw, ah] = after_el.rect;
     let start_x = bx + 2.0;
@@ -1037,4 +1128,328 @@ fn interrupted_and_failed_turns_preserve_multiple_unplaced_visuals_in_publicatio
         text_of(&opened.rt, &inline_title_key(&card_3)),
         "Before error chart"
     );
+}
+
+#[test]
+fn mermaid_diagram_and_placed_visual_in_same_message_preserve_keys_stops_and_toggle_state() {
+    let mut opened = crate::testing::opened();
+    let mut replies = running(&mut opened.rt);
+    land(
+        &mut opened.rt,
+        settings_as(|settings| {
+            settings.transcript.groups = GroupPosture::Off;
+        }),
+    );
+    asked(&mut replies);
+
+    let session = fixtures::session();
+    let session_ref = SessionReference::new(Outlook::Local, session.id);
+    let mut snapshot = fixtures::snapshot(&session, "Mermaid + visual");
+    let turn = fixtures::turn(TurnStatus::Active);
+    let turn_id = turn.id;
+    snapshot.turns.push(turn);
+    let (_, _vis_id) = push_published_visual(
+        &mut snapshot,
+        turn_id,
+        "vis_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "Latency chart",
+        "Bar chart comparing service p95 latencies.",
+    );
+    // Start streaming with Mermaid diagram 0 + an incomplete shaman-visual link.
+    let msg_id = fixtures::say(
+        &mut snapshot,
+        turn_id,
+        MessageRole::Agent,
+        MessageStatus::Streaming,
+        concat!(
+            "First flow:\n\n",
+            "```mermaid\nflowchart LR\n  A --> B\n```\n\n",
+            "[Latency chart](shaman-visual://vis_aaaaaaaa"
+        ),
+    );
+    let msg_unit = UnitKey::Message(msg_id).to_string();
+
+    let listed = fixtures::listed(&session, "Mermaid + visual");
+    opened.rt.update({
+        let reference = session_ref.clone();
+        move |window, _| {
+            fixtures::listing(window, vec![listed]);
+            window.open_session(reference);
+        }
+    });
+    hand(
+        &mut opened.rt,
+        RuntimeEvent::SessionAttached {
+            reference: session_ref.clone(),
+            snapshot: Box::new(snapshot),
+        },
+    );
+    settle(&mut opened.rt);
+
+    // Toggle Mermaid diagram 0 to source while the visual link is still incomplete (unsegmented).
+    let toggle_0 = crate::mermaid::toggle_key(&msg_unit, 0);
+    let source_0 = crate::mermaid::source_key(&msg_unit, 0);
+    assert!(find(&opened.rt, &crate::mermaid::diagram_key(&msg_unit, 0)).is_some());
+    press(&mut opened.rt, &toggle_0);
+    settle(&mut opened.rt);
+    assert!(
+        find(&opened.rt, &source_0).is_some(),
+        "diagram 0 should show source after toggling"
+    );
+
+    // Complete the visual link mid-stream and append a second Mermaid diagram after the visual,
+    // then mark the message completed so the message is now visual-segmented around the visual.
+    hand(
+        &mut opened.rt,
+        RuntimeEvent::Session(SessionEvent::Updated(SessionUpdate {
+            session_id: session.id,
+            revision: SessionRevision(2),
+            changes: vec![
+                SessionChange::MessageContentAppended {
+                    message_id: msg_id,
+                    content: concat!(
+                        "aaaaaaaaaaaaaaaaaaaaaaaa)\n\n",
+                        "Second flow:\n\n",
+                        "```mermaid\nflowchart TD\n  C --> D\n```"
+                    )
+                    .to_owned(),
+                },
+                SessionChange::MessageCompleted { message_id: msg_id },
+                SessionChange::TurnStatusChanged {
+                    turn_id,
+                    status: TurnStatus::Completed,
+                    settled_at: Some(shaman_protocol::SessionTimestamp::now()),
+                },
+            ],
+        })),
+    );
+    settle(&mut opened.rt);
+
+    // Visual card resolves inline, diagram 0 retains its toggled source state across segmentation,
+    // and diagram 1 after the visual renders at whole-message index 1 (not clobbered to 0).
+    assert!(find(&opened.rt, &inline_card_key(&msg_unit, 0)).is_some());
+    assert!(
+        find(&opened.rt, &source_0).is_some(),
+        "diagram 0 toggle state must survive mid-stream visual segmentation"
+    );
+    let toggle_1 = crate::mermaid::toggle_key(&msg_unit, 1);
+    let source_1 = crate::mermaid::source_key(&msg_unit, 1);
+    assert!(find(&opened.rt, &crate::mermaid::diagram_key(&msg_unit, 1)).is_some());
+    assert!(find(&opened.rt, &toggle_1).is_some());
+    assert!(find(&opened.rt, &source_1).is_none());
+
+    // Keyboard navigation reaches diagram 0, diagram 1, and the placed visual's Expand stop.
+    opened.rt.update(|window, tx| {
+        window.focus_transcript(tx);
+    });
+    settle(&mut opened.rt);
+    let mut visited: Vec<String> = Vec::new();
+    for _ in 0..8 {
+        if let Some(active) = opened.rt.state.transcript_focus.active_key(&session_ref) {
+            visited.push(active.to_owned());
+        }
+        opened.rt.key(KeyEvent {
+            key: Key::Up,
+            mods: Mods::default(),
+        });
+        settle(&mut opened.rt);
+    }
+    let visual_expand = inline_expand_key(&msg_unit, 0);
+    assert!(
+        visited.contains(&toggle_0),
+        "keyboard stops must include Mermaid diagram 0 toggle: {visited:?}"
+    );
+    assert!(
+        visited.contains(&toggle_1),
+        "keyboard stops must include Mermaid diagram 1 toggle: {visited:?}"
+    );
+    assert!(
+        visited.contains(&visual_expand),
+        "keyboard stops must include placed visual Expand button: {visited:?}"
+    );
+
+    // Toggling diagram 1 via its button switches diagram 1 to source without disturbing diagram 0.
+    press(&mut opened.rt, &toggle_1);
+    settle(&mut opened.rt);
+    assert!(find(&opened.rt, &source_1).is_some());
+    assert!(find(&opened.rt, &source_0).is_some());
+}
+
+#[test]
+fn segmented_markdown_copy_slices_partial_blocks() {
+    let mut opened = crate::testing::opened();
+    let mut replies = running(&mut opened.rt);
+    land(
+        &mut opened.rt,
+        settings_as(|settings| {
+            settings.text_selection.plain_text = TextSelectionPlainText::Markdown;
+        }),
+    );
+    asked(&mut replies);
+
+    let session = fixtures::session();
+    let session_ref = SessionReference::new(Outlook::Local, session.id);
+    let mut snapshot = fixtures::snapshot(&session, "Segmented partial copy");
+    let turn = fixtures::turn(TurnStatus::Completed);
+    let turn_id = turn.id;
+    snapshot.turns.push(turn);
+    let (_, vis_a) = push_published_visual(
+        &mut snapshot,
+        turn_id,
+        "vis_1234567890abcdef1234567890abcdef",
+        "Latency chart",
+        "Bar chart comparing request latency across services.",
+    );
+
+    let partial_md = format!(
+        "First intro.\n\nSecond intro.\n\n{}\n\nFirst outro.\n\nSecond outro.",
+        vis_a.markdown_reference("Latency chart")
+    );
+    let msg_partial = fixtures::say(
+        &mut snapshot,
+        turn_id,
+        MessageRole::Agent,
+        MessageStatus::Completed,
+        &partial_md,
+    );
+
+    let listed = fixtures::listed(&session, "Segmented partial copy");
+    opened.rt.update({
+        let reference = session_ref.clone();
+        move |window, _| {
+            fixtures::listing(window, vec![listed]);
+            window.open_session(reference);
+        }
+    });
+    hand(
+        &mut opened.rt,
+        RuntimeEvent::SessionAttached {
+            reference: session_ref,
+            snapshot: Box::new(snapshot),
+        },
+    );
+    settle(&mut opened.rt);
+
+    // 1. Selecting only the first paragraph inside segment 0 copies just that paragraph,
+    //    not the neighbouring paragraph in the same segment.
+    let partial_unit = UnitKey::Message(msg_partial).to_string();
+    let seg0_blocks: Vec<_> = within(&opened.rt, &segment_key(&partial_unit, 0))
+        .into_iter()
+        .filter(|e| matches!(e.key.as_deref(), Some("b0" | "b1")))
+        .collect();
+    assert_eq!(seg0_blocks.len(), 2, "segment 0 has two paragraphs");
+    let [p1x, p1y, p1w, p1h] = seg0_blocks[0].rect;
+    opened.rt.pointer_down(p1x + 1.0, p1y + p1h * 0.5);
+    opened.rt.pointer_move(p1x + p1w - 1.0, p1y + p1h * 0.5);
+    opened.rt.pointer_up(p1x + p1w - 1.0, p1y + p1h * 0.5);
+    settle(&mut opened.rt);
+    let copied_p1 = opened
+        .rt
+        .selection()
+        .map(|sel| opened.rt.state.copy_selection_text(&sel))
+        .expect("selection inside segment 0");
+    assert_eq!(
+        copied_p1, "First intro.",
+        "selecting a single paragraph must not over-select its neighbour"
+    );
+
+    // 2. Dragging from the second intro paragraph across the visual into the first outro
+    //    paragraph copies only Second intro + visual reference + First outro.
+    let seg2_blocks: Vec<_> = within(&opened.rt, &segment_key(&partial_unit, 2))
+        .into_iter()
+        .filter(|e| matches!(e.key.as_deref(), Some("b0" | "b1")))
+        .collect();
+    assert_eq!(seg2_blocks.len(), 2, "segment 2 has two paragraphs");
+    let [p2x, p2y, _p2w, p2h] = seg0_blocks[1].rect;
+    let [p3x, p3y, p3w, p3h] = seg2_blocks[0].rect;
+    opened.rt.pointer_down(p2x + 1.0, p2y + p2h * 0.5);
+    opened.rt.pointer_move(p3x + p3w - 1.0, p3y + p3h * 0.5);
+    opened.rt.pointer_up(p3x + p3w - 1.0, p3y + p3h * 0.5);
+    settle(&mut opened.rt);
+    let copied_mid = opened
+        .rt
+        .selection()
+        .map(|sel| opened.rt.state.copy_selection_text(&sel))
+        .expect("selection spanning inner paragraphs and visual");
+    assert_eq!(
+        copied_mid,
+        format!(
+            "Second intro.\n\n{}\n\nFirst outro.",
+            vis_a.markdown_reference("Latency chart")
+        )
+    );
+}
+
+#[test]
+fn segmented_markdown_copy_preserves_trailing_reference_definitions() {
+    let mut opened = crate::testing::opened();
+    let mut replies = running(&mut opened.rt);
+    land(
+        &mut opened.rt,
+        settings_as(|settings| {
+            settings.text_selection.plain_text = TextSelectionPlainText::Markdown;
+        }),
+    );
+    asked(&mut replies);
+
+    let session = fixtures::session();
+    let session_ref = SessionReference::new(Outlook::Local, session.id);
+    let mut snapshot = fixtures::snapshot(&session, "Reference definition copy");
+    let turn = fixtures::turn(TurnStatus::Completed);
+    let turn_id = turn.id;
+    snapshot.turns.push(turn);
+    let (_, vis_b) = push_published_visual(
+        &mut snapshot,
+        turn_id,
+        "vis_fedcba0987654321fedcba0987654321",
+        "Memory chart",
+        "Line chart comparing heap usage across services.",
+    );
+
+    let ref_md = format!(
+        "Ref intro.\n\n[Chart B][b]\n\nRef outro.\n\n[b]: {}",
+        vis_b.uri()
+    );
+    let msg_ref = fixtures::say(
+        &mut snapshot,
+        turn_id,
+        MessageRole::Agent,
+        MessageStatus::Completed,
+        &ref_md,
+    );
+
+    let listed = fixtures::listed(&session, "Reference definition copy");
+    opened.rt.update({
+        let reference = session_ref.clone();
+        move |window, _| {
+            fixtures::listing(window, vec![listed]);
+            window.open_session(reference);
+        }
+    });
+    hand(
+        &mut opened.rt,
+        RuntimeEvent::SessionAttached {
+            reference: session_ref,
+            snapshot: Box::new(snapshot),
+        },
+    );
+    settle(&mut opened.rt);
+
+    // Whole-message copy with a reference-style link `[Chart B][b]` preserves the
+    // trailing `[b]: shaman-visual://...` definition.
+    let ref_unit = UnitKey::Message(msg_ref).to_string();
+    let ref_before = element(&opened.rt, &segment_key(&ref_unit, 0));
+    let ref_after = element(&opened.rt, &segment_key(&ref_unit, 2));
+    let [rx1, ry1, _rw1, rh1] = ref_before.rect;
+    let [rx2, ry2, rw2, rh2] = ref_after.rect;
+    opened.rt.pointer_down(rx1 + 1.0, ry1 + rh1 * 0.5);
+    opened.rt.pointer_move(rx2 + rw2 - 1.0, ry2 + rh2 * 0.5);
+    opened.rt.pointer_up(rx2 + rw2 - 1.0, ry2 + rh2 * 0.5);
+    settle(&mut opened.rt);
+    let copied_ref = opened
+        .rt
+        .selection()
+        .map(|sel| opened.rt.state.copy_selection_text(&sel))
+        .expect("selection across reference-style visual message");
+    assert_eq!(copied_ref, ref_md);
 }

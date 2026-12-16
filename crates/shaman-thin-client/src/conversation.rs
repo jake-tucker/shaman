@@ -110,6 +110,13 @@ pub enum ItemKind {
         /// its words: the instructions it was given, or the summary it left.
         detail: Option<String>,
     },
+    /// A published visual preserved outside its Turn's card because the Turn
+    /// settled without placing it in its final answer.
+    Visual {
+        visual_id: String,
+        title: String,
+        description: String,
+    },
 }
 
 /// The card one Turn's work stands behind: its line and its count, and the
@@ -811,16 +818,12 @@ pub(crate) fn carried(attachments: usize, skills: &[SkillInvocation]) -> Option<
 }
 
 fn unplaced_visual_item(entry: &UnplacedTurnVisual) -> ConversationItem {
-    let id = format!("visual:{}", entry.activity_id);
-    let markdown = format!("**{}**\n\n{}", entry.visual.title, entry.visual.description);
     ConversationItem {
-        id: id.clone(),
-        kind: ItemKind::AgentBlock {
-            message: id,
-            kind: AgentBlockKind::Paragraph,
-            holds: Vec::new(),
-            markdown,
-            model: None,
+        id: format!("visual:{}", entry.activity_id),
+        kind: ItemKind::Visual {
+            visual_id: entry.visual.visual_id.as_str().to_owned(),
+            title: entry.visual.title.clone(),
+            description: entry.visual.description.clone(),
         },
     }
 }

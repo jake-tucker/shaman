@@ -12,8 +12,8 @@ use std::{
 
 use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
 use shaman_protocol::{
-    Activity, ActivityId, Message, MessageId, PublishVisualResult, SHAMAN_VISUAL_SCHEME,
-    SessionSnapshot, TranscriptItem, TurnId, TurnStatus, VisualId,
+    Activity, ActivityId, Message, MessageId, MessageRole, PublishVisualResult,
+    SHAMAN_VISUAL_SCHEME, SessionSnapshot, TranscriptItem, TurnId, TurnStatus, VisualId,
 };
 
 /// CommonMark extensions shared with the desktop Markdown renderer and Server
@@ -267,7 +267,7 @@ pub fn segment_agent_message_visuals(
     let mut pending_md: Option<PendingMarkdown> = None;
 
     while let Some((first_event, first_span)) = events.next() {
-        let block = read_top_level_block(first_event, first_span, markdown, visuals, &mut events);
+        let block = read_top_level_block(first_event, first_span, visuals, &mut events);
         let has_visual_links = !block.visual_links.is_empty();
 
         if !has_visual_links {
@@ -280,16 +280,11 @@ pub fn segment_agent_message_visuals(
             for link in block.visual_links {
                 let raw_markdown = markdown[link.span.clone()].to_owned();
                 if let Some(visual) = link.resolved {
-                    let label = if link.label.is_empty() {
-                        visual.title.clone()
-                    } else {
-                        link.label
-                    };
                     segments.push(MessageVisualSegment {
                         source_range: link.span,
                         kind: MessageVisualSegmentKind::Visual(PlacedVisual {
                             visual,
-                            label,
+                            label: link.label,
                             raw_markdown,
                         }),
                     });
@@ -334,16 +329,11 @@ pub fn segment_agent_message_visuals(
             for link in resolved_after {
                 let raw_markdown = markdown[link.span.clone()].to_owned();
                 let visual = link.resolved.expect("resolved link");
-                let label = if link.label.is_empty() {
-                    visual.title.clone()
-                } else {
-                    link.label
-                };
                 segments.push(MessageVisualSegment {
                     source_range: link.span,
                     kind: MessageVisualSegmentKind::Visual(PlacedVisual {
                         visual,
-                        label,
+                        label: link.label,
                         raw_markdown,
                     }),
                 });
@@ -402,20 +392,39 @@ pub struct UnplacedTurnVisual {
 }
 
 /// Computes every unplaced published visual across all settled Turns of
-/// `snapshot`, in publication order within each Turn.
+/// `snapshot`, assuming settled Turn Folds are closed (e.g., for clients whose
+/// Turn work stays behind a Turn card).
+///
+/// Clients with expandable Turn Folds should call
+/// [`unplaced_turn_visuals_for_folds`] so an interim placement already
+/// disclosed by an open Turn Fold is not duplicated as a fallback row.
+pub fn unplaced_turn_visuals(snapshot: &SessionSnapshot) -> Vec<UnplacedTurnVisual> {
+    unplaced_turn_visuals_for_folds(snapshot, |_| true)
+}
+
+/// Computes every unplaced published visual across all settled Turns of
+/// `snapshot`, in publication order within each Turn, respecting each Turn's
+/// fold state.
 ///
 /// Visibility rules (shared across desktop, TUI, and thin client):
 /// - Active Turns produce no unplaced fallbacks while work is still streaming.
-/// - A publication of a settled Turn is considered placed only if it is
-///   referenced by a complete labelled `shaman-visual` link in that Turn's
-///   final non-superseded Agent Message (the one standing outside the Turn
-///   Fold). A reference hidden in folded intermediate work or a Superseded
-///   Message never suppresses the fallback.
+/// - When a settled Turn's fold is closed (`is_turn_folded(turn_id) == true`),
+///   a publication is considered placed only if it is referenced by a complete
+///   labelled `shaman-visual` link in that Turn's final non-superseded Agent
+///   Message (the one standing outside the Turn Fold). A reference hidden in
+///   folded intermediate work or a Superseded Message never suppresses the
+///   fallback.
+/// - When a settled Turn's fold is open (`is_turn_folded(turn_id) == false`),
+///   placements inside disclosed Agent Messages of that Turn are already
+///   visible inline and suppress the duplicate fallback row.
 /// - Unplaced publications are anchored immediately after the final Agent
 ///   Message on `Completed` Turns, or at the Turn's last transcript entry on
 ///   `Failed` / `Interrupted` Turns (or when no final Agent Message exists),
 ///   even if Tool Calls are hidden or the Turn's work is folded.
-pub fn unplaced_turn_visuals(snapshot: &SessionSnapshot) -> Vec<UnplacedTurnVisual> {
+pub fn unplaced_turn_visuals_for_folds(
+    snapshot: &SessionSnapshot,
+    is_turn_folded: impl Fn(TurnId) -> bool,
+) -> Vec<UnplacedTurnVisual> {
     let session_visuals = SessionVisuals::of(snapshot);
     if session_visuals.is_empty() {
         return Vec::new();
@@ -451,6 +460,7 @@ pub fn unplaced_turn_visuals(snapshot: &SessionSnapshot) -> Vec<UnplacedTurnVisu
     struct TurnVisualState<'a> {
         last_position: usize,
         final_answer: Option<(usize, &'a Message)>,
+        agent_messages: Vec<&'a Message>,
         publications: Vec<(ActivityId, usize, PublishVisualResult)>,
     }
 
@@ -471,10 +481,14 @@ pub fn unplaced_turn_visuals(snapshot: &SessionSnapshot) -> Vec<UnplacedTurnVisu
                     TurnVisualState {
                         last_position: position,
                         final_answer: None,
+                        agent_messages: Vec::new(),
                         publications: Vec::new(),
                     }
                 });
                 state.last_position = position;
+                if message.role == MessageRole::Agent && !message.content.is_empty() {
+                    state.agent_messages.push(message);
+                }
                 if message.may_answer_its_turn() {
                     state.final_answer = Some((position, message));
                 }
@@ -494,6 +508,7 @@ pub fn unplaced_turn_visuals(snapshot: &SessionSnapshot) -> Vec<UnplacedTurnVisu
                     TurnVisualState {
                         last_position: position,
                         final_answer: None,
+                        agent_messages: Vec::new(),
                         publications: Vec::new(),
                     }
                 });
@@ -516,10 +531,21 @@ pub fn unplaced_turn_visuals(snapshot: &SessionSnapshot) -> Vec<UnplacedTurnVisu
         if state.publications.is_empty() {
             continue;
         }
-        let placed = state
-            .final_answer
-            .map(|(_, answer)| placed_visual_ids_in_message(&answer.content, &session_visuals))
-            .unwrap_or_default();
+        let placed = if is_turn_folded(turn_id) {
+            state
+                .final_answer
+                .map(|(_, answer)| placed_visual_ids_in_message(&answer.content, &session_visuals))
+                .unwrap_or_default()
+        } else {
+            let mut ids = HashSet::new();
+            for message in &state.agent_messages {
+                ids.extend(placed_visual_ids_in_message(
+                    &message.content,
+                    &session_visuals,
+                ));
+            }
+            ids
+        };
         let status = settled_turns[&turn_id];
         let after_transcript_position = match (status, state.final_answer) {
             (TurnStatus::Completed, Some((answer_pos, _))) => answer_pos,
@@ -671,7 +697,6 @@ fn flush_pending_markdown(
 fn read_top_level_block<'a>(
     first_event: Event<'a>,
     first_span: Range<usize>,
-    markdown: &str,
     visuals: &SessionVisuals,
     events: &mut pulldown_cmark::OffsetIter<'a>,
 ) -> TopLevelBlock {
@@ -821,8 +846,6 @@ fn read_top_level_block<'a>(
         next = events.next();
     }
 
-    // Clamp `span` to whole lines for consistency when slicing Markdown.
-    let _ = markdown;
     TopLevelBlock {
         span,
         is_paragraph,
@@ -1196,6 +1219,28 @@ mod tests {
         assert_eq!(unplaced[1].turn_id, t2);
         assert_eq!(unplaced[1].visual.visual_id, vis_3.visual_id);
         assert_eq!(unplaced[1].after_transcript_position, error_pos);
+
+        // When Turn 1's fold is open, its interim placement of vis_1 is already
+        // disclosed, so vis_1 is not duplicated as an unplaced fallback.
+        let with_t1_open = unplaced_turn_visuals_for_folds(&snapshot, |id| id != t1);
+        assert_eq!(with_t1_open.len(), 1);
+        assert_eq!(with_t1_open[0].turn_id, t2);
+        assert_eq!(with_t1_open[0].visual.visual_id, vis_3.visual_id);
+
+        // A later Turn's message may reuse a visual published in an earlier Turn.
+        let t3 = push_turn(&mut snapshot, TurnStatus::Completed);
+        let reuse_md = format!(
+            "Comparing against earlier run:\n\n{}",
+            vis_2.markdown_reference
+        );
+        push_agent_message(&mut snapshot, t3, MessageStatus::Completed, &reuse_md);
+        let catalog = SessionVisuals::of(&snapshot);
+        let reuse_segments = segment_agent_message_visuals(&reuse_md, &catalog);
+        assert_eq!(reuse_segments.len(), 2);
+        assert!(matches!(
+            &reuse_segments[1].kind,
+            MessageVisualSegmentKind::Visual(placed) if placed.visual.visual_id == vis_2.visual_id
+        ));
     }
 
     #[test]

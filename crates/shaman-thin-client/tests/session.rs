@@ -94,6 +94,9 @@ fn read_as(items: &[ConversationItem]) -> Vec<String> {
             ItemKind::Error { text } => format!("error: {text}"),
             ItemKind::Compaction { words, .. } => format!("compaction: {words}"),
             ItemKind::Refused { words, .. } => format!("refused: {words}"),
+            ItemKind::Visual {
+                title, description, ..
+            } => format!("visual: {title} — {description}"),
         })
         .collect()
 }

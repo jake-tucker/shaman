@@ -1094,6 +1094,128 @@ fn placed_visual_in_final_answer_avoids_duplicate_while_folded_or_superseded_wor
 }
 
 #[test]
+fn opening_turn_fold_suppresses_duplicate_unplaced_fallback_for_disclosed_visual() {
+    let mut snapshot = session(TurnStatus::Completed, vec![]);
+    let turn_id = snapshot.turns[0].id;
+    let prompt_id = push_msg(
+        &mut snapshot,
+        turn_id,
+        MessageRole::User,
+        MessageStatus::Completed,
+        "Compare charts",
+    );
+    let pub_a = push_visual_activity(
+        &mut snapshot,
+        turn_id,
+        "vis_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "Chart A",
+    );
+    let pub_b = push_visual_activity(
+        &mut snapshot,
+        turn_id,
+        "vis_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "Chart B",
+    );
+    let pub_c = push_visual_activity(
+        &mut snapshot,
+        turn_id,
+        "vis_cccccccccccccccccccccccccccccccc",
+        "Chart C",
+    );
+    let intermediate = push_msg(
+        &mut snapshot,
+        turn_id,
+        MessageRole::Agent,
+        MessageStatus::Completed,
+        "Draft:\n\n[Chart A](shaman-visual://vis_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)",
+    );
+    let final_answer = push_msg(
+        &mut snapshot,
+        turn_id,
+        MessageRole::Agent,
+        MessageStatus::Completed,
+        "Final:\n\n[Chart B](shaman-visual://vis_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb)",
+    );
+
+    let planner = TranscriptPlanner::default();
+    let mut view = View::opening_at(GroupPosture::Collapsed);
+
+    // Fold closed: Chart A (hidden in interim) and Chart C (never placed) both
+    // appear as unplaced fallbacks; Chart B is already in the final answer.
+    let closed_units = planner.units(0, &snapshot, &[], view.disclosure());
+    assert_eq!(
+        keys(&closed_units),
+        vec![
+            UnitKey::Message(prompt_id),
+            UnitKey::TurnFold(turn_id),
+            UnitKey::Message(final_answer),
+            UnitKey::UnplacedVisual(pub_a),
+            UnitKey::UnplacedVisual(pub_c),
+        ]
+    );
+
+    // Toggle Turn Fold open: interim message is disclosed inline, so Chart A's
+    // fallback disappears (no duplicate), while Chart C remains unplaced.
+    view.turns.toggle(turn_id);
+    let open_units = planner.units(0, &snapshot, &[], view.disclosure());
+    assert_eq!(
+        keys(&open_units),
+        vec![
+            UnitKey::Message(prompt_id),
+            UnitKey::TurnFold(turn_id),
+            UnitKey::Group(pub_a),
+            UnitKey::Message(intermediate),
+            UnitKey::Message(final_answer),
+            UnitKey::UnplacedVisual(pub_c),
+        ],
+        "opening the turn fold discloses Chart A inline and suppresses its duplicate fallback, while unplaced Chart C stays visible"
+    );
+
+    // With tool calls hidden while the fold is open, interim message is still
+    // disclosed so Chart A stays suppressed and Chart C stays visible.
+    view.settings.tool_call_visibility = shaman_protocol::ToolCallVisibility::Hidden;
+    let open_hidden_tools = planner.units(0, &snapshot, &[], view.disclosure());
+    assert_eq!(
+        keys(&open_hidden_tools),
+        vec![
+            UnitKey::Message(prompt_id),
+            UnitKey::TurnFold(turn_id),
+            UnitKey::Message(intermediate),
+            UnitKey::Message(final_answer),
+            UnitKey::UnplacedVisual(pub_c),
+        ]
+    );
+
+    // Folding the turn back closed restores Chart A's fallback row.
+    view.turns.toggle(turn_id);
+    let refolded_units = planner.units(0, &snapshot, &[], view.disclosure());
+    assert_eq!(
+        keys(&refolded_units),
+        vec![
+            UnitKey::Message(prompt_id),
+            UnitKey::TurnFold(turn_id),
+            UnitKey::Message(final_answer),
+            UnitKey::UnplacedVisual(pub_a),
+            UnitKey::UnplacedVisual(pub_c),
+        ]
+    );
+
+    // Open-by-default Turn Fold posture starts without duplicating Chart A.
+    let mut open_default = View::opening_at(GroupPosture::Collapsed);
+    open_default.turns.toggle_posture();
+    let open_default_units = planner.units(0, &snapshot, &[], open_default.disclosure());
+    assert!(
+        !keys(&open_default_units).contains(&UnitKey::UnplacedVisual(pub_a)),
+        "open-by-default turn fold must not duplicate Chart A"
+    );
+    assert!(
+        keys(&open_default_units).contains(&UnitKey::UnplacedVisual(pub_c)),
+        "unplaced Chart C stays visible when turn fold is open by default"
+    );
+    let _ = pub_b;
+}
+
+#[test]
 fn failed_and_interrupted_turns_append_unplaced_visuals_at_turn_end() {
     // Interrupted turn with a partial link cut off mid-stream.
     let mut interrupted = session(TurnStatus::Interrupted, vec![]);
