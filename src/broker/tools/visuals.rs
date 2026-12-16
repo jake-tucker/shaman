@@ -15,40 +15,52 @@ use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 
 use super::{
-    BrokerTool, BrokerTools, ProgressReporter, ToolAnswer, ToolCall, ToolImage, ToolProgress,
+    BrokerTool, BrokerTools, ProgressReporter, ToolAnswer, ToolCall, ToolContent, ToolProgress,
     ToolRefusal, takes_only,
 };
 use crate::{
     preview_browser::InstallProgress,
     protocol::{
         MAX_PUBLISHED_VISUAL_BYTES, MAX_VISUAL_DESCRIPTION_CHARS, MAX_VISUAL_TITLE_CHARS,
-        MIN_VISUAL_DESCRIPTION_CHARS, PreviewId,
+        MIN_VISUAL_DESCRIPTION_CHARS, PreviewAppearance, PreviewId,
     },
     visual_preview::{
         DEFAULT_VIEWPORT_WIDTH_PX, MAX_CAPTURE_HEIGHT_PX, MAX_EMBEDDED_IMAGE_BYTES,
-        MAX_HTML_FILE_BYTES, MAX_INLINE_HTML_BYTES, MAX_VIEWPORT_WIDTH_PX, MIN_VIEWPORT_WIDTH_PX,
-        PreviewFileScope, PreviewInput, PreviewParams, VIEWPORT_HEIGHT_UNITS_DISPLAY,
-        compact_file_basename, format_compact_bytes, truncate_chars,
+        MAX_HTML_FILE_BYTES, MAX_INLINE_HTML_BYTES, MAX_PREVIEW_VIEWPORTS,
+        MAX_VIEWPORT_LABEL_CHARS, MAX_VIEWPORT_WIDTH_PX, MIN_VIEWPORT_WIDTH_PX, PreviewFileScope,
+        PreviewInput, PreviewParams, PreviewScreenshotDelivery, PreviewViewportInput,
+        VIEWPORT_HEIGHT_UNITS_DISPLAY, compact_file_basename, format_compact_bytes, truncate_chars,
     },
 };
 
 pub(super) const DESCRIPTION: &str = "\
 Render an inline HTML document or a permitted HTML file privately on the owning server inside an \
-isolated, sandboxed headless browser and return a session-scoped preview_id, a PNG screenshot \
-content block, measured dimensions, and bounded diagnostics. Pass exactly one of \"html\" (inline \
-UTF-8 HTML string, up to 512 KiB) or \"file_path\" (absolute path to an .html or .htm file on the \
-owning server within this session's permitted scope, up to 2 MiB), plus optional \"viewport_width\" \
-(integer 240-1600 CSS pixels, default 760, the desktop transcript width). Permitted local PNG, \
-JPEG, GIF, and WebP images within the session's scope (up to 10 MiB each; 25 MiB complete document \
-excluding bundled libraries) are captured at preview time so the visual remains independent of \
-later file edits or deletions. Arbitrary local references and unapproved external scripts or styles \
-are rejected; when scope cannot be established, pass inline HTML with inline assets. The preview \
-runs offline with network, filesystem, host APIs, credentials, navigation, and Broker access \
-denied; viewport-height sizing units (vh, dvh, svh, lvh, vb, dvb, svb, lvb, vmin, vmax) are \
-rejected to prevent resize feedback loops. Screenshots are capped at 4,000 px high (setting \
-\"truncated\": true when content is taller). Unpublished previews remain private to your session \
-and are discarded when your turn settles. If the preview browser is unavailable, use Mermaid \
-diagrams or ordinary Markdown instead.";
+isolated, sandboxed headless browser and return one session-scoped preview_id, labelled PNG \
+screenshot content blocks, measured dimensions, readiness metadata, and bounded diagnostics per \
+viewport. Pass exactly one of \"html\" (inline UTF-8 HTML string, up to 512 KiB) or \"file_path\" \
+(absolute path to an .html or .htm file on the owning server within this session's permitted \
+scope, up to 2 MiB). Defaults to one desktop transcript viewport (760 CSS pixels, light \
+appearance). Optionally pass \"viewport_width\" (integer 240-1600 CSS pixels) and/or \
+\"appearance\" (\"light\" or \"dark\") for a single viewport, OR pass \"viewports\" (1 to 6 \
+objects with \"width\" 240-1600, optional \"appearance\" \"light\"/\"dark\", and optional \
+\"label\") to inspect responsive layouts and light/dark themes in one preview. The first included \
+viewport supplies the still preview if you publish the returned preview_id with publish_visual. \
+Permitted local PNG, JPEG, GIF, and WebP images within the session's scope (up to 10 MiB each; \
+25 MiB complete document excluding bundled libraries) are captured at preview time so the visual \
+remains independent of later file edits or deletions. Arbitrary local references and unapproved \
+external scripts or styles are rejected; when scope cannot be established, pass inline HTML with \
+inline assets. Readiness is detected automatically within a bounded deadline; pages may inspect \
+`window.shaman.isPreview` (`true`) and `window.shaman.appearance` (`\"light\"` or `\"dark\"`) and \
+optionally call `window.shaman.ready()` once a meaningful frame is drawn. Continuously animated \
+pages settle cleanly into a useful still, and Chart.js entrance animations are suppressed \
+automatically when present. The preview runs offline with network, filesystem, host APIs, \
+credentials, navigation, and Broker access denied; viewport-height sizing units (vh, dvh, svh, \
+lvh, vb, dvb, svb, lvb, vmin, vmax) are rejected to prevent resize feedback loops. Screenshots \
+are capped at 4,000 px high (setting \"truncated\": true when content is taller), and provider \
+payload limits are enforced explicitly (omitted screenshots are always flagged in diagnostics and \
+labels, never silently truncated). Unpublished previews remain private to your session and are \
+discarded when your turn settles. If the preview browser is unavailable, use Mermaid diagrams or \
+ordinary Markdown instead.";
 
 pub(super) fn input_schema() -> Value {
     json!({
@@ -82,11 +94,54 @@ pub(super) fn input_schema() -> Value {
                 "minimum": MIN_VIEWPORT_WIDTH_PX,
                 "maximum": MAX_VIEWPORT_WIDTH_PX,
                 "description": format!(
-                    "Viewport width in CSS pixels ({MIN_VIEWPORT_WIDTH_PX} to \
+                    "Single viewport width in CSS pixels ({MIN_VIEWPORT_WIDTH_PX} to \
                      {MAX_VIEWPORT_WIDTH_PX}; defaults to {DEFAULT_VIEWPORT_WIDTH_PX}, the \
-                     desktop transcript width). Capture height is capped at \
-                     {MAX_CAPTURE_HEIGHT_PX} px."
+                     desktop transcript width). Cannot be combined with `viewports`. Capture \
+                     height is capped at {MAX_CAPTURE_HEIGHT_PX} px."
                 ),
+            },
+            "appearance": {
+                "type": "string",
+                "enum": ["light", "dark"],
+                "description": "Default colour-scheme appearance override (\"light\" or \"dark\"; defaults to \"light\") emulated via `prefers-color-scheme` and exposed on `window.shaman.appearance`.",
+            },
+            "viewports": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": MAX_PREVIEW_VIEWPORTS,
+                "description": format!(
+                    "Multiple viewports (1 to {MAX_PREVIEW_VIEWPORTS}) to render and diagnose in \
+                     one preview call under a single preview_id. Cannot be combined with \
+                     `viewport_width`. The first included viewport provides the primary still \
+                     when published."
+                ),
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "width": {
+                            "type": "integer",
+                            "minimum": MIN_VIEWPORT_WIDTH_PX,
+                            "maximum": MAX_VIEWPORT_WIDTH_PX,
+                            "description": format!(
+                                "Viewport width in CSS pixels ({MIN_VIEWPORT_WIDTH_PX} to {MAX_VIEWPORT_WIDTH_PX})."
+                            ),
+                        },
+                        "appearance": {
+                            "type": "string",
+                            "enum": ["light", "dark"],
+                            "description": "Colour-scheme override for this viewport (defaults to top-level `appearance` or \"light\").",
+                        },
+                        "label": {
+                            "type": "string",
+                            "maxLength": MAX_VIEWPORT_LABEL_CHARS,
+                            "description": format!(
+                                "Optional short human-readable label (e.g. \"desktop-light\", \"phone-dark\", up to {MAX_VIEWPORT_LABEL_CHARS} chars); auto-generated when omitted."
+                            ),
+                        },
+                    },
+                    "required": ["width"],
+                    "additionalProperties": false,
+                },
             },
         },
         "additionalProperties": false,
@@ -130,6 +185,47 @@ pub(super) fn recorded_preview_arguments(arguments: &Value) -> Value {
     }
     if let Some(width) = obj.get("viewport_width").and_then(Value::as_u64) {
         kept.insert("viewport_width".to_owned(), json!(width));
+    }
+    if let Some(raw_app) = obj.get("appearance").and_then(Value::as_str)
+        && let Some(appearance) = PreviewAppearance::parse(raw_app)
+    {
+        kept.insert(
+            "appearance".to_owned(),
+            Value::String(appearance.as_str().to_owned()),
+        );
+    }
+    if let Some(Value::Array(items)) = obj.get("viewports")
+        && !items.is_empty()
+    {
+        let mut summaries = Vec::new();
+        for item in items.iter().take(MAX_PREVIEW_VIEWPORTS) {
+            if let Some(vp) = item.as_object()
+                && let Some(width) = vp.get("width").and_then(Value::as_u64)
+            {
+                let app = vp
+                    .get("appearance")
+                    .and_then(Value::as_str)
+                    .and_then(PreviewAppearance::parse)
+                    .map_or("light", PreviewAppearance::as_str);
+                summaries.push(format!("{width}px {app}"));
+            }
+        }
+        if !summaries.is_empty() {
+            let extra = items.len().saturating_sub(summaries.len());
+            let suffix = if extra > 0 {
+                format!(", +{extra} more")
+            } else {
+                String::new()
+            };
+            kept.insert(
+                "viewports".to_owned(),
+                Value::String(format!(
+                    "{} ({}{suffix})",
+                    items.len(),
+                    summaries.join(", ")
+                )),
+            );
+        }
     }
     Value::Object(kept)
 }
@@ -201,15 +297,22 @@ pub(super) fn recorded_publish_arguments(arguments: &Value) -> Value {
 
 impl BrokerTools {
     /// Answers `preview_visual`: renders isolated inline HTML or a permitted
-    /// HTML file (with captured local images) on the owning Server, stores the
-    /// private session-scoped preview, and returns compact structured
-    /// diagnostics alongside an actual PNG image content block.
+    /// HTML file (with captured local images) across one or more viewports on
+    /// the owning Server, stores the private session-scoped preview, and
+    /// returns compact structured diagnostics alongside labelled PNG image
+    /// content blocks.
     pub(super) async fn preview_visual(&self, call: ToolCall) -> Result<ToolAnswer, ToolRefusal> {
         let tool = BrokerTool::PreviewVisual;
         takes_only(
             tool,
             &call.arguments,
-            &["html", "file_path", "viewport_width"],
+            &[
+                "html",
+                "file_path",
+                "viewport_width",
+                "appearance",
+                "viewports",
+            ],
         )?;
 
         let html = match call.arguments.get("html") {
@@ -248,31 +351,113 @@ impl BrokerTools {
             (None, Some(path)) => PreviewInput::HtmlFile(PathBuf::from(path)),
         };
 
+        let default_appearance = match call.arguments.get("appearance") {
+            None | Some(Value::Null) => PreviewAppearance::Light,
+            Some(Value::String(raw)) => PreviewAppearance::parse(raw).ok_or_else(|| {
+                ToolRefusal::new(
+                    "preview_visual's `appearance` must be \"light\" or \"dark\".".to_owned(),
+                )
+            })?,
+            Some(_) => {
+                return Err(ToolRefusal::new(
+                    "preview_visual's `appearance` must be \"light\" or \"dark\".",
+                ));
+            }
+        };
+
         let viewport_width = match call.arguments.get("viewport_width") {
             None | Some(Value::Null) => None,
-            Some(Value::Number(number)) => match number.as_u64() {
-                Some(width) => {
-                    let width = u32::try_from(width).map_err(|_| {
+            Some(value) => Some(parse_viewport_width(value, "`viewport_width`")?),
+        };
+
+        let raw_viewports = match call.arguments.get("viewports") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(items)) => Some(items),
+            Some(_) => {
+                return Err(ToolRefusal::new(
+                    "preview_visual's `viewports` must be an array of viewport objects.",
+                ));
+            }
+        };
+
+        if viewport_width.is_some() && raw_viewports.is_some() {
+            return Err(ToolRefusal::new(
+                "preview_visual accepts either `viewports` or `viewport_width`, not both.",
+            ));
+        }
+
+        let viewports = match (viewport_width, raw_viewports) {
+            (Some(width), None) => vec![PreviewViewportInput {
+                label: None,
+                width,
+                appearance: None,
+            }],
+            (None, Some(items)) => {
+                if items.is_empty() {
+                    return Err(ToolRefusal::new(
+                        "preview_visual's `viewports` must contain at least one viewport.",
+                    ));
+                }
+                let mut parsed = Vec::with_capacity(items.len());
+                for (idx, item) in items.iter().enumerate() {
+                    let Some(obj) = item.as_object() else {
+                        return Err(ToolRefusal::new(format!(
+                            "preview_visual's `viewports[{idx}]` must be an object with `width`, \
+                             optional `appearance`, and optional `label`."
+                        )));
+                    };
+                    for key in obj.keys() {
+                        if !matches!(key.as_str(), "width" | "appearance" | "label") {
+                            return Err(ToolRefusal::new(format!(
+                                "preview_visual's `viewports[{idx}]` does not accept `{key}` \
+                                 (allowed keys: `width`, `appearance`, `label`)."
+                            )));
+                        }
+                    }
+                    let width_val = obj.get("width").ok_or_else(|| {
                         ToolRefusal::new(format!(
-                            "preview_visual's `viewport_width` must be between \
-                             {MIN_VIEWPORT_WIDTH_PX} and {MAX_VIEWPORT_WIDTH_PX} CSS pixels."
+                            "preview_visual's `viewports[{idx}]` requires `width` \
+                             ({MIN_VIEWPORT_WIDTH_PX} to {MAX_VIEWPORT_WIDTH_PX} CSS pixels)."
                         ))
                     })?;
-                    Some(width)
+                    let width =
+                        parse_viewport_width(width_val, &format!("`viewports[{idx}].width`"))?;
+                    let appearance = match obj.get("appearance") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(raw)) => {
+                            Some(PreviewAppearance::parse(raw).ok_or_else(|| {
+                                ToolRefusal::new(format!(
+                                    "preview_visual's `viewports[{idx}].appearance` must be \
+                                     \"light\" or \"dark\"."
+                                ))
+                            })?)
+                        }
+                        Some(_) => {
+                            return Err(ToolRefusal::new(format!(
+                                "preview_visual's `viewports[{idx}].appearance` must be \"light\" \
+                                 or \"dark\"."
+                            )));
+                        }
+                    };
+                    let label = match obj.get("label") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(raw)) => Some(raw.clone()),
+                        Some(_) => {
+                            return Err(ToolRefusal::new(format!(
+                                "preview_visual's `viewports[{idx}].label` must be a string."
+                            )));
+                        }
+                    };
+                    parsed.push(PreviewViewportInput {
+                        label,
+                        width,
+                        appearance,
+                    });
                 }
-                None => {
-                    return Err(ToolRefusal::new(format!(
-                        "preview_visual's `viewport_width` must be a whole number of CSS pixels \
-                         between {MIN_VIEWPORT_WIDTH_PX} and {MAX_VIEWPORT_WIDTH_PX}."
-                    )));
-                }
-            },
-            Some(_) => {
-                return Err(ToolRefusal::new(format!(
-                    "preview_visual's `viewport_width` must be an integer between \
-                     {MIN_VIEWPORT_WIDTH_PX} and {MAX_VIEWPORT_WIDTH_PX}."
-                )));
+                parsed
             }
+            (None, None) => Vec::new(),
+            (Some(_), Some(_)) => unreachable!("checked above"),
         };
 
         let Some(service) = &self.visual_previews else {
@@ -317,7 +502,8 @@ impl BrokerTools {
                 PreviewParams {
                     input,
                     scope,
-                    viewport_width,
+                    viewports,
+                    default_appearance,
                 },
                 move || sessions.preview_still_live(session_id, turn_id),
                 |progress| {
@@ -344,14 +530,22 @@ impl BrokerTools {
 
         let structured = serde_json::to_value(&outcome.diagnostics)
             .expect("preview visual diagnostics always serialize");
-        let png_base64 = base64::engine::general_purpose::STANDARD.encode(&outcome.png);
-        Ok(ToolAnswer::with_images(
-            structured,
-            vec![ToolImage {
-                base64_data: png_base64,
-                mime_type: "image/png",
-            }],
-        ))
+        let mut extras = Vec::with_capacity(outcome.deliveries.len() * 2);
+        for delivery in outcome.deliveries {
+            match delivery {
+                PreviewScreenshotDelivery::Included { label_text, png } => {
+                    extras.push(ToolContent::Text(label_text));
+                    extras.push(ToolContent::Image {
+                        base64_data: base64::engine::general_purpose::STANDARD.encode(&png),
+                        mime_type: "image/png",
+                    });
+                }
+                PreviewScreenshotDelivery::Omitted { label_text } => {
+                    extras.push(ToolContent::Text(label_text));
+                }
+            }
+        }
+        Ok(ToolAnswer::with_extras(structured, extras))
     }
 
     /// Answers `publish_visual`: commits the exact previewed document, captured
@@ -428,6 +622,27 @@ impl BrokerTools {
             .map_err(|error| ToolRefusal::new(error.to_string()))?;
 
         Ok(serde_json::to_value(&published).expect("publish visual result always serializes"))
+    }
+}
+
+fn parse_viewport_width(value: &Value, field_name: &str) -> Result<u32, ToolRefusal> {
+    match value {
+        Value::Number(number) => match number.as_u64() {
+            Some(width) => u32::try_from(width).map_err(|_| {
+                ToolRefusal::new(format!(
+                    "preview_visual's {field_name} must be between {MIN_VIEWPORT_WIDTH_PX} and \
+                     {MAX_VIEWPORT_WIDTH_PX} CSS pixels."
+                ))
+            }),
+            None => Err(ToolRefusal::new(format!(
+                "preview_visual's {field_name} must be a whole number of CSS pixels between \
+                 {MIN_VIEWPORT_WIDTH_PX} and {MAX_VIEWPORT_WIDTH_PX}."
+            ))),
+        },
+        _ => Err(ToolRefusal::new(format!(
+            "preview_visual's {field_name} must be an integer between {MIN_VIEWPORT_WIDTH_PX} and \
+             {MAX_VIEWPORT_WIDTH_PX}."
+        ))),
     }
 }
 
@@ -635,5 +850,23 @@ mod tests {
             );
             assert_eq!(file_recorded["viewport_width"], json!(900));
         }
+
+        let multi_args = json!({
+            "html": secret_html,
+            "viewports": [
+                { "width": 760, "appearance": "light", "label": "desktop" },
+                { "width": 390, "appearance": "dark", "label": "phone" },
+            ],
+        });
+        let multi_recorded = recorded_preview_arguments(&multi_args);
+        assert!(
+            !multi_recorded
+                .to_string()
+                .contains("RAW_SECRET_PAYLOAD_DO_NOT_RECORD")
+        );
+        assert_eq!(
+            multi_recorded["viewports"],
+            json!("2 (760px light, 390px dark)")
+        );
     }
 }

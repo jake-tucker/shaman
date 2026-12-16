@@ -57,7 +57,8 @@ use super::{
     BROKER_PATH, BrokerAccess, BrokerCaller, BrokerCalls, BrokerProfile,
     access::CallNames,
     tools::{
-        BrokerTool, BrokerTools, ProgressReporter, ToolCall, ToolProgress, any_forge_tool_offered,
+        BrokerTool, BrokerTools, ProgressReporter, ToolCall, ToolContent, ToolProgress,
+        any_forge_tool_offered,
     },
 };
 use crate::provider::{ProviderSubagentId, wait_for_shutdown};
@@ -428,10 +429,16 @@ impl ServerHandler for BrokerServer {
         let result = match answered {
             Ok(answer) => {
                 let mut result = CallToolResult::structured(answer.structured);
-                for image in answer.images {
-                    result
-                        .content
-                        .push(ContentBlock::image(image.base64_data, image.mime_type));
+                for extra in answer.extras {
+                    match extra {
+                        ToolContent::Text(text) => result.content.push(ContentBlock::text(text)),
+                        ToolContent::Image {
+                            base64_data,
+                            mime_type,
+                        } => result
+                            .content
+                            .push(ContentBlock::image(base64_data, mime_type)),
+                    }
                 }
                 result
             }

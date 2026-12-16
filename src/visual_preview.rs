@@ -40,7 +40,7 @@ pub use document::{
     prepare_preview_document,
 };
 pub use store::{CapturedVisualAsset, StoredPreview};
-pub(crate) use validation::VIEWPORT_HEIGHT_UNITS_DISPLAY;
+pub(crate) use validation::{VIEWPORT_HEIGHT_UNITS_DISPLAY, document_references_shaman_ready};
 
 use crate::{
     attachments::describe_picture,
@@ -51,10 +51,11 @@ use crate::{
     },
     protocol::{
         AttachmentKind, MAX_PUBLISHED_VISUAL_BYTES, MAX_VISUAL_DESCRIPTION_CHARS,
-        MAX_VISUAL_TITLE_CHARS, MIN_VISUAL_DESCRIPTION_CHARS, PreviewBrowserMode,
-        PreviewConsoleEntry, PreviewId, PreviewResourceIssue, PreviewScriptException,
+        MAX_VISUAL_TITLE_CHARS, MIN_VISUAL_DESCRIPTION_CHARS, PreviewAppearance,
+        PreviewBrowserMode, PreviewConsoleEntry, PreviewId, PreviewReadiness, PreviewReadinessKind,
+        PreviewResourceIssue, PreviewScriptException, PreviewViewportDiagnostics,
         PreviewVisualDiagnostics, PublishVisualResult, SessionId, SettingsSnapshot, TurnId,
-        VisualAssetBinding, VisualId, VisualMeasurements,
+        VisualAssetBinding, VisualId, VisualMeasurements, format_viewport_screenshot_label,
     },
     sessions::SessionStore,
     storage::{NewPublishedVisual, NewVisualAsset, StorageRepository},
@@ -69,6 +70,12 @@ pub const MIN_VIEWPORT_WIDTH_PX: u32 = 240;
 /// Maximum supported viewport width in CSS pixels.
 pub const MAX_VIEWPORT_WIDTH_PX: u32 = 1_600;
 
+/// Maximum number of viewports checked in a single `preview_visual` call.
+pub const MAX_PREVIEW_VIEWPORTS: usize = 6;
+
+/// Maximum length in Unicode scalar values of a caller-supplied viewport label.
+pub const MAX_VIEWPORT_LABEL_CHARS: usize = 48;
+
 /// Maximum inline HTML payload size in bytes (512 KiB).
 pub const MAX_INLINE_HTML_BYTES: usize = 512 * 1024;
 
@@ -77,6 +84,21 @@ pub const MAX_CAPTURE_HEIGHT_PX: u32 = 4_000;
 
 /// Default execution timeout per preview call (20 seconds).
 pub const DEFAULT_PREVIEW_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Default bounded readiness deadline per viewport (3 seconds).
+pub const DEFAULT_READINESS_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Default bounded settle window for continuously animated pages (350 ms).
+pub const DEFAULT_AUTO_ANIMATION_SETTLE: Duration = Duration::from_millis(350);
+
+/// Default maximum encoded base64 size for any single screenshot returned in an
+/// MCP tool result (3 MiB base64 ≈ 2.25 MiB raw PNG, safely below provider
+/// per-image limits).
+pub const DEFAULT_MAX_TOOL_IMAGE_BYTES: usize = 3 * 1024 * 1024;
+
+/// Default maximum total encoded MCP tool result payload across diagnostics
+/// JSON, screenshot labels, and base64 PNG image blocks (4 MiB).
+pub const DEFAULT_MAX_TOOL_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
 
 /// Default overall timeout for automatic preview browser preparation
 /// (600 seconds — below the 900-second harness ceiling so calls stay pending
@@ -110,22 +132,91 @@ pub const MAX_RESOURCE_URL_CHARS: usize = 300;
 /// PNG file signature verified on every returned screenshot.
 pub const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
 
+/// Caller-supplied viewport request before label normalization and validation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PreviewViewportInput {
+    pub label: Option<String>,
+    pub width: u32,
+    pub appearance: Option<PreviewAppearance>,
+}
+
+/// Validated, normalized viewport specification passed to a [`VisualPreviewRunner`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PreviewViewportSpec {
+    pub label: String,
+    pub width: u32,
+    pub appearance: PreviewAppearance,
+}
+
+impl PreviewViewportSpec {
+    /// Default desktop transcript viewport (`760 px`, light appearance).
+    pub fn default_desktop() -> Self {
+        Self {
+            label: "desktop".to_owned(),
+            width: DEFAULT_VIEWPORT_WIDTH_PX,
+            appearance: PreviewAppearance::Light,
+        }
+    }
+}
+
 /// Parameters passed to a [`VisualPreviewRunner`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PreviewRequest {
     pub html: String,
-    pub viewport_width: u32,
+    pub viewports: Vec<PreviewViewportSpec>,
     pub assets: Vec<CapturedVisualAsset>,
+    pub readiness_timeout: Duration,
+    pub auto_animation_settle: Duration,
 }
 
-/// Raw capture and diagnostics produced by a [`VisualPreviewRunner`].
+impl PreviewRequest {
+    /// Convenience constructor for a single-viewport preview request with
+    /// default readiness timings.
+    pub fn single(
+        html: String,
+        viewport_width: u32,
+        appearance: PreviewAppearance,
+        assets: Vec<CapturedVisualAsset>,
+    ) -> Self {
+        let label = match (viewport_width, appearance) {
+            (DEFAULT_VIEWPORT_WIDTH_PX, PreviewAppearance::Light) => "desktop".to_owned(),
+            (DEFAULT_VIEWPORT_WIDTH_PX, PreviewAppearance::Dark) => "desktop-dark".to_owned(),
+            (width, PreviewAppearance::Light) => format!("{width}px"),
+            (width, PreviewAppearance::Dark) => format!("{width}px-dark"),
+        };
+        Self {
+            html,
+            viewports: vec![PreviewViewportSpec {
+                label,
+                width: viewport_width,
+                appearance,
+            }],
+            assets,
+            readiness_timeout: DEFAULT_READINESS_TIMEOUT,
+            auto_animation_settle: DEFAULT_AUTO_ANIMATION_SETTLE,
+        }
+    }
+
+    /// Primary viewport width (first viewport, defaulting to desktop width).
+    pub fn primary_viewport_width(&self) -> u32 {
+        self.viewports
+            .first()
+            .map_or(DEFAULT_VIEWPORT_WIDTH_PX, |vp| vp.width)
+    }
+}
+
+/// Raw capture and diagnostics for one rendered viewport produced by a
+/// [`VisualPreviewRunner`].
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PreviewRenderOutput {
-    pub png: Vec<u8>,
+pub struct PreviewViewportRenderOutput {
+    pub label: String,
     pub viewport_width: u32,
+    pub appearance: PreviewAppearance,
+    pub png: Vec<u8>,
     pub content_width: u32,
     pub content_height: u32,
     pub captured_height: u32,
+    pub readiness: PreviewReadiness,
     pub console: Vec<PreviewConsoleEntry>,
     pub console_truncated: bool,
     pub exceptions: Vec<PreviewScriptException>,
@@ -134,6 +225,21 @@ pub struct PreviewRenderOutput {
     pub blocked_resources_truncated: bool,
     pub missing_resources: Vec<PreviewResourceIssue>,
     pub missing_resources_truncated: bool,
+}
+
+/// Raw captures and diagnostics across all requested viewports produced by a
+/// [`VisualPreviewRunner`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PreviewRenderOutput {
+    pub viewports: Vec<PreviewViewportRenderOutput>,
+}
+
+impl PreviewRenderOutput {
+    pub fn single(viewport: PreviewViewportRenderOutput) -> Self {
+        Self {
+            viewports: vec![viewport],
+        }
+    }
 }
 
 /// Actionable failure returned when a visual preview cannot be produced.
@@ -193,6 +299,11 @@ pub enum PreviewError {
     ConcurrencyBusy(Duration),
     ExecutionFailed(String),
     InvalidScreenshot(String),
+    PayloadTooLarge {
+        bytes: usize,
+        limit: usize,
+        viewport_count: usize,
+    },
 }
 
 impl fmt::Display for PreviewError {
@@ -296,6 +407,23 @@ impl fmt::Display for PreviewError {
                 f,
                 "Visual preview did not produce a valid PNG screenshot: {reason}. {FALLBACK_NOTE}"
             ),
+            Self::PayloadTooLarge {
+                bytes,
+                limit,
+                viewport_count,
+            } => write!(
+                f,
+                "Visual preview screenshot payload is {} ({bytes} bytes), exceeding the provider \
+                 payload limit of {} ({limit} bytes) across {viewport_count} {}. Reduce image \
+                 detail, content height, or viewport width, or preview fewer viewports per call.",
+                format_compact_bytes(*bytes),
+                format_compact_bytes(*limit),
+                if *viewport_count == 1 {
+                    "viewport"
+                } else {
+                    "viewports"
+                }
+            ),
         }
     }
 }
@@ -317,14 +445,36 @@ pub trait VisualPreviewRunner: Send + Sync {
 pub struct PreviewParams {
     pub input: PreviewInput,
     pub scope: Result<PreviewFileScope, String>,
-    pub viewport_width: Option<u32>,
+    pub viewports: Vec<PreviewViewportInput>,
+    pub default_appearance: PreviewAppearance,
 }
 
-/// Successful output returned by [`VisualPreviewService::preview_inline`].
+/// One viewport screenshot entry delivered in the MCP `preview_visual` answer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PreviewScreenshotDelivery {
+    /// Screenshot fits within provider payload limits and is returned beside
+    /// its human-readable label.
+    Included { label_text: String, png: Vec<u8> },
+    /// Screenshot was omitted explicitly to stay within provider payload limits;
+    /// `label_text` tells the calling Agent which viewport was omitted and why.
+    Omitted { label_text: String },
+}
+
+/// Successful output returned by [`VisualPreviewService::preview_with_progress`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PreviewSuccess {
     pub diagnostics: PreviewVisualDiagnostics,
-    pub png: Vec<u8>,
+    pub deliveries: Vec<PreviewScreenshotDelivery>,
+}
+
+impl PreviewSuccess {
+    /// Returns the first included PNG screenshot bytes, when present.
+    pub fn primary_png(&self) -> Option<&[u8]> {
+        self.deliveries.iter().find_map(|delivery| match delivery {
+            PreviewScreenshotDelivery::Included { png, .. } => Some(png.as_slice()),
+            PreviewScreenshotDelivery::Omitted { .. } => None,
+        })
+    }
 }
 
 /// Runtime limits and timings for [`VisualPreviewService`], injectable for tests.
@@ -332,9 +482,13 @@ pub struct PreviewSuccess {
 pub struct VisualPreviewConfig {
     pub timeout: Duration,
     pub install_timeout: Duration,
+    pub readiness_timeout: Duration,
+    pub auto_animation_settle: Duration,
     pub max_concurrent: usize,
     pub ttl: Duration,
     pub sweep_interval: Duration,
+    pub max_tool_image_bytes: usize,
+    pub max_tool_payload_bytes: usize,
 }
 
 impl Default for VisualPreviewConfig {
@@ -342,9 +496,13 @@ impl Default for VisualPreviewConfig {
         Self {
             timeout: DEFAULT_PREVIEW_TIMEOUT,
             install_timeout: DEFAULT_PREVIEW_INSTALL_TIMEOUT,
+            readiness_timeout: DEFAULT_READINESS_TIMEOUT,
+            auto_animation_settle: DEFAULT_AUTO_ANIMATION_SETTLE,
             max_concurrent: DEFAULT_MAX_CONCURRENT_PREVIEWS,
             ttl: DEFAULT_PREVIEW_TTL,
             sweep_interval: DEFAULT_PREVIEW_SWEEP_INTERVAL,
+            max_tool_image_bytes: DEFAULT_MAX_TOOL_IMAGE_BYTES,
+            max_tool_payload_bytes: DEFAULT_MAX_TOOL_PAYLOAD_BYTES,
         }
     }
 }
@@ -820,13 +978,23 @@ impl VisualPreviewService {
         still_live: impl FnOnce() -> bool,
         on_progress: impl FnMut(InstallProgress),
     ) -> Result<PreviewSuccess, PreviewError> {
+        let viewports = viewport_width
+            .map(|width| {
+                vec![PreviewViewportInput {
+                    label: None,
+                    width,
+                    appearance: None,
+                }]
+            })
+            .unwrap_or_default();
         self.preview_with_progress(
             session_id,
             turn_id,
             PreviewParams {
                 input: PreviewInput::InlineHtml(html),
                 scope: Err("the calling session has no established execution directory".to_owned()),
-                viewport_width,
+                viewports,
+                default_appearance: PreviewAppearance::Light,
             },
             still_live,
             on_progress,
@@ -837,8 +1005,8 @@ impl VisualPreviewService {
     /// Validates and prepares either inline HTML or a permitted file-backed
     /// HTML document (capturing any embedded local PNG, JPEG, GIF, or WebP
     /// images inside `params.scope`), prepares the managed browser as policy
-    /// permits, renders in isolation, and stores the private session-scoped
-    /// preview.
+    /// permits, renders all requested viewports in isolation, applies explicit
+    /// provider payload limits, and stores the private session-scoped preview.
     pub async fn preview_with_progress(
         &self,
         session_id: SessionId,
@@ -854,12 +1022,14 @@ impl VisualPreviewService {
         let PreviewParams {
             input,
             scope,
-            viewport_width,
+            viewports,
+            default_appearance,
         } = params;
-        let viewport_width = viewport_width.unwrap_or(DEFAULT_VIEWPORT_WIDTH_PX);
+        let resolved_viewports = validation::resolve_viewports(viewports, default_appearance)?;
+        let primary_width = resolved_viewports[0].width;
         let prepared = tokio::task::spawn_blocking(move || {
             let scope_ref = scope.as_ref().map_err(String::as_str);
-            prepare_preview_document(&input, viewport_width, scope_ref)
+            prepare_preview_document(&input, primary_width, scope_ref)
         })
         .await
         .map_err(|error| {
@@ -897,124 +1067,129 @@ impl VisualPreviewService {
 
         let request = PreviewRequest {
             html: prepared.html.clone(),
-            viewport_width,
+            viewports: resolved_viewports.clone(),
             assets: prepared.assets.clone(),
+            readiness_timeout: self.config.readiness_timeout,
+            auto_animation_settle: self.config.auto_animation_settle,
         };
         let rendered = tokio::time::timeout(remaining, self.runner.render(&request, remaining))
             .await
             .map_err(|_| PreviewError::TimedOut(self.config.timeout))??;
 
-        if !is_valid_png(&rendered.png) {
-            return Err(PreviewError::InvalidScreenshot(
-                "captured bytes did not have a PNG header".to_owned(),
-            ));
+        if rendered.viewports.len() != resolved_viewports.len() {
+            return Err(PreviewError::ExecutionFailed(format!(
+                "preview runner returned {} viewport results for {} requested viewports",
+                rendered.viewports.len(),
+                resolved_viewports.len()
+            )));
         }
 
-        let captured_height = rendered.captured_height.clamp(1, MAX_CAPTURE_HEIGHT_PX);
-        let content_height = rendered.content_height;
-        let truncated = content_height > MAX_CAPTURE_HEIGHT_PX || content_height > captured_height;
-        let content_width = rendered.content_width;
-        let horizontal_overflow = content_width > viewport_width;
+        let mut viewport_diags = Vec::with_capacity(rendered.viewports.len());
+        let mut viewport_pngs = Vec::with_capacity(rendered.viewports.len());
 
-        let (console, console_truncated) =
-            bound_console(rendered.console, rendered.console_truncated);
-        let (exceptions, exceptions_truncated) =
-            bound_exceptions(rendered.exceptions, rendered.exceptions_truncated);
-        let (blocked_resources, blocked_resources_truncated) = bound_resources(
-            rendered.blocked_resources,
-            rendered.blocked_resources_truncated,
-        );
-        let (missing_resources, missing_resources_truncated) = bound_resources(
-            rendered.missing_resources,
-            rendered.missing_resources_truncated,
-        );
+        for (spec, raw) in resolved_viewports.iter().zip(rendered.viewports) {
+            if !is_valid_png(&raw.png) {
+                return Err(PreviewError::InvalidScreenshot(format!(
+                    "captured bytes for viewport `{}` did not have a PNG header",
+                    spec.label
+                )));
+            }
 
-        let mut warnings = Vec::new();
-        if truncated {
-            warnings.push(format!(
-                "Screenshot was truncated at {captured_height} px height (full content height is \
-                 {content_height} px; cap is {MAX_CAPTURE_HEIGHT_PX} px)."
-            ));
-        }
-        if horizontal_overflow {
-            warnings.push(format!(
-                "Content overflows horizontally ({content_width} px > {viewport_width} px viewport)."
-            ));
-        }
-        if !blocked_resources.is_empty() {
-            let count = blocked_resources.len();
-            let noun = if count == 1 {
-                "resource was"
-            } else {
-                "resources were"
-            };
-            warnings.push(format!(
-                "{count} external or isolated {noun} blocked during preview."
-            ));
-        }
-        if !missing_resources.is_empty() {
-            let count = missing_resources.len();
-            let noun = if count == 1 {
-                "resource was"
-            } else {
-                "resources were"
-            };
-            warnings.push(format!(
-                "{count} {noun} missing or failed to load during preview."
-            ));
-        }
-        if !exceptions.is_empty() {
-            let count = exceptions.len();
-            let noun = if count == 1 {
-                "uncaught script exception"
-            } else {
-                "uncaught script exceptions"
-            };
-            warnings.push(format!("{count} {noun} occurred during preview."));
+            let viewport_width = spec.width;
+            let appearance = spec.appearance;
+            let captured_height = raw.captured_height.clamp(1, MAX_CAPTURE_HEIGHT_PX);
+            let content_height = raw.content_height;
+            let truncated =
+                content_height > MAX_CAPTURE_HEIGHT_PX || content_height > captured_height;
+            let content_width = raw.content_width;
+            let horizontal_overflow = content_width > viewport_width;
+
+            let (console, console_truncated) = bound_console(raw.console, raw.console_truncated);
+            let (exceptions, exceptions_truncated) =
+                bound_exceptions(raw.exceptions, raw.exceptions_truncated);
+            let (blocked_resources, blocked_resources_truncated) =
+                bound_resources(raw.blocked_resources, raw.blocked_resources_truncated);
+            let (missing_resources, missing_resources_truncated) =
+                bound_resources(raw.missing_resources, raw.missing_resources_truncated);
+
+            let warnings = build_viewport_warnings(
+                viewport_width,
+                content_width,
+                content_height,
+                captured_height,
+                truncated,
+                horizontal_overflow,
+                raw.readiness,
+                &blocked_resources,
+                &missing_resources,
+                &exceptions,
+            );
+
+            viewport_diags.push(PreviewViewportDiagnostics {
+                label: spec.label.clone(),
+                viewport_width,
+                appearance,
+                content_width,
+                content_height,
+                captured_height,
+                truncated,
+                horizontal_overflow,
+                readiness: raw.readiness,
+                screenshot_included: true,
+                screenshot_bytes: raw.png.len() as u64,
+                screenshot_omitted_reason: None,
+                console,
+                console_truncated,
+                exceptions,
+                exceptions_truncated,
+                blocked_resources,
+                blocked_resources_truncated,
+                missing_resources,
+                missing_resources_truncated,
+                warnings,
+            });
+            viewport_pngs.push(raw.png);
         }
 
         let preview_id = PreviewId::fresh();
+        let (diagnostics, deliveries, primary_index) = build_bounded_preview_response(
+            preview_id.clone(),
+            viewport_diags,
+            viewport_pngs,
+            self.config.max_tool_image_bytes,
+            self.config.max_tool_payload_bytes,
+        )?;
+
+        let primary_vp = &diagnostics.viewports[primary_index];
+        let primary_png = match &deliveries[primary_index] {
+            PreviewScreenshotDelivery::Included { png, .. } => png.as_slice(),
+            PreviewScreenshotDelivery::Omitted { .. } => {
+                unreachable!("primary_index always points to an included screenshot")
+            }
+        };
+
         let stored = StoredPreview {
-            id: preview_id.clone(),
+            id: preview_id,
             session_id,
             turn_id,
             html: Arc::from(prepared.html),
-            png: Arc::from(rendered.png.as_slice()),
+            png: Arc::from(primary_png),
             assets: prepared.assets,
-            viewport_width,
-            content_width,
-            content_height,
-            captured_height,
-            truncated,
-            horizontal_overflow,
+            viewport_width: primary_vp.viewport_width,
+            content_width: primary_vp.content_width,
+            content_height: primary_vp.content_height,
+            captured_height: primary_vp.captured_height,
+            truncated: primary_vp.truncated,
+            horizontal_overflow: primary_vp.horizontal_overflow,
             created_at: self.clock.now(),
         };
         if still_live() {
             let _ = self.store.insert_if_generation(stored, start_generation);
         }
 
-        let diagnostics = PreviewVisualDiagnostics {
-            preview_id,
-            viewport_width,
-            content_width,
-            content_height,
-            captured_height,
-            truncated,
-            horizontal_overflow,
-            console,
-            console_truncated,
-            exceptions,
-            exceptions_truncated,
-            blocked_resources,
-            blocked_resources_truncated,
-            missing_resources,
-            missing_resources_truncated,
-            warnings,
-        };
-
         Ok(PreviewSuccess {
             diagnostics,
-            png: rendered.png,
+            deliveries,
         })
     }
 
@@ -1180,6 +1355,300 @@ impl VisualPreviewService {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_viewport_warnings(
+    viewport_width: u32,
+    content_width: u32,
+    content_height: u32,
+    captured_height: u32,
+    truncated: bool,
+    horizontal_overflow: bool,
+    readiness: PreviewReadiness,
+    blocked_resources: &[PreviewResourceIssue],
+    missing_resources: &[PreviewResourceIssue],
+    exceptions: &[PreviewScriptException],
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if truncated {
+        warnings.push(format!(
+            "Screenshot was truncated at {captured_height} px height (full content height is \
+             {content_height} px; cap is {MAX_CAPTURE_HEIGHT_PX} px)."
+        ));
+    }
+    if horizontal_overflow {
+        warnings.push(format!(
+            "Content overflows horizontally ({content_width} px > {viewport_width} px viewport)."
+        ));
+    }
+    if readiness.timed_out {
+        let elapsed_s = f64::from(readiness.elapsed_ms) / 1000.0;
+        let reason = match readiness.kind {
+            PreviewReadinessKind::Deadline => "did not signal readiness before the deadline",
+            _ => "did not settle before the readiness deadline",
+        };
+        warnings.push(format!(
+            "Page {reason} ({elapsed_s:.1}s); captured the current frame."
+        ));
+    }
+    if !blocked_resources.is_empty() {
+        let count = blocked_resources.len();
+        let noun = if count == 1 {
+            "resource was"
+        } else {
+            "resources were"
+        };
+        warnings.push(format!(
+            "{count} external or isolated {noun} blocked during preview."
+        ));
+    }
+    if !missing_resources.is_empty() {
+        let count = missing_resources.len();
+        let noun = if count == 1 {
+            "resource was"
+        } else {
+            "resources were"
+        };
+        warnings.push(format!(
+            "{count} {noun} missing or failed to load during preview."
+        ));
+    }
+    if !exceptions.is_empty() {
+        let count = exceptions.len();
+        let noun = if count == 1 {
+            "uncaught script exception"
+        } else {
+            "uncaught script exceptions"
+        };
+        warnings.push(format!("{count} {noun} occurred during preview."));
+    }
+    warnings
+}
+
+fn base64_encoded_len(raw_bytes: usize) -> usize {
+    raw_bytes.div_ceil(3).saturating_mul(4)
+}
+
+fn build_bounded_preview_response(
+    preview_id: PreviewId,
+    mut viewport_diags: Vec<PreviewViewportDiagnostics>,
+    viewport_pngs: Vec<Vec<u8>>,
+    max_tool_image_bytes: usize,
+    max_tool_payload_bytes: usize,
+) -> Result<
+    (
+        PreviewVisualDiagnostics,
+        Vec<PreviewScreenshotDelivery>,
+        usize,
+    ),
+    PreviewError,
+> {
+    let total_viewports = viewport_diags.len();
+    debug_assert_eq!(total_viewports, viewport_pngs.len());
+    debug_assert!(total_viewports >= 1);
+
+    let b64_lens: Vec<usize> = viewport_pngs
+        .iter()
+        .map(|png| base64_encoded_len(png.len()))
+        .collect();
+
+    // First estimate base JSON size + label overhead without omitting anything.
+    let base_diagnostics = assemble_diagnostics(
+        preview_id.clone(),
+        &viewport_diags,
+        false,
+        total_viewports,
+        0,
+        0,
+        max_tool_payload_bytes,
+    );
+    let base_json_bytes = serde_json::to_string(&base_diagnostics).map_or(0, |s| s.len());
+    let mut used_bytes = base_json_bytes;
+    let mut included_flags = vec![false; total_viewports];
+
+    for idx in 0..total_viewports {
+        let img_b64 = b64_lens[idx];
+        let label_len =
+            format_viewport_screenshot_label(idx, total_viewports, &viewport_diags[idx]).len();
+        if img_b64 > max_tool_image_bytes {
+            viewport_diags[idx].screenshot_included = false;
+            viewport_diags[idx].screenshot_omitted_reason = Some(format!(
+                "screenshot encoded size ({}) exceeds per-image provider payload limit ({})",
+                format_compact_bytes(img_b64),
+                format_compact_bytes(max_tool_image_bytes)
+            ));
+        } else if used_bytes.saturating_add(img_b64).saturating_add(label_len)
+            > max_tool_payload_bytes
+        {
+            viewport_diags[idx].screenshot_included = false;
+            viewport_diags[idx].screenshot_omitted_reason = Some(format!(
+                "adding this screenshot ({}) would exceed the provider payload limit ({})",
+                format_compact_bytes(img_b64),
+                format_compact_bytes(max_tool_payload_bytes)
+            ));
+        } else {
+            included_flags[idx] = true;
+            used_bytes = used_bytes.saturating_add(img_b64).saturating_add(label_len);
+        }
+    }
+
+    // Reconcile final serialized JSON + label + image bytes so adding omission
+    // warnings cannot silently push the total past `max_tool_payload_bytes`.
+    loop {
+        let included_count = included_flags.iter().filter(|&&inc| inc).count();
+        if included_count == 0 {
+            let total_img_bytes: usize = b64_lens.iter().copied().sum();
+            let total_needed = base_json_bytes.saturating_add(total_img_bytes);
+            let single_image_exceeded = total_viewports == 1 && b64_lens[0] > max_tool_image_bytes;
+            let (bytes, limit) = if single_image_exceeded {
+                (b64_lens[0], max_tool_image_bytes)
+            } else {
+                (total_needed, max_tool_payload_bytes)
+            };
+            return Err(PreviewError::PayloadTooLarge {
+                bytes,
+                limit,
+                viewport_count: total_viewports,
+            });
+        }
+
+        let omitted_count = total_viewports - included_count;
+        let payload_limited = omitted_count > 0;
+        let label_bytes: usize = viewport_diags
+            .iter()
+            .enumerate()
+            .map(|(idx, vp)| format_viewport_screenshot_label(idx, total_viewports, vp).len())
+            .sum();
+        let included_img_bytes: usize = b64_lens
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| included_flags[*idx])
+            .map(|(_, len)| *len)
+            .sum();
+
+        let tentative = assemble_diagnostics(
+            preview_id.clone(),
+            &viewport_diags,
+            payload_limited,
+            included_count,
+            omitted_count,
+            base_json_bytes
+                .saturating_add(label_bytes)
+                .saturating_add(included_img_bytes),
+            max_tool_payload_bytes,
+        );
+        let final_json_bytes = serde_json::to_string(&tentative).map_or(0, |s| s.len());
+        let actual_total = final_json_bytes
+            .saturating_add(label_bytes)
+            .saturating_add(included_img_bytes);
+
+        if actual_total <= max_tool_payload_bytes {
+            let diagnostics = assemble_diagnostics(
+                preview_id,
+                &viewport_diags,
+                payload_limited,
+                included_count,
+                omitted_count,
+                actual_total,
+                max_tool_payload_bytes,
+            );
+            let primary_index = included_flags
+                .iter()
+                .position(|&inc| inc)
+                .expect("at least one screenshot is included");
+            let deliveries = viewport_diags
+                .iter()
+                .enumerate()
+                .zip(viewport_pngs)
+                .map(|((idx, vp), png)| {
+                    let label_text = format_viewport_screenshot_label(idx, total_viewports, vp);
+                    if vp.screenshot_included {
+                        PreviewScreenshotDelivery::Included { label_text, png }
+                    } else {
+                        PreviewScreenshotDelivery::Omitted { label_text }
+                    }
+                })
+                .collect();
+            return Ok((diagnostics, deliveries, primary_index));
+        }
+
+        // Drop the last included screenshot to make room for the omission notice.
+        let Some(drop_idx) = included_flags.iter().rposition(|&inc| inc) else {
+            unreachable!("included_count > 0 guarantees at least one true entry");
+        };
+        included_flags[drop_idx] = false;
+        viewport_diags[drop_idx].screenshot_included = false;
+        viewport_diags[drop_idx].screenshot_omitted_reason = Some(format!(
+            "adding this screenshot ({}) would exceed the provider payload limit ({})",
+            format_compact_bytes(b64_lens[drop_idx]),
+            format_compact_bytes(max_tool_payload_bytes)
+        ));
+    }
+}
+
+fn assemble_diagnostics(
+    preview_id: PreviewId,
+    viewports: &[PreviewViewportDiagnostics],
+    payload_limited: bool,
+    screenshots_included: usize,
+    screenshots_omitted: usize,
+    payload_bytes: usize,
+    payload_limit_bytes: usize,
+) -> PreviewVisualDiagnostics {
+    let primary = &viewports[0];
+    let mut top_warnings = if viewports.len() == 1 {
+        primary.warnings.clone()
+    } else {
+        Vec::new()
+    };
+    if payload_limited {
+        let omitted_labels: Vec<&str> = viewports
+            .iter()
+            .filter(|vp| !vp.screenshot_included)
+            .map(|vp| vp.label.as_str())
+            .collect();
+        let noun = if screenshots_omitted == 1 {
+            "screenshot was"
+        } else {
+            "screenshots were"
+        };
+        top_warnings.push(format!(
+            "{screenshots_omitted} of {} viewport {noun} omitted ({}) to stay within the \
+             provider payload limit ({}); re-run preview_visual with fewer viewports or narrower \
+             widths to inspect them.",
+            viewports.len(),
+            omitted_labels.join(", "),
+            format_compact_bytes(payload_limit_bytes),
+        ));
+    }
+
+    PreviewVisualDiagnostics {
+        preview_id,
+        viewport_width: primary.viewport_width,
+        appearance: primary.appearance,
+        content_width: primary.content_width,
+        content_height: primary.content_height,
+        captured_height: primary.captured_height,
+        truncated: viewports.iter().any(|vp| vp.truncated),
+        horizontal_overflow: viewports.iter().any(|vp| vp.horizontal_overflow),
+        readiness: Some(primary.readiness),
+        console: primary.console.clone(),
+        console_truncated: primary.console_truncated,
+        exceptions: primary.exceptions.clone(),
+        exceptions_truncated: primary.exceptions_truncated,
+        blocked_resources: primary.blocked_resources.clone(),
+        blocked_resources_truncated: primary.blocked_resources_truncated,
+        missing_resources: primary.missing_resources.clone(),
+        missing_resources_truncated: primary.missing_resources_truncated,
+        warnings: top_warnings,
+        viewports: viewports.to_vec(),
+        payload_limited,
+        screenshots_included: Some(screenshots_included),
+        screenshots_omitted: (screenshots_omitted > 0).then_some(screenshots_omitted),
+        payload_bytes: Some(payload_bytes as u64),
+        payload_limit_bytes: Some(payload_limit_bytes as u64),
+    }
+}
+
 pub(crate) fn is_valid_png(bytes: &[u8]) -> bool {
     bytes.len() >= PNG_SIGNATURE.len() && bytes[..PNG_SIGNATURE.len()] == PNG_SIGNATURE
 }
@@ -1279,12 +1748,14 @@ pub(crate) fn truncate_chars(text: &str, max_chars: usize) -> (String, bool) {
     }
 }
 
-/// Formats a compact byte length for Tool Call inputs (never echoes raw HTML).
+/// Formats a compact byte length for Tool Call inputs and diagnostics (never echoes raw HTML).
 pub(crate) fn format_compact_bytes(bytes: usize) -> String {
     if bytes < 1024 {
         format!("{bytes} B")
-    } else {
+    } else if bytes < 1024 * 1024 {
         format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
     }
 }
 
@@ -1306,7 +1777,7 @@ mod tests {
     }
 
     struct StubRunner {
-        output: PreviewRenderOutput,
+        template: PreviewViewportRenderOutput,
     }
 
     #[async_trait]
@@ -1316,9 +1787,39 @@ mod tests {
             request: &PreviewRequest,
             _timeout: Duration,
         ) -> Result<PreviewRenderOutput, PreviewError> {
-            let mut out = self.output.clone();
-            out.viewport_width = request.viewport_width;
-            Ok(out)
+            let viewports = request
+                .viewports
+                .iter()
+                .map(|spec| {
+                    let mut out = self.template.clone();
+                    out.label = spec.label.clone();
+                    out.viewport_width = spec.width;
+                    out.appearance = spec.appearance;
+                    out
+                })
+                .collect();
+            Ok(PreviewRenderOutput { viewports })
+        }
+    }
+
+    fn clean_viewport_output(png: Vec<u8>) -> PreviewViewportRenderOutput {
+        PreviewViewportRenderOutput {
+            label: "desktop".to_owned(),
+            viewport_width: DEFAULT_VIEWPORT_WIDTH_PX,
+            appearance: PreviewAppearance::Light,
+            png,
+            content_width: DEFAULT_VIEWPORT_WIDTH_PX,
+            content_height: 360,
+            captured_height: 360,
+            readiness: PreviewReadiness::default(),
+            console: vec![],
+            console_truncated: false,
+            exceptions: vec![],
+            exceptions_truncated: false,
+            blocked_resources: vec![],
+            blocked_resources_truncated: false,
+            missing_resources: vec![],
+            missing_resources_truncated: false,
         }
     }
 
@@ -1326,12 +1827,15 @@ mod tests {
     async fn bounds_diagnostics_flags_truncation_and_overflow_and_stores_session_scoped_preview() {
         let (clock, _hand) = ServerClock::manual();
         let runner = Arc::new(StubRunner {
-            output: PreviewRenderOutput {
-                png: minimal_png(),
+            template: PreviewViewportRenderOutput {
+                label: "desktop".to_owned(),
                 viewport_width: 760,
+                appearance: PreviewAppearance::Light,
+                png: minimal_png(),
                 content_width: 980,
                 content_height: 5_200,
                 captured_height: 4_000,
+                readiness: PreviewReadiness::default(),
                 console: (0..65)
                     .map(|i| PreviewConsoleEntry {
                         level: "log".to_owned(),
@@ -1397,7 +1901,9 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("overflows horizontally"))
         );
-        assert!(is_valid_png(&result.png));
+        assert!(is_valid_png(
+            result.primary_png().expect("primary PNG present")
+        ));
 
         assert!(
             service
@@ -1432,21 +1938,12 @@ mod tests {
                 self.entered.wait().await;
                 self.release.notified().await;
                 self.active.fetch_sub(1, Ordering::SeqCst);
-                Ok(PreviewRenderOutput {
-                    png: minimal_png(),
-                    viewport_width: request.viewport_width,
-                    content_width: request.viewport_width,
-                    content_height: 200,
-                    captured_height: 200,
-                    console: vec![],
-                    console_truncated: false,
-                    exceptions: vec![],
-                    exceptions_truncated: false,
-                    blocked_resources: vec![],
-                    blocked_resources_truncated: false,
-                    missing_resources: vec![],
-                    missing_resources_truncated: false,
-                })
+                let mut vp = clean_viewport_output(minimal_png());
+                vp.viewport_width = request.primary_viewport_width();
+                vp.content_width = vp.viewport_width;
+                vp.content_height = 200;
+                vp.captured_height = 200;
+                Ok(PreviewRenderOutput::single(vp))
             }
         }
 
@@ -1521,21 +2018,12 @@ mod tests {
             ) -> Result<PreviewRenderOutput, PreviewError> {
                 self.entered.wait().await;
                 self.release.notified().await;
-                Ok(PreviewRenderOutput {
-                    png: minimal_png(),
-                    viewport_width: request.viewport_width,
-                    content_width: request.viewport_width,
-                    content_height: 300,
-                    captured_height: 300,
-                    console: vec![],
-                    console_truncated: false,
-                    exceptions: vec![],
-                    exceptions_truncated: false,
-                    blocked_resources: vec![],
-                    blocked_resources_truncated: false,
-                    missing_resources: vec![],
-                    missing_resources_truncated: false,
-                })
+                let mut vp = clean_viewport_output(minimal_png());
+                vp.viewport_width = request.primary_viewport_width();
+                vp.content_width = vp.viewport_width;
+                vp.content_height = 300;
+                vp.captured_height = 300;
+                Ok(PreviewRenderOutput::single(vp))
             }
         }
 
@@ -1614,21 +2102,7 @@ mod tests {
         let session_id = snapshot.session.id;
 
         let runner = Arc::new(StubRunner {
-            output: PreviewRenderOutput {
-                png: minimal_png(),
-                viewport_width: 760,
-                content_width: 760,
-                content_height: 360,
-                captured_height: 360,
-                console: vec![],
-                console_truncated: false,
-                exceptions: vec![],
-                exceptions_truncated: false,
-                blocked_resources: vec![],
-                blocked_resources_truncated: false,
-                missing_resources: vec![],
-                missing_resources_truncated: false,
-            },
+            template: clean_viewport_output(minimal_png()),
         });
         let (clock, _hand) = ServerClock::manual();
         let service = VisualPreviewService::new(runner, clock, VisualPreviewConfig::default())
@@ -1744,6 +2218,137 @@ mod tests {
         assert!(
             service.get_preview(session_id, &preview_id).is_none(),
             "successful publish consumes the preview"
+        );
+    }
+
+    fn sized_png(min_bytes: usize) -> Vec<u8> {
+        let mut png = minimal_png();
+        if png.len() < min_bytes {
+            // Append an inert PNG tEXt-like trailing padding chunk after IEND? Better:
+            // use a real RGBA image with pseudo-random pixels so PNG bytes remain a real image.
+            let side = ((min_bytes as f64) / 3.0).sqrt().ceil() as u32 + 4;
+            let mut img = image::RgbaImage::new(side, side);
+            let mut state = 0x9e37_79b9_u32;
+            for p in img.pixels_mut() {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                p.0 = [
+                    (state >> 24) as u8,
+                    (state >> 16) as u8,
+                    (state >> 8) as u8,
+                    0xff,
+                ];
+            }
+            png.clear();
+            image::DynamicImage::ImageRgba8(img)
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .expect("encode sized PNG");
+        }
+        png
+    }
+
+    #[tokio::test]
+    async fn handles_provider_payload_limits_explicitly_for_partial_and_full_overflow() {
+        let big_png = sized_png(2_400);
+        let b64_one = base64_encoded_len(big_png.len());
+        assert!(b64_one >= 2_400);
+
+        let (clock, _hand) = ServerClock::manual();
+        let runner = Arc::new(StubRunner {
+            template: clean_viewport_output(big_png.clone()),
+        });
+
+        // 1. Payload budget fits 1 screenshot + diagnostics JSON, but not 2 screenshots:
+        //    second screenshot must be explicitly omitted, never silently truncated.
+        let partial_limit = b64_one + 2_500;
+        let partial_service = VisualPreviewService::new(
+            runner.clone(),
+            clock.clone(),
+            VisualPreviewConfig {
+                max_tool_image_bytes: b64_one + 1_000,
+                max_tool_payload_bytes: partial_limit,
+                ..VisualPreviewConfig::default()
+            },
+        );
+        let session_id = SessionId::new();
+        let outcome = partial_service
+            .preview_with_progress(
+                session_id,
+                None,
+                PreviewParams {
+                    input: PreviewInput::InlineHtml("<p>responsive</p>".to_owned()),
+                    scope: Err("no scope".to_owned()),
+                    viewports: vec![
+                        PreviewViewportInput {
+                            label: Some("desktop".to_owned()),
+                            width: 760,
+                            appearance: Some(PreviewAppearance::Light),
+                        },
+                        PreviewViewportInput {
+                            label: Some("phone".to_owned()),
+                            width: 390,
+                            appearance: Some(PreviewAppearance::Dark),
+                        },
+                    ],
+                    default_appearance: PreviewAppearance::Light,
+                },
+                || true,
+                |_| {},
+            )
+            .await
+            .expect("partial payload budget succeeds with explicit omission");
+
+        assert!(outcome.diagnostics.payload_limited);
+        assert_eq!(outcome.diagnostics.screenshots_included, Some(1));
+        assert_eq!(outcome.diagnostics.screenshots_omitted, Some(1));
+        assert!(outcome.diagnostics.viewports[0].screenshot_included);
+        assert!(!outcome.diagnostics.viewports[1].screenshot_included);
+        assert!(
+            outcome.diagnostics.viewports[1]
+                .screenshot_omitted_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("payload limit"))
+        );
+        assert!(
+            outcome
+                .diagnostics
+                .warnings
+                .iter()
+                .any(|w| w.contains("phone") && w.contains("provider payload limit"))
+        );
+        assert!(matches!(
+            &outcome.deliveries[0],
+            PreviewScreenshotDelivery::Included { .. }
+        ));
+        assert!(matches!(
+            &outcome.deliveries[1],
+            PreviewScreenshotDelivery::Omitted { label_text } if label_text.contains("omitted")
+        ));
+        assert!(
+            outcome
+                .diagnostics
+                .payload_bytes
+                .expect("payload bytes recorded")
+                <= partial_limit as u64
+        );
+
+        // 2. When not even one screenshot fits the per-image or total limit,
+        //    refuse explicitly with PayloadTooLarge instead of returning 0 images.
+        let strict_service = VisualPreviewService::new(
+            runner,
+            clock,
+            VisualPreviewConfig {
+                max_tool_image_bytes: b64_one - 1,
+                max_tool_payload_bytes: b64_one * 4,
+                ..VisualPreviewConfig::default()
+            },
+        );
+        let err = strict_service
+            .preview_inline(session_id, None, "<p>too big</p>".to_owned(), None)
+            .await
+            .expect_err("zero fitting screenshots must fail explicitly");
+        assert!(
+            matches!(err, PreviewError::PayloadTooLarge { .. }),
+            "{err:?}"
         );
     }
 }

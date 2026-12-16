@@ -180,20 +180,106 @@ const fn is_false(value: &bool) -> bool {
     !*value
 }
 
-/// Structured diagnostics returned by a successful `preview_visual` call.
-///
-/// Raw HTML and PNG image bytes are deliberately absent from this structure:
-/// the PNG is returned as an MCP image content block to the calling Agent, and
-/// both raw payloads stay out of normal tool details.
+const fn default_true() -> bool {
+    true
+}
+
+/// Colour-scheme appearance override emulated during a visual preview.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PreviewAppearance {
+    #[default]
+    Light,
+    Dark,
+}
+
+impl PreviewAppearance {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("light") {
+            Some(Self::Light)
+        } else if trimmed.eq_ignore_ascii_case("dark") {
+            Some(Self::Dark)
+        } else {
+            None
+        }
+    }
+}
+
+impl fmt::Display for PreviewAppearance {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// How a preview viewport reached its capture point.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewReadinessKind {
+    /// Settled automatically once load, fonts, images, and layout stabilized.
+    #[default]
+    Automatic,
+    /// Page explicitly signalled readiness via `shaman.ready()`.
+    ExplicitReady,
+    /// Continuously animated page captured after its bounded animation settle window.
+    ContinuousAnimation,
+    /// Readiness deadline elapsed before `shaman.ready()` or full settle completed;
+    /// captured the current frame explicitly.
+    Deadline,
+}
+
+impl PreviewReadinessKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Automatic => "automatic",
+            Self::ExplicitReady => "shaman.ready()",
+            Self::ContinuousAnimation => "continuous animation",
+            Self::Deadline => "readiness deadline",
+        }
+    }
+}
+
+/// Readiness timing and animation-handling summary for one previewed viewport.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+pub struct PreviewReadiness {
+    #[serde(default)]
+    pub kind: PreviewReadinessKind,
+    #[serde(default)]
+    pub elapsed_ms: u32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub timed_out: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub chart_animation_suppressed: bool,
+}
+
+/// Measured layout geometry, readiness, and bounded diagnostics for one
+/// viewport checked inside a `preview_visual` call.
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
-pub struct PreviewVisualDiagnostics {
-    pub preview_id: PreviewId,
+pub struct PreviewViewportDiagnostics {
+    pub label: String,
     pub viewport_width: u32,
+    #[serde(default)]
+    pub appearance: PreviewAppearance,
     pub content_width: u32,
     pub content_height: u32,
     pub captured_height: u32,
     pub truncated: bool,
     pub horizontal_overflow: bool,
+    #[serde(default)]
+    pub readiness: PreviewReadiness,
+    #[serde(default = "default_true")]
+    pub screenshot_included: bool,
+    #[serde(default)]
+    pub screenshot_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_omitted_reason: Option<String>,
     #[serde(default)]
     pub console: Vec<PreviewConsoleEntry>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -214,28 +300,94 @@ pub struct PreviewVisualDiagnostics {
     pub warnings: Vec<String>,
 }
 
+/// Structured diagnostics returned by a successful `preview_visual` call.
+///
+/// Raw HTML and PNG image bytes are deliberately absent from this structure:
+/// the PNG screenshots are returned as labelled MCP image content blocks to the
+/// calling Agent, and both raw payloads stay out of normal tool details.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub struct PreviewVisualDiagnostics {
+    pub preview_id: PreviewId,
+    pub viewport_width: u32,
+    #[serde(default)]
+    pub appearance: PreviewAppearance,
+    pub content_width: u32,
+    pub content_height: u32,
+    pub captured_height: u32,
+    pub truncated: bool,
+    pub horizontal_overflow: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readiness: Option<PreviewReadiness>,
+    #[serde(default)]
+    pub console: Vec<PreviewConsoleEntry>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub console_truncated: bool,
+    #[serde(default)]
+    pub exceptions: Vec<PreviewScriptException>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub exceptions_truncated: bool,
+    #[serde(default)]
+    pub blocked_resources: Vec<PreviewResourceIssue>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub blocked_resources_truncated: bool,
+    #[serde(default)]
+    pub missing_resources: Vec<PreviewResourceIssue>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub missing_resources_truncated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub viewports: Vec<PreviewViewportDiagnostics>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub payload_limited: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshots_included: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshots_omitted: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_limit_bytes: Option<u64>,
+}
+
 impl PreviewVisualDiagnostics {
     /// Parses `output` as a [`PreviewVisualDiagnostics`] JSON payload when
-    /// present.
+    /// present, tolerating trailing non-JSON lines (such as concatenated MCP
+    /// screenshot labels from providers that join all text content blocks).
     pub fn parse(output: &str) -> Option<Self> {
         let trimmed = output.trim();
         if !trimmed.starts_with('{') {
             return None;
         }
-        serde_json::from_str(trimmed).ok()
+        serde_json::from_str(trimmed).ok().or_else(|| {
+            let mut stream = serde_json::Deserializer::from_str(trimmed).into_iter::<Self>();
+            stream.next().and_then(Result::ok)
+        })
     }
 
     /// Concise one-line label for a collapsed preview activity row.
     pub fn compact_summary(&self) -> String {
+        if self.viewports.len() > 1 {
+            return self.compact_multi_viewport_summary();
+        }
         let mut parts = vec![format!(
             "{}×{} px",
             self.viewport_width, self.captured_height
         )];
+        if self.appearance == PreviewAppearance::Dark {
+            parts.push("dark".to_owned());
+        }
         if self.truncated {
             parts.push(format!("truncated from {} px", self.content_height));
         }
         if self.horizontal_overflow {
             parts.push(format!("horizontal overflow ({} px)", self.content_width));
+        }
+        if self.readiness.is_some_and(|r| r.timed_out) {
+            parts.push("readiness timed out".to_owned());
+        }
+        if self.payload_limited {
+            parts.push("screenshot omitted (payload limit)".to_owned());
         }
         if !self.exceptions.is_empty() {
             parts.push(counted(self.exceptions.len(), "exception", "exceptions"));
@@ -249,15 +401,96 @@ impl PreviewVisualDiagnostics {
         format!("Preview visual · {}", parts.join(" · "))
     }
 
+    fn compact_multi_viewport_summary(&self) -> String {
+        let viewport_tags: Vec<String> = self
+            .viewports
+            .iter()
+            .map(|vp| format!("{}px {}", vp.viewport_width, vp.appearance))
+            .collect();
+        let mut parts = vec![format!(
+            "{} ({})",
+            counted(self.viewports.len(), "viewport", "viewports"),
+            viewport_tags.join(", ")
+        )];
+
+        let truncated_count = self.viewports.iter().filter(|vp| vp.truncated).count();
+        if truncated_count > 0 {
+            parts.push(format!("{truncated_count} truncated"));
+        }
+
+        let overflowing: Vec<&str> = self
+            .viewports
+            .iter()
+            .filter(|vp| vp.horizontal_overflow)
+            .map(|vp| vp.label.as_str())
+            .collect();
+        if overflowing.len() == 1 {
+            parts.push(format!("horizontal overflow ({})", overflowing[0]));
+        } else if overflowing.len() > 1 {
+            parts.push(format!("{} horizontal overflows", overflowing.len()));
+        }
+
+        let omitted_count = self.screenshots_omitted.unwrap_or_else(|| {
+            self.viewports
+                .iter()
+                .filter(|vp| !vp.screenshot_included)
+                .count()
+        });
+        if self.payload_limited || omitted_count > 0 {
+            parts.push(format!(
+                "{} omitted (payload limit)",
+                counted(omitted_count.max(1), "screenshot", "screenshots")
+            ));
+        }
+
+        if self.viewports.iter().any(|vp| vp.readiness.timed_out) {
+            parts.push("readiness timed out".to_owned());
+        }
+
+        let exceptions: usize = self.viewports.iter().map(|vp| vp.exceptions.len()).sum();
+        if exceptions > 0 {
+            parts.push(counted(exceptions, "exception", "exceptions"));
+        }
+        let blocked: usize = self
+            .viewports
+            .iter()
+            .map(|vp| vp.blocked_resources.len())
+            .sum();
+        if blocked > 0 {
+            parts.push(format!("{blocked} blocked"));
+        }
+        let missing: usize = self
+            .viewports
+            .iter()
+            .map(|vp| vp.missing_resources.len())
+            .sum();
+        if missing > 0 {
+            parts.push(format!("{missing} missing"));
+        }
+
+        format!("Preview visual · {}", parts.join(" · "))
+    }
+
     /// Readable multi-line diagnostics for an expanded preview activity row.
     pub fn expandable_diagnostics(&self) -> String {
+        if self.viewports.len() > 1 {
+            return self.expandable_multi_viewport_diagnostics();
+        }
         let mut out = String::new();
+        let appearance_suffix = if self.appearance == PreviewAppearance::Dark {
+            " · dark"
+        } else {
+            ""
+        };
         let _ = writeln!(
             out,
-            "Viewport: {} px wide · content {}×{} px · captured {} px high",
+            "Viewport: {} px wide{appearance_suffix} · content {}×{} px · captured {} px high",
             self.viewport_width, self.content_width, self.content_height, self.captured_height
         );
         let _ = writeln!(out, "Preview ID: {}", self.preview_id);
+        if let Some(readiness) = self.readiness {
+            write_readiness_line(&mut out, "", readiness);
+        }
 
         if self.truncated || self.horizontal_overflow {
             let mut flags = Vec::new();
@@ -276,6 +509,62 @@ impl PreviewVisualDiagnostics {
             let _ = writeln!(out, "Layout flags: {}", flags.join("; "));
         }
 
+        write_diagnostic_lists(
+            &mut out,
+            "",
+            &self.warnings,
+            &self.exceptions,
+            self.exceptions_truncated,
+            &self.blocked_resources,
+            self.blocked_resources_truncated,
+            &self.missing_resources,
+            self.missing_resources_truncated,
+            &self.console,
+            self.console_truncated,
+        );
+
+        out.trim_end().to_owned()
+    }
+
+    fn expandable_multi_viewport_diagnostics(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(out, "Preview ID: {}", self.preview_id);
+        let included = self.screenshots_included.unwrap_or_else(|| {
+            self.viewports
+                .iter()
+                .filter(|vp| vp.screenshot_included)
+                .count()
+        });
+        let omitted = self.screenshots_omitted.unwrap_or_else(|| {
+            self.viewports
+                .iter()
+                .filter(|vp| !vp.screenshot_included)
+                .count()
+        });
+        if self.payload_limited || omitted > 0 {
+            let budget_note = match (self.payload_bytes, self.payload_limit_bytes) {
+                (Some(used), Some(limit)) => {
+                    format!(
+                        " · payload {} / {} limit",
+                        compact_bytes(used),
+                        compact_bytes(limit)
+                    )
+                }
+                _ => String::new(),
+            };
+            let _ = writeln!(
+                out,
+                "Viewports: {} checked · {included} screenshots included · {omitted} omitted due to provider payload limit{budget_note}",
+                self.viewports.len()
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "Viewports: {} checked ({included} screenshots included)",
+                self.viewports.len()
+            );
+        }
+
         if !self.warnings.is_empty() {
             let _ = writeln!(out, "Warnings:");
             for warning in &self.warnings {
@@ -283,95 +572,227 @@ impl PreviewVisualDiagnostics {
             }
         }
 
-        if !self.exceptions.is_empty() {
-            let suffix = if self.exceptions_truncated {
-                ", truncated"
-            } else {
-                ""
-            };
+        for (idx, vp) in self.viewports.iter().enumerate() {
             let _ = writeln!(
                 out,
-                "Script exceptions ({}{suffix}):",
-                self.exceptions.len()
+                "Viewport {} ({}): {} px wide · {} · content {}×{} px · captured {} px high",
+                idx + 1,
+                vp.label,
+                vp.viewport_width,
+                vp.appearance,
+                vp.content_width,
+                vp.content_height,
+                vp.captured_height
             );
-            for exc in &self.exceptions {
-                match (exc.line, exc.column) {
-                    (Some(line), Some(col)) => {
-                        let _ = writeln!(out, "  - {} (line {line}:{col})", exc.message);
-                    }
-                    (Some(line), None) => {
-                        let _ = writeln!(out, "  - {} (line {line})", exc.message);
-                    }
-                    _ => {
-                        let _ = writeln!(out, "  - {}", exc.message);
-                    }
+            write_readiness_line(&mut out, "  ", vp.readiness);
+            if !vp.screenshot_included {
+                let reason = vp
+                    .screenshot_omitted_reason
+                    .as_deref()
+                    .unwrap_or("exceeded provider payload limit");
+                let _ = writeln!(out, "  Screenshot: omitted ({reason})");
+            }
+            if vp.truncated || vp.horizontal_overflow {
+                let mut flags = Vec::new();
+                if vp.truncated {
+                    flags.push(format!(
+                        "truncated at {} px (full content height {} px)",
+                        vp.captured_height, vp.content_height
+                    ));
                 }
+                if vp.horizontal_overflow {
+                    flags.push(format!(
+                        "horizontal overflow ({} px > {} px viewport)",
+                        vp.content_width, vp.viewport_width
+                    ));
+                }
+                let _ = writeln!(out, "  Layout flags: {}", flags.join("; "));
             }
-        }
-
-        if !self.blocked_resources.is_empty() {
-            let suffix = if self.blocked_resources_truncated {
-                ", truncated"
-            } else {
-                ""
-            };
-            let _ = writeln!(
-                out,
-                "Blocked resources ({}{suffix}):",
-                self.blocked_resources.len()
+            write_diagnostic_lists(
+                &mut out,
+                "  ",
+                &vp.warnings,
+                &vp.exceptions,
+                vp.exceptions_truncated,
+                &vp.blocked_resources,
+                vp.blocked_resources_truncated,
+                &vp.missing_resources,
+                vp.missing_resources_truncated,
+                &vp.console,
+                vp.console_truncated,
             );
-            for issue in &self.blocked_resources {
-                let _ = writeln!(
-                    out,
-                    "  - [{}] {} ({})",
-                    issue.resource_type, issue.url, issue.reason
-                );
-            }
-        }
-
-        if !self.missing_resources.is_empty() {
-            let suffix = if self.missing_resources_truncated {
-                ", truncated"
-            } else {
-                ""
-            };
-            let _ = writeln!(
-                out,
-                "Missing resources ({}{suffix}):",
-                self.missing_resources.len()
-            );
-            for issue in &self.missing_resources {
-                let _ = writeln!(
-                    out,
-                    "  - [{}] {} ({})",
-                    issue.resource_type, issue.url, issue.reason
-                );
-            }
-        }
-
-        if !self.console.is_empty() {
-            let suffix = if self.console_truncated {
-                ", truncated"
-            } else {
-                ""
-            };
-            let _ = writeln!(out, "Console ({}{suffix}):", self.console.len());
-            for entry in &self.console {
-                let _ = writeln!(out, "  - [{}] {}", entry.level, entry.text);
-            }
-        }
-
-        if self.warnings.is_empty()
-            && self.exceptions.is_empty()
-            && self.blocked_resources.is_empty()
-            && self.missing_resources.is_empty()
-            && self.console.is_empty()
-        {
-            let _ = writeln!(out, "Diagnostics: clean (no errors or blocked resources)");
         }
 
         out.trim_end().to_owned()
     }
+}
+
+fn write_readiness_line(out: &mut String, indent: &str, readiness: PreviewReadiness) {
+    let mut extras = Vec::new();
+    if readiness.timed_out {
+        extras.push("timed out");
+    }
+    if readiness.chart_animation_suppressed {
+        extras.push("Chart.js animation suppressed");
+    }
+    let suffix = if extras.is_empty() {
+        String::new()
+    } else {
+        format!(" · {}", extras.join(" · "))
+    };
+    let _ = writeln!(
+        out,
+        "{indent}Readiness: {} ({} ms){suffix}",
+        readiness.kind.label(),
+        readiness.elapsed_ms
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_diagnostic_lists(
+    out: &mut String,
+    indent: &str,
+    warnings: &[String],
+    exceptions: &[PreviewScriptException],
+    exceptions_truncated: bool,
+    blocked_resources: &[PreviewResourceIssue],
+    blocked_resources_truncated: bool,
+    missing_resources: &[PreviewResourceIssue],
+    missing_resources_truncated: bool,
+    console: &[PreviewConsoleEntry],
+    console_truncated: bool,
+) {
+    if !warnings.is_empty() {
+        let _ = writeln!(out, "{indent}Warnings:");
+        for warning in warnings {
+            let _ = writeln!(out, "{indent}  - {warning}");
+        }
+    }
+
+    if !exceptions.is_empty() {
+        let suffix = if exceptions_truncated {
+            ", truncated"
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            out,
+            "{indent}Script exceptions ({}{suffix}):",
+            exceptions.len()
+        );
+        for exc in exceptions {
+            match (exc.line, exc.column) {
+                (Some(line), Some(col)) => {
+                    let _ = writeln!(out, "{indent}  - {} (line {line}:{col})", exc.message);
+                }
+                (Some(line), None) => {
+                    let _ = writeln!(out, "{indent}  - {} (line {line})", exc.message);
+                }
+                _ => {
+                    let _ = writeln!(out, "{indent}  - {}", exc.message);
+                }
+            }
+        }
+    }
+
+    if !blocked_resources.is_empty() {
+        let suffix = if blocked_resources_truncated {
+            ", truncated"
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            out,
+            "{indent}Blocked resources ({}{suffix}):",
+            blocked_resources.len()
+        );
+        for issue in blocked_resources {
+            let _ = writeln!(
+                out,
+                "{indent}  - [{}] {} ({})",
+                issue.resource_type, issue.url, issue.reason
+            );
+        }
+    }
+
+    if !missing_resources.is_empty() {
+        let suffix = if missing_resources_truncated {
+            ", truncated"
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            out,
+            "{indent}Missing resources ({}{suffix}):",
+            missing_resources.len()
+        );
+        for issue in missing_resources {
+            let _ = writeln!(
+                out,
+                "{indent}  - [{}] {} ({})",
+                issue.resource_type, issue.url, issue.reason
+            );
+        }
+    }
+
+    if !console.is_empty() {
+        let suffix = if console_truncated { ", truncated" } else { "" };
+        let _ = writeln!(out, "{indent}Console ({}{suffix}):", console.len());
+        for entry in console {
+            let _ = writeln!(out, "{indent}  - [{}] {}", entry.level, entry.text);
+        }
+    }
+
+    if warnings.is_empty()
+        && exceptions.is_empty()
+        && blocked_resources.is_empty()
+        && missing_resources.is_empty()
+        && console.is_empty()
+    {
+        let _ = writeln!(
+            out,
+            "{indent}Diagnostics: clean (no errors or blocked resources)"
+        );
+    }
+}
+
+/// Formats the short text label placed immediately before each screenshot image
+/// (or omitted-screenshot note) in the MCP `preview_visual` tool result.
+pub fn format_viewport_screenshot_label(
+    index: usize,
+    total: usize,
+    vp: &PreviewViewportDiagnostics,
+) -> String {
+    let mut notes = Vec::new();
+    if vp.truncated {
+        notes.push(format!("truncated from {} px", vp.content_height));
+    }
+    if vp.horizontal_overflow {
+        notes.push(format!("horizontal overflow ({} px)", vp.content_width));
+    }
+    if vp.readiness.timed_out {
+        notes.push("readiness timed out".to_owned());
+    }
+    if !vp.screenshot_included {
+        let reason = vp
+            .screenshot_omitted_reason
+            .as_deref()
+            .unwrap_or("exceeded provider payload limit");
+        notes.push(format!("screenshot omitted: {reason}"));
+    }
+    let suffix = if notes.is_empty() {
+        String::new()
+    } else {
+        format!(" · {}", notes.join(" · "))
+    };
+    format!(
+        "Screenshot {}/{total} · {} · {}×{} px · {}{suffix}",
+        index + 1,
+        vp.label,
+        vp.viewport_width,
+        vp.captured_height,
+        vp.appearance
+    )
 }
 
 /// Compact one-line summary for a `shaman/preview_visual` Tool Call row across
@@ -705,11 +1126,13 @@ mod tests {
         PreviewVisualDiagnostics {
             preview_id: PreviewId::parse("pv_0123456789abcdef0123456789abcdef").unwrap(),
             viewport_width: 760,
+            appearance: PreviewAppearance::Light,
             content_width: 920,
             content_height: 5100,
             captured_height: 4000,
             truncated: true,
             horizontal_overflow: true,
+            readiness: None,
             console: vec![PreviewConsoleEntry {
                 level: "warn".to_owned(),
                 text: "wide chart".to_owned(),
@@ -733,7 +1156,146 @@ mod tests {
                 "Screenshot was truncated at 4,000 px height (content height is 5,100 px)."
                     .to_owned(),
             ],
+            viewports: vec![],
+            payload_limited: false,
+            screenshots_included: None,
+            screenshots_omitted: None,
+            payload_bytes: None,
+            payload_limit_bytes: None,
         }
+    }
+
+    #[test]
+    fn multi_viewport_diagnostics_parse_with_trailing_labels_and_format_all_flags() {
+        let diag = PreviewVisualDiagnostics {
+            preview_id: PreviewId::parse("pv_abcdef0123456789abcdef0123456789").unwrap(),
+            viewport_width: 760,
+            appearance: PreviewAppearance::Light,
+            content_width: 760,
+            content_height: 420,
+            captured_height: 420,
+            truncated: false,
+            horizontal_overflow: true,
+            readiness: Some(PreviewReadiness {
+                kind: PreviewReadinessKind::ExplicitReady,
+                elapsed_ms: 85,
+                timed_out: false,
+                chart_animation_suppressed: true,
+            }),
+            console: vec![],
+            console_truncated: false,
+            exceptions: vec![],
+            exceptions_truncated: false,
+            blocked_resources: vec![],
+            blocked_resources_truncated: false,
+            missing_resources: vec![],
+            missing_resources_truncated: false,
+            warnings: vec![
+                "1 of 2 viewport screenshots (phone-dark) was omitted to stay within the provider payload limit."
+                    .to_owned(),
+            ],
+            viewports: vec![
+                PreviewViewportDiagnostics {
+                    label: "desktop-light".to_owned(),
+                    viewport_width: 760,
+                    appearance: PreviewAppearance::Light,
+                    content_width: 760,
+                    content_height: 420,
+                    captured_height: 420,
+                    truncated: false,
+                    horizontal_overflow: false,
+                    readiness: PreviewReadiness {
+                        kind: PreviewReadinessKind::ExplicitReady,
+                        elapsed_ms: 85,
+                        timed_out: false,
+                        chart_animation_suppressed: true,
+                    },
+                    screenshot_included: true,
+                    screenshot_bytes: 12_000,
+                    screenshot_omitted_reason: None,
+                    console: vec![],
+                    console_truncated: false,
+                    exceptions: vec![],
+                    exceptions_truncated: false,
+                    blocked_resources: vec![],
+                    blocked_resources_truncated: false,
+                    missing_resources: vec![],
+                    missing_resources_truncated: false,
+                    warnings: vec![],
+                },
+                PreviewViewportDiagnostics {
+                    label: "phone-dark".to_owned(),
+                    viewport_width: 390,
+                    appearance: PreviewAppearance::Dark,
+                    content_width: 520,
+                    content_height: 680,
+                    captured_height: 680,
+                    truncated: false,
+                    horizontal_overflow: true,
+                    readiness: PreviewReadiness {
+                        kind: PreviewReadinessKind::Deadline,
+                        elapsed_ms: 3_000,
+                        timed_out: true,
+                        chart_animation_suppressed: false,
+                    },
+                    screenshot_included: false,
+                    screenshot_bytes: 3_500_000,
+                    screenshot_omitted_reason: Some("exceeded provider payload limit".to_owned()),
+                    console: vec![],
+                    console_truncated: false,
+                    exceptions: vec![],
+                    exceptions_truncated: false,
+                    blocked_resources: vec![],
+                    blocked_resources_truncated: false,
+                    missing_resources: vec![],
+                    missing_resources_truncated: false,
+                    warnings: vec![
+                        "Content overflows horizontally (520 px > 390 px viewport).".to_owned(),
+                    ],
+                },
+            ],
+            payload_limited: true,
+            screenshots_included: Some(1),
+            screenshots_omitted: Some(1),
+            payload_bytes: Some(18_000),
+            payload_limit_bytes: Some(4 * 1024 * 1024),
+        };
+
+        let label_line_0 = format_viewport_screenshot_label(0, 2, &diag.viewports[0]);
+        let label_line_1 = format_viewport_screenshot_label(1, 2, &diag.viewports[1]);
+        assert_eq!(
+            label_line_0,
+            "Screenshot 1/2 · desktop-light · 760×420 px · light"
+        );
+        assert!(label_line_1.contains("Screenshot 2/2 · phone-dark · 390×680 px · dark"));
+        assert!(label_line_1.contains("horizontal overflow (520 px)"));
+        assert!(label_line_1.contains("readiness timed out"));
+        assert!(label_line_1.contains("screenshot omitted"));
+
+        // Providers that concatenate MCP text blocks append screenshot labels after JSON.
+        let concatenated = format!(
+            "{}\n{label_line_0}\n{label_line_1}",
+            serde_json::to_string(&diag).expect("serialize multi-viewport diagnostics")
+        );
+        let parsed = PreviewVisualDiagnostics::parse(&concatenated)
+            .expect("parse diagnostics with trailing screenshot labels");
+        assert_eq!(parsed, diag);
+
+        let compact = format_preview_visual_label("", &concatenated, None);
+        assert_eq!(
+            compact,
+            "Preview visual · 2 viewports (760px light, 390px dark) · horizontal overflow (phone-dark) · 1 screenshot omitted (payload limit) · readiness timed out"
+        );
+
+        let expanded = format_preview_visual_diagnostics(&concatenated).expect("expandable");
+        assert!(expanded.contains("Viewport 1 (desktop-light): 760 px wide · light"));
+        assert!(
+            expanded.contains("Readiness: shaman.ready() (85 ms) · Chart.js animation suppressed")
+        );
+        assert!(expanded.contains("Viewport 2 (phone-dark): 390 px wide · dark"));
+        assert!(expanded.contains("Readiness: readiness deadline (3000 ms) · timed out"));
+        assert!(expanded.contains("Screenshot: omitted (exceeded provider payload limit)"));
+        assert!(expanded.contains("horizontal overflow (520 px > 390 px viewport)"));
     }
 
     #[test]

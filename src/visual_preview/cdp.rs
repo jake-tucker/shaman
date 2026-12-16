@@ -27,7 +27,7 @@ use std::{
     path::Path,
     process::Stdio,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
@@ -43,7 +43,8 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use super::{
     CapturedVisualAsset, MAX_CAPTURE_HEIGHT_PX, MAX_CONSOLE_ENTRIES, MAX_EXCEPTION_ENTRIES,
     MAX_RESOURCE_ISSUES, MAX_RESOURCE_URL_CHARS, PreviewError, PreviewRenderOutput, PreviewRequest,
-    VisualPreviewRunner, is_valid_png, truncate_chars,
+    PreviewViewportRenderOutput, PreviewViewportSpec, VisualPreviewRunner,
+    document_references_shaman_ready, is_valid_png, truncate_chars,
 };
 use crate::{
     preview_browser::{
@@ -51,7 +52,10 @@ use crate::{
         classify_launch_failure,
     },
     process_tree::{Descendants, ProcessTree},
-    protocol::{PreviewConsoleEntry, PreviewResourceIssue, PreviewScriptException},
+    protocol::{
+        PreviewAppearance, PreviewConsoleEntry, PreviewReadiness, PreviewReadinessKind,
+        PreviewResourceIssue, PreviewScriptException,
+    },
 };
 
 /// Synthetic origin base used to serve the isolated HTML document and its
@@ -99,6 +103,10 @@ const DYNAMIC_VH_GROWTH_THRESHOLD_PX: u32 = 240;
 /// Isolated V8 world name used for CSP violation collection and DOM measurement
 /// so untrusted page scripts cannot tamper with Shaman's probe.
 const ISOLATED_WORLD_NAME: &str = "shaman_preview_probe";
+
+/// Private CDP `Runtime.addBinding` name captured and deleted by the bootstrap
+/// IIFE before any page script executes.
+const PREVIEW_SIGNAL_BINDING: &str = "__shaman_preview_signal";
 
 /// Maximum stderr bytes retained for launch failure diagnostics.
 const MAX_STDERR_BYTES: usize = 16 * 1024;
@@ -217,7 +225,7 @@ impl VisualPreviewRunner for RealVisualPreviewRunner {
 
         tokio::time::timeout(
             timeout,
-            run_cdp_preview(&executable_path, &self.host, request),
+            run_cdp_preview(&executable_path, &self.host, request, timeout),
         )
         .await
         .map_err(|_| PreviewError::TimedOut(timeout))?
@@ -228,6 +236,7 @@ async fn run_cdp_preview(
     executable: &Path,
     host: &HostSpec,
     request: &PreviewRequest,
+    timeout: Duration,
 ) -> Result<PreviewRenderOutput, PreviewError> {
     let profile_dir = tempfile::tempdir().map_err(|error| {
         PreviewError::ExecutionFailed(format!(
@@ -235,7 +244,7 @@ async fn run_cdp_preview(
         ))
     })?;
 
-    let args = isolated_preview_args(profile_dir.path(), request.viewport_width);
+    let args = isolated_preview_args(profile_dir.path(), request.primary_viewport_width());
     let mut command = Command::new(executable);
     command
         .args(&args)
@@ -290,7 +299,8 @@ async fn run_cdp_preview(
         }
     });
 
-    let outcome = drive_cdp_session(&ws_url, request).await;
+    let overall_deadline = Instant::now() + timeout;
+    let outcome = drive_cdp_session(&ws_url, request, overall_deadline).await;
 
     let _ = tree.terminate();
     drain_task.abort();
@@ -458,6 +468,9 @@ struct CdpClient {
     captured_assets: HashMap<String, (String, String)>,
     initial_document_served: bool,
     load_fired: bool,
+    ready_signaled: bool,
+    chart_animation_suppressed: bool,
+    continuous_raf_detected: bool,
     stopped_frames: HashSet<String>,
     console: Vec<PreviewConsoleEntry>,
     console_truncated: bool,
@@ -502,6 +515,9 @@ impl CdpClient {
             captured_assets,
             initial_document_served: false,
             load_fired: false,
+            ready_signaled: false,
+            chart_animation_suppressed: false,
+            continuous_raf_detected: false,
             stopped_frames: HashSet::new(),
             console: Vec::new(),
             console_truncated: false,
@@ -515,6 +531,27 @@ impl CdpClient {
             seen_missing: HashSet::new(),
             request_urls: HashMap::new(),
         })
+    }
+
+    fn reset_for_viewport(&mut self) {
+        self.page_session_id = None;
+        self.initial_document_served = false;
+        self.load_fired = false;
+        self.ready_signaled = false;
+        self.chart_animation_suppressed = false;
+        self.continuous_raf_detected = false;
+        self.stopped_frames.clear();
+        self.console.clear();
+        self.console_truncated = false;
+        self.exceptions.clear();
+        self.exceptions_truncated = false;
+        self.blocked_resources.clear();
+        self.blocked_resources_truncated = false;
+        self.missing_resources.clear();
+        self.missing_resources_truncated = false;
+        self.seen_blocked.clear();
+        self.seen_missing.clear();
+        self.request_urls.clear();
     }
 
     async fn send_raw(
@@ -569,11 +606,67 @@ impl CdpClient {
         }
     }
 
-    async fn wait_for_load(&mut self, frame_id: &str) -> Result<(), PreviewError> {
+    /// Waits for `Page.loadEventFired` or `Page.frameStoppedLoading` up to
+    /// `deadline`. Returns `Ok(true)` if the deadline elapsed before load
+    /// completed (incomplete load), or `Ok(false)` when load completed cleanly.
+    async fn wait_for_load_until(
+        &mut self,
+        frame_id: &str,
+        deadline: Instant,
+    ) -> Result<bool, PreviewError> {
         while !self.load_fired && !self.stopped_frames.contains(frame_id) {
-            let msg = self.read_next_json().await?;
-            if msg.get("method").is_some() {
-                self.handle_event(&msg).await?;
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Ok(true);
+            };
+            match tokio::time::timeout(remaining, self.read_next_json()).await {
+                Ok(Ok(msg)) => {
+                    if msg.get("method").is_some() {
+                        self.handle_event(&msg).await?;
+                    }
+                }
+                Ok(Err(error)) => return Err(error),
+                Err(_) => return Ok(true),
+            }
+        }
+        Ok(false)
+    }
+
+    /// Pumps CDP events until `self.ready_signaled` becomes `true` or
+    /// `deadline` elapses. Returns `Ok(true)` if signalled before the deadline.
+    async fn wait_for_ready_until(&mut self, deadline: Instant) -> Result<bool, PreviewError> {
+        while !self.ready_signaled {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Ok(false);
+            };
+            match tokio::time::timeout(remaining, self.read_next_json()).await {
+                Ok(Ok(msg)) => {
+                    if msg.get("method").is_some() {
+                        self.handle_event(&msg).await?;
+                    }
+                }
+                Ok(Err(error)) => return Err(error),
+                Err(_) => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
+    /// Pumps CDP events until `deadline` elapses (or `self.ready_signaled`
+    /// flips to `true`), used to give continuously animated pages a bounded
+    /// settle window without dropping any intercepted requests or exceptions.
+    async fn pump_events_until(&mut self, deadline: Instant) -> Result<(), PreviewError> {
+        while !self.ready_signaled {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Ok(());
+            };
+            match tokio::time::timeout(remaining, self.read_next_json()).await {
+                Ok(Ok(msg)) => {
+                    if msg.get("method").is_some() {
+                        self.handle_event(&msg).await?;
+                    }
+                }
+                Ok(Err(error)) => return Err(error),
+                Err(_) => return Ok(()),
             }
         }
         Ok(())
@@ -618,6 +711,13 @@ impl CdpClient {
         };
         let params = msg.get("params").unwrap_or(&Value::Null);
         let event_session = msg.get("sessionId").and_then(Value::as_str);
+
+        // Ignore stray events from previously disposed viewport targets.
+        if let (Some(active), Some(incoming)) = (self.page_session_id.as_deref(), event_session)
+            && active != incoming
+        {
+            return Ok(());
+        }
 
         match method {
             "Fetch.requestPaused" => {
@@ -806,6 +906,16 @@ impl CdpClient {
                     });
                 }
             }
+            "Runtime.bindingCalled" => {
+                if params["name"].as_str() == Some(PREVIEW_SIGNAL_BINDING) {
+                    match params["payload"].as_str() {
+                        Some("ready") => self.ready_signaled = true,
+                        Some("chart_suppressed") => self.chart_animation_suppressed = true,
+                        Some("continuous_raf") => self.continuous_raf_detected = true,
+                        _ => {}
+                    }
+                }
+            }
             "Log.entryAdded" => {
                 let entry = &params["entry"];
                 let source = entry["source"].as_str().unwrap_or_default();
@@ -872,8 +982,42 @@ impl CdpClient {
 async fn drive_cdp_session(
     ws_url: &str,
     request: &PreviewRequest,
+    overall_deadline: Instant,
 ) -> Result<PreviewRenderOutput, PreviewError> {
     let mut cdp = CdpClient::connect(ws_url, &request.html, &request.assets).await?;
+    let uses_explicit_ready = document_references_shaman_ready(&request.html);
+    let mut viewports = Vec::with_capacity(request.viewports.len());
+
+    for spec in &request.viewports {
+        if Instant::now() >= overall_deadline {
+            return Err(PreviewError::TimedOut(
+                overall_deadline.saturating_duration_since(Instant::now()),
+            ));
+        }
+        let rendered = render_single_viewport(
+            &mut cdp,
+            spec,
+            uses_explicit_ready,
+            request.readiness_timeout,
+            request.auto_animation_settle,
+            overall_deadline,
+        )
+        .await?;
+        viewports.push(rendered);
+    }
+
+    Ok(PreviewRenderOutput { viewports })
+}
+
+async fn render_single_viewport(
+    cdp: &mut CdpClient,
+    spec: &PreviewViewportSpec,
+    uses_explicit_ready: bool,
+    readiness_timeout: Duration,
+    auto_animation_settle: Duration,
+    overall_deadline: Instant,
+) -> Result<PreviewViewportRenderOutput, PreviewError> {
+    cdp.reset_for_viewport();
 
     let context_id = cdp
         .send_command(
@@ -895,7 +1039,7 @@ async fn drive_cdp_session(
             json!({
                 "url": "about:blank",
                 "browserContextId": context_id,
-                "width": request.viewport_width,
+                "width": spec.width,
                 "height": INITIAL_MEASURE_HEIGHT_PX,
             }),
         )
@@ -936,25 +1080,46 @@ async fn drive_cdp_session(
     )
     .await?;
 
-    // Collect CSP violations in an isolated V8 world so untrusted page scripts
-    // cannot tamper with or suppress violation reporting.
+    // Emulate the requested light/dark colour scheme explicitly so previews are
+    // deterministic regardless of the host OS appearance.
+    set_appearance(cdp, &session_id, spec.appearance).await?;
+
+    // Expose the private one-way readiness/instrumentation binding before any
+    // document script executes; the bootstrap IIFE captures and deletes it.
+    cdp.send_command(
+        Some(&session_id),
+        "Runtime.addBinding",
+        json!({ "name": PREVIEW_SIGNAL_BINDING }),
+    )
+    .await?;
+
+    // Main-world bootstrap: frozen `window.shaman` (`isPreview`, `appearance`,
+    // `ready()`), continuous rAF detection, and Chart.js animation suppression.
     cdp.send_command(
         Some(&session_id),
         "Page.addScriptToEvaluateOnNewDocument",
         json!({
-            "source": CSP_PROBE_BOOTSTRAP_JS,
+            "source": preview_page_bootstrap_js(spec.appearance),
+        }),
+    )
+    .await?;
+
+    // Isolated-world probe bootstrap: CSP violation capture and DOM mutation
+    // quiescence tracking, unreachable by untrusted page scripts.
+    cdp.send_command(
+        Some(&session_id),
+        "Page.addScriptToEvaluateOnNewDocument",
+        json!({
+            "source": ISOLATED_PROBE_BOOTSTRAP_JS,
             "worldName": ISOLATED_WORLD_NAME,
         }),
     )
     .await?;
 
-    set_viewport(
-        &mut cdp,
-        &session_id,
-        request.viewport_width,
-        INITIAL_MEASURE_HEIGHT_PX,
-    )
-    .await?;
+    set_viewport(cdp, &session_id, spec.width, INITIAL_MEASURE_HEIGHT_PX).await?;
+
+    let viewport_started = Instant::now();
+    let readiness_deadline = (viewport_started + readiness_timeout).min(overall_deadline);
 
     let nav = cdp
         .send_command(
@@ -970,7 +1135,9 @@ async fn drive_cdp_session(
         })?
         .to_owned();
 
-    cdp.wait_for_load(&frame_id).await?;
+    let load_timed_out = cdp
+        .wait_for_load_until(&frame_id, readiness_deadline)
+        .await?;
 
     let isolated_context_id = cdp
         .send_command(
@@ -989,24 +1156,96 @@ async fn drive_cdp_session(
             )
         })?;
 
-    // Let fonts and two paint frames settle before measuring.
+    // Wait for fonts, currently-present images, and two paint frames within the
+    // remaining readiness budget.
+    let media_budget_ms = readiness_deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis()
+        .min(1_000) as u64;
     let _ = cdp
         .send_command(
             Some(&session_id),
             "Runtime.evaluate",
             json!({
                 "contextId": isolated_context_id,
-                "expression": SETTLE_FRAMES_JS,
+                "expression": settle_media_js(media_budget_ms),
                 "awaitPromise": true,
                 "returnByValue": true,
             }),
         )
         .await?;
 
-    let first_metrics =
-        measure_in_isolated_world(&mut cdp, &session_id, isolated_context_id).await?;
+    let (readiness_kind, readiness_timed_out) = if cdp.ready_signaled {
+        let _ = eval_one_frame(cdp, &session_id, isolated_context_id).await?;
+        (PreviewReadinessKind::ExplicitReady, false)
+    } else if uses_explicit_ready {
+        let signaled = cdp.wait_for_ready_until(readiness_deadline).await?;
+        if signaled {
+            let _ = eval_one_frame(cdp, &session_id, isolated_context_id).await?;
+            (PreviewReadinessKind::ExplicitReady, false)
+        } else {
+            (PreviewReadinessKind::Deadline, true)
+        }
+    } else {
+        let remaining_ms = readiness_deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u64;
+        let anim_settle_ms = (auto_animation_settle.as_millis() as u64).min(remaining_ms);
+        let settled = cdp
+            .send_command(
+                Some(&session_id),
+                "Runtime.evaluate",
+                json!({
+                    "contextId": isolated_context_id,
+                    "expression": auto_settle_js(remaining_ms, anim_settle_ms),
+                    "awaitPromise": true,
+                    "returnByValue": true,
+                }),
+            )
+            .await?;
+        let js_kind = settled["result"]["value"]["kind"]
+            .as_str()
+            .unwrap_or("automatic");
+        let js_timed_out = settled["result"]["value"]["timedOut"]
+            .as_bool()
+            .unwrap_or(false);
 
-    // Harvest CSP violations and broken image elements observed after load.
+        if cdp.ready_signaled {
+            let _ = eval_one_frame(cdp, &session_id, isolated_context_id).await?;
+            (PreviewReadinessKind::ExplicitReady, false)
+        } else if load_timed_out {
+            (PreviewReadinessKind::Deadline, true)
+        } else if cdp.continuous_raf_detected || js_kind == "continuous_animation" {
+            // Ensure continuous animations advance through at least the bounded
+            // animation settle window so we capture a useful mid-motion frame.
+            let target_end = (viewport_started + auto_animation_settle).min(readiness_deadline);
+            if Instant::now() < target_end {
+                cdp.pump_events_until(target_end).await?;
+            }
+            let _ = eval_one_frame(cdp, &session_id, isolated_context_id).await?;
+            if cdp.ready_signaled {
+                (PreviewReadinessKind::ExplicitReady, false)
+            } else {
+                (PreviewReadinessKind::ContinuousAnimation, false)
+            }
+        } else if js_kind == "deadline" || js_timed_out {
+            (PreviewReadinessKind::Deadline, true)
+        } else {
+            (PreviewReadinessKind::Automatic, false)
+        }
+    };
+
+    let elapsed_ms = u32::try_from(viewport_started.elapsed().as_millis()).unwrap_or(u32::MAX);
+    let readiness = PreviewReadiness {
+        kind: readiness_kind,
+        elapsed_ms,
+        timed_out: readiness_timed_out,
+        chart_animation_suppressed: cdp.chart_animation_suppressed,
+    };
+
+    let first_metrics = measure_in_isolated_world(cdp, &session_id, isolated_context_id).await?;
+
+    // Harvest CSP violations and broken/incomplete image elements observed after load.
     for violation in &first_metrics.csp_violations {
         let url = if violation.url.is_empty() {
             format!("({})", violation.directive)
@@ -1019,12 +1258,19 @@ async fn drive_cdp_session(
             "blocked by preview Content-Security-Policy",
         );
     }
+    for src in &first_metrics.incomplete_images {
+        if is_external_or_file_url(src) {
+            cdp.record_blocked(
+                src,
+                "image",
+                "external or local image blocked by preview isolation",
+            );
+        } else {
+            cdp.record_missing(src, "image", "image did not finish loading before capture");
+        }
+    }
     for src in &first_metrics.broken_images {
-        if src.starts_with("http://")
-            || src.starts_with("https://")
-            || src.starts_with("file://")
-            || src.starts_with("//")
-        {
+        if is_external_or_file_url(src) {
             cdp.record_blocked(
                 src,
                 "image",
@@ -1037,33 +1283,22 @@ async fn drive_cdp_session(
 
     // Dynamic viewport-height sizing feedback loop probe: grow viewport height
     // by +300 px and check whether measured content height grows with it.
-    set_viewport(
-        &mut cdp,
-        &session_id,
-        request.viewport_width,
-        PROBE_MEASURE_HEIGHT_PX,
-    )
-    .await?;
-    let _ = cdp
-        .send_command(
-            Some(&session_id),
-            "Runtime.evaluate",
-            json!({
-                "contextId": isolated_context_id,
-                "expression": ONE_FRAME_JS,
-                "awaitPromise": true,
-                "returnByValue": true,
-            }),
-        )
-        .await?;
-    let second_metrics =
-        measure_in_isolated_world(&mut cdp, &session_id, isolated_context_id).await?;
+    set_viewport(cdp, &session_id, spec.width, PROBE_MEASURE_HEIGHT_PX).await?;
+    let _ = eval_one_frame(cdp, &session_id, isolated_context_id).await?;
+    let second_metrics = measure_in_isolated_world(cdp, &session_id, isolated_context_id).await?;
 
     if second_metrics
         .content_height
         .saturating_sub(first_metrics.content_height)
         >= DYNAMIC_VH_GROWTH_THRESHOLD_PX
     {
+        let _ = cdp
+            .send_command(
+                None,
+                "Target.disposeBrowserContext",
+                json!({ "browserContextId": context_id }),
+            )
+            .await;
         return Err(PreviewError::ViewportHeightFeedbackLoop {
             detail: format!(
                 "document height grew from {} px to {} px when viewport height changed from \
@@ -1077,25 +1312,8 @@ async fn drive_cdp_session(
     let content_height = first_metrics.content_height;
     let captured_height = content_height.clamp(1, MAX_CAPTURE_HEIGHT_PX);
 
-    set_viewport(
-        &mut cdp,
-        &session_id,
-        request.viewport_width,
-        captured_height,
-    )
-    .await?;
-    let _ = cdp
-        .send_command(
-            Some(&session_id),
-            "Runtime.evaluate",
-            json!({
-                "contextId": isolated_context_id,
-                "expression": ONE_FRAME_JS,
-                "awaitPromise": true,
-                "returnByValue": true,
-            }),
-        )
-        .await?;
+    set_viewport(cdp, &session_id, spec.width, captured_height).await?;
+    let _ = eval_one_frame(cdp, &session_id, isolated_context_id).await?;
 
     let shot = cdp
         .send_command(
@@ -1107,7 +1325,7 @@ async fn drive_cdp_session(
                 "clip": {
                     "x": 0,
                     "y": 0,
-                    "width": request.viewport_width,
+                    "width": spec.width,
                     "height": captured_height,
                     "scale": 1,
                 },
@@ -1137,21 +1355,70 @@ async fn drive_cdp_session(
         )
         .await;
 
-    Ok(PreviewRenderOutput {
+    Ok(PreviewViewportRenderOutput {
+        label: spec.label.clone(),
+        viewport_width: spec.width,
+        appearance: spec.appearance,
         png,
-        viewport_width: request.viewport_width,
         content_width,
         content_height,
         captured_height,
-        console: cdp.console,
+        readiness,
+        console: std::mem::take(&mut cdp.console),
         console_truncated: cdp.console_truncated,
-        exceptions: cdp.exceptions,
+        exceptions: std::mem::take(&mut cdp.exceptions),
         exceptions_truncated: cdp.exceptions_truncated,
-        blocked_resources: cdp.blocked_resources,
+        blocked_resources: std::mem::take(&mut cdp.blocked_resources),
         blocked_resources_truncated: cdp.blocked_resources_truncated,
-        missing_resources: cdp.missing_resources,
+        missing_resources: std::mem::take(&mut cdp.missing_resources),
         missing_resources_truncated: cdp.missing_resources_truncated,
     })
+}
+
+fn is_external_or_file_url(src: &str) -> bool {
+    src.starts_with("http://")
+        || src.starts_with("https://")
+        || src.starts_with("file://")
+        || src.starts_with("//")
+}
+
+async fn eval_one_frame(
+    cdp: &mut CdpClient,
+    session_id: &str,
+    isolated_context_id: i64,
+) -> Result<Value, PreviewError> {
+    cdp.send_command(
+        Some(session_id),
+        "Runtime.evaluate",
+        json!({
+            "contextId": isolated_context_id,
+            "expression": ONE_FRAME_JS,
+            "awaitPromise": true,
+            "returnByValue": true,
+        }),
+    )
+    .await
+}
+
+async fn set_appearance(
+    cdp: &mut CdpClient,
+    session_id: &str,
+    appearance: PreviewAppearance,
+) -> Result<(), PreviewError> {
+    cdp.send_command(
+        Some(session_id),
+        "Emulation.setEmulatedMedia",
+        json!({
+            "features": [
+                {
+                    "name": "prefers-color-scheme",
+                    "value": appearance.as_str(),
+                }
+            ]
+        }),
+    )
+    .await?;
+    Ok(())
 }
 
 async fn set_viewport(
@@ -1178,6 +1445,7 @@ struct MeasuredPage {
     content_width: u32,
     content_height: u32,
     broken_images: Vec<String>,
+    incomplete_images: Vec<String>,
     csp_violations: Vec<CspViolation>,
 }
 
@@ -1214,6 +1482,15 @@ async fn measure_in_isolated_world(
                 .collect()
         })
         .unwrap_or_default();
+    let incomplete_images = val["incompleteImages"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
     let csp_violations = val["cspViolations"]
         .as_array()
         .map(|items| {
@@ -1230,6 +1507,7 @@ async fn measure_in_isolated_world(
         content_width,
         content_height,
         broken_images,
+        incomplete_images,
         csp_violations,
     })
 }
@@ -1283,7 +1561,146 @@ fn extract_quoted_url_or_default(text: &str) -> String {
     "(csp-blocked)".to_owned()
 }
 
-const CSP_PROBE_BOOTSTRAP_JS: &str = r#"(() => {
+/// Main-world document bootstrap script installed before any page script runs.
+///
+/// Provides:
+/// - Frozen `window.shaman = { isPreview: true, appearance, ready() }`
+/// - Continuous `requestAnimationFrame` loop detection
+/// - Automatic Chart.js entrance animation suppression (`Chart.defaults` and
+///   `new Chart(...)` proxy)
+pub(crate) fn preview_page_bootstrap_js(appearance: PreviewAppearance) -> String {
+    let appearance_str = appearance.as_str();
+    format!(
+        r#"(() => {{
+  const _signal = typeof globalThis.{PREVIEW_SIGNAL_BINDING} === 'function'
+    ? globalThis.{PREVIEW_SIGNAL_BINDING}
+    : null;
+  try {{ delete globalThis.{PREVIEW_SIGNAL_BINDING}; }} catch (_) {{}}
+  const emit = (kind) => {{
+    if (_signal) {{
+      try {{ _signal(kind); }} catch (_) {{}}
+    }}
+  }};
+
+  let readyCalled = false;
+  const ready = () => {{
+    if (readyCalled) return;
+    readyCalled = true;
+    emit('ready');
+  }};
+  const shamanApi = Object.freeze({{
+    isPreview: true,
+    appearance: '{appearance_str}',
+    ready,
+  }});
+  try {{
+    Object.defineProperty(globalThis, 'shaman', {{
+      value: shamanApi,
+      writable: false,
+      enumerable: true,
+      configurable: false,
+    }});
+  }} catch (_) {{
+    globalThis.shaman = shamanApi;
+  }}
+
+  const origRaf = typeof globalThis.requestAnimationFrame === 'function'
+    ? globalThis.requestAnimationFrame.bind(globalThis)
+    : null;
+  if (origRaf) {{
+    let rafFrames = 0;
+    let lastTs = NaN;
+    let rafNotified = false;
+    globalThis.requestAnimationFrame = function(callback) {{
+      if (!rafNotified && rafFrames >= 3) {{
+        rafNotified = true;
+        emit('continuous_raf');
+      }}
+      return origRaf(function(ts) {{
+        if (ts !== lastTs) {{
+          lastTs = ts;
+          rafFrames += 1;
+        }}
+        return callback(ts);
+      }});
+    }};
+  }}
+
+  let chartSuppressedNotified = false;
+  const notifyChartSuppressed = () => {{
+    if (!chartSuppressedNotified) {{
+      chartSuppressedNotified = true;
+      emit('chart_suppressed');
+    }}
+  }};
+  const patchChartDefaults = (Ctor) => {{
+    try {{
+      if (Ctor && Ctor.defaults && typeof Ctor.defaults === 'object') {{
+        Ctor.defaults.animation = false;
+        if (Ctor.defaults.transitions && Ctor.defaults.transitions.active) {{
+          Ctor.defaults.transitions.active.animation = {{ duration: 0 }};
+        }}
+        if (Ctor.defaults.global && typeof Ctor.defaults.global === 'object') {{
+          Ctor.defaults.global.animation = {{ duration: 0 }};
+        }}
+        notifyChartSuppressed();
+      }}
+    }} catch (_) {{}}
+  }};
+  const disableConfigAnimation = (config) => {{
+    if (!config || typeof config !== 'object') return config;
+    const nextOptions = config.options && typeof config.options === 'object'
+      ? Object.assign({{}}, config.options)
+      : {{}};
+    const anim = nextOptions.animation;
+    if (anim && typeof anim === 'object' &&
+        (typeof anim.onComplete === 'function' || typeof anim.onProgress === 'function')) {{
+      nextOptions.animation = Object.assign({{}}, anim, {{ duration: 0, delay: 0 }});
+    }} else {{
+      nextOptions.animation = false;
+    }}
+    if (nextOptions.animations && typeof nextOptions.animations === 'object') {{
+      nextOptions.animations = false;
+    }}
+    notifyChartSuppressed();
+    return Object.assign({{}}, config, {{ options: nextOptions }});
+  }};
+  const wrapChartCtor = (Ctor) => {{
+    if (typeof Ctor !== 'function') return Ctor;
+    if (Ctor.__shamanPreviewPatched) return Ctor;
+    patchChartDefaults(Ctor);
+    const PatchedChart = new Proxy(Ctor, {{
+      construct(target, argArray, newTarget) {{
+        patchChartDefaults(target);
+        const args = Array.isArray(argArray) ? argArray.slice() : [];
+        if (args.length >= 2 && args[1] && typeof args[1] === 'object') {{
+          args[1] = disableConfigAnimation(args[1]);
+        }}
+        return Reflect.construct(target, args, newTarget === PatchedChart ? target : newTarget);
+      }},
+    }});
+    try {{
+      Object.defineProperty(PatchedChart, '__shamanPreviewPatched', {{
+        value: true,
+        enumerable: false,
+      }});
+    }} catch (_) {{}}
+    return PatchedChart;
+  }};
+  let wrappedChart = undefined;
+  try {{
+    Object.defineProperty(globalThis, 'Chart', {{
+      configurable: true,
+      enumerable: true,
+      get() {{ return wrappedChart; }},
+      set(value) {{ wrappedChart = wrapChartCtor(value); }},
+    }});
+  }} catch (_) {{}}
+}})();"#
+    )
+}
+
+const ISOLATED_PROBE_BOOTSTRAP_JS: &str = r#"(() => {
   const violations = [];
   document.addEventListener('securitypolicyviolation', (event) => {
     if (violations.length < 64) {
@@ -1294,18 +1711,140 @@ const CSP_PROBE_BOOTSTRAP_JS: &str = r#"(() => {
     }
   }, true);
   globalThis.__shamanCspViolations = violations;
+  globalThis.__shamanMutationCount = 0;
+  try {
+    const observer = new MutationObserver(() => {
+      globalThis.__shamanMutationCount = (globalThis.__shamanMutationCount || 0) + 1;
+    });
+    observer.observe(document, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+    });
+  } catch (_) {}
 })();"#;
 
-const SETTLE_FRAMES_JS: &str = r#"(async () => {
-  if (document.fonts && document.fonts.ready) {
+fn settle_media_js(budget_ms: u64) -> String {
+    let budget_ms = budget_ms.max(50);
+    format!(
+        r#"(async () => {{
+  const deadline = performance.now() + {budget_ms};
+  const remaining = () => Math.max(0, deadline - performance.now());
+  if (document.fonts && document.fonts.ready) {{
     await Promise.race([
-      document.fonts.ready.catch(() => {}),
-      new Promise((resolve) => setTimeout(resolve, 1000)),
+      document.fonts.ready.catch(() => {{}}),
+      new Promise((resolve) => setTimeout(resolve, Math.min(1000, remaining()))),
     ]);
-  }
+  }}
+  const pendingImages = Array.from(document.images || []).filter((img) => !img.complete);
+  if (pendingImages.length > 0 && remaining() > 0) {{
+    await Promise.race([
+      Promise.all(pendingImages.map((img) => new Promise((resolve) => {{
+        if (img.complete) return resolve();
+        img.addEventListener('load', resolve, {{ once: true }});
+        img.addEventListener('error', resolve, {{ once: true }});
+      }}))),
+      new Promise((resolve) => setTimeout(resolve, remaining())),
+    ]);
+  }}
   await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
   return true;
-})()"#;
+}})()"#
+    )
+}
+
+fn auto_settle_js(budget_ms: u64, anim_settle_ms: u64) -> String {
+    let budget_ms = budget_ms.max(50);
+    let anim_settle_ms = anim_settle_ms.min(budget_ms);
+    format!(
+        r#"(async () => {{
+  const start = performance.now();
+  const hardDeadline = start + {budget_ms};
+  const animSettleMs = {anim_settle_ms};
+  const nextFrames = () => new Promise((resolve) =>
+    requestAnimationFrame(() => requestAnimationFrame(resolve))
+  );
+  const layoutSig = () => {{
+    const body = document.body;
+    const docEl = document.documentElement;
+    return [
+      docEl ? docEl.scrollWidth : 0,
+      docEl ? docEl.scrollHeight : 0,
+      body ? body.scrollWidth : 0,
+      body ? body.scrollHeight : 0,
+    ].join('x');
+  }};
+
+  // Classify CSS / Web Animations: finish finite entrance animations so
+  // fade-ins and slide-ins capture at full visibility, while noting infinite
+  // animations so they settle in a bounded window instead of hanging.
+  let hasInfiniteAnim = false;
+  try {{
+    if (typeof document.getAnimations === 'function') {{
+      for (const anim of document.getAnimations()) {{
+        if (anim.playState !== 'running') continue;
+        const timing = anim.effect && typeof anim.effect.getComputedTiming === 'function'
+          ? anim.effect.getComputedTiming()
+          : null;
+        const iterations = timing ? timing.iterations : 1;
+        const endTime = timing ? timing.endTime : 0;
+        if (iterations === Infinity || !Number.isFinite(endTime)) {{
+          hasInfiniteAnim = true;
+        }} else if (endTime > 0 && endTime <= 10000) {{
+          try {{ anim.finish(); }} catch (_) {{}}
+        }}
+      }}
+    }}
+  }} catch (_) {{}}
+
+  const sigBefore = layoutSig();
+  const mutBefore = globalThis.__shamanMutationCount || 0;
+  await nextFrames();
+  const sigAfter = layoutSig();
+  const mutAfter = globalThis.__shamanMutationCount || 0;
+
+  if (hasInfiniteAnim) {{
+    const waitMs = Math.max(0, Math.min(animSettleMs, hardDeadline - performance.now()));
+    if (waitMs > 0) {{
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+    }}
+    await nextFrames();
+    return {{ kind: 'continuous_animation', timedOut: false }};
+  }}
+
+  if (sigBefore === sigAfter && mutBefore === mutAfter) {{
+    return {{ kind: 'automatic', timedOut: false }};
+  }}
+
+  // Layout or DOM was still changing right after load: wait for quiescence
+  // within a bounded window so short async renders settle cleanly while
+  // continuous timers/animations do not hang.
+  const quietWindowDeadline = Math.min(hardDeadline, start + Math.max(animSettleMs, 1000));
+  let prevSig = sigAfter;
+  let prevMut = mutAfter;
+  let stableChecks = 0;
+  while (performance.now() < quietWindowDeadline) {{
+    const step = Math.min(60, Math.max(10, quietWindowDeadline - performance.now()));
+    await new Promise((resolve) => setTimeout(resolve, step));
+    await nextFrames();
+    const curSig = layoutSig();
+    const curMut = globalThis.__shamanMutationCount || 0;
+    if (curSig === prevSig && curMut === prevMut) {{
+      stableChecks += 1;
+      if (stableChecks >= 2) {{
+        return {{ kind: 'automatic', timedOut: false }};
+      }}
+    }} else {{
+      stableChecks = 0;
+      prevSig = curSig;
+      prevMut = curMut;
+    }}
+  }}
+
+  return {{ kind: 'continuous_animation', timedOut: false }};
+}})()"#
+    )
+}
 
 const ONE_FRAME_JS: &str = r#"new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))"#;
 
@@ -1358,9 +1897,13 @@ const MEASURE_CONTENT_JS: &str = r#"(() => {
   }
 
   const brokenImages = [];
+  const incompleteImages = [];
   for (const img of Array.from(document.images || [])) {
-    if (!img.complete || img.naturalWidth === 0) {
-      brokenImages.push(String(img.getAttribute('src') || img.src || '(empty src)'));
+    const src = String(img.getAttribute('src') || img.src || '(empty src)');
+    if (!img.complete) {
+      incompleteImages.push(src);
+    } else if (img.naturalWidth === 0) {
+      brokenImages.push(src);
     }
   }
 
@@ -1368,6 +1911,7 @@ const MEASURE_CONTENT_JS: &str = r#"(() => {
     contentWidth: Math.max(0, Math.ceil(maxRight)),
     contentHeight: Math.max(0, Math.ceil(maxBottom)),
     brokenImages: brokenImages.slice(0, 32),
+    incompleteImages: incompleteImages.slice(0, 32),
     cspViolations: Array.isArray(globalThis.__shamanCspViolations)
       ? globalThis.__shamanCspViolations.slice(0, 64)
       : [],
@@ -1462,5 +2006,19 @@ mod tests {
                 .unwrap(),
             b"png-bytes"
         );
+    }
+
+    #[test]
+    fn bootstrap_script_exposes_shaman_preview_api_and_chart_suppression() {
+        let dark_js = preview_page_bootstrap_js(PreviewAppearance::Dark);
+        assert!(dark_js.contains("isPreview: true"));
+        assert!(dark_js.contains("appearance: 'dark'"));
+        assert!(dark_js.contains("delete globalThis.__shaman_preview_signal"));
+        assert!(dark_js.contains("Ctor.defaults.animation = false"));
+        assert!(dark_js.contains("nextOptions.animation = false"));
+        assert!(dark_js.contains("Object.defineProperty(globalThis, 'Chart'"));
+
+        let light_js = preview_page_bootstrap_js(PreviewAppearance::Light);
+        assert!(light_js.contains("appearance: 'light'"));
     }
 }

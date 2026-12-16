@@ -992,32 +992,37 @@ pub(super) struct ToolProgress {
 pub(super) type ProgressReporter =
     Box<dyn Fn(ToolProgress) -> BoxFuture<'static, ()> + Send + Sync>;
 
-/// An image block returned beside structured JSON in a Broker Tool's answer.
+/// One additional MCP content item returned beside structured JSON in a Broker
+/// Tool's answer (for example, labelled screenshots or payload-omission notes
+/// from `preview_visual`).
 #[derive(Debug)]
-pub(super) struct ToolImage {
-    pub(super) base64_data: String,
-    pub(super) mime_type: &'static str,
+pub(super) enum ToolContent {
+    Text(String),
+    Image {
+        base64_data: String,
+        mime_type: &'static str,
+    },
 }
 
 /// The answer returned by a Broker Tool call: always carries structured JSON,
-/// and may carry additional MCP image content blocks (for example, the PNG
-/// screenshot from `preview_visual`).
+/// and may carry additional MCP text and image content blocks (for example,
+/// labelled PNG screenshots from `preview_visual`).
 #[derive(Debug)]
 pub(super) struct ToolAnswer {
     pub(super) structured: Value,
-    pub(super) images: Vec<ToolImage>,
+    pub(super) extras: Vec<ToolContent>,
 }
 
 impl ToolAnswer {
     pub(super) fn structured(structured: Value) -> Self {
         Self {
             structured,
-            images: Vec::new(),
+            extras: Vec::new(),
         }
     }
 
-    pub(super) fn with_images(structured: Value, images: Vec<ToolImage>) -> Self {
-        Self { structured, images }
+    pub(super) fn with_extras(structured: Value, extras: Vec<ToolContent>) -> Self {
+        Self { structured, extras }
     }
 }
 

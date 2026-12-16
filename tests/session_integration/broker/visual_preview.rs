@@ -21,9 +21,10 @@ use shaman::{
     protocol::{
         Activity, ActivityStatus, ApprovalPosture, ClaudePermissionMode, CodexApprovalPolicy,
         CodexSandboxMode, IssueInviteRequest, IssuedInvite, PREVIEW_VISUAL_TOOL,
-        PUBLISH_VISUAL_TOOL, PeerGrantPreset, PreviewConsoleEntry, PreviewId, PreviewResourceIssue,
-        PreviewScriptException, PublishVisualResult, PublishedVisualSummary, RedeemInviteRequest,
-        Way, session_visual_asset_path, session_visual_document_path, session_visual_path,
+        PUBLISH_VISUAL_TOOL, PeerGrantPreset, PreviewAppearance, PreviewConsoleEntry, PreviewId,
+        PreviewReadiness, PreviewReadinessKind, PreviewResourceIssue, PreviewScriptException,
+        PublishVisualResult, PublishedVisualSummary, RedeemInviteRequest, Way,
+        session_visual_asset_path, session_visual_document_path, session_visual_path,
         session_visual_still_path,
     },
     provider::{
@@ -33,8 +34,9 @@ use shaman::{
     server::{ServerClock, ServerConfig, ServerTimings, SharedVisualPreviewRunner},
     visual_preview::{
         DEFAULT_VIEWPORT_WIDTH_PX, MAX_CAPTURE_HEIGHT_PX, MAX_EMBEDDED_IMAGE_BYTES,
-        MAX_HTML_FILE_BYTES, MAX_INLINE_HTML_BYTES, PNG_SIGNATURE, PreviewError,
-        PreviewRenderOutput, PreviewRequest, VisualPreviewConfig, VisualPreviewRunner,
+        MAX_HTML_FILE_BYTES, MAX_INLINE_HTML_BYTES, MAX_PREVIEW_VIEWPORTS, PNG_SIGNATURE,
+        PreviewError, PreviewRenderOutput, PreviewRequest, PreviewViewportRenderOutput,
+        VisualPreviewConfig, VisualPreviewRunner,
     },
 };
 use shaman_client_model::transcript::{FoldStep, MemberSummary, Opening};
@@ -64,7 +66,7 @@ fn minimal_png() -> Vec<u8> {
 
 /// Deterministic injectable preview runner for Broker integration tests.
 struct ScriptedPreviewRunner {
-    template: PreviewRenderOutput,
+    template: PreviewViewportRenderOutput,
     calls: Arc<AtomicUsize>,
 }
 
@@ -72,12 +74,15 @@ impl ScriptedPreviewRunner {
     fn clean() -> (Arc<Self>, Arc<AtomicUsize>) {
         let calls = Arc::new(AtomicUsize::new(0));
         let runner = Arc::new(Self {
-            template: PreviewRenderOutput {
-                png: minimal_png(),
+            template: PreviewViewportRenderOutput {
+                label: "desktop".to_owned(),
                 viewport_width: DEFAULT_VIEWPORT_WIDTH_PX,
+                appearance: PreviewAppearance::Light,
+                png: minimal_png(),
                 content_width: DEFAULT_VIEWPORT_WIDTH_PX,
                 content_height: 480,
                 captured_height: 480,
+                readiness: PreviewReadiness::default(),
                 console: vec![],
                 console_truncated: false,
                 exceptions: vec![],
@@ -94,12 +99,15 @@ impl ScriptedPreviewRunner {
 
     fn rich_diagnostics() -> Arc<Self> {
         Arc::new(Self {
-            template: PreviewRenderOutput {
-                png: minimal_png(),
+            template: PreviewViewportRenderOutput {
+                label: "desktop".to_owned(),
                 viewport_width: DEFAULT_VIEWPORT_WIDTH_PX,
+                appearance: PreviewAppearance::Light,
+                png: minimal_png(),
                 content_width: 980,
                 content_height: 5_100,
                 captured_height: MAX_CAPTURE_HEIGHT_PX,
+                readiness: PreviewReadiness::default(),
                 console: vec![PreviewConsoleEntry {
                     level: "warn".to_owned(),
                     text: "series clipped".to_owned(),
@@ -137,9 +145,18 @@ impl VisualPreviewRunner for ScriptedPreviewRunner {
         _timeout: Duration,
     ) -> Result<PreviewRenderOutput, PreviewError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        let mut out = self.template.clone();
-        out.viewport_width = request.viewport_width;
-        Ok(out)
+        let viewports = request
+            .viewports
+            .iter()
+            .map(|spec| {
+                let mut out = self.template.clone();
+                out.label = spec.label.clone();
+                out.viewport_width = spec.width;
+                out.appearance = spec.appearance;
+                out
+            })
+            .collect();
+        Ok(PreviewRenderOutput { viewports })
     }
 }
 
@@ -817,21 +834,29 @@ async fn limits_viewport_height_loops_concurrency_timeout_and_unavailable_browse
                 self.release.notified().await;
             }
             self.active.fetch_sub(1, Ordering::SeqCst);
-            Ok(PreviewRenderOutput {
-                png: minimal_png(),
-                viewport_width: request.viewport_width,
-                content_width: request.viewport_width,
-                content_height: 200,
-                captured_height: 200,
-                console: vec![],
-                console_truncated: false,
-                exceptions: vec![],
-                exceptions_truncated: false,
-                blocked_resources: vec![],
-                blocked_resources_truncated: false,
-                missing_resources: vec![],
-                missing_resources_truncated: false,
-            })
+            let viewports = request
+                .viewports
+                .iter()
+                .map(|spec| PreviewViewportRenderOutput {
+                    label: spec.label.clone(),
+                    viewport_width: spec.width,
+                    appearance: spec.appearance,
+                    png: minimal_png(),
+                    content_width: spec.width,
+                    content_height: 200,
+                    captured_height: 200,
+                    readiness: PreviewReadiness::default(),
+                    console: vec![],
+                    console_truncated: false,
+                    exceptions: vec![],
+                    exceptions_truncated: false,
+                    blocked_resources: vec![],
+                    blocked_resources_truncated: false,
+                    missing_resources: vec![],
+                    missing_resources_truncated: false,
+                })
+                .collect();
+            Ok(PreviewRenderOutput { viewports })
         }
     }
 
@@ -1350,21 +1375,29 @@ async fn late_preview_completing_after_turn_settlement_is_discarded_not_stored()
         ) -> Result<PreviewRenderOutput, PreviewError> {
             self.entered.wait().await;
             self.release.notified().await;
-            Ok(PreviewRenderOutput {
-                png: minimal_png(),
-                viewport_width: request.viewport_width,
-                content_width: request.viewport_width,
-                content_height: 240,
-                captured_height: 240,
-                console: vec![],
-                console_truncated: false,
-                exceptions: vec![],
-                exceptions_truncated: false,
-                blocked_resources: vec![],
-                blocked_resources_truncated: false,
-                missing_resources: vec![],
-                missing_resources_truncated: false,
-            })
+            let viewports = request
+                .viewports
+                .iter()
+                .map(|spec| PreviewViewportRenderOutput {
+                    label: spec.label.clone(),
+                    viewport_width: spec.width,
+                    appearance: spec.appearance,
+                    png: minimal_png(),
+                    content_width: spec.width,
+                    content_height: 240,
+                    captured_height: 240,
+                    readiness: PreviewReadiness::default(),
+                    console: vec![],
+                    console_truncated: false,
+                    exceptions: vec![],
+                    exceptions_truncated: false,
+                    blocked_resources: vec![],
+                    blocked_resources_truncated: false,
+                    missing_resources: vec![],
+                    missing_resources_truncated: false,
+                })
+                .collect();
+            Ok(PreviewRenderOutput { viewports })
         }
     }
 
@@ -2808,21 +2841,29 @@ impl VisualPreviewRunner for CapturingPreviewRunner {
             .lock()
             .expect("requests lock")
             .push(request.clone());
-        Ok(PreviewRenderOutput {
-            png: minimal_png(),
-            viewport_width: request.viewport_width,
-            content_width: request.viewport_width,
-            content_height: 480,
-            captured_height: 480,
-            console: vec![],
-            console_truncated: false,
-            exceptions: vec![],
-            exceptions_truncated: false,
-            blocked_resources: vec![],
-            blocked_resources_truncated: false,
-            missing_resources: vec![],
-            missing_resources_truncated: false,
-        })
+        let viewports = request
+            .viewports
+            .iter()
+            .map(|spec| PreviewViewportRenderOutput {
+                label: spec.label.clone(),
+                viewport_width: spec.width,
+                appearance: spec.appearance,
+                png: minimal_png(),
+                content_width: spec.width,
+                content_height: 480,
+                captured_height: 480,
+                readiness: PreviewReadiness::default(),
+                console: vec![],
+                console_truncated: false,
+                exceptions: vec![],
+                exceptions_truncated: false,
+                blocked_resources: vec![],
+                blocked_resources_truncated: false,
+                missing_resources: vec![],
+                missing_resources_truncated: false,
+            })
+            .collect();
+        Ok(PreviewRenderOutput { viewports })
     }
 }
 
@@ -3554,4 +3595,529 @@ async fn remote_file_backed_preview_reads_only_on_owning_server_and_never_opens_
 
     local.server.shutdown().await.expect("shut down local");
     remote_server.shutdown().await.expect("shut down remote");
+}
+
+fn colored_png(rgba: [u8; 4], side: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    let img = image::RgbaImage::from_pixel(side, side, image::Rgba(rgba));
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .expect("encode colored PNG");
+    out
+}
+
+fn noisy_png(side: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut img = image::RgbaImage::new(side, side);
+    let mut state = 0x1234_5678_u32;
+    for p in img.pixels_mut() {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        p.0 = [
+            (state >> 24) as u8,
+            (state >> 16) as u8,
+            (state >> 8) as u8,
+            0xff,
+        ];
+    }
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .expect("encode noisy PNG");
+    out
+}
+
+#[tokio::test]
+async fn multi_viewport_preview_returns_one_id_labelled_screenshots_per_viewport_diagnostics_and_publishes()
+ {
+    struct ResponsiveStubRunner {
+        seen_requests: Arc<std::sync::Mutex<Vec<PreviewRequest>>>,
+    }
+
+    #[async_trait]
+    impl VisualPreviewRunner for ResponsiveStubRunner {
+        async fn render(
+            &self,
+            request: &PreviewRequest,
+            _timeout: Duration,
+        ) -> Result<PreviewRenderOutput, PreviewError> {
+            self.seen_requests
+                .lock()
+                .expect("seen requests")
+                .push(request.clone());
+            let viewports = request
+                .viewports
+                .iter()
+                .map(|spec| {
+                    let color = match spec.appearance {
+                        PreviewAppearance::Light => [0xf0, 0xf4, 0xf8, 0xff],
+                        PreviewAppearance::Dark => [0x0f, 0x17, 0x2a, 0xff],
+                    };
+                    let (content_width, content_height, captured_height, readiness, missing) =
+                        match spec.width {
+                            w if w <= 400 => (
+                                540,
+                                4_600,
+                                MAX_CAPTURE_HEIGHT_PX,
+                                PreviewReadiness {
+                                    kind: PreviewReadinessKind::Deadline,
+                                    elapsed_ms: 3_000,
+                                    timed_out: true,
+                                    chart_animation_suppressed: false,
+                                },
+                                vec![PreviewResourceIssue {
+                                    url: "data:image/png;base64,incomplete".to_owned(),
+                                    resource_type: "image".to_owned(),
+                                    reason: "image did not finish loading before capture"
+                                        .to_owned(),
+                                }],
+                            ),
+                            w if w >= 1_200 => (
+                                w,
+                                520,
+                                520,
+                                PreviewReadiness {
+                                    kind: PreviewReadinessKind::ContinuousAnimation,
+                                    elapsed_ms: 360,
+                                    timed_out: false,
+                                    chart_animation_suppressed: false,
+                                },
+                                vec![],
+                            ),
+                            w => (
+                                w,
+                                440,
+                                440,
+                                PreviewReadiness {
+                                    kind: PreviewReadinessKind::ExplicitReady,
+                                    elapsed_ms: 95,
+                                    timed_out: false,
+                                    chart_animation_suppressed: true,
+                                },
+                                vec![],
+                            ),
+                        };
+                    PreviewViewportRenderOutput {
+                        label: spec.label.clone(),
+                        viewport_width: spec.width,
+                        appearance: spec.appearance,
+                        png: colored_png(color, 12),
+                        content_width,
+                        content_height,
+                        captured_height,
+                        readiness,
+                        console: vec![PreviewConsoleEntry {
+                            level: "log".to_owned(),
+                            text: format!("rendered {} ({})", spec.label, spec.appearance),
+                        }],
+                        console_truncated: false,
+                        exceptions: vec![],
+                        exceptions_truncated: false,
+                        blocked_resources: vec![],
+                        blocked_resources_truncated: false,
+                        missing_resources: missing,
+                        missing_resources_truncated: false,
+                    }
+                })
+                .collect();
+            Ok(PreviewRenderOutput { viewports })
+        }
+    }
+
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let (clock, _hand) = ServerClock::manual();
+    let seen_requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let runner = Arc::new(ResponsiveStubRunner {
+        seen_requests: Arc::clone(&seen_requests),
+    });
+    let mut hosted = host_providers_with_timings(
+        state_dir.path(),
+        "broker-preview-multi-viewport",
+        None,
+        timings_with_runner(runner, clock, VisualPreviewConfig::default()),
+    )
+    .await;
+    let descriptor = hosted.server.descriptor().clone();
+    let workspace = hosted.workspace.path().to_owned();
+
+    let (session_id, handoff, _prov) = start_session(
+        &descriptor,
+        &mut hosted.claude,
+        &workspace,
+        default_selection(&claude_models()),
+    )
+    .await;
+
+    let mut client = McpClient::handed(&handoff);
+    client.initialize().await;
+
+    // 1. Default single desktop viewport remains 760 px light.
+    let default_res = client
+        .call_tool(
+            PREVIEW_VISUAL_TOOL,
+            json!({ "html": "<!doctype html><div>Default desktop</div>" }),
+        )
+        .await;
+    assert_png_image_block(&default_res);
+    assert_eq!(
+        default_res["structuredContent"]["viewport_width"],
+        json!(DEFAULT_VIEWPORT_WIDTH_PX)
+    );
+    assert_eq!(
+        default_res["structuredContent"]["appearance"],
+        json!("light")
+    );
+    assert_eq!(
+        default_res["structuredContent"]["viewports"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+
+    // 2. Multi-viewport call across desktop light, narrow phone dark, and wide 1600px light
+    //    returns ONE preview_id with labelled PNG screenshots and per-viewport diagnostics.
+    let multi = client
+        .call_tool(
+            PREVIEW_VISUAL_TOOL,
+            json!({
+                "html": "<!doctype html><main>Responsive animated dashboard</main>",
+                "viewports": [
+                    { "label": "desktop-light", "width": 760, "appearance": "light" },
+                    { "label": "phone-dark", "width": 320, "appearance": "dark" },
+                    { "width": 1600, "appearance": "light" },
+                ],
+            }),
+        )
+        .await;
+    assert_ne!(multi["isError"], json!(true), "{multi}");
+    let preview_id = preview_id_of(&multi);
+    let diag = &multi["structuredContent"];
+    assert_eq!(diag["viewport_width"], json!(760));
+    assert_eq!(diag["appearance"], json!("light"));
+    assert_eq!(diag["horizontal_overflow"], json!(true));
+    assert_eq!(diag["truncated"], json!(true));
+    assert_ne!(diag["payload_limited"], json!(true));
+    assert_eq!(diag["screenshots_included"], json!(3));
+
+    let viewports = diag["viewports"]
+        .as_array()
+        .expect("structuredContent.viewports is an array");
+    assert_eq!(viewports.len(), 3);
+
+    // Viewport 0: desktop-light (clean, explicit_ready, Chart.js suppressed)
+    assert_eq!(viewports[0]["label"], json!("desktop-light"));
+    assert_eq!(viewports[0]["viewport_width"], json!(760));
+    assert_eq!(viewports[0]["appearance"], json!("light"));
+    assert_eq!(viewports[0]["horizontal_overflow"], json!(false));
+    assert_eq!(viewports[0]["truncated"], json!(false));
+    assert_eq!(viewports[0]["readiness"]["kind"], json!("explicit_ready"));
+    assert_eq!(
+        viewports[0]["readiness"]["chart_animation_suppressed"],
+        json!(true)
+    );
+    assert_eq!(viewports[0]["screenshot_included"], json!(true));
+
+    // Viewport 1: phone-dark (narrow overflow, 4000px cap truncation, deadline timeout, incomplete load)
+    assert_eq!(viewports[1]["label"], json!("phone-dark"));
+    assert_eq!(viewports[1]["viewport_width"], json!(320));
+    assert_eq!(viewports[1]["appearance"], json!("dark"));
+    assert_eq!(viewports[1]["content_width"], json!(540));
+    assert_eq!(viewports[1]["content_height"], json!(4_600));
+    assert_eq!(
+        viewports[1]["captured_height"],
+        json!(MAX_CAPTURE_HEIGHT_PX)
+    );
+    assert_eq!(viewports[1]["horizontal_overflow"], json!(true));
+    assert_eq!(viewports[1]["truncated"], json!(true));
+    assert_eq!(viewports[1]["readiness"]["kind"], json!("deadline"));
+    assert_eq!(viewports[1]["readiness"]["timed_out"], json!(true));
+    assert_eq!(
+        viewports[1]["missing_resources"][0]["reason"],
+        json!("image did not finish loading before capture")
+    );
+
+    // Viewport 2: auto-labelled 1600px-light (continuous animation settled cleanly)
+    assert_eq!(viewports[2]["label"], json!("1600px-light"));
+    assert_eq!(viewports[2]["viewport_width"], json!(1_600));
+    assert_eq!(viewports[2]["appearance"], json!("light"));
+    assert_eq!(
+        viewports[2]["readiness"]["kind"],
+        json!("continuous_animation")
+    );
+    assert_ne!(viewports[2]["readiness"]["timed_out"], json!(true));
+
+    // MCP content blocks carry structured JSON first, then paired label + PNG per viewport.
+    let content = multi["content"].as_array().expect("content array");
+    assert_eq!(content.len(), 1 + 3 * 2, "{content:?}");
+    assert!(
+        content[1]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("Screenshot 1/3")
+                && t.contains("desktop-light")
+                && t.contains("light"))
+    );
+    assert_eq!(content[2]["type"], json!("image"));
+    assert!(
+        content[3]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("Screenshot 2/3")
+                && t.contains("phone-dark")
+                && t.contains("dark")
+                && t.contains("horizontal overflow"))
+    );
+    assert_eq!(content[4]["type"], json!("image"));
+    assert!(
+        content[5]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("Screenshot 3/3")
+                && t.contains("1600px-light")
+                && t.contains("1600×520"))
+    );
+    assert_eq!(content[6]["type"], json!("image"));
+
+    let light_png = base64::engine::general_purpose::STANDARD
+        .decode(content[2]["data"].as_str().unwrap())
+        .unwrap();
+    let dark_png = base64::engine::general_purpose::STANDARD
+        .decode(content[4]["data"].as_str().unwrap())
+        .unwrap();
+    assert!(light_png.starts_with(&PNG_SIGNATURE));
+    assert!(dark_png.starts_with(&PNG_SIGNATURE));
+    assert_ne!(light_png, dark_png, "light and dark screenshots differ");
+
+    // 3. The single preview_id publishes cleanly using the primary (first) viewport still.
+    let published_raw = client
+        .call_tool(
+            PUBLISH_VISUAL_TOOL,
+            json!({
+                "preview_id": preview_id.as_str(),
+                "title": "Responsive dashboard",
+                "description": "Interactive dashboard verified across desktop, phone, and wide viewports.",
+            }),
+        )
+        .await;
+    assert_ne!(published_raw["isError"], json!(true), "{published_raw}");
+    let published: PublishVisualResult =
+        serde_json::from_value(published_raw["structuredContent"].clone())
+            .expect("decode PublishVisualResult");
+    assert_eq!(published.measurements.viewport_width, 760);
+    assert_eq!(published.measurements.captured_height, 440);
+    assert!(!published.measurements.horizontal_overflow);
+
+    let http = crate::support::loopback_client();
+    let still_bytes = http
+        .get(format!(
+            "{}{}",
+            descriptor.base_url,
+            session_visual_still_path(session_id, &published.visual_id)
+        ))
+        .bearer_auth(&descriptor.token)
+        .send()
+        .await
+        .expect("fetch published still")
+        .bytes()
+        .await
+        .expect("read still bytes");
+    assert_eq!(still_bytes.as_ref(), light_png.as_slice());
+
+    // 4. Invalid viewport configurations are refused explicitly before launching a browser.
+    let calls_before_invalid = seen_requests.lock().unwrap().len();
+    for bad_args in [
+        json!({ "html": "<p>x</p>", "viewport_width": 760, "viewports": [{ "width": 390 }] }),
+        json!({ "html": "<p>x</p>", "viewports": [] }),
+        json!({ "html": "<p>x</p>", "appearance": "sepia" }),
+        json!({ "html": "<p>x</p>", "viewports": [{ "width": 239 }] }),
+        json!({ "html": "<p>x</p>", "viewports": [{ "width": 1601 }] }),
+        json!({ "html": "<p>x</p>", "viewports": [{ "width": 390, "appearance": "neon" }] }),
+        json!({ "html": "<p>x</p>", "viewports": [{ "width": 390, "extra": true }] }),
+        json!({
+            "html": "<p>x</p>",
+            "viewports": [
+                { "label": "Phone", "width": 390 },
+                { "label": "phone", "width": 390, "appearance": "dark" },
+            ],
+        }),
+        json!({
+            "html": "<p>x</p>",
+            "viewports": (0..=MAX_PREVIEW_VIEWPORTS).map(|_| json!({ "width": 760 })).collect::<Vec<_>>(),
+        }),
+    ] {
+        let refusal = client.refusal(PREVIEW_VISUAL_TOOL, bad_args.clone()).await;
+        assert!(!refusal.is_empty(), "expected refusal for {bad_args}");
+    }
+    assert_eq!(
+        seen_requests.lock().unwrap().len(),
+        calls_before_invalid,
+        "invalid viewport inputs must never reach the browser runner"
+    );
+
+    hosted.server.shutdown().await.expect("shut down server");
+}
+
+#[tokio::test]
+async fn multi_viewport_preview_enforces_provider_payload_limits_explicitly_through_broker() {
+    let png = noisy_png(32);
+    let b64_len = png.len().div_ceil(3) * 4;
+    assert!(
+        b64_len >= 3_000,
+        "noisy PNG should be non-trivial ({b64_len} b64 bytes)"
+    );
+
+    struct SizedPngRunner {
+        png: Vec<u8>,
+    }
+
+    #[async_trait]
+    impl VisualPreviewRunner for SizedPngRunner {
+        async fn render(
+            &self,
+            request: &PreviewRequest,
+            _timeout: Duration,
+        ) -> Result<PreviewRenderOutput, PreviewError> {
+            let viewports = request
+                .viewports
+                .iter()
+                .map(|spec| PreviewViewportRenderOutput {
+                    label: spec.label.clone(),
+                    viewport_width: spec.width,
+                    appearance: spec.appearance,
+                    png: self.png.clone(),
+                    content_width: spec.width,
+                    content_height: 360,
+                    captured_height: 360,
+                    readiness: PreviewReadiness::default(),
+                    console: vec![],
+                    console_truncated: false,
+                    exceptions: vec![],
+                    exceptions_truncated: false,
+                    blocked_resources: vec![],
+                    blocked_resources_truncated: false,
+                    missing_resources: vec![],
+                    missing_resources_truncated: false,
+                })
+                .collect();
+            Ok(PreviewRenderOutput { viewports })
+        }
+    }
+
+    // Part A: payload limit allows 1 screenshot + diagnostics, omitting the remaining 2 explicitly.
+    let state_dir_a = tempfile::tempdir().expect("state dir A");
+    let (clock_a, _hand_a) = ServerClock::manual();
+    let mut hosted_a = host_providers_with_timings(
+        state_dir_a.path(),
+        "broker-preview-payload-partial",
+        None,
+        timings_with_runner(
+            Arc::new(SizedPngRunner { png: png.clone() }),
+            clock_a,
+            VisualPreviewConfig {
+                max_tool_image_bytes: b64_len + 1_024,
+                max_tool_payload_bytes: b64_len + 3_000,
+                ..VisualPreviewConfig::default()
+            },
+        ),
+    )
+    .await;
+    let desc_a = hosted_a.server.descriptor().clone();
+    let ws_a = hosted_a.workspace.path().to_owned();
+    let (_sid_a, handoff_a, _prov_a) = start_session(
+        &desc_a,
+        &mut hosted_a.claude,
+        &ws_a,
+        default_selection(&claude_models()),
+    )
+    .await;
+    let mut client_a = McpClient::handed(&handoff_a);
+    client_a.initialize().await;
+
+    let partial = client_a
+        .call_tool(
+            PREVIEW_VISUAL_TOOL,
+            json!({
+                "html": "<!doctype html><div>Dense chart</div>",
+                "viewports": [
+                    { "label": "desktop", "width": 760, "appearance": "light" },
+                    { "label": "phone-light", "width": 390, "appearance": "light" },
+                    { "label": "phone-dark", "width": 390, "appearance": "dark" },
+                ],
+            }),
+        )
+        .await;
+    assert_ne!(partial["isError"], json!(true), "{partial}");
+    let diag = &partial["structuredContent"];
+    assert_eq!(diag["payload_limited"], json!(true));
+    assert_eq!(diag["screenshots_included"], json!(1));
+    assert_eq!(diag["screenshots_omitted"], json!(2));
+    assert_eq!(diag["viewports"][0]["screenshot_included"], json!(true));
+    assert_eq!(diag["viewports"][1]["screenshot_included"], json!(false));
+    assert_eq!(diag["viewports"][2]["screenshot_included"], json!(false));
+    assert!(
+        diag["warnings"]
+            .as_array()
+            .is_some_and(|w| w.iter().any(|m| {
+                m.as_str().is_some_and(|s| {
+                    s.contains("phone-light")
+                        && s.contains("phone-dark")
+                        && s.contains("provider payload limit")
+                })
+            })),
+        "expected explicit payload-limit warning: {diag}"
+    );
+    let content = partial["content"].as_array().expect("content blocks");
+    let image_count = content
+        .iter()
+        .filter(|b| b["type"] == json!("image"))
+        .count();
+    assert_eq!(image_count, 1, "only 1 image block fits within payload cap");
+    let omitted_labels: Vec<&str> = content
+        .iter()
+        .filter_map(|b| b["text"].as_str())
+        .filter(|t| t.contains("screenshot omitted"))
+        .collect();
+    assert_eq!(
+        omitted_labels.len(),
+        2,
+        "each omitted viewport must be explicitly labelled: {content:?}"
+    );
+    hosted_a.server.shutdown().await.expect("shut down A");
+
+    // Part B: when even a single screenshot exceeds the per-image limit, refuse explicitly.
+    let state_dir_b = tempfile::tempdir().expect("state dir B");
+    let (clock_b, _hand_b) = ServerClock::manual();
+    let mut hosted_b = host_providers_with_timings(
+        state_dir_b.path(),
+        "broker-preview-payload-refusal",
+        None,
+        timings_with_runner(
+            Arc::new(SizedPngRunner { png }),
+            clock_b,
+            VisualPreviewConfig {
+                max_tool_image_bytes: b64_len - 1,
+                max_tool_payload_bytes: b64_len * 4,
+                ..VisualPreviewConfig::default()
+            },
+        ),
+    )
+    .await;
+    let desc_b = hosted_b.server.descriptor().clone();
+    let ws_b = hosted_b.workspace.path().to_owned();
+    let (_sid_b, handoff_b, _prov_b) = start_session(
+        &desc_b,
+        &mut hosted_b.claude,
+        &ws_b,
+        default_selection(&claude_models()),
+    )
+    .await;
+    let mut client_b = McpClient::handed(&handoff_b);
+    client_b.initialize().await;
+
+    let refusal = client_b
+        .refusal(
+            PREVIEW_VISUAL_TOOL,
+            json!({ "html": "<!doctype html><div>Too large</div>" }),
+        )
+        .await;
+    assert!(
+        refusal.contains("provider payload limit"),
+        "expected actionable payload limit refusal, got: {refusal}"
+    );
+    hosted_b.server.shutdown().await.expect("shut down B");
 }

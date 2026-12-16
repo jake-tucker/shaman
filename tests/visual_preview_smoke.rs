@@ -33,8 +33,10 @@ use std::{
 use axum::{Router, routing::any};
 use shaman::{
     preview_browser::{InstallOptions, PreviewBrowserManager},
+    protocol::{PreviewAppearance, PreviewReadinessKind},
     visual_preview::{
-        DEFAULT_VIEWPORT_WIDTH_PX, MAX_CAPTURE_HEIGHT_PX, PreviewError, PreviewRequest,
+        DEFAULT_AUTO_ANIMATION_SETTLE, DEFAULT_READINESS_TIMEOUT, DEFAULT_VIEWPORT_WIDTH_PX,
+        MAX_CAPTURE_HEIGHT_PX, PreviewError, PreviewRequest, PreviewViewportSpec,
         RealVisualPreviewRunner, VisualPreviewRunner,
     },
 };
@@ -107,15 +109,17 @@ async fn real_browser_captures_useful_screenshots_diagnostics_and_enforces_stric
 
     let rendered = runner
         .render(
-            &PreviewRequest {
-                html: chart_html.to_owned(),
-                viewport_width: DEFAULT_VIEWPORT_WIDTH_PX,
-                assets: Vec::new(),
-            },
+            &PreviewRequest::single(
+                chart_html.to_owned(),
+                DEFAULT_VIEWPORT_WIDTH_PX,
+                PreviewAppearance::Light,
+                Vec::new(),
+            ),
             Duration::from_secs(20),
         )
         .await
         .expect("real sandboxed Chrome renders chart HTML");
+    let rendered = &rendered.viewports[0];
 
     let decoded = image::load_from_memory(&rendered.png)
         .expect("decode captured PNG")
@@ -172,15 +176,17 @@ async fn real_browser_captures_useful_screenshots_diagnostics_and_enforces_stric
 </html>"#;
     let tall = runner
         .render(
-            &PreviewRequest {
-                html: tall_wide_html.to_owned(),
-                viewport_width: DEFAULT_VIEWPORT_WIDTH_PX,
-                assets: Vec::new(),
-            },
+            &PreviewRequest::single(
+                tall_wide_html.to_owned(),
+                DEFAULT_VIEWPORT_WIDTH_PX,
+                PreviewAppearance::Light,
+                Vec::new(),
+            ),
             Duration::from_secs(20),
         )
         .await
         .expect("tall & wide HTML renders");
+    let tall = &tall.viewports[0];
     assert!(
         tall.content_height >= 4_750,
         "expected full content height >= 4750, got {}",
@@ -218,11 +224,12 @@ async fn real_browser_captures_useful_screenshots_diagnostics_and_enforces_stric
 </html>"#;
     let loop_err = runner
         .render(
-            &PreviewRequest {
-                html: dynamic_loop_html.to_owned(),
-                viewport_width: DEFAULT_VIEWPORT_WIDTH_PX,
-                assets: Vec::new(),
-            },
+            &PreviewRequest::single(
+                dynamic_loop_html.to_owned(),
+                DEFAULT_VIEWPORT_WIDTH_PX,
+                PreviewAppearance::Light,
+                Vec::new(),
+            ),
             Duration::from_secs(20),
         )
         .await
@@ -298,15 +305,17 @@ async fn real_browser_captures_useful_screenshots_diagnostics_and_enforces_stric
 
     let isolated = runner
         .render(
-            &PreviewRequest {
-                html: hostile_html,
-                viewport_width: DEFAULT_VIEWPORT_WIDTH_PX,
-                assets: Vec::new(),
-            },
+            &PreviewRequest::single(
+                hostile_html,
+                DEFAULT_VIEWPORT_WIDTH_PX,
+                PreviewAppearance::Light,
+                Vec::new(),
+            ),
             Duration::from_secs(20),
         )
         .await
         .expect("hostile page renders safely inside isolation");
+    let isolated = &isolated.viewports[0];
 
     trap_task.abort();
     udp_task.abort();
@@ -383,15 +392,17 @@ async fn real_browser_captures_useful_screenshots_diagnostics_and_enforces_stric
 </html>"#;
     let with_asset = runner
         .render(
-            &PreviewRequest {
-                html: with_asset_html.to_owned(),
-                viewport_width: DEFAULT_VIEWPORT_WIDTH_PX,
-                assets: vec![captured_asset],
-            },
+            &PreviewRequest::single(
+                with_asset_html.to_owned(),
+                DEFAULT_VIEWPORT_WIDTH_PX,
+                PreviewAppearance::Light,
+                vec![captured_asset],
+            ),
             Duration::from_secs(20),
         )
         .await
         .expect("captured image asset renders under strict preview CSP");
+    let with_asset = &with_asset.viewports[0];
     assert!(
         with_asset.blocked_resources.is_empty() && with_asset.missing_resources.is_empty(),
         "captured image asset must load cleanly without blocked/missing diagnostics: {:?}",
@@ -405,5 +416,335 @@ async fn real_browser_captures_useful_screenshots_diagnostics_and_enforces_stric
             .pixels()
             .any(|p| p.0[0] > 200 && p.0[1] < 40 && p.0[2] > 100),
         "expected magenta swatch pixels from captured image asset in rendered screenshot"
+    );
+
+    // 6. Multi-viewport responsive overflow + light/dark appearance contrast in one call (#1222).
+    let responsive_theme_html = r##"<!doctype html>
+<html>
+<head>
+<style>
+  :root { color-scheme: light dark; }
+  body { margin: 0; padding: 16px; background: #f8fafc; color: #0f172a; font-family: sans-serif; }
+  .panel { width: 460px; padding: 16px; background: #e2e8f0; border: 2px solid #334155; }
+  @media (prefers-color-scheme: dark) {
+    body { background: #090d16; color: #f8fafc; }
+    .panel { background: #1e293b; border-color: #38bdf8; }
+  }
+</style>
+</head>
+<body>
+  <div class="panel">
+    <h2 id="mode">mode</h2>
+    <p>Fixed 460px card fits desktop (760px) and overflows phone (320px).</p>
+  </div>
+  <script>
+    const dark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+    document.getElementById('mode').textContent =
+      (window.shaman?.isPreview ? 'preview:' : 'live:') + window.shaman?.appearance + ':' + (dark ? 'dark' : 'light');
+    console.log('appearance=' + window.shaman?.appearance + ',mediaDark=' + dark);
+  </script>
+</body>
+</html>"##;
+
+    let multi = runner
+        .render(
+            &PreviewRequest {
+                html: responsive_theme_html.to_owned(),
+                viewports: vec![
+                    PreviewViewportSpec {
+                        label: "desktop-light".to_owned(),
+                        width: 760,
+                        appearance: PreviewAppearance::Light,
+                    },
+                    PreviewViewportSpec {
+                        label: "phone-dark".to_owned(),
+                        width: 320,
+                        appearance: PreviewAppearance::Dark,
+                    },
+                ],
+                assets: Vec::new(),
+                readiness_timeout: DEFAULT_READINESS_TIMEOUT,
+                auto_animation_settle: DEFAULT_AUTO_ANIMATION_SETTLE,
+            },
+            Duration::from_secs(20),
+        )
+        .await
+        .expect("multi-viewport responsive + theme render succeeds");
+    assert_eq!(multi.viewports.len(), 2);
+
+    let desktop_vp = &multi.viewports[0];
+    let phone_vp = &multi.viewports[1];
+    assert_eq!(desktop_vp.viewport_width, 760);
+    assert!(
+        desktop_vp.content_width <= 760,
+        "desktop should not overflow: {}",
+        desktop_vp.content_width
+    );
+    assert!(
+        desktop_vp
+            .console
+            .iter()
+            .any(|e| e.text.contains("appearance=light,mediaDark=false")),
+        "expected light appearance in desktop console: {:?}",
+        desktop_vp.console
+    );
+
+    assert_eq!(phone_vp.viewport_width, 320);
+    assert!(
+        phone_vp.content_width > 320,
+        "phone viewport must detect horizontal overflow of 460px card, got {}",
+        phone_vp.content_width
+    );
+    assert!(
+        phone_vp
+            .console
+            .iter()
+            .any(|e| e.text.contains("appearance=dark,mediaDark=true")),
+        "expected dark appearance in phone console: {:?}",
+        phone_vp.console
+    );
+
+    // Verify theme contrast in actual rendered background pixels (corner pixel [2, 2]).
+    let desktop_img = image::load_from_memory(&desktop_vp.png)
+        .expect("decode desktop light PNG")
+        .to_rgba8();
+    let phone_img = image::load_from_memory(&phone_vp.png)
+        .expect("decode phone dark PNG")
+        .to_rgba8();
+    assert_eq!(desktop_img.width(), 760);
+    assert_eq!(phone_img.width(), 320);
+    let light_bg = desktop_img.get_pixel(2, 2).0;
+    let dark_bg = phone_img.get_pixel(2, 2).0;
+    let light_luma = (u32::from(light_bg[0]) + u32::from(light_bg[1]) + u32::from(light_bg[2])) / 3;
+    let dark_luma = (u32::from(dark_bg[0]) + u32::from(dark_bg[1]) + u32::from(dark_bg[2])) / 3;
+    assert!(
+        light_luma > 200,
+        "expected bright light-mode background pixel, got {light_bg:?} (luma {light_luma})"
+    );
+    assert!(
+        dark_luma < 40,
+        "expected dark dark-mode background pixel, got {dark_bg:?} (luma {dark_luma})"
+    );
+    // Dark viewport should also contain bright foreground/border pixels (real contrast).
+    assert!(
+        phone_img
+            .pixels()
+            .any(|p| u32::from(p.0[0]) + u32::from(p.0[1]) + u32::from(p.0[2]) > 450),
+        "expected high-contrast light text/border pixels in dark appearance screenshot"
+    );
+
+    // 7. Explicit `shaman.ready()` signalling + `shaman.isPreview` detection.
+    let explicit_ready_html = r##"<!doctype html>
+<html>
+<body style="margin:0; padding:16px; background:#ffffff;">
+  <div id="stage" style="width:200px; height:80px; background:#cccccc;">pending</div>
+  <script>
+    setTimeout(() => {
+      const el = document.getElementById('stage');
+      if (window.shaman && window.shaman.isPreview === true) {
+        el.style.background = '#dc2626';
+        el.textContent = 'ready!';
+      }
+      window.shaman.ready();
+    }, 120);
+  </script>
+</body>
+</html>"##;
+    let ready_res = runner
+        .render(
+            &PreviewRequest::single(
+                explicit_ready_html.to_owned(),
+                DEFAULT_VIEWPORT_WIDTH_PX,
+                PreviewAppearance::Light,
+                Vec::new(),
+            ),
+            Duration::from_secs(20),
+        )
+        .await
+        .expect("explicit shaman.ready() render succeeds");
+    let ready_vp = &ready_res.viewports[0];
+    assert_eq!(ready_vp.readiness.kind, PreviewReadinessKind::ExplicitReady);
+    assert!(!ready_vp.readiness.timed_out);
+    let ready_img = image::load_from_memory(&ready_vp.png)
+        .expect("decode ready PNG")
+        .to_rgba8();
+    assert!(
+        ready_img
+            .pixels()
+            .any(|p| p.0[0] > 190 && p.0[1] < 60 && p.0[2] < 60),
+        "expected post-ready crimson pixels drawn after async setTimeout + shaman.ready()"
+    );
+
+    // 8. Readiness deadline timeout when a page references `shaman.ready()` but never calls it.
+    let stuck_ready_html = r#"<!doctype html>
+<html>
+<body style="margin:0; padding:16px; background:#f1f5f9;">
+  <div style="width:200px; height:60px; background:#2563eb;">waiting forever</div>
+  <script>
+    // Deliberately never invokes shaman.ready() to verify bounded deadline capture.
+    const never = new Promise(() => {});
+    never.then(() => window.shaman.ready());
+  </script>
+</body>
+</html>"#;
+    let deadline_started = std::time::Instant::now();
+    let deadline_res = runner
+        .render(
+            &PreviewRequest {
+                html: stuck_ready_html.to_owned(),
+                viewports: vec![PreviewViewportSpec::default_desktop()],
+                assets: Vec::new(),
+                readiness_timeout: Duration::from_millis(400),
+                auto_animation_settle: Duration::from_millis(200),
+            },
+            Duration::from_secs(20),
+        )
+        .await
+        .expect("missing shaman.ready() falls back cleanly at bounded readiness deadline");
+    let deadline_vp = &deadline_res.viewports[0];
+    assert_eq!(deadline_vp.readiness.kind, PreviewReadinessKind::Deadline);
+    assert!(deadline_vp.readiness.timed_out);
+    assert!(
+        deadline_started.elapsed() < Duration::from_secs(5),
+        "readiness deadline should capture promptly without hitting 20s preview timeout"
+    );
+
+    // 9. Continuously animated page (rAF loop + infinite CSS animation) settles into a useful still.
+    let animated_html = r##"<!doctype html>
+<html>
+<head>
+<style>
+  @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+  .orb { width: 48px; height: 48px; background: #9333ea; animation: spin 1s linear infinite; }
+</style>
+</head>
+<body style="margin:0; padding:16px; background:#0f172a;">
+  <div class="orb"></div>
+  <canvas id="anim" width="240" height="100"></canvas>
+  <script>
+    const ctx = document.getElementById('anim').getContext('2d');
+    let frame = 0;
+    function tick() {
+      frame += 1;
+      ctx.clearRect(0, 0, 240, 100);
+      if (frame >= 3) {
+        ctx.fillStyle = '#22c55e';
+        ctx.fillRect(20, 20, 180, 60);
+      }
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+  </script>
+</body>
+</html>"##;
+    let anim_res = runner
+        .render(
+            &PreviewRequest::single(
+                animated_html.to_owned(),
+                DEFAULT_VIEWPORT_WIDTH_PX,
+                PreviewAppearance::Dark,
+                Vec::new(),
+            ),
+            Duration::from_secs(20),
+        )
+        .await
+        .expect("continuously animated page captures a useful still without hanging");
+    let anim_vp = &anim_res.viewports[0];
+    assert_eq!(
+        anim_vp.readiness.kind,
+        PreviewReadinessKind::ContinuousAnimation
+    );
+    assert!(!anim_vp.readiness.timed_out);
+    let anim_img = image::load_from_memory(&anim_vp.png)
+        .expect("decode animated still PNG")
+        .to_rgba8();
+    assert!(
+        anim_img
+            .pixels()
+            .any(|p| p.0[1] > 170 && p.0[0] < 80 && p.0[2] < 120),
+        "expected green canvas pixels drawn after frame >= 3 in continuous animation still"
+    );
+
+    // 10. Chart.js entrance animation suppression + broken image diagnostic.
+    let chartjs_html = r##"<!doctype html>
+<html>
+<body style="margin:0; padding:16px; background:#ffffff;">
+  <canvas id="bars" width="300" height="100"></canvas>
+  <img src="data:image/png;base64,not-valid-base64!!!" alt="Broken">
+  <script>
+    // Representative Chart.js v4-shaped global constructor.
+    class FakeChart {
+      constructor(ctx, config) {
+        this.config = config;
+        const anim = config.options && config.options.animation;
+        console.log('chart-defaults-anim=' + JSON.stringify(FakeChart.defaults.animation));
+        console.log('chart-config-anim=' + JSON.stringify(anim));
+        // Only draw full teal bars if entrance animation was suppressed (false or duration 0).
+        if (anim === false || (anim && anim.duration === 0)) {
+          ctx.fillStyle = '#0d9488';
+          ctx.fillRect(10, 10, 260, 80);
+        }
+      }
+    }
+    FakeChart.defaults = {
+      animation: { duration: 1500 },
+      transitions: { active: { animation: { duration: 400 } } },
+    };
+    window.Chart = FakeChart;
+
+    const ctx = document.getElementById('bars').getContext('2d');
+    new window.Chart(ctx, {
+      type: 'bar',
+      data: { labels: ['A', 'B'], datasets: [{ data: [10, 20] }] },
+      options: { animation: { duration: 2000 } },
+    });
+  </script>
+</body>
+</html>"##;
+    let chartjs_res = runner
+        .render(
+            &PreviewRequest::single(
+                chartjs_html.to_owned(),
+                DEFAULT_VIEWPORT_WIDTH_PX,
+                PreviewAppearance::Light,
+                Vec::new(),
+            ),
+            Duration::from_secs(20),
+        )
+        .await
+        .expect("Chart.js suppression + broken image fixture renders");
+    let chartjs_vp = &chartjs_res.viewports[0];
+    assert!(
+        chartjs_vp.readiness.chart_animation_suppressed,
+        "expected Chart.js animation suppression to be recorded"
+    );
+    assert!(
+        chartjs_vp
+            .console
+            .iter()
+            .any(|e| e.text.contains("chart-defaults-anim=false")),
+        "expected Chart.defaults.animation === false: {:?}",
+        chartjs_vp.console
+    );
+    assert!(
+        chartjs_vp
+            .console
+            .iter()
+            .any(|e| e.text.contains("chart-config-anim=false")),
+        "expected constructor config.options.animation === false: {:?}",
+        chartjs_vp.console
+    );
+    assert!(
+        !chartjs_vp.missing_resources.is_empty(),
+        "expected corrupt data: image to be reported in missing_resources"
+    );
+    let chartjs_img = image::load_from_memory(&chartjs_vp.png)
+        .expect("decode Chart.js PNG")
+        .to_rgba8();
+    assert!(
+        chartjs_img
+            .pixels()
+            .any(|p| p.0[0] < 40 && p.0[1] > 120 && p.0[2] > 110),
+        "expected full teal bar pixels rendered immediately with Chart.js animation suppressed"
     );
 }

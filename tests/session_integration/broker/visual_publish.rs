@@ -13,7 +13,7 @@ use shaman::{
     protocol::{
         Activity, ApprovalPosture, ClaudePermissionMode, CodexApprovalPolicy, CodexSandboxMode,
         MoveDestination, MoveSessionRequest, PREVIEW_VISUAL_TOOL, PUBLISH_VISUAL_TOOL, PreviewId,
-        PublishVisualResult, PublishedVisualSummary, SessionErrorCode,
+        PreviewReadiness, PublishVisualResult, PublishedVisualSummary, SessionErrorCode,
         session_visual_document_path, session_visual_path, session_visual_still_path,
     },
     provider::{
@@ -23,7 +23,7 @@ use shaman::{
     server::{ServerClock, ServerTimings, SharedVisualPreviewRunner},
     visual_preview::{
         DEFAULT_VIEWPORT_WIDTH_PX, PNG_SIGNATURE, PreviewError, PreviewRenderOutput,
-        PreviewRequest, VisualPreviewConfig, VisualPreviewRunner,
+        PreviewRequest, PreviewViewportRenderOutput, VisualPreviewConfig, VisualPreviewRunner,
     },
 };
 use shaman_client_model::transcript::{FoldStep, MemberSummary, Opening};
@@ -79,21 +79,29 @@ impl VisualPreviewRunner for DistinctPreviewRunner {
         let idx = self.calls.fetch_add(1, Ordering::SeqCst);
         let shade = ((idx * 37) % 200) as u8;
         let png = solid_png([0x20 + shade, 0x60, 0xd0, 0xff]);
-        Ok(PreviewRenderOutput {
-            png,
-            viewport_width: request.viewport_width,
-            content_width: request.viewport_width,
-            content_height: 360 + (idx as u32) * 20,
-            captured_height: 360 + (idx as u32) * 20,
-            console: vec![],
-            console_truncated: false,
-            exceptions: vec![],
-            exceptions_truncated: false,
-            blocked_resources: vec![],
-            blocked_resources_truncated: false,
-            missing_resources: vec![],
-            missing_resources_truncated: false,
-        })
+        let viewports = request
+            .viewports
+            .iter()
+            .map(|spec| PreviewViewportRenderOutput {
+                label: spec.label.clone(),
+                viewport_width: spec.width,
+                appearance: spec.appearance,
+                png: png.clone(),
+                content_width: spec.width,
+                content_height: 360 + (idx as u32) * 20,
+                captured_height: 360 + (idx as u32) * 20,
+                readiness: PreviewReadiness::default(),
+                console: vec![],
+                console_truncated: false,
+                exceptions: vec![],
+                exceptions_truncated: false,
+                blocked_resources: vec![],
+                blocked_resources_truncated: false,
+                missing_resources: vec![],
+                missing_resources_truncated: false,
+            })
+            .collect();
+        Ok(PreviewRenderOutput { viewports })
     }
 }
 
