@@ -468,7 +468,7 @@ pub(super) struct StoredRows {
     /// Every pull request the Session links and their Watches, replacing
     /// those storage holds of it, where the save writes it whole or they
     /// changed since.
-    pub(super) linked_pull_requests: Option<super::pull_request_link_table::PullRequestLinkRows>,
+    pub(super) linked_pull_requests: Option<super::pull_request_link_table::LinkAndWatchRows>,
     /// The diffs of each File Change whose diffs were replaced, or of every
     /// one the Session holds where it is written whole, each written in place
     /// of what storage holds of it.
@@ -736,7 +736,7 @@ impl StoredRows {
         let linked_issues = (whole || unsaved.links)
             .then(|| super::issue_tables::IssueLinkRow::of_session(&id, &snapshot.linked_issues));
         let linked_pull_requests = (whole || unsaved.links).then(|| {
-            super::pull_request_link_table::PullRequestLinkRows::of_session(
+            super::pull_request_link_table::LinkAndWatchRows::of_session(
                 &id,
                 &snapshot.linked_pull_requests,
                 server_watches,

@@ -284,28 +284,12 @@ impl SessionRecord {
 
     /// Whether its Agent is to be woken to be told what a Watch found.
     pub(super) fn owes_watch_wake(&self) -> bool {
-        self.server_watches
-            .pull_requests
-            .iter()
-            .any(|held| held.delivery.wakes())
-            || self
-                .server_watches
-                .workflows
-                .iter()
-                .any(|held| held.delivery.wakes())
+        self.server_watches.wake_backoff().is_some()
     }
 
-    /// Whether its Agent has yet to be told anything a Watch found.
+    /// Whether its agent has yet to be told anything a watch found.
     pub(super) fn owes_watch_updates(&self) -> bool {
-        self.server_watches
-            .pull_requests
-            .iter()
-            .any(|watch| !watch.delivery.owed.is_empty())
-            || self
-                .server_watches
-                .workflows
-                .iter()
-                .any(|held| !held.delivery.owed.is_empty())
+        self.server_watches.pending().next().is_some()
     }
 
     /// When the earliest server watch still holding this session began to hold it.
@@ -460,7 +444,7 @@ impl SessionStore {
                 // What the last Watch still had to say of it is said by its
                 // being watched again.
                 held.delivery.owed.clear();
-                held.delivery.handed = 0;
+                held.delivery.refused();
                 held.delivery.failed_wakes = 0;
             }
         }
@@ -866,19 +850,7 @@ impl SessionStore {
             .filter_map(|(session_id, record)| {
                 record
                     .server_watches
-                    .pull_requests
-                    .iter()
-                    .filter(|held| held.delivery.wakes())
-                    .map(|held| held.delivery.failed_wakes)
-                    .chain(
-                        record
-                            .server_watches
-                            .workflows
-                            .iter()
-                            .filter(|held| held.delivery.wakes())
-                            .map(|held| held.delivery.failed_wakes),
-                    )
-                    .max()
+                    .wake_backoff()
                     .map(|failed| (*session_id, failed))
             })
             .collect()
@@ -895,30 +867,10 @@ impl SessionStore {
         let Some(record) = state.sessions.get_mut(&session_id) else {
             return;
         };
-        let mut given_up = false;
-        let mut failed = false;
-        let watches = &mut record.server_watches;
-        for attempts in watches
-            .pull_requests
-            .iter_mut()
-            .filter(|w| w.delivery.wakes())
-            .map(|w| &mut w.delivery.failed_wakes)
-            .chain(
-                watches
-                    .workflows
-                    .iter_mut()
-                    .filter(|w| w.delivery.wakes())
-                    .map(|w| &mut w.delivery.failed_wakes),
-            )
-        {
-            failed = true;
-            *attempts += 1;
-            given_up |= *attempts >= WAKE_ATTEMPTS;
-        }
-        if !failed {
+        let Some(attempts) = record.server_watches.wake_failed() else {
             return;
-        }
-        if given_up {
+        };
+        if attempts >= WAKE_ATTEMPTS {
             tracing::warn!(
                 %session_id,
                 "the Session's Agent could not be woken for its watch after \
@@ -1111,11 +1063,11 @@ impl SessionStoreState {
             return;
         };
         for held in &mut record.server_watches.pull_requests {
-            held.delivery.handed = 0;
+            held.delivery.refused();
             held.condense();
         }
         for w in &mut record.server_watches.workflows {
-            w.delivery.handed = 0;
+            w.delivery.refused();
         }
         self.sync_server_watches(storage, session_id);
     }

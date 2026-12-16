@@ -10,12 +10,28 @@ use crate::{
         SessionTimestamp, WatchKind, WatchOutcomeStatus, WatchSummary,
     },
     provider::WorkflowUpdate,
-    storage::Delivery,
+    storage::{Delivery, StoredServerWatches},
 };
 
 impl<T> Delivery<T> {
     pub(super) fn wakes(&self) -> bool {
         !self.owed.is_empty() && self.failed_wakes < WAKE_ATTEMPTS
+    }
+
+    pub(super) fn refused(&mut self) {
+        self.handed = 0;
+    }
+
+    fn pending(&self) -> Option<u32> {
+        (!self.owed.is_empty()).then_some(self.failed_wakes)
+    }
+
+    fn wake_failed(&mut self) -> Option<u32> {
+        if !self.wakes() {
+            return None;
+        }
+        self.failed_wakes += 1;
+        Some(self.failed_wakes)
     }
 
     pub(super) fn give(&mut self) -> std::iter::Cloned<std::slice::Iter<'_, T>>
@@ -35,6 +51,33 @@ impl<T> Delivery<T> {
     pub(super) fn push(&mut self, update: T) {
         self.owed.push(update);
         self.failed_wakes = 0;
+    }
+}
+
+impl StoredServerWatches {
+    /// Wake retries apply to pending news of either kind. Even after retries
+    /// are exhausted, a provider can take the news at the next turn.
+    pub(super) fn pending(&self) -> impl Iterator<Item = u32> {
+        self.pull_requests
+            .iter()
+            .filter_map(|w| w.delivery.pending())
+            .chain(self.workflows.iter().filter_map(|w| w.delivery.pending()))
+    }
+
+    pub(super) fn wake_backoff(&self) -> Option<u32> {
+        self.pending().filter(|count| *count < WAKE_ATTEMPTS).max()
+    }
+
+    pub(super) fn wake_failed(&mut self) -> Option<u32> {
+        self.pull_requests
+            .iter_mut()
+            .filter_map(|w| w.delivery.wake_failed())
+            .chain(
+                self.workflows
+                    .iter_mut()
+                    .filter_map(|w| w.delivery.wake_failed()),
+            )
+            .max()
     }
 }
 
@@ -94,9 +137,6 @@ impl SessionStore {
         session_id: SessionId,
         id: &str,
     ) -> Result<(), PullRequestLinkError> {
-        if id.starts_with("run-") {
-            return self.stop_workflow_watch(session_id, id).map(|_| ());
-        }
         let mut state = self
             .state
             .lock()
@@ -107,6 +147,8 @@ impl SessionStore {
             .find(|link| pull_request_summary(link).is_some_and(|watch| watch.id == id))
         {
             state.stop_link_watch(&self.storage, session_id, &link.pull_request)?;
+        } else {
+            self.remove_workflow_watch(&mut state, session_id, id)?;
         }
         Ok(())
     }
@@ -239,6 +281,18 @@ impl WorkflowWatch {
         self.summary.status = run.status.replace('_', " ");
     }
 
+    /// An existing failure is part of the initial status. Pending approvals
+    /// still need a person, even if they predate registration.
+    pub(crate) fn baseline(&mut self, details: &Details) {
+        self.failures = details
+            .jobs
+            .iter()
+            .filter(|job| job.failed())
+            .map(|job| job.id)
+            .collect();
+        self.observe(details);
+    }
+
     pub(crate) fn observe(&mut self, details: &Details) {
         let run = &details.run;
         self.pin(run);
@@ -255,7 +309,7 @@ impl WorkflowWatch {
             .any(|name| !self.approvals.contains(name));
         self.failures = failed.iter().map(|job| job.id).collect();
         self.approvals.clone_from(&details.approvals);
-        self.ended = run.status == "completed";
+        self.ended = run.completed();
         let count = details
             .jobs
             .iter()
@@ -277,6 +331,11 @@ impl WorkflowWatch {
                 details.jobs.len()
             )
         };
+        if !self.ended && !failed.is_empty() {
+            self.summary
+                .status
+                .push_str(&format!(" · {} failed", failed.len()));
+        }
         if !(self.ended || new_failure || approval) {
             return;
         }
@@ -380,6 +439,15 @@ impl SessionStore {
         state
             .may_hold_links(session_id)
             .map_err(PullRequestLinkError::HoldsNone)?;
+        self.remove_workflow_watch(&mut state, session_id, id)
+    }
+
+    fn remove_workflow_watch(
+        &self,
+        state: &mut super::SessionStoreState,
+        session_id: SessionId,
+        id: &str,
+    ) -> Result<bool, PullRequestLinkError> {
         self.storage
             .running()
             .map_err(|_| PullRequestLinkError::Storage)?;

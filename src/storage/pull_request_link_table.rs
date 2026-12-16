@@ -176,13 +176,13 @@ pub(super) fn read_links(
 
 /// The rows of everything one Session links, and of the Watches of them,
 /// which are written together or not at all.
-pub(super) struct PullRequestLinkRows {
+pub(super) struct LinkAndWatchRows {
     links: Vec<PullRequestLinkRow>,
     watches: Vec<PullRequestWatchRow>,
     workflows: Option<String>,
 }
 
-impl PullRequestLinkRows {
+impl LinkAndWatchRows {
     /// Of a Watch whose pull request `links` do not name there is no row.
     pub(super) fn of_session(
         session_id: &str,
@@ -215,7 +215,7 @@ impl PullRequestLinkRows {
 pub(super) fn write_links(
     connection: &mut SqliteConnection,
     session_id: &str,
-    rows: &PullRequestLinkRows,
+    rows: &LinkAndWatchRows,
 ) -> QueryResult<()> {
     diesel::delete(session_pr_links::table.filter(session_pr_links::session_id.eq(session_id)))
         .execute(connection)?;
@@ -236,14 +236,14 @@ impl StorageRepository {
     /// Records `links` as every pull request `session_id`, a Session storage
     /// holds and whose history waits there, links, and `watches` as their
     /// Watches.
-    pub(super) fn write_pull_request_links(
+    pub(super) fn write_links_and_watches(
         &self,
         session_id: SessionId,
         links: &[SessionPullRequestLink],
         watches: &StoredServerWatches,
     ) -> Result<(), StorageError> {
         let id = session_id.to_string();
-        let rows = PullRequestLinkRows::of_session(&id, links, watches);
+        let rows = LinkAndWatchRows::of_session(&id, links, watches);
         connect(&self.database_path)?
             .immediate_transaction(|connection| write_links(connection, &id, &rows))
             .map_err(|error| StorageError::Write {

@@ -356,7 +356,7 @@ impl super::SessionStoreState {
         }
         // One whose history waits in storage owes no save to land them with.
         if self.is_deferred(session_id) {
-            storage.save_pull_request_links(session_id, links.clone(), watches);
+            storage.save_links_and_watches(session_id, links.clone(), watches);
         }
         // What holds it Monitoring may have moved with nothing of its links to
         // show for it: the merge told of, say, of a Watch ended before.

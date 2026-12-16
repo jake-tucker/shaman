@@ -1792,11 +1792,25 @@ async fn workflow_failure_and_approval_steer_once_then_stopping_leaves_the_run_a
     let pending = format!("{endpoint}/pending_deployments");
     let fake = &watching.widget.fake;
     let serve = |reviewers: Value, failed: bool| {
-        fake.only_on(Method::GET,endpoint,FakeResponse::json(json!({
-            "id":41,"run_attempt":1,"name":"Deploy","event":"push","head_branch":"main","head_sha":"a".repeat(40),"created_at":"2026-12-01T10:00:00Z","status":"waiting"
+        fake.only_on(Method::GET, endpoint, FakeResponse::json(json!({
+            "id":41, "run_attempt":1, "name":"Deploy", "event":"push", "head_branch":"main",
+            "head_sha":"a".repeat(40), "created_at":"2026-12-01T10:00:00Z", "status":"in_progress"
         })));
-        fake.only_on(Method::GET,&jobs,FakeResponse::json(json!({"jobs":[{"id":72,"name":"upload","status":"completed","conclusion":if failed{"failure"}else{"success"}}]})));
-        fake.only_on(Method::GET,&pending,FakeResponse::json(json!([{"environment":{"name":"production"},"wait_timer":10,"reviewers":reviewers}])));
+        // A sibling keeps the run in progress. Neither the old failure nor
+        // the timer should wake the agent when it registers.
+        fake.only_on(Method::GET, &jobs, FakeResponse::json(json!({"jobs":[
+            {"id":70,"name":"lint","status":"completed","conclusion":"failure"},
+            {"id":71,"name":"build","status":"in_progress"},
+            {"id":72,"name":"upload","status":"completed","conclusion":if failed{"failure"}else{"success"}},
+            {"id":73,"name":"deploy","status":"waiting"}
+        ]})));
+        fake.only_on(
+            Method::GET,
+            &pending,
+            FakeResponse::json(json!([{
+                "environment":{"name":"production"}, "wait_timer":10, "reviewers":reviewers
+            }])),
+        );
     };
     serve(json!([]), false);
     let answer: Value = watching

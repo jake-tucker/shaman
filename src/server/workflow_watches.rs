@@ -59,7 +59,7 @@ async fn inspect(
     Ok(
         match forge.workflow_details(repo, run.clone(), priority).await {
             Ok(details) => Observation::Found(Box::new(details)),
-            Err(_) if run.status == "completed" => Observation::Found(Box::new(Details {
+            Err(_) if run.completed() => Observation::Found(Box::new(Details {
                 run,
                 jobs: vec![],
                 approvals: vec![],
@@ -101,13 +101,13 @@ impl PullRequests {
             .await
             .map_err(WatchRefusal::Forge)?
         {
-            Observation::Found(details) if details.run.status == "completed" => {
+            Observation::Found(details) if details.run.completed() => {
                 return Ok(WorkflowAnswer {
                     completed: Some(*details),
                     ..Default::default()
                 });
             }
-            Observation::Found(details) => watch.observe(&details),
+            Observation::Found(details) => watch.baseline(&details),
             Observation::Matched(run, _) => watch.pin(&run),
             Observation::Ambiguous(candidates) => {
                 return Ok(WorkflowAnswer {
@@ -159,13 +159,22 @@ pub(super) async fn poll(
                     read_failed(&mut watch, error);
                 }
                 Ok(Observation::Ambiguous(runs)) => {
-                    let candidates = runs
-                        .iter()
-                        .take(10)
-                        .map(|run| run.url.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    watch.stop_with(&format!("Several runs matched. Choose a run by URL or narrow the search. {candidates}"));
+                    let mut candidates = format!(
+                        "{} runs matched. Choose a run by URL or narrow the search by event.",
+                        runs.len()
+                    );
+                    for run in runs.iter().take(10) {
+                        candidates.push_str(&format!(
+                            "\n{} · {} · {} · attempt {} · {} · {}",
+                            run.name,
+                            run.event,
+                            run.branch.as_deref().unwrap_or("detached"),
+                            run.attempt,
+                            run.conclusion.as_deref().unwrap_or(&run.status),
+                            run.url,
+                        ));
+                    }
+                    watch.stop_with(&candidates);
                 }
                 _ if expired => watch.stop_with("Timed out waiting for a matching workflow run."),
                 Err(error) => read_failed(&mut watch, error),

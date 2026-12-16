@@ -216,7 +216,7 @@ enum WriterCommand {
     /// Every pull request a Session whose history waits in storage links, in
     /// place of what it linked before; one whose history is held lands its
     /// links with its own save. Best-effort.
-    SavePullRequestLinks {
+    SaveLinksAndWatches {
         session_id: SessionId,
         links: Vec<crate::protocol::SessionPullRequestLink>,
         watches: super::StoredServerWatches,
@@ -604,13 +604,12 @@ impl Writer {
                     tracing::warn!(%session_id, "could not pin what a Session may change: {error}");
                 }
             }
-            WriterCommand::SavePullRequestLinks {
+            WriterCommand::SaveLinksAndWatches {
                 session_id,
                 links,
                 watches,
             } => {
-                if let Err(error) =
-                    repository.write_pull_request_links(session_id, &links, &watches)
+                if let Err(error) = repository.write_links_and_watches(session_id, &links, &watches)
                 {
                     tracing::warn!(%session_id, "could not save pull request links: {error}");
                 }
@@ -1043,13 +1042,13 @@ impl StorageSink {
 
     /// Best-effort persistence of every pull request a Session whose history
     /// waits in storage links, and of their Watches.
-    pub(crate) fn save_pull_request_links(
+    pub(crate) fn save_links_and_watches(
         &self,
         session_id: SessionId,
         links: Vec<crate::protocol::SessionPullRequestLink>,
         watches: super::StoredServerWatches,
     ) {
-        let _ = self.commands.send(WriterCommand::SavePullRequestLinks {
+        let _ = self.commands.send(WriterCommand::SaveLinksAndWatches {
             session_id,
             links,
             watches,
