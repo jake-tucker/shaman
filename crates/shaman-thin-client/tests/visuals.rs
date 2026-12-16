@@ -17,13 +17,16 @@ use serde_json::{Value, json};
 use shaman::{
     protocol::{
         MAX_PICTURE_BYTES, PREVIEW_VISUAL_TOOL, PROTOCOL_FLOOR, PROTOCOL_VERSION,
-        PUBLISH_VISUAL_TOOL, PeerCapability, PreviewId, PublishVisualResult, Way,
+        PUBLISH_VISUAL_TOOL, PeerCapability, PreviewId, PreviewReadiness, PublishVisualResult, Way,
     },
     provider::{
         ProviderActivityId, ProviderEvent, ProviderToolCallStatus, ToolCallInput, ToolCallPictures,
     },
     server::PairingProtocol,
-    visual_preview::{PreviewError, PreviewRenderOutput, PreviewRequest, VisualPreviewRunner},
+    visual_preview::{
+        PreviewError, PreviewRenderOutput, PreviewRequest, PreviewViewportRenderOutput,
+        VisualPreviewRunner,
+    },
 };
 use shaman_thin_client::{ItemKind, PairingOutcome, VisualFetchError};
 
@@ -107,21 +110,29 @@ impl VisualPreviewRunner for ControlledRunner {
         request: &PreviewRequest,
         _timeout: Duration,
     ) -> Result<PreviewRenderOutput, PreviewError> {
-        Ok(PreviewRenderOutput {
-            png: self.png.clone(),
-            viewport_width: request.viewport_width,
-            content_width: request.viewport_width,
-            content_height: 360,
-            captured_height: 360,
-            console: vec![],
-            console_truncated: false,
-            exceptions: vec![],
-            exceptions_truncated: false,
-            blocked_resources: vec![],
-            blocked_resources_truncated: false,
-            missing_resources: vec![],
-            missing_resources_truncated: false,
-        })
+        let viewports = request
+            .viewports
+            .iter()
+            .map(|spec| PreviewViewportRenderOutput {
+                label: spec.label.clone(),
+                viewport_width: spec.width,
+                appearance: spec.appearance,
+                png: self.png.clone(),
+                content_width: spec.width,
+                content_height: 360,
+                captured_height: 360,
+                readiness: PreviewReadiness::default(),
+                console: vec![],
+                console_truncated: false,
+                exceptions: vec![],
+                exceptions_truncated: false,
+                blocked_resources: vec![],
+                blocked_resources_truncated: false,
+                missing_resources: vec![],
+                missing_resources_truncated: false,
+            })
+            .collect();
+        Ok(PreviewRenderOutput { viewports })
     }
 }
 
