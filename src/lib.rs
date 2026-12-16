@@ -26,6 +26,7 @@ pub mod open_files;
 mod outbound_tls;
 pub mod paths;
 mod pictures;
+pub mod preview_browser;
 pub mod pricing;
 mod process_tree;
 pub mod program;

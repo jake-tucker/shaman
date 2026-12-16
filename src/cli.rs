@@ -11,6 +11,7 @@
 
 mod interrupted;
 mod peers;
+mod preview_browser;
 mod update;
 mod wsl;
 
@@ -36,6 +37,7 @@ use crate::{
 };
 
 pub use peers::{InviteGrantArguments, PeersArguments};
+pub use preview_browser::{PreviewBrowserCommand, preview_browser, preview_browser_with_io};
 pub use update::{
     NOT_UPDATED, UPDATE_EXIT_STATUSES, UpdateArguments, update, update_exit_status_help,
 };

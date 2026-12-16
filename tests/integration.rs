@@ -55,6 +55,12 @@ mod issues_integration;
 #[path = "login_start.rs"]
 mod login_start;
 
+#[path = "preview_browser.rs"]
+mod preview_browser;
+
+#[path = "preview_browser_smoke.rs"]
+mod preview_browser_smoke;
+
 #[path = "pull_request_checkout.rs"]
 mod pull_request_checkout;
 
