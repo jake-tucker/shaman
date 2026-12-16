@@ -65,8 +65,8 @@ struct SessionScreen: View {
       }
     }
     .safeAreaInset(edge: .top) {
-      // While a sheet stands, its own banner says it: an Intervention's, or the tree's.
-      if let banner = model.banner, model.presented == nil, !model.showingTree {
+      // Each sheet shows its own banner.
+      if let banner = model.banner, model.presented == nil, !model.showingTree, !model.showingWatches {
         // On a ground of its own, so the conversation scrolling beneath does not show through.
         Banner(text: banner)
           .padding(.vertical, 4)
@@ -76,7 +76,7 @@ struct SessionScreen: View {
           .accessibilityHint("Dismisses this")
       }
     }
-    .noticeBanner(covered: model.presented != nil || model.showingTree)
+    .noticeBanner(covered: model.presented != nil || model.showingTree || model.showingWatches)
     .onChange(of: model.popped) {
       if model.popped {
         stack?.leave(model.route)
@@ -99,6 +99,12 @@ struct SessionScreen: View {
     .toolbar {
       ToolbarItem(placement: .principal) {
         SessionHeader(frame: model.frame)
+      }
+      if model.frame?.watchControls != nil {
+        ToolbarItem(placement: .topBarTrailing) {
+          Button("Watches", systemImage: "eye") { model.showingWatches = true }
+            .accessibilityIdentifier("session.watches")
+        }
       }
       if let tree = model.frame?.tree {
         ToolbarItem(placement: .topBarTrailing) {
@@ -145,6 +151,12 @@ struct SessionScreen: View {
         }
       }
     )
+    .sheet(isPresented: Bindable(model).showingWatches, onDismiss: model.dismissWatches) {
+      WatchesSheet(model: model)
+    }
+    .onChange(of: model.frame?.watchControls == nil || model.presented != nil) { _, unavailable in
+      if unavailable { model.showingWatches = false }
+    }
     .task { await model.follow() }
   }
 
@@ -1066,6 +1078,8 @@ final class SessionModel {
   private(set) var banner: String?
   /// Whether its screen shows the tree as a sheet, as it does where the Aside does not take it.
   var showingTree = false
+  var showingWatches = false
+  var watchInvalid: String?
   /// What the core refused of the input, shown beside it.
   private(set) var invalid: String?
   /// How many Prompts the composer has sent or queued, each of which takes the conversation back to its foot.
@@ -1406,6 +1420,28 @@ final class SessionModel {
   /// The whole of the Activity a row handed back, while the screen reading it is up.
   func detail(_ activity: String) -> AsyncStream<ActivityDetail> {
     opened.detail(activity)
+  }
+
+  /// The watch list arrives on the frame. Report invalid URLs beside their own field.
+  @discardableResult
+  func updateWatches(_ action: WatchAction) async -> Bool {
+    do {
+      try await opened.updateWatches(action)
+      watchInvalid = nil
+      return true
+    } catch {
+      if case .Invalid(let message) = error {
+        watchInvalid = message
+      } else {
+        failed(error)
+      }
+      return false
+    }
+  }
+
+  func dismissWatches() {
+    watchInvalid = nil
+    opened.dismissWatches()
   }
 
   /// The tree the Session belongs to, while its sheet is up.

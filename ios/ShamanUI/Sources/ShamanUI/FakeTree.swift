@@ -514,7 +514,7 @@
           .compactMap { $0 }).joined(separator: " · "),
         tags: held && member.place != nil ? ["Accept edits (capped)"] : [], gone: nil, bar: bar, composer: nil,
         withheld: nil, queued: [],
-        intervention: nil, tree: button, waiting: [], steppedBack: false)
+        intervention: nil, tree: button, watchControls: nil, waiting: [], steppedBack: false)
     }
 
     /// The conversation of the Session `session` of the tree.

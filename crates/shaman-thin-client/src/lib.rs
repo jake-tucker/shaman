@@ -69,6 +69,7 @@ pub use device::{LocalPhoneIdentityState, ThisDevice};
 pub use drafts::{Draft, GivenBack};
 pub use frame::{
     Bar, BarKind, CeilingBanner, Composer, QueuedPrompt, Review, ReviewOpens, SessionFrame,
+    WatchControls, WatchList, WatchRow,
 };
 pub use intervention::{
     AnswerField, ChoiceCard, DecisionKind, DecisionOffer, GivenAnswer, Intervention,
@@ -101,7 +102,7 @@ use remotes::Remotes;
 pub use remotes::{BeginsIn, Outlook, ServerRow, Servers, WayRow, WayState};
 pub use session::{
     ConversationChange, ConversationListener, DetailListener, FrameListener, OpenSession,
-    TreeListener, WorkListener,
+    TreeListener, WatchAction, WorkListener,
 };
 pub use tree::{SubagentTree, TreeButton, TreeRow};
 pub use window::ThinClientWindow;

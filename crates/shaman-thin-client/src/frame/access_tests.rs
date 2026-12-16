@@ -337,3 +337,30 @@ fn a_remote_that_limits_nothing_frames_a_session_as_one_that_says_nothing_does()
         assert!(frame.composer.is_some_and(|composer| composer.can_send));
     }
 }
+
+#[test]
+fn a_workflow_watch_can_be_stopped_without_permission_to_start_one() {
+    let top = working();
+    let controls = |grant| framed(grant, Some(&top), None).watch_controls;
+    let observe = controls(PeerGrantPreset::Observe.grant()).expect("may inspect");
+    assert!(!observe.can_stop && !observe.can_start);
+    let operate = PeerGrant::new(
+        PeerCapability::ALL
+            .into_iter()
+            .filter(|c| *c != PeerCapability::ForgeRead),
+        PostureCeiling::Unrestricted,
+    );
+    let stop_only = controls(operate).expect("may inspect");
+    assert!(stop_only.can_stop && !stop_only.can_start);
+    let full = controls(PeerGrantPreset::Full.grant()).expect("may inspect");
+    assert!(full.can_start && full.can_stop);
+    let beneath = InTree {
+        subagent: true,
+        ..InTree::default()
+    };
+    assert!(
+        framed_in(PeerGrantPreset::Full.grant(), Some(&top), None, &beneath)
+            .watch_controls
+            .is_none()
+    );
+}

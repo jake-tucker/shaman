@@ -75,6 +75,8 @@ pub struct SessionFrame {
     /// The button in the navigation bar that opens the tree the Session
     /// belongs to, where that tree has Subagents.
     pub tree: Option<TreeButton>,
+    /// The watches sheet is available for top-level workspace sessions.
+    pub watch_controls: Option<WatchControls>,
     /// The references of every one of the Session's own Interventions still
     /// live, oldest first: presented, dismissed, out of sight on an
     /// Unreachable Origin, or answered and on its way to the Agent, which may
@@ -86,6 +88,54 @@ pub struct SessionFrame {
     /// this phone's Pairing with its own Server has ended. A notice of the
     /// window's says so.
     pub stepped_back: bool,
+}
+
+/// The actions a phone may take while inspecting server-run watches.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct WatchControls {
+    pub can_start: bool,
+    pub can_stop: bool,
+    /// Present once the server has answered for the open sheet.
+    pub list: Option<WatchList>,
+}
+
+/// A snapshot of all server-run watches, including quiet pull requests.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct WatchList {
+    pub rows: Vec<WatchRow>,
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct WatchRow {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    pub started_at: SystemTime,
+    pub url: Option<String>,
+}
+
+impl From<shaman_protocol::SessionWatches> for WatchList {
+    fn from(watches: shaman_protocol::SessionWatches) -> Self {
+        Self {
+            rows: watches
+                .watches
+                .into_iter()
+                .map(|watch| WatchRow {
+                    id: watch.id,
+                    title: watch.description,
+                    status: watch.status,
+                    started_at: instant(watch.started_at),
+                    url: watch
+                        .url
+                        .as_deref()
+                        .and_then(shaman_client_model::issues::plain::web_url)
+                        .map(str::to_owned),
+                })
+                .collect(),
+            detail: watches.detail,
+        }
+    }
 }
 
 /// The bar above the composer: what the Session's work is doing, since when,
@@ -212,6 +262,7 @@ pub struct QueuedPrompt {
 /// what a send that went unanswered left to say.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Local {
+    pub watches: Option<WatchList>,
     pub outgoing: Vec<Outgoing>,
     pub note: Option<String>,
     /// The Prompts a stop would withdraw now, as the Session last read: each
@@ -403,6 +454,7 @@ pub(crate) fn frame_of(
             queued: Vec::new(),
             intervention: None,
             tree: None,
+            watch_controls: None,
             waiting: Vec::new(),
             stepped_back,
         };
@@ -474,6 +526,7 @@ pub(crate) fn frame_of(
             queued: Vec::new(),
             intervention: None,
             tree: None,
+            watch_controls: None,
             waiting: Vec::new(),
             stepped_back,
         };
@@ -562,6 +615,24 @@ pub(crate) fn frame_of(
         queued: queued(snapshot, local, steers && above.is_none(), operates),
         intervention,
         tree: tree.button.clone(),
+        watch_controls: snapshot
+            .filter(|snapshot| {
+                !unreachable
+                    && !subagent
+                    && listed.access.reads()
+                    && !listed
+                        .paths
+                        .is_sidekick_workspace(&snapshot.session.workspace.path)
+            })
+            .map(|_| WatchControls {
+                can_start: operates
+                    && above.is_none()
+                    && listed
+                        .access
+                        .allows(shaman_protocol::PeerCapability::ForgeRead),
+                can_stop: operates,
+                list: local.watches.clone(),
+            }),
         waiting: snapshot.map_or_else(Vec::new, |snapshot| {
             intervention::live(snapshot)
                 .into_iter()
@@ -703,6 +774,7 @@ fn provisional_frame(
         intervention: None,
         waiting: Vec::new(),
         tree: None,
+        watch_controls: None,
         stepped_back: false,
     }
 }

@@ -69,6 +69,15 @@ use crate::{
     work::{self, ActivityDetail, TurnWork},
 };
 
+/// What the watches sheet asks of the open session. Stopping a watch leaves
+/// its workflow run or pull request alone.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum WatchAction {
+    Refresh,
+    Start { url: String },
+    Stop { id: String },
+}
+
 /// How an open Session's conversation changed.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum ConversationChange {
@@ -330,6 +339,18 @@ impl OpenSession {
     pub async fn lower_posture(&self) -> Result<(), ActError> {
         let acting = self.acting.clone();
         self.act(async move { acting.lower_posture().await }).await
+    }
+
+    /// Read or change the session's watches. The response arrives on the frame.
+    pub async fn update_watches(&self, action: WatchAction) -> Result<(), ActError> {
+        let acting = self.acting.clone();
+        self.act(async move { acting.update_watches(action).await })
+            .await
+    }
+
+    /// Forget the list as its sheet closes. Opening it reads the server again.
+    pub fn dismiss_watches(&self) {
+        self.acting.local.send_modify(|local| local.watches = None);
     }
 
     /// Stops the Session's work: its Turn, or its Watches while it is
@@ -1487,6 +1508,54 @@ impl Acting {
                 "The server did not answer, so the prompt may have been cancelled",
             )
         })
+    }
+
+    async fn update_watches(&self, action: WatchAction) -> Result<(), ActError> {
+        self.begun()?;
+        let mut opening = self.opening()?;
+        let result = match action {
+            WatchAction::Refresh => {
+                self.deliver(&mut opening, |commands, id| async move {
+                    commands.session_watches(id).await
+                })
+                .await
+            }
+            WatchAction::Start { url } => {
+                let url = url.trim();
+                if shaman_client_model::issues::plain::web_url(url).is_none() {
+                    return Err(ActError::Invalid {
+                        message: "Enter a GitHub Actions run URL".to_owned(),
+                    });
+                }
+                self.deliver_work(&mut opening, |commands, id| async move {
+                    commands
+                        .watch_workflow_run(
+                            id,
+                            &shaman_protocol::WatchWorkflowRunRequest {
+                                url: url.to_owned(),
+                            },
+                        )
+                        .await
+                })
+                .await
+            }
+            WatchAction::Stop { id } => {
+                self.deliver(&mut opening, |commands, session| {
+                    let request = shaman_protocol::StopServerWatchRequest { id: id.clone() };
+                    async move { commands.stop_server_watch(session, &request).await }
+                })
+                .await
+            }
+        }
+        .map_err(|why| {
+            said(
+                why,
+                "The server did not answer. Refresh to see which watches are active.",
+            )
+        })?;
+        self.local
+            .send_modify(|local| local.watches = Some(result.into()));
+        Ok(())
     }
 
     async fn lower_posture(&self) -> Result<(), ActError> {
@@ -3062,6 +3131,101 @@ mod tests {
                 .map(|item| (**item).clone())
                 .collect()
         })
+    }
+
+    #[test]
+    fn the_watches_sheet_follows_a_run_and_stops_it_without_dropping_a_quiet_pull_request() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let url = "https://github.com/owner/project/actions/runs/7";
+        let rows = Arc::new(Mutex::new(vec![serde_json::json!({
+            "id": "pr-1", "kind": "pull_request", "description": "project #1",
+            "status": "Quiet", "started_at": 1
+        })]));
+        let server = shaman_client::testing::Answering::new(move |request| {
+            let watches = rows.clone();
+            async move {
+                let path = request.uri().path();
+                if path.ends_with("/events") {
+                    let id =
+                        serde_json::from_value(serde_json::json!(path.split('/').nth(3).unwrap()))
+                            .unwrap();
+                    let snapshot = shaman_client::testing::session_snapshot(id, 1);
+                    return Ok(shaman_client::testing::open_stream_of(&[(
+                        shaman_protocol::SESSION_SNAPSHOT_EVENT,
+                        Some(1),
+                        serde_json::to_string(&snapshot).unwrap(),
+                    )]));
+                }
+                if !path.ends_with("/watches") {
+                    return std::future::pending().await;
+                }
+                let mut rows = watches.lock().unwrap();
+                match *request.method() {
+                    http::Method::GET => {}
+                    http::Method::PUT => {
+                        let requested: shaman_protocol::WatchWorkflowRunRequest =
+                            serde_json::from_slice(request.body()).unwrap();
+                        rows.push(serde_json::json!({
+                            "id": "action-7", "kind": "workflow_run", "description": "Deploy",
+                            "status": "Running", "started_at": 2, "url": requested.url
+                        }));
+                    }
+                    http::Method::DELETE => {
+                        let stopped: shaman_protocol::StopServerWatchRequest =
+                            serde_json::from_slice(request.body()).unwrap();
+                        rows.retain(|row| row["id"] != stopped.id);
+                    }
+                    ref other => panic!("unexpected request {other}"),
+                }
+                Ok(http::Response::new(shaman_client::full_body(
+                    serde_json::to_vec(&serde_json::json!({"watches": &*rows})).unwrap(),
+                )))
+            }
+        });
+        let (opened, _drafts, _reference, _session, _directory) = opened_over(&runtime, server);
+        let shown = |action, count| {
+            let mut frame = opened.frame.clone();
+            runtime.block_on(async {
+                opened.update_watches(action).await.unwrap();
+                let current = tokio::time::timeout(
+                    SHOWN_WITHIN,
+                    frame.wait_for(|f| {
+                        f.watch_controls
+                            .as_ref()
+                            .and_then(|c| c.list.as_ref())
+                            .is_some_and(|list| list.rows.len() == count)
+                    }),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                current
+                    .watch_controls
+                    .as_ref()
+                    .unwrap()
+                    .list
+                    .clone()
+                    .unwrap()
+            })
+        };
+        let initial = shown(WatchAction::Refresh, 1);
+        let started = shown(
+            WatchAction::Start {
+                url: url.to_owned(),
+            },
+            2,
+        );
+        assert_eq!(started.rows[1].url.as_deref(), Some(url));
+        assert_eq!(started.rows[1].status, "Running");
+        assert_eq!(
+            shown(
+                WatchAction::Stop {
+                    id: started.rows[1].id.clone()
+                },
+                1
+            ),
+            initial
+        );
     }
 
     #[test]

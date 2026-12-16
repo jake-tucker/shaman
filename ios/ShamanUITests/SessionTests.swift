@@ -311,6 +311,26 @@ final class SessionTests: XCTestCase {
   }
 
   @MainActor
+  func testWatchingAWorkflowAndStoppingJustThatWatchLeavesTheTurnWorking() {
+    let app = launched("paired", opening: "workstation-key/1")
+    let watches = element("session.watches", in: app)
+    XCTAssertTrue(watches.waitForExistence(timeout: 10))
+    watches.tap()
+    let list = element("watches.list", in: app)
+    let field = app.textFields["watches.url"]
+    XCTAssertTrue(list.waitForExistence(timeout: 10))
+    _ = app.scrolled(to: field, over: list)
+    app.write("https://github.com/owner/project/actions/runs/7", over: "watches.url")
+    let link = element("watches.open", in: app)
+    XCTAssertTrue(link.waitForExistence(timeout: 10))
+    app.scrolled(to: element("watches.stop", in: app), over: list).tap()
+    XCTAssertTrue(link.waitForNonExistence(timeout: 10))
+    element("watches.done", in: app).tap()
+    XCTAssertTrue(element("session.stop", in: app).waitForExistence(timeout: 10))
+    XCTAssertEqual(element("session.barWords", in: app).label, "Working")
+  }
+
+  @MainActor
   func testAMonitoringSessionsBarNamesItsWatch() {
     let app = launched("several", opening: "homelab-key/6")
     let bar = element("session.bar", in: app)

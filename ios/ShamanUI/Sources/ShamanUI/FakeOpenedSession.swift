@@ -191,6 +191,7 @@
       /// The frame of the Session's work, before its Interventions are shown in it.
       var frame: SessionFrame
       var items: [ConversationItem]
+      var watches: [WatchRow] = []
       var sent = 0
       /// The Interventions the Session waits on, oldest first.
       var pending: [Intervention] = []
@@ -225,6 +226,12 @@
         var shown = answering(unreachable: unreachable || access.withheld(named) != nil)
         guard shown.gone == nil else { return shown }
         shown.tags += [access.tag].compactMap(\.self)
+        if unreachable || access == .paused || !landed {
+          shown.watchControls = nil
+        } else {
+          shown.watchControls?.canStart = access != .observe && !(unrestricted && access == .operate)
+          shown.watchControls?.canStop = access != .observe
+        }
         guard let withheld = access.withheld(named) else {
           if unrestricted, shown.composer != nil, let above = access.aboveCeiling(named) {
             shown.composer?.aboveCeiling = above
@@ -550,7 +557,7 @@
         composer: Composer(
           placeholder: answered ? "Write a new prompt instead" : "Message", queue: nil, unreachable: nil, note: nil,
           aboveCeiling: nil, canSend: answered),
-        withheld: nil, queued: [], intervention: nil, tree: nil, waiting: [], steppedBack: false)
+        withheld: nil, queued: [], intervention: nil, tree: nil, watchControls: nil, waiting: [], steppedBack: false)
     }
 
     private static func provisionalItems(_ provisional: Provisional) -> [ConversationItem] {
@@ -587,6 +594,7 @@
         title: text, place: place, tags: [], gone: nil,
         bar: Bar(kind: .working, words: "Working", since: Date(), watching: nil, stop: "Stop", review: nil),
         composer: composer(working: true, unreachable: nil), withheld: nil, queued: [], intervention: nil, tree: nil,
+        watchControls: WatchControls(canStart: true, canStop: true, list: nil),
         waiting: [], steppedBack: false)
     }
 
@@ -856,6 +864,28 @@
         try? await Task.sleep(for: .milliseconds(300))
         _ = try withdraw(prompt)
       }
+    }
+
+    func updateWatches(_ action: WatchAction) async throws(ActError) {
+      if action != .refresh { try reachable() }
+      if case .start(let url) = action, !url.hasPrefix("https://") {
+        throw .Invalid(message: "Enter a GitHub Actions run URL")
+      }
+      changeState { state in
+        switch action {
+        case .refresh: break
+        case .start(let url):
+          if !state.watches.contains(where: { $0.id == url }) {
+            state.watches.append(WatchRow(id: url, title: "Deploy", status: "Running", startedAt: Date(), url: url))
+          }
+        case .stop(let id): state.watches.removeAll { $0.id == id }
+        }
+        state.frame.watchControls?.list = WatchList(rows: state.watches, detail: nil)
+      }
+    }
+
+    func dismissWatches() {
+      changeFrame { $0.watchControls?.list = nil }
     }
 
     func stop() async throws(ActError) {

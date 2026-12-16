@@ -249,6 +249,10 @@ public protocol OpenedSession: AnyObject, Sendable {
   /// is read: while the sheet is up.
   func tree() -> AsyncStream<SubagentTree>
 
+  /// Inspect or change this session's server-run watches. The frame delivers the updated list.
+  func updateWatches(_ action: WatchAction) async throws(ActError)
+  func dismissWatches()
+
   /// Stops the working Subagent a tree's entry hands back, and whatever it delegated, once its Server has answered.
   func stopSubagent(_ session: String) async throws(ActError)
 

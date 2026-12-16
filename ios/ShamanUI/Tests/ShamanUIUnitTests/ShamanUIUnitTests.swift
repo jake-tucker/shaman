@@ -1242,6 +1242,8 @@ private final class CountedSession: OpenedSession {
   func work(_ turn: String?) -> AsyncStream<TurnWork> { opened.work(turn) }
   func detail(_ activity: String) -> AsyncStream<ActivityDetail> { opened.detail(activity) }
   func tree() -> AsyncStream<SubagentTree> { opened.tree() }
+  func updateWatches(_ action: WatchAction) async throws(ActError) { try await opened.updateWatches(action) }
+  func dismissWatches() { opened.dismissWatches() }
   func stopSubagent(_ session: String) async throws(ActError) { try await opened.stopSubagent(session) }
   func close() { opened.close() }
   func send(_ text: String) async throws(ActError) { try await opened.send(text) }

@@ -288,6 +288,12 @@ final class LiveOpenedSession: OpenedSession {
     listened { send in session.watchTree(listener: Forwarder(send)) }
   }
 
+  func updateWatches(_ action: WatchAction) async throws(ActError) {
+    try await acted { try await session.updateWatches(action: action) }
+  }
+
+  func dismissWatches() { session.dismissWatches() }
+
   func stopSubagent(_ session: String) async throws(ActError) {
     try await acted { try await self.session.stopSubagent(subagent: session) }
   }
