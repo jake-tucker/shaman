@@ -25,8 +25,11 @@
 //!   infers UDP forwarding.
 //! - Distinguishes persistent (`Persistent` / `Automatic`) from invite-only
 //!   (`InviteOnly` / `Manual`) provenance: rejects duplicates within the same
-//!   origin, preserves manual origin independently on overlap, and deduplicates
-//!   by canonical key when building a dial plan.
+//!   provenance, preserves manual provenance independently on overlap, and
+//!   deduplicates by canonical key when building a dial plan.
+//! - Emits zero direct ways while the Serving listener is closed (including
+//!   manual IPs and explicit `HOST:PORT` extras), while still allowing
+//!   relay-only or WSL-only offers.
 //! - Never turns a suggested machine display name into a dialable way.
 
 use std::{
@@ -141,7 +144,7 @@ impl HostnamePortMode {
 /// Provenance of a hostname direct way (Spec #1168, ADR-0119).
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum HostnameOrigin {
+pub enum HostnameProvenance {
     /// Configured persistently on the Serving Server (`serving.hostnames` /
     /// `/serve`), refreshed over live updates (v2 invite types `6` / `12`).
     Persistent,
@@ -150,7 +153,7 @@ pub enum HostnameOrigin {
     InviteOnly,
 }
 
-impl HostnameOrigin {
+impl HostnameProvenance {
     /// Whether this hostname came from an explicit one-invite manual addition.
     pub const fn is_manual(self) -> bool {
         matches!(self, Self::InviteOnly)
@@ -160,7 +163,7 @@ impl HostnameOrigin {
 /// Provenance of an IP direct way (Spec #1168, ADR-0119).
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum IpOrigin {
+pub enum IpProvenance {
     /// Discovered automatically from the Serving Server's open listener and
     /// host interfaces, refreshed over live updates (types `1` / `2` / `10` / `11`).
     Automatic,
@@ -169,7 +172,7 @@ pub enum IpOrigin {
     Manual,
 }
 
-impl IpOrigin {
+impl IpProvenance {
     /// Whether this IP endpoint was manually supplied rather than discovered.
     pub const fn is_manual(self) -> bool {
         matches!(self, Self::Manual)
@@ -180,6 +183,7 @@ impl IpOrigin {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum EndpointParseError {
     Empty,
+    LabelTooLong,
     TooLong,
     WhitespaceNotAllowed,
     ControlOrBidiCharacter,
@@ -197,6 +201,9 @@ impl fmt::Display for EndpointParseError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Empty => formatter.write_str("direct endpoint cannot be empty"),
+            Self::LabelTooLong => {
+                formatter.write_str("hostname label exceeds the 63-byte DNS label limit")
+            }
             Self::TooLong => formatter.write_str("hostname exceeds the maximum DNS length"),
             Self::WhitespaceNotAllowed => {
                 formatter.write_str("direct endpoint must not contain whitespace")
@@ -287,15 +294,16 @@ impl DirectHostname {
             return Err(EndpointParseError::InvalidHostname);
         }
 
-        // Convert via UTS #46 IDNA with STD3 ASCII rules, first/last hyphen
-        // validation, and DNS length verification (allowing a single trailing
-        // root dot for absolute names).
+        // Convert via UTS #46 IDNA with STD3 ASCII rules and first/last hyphen
+        // checks, delegating DNS label and total-length classification to
+        // `validate_ascii_hostname` so `LabelTooLong` and `TooLong` are
+        // reported distinctly from syntax errors.
         let canonical_ascii = Uts46::new()
             .to_ascii(
                 input.as_bytes(),
                 AsciiDenyList::STD3,
                 Hyphens::CheckFirstLast,
-                DnsLength::VerifyAllowRootDot,
+                DnsLength::Ignore,
             )
             .map_err(|_| EndpointParseError::InvalidHostname)?
             .into_owned();
@@ -466,25 +474,19 @@ impl HostnameSpec {
     }
 
     /// Materializes this specification into a concrete [`DirectHostnameEndpoint`]
-    /// with provenance `origin` against `listener_ports`.
+    /// with `provenance` against `listener_ports`.
     pub fn materialize(
         &self,
-        origin: HostnameOrigin,
+        provenance: HostnameProvenance,
         listener_ports: Option<DirectPorts>,
     ) -> Option<DirectHostnameEndpoint> {
         let ports = self.resolve_effective(listener_ports)?;
         Some(DirectHostnameEndpoint {
             host: self.host.clone(),
             ports,
-            origin,
+            provenance,
             follows_listener: self.port_mode.follows_listener(),
         })
-    }
-
-    /// Canonical key of this spec when evaluated against `listener_ports`.
-    pub fn effective_key(&self, listener_ports: Option<DirectPorts>) -> Option<HostnameKey> {
-        let ports = self.resolve_effective(listener_ports)?;
-        Some(HostnameKey::new(&self.host, ports))
     }
 }
 
@@ -593,15 +595,6 @@ impl ManualIpEndpoint {
     pub fn tcp_socket_addr(&self) -> SocketAddr {
         canonical_socket_addr(self.ip, self.ports.tcp.get())
     }
-
-    /// Materializes this manual IP into a [`DirectIpEndpoint`].
-    pub const fn into_endpoint(self) -> DirectIpEndpoint {
-        DirectIpEndpoint {
-            ip: self.ip,
-            ports: self.ports,
-            origin: IpOrigin::Manual,
-        }
-    }
 }
 
 impl fmt::Display for ManualIpEndpoint {
@@ -653,10 +646,9 @@ impl ManualEndpoint {
 pub struct DirectHostnameEndpoint {
     pub host: DirectHostname,
     pub ports: DirectPorts,
-    pub origin: HostnameOrigin,
+    pub provenance: HostnameProvenance,
     /// Whether `ports` was resolved from a listener-following bare entry rather
     /// than explicit external forwarding.
-    #[serde(default)]
     pub follows_listener: bool,
 }
 
@@ -692,7 +684,7 @@ impl fmt::Display for DirectHostnameEndpoint {
 pub struct DirectIpEndpoint {
     pub ip: IpAddr,
     pub ports: DirectPorts,
-    pub origin: IpOrigin,
+    pub provenance: IpProvenance,
 }
 
 impl DirectIpEndpoint {
@@ -700,7 +692,7 @@ impl DirectIpEndpoint {
     pub fn new(
         address: SocketAddr,
         udp: Option<NonZeroU16>,
-        origin: IpOrigin,
+        provenance: IpProvenance,
         policy: DirectAddressPolicy,
     ) -> Result<Self, DirectAddressRejection> {
         let normalized = policy.normalize_socket_addr(address)?;
@@ -708,7 +700,7 @@ impl DirectIpEndpoint {
         Ok(Self {
             ip: normalized.ip(),
             ports: DirectPorts { tcp, udp },
-            origin,
+            provenance,
         })
     }
 
@@ -758,8 +750,8 @@ impl StagedDirectWay {
     /// Whether this direct way has manual / invite-only provenance.
     pub const fn is_manual(&self) -> bool {
         match self {
-            Self::Ip(ip) => ip.origin.is_manual(),
-            Self::Hostname(host) => host.origin.is_manual(),
+            Self::Ip(ip) => ip.provenance.is_manual(),
+            Self::Hostname(host) => host.provenance.is_manual(),
         }
     }
 
@@ -831,12 +823,13 @@ pub struct StagedOfferInput {
 /// Why staging an offer was rejected locally (never silently truncated).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StagedOfferError {
-    /// A bare invite-only hostname (`HOST` without `:PORT`) was requested while
-    /// the Serving listener is closed, so there is no bound listener port to
-    /// default to.
-    ListenerClosedForBareHostname { display: String },
-    /// Two entries within the same origin resolved to the same canonical key.
-    DuplicateWithinOrigin { display: String },
+    /// Manual direct ways (manual IP endpoints or invite-only hostnames,
+    /// whether bare or with an explicit port) were requested while the Serving
+    /// listener is closed. Closed listeners advertise no network direct ways
+    /// (Spec #1168, ADR-0119).
+    ListenerClosedForManualDirectWays,
+    /// Two entries within the same provenance resolved to the same canonical key.
+    DuplicateWithinProvenance { display: String },
     /// Direct IP endpoints exceeded [`MAX_DIRECT_ADDRESSES`] (64).
     TooManyDirectAddresses { count: usize, limit: usize },
     /// Direct hostnames exceeded [`MAX_DIRECT_HOSTNAMES`] (16).
@@ -854,12 +847,11 @@ pub enum StagedOfferError {
 impl fmt::Display for StagedOfferError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ListenerClosedForBareHostname { display } => write!(
-                formatter,
-                "cannot default the port for hostname {display} while the serving listener is off; \
-                 turn the serving listener on or specify an explicit port"
+            Self::ListenerClosedForManualDirectWays => formatter.write_str(
+                "cannot offer direct ways while the serving listener is off; turn the serving \
+                 listener on, or offer a relay or WSL way instead",
             ),
-            Self::DuplicateWithinOrigin { display } => {
+            Self::DuplicateWithinProvenance { display } => {
                 write!(
                     formatter,
                     "duplicate direct way {display} in the same offer"
@@ -882,8 +874,7 @@ impl fmt::Display for StagedOfferError {
                 )
             }
             Self::NoUsableWay => formatter.write_str(
-                "offer has no usable way; turn the serving listener on, add a manual endpoint, or \
-                 serve through a relay",
+                "offer has no usable way; turn the serving listener on or serve through a relay",
             ),
         }
     }
@@ -892,7 +883,7 @@ impl fmt::Display for StagedOfferError {
 impl std::error::Error for StagedOfferError {}
 
 /// A validated staged offer preserving independent automatic/persistent and
-/// manual/invite-only origins while deduplicating dial targets by canonical
+/// manual/invite-only provenances while deduplicating dial targets by canonical
 /// key.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StagedOffer {
@@ -900,9 +891,15 @@ pub struct StagedOffer {
 }
 
 impl StagedOffer {
-    /// Builds a staged offer from `input`, enforcing origin-scoped uniqueness,
-    /// cross-origin overlap preservation, 64-IP / 16-hostname limits (never
-    /// truncating), and non-emptiness.
+    /// Builds a staged offer from `input`, enforcing listener opt-out,
+    /// provenance-scoped uniqueness, cross-provenance overlap preservation,
+    /// 64-IP / 16-hostname limits (never truncating), and non-emptiness.
+    ///
+    /// When `listener_ports` is `None` (network listener closed), zero direct
+    /// ways are emitted: automatic IPs and persistent hostnames are withheld,
+    /// explicit manual direct ways fail locally with
+    /// [`StagedOfferError::ListenerClosedForManualDirectWays`], and relay-only
+    /// or WSL-only offers remain valid.
     pub fn build(input: &StagedOfferInput) -> Result<Self, StagedOfferError> {
         let mut ways = Vec::new();
         let mut auto_ip_keys = HashSet::new();
@@ -914,32 +911,84 @@ impl StagedOffer {
         let mut ip_count = 0usize;
         let mut hostname_count = 0usize;
 
-        // 1. Automatic listener IPs and persistent configured hostnames (only
-        //    when the listener is open and not omitted for this invite).
-        if let Some(listener_ports) = input.listener_ports
-            && !input.omit_automatic_direct
-        {
-            for &raw_addr in &input.automatic_ips {
-                let Ok(endpoint) = DirectIpEndpoint::new(
-                    raw_addr,
-                    listener_ports.udp,
-                    IpOrigin::Automatic,
-                    input.policy,
-                ) else {
-                    continue;
-                };
-                if auto_ip_keys.insert(endpoint.key()) {
+        match input.listener_ports {
+            None => {
+                // Closed or failed network listeners advertise no direct ways,
+                // including manual IPs or explicit `HOST:PORT` extras (Spec #1168,
+                // ADR-0119). Refuse explicit manual direct requests locally rather
+                // than silently dropping them.
+                if !input.manual_ips.is_empty() || !input.invite_only_hostnames.is_empty() {
+                    return Err(StagedOfferError::ListenerClosedForManualDirectWays);
+                }
+            }
+            Some(listener_ports) => {
+                // 1. Automatic listener IPs and persistent configured hostnames
+                //    (omitted for this invite when `--no-addresses` is set).
+                if !input.omit_automatic_direct {
+                    for &raw_addr in &input.automatic_ips {
+                        let Ok(endpoint) = DirectIpEndpoint::new(
+                            raw_addr,
+                            listener_ports.udp,
+                            IpProvenance::Automatic,
+                            input.policy,
+                        ) else {
+                            continue;
+                        };
+                        if auto_ip_keys.insert(endpoint.key()) {
+                            ip_count += 1;
+                            ways.push(StagedWay::Direct(StagedDirectWay::Ip(endpoint)));
+                        }
+                    }
+
+                    for spec in &input.persistent_hostnames {
+                        if let Some(endpoint) =
+                            spec.materialize(HostnameProvenance::Persistent, Some(listener_ports))
+                        {
+                            if !persistent_host_keys.insert(endpoint.key()) {
+                                return Err(StagedOfferError::DuplicateWithinProvenance {
+                                    display: endpoint.to_string(),
+                                });
+                            }
+                            hostname_count += 1;
+                            ways.push(StagedWay::Direct(StagedDirectWay::Hostname(endpoint)));
+                        }
+                    }
+                }
+
+                // 2. Invite-only manual IP endpoints (kept even with --no-addresses
+                //    while the network listener is open).
+                for manual_ip in &input.manual_ips {
+                    let tcp_addr = manual_ip.tcp_socket_addr();
+                    let endpoint = DirectIpEndpoint::new(
+                        tcp_addr,
+                        manual_ip.ports.udp,
+                        IpProvenance::Manual,
+                        input.policy,
+                    )
+                    .map_err(|reason| {
+                        StagedOfferError::IneligibleManualAddress {
+                            address: tcp_addr,
+                            reason,
+                        }
+                    })?;
+                    if !manual_ip_keys.insert(endpoint.key()) {
+                        return Err(StagedOfferError::DuplicateWithinProvenance {
+                            display: endpoint.to_string(),
+                        });
+                    }
                     ip_count += 1;
                     ways.push(StagedWay::Direct(StagedDirectWay::Ip(endpoint)));
                 }
-            }
 
-            for spec in &input.persistent_hostnames {
-                if let Some(endpoint) =
-                    spec.materialize(HostnameOrigin::Persistent, Some(listener_ports))
-                {
-                    if !persistent_host_keys.insert(endpoint.key()) {
-                        return Err(StagedOfferError::DuplicateWithinOrigin {
+                // 3. Invite-only manual hostnames (kept even with --no-addresses
+                //    while the network listener is open). Bare invite-only names
+                //    default to the listener's actual bound port(s) at issuance.
+                for spec in &input.invite_only_hostnames {
+                    let endpoint = spec
+                        .materialize(HostnameProvenance::InviteOnly, Some(listener_ports))
+                        .expect("open listener_ports always materializes a HostnameSpec");
+                    if !invite_host_keys.insert(endpoint.key()) {
+                        return Err(StagedOfferError::DuplicateWithinProvenance {
                             display: endpoint.to_string(),
                         });
                     }
@@ -947,47 +996,6 @@ impl StagedOffer {
                     ways.push(StagedWay::Direct(StagedDirectWay::Hostname(endpoint)));
                 }
             }
-        }
-
-        // 2. Invite-only manual IP endpoints (kept even with --no-addresses).
-        for manual_ip in &input.manual_ips {
-            let tcp_addr = manual_ip.tcp_socket_addr();
-            let endpoint = DirectIpEndpoint::new(
-                tcp_addr,
-                manual_ip.ports.udp,
-                IpOrigin::Manual,
-                input.policy,
-            )
-            .map_err(|reason| StagedOfferError::IneligibleManualAddress {
-                address: tcp_addr,
-                reason,
-            })?;
-            if !manual_ip_keys.insert(endpoint.key()) {
-                return Err(StagedOfferError::DuplicateWithinOrigin {
-                    display: endpoint.to_string(),
-                });
-            }
-            ip_count += 1;
-            ways.push(StagedWay::Direct(StagedDirectWay::Ip(endpoint)));
-        }
-
-        // 3. Invite-only manual hostnames (kept even with --no-addresses).
-        //    Bare invite-only names default to the listener's actual TCP port
-        //    at issuance (and never infer UDP unless listener advertises UDP).
-        for spec in &input.invite_only_hostnames {
-            let Some(endpoint) = spec.materialize(HostnameOrigin::InviteOnly, input.listener_ports)
-            else {
-                return Err(StagedOfferError::ListenerClosedForBareHostname {
-                    display: spec.host.display().to_owned(),
-                });
-            };
-            if !invite_host_keys.insert(endpoint.key()) {
-                return Err(StagedOfferError::DuplicateWithinOrigin {
-                    display: endpoint.to_string(),
-                });
-            }
-            hostname_count += 1;
-            ways.push(StagedWay::Direct(StagedDirectWay::Hostname(endpoint)));
         }
 
         // Enforce offer limits locally with remedies, never silently truncating.
@@ -1086,7 +1094,7 @@ pub struct StagedWayDisplay {
     pub kind: &'static str,
     /// Provenance label (`"automatic"`, `"persistent"`, `"manual"`,
     /// `"invite_only"`, `"wsl"`, `"relay"`).
-    pub origin: &'static str,
+    pub provenance: &'static str,
     /// Port mode description for direct ways (e.g. `"follows listener"`,
     /// `"explicit TCP"`, `"explicit TCP + UDP"`).
     pub port_note: Option<&'static str>,
@@ -1100,24 +1108,24 @@ impl StagedWayDisplay {
             StagedWay::Direct(StagedDirectWay::Ip(ip)) => Self {
                 address: ip.to_string(),
                 kind: "direct_ip",
-                origin: match ip.origin {
-                    IpOrigin::Automatic => "automatic",
-                    IpOrigin::Manual => "manual",
+                provenance: match ip.provenance {
+                    IpProvenance::Automatic => "automatic",
+                    IpProvenance::Manual => "manual",
                 },
-                port_note: Some(match (ip.origin, ip.ports.udp) {
-                    (IpOrigin::Automatic, None) => "listener TCP",
-                    (IpOrigin::Automatic, Some(_)) => "listener TCP + UDP",
-                    (IpOrigin::Manual, None) => "explicit TCP",
-                    (IpOrigin::Manual, Some(_)) => "explicit TCP + UDP",
+                port_note: Some(match (ip.provenance, ip.ports.udp) {
+                    (IpProvenance::Automatic, None) => "listener TCP",
+                    (IpProvenance::Automatic, Some(_)) => "listener TCP + UDP",
+                    (IpProvenance::Manual, None) => "explicit TCP",
+                    (IpProvenance::Manual, Some(_)) => "explicit TCP + UDP",
                 }),
                 dialable_on_thin_client: true,
             },
             StagedWay::Direct(StagedDirectWay::Hostname(host)) => Self {
                 address: host.to_string(),
                 kind: "direct_hostname",
-                origin: match host.origin {
-                    HostnameOrigin::Persistent => "persistent",
-                    HostnameOrigin::InviteOnly => "invite_only",
+                provenance: match host.provenance {
+                    HostnameProvenance::Persistent => "persistent",
+                    HostnameProvenance::InviteOnly => "invite_only",
                 },
                 port_note: Some(match (host.follows_listener, host.ports.udp) {
                     (true, None) => "follows listener",
@@ -1130,14 +1138,14 @@ impl StagedWayDisplay {
             StagedWay::Wsl { port } => Self {
                 address: format!("WSL vsock {port}"),
                 kind: "wsl",
-                origin: "wsl",
+                provenance: "wsl",
                 port_note: None,
                 dialable_on_thin_client: false,
             },
             StagedWay::Relay(relay) => Self {
                 address: relay.clone(),
                 kind: "relay",
-                origin: "relay",
+                provenance: "relay",
                 port_note: None,
                 dialable_on_thin_client: true,
             },
@@ -1281,14 +1289,16 @@ fn validate_ascii_hostname(canonical_ascii: &str) -> Result<(), EndpointParseErr
     if without_root.is_empty() {
         return Err(EndpointParseError::InvalidHostname);
     }
-    if without_root.len() > MAX_DNS_NAME_ASCII_BYTES {
-        return Err(EndpointParseError::TooLong);
-    }
 
+    // Check syntax, empty labels, and the 63-byte DNS label limit after IDNA
+    // conversion before checking the 253-byte total DNS name length limit.
     let mut last_label = "";
     for label in without_root.split('.') {
-        if label.is_empty() || label.len() > MAX_DNS_LABEL_BYTES {
+        if label.is_empty() {
             return Err(EndpointParseError::InvalidHostname);
+        }
+        if label.len() > MAX_DNS_LABEL_BYTES {
+            return Err(EndpointParseError::LabelTooLong);
         }
         if label.starts_with('-') || label.ends_with('-') {
             return Err(EndpointParseError::InvalidHostname);
@@ -1300,6 +1310,10 @@ fn validate_ascii_hostname(canonical_ascii: &str) -> Result<(), EndpointParseErr
             return Err(EndpointParseError::InvalidHostname);
         }
         last_label = label;
+    }
+
+    if without_root.len() > MAX_DNS_NAME_ASCII_BYTES {
+        return Err(EndpointParseError::TooLong);
     }
 
     // Reject IP literals and disguised IPv4 forms AFTER IDNA conversion (so
@@ -1536,11 +1550,11 @@ mod tests {
         assert!(DirectHostname::parse(&label_63).is_ok());
         assert_eq!(
             DirectHostname::parse(&label_64),
-            Err(EndpointParseError::InvalidHostname)
+            Err(EndpointParseError::LabelTooLong)
         );
 
         // 253 ASCII bytes without trailing dot (63 + 1 + 63 + 1 + 63 + 1 + 61 = 253) succeeds,
-        // and with trailing root dot (254 bytes) also succeeds; 254 without dot fails.
+        // and with trailing root dot (254 bytes) also succeeds; 254 without dot fails with TooLong.
         let max_253 = format!(
             "{}.{}.{}.{}",
             "a".repeat(63),
@@ -1559,12 +1573,19 @@ mod tests {
             "d".repeat(62)
         );
         assert_eq!(over_254.len(), 254);
-        assert!(DirectHostname::parse(&over_254).is_err());
+        assert_eq!(
+            DirectHostname::parse(&over_254),
+            Err(EndpointParseError::TooLong)
+        );
 
         // An IDNA label that fits in UTF-8 characters (< 63 chars) but expands
-        // past 63 ASCII bytes after punycode conversion must be rejected.
+        // past 63 ASCII bytes after punycode conversion must be rejected with
+        // LabelTooLong.
         let long_idn = format!("{}.example", "ü".repeat(60));
-        assert!(DirectHostname::parse(&long_idn).is_err());
+        assert_eq!(
+            DirectHostname::parse(&long_idn),
+            Err(EndpointParseError::LabelTooLong)
+        );
 
         // HostnameSpec port validation:
         for bad_spec in [
@@ -1809,7 +1830,7 @@ mod tests {
     fn staged_offer_enforces_origin_duplicates_bounds_no_addresses_and_closed_listener() {
         let listener_ports = DirectPorts::from_tcp(7777).unwrap();
 
-        // Duplicate within the same origin (case/IDNA canonical match) is rejected.
+        // Duplicate within the same provenance (case/IDNA canonical match) is rejected.
         let dup = StagedOffer::build(&StagedOfferInput {
             listener_ports: Some(listener_ports),
             persistent_hostnames: vec![
@@ -1820,7 +1841,7 @@ mod tests {
         });
         assert!(matches!(
             dup,
-            Err(StagedOfferError::DuplicateWithinOrigin { .. })
+            Err(StagedOfferError::DuplicateWithinProvenance { .. })
         ));
 
         // > 16 hostnames is rejected locally without truncation.
@@ -1841,7 +1862,7 @@ mod tests {
         );
 
         // --no-addresses omits automatic IPs and persistent hostnames while
-        // keeping explicit invite-only extras and relays.
+        // keeping explicit invite-only extras and relays (when listener is open).
         let omitted = StagedOffer::build(&StagedOfferInput {
             listener_ports: Some(listener_ports),
             automatic_ips: vec!["192.168.1.20:7777".parse().unwrap()],
@@ -1856,23 +1877,71 @@ mod tests {
             &omitted.ways[0],
             StagedWay::Direct(StagedDirectWay::Hostname(ep))
                 if ep.host.display() == "invite-only.example"
-                    && ep.origin == HostnameOrigin::InviteOnly
+                    && ep.provenance == HostnameProvenance::InviteOnly
                     && ep.ports == listener_ports
                     && ep.follows_listener
         ));
 
-        // Bare invite-only hostname while listener is closed is rejected with remedy.
-        let closed_bare = StagedOffer::build(&StagedOfferInput {
+        // Closed listener (`listener_ports: None`) advertises ZERO direct ways:
+        // bare hostnames, explicit `HOST:PORT` hostnames, AND manual IPs are
+        // all refused with ListenerClosedForManualDirectWays (and the message
+        // never tells the user to add an explicit port).
+        for closed_input in [
+            StagedOfferInput {
+                listener_ports: None,
+                invite_only_hostnames: vec![HostnameSpec::parse("bare.example").unwrap()],
+                ..Default::default()
+            },
+            StagedOfferInput {
+                listener_ports: None,
+                invite_only_hostnames: vec![HostnameSpec::parse("edge.example:443").unwrap()],
+                ..Default::default()
+            },
+            StagedOfferInput {
+                listener_ports: None,
+                manual_ips: vec![
+                    ManualIpEndpoint::parse("198.51.100.10:443", DirectAddressPolicy::STANDARD)
+                        .unwrap(),
+                ],
+                ..Default::default()
+            },
+            StagedOfferInput {
+                listener_ports: None,
+                invite_only_hostnames: vec![HostnameSpec::parse("edge.example:443").unwrap()],
+                relays: vec!["https://relay.example".to_owned()],
+                ..Default::default()
+            },
+        ] {
+            let err = StagedOffer::build(&closed_input).unwrap_err();
+            assert_eq!(err, StagedOfferError::ListenerClosedForManualDirectWays);
+            assert!(
+                !err.to_string().contains("explicit port"),
+                "closed-listener error must not suggest specifying an explicit port: {err}"
+            );
+        }
+
+        // Closed listener with configured automatic/persistent ways withheld
+        // still permits relay-only and WSL-only offers with zero direct ways.
+        let closed_relay_only = StagedOffer::build(&StagedOfferInput {
             listener_ports: None,
-            invite_only_hostnames: vec![HostnameSpec::parse("bare.example").unwrap()],
+            automatic_ips: vec!["192.168.1.20:7777".parse().unwrap()],
+            persistent_hostnames: vec![HostnameSpec::parse("edge.example:443").unwrap()],
+            relays: vec!["https://relay.example".to_owned()],
             ..Default::default()
-        });
+        })
+        .unwrap();
         assert_eq!(
-            closed_bare,
-            Err(StagedOfferError::ListenerClosedForBareHostname {
-                display: "bare.example".to_owned(),
-            })
+            closed_relay_only.ways,
+            vec![StagedWay::Relay("https://relay.example".to_owned())]
         );
+
+        let closed_wsl_only = StagedOffer::build(&StagedOfferInput {
+            listener_ports: None,
+            wsl_port: Some(4096),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(closed_wsl_only.ways, vec![StagedWay::Wsl { port: 4096 }]);
 
         // Unicode ideographic full stop (U+3002) normalizes to `.` under UTS #46
         // while preserving original display spelling and absolute semantics.
@@ -1909,15 +1978,5 @@ mod tests {
             StagedOffer::build(&StagedOfferInput::default()),
             Err(StagedOfferError::NoUsableWay)
         );
-
-        // Explicit-port invite-only hostname still validates cleanly even if
-        // listener_ports is None (for forwarded scenarios / staging checks).
-        let explicit_forwarded = StagedOffer::build(&StagedOfferInput {
-            listener_ports: None,
-            invite_only_hostnames: vec![HostnameSpec::parse("edge.example:443").unwrap()],
-            ..Default::default()
-        })
-        .unwrap();
-        assert_eq!(explicit_forwarded.ways.len(), 1);
     }
 }

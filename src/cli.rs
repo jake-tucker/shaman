@@ -1331,7 +1331,7 @@ mod tests {
         assert!(
             displayed
                 .iter()
-                .all(|entry| matches!(entry.origin, "manual" | "invite_only")),
+                .all(|entry| matches!(entry.provenance, "manual" | "invite_only")),
             "--no-addresses must omit automatic IPs and persistent hostnames from this invite"
         );
 
@@ -1347,16 +1347,40 @@ mod tests {
         );
         assert!(ManualEndpoint::parse("2130706433:7777", DirectAddressPolicy::STANDARD).is_err());
 
-        // Bare `--hostname` while listener is closed returns an explicit remedy.
-        let closed_err = StagedOffer::build(&StagedOfferInput {
+        // While the listener is closed, BOTH bare and explicit `--hostname`
+        // flags and manual IP endpoints are refused (closed listeners advertise
+        // no network direct ways); relay-only offers remain valid.
+        for closed in [
+            StagedOfferInput {
+                listener_ports: None,
+                invite_only_hostnames: vec![HostnameSpec::parse("workstation.local").unwrap()],
+                ..Default::default()
+            },
+            StagedOfferInput {
+                listener_ports: None,
+                invite_only_hostnames: vec![HostnameSpec::parse("edge.example:443").unwrap()],
+                ..Default::default()
+            },
+            StagedOfferInput {
+                listener_ports: None,
+                manual_ips: vec![manual_ip],
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(
+                StagedOffer::build(&closed).unwrap_err(),
+                StagedOfferError::ListenerClosedForManualDirectWays
+            );
+        }
+
+        let relay_only_closed = StagedOffer::build(&StagedOfferInput {
             listener_ports: None,
-            invite_only_hostnames: vec![HostnameSpec::parse("workstation.local").unwrap()],
+            persistent_hostnames: vec![HostnameSpec::parse("edge.example:443").unwrap()],
+            relays: vec!["https://relay.example".to_owned()],
             ..Default::default()
         })
-        .unwrap_err();
-        assert!(matches!(
-            closed_err,
-            StagedOfferError::ListenerClosedForBareHostname { .. }
-        ));
+        .unwrap();
+        assert_eq!(relay_only_closed.display_entries().len(), 1);
+        assert_eq!(relay_only_closed.display_entries()[0].kind, "relay");
     }
 }

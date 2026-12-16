@@ -12,29 +12,39 @@
 //!   loopback under `STANDARD`, unspecified, multicast, broadcast, and port 0),
 //!   deduplicates, and interleaves IPv4 and IPv6 up to
 //!   [`MAX_RESOLVED_ADDRESSES_PER_NAME`] (16) eligible addresses per name.
-//! - Bounds each lookup to injectable [`DEFAULT_DNS_LOOKUP_TIMEOUT`] (2 s) and
-//!   cancels promptly when [`Wanted`] ends or another candidate wins.
+//! - Bounds each lookup to injectable [`DEFAULT_DNS_LOOKUP_TIMEOUT`] (2 s),
+//!   bounds in-flight OS `getaddrinfo` threads via
+//!   [`MAX_CONCURRENT_OS_DNS_LOOKUPS`], and cancels promptly when [`Wanted`]
+//!   ends or another candidate wins.
+//! - Queues literal IPs independently of DNS lookups so direct IPs never wait
+//!   behind slow or hanging hostname resolution.
 //! - Bounds direct concurrency to [`MAX_CONCURRENT_DIRECT_ATTEMPTS`] (4) with
-//!   injectable [`DEFAULT_ADDRESS_ATTEMPT_STAGGER`] (250 ms), keeps WSL
-//!   preference, enforces [`DirectProxies`] for both hostname and resolved IP,
-//!   keeps wrong-identity failures attempt-local, and starts the independent
-//!   relay timer at dial start without waiting on DNS.
+//!   injectable [`DEFAULT_ADDRESS_ATTEMPT_STAGGER`] (250 ms) and injectable
+//!   per-attempt [`DEFAULT_DIRECT_ATTEMPT_TIMEOUT`] (3 s) separate from the
+//!   overall dial deadline, keeps WSL preference, enforces [`DirectProxies`]
+//!   for both hostname and resolved IP, keeps wrong-identity failures
+//!   attempt-local, and starts the independent relay timer at dial start
+//!   without waiting on DNS.
 
 use std::{
     collections::{HashSet, VecDeque},
     net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6},
     num::NonZeroU16,
     pin::Pin,
-    sync::{Arc, Mutex as StdMutex},
+    sync::{Arc, Mutex as StdMutex, OnceLock},
     time::Duration,
 };
 
 use futures_util::future::BoxFuture;
-use tokio::{sync::watch, task::JoinSet};
+use hyper_util::client::proxy::matcher::Intercept;
+use tokio::{
+    sync::{Semaphore, watch},
+    task::JoinSet,
+};
 
 use crate::{
-    DirectAddressPolicy, DirectHostname, DirectProxies, StagedDirectWay, StagedWay, Wanted,
-    canonical_relay,
+    DirectAddressPolicy, DirectHostname, DirectHostnameEndpoint, DirectIpEndpoint, DirectProxies,
+    StagedDirectWay, StagedWay, Wanted, canonical_relay,
     client::{
         AttemptFailures, Carrier, ConnectFailure, PinnedTls, WayDialer, open_connection,
         open_direct_socket, race, upgrade_stream_to_carrier,
@@ -56,6 +66,17 @@ pub const MAX_CONCURRENT_DIRECT_ATTEMPTS: usize = 4;
 /// Default stagger between successive direct address attempts (Spec #1168).
 pub const DEFAULT_ADDRESS_ATTEMPT_STAGGER: Duration = Duration::from_millis(250);
 
+/// Default per-attempt direct connection timeout (covering TCP connect, pinned
+/// PQ mTLS 1.3 handshake, and HTTP/2 startup for one address), kept strictly
+/// shorter than the overall 10 s dial deadline so four stalled or blackholed
+/// addresses free their slots and never starve remaining candidates.
+pub const DEFAULT_DIRECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Process-wide cap on concurrent in-flight OS `getaddrinfo` lookups inside
+/// [`OsHostResolver`], bounding detached blocking threads if lookups hang
+/// past caller timeout or cancellation.
+pub const MAX_CONCURRENT_OS_DNS_LOOKUPS: usize = 32;
+
 /// Injectable bounds for per-dial hostname resolution and direct racing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DirectDialLimits {
@@ -68,6 +89,10 @@ pub struct DirectDialLimits {
     /// Delay before launching the next direct candidate while earlier attempts
     /// are still pending (default `250 ms`).
     pub address_attempt_stagger: Duration,
+    /// Per-attempt timeout covering TCP connect + TLS handshake + HTTP/2
+    /// startup for one direct candidate (default `3 s`, separate from the
+    /// overall 10 s dial budget).
+    pub direct_attempt_timeout: Duration,
 }
 
 impl Default for DirectDialLimits {
@@ -77,6 +102,7 @@ impl Default for DirectDialLimits {
             max_addresses_per_name: MAX_RESOLVED_ADDRESSES_PER_NAME,
             max_concurrent_direct_attempts: MAX_CONCURRENT_DIRECT_ATTEMPTS,
             address_attempt_stagger: DEFAULT_ADDRESS_ATTEMPT_STAGGER,
+            direct_attempt_timeout: DEFAULT_DIRECT_ATTEMPT_TIMEOUT,
         }
     }
 }
@@ -97,10 +123,44 @@ pub trait HostResolver: Send + Sync + 'static {
     ) -> BoxFuture<'static, std::io::Result<Vec<SocketAddr>>>;
 }
 
+fn shared_os_dns_permits() -> Arc<Semaphore> {
+    static PERMITS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    Arc::clone(PERMITS.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_OS_DNS_LOOKUPS))))
+}
+
 /// Production OS resolver backed by `tokio::net::lookup_host` (`getaddrinfo`).
-/// Retains no DNS answers.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct OsHostResolver;
+///
+/// Retains no DNS answers and bounds concurrent in-flight blocking `getaddrinfo`
+/// calls with a semaphore (default [`MAX_CONCURRENT_OS_DNS_LOOKUPS`] = 32
+/// shared process-wide) so timed-out or cancelled lookups cannot spawn
+/// unbounded blocking threads.
+#[derive(Clone, Debug)]
+pub struct OsHostResolver {
+    permits: Arc<Semaphore>,
+}
+
+impl Default for OsHostResolver {
+    fn default() -> Self {
+        Self {
+            permits: shared_os_dns_permits(),
+        }
+    }
+}
+
+impl OsHostResolver {
+    /// Creates an OS resolver bounded to at most `max_concurrent` simultaneous
+    /// in-flight OS `getaddrinfo` calls (clamped to at least `1`).
+    pub fn with_max_concurrent(max_concurrent: usize) -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(max_concurrent.max(1))),
+        }
+    }
+
+    /// Currently available concurrency permits on this resolver.
+    pub fn available_permits(&self) -> usize {
+        self.permits.available_permits()
+    }
+}
 
 impl HostResolver for OsHostResolver {
     fn lookup(
@@ -109,9 +169,21 @@ impl HostResolver for OsHostResolver {
         port: u16,
     ) -> BoxFuture<'static, std::io::Result<Vec<SocketAddr>>> {
         let host = ascii_host.to_owned();
+        let permits = Arc::clone(&self.permits);
         Box::pin(async move {
-            let addrs = tokio::net::lookup_host((host.as_str(), port)).await?;
-            Ok(addrs.collect())
+            let permit = permits.acquire_owned().await.map_err(|_| {
+                std::io::Error::other("OS DNS resolver concurrency limiter was closed")
+            })?;
+            // Keep `permit` attached to the spawned lookup task so that even if
+            // the caller cancels or times out and drops this future, the permit
+            // is only released once the underlying OS `getaddrinfo` call exits.
+            let task = tokio::spawn(async move {
+                let _permit = permit;
+                let addrs = tokio::net::lookup_host((host.as_str(), port)).await?;
+                Ok::<_, std::io::Error>(addrs.collect())
+            });
+            task.await
+                .map_err(|err| std::io::Error::other(format!("OS DNS lookup task failed: {err}")))?
         })
     }
 }
@@ -308,7 +380,8 @@ pub async fn dial_staged_ways(
 
     let plan = deduplicate_for_dialling(ways);
     let mut wsl_ports = Vec::new();
-    let mut direct_ways = Vec::new();
+    let mut direct_ips = Vec::new();
+    let mut direct_hostnames = Vec::new();
     let mut relay_ways = Vec::new();
 
     for way in plan {
@@ -320,11 +393,11 @@ pub async fn dial_staged_ways(
                     .direct_address_policy
                     .is_eligible_socket_addr(ip.tcp_socket_addr())
                 {
-                    direct_ways.push(StagedDirectWay::Ip(ip));
+                    direct_ips.push(ip);
                 }
             }
             StagedWay::Direct(StagedDirectWay::Hostname(host)) => {
-                direct_ways.push(StagedDirectWay::Hostname(host));
+                direct_hostnames.push(host);
             }
             StagedWay::Relay(relay) => {
                 if canonical_relay(&relay)
@@ -342,24 +415,22 @@ pub async fn dial_staged_ways(
     let failures = Arc::new(StdMutex::new(AttemptFailures::default()));
     let (local_interest_tx, _) = watch::channel(());
     let local_interest = Arc::new(local_interest_tx);
+    let ctx = DialContext {
+        tls,
+        dialer: dialer.clone(),
+        failures: Arc::clone(&failures),
+        dial_interest: Arc::clone(&local_interest),
+    };
 
     let direct_future = dial_direct_side(
         wsl_ports,
-        direct_ways,
-        tls.clone(),
-        dialer.clone(),
+        direct_ips,
+        direct_hostnames,
+        &ctx,
         resolver,
         limits,
-        Arc::clone(&failures),
-        Arc::clone(&local_interest),
     );
-    let relay_future = dial_relay_side(
-        relay_ways,
-        tls,
-        dialer.clone(),
-        Arc::clone(&failures),
-        Arc::clone(&local_interest),
-    );
+    let relay_future = dial_relay_side(relay_ways, &ctx);
 
     let mut caller_interest = wanted.0;
     let racing = race(direct_future, relay_future, dialer.direct_head_start);
@@ -393,48 +464,54 @@ pub async fn dial_staged_ways(
     result
 }
 
-struct ReadyDirectTarget {
-    way: StagedDirectWay,
-    hostname: Option<DirectHostname>,
-    address: SocketAddr,
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn dial_direct_side(
-    wsl_ports: Vec<u32>,
-    direct_ways: Vec<StagedDirectWay>,
+struct DialContext {
     tls: PinnedTls,
     dialer: WayDialer,
-    resolver: Arc<dyn HostResolver>,
-    limits: DirectDialLimits,
     failures: Arc<StdMutex<AttemptFailures>>,
     dial_interest: Arc<watch::Sender<()>>,
+}
+
+struct ReadyDirectTarget {
+    way: StagedDirectWay,
+    address: SocketAddr,
+    proxy: Option<Intercept>,
+}
+
+async fn dial_direct_side(
+    wsl_ports: Vec<u32>,
+    direct_ips: Vec<DirectIpEndpoint>,
+    direct_hostnames: Vec<DirectHostnameEndpoint>,
+    ctx: &DialContext,
+    resolver: Arc<dyn HostResolver>,
+    limits: DirectDialLimits,
 ) -> Option<StagedDialWinner> {
     // Keep WSL preference ahead of network direct ways (Spec #1168).
     for port in wsl_ports {
-        let interest = dial_interest.subscribe();
+        let interest = ctx.dial_interest.subscribe();
         let way = Way::Wsl { port };
-        match open_connection(&way, &dialer, Wanted(interest.clone()))
+        match open_connection(&way, &ctx.dialer, Wanted(interest.clone()))
             .await
             .map_err(ConnectFailure::from_open_error)
         {
-            Ok(stream) => match upgrade_stream_to_carrier(stream, &tls, &dialer, interest).await {
-                Ok(carrier) => {
-                    return Some(StagedDialWinner {
-                        way: StagedWay::Wsl { port },
-                        resolved_address: None,
-                        carrier,
-                    });
+            Ok(stream) => {
+                match upgrade_stream_to_carrier(stream, &ctx.tls, &ctx.dialer, interest).await {
+                    Ok(carrier) => {
+                        return Some(StagedDialWinner {
+                            way: StagedWay::Wsl { port },
+                            resolved_address: None,
+                            carrier,
+                        });
+                    }
+                    Err(failure) => {
+                        ctx.failures
+                            .lock()
+                            .expect("failures lock not poisoned")
+                            .record_failure(true, &failure.kind);
+                    }
                 }
-                Err(failure) => {
-                    failures
-                        .lock()
-                        .expect("failures lock not poisoned")
-                        .record_failure(true, &failure.kind);
-                }
-            },
+            }
             Err(failure) => {
-                failures
+                ctx.failures
                     .lock()
                     .expect("failures lock not poisoned")
                     .record_failure(true, &failure.kind);
@@ -442,15 +519,16 @@ async fn dial_direct_side(
         }
     }
 
-    if direct_ways.is_empty() {
+    if direct_ips.is_empty() && direct_hostnames.is_empty() {
         return None;
     }
 
     let max_conc = limits.max_concurrent_direct_attempts.max(1);
-    let mut pending_ways: VecDeque<StagedDirectWay> = direct_ways.into_iter().collect();
     let mut ready_targets: VecDeque<ReadyDirectTarget> = VecDeque::new();
     let mut seen_targets: HashSet<(Option<String>, SocketAddr)> = HashSet::new();
-    let mut lookups: JoinSet<(StagedDirectWay, ResolveOutcome)> = JoinSet::new();
+    let mut pending_hostnames: VecDeque<DirectHostnameEndpoint> =
+        direct_hostnames.into_iter().collect();
+    let mut lookups: JoinSet<(DirectHostnameEndpoint, ResolveOutcome)> = JoinSet::new();
     let mut attempts: JoinSet<(StagedDirectWay, SocketAddr, Result<Carrier, ConnectFailure>)> =
         JoinSet::new();
     let mut next_stagger: Option<Pin<Box<tokio::time::Sleep>>> = None;
@@ -458,67 +536,62 @@ async fn dial_direct_side(
     // Scoped child interest dropped immediately on return/cancellation so all
     // losing lookups and socket attempts cancel at once.
     let (direct_cancel_tx, _) = watch::channel(());
-    let mut parent_interest = dial_interest.subscribe();
+    let mut parent_interest = ctx.dial_interest.subscribe();
 
     let enqueue_target = |way: StagedDirectWay,
-                          hostname: Option<DirectHostname>,
                           address: SocketAddr,
                           proxies: &DirectProxies,
                           seen: &mut HashSet<(Option<String>, SocketAddr)>,
                           queue: &mut VecDeque<ReadyDirectTarget>| {
-        let proxy_key = match &hostname {
-            Some(host) => proxies
-                .for_hostname_and_address(host, address)
-                .map(|intercept| intercept.uri().to_string()),
-            None => proxies
-                .for_address(address)
-                .map(|intercept| intercept.uri().to_string()),
+        let proxy = match &way {
+            StagedDirectWay::Hostname(ep) => proxies.for_hostname_and_address(&ep.host, address),
+            StagedDirectWay::Ip(_) => proxies.for_address(address),
         };
+        let proxy_key = proxy.as_ref().map(|intercept| intercept.uri().to_string());
         if seen.insert((proxy_key, address)) {
             queue.push_back(ReadyDirectTarget {
                 way,
-                hostname,
                 address,
+                proxy,
             });
         }
     };
 
+    // Enqueue ALL literal IPs (automatic and manual) immediately before any
+    // DNS lookups run so literal IPs NEVER wait behind slow or hanging DNS
+    // resolution (Spec #1168: "Never wait on discovery or DNS").
+    for ip in direct_ips {
+        let addr = ip.tcp_socket_addr();
+        enqueue_target(
+            StagedDirectWay::Ip(ip),
+            addr,
+            &ctx.dialer.proxies,
+            &mut seen_targets,
+            &mut ready_targets,
+        );
+    }
+
     loop {
-        // 1. Feed ready IPs and bounded concurrent OS DNS lookups.
+        // 1. Feed bounded concurrent OS DNS lookups independently of literal IPs.
         while lookups.len() < max_conc {
-            let Some(way) = pending_ways.pop_front() else {
+            let Some(host_ep) = pending_hostnames.pop_front() else {
                 break;
             };
-            match way {
-                StagedDirectWay::Ip(ip) => {
-                    let addr = ip.tcp_socket_addr();
-                    enqueue_target(
-                        StagedDirectWay::Ip(ip),
-                        None,
-                        addr,
-                        &dialer.proxies,
-                        &mut seen_targets,
-                        &mut ready_targets,
-                    );
-                }
-                StagedDirectWay::Hostname(host_ep) => {
-                    let resolver = Arc::clone(&resolver);
-                    let policy = dialer.direct_address_policy;
-                    let lookup_wanted = Wanted(direct_cancel_tx.subscribe());
-                    lookups.spawn(async move {
-                        let outcome = resolve_hostname_for_dial(
-                            resolver.as_ref(),
-                            &host_ep.host,
-                            host_ep.ports.tcp,
-                            policy,
-                            limits,
-                            lookup_wanted,
-                        )
-                        .await;
-                        (StagedDirectWay::Hostname(host_ep), outcome)
-                    });
-                }
-            }
+            let resolver = Arc::clone(&resolver);
+            let policy = ctx.dialer.direct_address_policy;
+            let lookup_wanted = Wanted(direct_cancel_tx.subscribe());
+            lookups.spawn(async move {
+                let outcome = resolve_hostname_for_dial(
+                    resolver.as_ref(),
+                    &host_ep.host,
+                    host_ep.ports.tcp,
+                    policy,
+                    limits,
+                    lookup_wanted,
+                )
+                .await;
+                (host_ep, outcome)
+            });
         }
 
         // 2. Launch next direct attempt when a concurrency slot is free and
@@ -527,20 +600,22 @@ async fn dial_direct_side(
             && (attempts.is_empty() || next_stagger.is_none())
             && let Some(target) = ready_targets.pop_front()
         {
-            let tls = tls.clone();
-            let dialer = dialer.clone();
+            let tls = ctx.tls.clone();
+            let dialer = ctx.dialer.clone();
             let interest = direct_cancel_tx.subscribe();
+            let attempt_timeout = limits.direct_attempt_timeout;
             attempts.spawn(async move {
-                let result = dial_one_direct_target(&target, &tls, &dialer, interest).await;
+                let result =
+                    dial_one_direct_target(&target, &tls, &dialer, attempt_timeout, interest).await;
                 (target.way, target.address, result)
             });
-            if !ready_targets.is_empty() || !lookups.is_empty() || !pending_ways.is_empty() {
+            if !ready_targets.is_empty() || !lookups.is_empty() || !pending_hostnames.is_empty() {
                 next_stagger = Some(Box::pin(tokio::time::sleep(limits.address_attempt_stagger)));
             }
         }
 
         // 3. Done if nothing remains pending, resolving, queued, or in flight.
-        if pending_ways.is_empty()
+        if pending_hostnames.is_empty()
             && ready_targets.is_empty()
             && lookups.is_empty()
             && attempts.is_empty()
@@ -573,12 +648,12 @@ async fn dial_direct_side(
                         });
                     }
                     Ok((_way, _address, Err(failure))) => {
-                        failures
+                        ctx.failures
                             .lock()
                             .expect("failures lock not poisoned")
                             .record_failure(false, &failure.kind);
-                        // Fast failure frees a slot immediately without waiting
-                        // out the stagger interval.
+                        // Fast failure or per-attempt timeout frees a slot
+                        // immediately without waiting out the stagger interval.
                         next_stagger = None;
                     }
                     Err(_) => {
@@ -587,17 +662,13 @@ async fn dial_direct_side(
                 }
             }
             Some(joined) = lookups.join_next(), if !lookups.is_empty() => {
-                if let Ok((way, ResolveOutcome::Resolved(addrs))) = joined {
-                    let host = match &way {
-                        StagedDirectWay::Hostname(ep) => Some(ep.host.clone()),
-                        StagedDirectWay::Ip(_) => None,
-                    };
+                if let Ok((host_ep, ResolveOutcome::Resolved(addrs))) = joined {
+                    let way = StagedDirectWay::Hostname(host_ep);
                     for addr in addrs {
                         enqueue_target(
                             way.clone(),
-                            host.clone(),
                             addr,
-                            &dialer.proxies,
+                            &ctx.dialer.proxies,
                             &mut seen_targets,
                             &mut ready_targets,
                         );
@@ -619,61 +690,63 @@ async fn dial_one_direct_target(
     target: &ReadyDirectTarget,
     tls: &PinnedTls,
     dialer: &WayDialer,
+    attempt_timeout: Duration,
     mut interest: watch::Receiver<()>,
 ) -> Result<Carrier, ConnectFailure> {
-    let proxy = match &target.hostname {
-        Some(host) => dialer
-            .proxies
-            .for_hostname_and_address(host, target.address),
-        None => dialer.proxies.for_address(target.address),
-    };
     let upgrade_interest = interest.clone();
-    let connecting = async {
-        let stream = open_direct_socket(target.address, proxy, dialer.direct_address_policy)
-            .await
-            .map_err(ConnectFailure::from_open_error)?;
-        upgrade_stream_to_carrier(stream, tls, dialer, upgrade_interest).await
-    };
+    let per_attempt_timeout = dialer.handshake_timeout.min(attempt_timeout);
+    let mut attempt_dialer = dialer.clone();
+    attempt_dialer.handshake_timeout = per_attempt_timeout;
+    let proxy = target.proxy.clone();
+    let connecting = tokio::time::timeout(per_attempt_timeout, async {
+        let stream =
+            open_direct_socket(target.address, proxy, attempt_dialer.direct_address_policy)
+                .await
+                .map_err(ConnectFailure::from_open_error)?;
+        upgrade_stream_to_carrier(stream, tls, &attempt_dialer, upgrade_interest).await
+    });
     tokio::select! {
         biased;
         () = async { while interest.changed().await.is_ok() {} } => {
             Err(ConnectFailure::connection_failed(crate::no_longer_wanted()))
         }
-        result = connecting => result,
+        result = connecting => match result {
+            Ok(outcome) => outcome,
+            Err(_) => Err(ConnectFailure::connection_failed(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "direct address connection attempt timed out",
+            ))),
+        }
     }
 }
 
-async fn dial_relay_side(
-    relay_ways: Vec<String>,
-    tls: PinnedTls,
-    dialer: WayDialer,
-    failures: Arc<StdMutex<AttemptFailures>>,
-    dial_interest: Arc<watch::Sender<()>>,
-) -> Option<StagedDialWinner> {
+async fn dial_relay_side(relay_ways: Vec<String>, ctx: &DialContext) -> Option<StagedDialWinner> {
     for relay in relay_ways {
-        let interest = dial_interest.subscribe();
+        let interest = ctx.dial_interest.subscribe();
         let way = Way::Relay(relay.clone());
-        match open_connection(&way, &dialer, Wanted(interest.clone()))
+        match open_connection(&way, &ctx.dialer, Wanted(interest.clone()))
             .await
             .map_err(ConnectFailure::from_open_error)
         {
-            Ok(stream) => match upgrade_stream_to_carrier(stream, &tls, &dialer, interest).await {
-                Ok(carrier) => {
-                    return Some(StagedDialWinner {
-                        way: StagedWay::Relay(relay),
-                        resolved_address: None,
-                        carrier,
-                    });
+            Ok(stream) => {
+                match upgrade_stream_to_carrier(stream, &ctx.tls, &ctx.dialer, interest).await {
+                    Ok(carrier) => {
+                        return Some(StagedDialWinner {
+                            way: StagedWay::Relay(relay),
+                            resolved_address: None,
+                            carrier,
+                        });
+                    }
+                    Err(failure) => {
+                        ctx.failures
+                            .lock()
+                            .expect("failures lock not poisoned")
+                            .record_failure(false, &failure.kind);
+                    }
                 }
-                Err(failure) => {
-                    failures
-                        .lock()
-                        .expect("failures lock not poisoned")
-                        .record_failure(false, &failure.kind);
-                }
-            },
+            }
             Err(failure) => {
-                failures
+                ctx.failures
                     .lock()
                     .expect("failures lock not poisoned")
                     .record_failure(false, &failure.kind);
@@ -1005,5 +1078,21 @@ mod tests {
                 .for_hostname_and_address(&host, public_ip)
                 .is_some()
         );
+    }
+
+    #[test]
+    fn os_host_resolver_enforces_configured_concurrency_bound() {
+        let default_resolver = OsHostResolver::default();
+        assert_eq!(
+            default_resolver.available_permits(),
+            MAX_CONCURRENT_OS_DNS_LOOKUPS
+        );
+
+        let bounded = OsHostResolver::with_max_concurrent(4);
+        assert_eq!(bounded.available_permits(), 4);
+
+        // Zero is clamped to 1 so the semaphore can never deadlock every lookup.
+        let clamped = OsHostResolver::with_max_concurrent(0);
+        assert_eq!(clamped.available_permits(), 1);
     }
 }

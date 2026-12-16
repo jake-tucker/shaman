@@ -25,10 +25,10 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use shaman_identity::{CanonicalIdentity, Fingerprint, IdentityKind};
 use shaman_pairing::{
     ByteStream, DirectAddressPolicy, DirectDialLimits, DirectHostname, DirectHostnameEndpoint,
-    DirectIpEndpoint, DirectPorts, DirectProxies, GivenRelays, HostResolver, HostnameOrigin,
-    HostnameSpec, IdentityMaterial, IpOrigin, Keepalive, MULTIPLEXED, PinnedTls, PrimaryUnreached,
-    RelayJoin, RelayWays, StagedDirectWay, StagedInvitePreview, StagedOffer, StagedOfferInput,
-    StagedWay, UnsupportedWslTransport, Wanted, WayDialer, dial_staged_ways,
+    DirectIpEndpoint, DirectPorts, DirectProxies, GivenRelays, HostResolver, HostnameProvenance,
+    HostnameSpec, IdentityMaterial, IpProvenance, Keepalive, MULTIPLEXED, PinnedTls,
+    PrimaryUnreached, RelayJoin, RelayWays, StagedDirectWay, StagedInvitePreview, StagedOffer,
+    StagedOfferInput, StagedWay, UnsupportedWslTransport, Wanted, WayDialer, dial_staged_ways,
     invite_v2::InviteToken,
     pq::{ClientEligibility, pq_server_config},
 };
@@ -357,14 +357,15 @@ fn fast_limits() -> DirectDialLimits {
         max_addresses_per_name: 16,
         max_concurrent_direct_attempts: 4,
         address_attempt_stagger: Duration::from_millis(25),
+        direct_attempt_timeout: Duration::from_millis(500),
     }
 }
 
-fn hostname_way(name: &str, port: u16, origin: HostnameOrigin) -> StagedWay {
+fn hostname_way(name: &str, port: u16, provenance: HostnameProvenance) -> StagedWay {
     StagedWay::Direct(StagedDirectWay::Hostname(DirectHostnameEndpoint {
         host: DirectHostname::parse(name).unwrap(),
         ports: DirectPorts::from_tcp(port).unwrap(),
-        origin,
+        provenance,
         follows_listener: false,
     }))
 }
@@ -403,7 +404,7 @@ async fn hostname_dial_resolves_fresh_on_each_dial_and_follows_changing_dns_resu
     let ways = vec![hostname_way(
         "Büro.Example.",
         server.addr.port(),
-        HostnameOrigin::Persistent,
+        HostnameProvenance::Persistent,
     )];
     let dialer = test_dialer(
         server.pin(),
@@ -463,7 +464,7 @@ async fn hostname_dial_honours_http_connect_proxy_no_proxy_and_rejects_non_http_
     let ways = vec![hostname_way(
         "Büro.Example.",
         server.addr.port(),
-        HostnameOrigin::InviteOnly,
+        HostnameProvenance::InviteOnly,
     )];
     let (tx, _) = watch::channel(());
 
@@ -603,17 +604,17 @@ async fn hostname_dial_handles_empty_failed_and_timed_out_lookups_and_falls_back
         hostname_way(
             "empty.example",
             server.addr.port(),
-            HostnameOrigin::Persistent,
+            HostnameProvenance::Persistent,
         ),
         hostname_way(
             "broken.example",
             server.addr.port(),
-            HostnameOrigin::Persistent,
+            HostnameProvenance::Persistent,
         ),
         hostname_way(
             "good.example",
             server.addr.port(),
-            HostnameOrigin::InviteOnly,
+            HostnameProvenance::InviteOnly,
         ),
     ];
     let winner = dial_staged_ways(
@@ -628,7 +629,7 @@ async fn hostname_dial_handles_empty_failed_and_timed_out_lookups_and_falls_back
     .expect("healthy hostname must succeed after empty and failed lookups");
     assert_eq!(read_tag(winner.carrier).await, "fallback-ok");
 
-    // When only a hanging lookup exists, the 2 s (injectable 50 ms) lookup limit
+    // When only a hanging lookup exists, the 2 s (injectable 40 ms) lookup limit
     // expires cleanly without waiting out the overall handshake timeout.
     let started = Arc::new(Notify::new());
     let dropped = Arc::new(AtomicBool::new(false));
@@ -641,7 +642,7 @@ async fn hostname_dial_handles_empty_failed_and_timed_out_lookups_and_falls_back
     let slow_only = vec![hostname_way(
         "slow.example",
         server.addr.port(),
-        HostnameOrigin::Persistent,
+        HostnameProvenance::Persistent,
     )];
     let limits = DirectDialLimits {
         lookup_timeout: Duration::from_millis(40),
@@ -686,7 +687,7 @@ async fn hostname_dial_cancels_pending_lookup_when_wanted_drops() {
     let ways = vec![hostname_way(
         "hang.example",
         7777,
-        HostnameOrigin::Persistent,
+        HostnameProvenance::Persistent,
     )];
     let (tx, _) = watch::channel(());
     let wanted = Wanted(tx.subscribe());
@@ -758,7 +759,7 @@ async fn hostname_dial_keeps_wrong_identity_attempt_local_and_reports_wrong_pin_
         let ways = vec![hostname_way(
             "dual.example",
             good_server.addr.port(),
-            HostnameOrigin::Persistent,
+            HostnameProvenance::Persistent,
         )];
         let winner = dial_staged_ways(
             &ways,
@@ -782,12 +783,12 @@ async fn hostname_dial_keeps_wrong_identity_attempt_local_and_reports_wrong_pin_
             hostname_way(
                 "wrong.example",
                 wrong_server.addr.port(),
-                HostnameOrigin::Persistent,
+                HostnameProvenance::Persistent,
             ),
             hostname_way(
                 "good.example",
                 good_server.addr.port(),
-                HostnameOrigin::InviteOnly,
+                HostnameProvenance::InviteOnly,
             ),
         ];
         let winner = dial_staged_ways(
@@ -812,7 +813,7 @@ async fn hostname_dial_keeps_wrong_identity_attempt_local_and_reports_wrong_pin_
     let ways = vec![hostname_way(
         "impostor.example",
         wrong_only.addr.port(),
-        HostnameOrigin::Persistent,
+        HostnameProvenance::Persistent,
     )];
     let Err(failed) = dial_staged_ways(
         &ways,
@@ -865,7 +866,7 @@ async fn independent_relay_timer_wins_while_hostname_dns_hangs_and_cancels_looku
         Duration::from_secs(5),
     );
     let ways = vec![
-        hostname_way("hanging-dns.example", 7777, HostnameOrigin::Persistent),
+        hostname_way("hanging-dns.example", 7777, HostnameProvenance::Persistent),
         StagedWay::Relay(relay_url.clone()),
     ];
     let (tx, _) = watch::channel(());
@@ -960,14 +961,43 @@ async fn deduplicates_overlapping_origins_and_never_resolves_suggested_display_n
         *resolver.seen.lock().unwrap(),
         vec![("workstation.example".to_owned(), server.addr.port())]
     );
-    // Unused IP endpoint helper sanity check:
-    let _ = DirectIpEndpoint::new(
-        server.addr,
-        None,
-        IpOrigin::Automatic,
-        DirectAddressPolicy::ALLOWING_LOOPBACK,
-    )
-    .unwrap();
+}
+
+/// Counts concurrent hanging lookups and how many were dropped on cancellation.
+struct CountingHangingResolver {
+    started: Arc<AtomicUsize>,
+    dropped: Arc<AtomicUsize>,
+    dropped_notify: Arc<Notify>,
+}
+
+struct CountingDropGuard {
+    dropped: Arc<AtomicUsize>,
+    notify: Arc<Notify>,
+}
+
+impl Drop for CountingDropGuard {
+    fn drop(&mut self) {
+        self.dropped.fetch_add(1, Ordering::AcqRel);
+        self.notify.notify_waiters();
+    }
+}
+
+impl HostResolver for CountingHangingResolver {
+    fn lookup(
+        &self,
+        _ascii_host: &str,
+        _port: u16,
+    ) -> BoxFuture<'static, std::io::Result<Vec<SocketAddr>>> {
+        self.started.fetch_add(1, Ordering::AcqRel);
+        let guard = CountingDropGuard {
+            dropped: Arc::clone(&self.dropped),
+            notify: Arc::clone(&self.dropped_notify),
+        };
+        Box::pin(async move {
+            let _guard = guard;
+            std::future::pending().await
+        })
+    }
 }
 
 #[tokio::test]
@@ -977,9 +1007,11 @@ async fn direct_attempts_respect_max_four_concurrency_bound_and_cancel_stalled_l
     let tls = PinnedTls::new(server_id.fingerprint(), &client_id, None).unwrap();
 
     // Spin up 6 silent TCP listeners that accept connections and stall the TLS
-    // handshake so we can observe active simultaneous connections.
+    // handshake so we can observe active simultaneous connections and verify
+    // that all stalled losers are closed when the dial ends.
     let active = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
+    let active_changed = Arc::new(Notify::new());
     let mut stalled_ways = Vec::new();
     let mut stalled_tasks = Vec::new();
 
@@ -990,23 +1022,26 @@ async fn direct_attempts_respect_max_four_concurrency_bound_and_cancel_stalled_l
             DirectIpEndpoint::new(
                 addr,
                 None,
-                IpOrigin::Automatic,
+                IpProvenance::Automatic,
                 DirectAddressPolicy::ALLOWING_LOOPBACK,
             )
             .unwrap(),
         )));
         let active = Arc::clone(&active);
         let peak = Arc::clone(&peak);
+        let active_changed = Arc::clone(&active_changed);
         stalled_tasks.push(tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let now = active.fetch_add(1, Ordering::AcqRel) + 1;
                 peak.fetch_max(now, Ordering::AcqRel);
                 let active = Arc::clone(&active);
+                let active_changed = Arc::clone(&active_changed);
                 tokio::spawn(async move {
                     let mut buf = [0u8; 64];
                     // Hold connection open until the client cancels and closes it.
                     while matches!(stream.read(&mut buf).await, Ok(n) if n > 0) {}
                     active.fetch_sub(1, Ordering::AcqRel);
+                    active_changed.notify_waiters();
                 });
             }
         }));
@@ -1017,13 +1052,14 @@ async fn direct_attempts_respect_max_four_concurrency_bound_and_cancel_stalled_l
         DirectProxies::from_environment(),
         None,
         Duration::from_secs(5),
-        Duration::from_millis(220),
+        Duration::from_millis(240),
     );
     let limits = DirectDialLimits {
         lookup_timeout: Duration::from_millis(100),
         max_addresses_per_name: 16,
         max_concurrent_direct_attempts: 4,
         address_attempt_stagger: Duration::from_millis(15),
+        direct_attempt_timeout: Duration::from_secs(5),
     };
     let resolver = Arc::new(QueueResolver::new(vec![]));
     let (tx, _) = watch::channel(());
@@ -1041,8 +1077,194 @@ async fn direct_attempts_respect_max_four_concurrency_bound_and_cancel_stalled_l
 
     let observed_peak = peak.load(Ordering::Acquire);
     assert!(
-        (1..=4).contains(&observed_peak),
-        "concurrent direct attempts must stay bounded at <= 4 (observed peak: {observed_peak})"
+        (2..=4).contains(&observed_peak),
+        "concurrent direct attempts must exercise concurrency and stay bounded at 2..=4 (observed peak: {observed_peak})"
+    );
+
+    // Every stalled loser socket must be closed promptly after cancellation.
+    let drained = tokio::time::timeout(Duration::from_millis(500), async {
+        while active.load(Ordering::Acquire) > 0 {
+            active_changed.notified().await;
+        }
+    })
+    .await;
+    assert!(
+        drained.is_ok() && active.load(Ordering::Acquire) == 0,
+        "all stalled loser connections must be closed after dial ends (remaining: {})",
+        active.load(Ordering::Acquire)
+    );
+
+    for task in stalled_tasks {
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn literal_ip_never_waits_behind_four_hanging_hostname_lookups() {
+    let server_id = fresh_identity();
+    let client_id = fresh_identity();
+    let server = TestPqServer::start(server_id, "manual-ip-fast").await;
+    let tls = PinnedTls::new(server.pin(), &client_id, None).unwrap();
+
+    let started = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let dropped_notify = Arc::new(Notify::new());
+    let hanging = Arc::new(CountingHangingResolver {
+        started: Arc::clone(&started),
+        dropped: Arc::clone(&dropped),
+        dropped_notify: Arc::clone(&dropped_notify),
+    });
+
+    // Place 4 hanging hostnames BEFORE a working manual IP endpoint:
+    // the manual IP must dial and win immediately without waiting for the
+    // 5 s DNS lookup limit.
+    let ways = vec![
+        hostname_way("hang-1.example", 7777, HostnameProvenance::Persistent),
+        hostname_way("hang-2.example", 7777, HostnameProvenance::Persistent),
+        hostname_way("hang-3.example", 7777, HostnameProvenance::Persistent),
+        hostname_way("hang-4.example", 7777, HostnameProvenance::Persistent),
+        StagedWay::Direct(StagedDirectWay::Ip(
+            DirectIpEndpoint::new(
+                server.addr,
+                None,
+                IpProvenance::Manual,
+                DirectAddressPolicy::ALLOWING_LOOPBACK,
+            )
+            .unwrap(),
+        )),
+    ];
+
+    let dialer = test_dialer(
+        server.pin(),
+        DirectProxies::from_environment(),
+        None,
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    );
+    let limits = DirectDialLimits {
+        lookup_timeout: Duration::from_secs(5),
+        max_addresses_per_name: 16,
+        max_concurrent_direct_attempts: 4,
+        address_attempt_stagger: Duration::from_millis(20),
+        direct_attempt_timeout: Duration::from_secs(2),
+    };
+    let (tx, _) = watch::channel(());
+
+    let started_at = tokio::time::Instant::now();
+    let winner = dial_staged_ways(&ways, tls, dialer, hanging, limits, Wanted(tx.subscribe()))
+        .await
+        .expect("literal manual IP must win immediately without waiting on hanging DNS");
+
+    assert!(
+        started_at.elapsed() < Duration::from_secs(2),
+        "literal IP must not wait behind 5 s DNS timeouts (elapsed: {:?})",
+        started_at.elapsed()
+    );
+    assert_eq!(winner.resolved_address, Some(server.addr));
+    assert_eq!(read_tag(winner.carrier).await, "manual-ip-fast");
+
+    // Any DNS lookups that started must be cancelled and dropped once the IP wins.
+    let started_count = started.load(Ordering::Acquire);
+    let cancelled = tokio::time::timeout(Duration::from_millis(500), async {
+        while dropped.load(Ordering::Acquire) < started_count {
+            dropped_notify.notified().await;
+        }
+    })
+    .await;
+    assert!(
+        cancelled.is_ok(),
+        "every started hanging lookup ({started_count}) must be dropped after IP wins (dropped: {})",
+        dropped.load(Ordering::Acquire)
+    );
+}
+
+#[tokio::test]
+async fn four_stalled_addresses_time_out_per_attempt_and_allow_fifth_hostname_to_win() {
+    let server_id = fresh_identity();
+    let client_id = fresh_identity();
+    let good_server = TestPqServer::start(server_id, "fifth-hostname-won").await;
+    let tls = PinnedTls::new(good_server.pin(), &client_id, None).unwrap();
+
+    // Spin up 4 stalled TCP listeners that accept connections and never speak TLS.
+    let active = Arc::new(AtomicUsize::new(0));
+    let active_changed = Arc::new(Notify::new());
+    let mut ways = Vec::new();
+    let mut stalled_tasks = Vec::new();
+
+    for _ in 0..4 {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        ways.push(StagedWay::Direct(StagedDirectWay::Ip(
+            DirectIpEndpoint::new(
+                addr,
+                None,
+                IpProvenance::Automatic,
+                DirectAddressPolicy::ALLOWING_LOOPBACK,
+            )
+            .unwrap(),
+        )));
+        let active = Arc::clone(&active);
+        let active_changed = Arc::clone(&active_changed);
+        stalled_tasks.push(tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                active.fetch_add(1, Ordering::AcqRel);
+                let active = Arc::clone(&active);
+                let active_changed = Arc::clone(&active_changed);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    while matches!(stream.read(&mut buf).await, Ok(n) if n > 0) {}
+                    active.fetch_sub(1, Ordering::AcqRel);
+                    active_changed.notify_waiters();
+                });
+            }
+        }));
+    }
+
+    // Add a 5th working hostname candidate behind the 4 stalled addresses.
+    ways.push(hostname_way(
+        "working-fifth.example",
+        good_server.addr.port(),
+        HostnameProvenance::Persistent,
+    ));
+
+    let resolver = Arc::new(QueueResolver::new(vec![Ok(vec![good_server.addr])]));
+    let dialer = test_dialer(
+        good_server.pin(),
+        DirectProxies::from_environment(),
+        None,
+        Duration::from_secs(5),
+        // Overall dial budget is much longer than the per-attempt timeout.
+        Duration::from_secs(2),
+    );
+    let limits = DirectDialLimits {
+        lookup_timeout: Duration::from_millis(200),
+        max_addresses_per_name: 16,
+        max_concurrent_direct_attempts: 4,
+        address_attempt_stagger: Duration::from_millis(10),
+        direct_attempt_timeout: Duration::from_millis(75),
+    };
+    let (tx, _) = watch::channel(());
+
+    let winner = dial_staged_ways(&ways, tls, dialer, resolver, limits, Wanted(tx.subscribe()))
+        .await
+        .expect(
+            "per-attempt timeout must free stalled slots so the 5th hostname wins within budget",
+        );
+
+    assert_eq!(winner.resolved_address, Some(good_server.addr));
+    assert_eq!(read_tag(winner.carrier).await, "fifth-hostname-won");
+
+    // All stalled sockets are closed once their per-attempt timeouts fire or
+    // the winner cancels remaining attempts.
+    let drained = tokio::time::timeout(Duration::from_millis(500), async {
+        while active.load(Ordering::Acquire) > 0 {
+            active_changed.notified().await;
+        }
+    })
+    .await;
+    assert!(
+        drained.is_ok() && active.load(Ordering::Acquire) == 0,
+        "all stalled attempts must close cleanly"
     );
 
     for task in stalled_tasks {

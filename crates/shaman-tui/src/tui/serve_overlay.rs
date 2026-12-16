@@ -1935,7 +1935,7 @@ mod tests {
     #[test]
     fn staged_serve_and_preview_fixtures_cover_persistent_invite_only_bare_and_explicit_ports() {
         use shaman_pairing::{
-            DirectAddressPolicy, DirectPorts, HostnameOrigin, HostnameSpec, ManualIpEndpoint,
+            DirectAddressPolicy, DirectPorts, HostnameProvenance, HostnameSpec, ManualIpEndpoint,
             StagedDirectWay, StagedInvitePreview, StagedOffer, StagedOfferInput, StagedWay,
             invite_v2::IdentityPin,
         };
@@ -1970,18 +1970,18 @@ mod tests {
 
         let displayed = offer_at_7777.display_entries();
         assert_eq!(displayed[0].address, "192.168.1.20:7777");
-        assert_eq!(displayed[0].origin, "automatic");
+        assert_eq!(displayed[0].provenance, "automatic");
         assert_eq!(displayed[1].address, "Büro.Example:7777");
-        assert_eq!(displayed[1].origin, "persistent");
+        assert_eq!(displayed[1].provenance, "persistent");
         assert_eq!(displayed[1].port_note, Some("follows listener"));
         assert_eq!(displayed[2].address, "Edge.Example.:443");
-        assert_eq!(displayed[2].origin, "persistent");
+        assert_eq!(displayed[2].provenance, "persistent");
         assert_eq!(displayed[2].port_note, Some("explicit TCP"));
         assert_eq!(displayed[3].address, "198.51.100.10:8443");
-        assert_eq!(displayed[3].origin, "manual");
+        assert_eq!(displayed[3].provenance, "manual");
         assert_eq!(displayed[3].port_note, Some("explicit TCP"));
         assert_eq!(displayed[4].address, "workstation.local:7777");
-        assert_eq!(displayed[4].origin, "invite_only");
+        assert_eq!(displayed[4].provenance, "invite_only");
         assert_eq!(displayed[4].port_note, Some("follows listener"));
 
         // After a listener rebind to 9001 (even if future Phase 2 UDP 9002 opens),
@@ -2003,14 +2003,14 @@ mod tests {
             &offer_at_9001.ways[1],
             StagedWay::Direct(StagedDirectWay::Hostname(ep))
                 if ep.host.display() == "Büro.Example"
-                    && ep.origin == HostnameOrigin::Persistent
+                    && ep.provenance == HostnameProvenance::Persistent
                     && ep.ports == DirectPorts::from_dual(9001, 9002).unwrap()
         ));
         assert!(matches!(
             &offer_at_9001.ways[2],
             StagedWay::Direct(StagedDirectWay::Hostname(ep))
                 if ep.host.display() == "Edge.Example."
-                    && ep.origin == HostnameOrigin::Persistent
+                    && ep.provenance == HostnameProvenance::Persistent
                     && ep.ports == DirectPorts::from_tcp(443).unwrap()
                     && !ep.ports.has_udp()
         ));

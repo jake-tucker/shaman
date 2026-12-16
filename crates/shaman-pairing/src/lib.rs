@@ -81,16 +81,17 @@ pub use direct_address::{
 };
 pub use direct_hostname::{
     DirectEndpointKey, DirectHostname, DirectHostnameEndpoint, DirectIpEndpoint, DirectPorts,
-    EndpointParseError, HostnameKey, HostnameOrigin, HostnamePortMode, HostnameSpec, IpEndpointKey,
-    IpOrigin, MAX_DIRECT_HOSTNAMES, ManualEndpoint, ManualIpEndpoint, StagedDirectWay,
-    StagedInvitePreview, StagedOffer, StagedOfferError, StagedOfferInput, StagedWay,
-    StagedWayDisplay, deduplicate_for_dialling,
+    EndpointParseError, HostnameKey, HostnamePortMode, HostnameProvenance, HostnameSpec,
+    IpEndpointKey, IpProvenance, MAX_DIRECT_HOSTNAMES, ManualEndpoint, ManualIpEndpoint,
+    StagedDirectWay, StagedInvitePreview, StagedOffer, StagedOfferError, StagedOfferInput,
+    StagedWay, StagedWayDisplay, deduplicate_for_dialling,
 };
 pub use direct_resolver::{
-    DEFAULT_ADDRESS_ATTEMPT_STAGGER, DEFAULT_DNS_LOOKUP_TIMEOUT, DirectDialLimits, HostResolver,
-    MAX_CONCURRENT_DIRECT_ATTEMPTS, MAX_RESOLVED_ADDRESSES_PER_NAME, OsHostResolver,
-    ResolveOutcome, StagedDialFailed, StagedDialWinner, dial_staged_ways,
-    filter_dedup_interleave_resolved, resolve_hostname_for_dial,
+    DEFAULT_ADDRESS_ATTEMPT_STAGGER, DEFAULT_DIRECT_ATTEMPT_TIMEOUT, DEFAULT_DNS_LOOKUP_TIMEOUT,
+    DirectDialLimits, HostResolver, MAX_CONCURRENT_DIRECT_ATTEMPTS, MAX_CONCURRENT_OS_DNS_LOOKUPS,
+    MAX_RESOLVED_ADDRESSES_PER_NAME, OsHostResolver, ResolveOutcome, StagedDialFailed,
+    StagedDialWinner, dial_staged_ways, filter_dedup_interleave_resolved,
+    resolve_hostname_for_dial,
 };
 pub use discovery_store::{
     DiscoveryApplyOutcome, DiscoveryFileWriter, MatchedRemoteDiscovery,
