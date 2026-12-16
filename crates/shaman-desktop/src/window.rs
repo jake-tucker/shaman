@@ -174,6 +174,8 @@ pub(crate) struct Window {
     pub(crate) pictures: crate::pictures::PictureStore,
     /// The images issues and pull requests show, fetched through their Servers, and the lightbox over them.
     pub(crate) forge_media: crate::forge_media::ForgeMediaStore,
+    /// Per-diagram Mermaid source toggle state for rendered Markdown surfaces.
+    pub(crate) mermaid: crate::mermaid::MermaidState,
     /// The notice strip standing across the top of the main view beneath the band.
     pub(crate) notices: notice_strip::NoticeStrip,
     /// Monotonic counter giving each shell-environment shortfall notice a fresh identity across starts.
@@ -308,6 +310,7 @@ impl Window {
             diffs: Box::default(),
             pictures: crate::pictures::PictureStore::new(),
             forge_media: crate::forge_media::ForgeMediaStore::default(),
+            mermaid: crate::mermaid::MermaidState::default(),
             notices: notice_strip::NoticeStrip::default(),
             shell_env_notices: 0,
             server_log: None,

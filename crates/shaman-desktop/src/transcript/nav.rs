@@ -23,8 +23,8 @@ use shaman_client_model::pictures::{PictureSource, message_tiles, readable_dimen
 use shaman_client_model::transcript::{Opening, RowKey, TranscriptUnit};
 use shaman_client_model::view::FoldDisclosure;
 use shaman_protocol::{
-    Activity, ActivityId, ApprovalId, Message, MessageRole, PictureNaming, QuestionnaireId,
-    SessionReference, TurnId,
+    Activity, ActivityId, ActivityStatus, ApprovalId, Message, MessageRole, MessageStatus,
+    PictureNaming, QuestionnaireId, SessionReference, TurnId,
 };
 
 use crate::chords::{ListStep, list_step};
@@ -113,6 +113,7 @@ enum TranscriptRowAction {
     OpenSession(SessionReference),
     OpenPicture(PictureSource),
     OpenSubagentPicker,
+    ToggleMermaidSource(crate::mermaid::DiagramId),
 }
 
 fn unit_focus_key(unit: &TranscriptUnit<'_>, unit_key: &str) -> String {
@@ -174,7 +175,11 @@ pub(crate) fn row_contains_stop(
     fold_run: bool,
     target_key: &str,
 ) -> bool {
-    if !fold_run && (target_key == row_key || target_key == message_focus_key(row_key)) {
+    if !fold_run
+        && (target_key == row_key
+            || target_key == message_focus_key(row_key)
+            || crate::mermaid::is_toggle_key_for(row_key, target_key))
+    {
         return true;
     }
     window
@@ -183,7 +188,9 @@ pub(crate) fn row_contains_stop(
             if fold_run {
                 units.iter().any(|unit| {
                     let inner = unwrap_turn_member(unit);
-                    unit_focus_key(inner, &inner.key().to_string()) == target_key
+                    let ukey = inner.key().to_string();
+                    unit_focus_key(inner, &ukey) == target_key
+                        || crate::mermaid::is_toggle_key_for(&ukey, target_key)
                 })
             } else {
                 match units {
@@ -191,7 +198,9 @@ pub(crate) fn row_contains_stop(
                         target_key == marker_key(row_key)
                             || work.iter().any(|unit| {
                                 let inner = unwrap_turn_member(unit);
-                                unit_focus_key(inner, &inner.key().to_string()) == target_key
+                                let ukey = inner.key().to_string();
+                                unit_focus_key(inner, &ukey) == target_key
+                                    || crate::mermaid::is_toggle_key_for(&ukey, target_key)
                             })
                     }
                     _ => false,
@@ -212,6 +221,9 @@ fn unwrap_turn_member<'a>(unit: &'a TranscriptUnit<'a>) -> &'a TranscriptUnit<'a
 /// Invoked only on keyboard input or `"Focus transcript"`, never during view rendering.
 fn transcript_stops(window: &Window) -> Vec<TranscriptStop> {
     let mut stops = Vec::new();
+    let Some(session) = window.model.open().reference().cloned() else {
+        return stops;
+    };
     let count = window.model.transcript_rows().map_or(0, |rows| rows.len());
     for at in 0..count {
         let Some(row) = window
@@ -233,6 +245,7 @@ fn transcript_stops(window: &Window) -> Vec<TranscriptStop> {
                         scroll_selector: format!("{row_key}/{unit_key}"),
                         action: action_for_unit(window, inner, &unit_key),
                     });
+                    push_mermaid_stops(window, &session, &row_key, inner, &unit_key, &mut stops);
                 }
             } else {
                 match units {
@@ -254,6 +267,9 @@ fn transcript_stops(window: &Window) -> Vec<TranscriptStop> {
                                 scroll_selector: format!("{row_key}/{unit_key}"),
                                 action: action_for_unit(window, inner, &unit_key),
                             });
+                            push_mermaid_stops(
+                                window, &session, &row_key, inner, &unit_key, &mut stops,
+                            );
                         }
                     }
                     [unit, ..] => {
@@ -262,6 +278,7 @@ fn transcript_stops(window: &Window) -> Vec<TranscriptStop> {
                             scroll_selector: row_key.clone(),
                             action: action_for_unit(window, unit, &row_key),
                         });
+                        push_mermaid_stops(window, &session, &row_key, unit, &row_key, &mut stops);
                     }
                     [] => {}
                 }
@@ -281,6 +298,42 @@ fn transcript_stops(window: &Window) -> Vec<TranscriptStop> {
         });
     }
     stops
+}
+
+fn push_mermaid_stops(
+    window: &Window,
+    session: &SessionReference,
+    row_key: &str,
+    unit: &TranscriptUnit<'_>,
+    unit_key: &str,
+    stops: &mut Vec<TranscriptStop>,
+) {
+    let (content, streaming) = match unwrap_turn_member(unit) {
+        TranscriptUnit::Message(message, _) if message.role != MessageRole::User => (
+            message.content.as_str(),
+            message.status == MessageStatus::Streaming,
+        ),
+        TranscriptUnit::Activity(Activity::Reasoning {
+            content, status, ..
+        }) => (content.as_str(), *status == ActivityStatus::Active),
+        _ => return,
+    };
+    if !crate::mermaid::may_contain_mermaid(content) {
+        return;
+    }
+    let styles = crate::theme::styles(window.theme, crate::theme::Form::Dark);
+    let scope = crate::mermaid::transcript_scope(session, unit_key);
+    for index in crate::mermaid::toggleable_diagram_indices(content, streaming, &styles.markdown) {
+        let toggle = crate::mermaid::toggle_key(unit_key, index);
+        stops.push(TranscriptStop {
+            scroll_selector: format!("{row_key}/{toggle}"),
+            focus_key: toggle,
+            action: TranscriptRowAction::ToggleMermaidSource(crate::mermaid::DiagramId::new(
+                scope.clone(),
+                index,
+            )),
+        });
+    }
 }
 
 fn action_for_unit(window: &Window, unit: &TranscriptUnit<'_>, key: &str) -> TranscriptRowAction {
@@ -514,6 +567,9 @@ fn activate_stop(window: &mut Window, stop: TranscriptStop, tx: &mut Tx) {
             if window.open_subagent_picker() {
                 tx.focus_when_shown(crate::subagent::SUBAGENT_PICKER_KEY, false);
             }
+        }
+        TranscriptRowAction::ToggleMermaidSource(id) => {
+            window.toggle_mermaid_source(id);
         }
     }
 }

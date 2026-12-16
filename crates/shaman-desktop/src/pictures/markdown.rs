@@ -9,6 +9,7 @@ use std::rc::Rc;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use rune::{Cursor, El, SurfaceFit, Tx, col, el, icon, row, text};
 use rune_kit::markdown::{Block, parse_cached};
+use rune_kit::syntax::SyntaxTheme;
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Markdown, MarkdownStyle, Spinner};
 use shaman_client_model::pictures::{
     PictureSource, accessible_name, descriptor_oversize, message_tiles, not_kept_words,
@@ -16,6 +17,7 @@ use shaman_client_model::pictures::{
 };
 use shaman_protocol::{
     AttachmentDescriptor, AttachmentId, Message, MessagePicture, Outlook, PictureNaming,
+    SessionReference,
 };
 
 use super::{
@@ -243,25 +245,45 @@ pub(crate) fn framed_images(
 
 /// Builds an Agent Message's Markdown and any deduplicated link/code-span
 /// picture tiles standing beneath it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn agent_message_view(
     row_key: &str,
     message: &Message,
+    session: &SessionReference,
+    selected: Option<&str>,
     origin: Outlook,
     markdown_style: &MarkdownStyle,
+    syntax: &SyntaxTheme,
     kit: &Kit,
     window: &Window,
 ) -> El {
+    let streaming = message.status == shaman_protocol::MessageStatus::Streaming;
     let rewritten = rewrite_unmatched_images(&message.content, &message.pictures);
     let mut md = Markdown::new(rewritten.as_ref())
         .style(markdown_style.clone())
         .selectable(true)
-        .streaming(message.status == shaman_protocol::MessageStatus::Streaming)
+        .streaming(streaming)
         .on_link_tx(|window: &mut Window, url: &str, tx: &mut Tx| {
             window.services.links.open(tx, url);
         })
         .on_link_secondary(|window: &mut Window, url: &str, press, tx: &mut Tx| {
             window.offer_copy(press, Some(url.to_owned()), tx);
         });
+
+    md = crate::mermaid::apply(
+        md,
+        rewritten.as_ref(),
+        crate::mermaid::MermaidContext {
+            scope: crate::mermaid::transcript_scope(session, row_key),
+            key_prefix: row_key,
+            streaming,
+            transcript_focus: Some(crate::mermaid::TranscriptFocusWire { session, selected }),
+            markdown_style,
+            syntax,
+            kit,
+        },
+        window,
+    );
 
     if !message.pictures.is_empty() {
         let entries: Rc<[MessagePicture]> = Rc::from(message.pictures.as_slice());

@@ -287,6 +287,36 @@ pub(crate) const SCENES: &[Scene] = &[
         fixtures::conversation(&mut snapshot, 3);
         fixtures::open(w, snapshot);
     }),
+    // Mermaid diagrams in a Transcript: one rendered diagram, one toggled to highlighted source, and one unsupported fallback with its short reason.
+    ("mermaid", |w| {
+        attached(w, Platform::current());
+        let open = listed(w);
+        let mut snapshot = fixtures::snapshot(&open, "Mermaid diagrams");
+        let turn = fixtures::turn(shaman_protocol::TurnStatus::Completed);
+        let turn_id = turn.id;
+        snapshot.turns.push(turn);
+        fixtures::say(
+            &mut snapshot,
+            turn_id,
+            shaman_protocol::MessageRole::User,
+            shaman_protocol::MessageStatus::Completed,
+            "Show the sync flow and sequence",
+        );
+        let msg_id = fixtures::say(
+            &mut snapshot,
+            turn_id,
+            shaman_protocol::MessageRole::Agent,
+            shaman_protocol::MessageStatus::Completed,
+            "```mermaid\nflowchart LR\n  title Sync flow\n  Client[Desktop] --> Server[Local server]\n  Server --> Store[(SQLite)]\n```\n\n```mermaid\nsequenceDiagram\n  title Handshake\n  Desktop->>Server: Attach\n  Server-->>Desktop: Snapshot\n```\n\n```mermaid\nkanban\n  Backlog\n```\n",
+        );
+        let session_ref = shaman_protocol::SessionReference::new(Default::default(), open.id);
+        fixtures::open(w, snapshot);
+        let scope = crate::mermaid::transcript_scope(
+            &session_ref,
+            &shaman_client_model::transcript::UnitKey::Message(msg_id).to_string(),
+        );
+        w.toggle_mermaid_source(crate::mermaid::DiagramId::new(scope, 1));
+    }),
     // A settled Turn's work behind its fold, between its Prompt and its answer.
     ("fold-shut", |w| {
         worked(w);

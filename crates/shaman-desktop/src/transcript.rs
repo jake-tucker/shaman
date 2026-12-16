@@ -459,6 +459,7 @@ fn transcript(
                     let pictures_rev = window
                         .row_has_pictures(at)
                         .then(|| window.pictures.revision());
+                    let mermaid_digest = window.row_mermaid_digest(at, &drawing.session);
                     let catalog_revision = window.model.model_picker().catalog_revision();
                     memo(
                         key.clone(),
@@ -467,6 +468,7 @@ fn transcript(
                             version,
                             subagent_interventions,
                             pictures_rev,
+                            mermaid_digest,
                             catalog_revision,
                             row_selected.clone(),
                             row_place,
@@ -1001,8 +1003,11 @@ fn drawn_unit(
             body.child(crate::pictures::markdown::agent_message_view(
                 key,
                 message,
+                &drawing.session,
+                selected,
                 drawing.origin.clone(),
                 &drawing.markdown,
+                &drawing.syntax,
                 k,
                 window,
             ))
@@ -1038,7 +1043,7 @@ fn drawn_unit(
             expanded,
         } => group(key, *kind, members, *expanded, drawing, is_selected),
         TranscriptUnit::Activity(activity) if matches!(activity, Activity::Reasoning { .. }) => {
-            reasoning_row(key, activity, drawing, selected, place)
+            reasoning_row(key, activity, drawing, window, selected, place)
         }
         TranscriptUnit::Activity(activity) => {
             let (body, spoken, expanded) = activity_row(key, activity, drawing, window);
@@ -1341,6 +1346,7 @@ fn reasoning_row(
     key: &str,
     activity: &Activity,
     drawing: &Drawing,
+    window: &Window,
     selected: Option<&str>,
     place: (usize, usize),
 ) -> El {
@@ -1378,18 +1384,36 @@ fn reasoning_row(
         );
     }
     if has_content {
+        let streaming = *status == ActivityStatus::Active;
+        let md = Markdown::new(content)
+            .style(drawing.reasoning_markdown.clone())
+            .selectable(true)
+            .streaming(streaming)
+            .on_link_tx(|window: &mut Window, url: &str, tx: &mut Tx| {
+                window.services.links.open(tx, url);
+            })
+            .on_link_secondary(|window: &mut Window, url: &str, press, tx: &mut Tx| {
+                window.offer_copy(press, Some(url.to_owned()), tx);
+            });
+        let md = crate::mermaid::apply(
+            md,
+            content,
+            crate::mermaid::MermaidContext {
+                scope: crate::mermaid::transcript_scope(&drawing.session, key),
+                key_prefix: key,
+                streaming,
+                transcript_focus: Some(crate::mermaid::TranscriptFocusWire {
+                    session: &drawing.session,
+                    selected,
+                }),
+                markdown_style: &drawing.reasoning_markdown,
+                syntax: &drawing.syntax,
+                kit: k,
+            },
+            window,
+        );
         body = body.child(
-            Markdown::new(content)
-                .style(drawing.reasoning_markdown.clone())
-                .selectable(true)
-                .streaming(*status == ActivityStatus::Active)
-                .on_link_tx(|window: &mut Window, url: &str, tx: &mut Tx| {
-                    window.services.links.open(tx, url);
-                })
-                .on_link_secondary(|window: &mut Window, url: &str, press, tx: &mut Tx| {
-                    window.offer_copy(press, Some(url.to_owned()), tx);
-                })
-                .build(k)
+            md.build(k)
                 .selection_group(false)
                 .key(text_key(key))
                 .w_full()

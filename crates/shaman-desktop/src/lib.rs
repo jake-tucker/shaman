@@ -46,6 +46,7 @@ mod lasting;
 mod launch;
 mod layout;
 mod menu_bar;
+mod mermaid;
 mod metrics;
 mod model;
 mod notice_strip;

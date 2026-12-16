@@ -15,6 +15,7 @@ use std::rc::Rc;
 
 use pulldown_cmark::{Event, Parser, Tag};
 use rune::{El, IntersectionSpec, Tx, col, memo};
+use rune_kit::syntax::SyntaxTheme;
 use rune_kit::{Kit, Markdown, MarkdownStyle};
 use shaman_client_model::forge_media::ForgeMedia;
 use shaman_client_model::issues::{IssueAt, plain};
@@ -332,6 +333,7 @@ fn escaped(words: &str) -> String {
 pub(crate) struct Drawing {
     pub(crate) kit: Kit,
     pub(crate) markdown: MarkdownStyle,
+    pub(crate) syntax: SyntaxTheme,
     /// Names the styles above, so a body kept drawn is drawn again in others.
     pub(crate) version: u64,
     /// The widest an image in one is drawn.
@@ -377,6 +379,8 @@ pub(crate) fn view(
             media_of(at, &readable, place).map(|media| forge_media::standing(window, &media))
         })
         .collect::<Vec<_>>();
+    let mermaid_scope = crate::mermaid::issue_scope(at, key);
+    let mermaid_digest = window.mermaid.scope_digest(&mermaid_scope);
     memo(
         key,
         (
@@ -386,8 +390,9 @@ pub(crate) fn view(
             drawing.version,
             drawing.width.to_bits(),
             images,
+            mermaid_digest,
         ),
-        || built(window, at, said, &readable, key, drawing),
+        || built(window, at, said, &readable, key, &mermaid_scope, drawing),
     )
 }
 
@@ -397,6 +402,7 @@ fn built(
     said: &Said,
     readable: &Readable,
     key: &str,
+    mermaid_scope: &str,
     drawing: &Drawing,
 ) -> El {
     let kit = &drawing.kit;
@@ -413,6 +419,20 @@ fn built(
             let link = plain::web_url(url).map(str::to_owned);
             window.offer_copy(press, link, tx);
         });
+    markdown = crate::mermaid::apply(
+        markdown,
+        readable.markdown.as_str(),
+        crate::mermaid::MermaidContext {
+            scope: mermaid_scope.to_owned(),
+            key_prefix: key,
+            streaming: false,
+            transcript_focus: None,
+            markdown_style: &drawing.markdown,
+            syntax: &drawing.syntax,
+            kit,
+        },
+        window,
+    );
     if !readable.images.is_empty() {
         let drawn = readable
             .images

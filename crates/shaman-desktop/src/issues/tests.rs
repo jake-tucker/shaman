@@ -1688,3 +1688,99 @@ fn what_happened_keeps_its_row_as_older_comments_come_in_above_it() {
     assert!(desk.shows(&reader::comment_key("c0")));
     assert_eq!(desk.said(&mentioned), said);
 }
+
+#[test]
+fn issue_description_and_comments_render_mermaid_with_independent_keyboard_source_toggles() {
+    let mut desk = Desk::over(|world| {
+        let issue = world.issue(&Outlook::Local, "128").unwrap();
+        issue.body = "Architecture:\n\n```mermaid\nstateDiagram-v2\n  title Issue lifecycle\n  [*] --> Open\n  Open --> Closed\n```\n\n```mermaid\nkanban\n  Backlog\n```\n"
+            .to_owned();
+        if let Some(comment) = issue.comments.first_mut() {
+            comment.body =
+                "```mermaid\nflowchart LR\n  title Follow-up\n  A --> B\n```\n".to_owned();
+        }
+    });
+
+    // Issue description renders its valid diagram with accessible name and falls back on unsupported diagram.
+    let desc_d0 = crate::mermaid::diagram_key(reader::BODY_KEY, 0);
+    let desc_t0 = crate::mermaid::toggle_key(reader::BODY_KEY, 0);
+    let desc_s0 = crate::mermaid::source_key(reader::BODY_KEY, 0);
+    let desc_d1 = crate::mermaid::diagram_key(reader::BODY_KEY, 1);
+    let desc_r1 = crate::mermaid::reason_key(reader::BODY_KEY, 1);
+    assert!(
+        within(&desk.rt, &desc_d0)
+            .iter()
+            .any(|e| e.key.as_deref() == Some("card")),
+        "issue description renders Mermaid diagram"
+    );
+    let desc_fig = within(&desk.rt, &desc_d0)
+        .into_iter()
+        .find(|e| e.role == "figure")
+        .expect("description diagram figure");
+    assert_eq!(
+        desc_fig.label.as_deref(),
+        Some("State diagram: Issue lifecycle")
+    );
+    assert!(
+        !within(&desk.rt, &desc_d1)
+            .iter()
+            .any(|e| e.key.as_deref() == Some("card")),
+        "unsupported diagram in issue description falls back"
+    );
+    assert_eq!(
+        text_of(&desk.rt, &desc_r1),
+        "Unsupported diagram type: kanban"
+    );
+
+    // Comment renders its own Mermaid diagram independently.
+    let comment_id = desk.world.issue(&Outlook::Local, "128").unwrap().comments[0]
+        .id
+        .clone();
+    let comment_body_key = reader::comment_body_key(&comment_id);
+    let comment_d0 = crate::mermaid::diagram_key(&comment_body_key, 0);
+    assert!(
+        within(&desk.rt, &comment_d0)
+            .iter()
+            .any(|e| e.key.as_deref() == Some("card")),
+        "issue comment renders Mermaid diagram"
+    );
+
+    // Keyboard toggle on the issue description's diagram leaves the comment's diagram rendered.
+    desk.rt.set_full_keyboard_access(true);
+    desk.rt.update({
+        let key = desc_t0.clone();
+        move |_, tx| tx.focus(key, true)
+    });
+    desk.settle();
+    desk.rt.key(KeyEvent {
+        key: Key::Text(" ".into()),
+        mods: Mods::default(),
+    });
+    desk.settle();
+    assert!(
+        find(&desk.rt, &desc_s0).is_some(),
+        "Space toggles issue description diagram to source"
+    );
+    assert!(
+        text_of(&desk.rt, &desc_s0).contains("Open --> Closed"),
+        "source text shown"
+    );
+    assert!(
+        within(&desk.rt, &comment_d0)
+            .iter()
+            .any(|e| e.key.as_deref() == Some("card")),
+        "comment diagram remains rendered"
+    );
+
+    desk.rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    desk.settle();
+    assert!(
+        within(&desk.rt, &desc_d0)
+            .iter()
+            .any(|e| e.key.as_deref() == Some("card")),
+        "Return toggles issue description diagram back to rendered view"
+    );
+}

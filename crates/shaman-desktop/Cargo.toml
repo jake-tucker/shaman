@@ -15,8 +15,8 @@ publish = false
 # flags; a debug build always has it.
 rune = { git = "https://github.com/anomalyco/rune", rev = "5df8fadfa61b48218d421d16b22280263beccd96" }
 # Rune's components and the neutral kit the theme is drawn from, with the Markdown style the theme holds for the
-# Transcript (`markdown`), and Rune's syntax highlighting (`syntax`), which `markdown` no longer brings with it.
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "5df8fadfa61b48218d421d16b22280263beccd96", default-features = false, features = ["markdown", "syntax"] }
+# Transcript (`markdown`), Rune's syntax highlighting (`syntax`), and native Mermaid diagram rendering (`mermaid`).
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "5df8fadfa61b48218d421d16b22280263beccd96", default-features = false, features = ["markdown", "syntax", "mermaid"] }
 # OS notifications: UNUserNotificationCenter on macOS, toast notifications on Windows, D-Bus / portal on Linux.
 rune-notify = { git = "https://github.com/anomalyco/rune", rev = "5df8fadfa61b48218d421d16b22280263beccd96" }
 # The Channel, chosen as `shaman` chooses it, and the connect that finds, starts and attaches to its Server.
