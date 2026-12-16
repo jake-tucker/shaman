@@ -104,6 +104,7 @@ pub(crate) use scheduled_compaction::ScheduledCompactionSkip;
 pub(crate) use scheduled_compaction::{
     IdleStretch, ScheduledCompactionRule, ScheduledCompactionRuleSource,
 };
+mod preview_progress;
 mod selection;
 mod session_moves;
 pub(crate) use session_moves::{
@@ -480,6 +481,7 @@ struct SessionRecord {
     /// [`SessionSnapshot::waiting_on_subagents`] is read. Never stored: no
     /// call outlives the process answering it.
     subagent_waits: Vec<subagent_waits::OpenWait>,
+    visual_preview_progress: Vec<preview_progress::OpenPreviewProgress>,
     /// When an interrupt last reached the work this Session's own Provider
     /// actor runs — its Turn, or the Subagents outliving one, whether the
     /// interrupt was this Session's or carried down from one above — which

@@ -449,14 +449,15 @@ fn real_schema_lists_all_eight_groups_and_all_desktop_fixed_client_and_server_se
         }
     }
 
-    // Total non-Providers listed Settings offered to Desktop: 35 (23 Fixed + 4 pure Numeric + 3 hybrid Numeric +
+    // Total non-Providers listed Settings offered to Desktop: 36 (24 Fixed + 4 pure Numeric + 3 hybrid Numeric +
     // serving.bindAddress + 2 TextList + 1 Text + 1 AgentSelection).
-    assert_eq!(all_seen.len(), 35);
+    assert_eq!(all_seen.len(), 36);
 
-    // All 8 Fixed Server Settings plus the 4 pure Numeric, 3 hybrid Numeric, serving.bindAddress, 2 TextList, and
+    // All 9 Fixed Server Settings plus the 4 pure Numeric, 3 hybrid Numeric, serving.bindAddress, 2 TextList, and
     // AgentSelection Open Settings are present.
     for expected_key in [
         "derivation.errand",
+        "visuals.previewBrowser",
         "broker.enabled",
         "broker.crossWorkspaceSubagents",
         "broker.forgeWrites",
@@ -5000,7 +5001,7 @@ fn debug_scene_settings_orchestration_renders_numeric_bind_address_and_relays() 
 }
 
 #[test]
-fn all_forty_three_in_scope_schema_settings_render_across_all_eight_groups_with_no_duplicates_or_tui_only()
+fn all_forty_four_in_scope_schema_settings_render_across_all_eight_groups_with_no_duplicates_or_tui_only()
  {
     use shaman_protocol::{ClientKind, ProviderId, settings::keys};
 
@@ -5019,7 +5020,7 @@ fn all_forty_three_in_scope_schema_settings_render_across_all_eight_groups_with_
         .filter(|d| !d.scope.offered_to(ClientKind::Desktop))
         .map(|d| d.key)
         .collect();
-    assert_eq!(expected_in_scope.len(), 43);
+    assert_eq!(expected_in_scope.len(), 44);
     assert_eq!(
         expected_unlisted,
         std::collections::BTreeSet::from([keys::FORGE_HOSTS, keys::SERVER_DESCRIPTION])
@@ -5575,4 +5576,52 @@ fn writing_instructions_are_saved_from_the_field() {
             }
         );
     }
+}
+
+#[test]
+fn preview_browser_policy_setting_edits_and_resets_from_general_tab() {
+    let key = shaman_protocol::settings::keys::VISUALS_PREVIEW_BROWSER;
+    let (mut rt, mut replies) = attached_window(Platform::Mac);
+    rt.update(|window, tx| window.open_settings(tx));
+    rt.frame(0.0);
+
+    let index = group_rows(SCHEMA, SettingGroup::General)
+        .iter()
+        .position(|d| d.key == key)
+        .expect("visuals.previewBrowser stands in General");
+    rt.update(move |w, tx| w.focus_setting_row(index, true, tx));
+    rt.frame(0.0);
+    assert_eq!(focused(&rt).as_deref(), Some(row_key(key).as_str()));
+
+    // Automatic (default) -> Manual -> Disabled via →, then ⌘D resets to default.
+    send_key(&mut rt, Key::Right, BARE);
+    assert_eq!(
+        setting_mutations(&mut replies)
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect::<Vec<_>>(),
+        vec![SettingMutation::VisualsPreviewBrowser {
+            value: Some(shaman_protocol::PreviewBrowserMode::Manual),
+        }]
+    );
+
+    send_key(&mut rt, Key::Right, BARE);
+    assert_eq!(
+        setting_mutations(&mut replies)
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect::<Vec<_>>(),
+        vec![SettingMutation::VisualsPreviewBrowser {
+            value: Some(shaman_protocol::PreviewBrowserMode::Disabled),
+        }]
+    );
+
+    send_char(&mut rt, 'd', primary_mods(Platform::Mac));
+    assert_eq!(
+        setting_mutations(&mut replies)
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect::<Vec<_>>(),
+        vec![SettingMutation::VisualsPreviewBrowser { value: None }]
+    );
 }

@@ -3,11 +3,19 @@
 //! and return a session-scoped preview ID, an actual PNG content block, and
 //! compact bounded diagnostics.
 
+use std::time::{Duration, Instant};
+
 use base64::Engine as _;
 use serde_json::{Map, Value, json};
+use tokio::sync::mpsc;
+use tokio::time::MissedTickBehavior;
 
-use super::{BrokerTool, BrokerTools, ToolAnswer, ToolCall, ToolImage, ToolRefusal, takes_only};
+use super::{
+    BrokerTool, BrokerTools, ProgressReporter, ToolAnswer, ToolCall, ToolImage, ToolProgress,
+    ToolRefusal, takes_only,
+};
 use crate::{
+    preview_browser::InstallProgress,
     protocol::{
         MAX_VISUAL_DESCRIPTION_CHARS, MAX_VISUAL_TITLE_CHARS, MIN_VISUAL_DESCRIPTION_CHARS,
         PreviewId,
@@ -213,12 +221,51 @@ impl BrokerTools {
         let session_id = call.caller.session_id();
         let turn_id = self.sessions.active_turn_id(session_id);
         let sessions = self.sessions.clone();
+        let progress_guard = self.sessions.begin_visual_preview_progress(session_id);
+        let progress_interval = self.visual_preview_progress_interval;
+
+        let (progress_tx, forwarder) = match call.progress {
+            Some(reporter) => {
+                let (tx, rx) = mpsc::unbounded_channel::<InstallProgress>();
+                let handle = tokio::spawn(forward_mcp_install_progress(
+                    rx,
+                    reporter,
+                    progress_interval,
+                ));
+                (Some(tx), Some(handle))
+            }
+            None => (None, None),
+        };
+
+        let mut throttle = ProgressThrottle::new();
         let outcome = service
-            .preview_inline_checked(session_id, turn_id, html, viewport_width, move || {
-                sessions.preview_still_live(session_id, turn_id)
-            })
-            .await
-            .map_err(|error| ToolRefusal::new(error.to_string()))?;
+            .preview_inline_with_progress(
+                session_id,
+                turn_id,
+                html,
+                viewport_width,
+                move || sessions.preview_still_live(session_id, turn_id),
+                |progress| {
+                    if !throttle.should_emit(&progress) {
+                        return;
+                    }
+                    if let Some(guard) = &progress_guard {
+                        guard.set_progress(Some(progress.display_label()));
+                    }
+                    if let Some(tx) = &progress_tx {
+                        let _ = tx.send(progress);
+                    }
+                },
+            )
+            .await;
+
+        drop(progress_tx);
+        if let Some(handle) = forwarder {
+            let _ = handle.await;
+        }
+        drop(progress_guard);
+
+        let outcome = outcome.map_err(|error| ToolRefusal::new(error.to_string()))?;
 
         let structured = serde_json::to_value(&outcome.diagnostics)
             .expect("preview visual diagnostics always serialize");
@@ -306,6 +353,163 @@ impl BrokerTools {
             .map_err(|error| ToolRefusal::new(error.to_string()))?;
 
         Ok(serde_json::to_value(&published).expect("publish visual result always serializes"))
+    }
+}
+
+/// Coalesces high-frequency download chunk callbacks while guaranteeing that
+/// every phase transition and terminal milestone (`Downloading` 0%/100%,
+/// `Verifying`, `Extracting`, `Complete`) is emitted immediately.
+struct ProgressThrottle {
+    last_percent: Option<u64>,
+    last_emitted_at: Option<Instant>,
+}
+
+impl ProgressThrottle {
+    const MIN_BYTE_UPDATE_INTERVAL: Duration = Duration::from_millis(250);
+
+    fn new() -> Self {
+        Self {
+            last_percent: None,
+            last_emitted_at: None,
+        }
+    }
+
+    fn should_emit(&mut self, progress: &InstallProgress) -> bool {
+        let now = Instant::now();
+        if progress.is_phase_milestone() {
+            if let InstallProgress::Downloading {
+                received_bytes,
+                total_bytes,
+            } = *progress
+                && let Some(pct) = received_bytes
+                    .min(total_bytes)
+                    .saturating_mul(100)
+                    .checked_div(total_bytes)
+            {
+                self.last_percent = Some(pct.min(100));
+            }
+            self.last_emitted_at = Some(now);
+            return true;
+        }
+        let InstallProgress::Downloading {
+            received_bytes,
+            total_bytes,
+        } = *progress
+        else {
+            self.last_emitted_at = Some(now);
+            return true;
+        };
+        let pct = received_bytes
+            .min(total_bytes)
+            .saturating_mul(100)
+            .checked_div(total_bytes)
+            .unwrap_or(0)
+            .min(100);
+        let percent_advanced = self.last_percent != Some(pct);
+        let interval_elapsed = self
+            .last_emitted_at
+            .is_none_or(|prev| now.duration_since(prev) >= Self::MIN_BYTE_UPDATE_INTERVAL);
+        if percent_advanced || interval_elapsed {
+            self.last_percent = Some(pct);
+            self.last_emitted_at = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Streams actual preview browser installation progress over MCP
+/// `notifications/progress` and emits periodic keepalive progress updates at
+/// `heartbeat_every` so provider harnesses keep the call pending without
+/// polling loops. Emits nothing if `rx` closes without any install progress
+/// (the already-installed fast path).
+async fn forward_mcp_install_progress(
+    mut rx: mpsc::UnboundedReceiver<InstallProgress>,
+    reporter: ProgressReporter,
+    heartbeat_every: Duration,
+) {
+    let Some(first) = rx.recv().await else {
+        return;
+    };
+
+    let every = heartbeat_every.max(Duration::from_millis(1));
+    let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+    heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+    let mut sent_progress = 0.0_f64;
+    let mut last_message = String::new();
+
+    let emit = |target: f64, message: String, sent: &mut f64, last: &mut String| {
+        let value = if *sent == 0.0 {
+            target
+        } else {
+            target.max(*sent + 0.01)
+        };
+        *sent = value;
+        *last = message.clone();
+        reporter(ToolProgress {
+            progress: value,
+            total: value.max(100.0),
+            message,
+        })
+    };
+
+    emit(
+        progress_fraction(&first),
+        first.display_label(),
+        &mut sent_progress,
+        &mut last_message,
+    )
+    .await;
+
+    loop {
+        tokio::select! {
+            biased;
+            next = rx.recv() => {
+                match next {
+                    Some(progress) => {
+                        emit(
+                            progress_fraction(&progress),
+                            progress.display_label(),
+                            &mut sent_progress,
+                            &mut last_message,
+                        )
+                        .await;
+                        heartbeat.reset();
+                    }
+                    None => break,
+                }
+            }
+            _ = heartbeat.tick() => {
+                emit(
+                    sent_progress + 0.01,
+                    last_message.clone(),
+                    &mut sent_progress,
+                    &mut last_message,
+                )
+                .await;
+            }
+        }
+    }
+}
+
+fn progress_fraction(progress: &InstallProgress) -> f64 {
+    match *progress {
+        InstallProgress::Downloading {
+            received_bytes,
+            total_bytes,
+        } => {
+            if total_bytes > 0 {
+                let ratio = (received_bytes.min(total_bytes) as f64) / (total_bytes as f64);
+                (ratio * 85.0).clamp(0.0, 85.0)
+            } else {
+                1.0
+            }
+        }
+        InstallProgress::Verifying => 90.0,
+        InstallProgress::Extracting => 95.0,
+        InstallProgress::Complete => 100.0,
     }
 }
 

@@ -135,6 +135,7 @@ fn tool(turn: TurnId, name: &str, input: &str) -> Activity {
         output_truncated: false,
         omitted_parts: 0,
         pictures: Vec::new(),
+        progress: None,
     }
 }
 
@@ -472,6 +473,7 @@ fn a_tool_call_is_listed_by_its_tool_and_input_and_its_detail_says_what_its_resu
         output_truncated: false,
         omitted_parts: 2,
         pictures: Vec::new(),
+        progress: None,
     });
     let work = built.work(turn);
     let row = row_of(&work, 0);
@@ -1637,6 +1639,7 @@ fn a_preview_visual_tool_call_uses_the_compact_label_and_formatted_diagnostics()
         output_truncated: false,
         omitted_parts: 0,
         pictures: Vec::new(),
+        progress: None,
     });
 
     let work = built.work(turn);

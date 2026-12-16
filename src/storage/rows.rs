@@ -1964,6 +1964,7 @@ impl StoredActivityPayload<'_> {
                 output_truncated,
                 omitted_parts,
                 pictures: pictures.into_owned(),
+                progress: None,
             },
             Self::Reasoning {
                 status,

@@ -1106,6 +1106,15 @@ impl SessionRecord {
                 },
             );
         }
+        for (activity_id, progress) in self.attach_visual_preview_progress() {
+            self.derive(
+                &mut revision,
+                SessionChange::ToolCallProgressChanged {
+                    activity_id,
+                    progress: Some(progress),
+                },
+            );
+        }
         // The Prompt Cache a Turn wrote lands in the revision that settles it,
         // and the Lapse Penalty in whichever moves what it is figured from.
         if let Some(prompt_cache) = self.derived_prompt_cache(&revision.changes) {

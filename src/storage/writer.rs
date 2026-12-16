@@ -1876,6 +1876,7 @@ mod tests {
                 output_truncated: false,
                 omitted_parts: 0,
                 pictures: Vec::new(),
+                progress: None,
             };
             persisted
                 .snapshot
@@ -2090,6 +2091,7 @@ mod tests {
                 output_truncated: false,
                 omitted_parts: 0,
                 pictures: Vec::new(),
+                progress: None,
             },
             Activity::Reasoning {
                 id: ActivityId::new(),

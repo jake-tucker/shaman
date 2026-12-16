@@ -342,6 +342,7 @@ pub(crate) fn tool_call(turn_id: TurnId, name: &str, input: &str) -> Activity {
         output_truncated: false,
         omitted_parts: 0,
         pictures: Vec::new(),
+        progress: None,
     }
 }
 

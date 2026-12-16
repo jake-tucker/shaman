@@ -496,6 +496,7 @@ mod tests {
                 path: PathBuf::from("src/lib.rs"),
                 layout,
             }),
+            progress: None,
         }
     }
 
@@ -758,6 +759,7 @@ mod tests {
             omitted_parts,
             pictures,
             read: None,
+            progress: None,
         };
 
         let plain = empty_tool(0, Vec::new());
@@ -818,6 +820,7 @@ mod tests {
             omitted_parts: 0,
             pictures: Vec::new(),
             read: None,
+            progress: None,
         };
         let Opening::Output(output) = Opening::of(&preview, FoldStep::Expanded) else {
             panic!("expected Opening::Output");

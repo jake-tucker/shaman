@@ -110,6 +110,7 @@ impl Built {
             output_truncated: false,
             omitted_parts: 0,
             pictures: Vec::new(),
+            progress: None,
         });
     }
 

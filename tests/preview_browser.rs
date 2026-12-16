@@ -1215,3 +1215,111 @@ async fn cli_binary_diagnose_reports_not_installed_without_starting_a_server() {
         "diagnose must not start a Shaman server"
     );
 }
+
+#[tokio::test]
+async fn coalesced_install_delivers_all_phase_and_terminal_progress_milestones() {
+    let (platform, exe_rel, archive_bytes) = controlled_archive_for_current_host();
+    let sha = sha256_bytes(&archive_bytes);
+    let len = archive_bytes.len() as u64;
+
+    let half = archive_bytes.len() / 2;
+    let first_chunk = archive_bytes[..half].to_vec();
+    let second_chunk = archive_bytes[half..].to_vec();
+    let release = Arc::new(Notify::new());
+    let first_sent = Arc::new(Notify::new());
+    let requests = Arc::new(AtomicUsize::new(0));
+
+    let app = Router::new().route(
+        "/browser.zip",
+        get({
+            let first_chunk = first_chunk.clone();
+            let second_chunk = second_chunk.clone();
+            let release = Arc::clone(&release);
+            let first_sent = Arc::clone(&first_sent);
+            let requests = Arc::clone(&requests);
+            move || {
+                let first_chunk = first_chunk.clone();
+                let second_chunk = second_chunk.clone();
+                let release = Arc::clone(&release);
+                let first_sent = Arc::clone(&first_sent);
+                let requests = Arc::clone(&requests);
+                async move {
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    let stream =
+                        async_stream_two_chunks(first_chunk, second_chunk, first_sent, release);
+                    (
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_LENGTH, len.to_string())],
+                        Body::from_stream(stream),
+                    )
+                }
+            }
+        }),
+    );
+
+    let (addr, server_task) = serve_router(app).await;
+    let data_dir = tempfile::tempdir().unwrap();
+    let manager = PreviewBrowserManager::new(data_dir.path())
+        .with_manifest(manifest_for_archive(
+            platform,
+            format!("http://{addr}/browser.zip"),
+            exe_rel,
+            len,
+            sha,
+        ))
+        .with_http(PreviewBrowserHttp::for_loopback_fixtures());
+
+    let m1 = manager.clone();
+    let t1 = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        let outcome = m1
+            .install(InstallOptions { force: false }, |p| seen.push(p))
+            .await
+            .expect("first caller succeeds");
+        (outcome, seen)
+    });
+
+    first_sent.notified().await;
+
+    let m2 = manager.clone();
+    let t2 = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        let outcome = m2
+            .install(InstallOptions { force: false }, |p| seen.push(p))
+            .await
+            .expect("second caller succeeds");
+        (outcome, seen)
+    });
+
+    // Give second caller a moment to subscribe to the in-flight slot before releasing.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    release.notify_waiters();
+
+    let (r1, r2) = tokio::join!(t1, t2);
+    let (_, seen1) = r1.expect("first caller task joins");
+    let (_, seen2) = r2.expect("second caller task joins");
+    assert_eq!(requests.load(Ordering::SeqCst), 1, "one shared download");
+
+    for (label, seen) in [("first", &seen1), ("second", &seen2)] {
+        assert!(
+            seen.iter()
+                .any(|p| matches!(p, InstallProgress::Downloading { .. })),
+            "{label} caller must observe Downloading: {seen:?}"
+        );
+        assert!(
+            seen.contains(&InstallProgress::Verifying),
+            "{label} caller must observe Verifying without dropping: {seen:?}"
+        );
+        assert!(
+            seen.contains(&InstallProgress::Extracting),
+            "{label} caller must observe Extracting without dropping: {seen:?}"
+        );
+        assert_eq!(
+            seen.last(),
+            Some(&InstallProgress::Complete),
+            "{label} caller must observe terminal Complete milestone: {seen:?}"
+        );
+    }
+
+    server_task.abort();
+}

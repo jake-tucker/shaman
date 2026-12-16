@@ -883,6 +883,7 @@ mod tests {
             output_truncated: false,
             omitted_parts: 1,
             pictures: vec![PictureOutcome::kept(tool_pic.clone())],
+            progress: None,
         };
         let agent_msg = Message {
             id: agent_msg_id,

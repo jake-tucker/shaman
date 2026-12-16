@@ -11,6 +11,7 @@
 pub mod diagnostics;
 pub mod fetch;
 pub mod manifest;
+pub mod network;
 pub mod store;
 pub mod unpack;
 
@@ -23,7 +24,10 @@ use std::{
     time::Duration,
 };
 
-use tokio::{sync::watch, task::AbortHandle};
+use tokio::{
+    sync::{broadcast, watch},
+    task::AbortHandle,
+};
 
 pub use diagnostics::{
     BrowserProbe, CheckStatus, DEFAULT_LAUNCH_TIMEOUT, DEFAULT_LDD_TIMEOUT, DependencyCheck,
@@ -39,6 +43,10 @@ pub use fetch::{
 pub use manifest::{
     BrowserManifest, BrowserPlatform, HostOs, HostSpec, PINNED_VERSION, PinnedArchive,
     UnsupportedHost,
+};
+pub use network::{
+    FixedNetworkPolicyProbe, NetworkConstraintKind, NetworkPolicy, NetworkPolicyProbe,
+    SystemNetworkPolicyProbe,
 };
 pub use store::{
     InstallError, InstallOptions, InstallOutcome, InstallReceipt, InstalledBrowser, InstalledState,
@@ -61,14 +69,17 @@ type InstallResult = Result<InstallOutcome, InstallError>;
 struct InFlightSlot {
     id: u64,
     waiters: usize,
-    progress_rx: watch::Receiver<Option<InstallProgress>>,
+    latest_progress: Arc<Mutex<Option<InstallProgress>>>,
+    progress_tx: broadcast::Sender<InstallProgress>,
     result_rx: watch::Receiver<Option<InstallResult>>,
     task: AbortHandle,
 }
 
 struct JoinedInstall {
     _guard: WaiterGuard,
-    progress_rx: watch::Receiver<Option<InstallProgress>>,
+    initial_progress: Option<InstallProgress>,
+    latest_progress: Arc<Mutex<Option<InstallProgress>>>,
+    progress_rx: broadcast::Receiver<InstallProgress>,
     result_rx: watch::Receiver<Option<InstallResult>>,
 }
 
@@ -225,25 +236,56 @@ impl PreviewBrowserManager {
             .map_err(|(path, reason)| InstallError::Permissions { path, reason })?;
 
         let mut joined = self.join_or_start(pinned, options);
+        let mut last_delivered: Option<InstallProgress> = None;
 
-        if let Some(progress) = joined.progress_rx.borrow().clone() {
-            on_progress(progress);
+        let mut deliver = |progress: InstallProgress| {
+            if last_delivered.as_ref() != Some(&progress) {
+                last_delivered = Some(progress.clone());
+                on_progress(progress);
+            }
+        };
+
+        if let Some(progress) = joined.initial_progress.take() {
+            deliver(progress);
         }
 
+        let mut progress_open = true;
         loop {
             if let Some(result) = joined.result_rx.borrow().clone() {
+                drain_remaining_progress(
+                    &mut joined.progress_rx,
+                    &joined.latest_progress,
+                    &mut deliver,
+                );
                 return result;
             }
             tokio::select! {
-                changed = joined.progress_rx.changed() => {
-                    if changed.is_ok()
-                        && let Some(progress) = joined.progress_rx.borrow().clone()
-                    {
-                        on_progress(progress);
+                biased;
+                received = joined.progress_rx.recv(), if progress_open => {
+                    match received {
+                        Ok(progress) => deliver(progress),
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            if let Some(latest) = joined
+                                .latest_progress
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone()
+                            {
+                                deliver(latest);
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Closed) => {
+                            progress_open = false;
+                        }
                     }
                 }
                 changed = joined.result_rx.changed() => {
                     if changed.is_err() {
+                        drain_remaining_progress(
+                            &mut joined.progress_rx,
+                            &joined.latest_progress,
+                            &mut deliver,
+                        );
                         return Err(InstallError::Io(
                             "in-flight preview browser installation exited unexpectedly"
                                 .to_owned(),
@@ -259,26 +301,37 @@ impl PreviewBrowserManager {
         if let Some(slot) = guard.as_mut() {
             slot.waiters += 1;
             let id = slot.id;
-            let progress_rx = slot.progress_rx.clone();
+            let progress_rx = slot.progress_tx.subscribe();
+            let initial_progress = slot
+                .latest_progress
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let latest_progress = Arc::clone(&slot.latest_progress);
             let result_rx = slot.result_rx.clone();
             return JoinedInstall {
                 _guard: WaiterGuard {
                     state: Arc::clone(&self.in_flight),
                     id,
                 },
+                initial_progress,
+                latest_progress,
                 progress_rx,
                 result_rx,
             };
         }
 
         let id = self.next_install_id.fetch_add(1, Ordering::Relaxed);
-        let (progress_tx, progress_rx) = watch::channel(None);
+        let (progress_tx, progress_rx) = broadcast::channel(256);
+        let latest_progress = Arc::new(Mutex::new(None));
         let (result_tx, result_rx) = watch::channel(None);
 
         let store = self.store.clone();
         let http = self.http.clone();
         let idle_timeout = self.download_idle_timeout;
         let state_for_task = Arc::clone(&self.in_flight);
+        let latest_for_task = Arc::clone(&latest_progress);
+        let tx_for_task = progress_tx.clone();
 
         let handle = tokio::spawn(async move {
             let _cleanup = TaskCleanupGuard {
@@ -287,9 +340,12 @@ impl PreviewBrowserManager {
             };
             let outcome = store
                 .install_locked(&http, &pinned, options, idle_timeout, |progress| {
-                    let _ = progress_tx.send(Some(progress));
+                    *latest_for_task.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(progress.clone());
+                    let _ = tx_for_task.send(progress);
                 })
                 .await;
+            drop(tx_for_task);
             drop(_cleanup);
             let _ = result_tx.send(Some(outcome));
         });
@@ -297,7 +353,8 @@ impl PreviewBrowserManager {
         *guard = Some(InFlightSlot {
             id,
             waiters: 1,
-            progress_rx: progress_rx.clone(),
+            latest_progress: Arc::clone(&latest_progress),
+            progress_tx,
             result_rx: result_rx.clone(),
             task: handle.abort_handle(),
         });
@@ -307,6 +364,8 @@ impl PreviewBrowserManager {
                 state: Arc::clone(&self.in_flight),
                 id,
             },
+            initial_progress: None,
+            latest_progress,
             progress_rx,
             result_rx,
         }
@@ -341,5 +400,32 @@ impl PreviewBrowserManager {
             self.launch_timeout,
         )
         .await
+    }
+}
+
+fn drain_remaining_progress(
+    progress_rx: &mut broadcast::Receiver<InstallProgress>,
+    latest_progress: &Mutex<Option<InstallProgress>>,
+    deliver: &mut impl FnMut(InstallProgress),
+) {
+    let mut lagged = false;
+    loop {
+        match progress_rx.try_recv() {
+            Ok(progress) => deliver(progress),
+            Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                lagged = true;
+            }
+            Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed) => {
+                break;
+            }
+        }
+    }
+    if lagged
+        && let Some(latest) = latest_progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    {
+        deliver(latest);
     }
 }

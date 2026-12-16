@@ -770,7 +770,15 @@ async fn limits_viewport_height_loops_concurrency_timeout_and_unavailable_browse
         );
     }
 
-    // Real runner with no installed browser explains failure, remedy, and suggests Mermaid/Markdown.
+    // Real runner with no installed browser in Manual mode explains failure,
+    // points to explicit setup without downloading, and suggests Mermaid/Markdown.
+    mutate_setting(
+        &descriptor,
+        SettingMutation::VisualsPreviewBrowser {
+            value: Some(shaman::protocol::PreviewBrowserMode::Manual),
+        },
+    )
+    .await;
     let unavailable = client
         .refusal(PREVIEW_VISUAL_TOOL, json!({ "html": "<p>Hello</p>" }))
         .await;
@@ -851,6 +859,7 @@ async fn limits_viewport_height_loops_concurrency_timeout_and_unavailable_browse
                 max_concurrent: 2,
                 ttl: Duration::from_secs(60),
                 sweep_interval: Duration::from_secs(60),
+                ..VisualPreviewConfig::default()
             },
         ),
     )
@@ -936,6 +945,7 @@ async fn limits_viewport_height_loops_concurrency_timeout_and_unavailable_browse
                 max_concurrent: 2,
                 ttl: Duration::from_secs(60),
                 sweep_interval: Duration::from_secs(60),
+                ..VisualPreviewConfig::default()
             },
         ),
     )
@@ -980,6 +990,7 @@ async fn unpublished_previews_discard_on_turn_settlement_session_deletion_and_cl
                 max_concurrent: 2,
                 ttl: Duration::from_secs(120),
                 sweep_interval: Duration::from_secs(30),
+                ..VisualPreviewConfig::default()
             },
         ),
     )
@@ -1423,4 +1434,1024 @@ async fn late_preview_completing_after_turn_settlement_is_discarded_not_stored()
     );
 
     hosted.server.shutdown().await.expect("shut down server");
+}
+
+// ============================================================================
+// #1220: Preview browser installation policy, low-data/metered network policy,
+// shared concurrent downloads, live progress on preview rows, MCP keepalives,
+// and failure recovery.
+// ============================================================================
+
+/// Switchable [`NetworkPolicyProbe`] for reproducing live low-data, metered,
+/// and unrestricted network transitions without touching host networking.
+#[derive(Clone)]
+struct ControlledNetworkPolicyProbe {
+    policy: Arc<std::sync::Mutex<shaman::preview_browser::NetworkPolicy>>,
+}
+
+impl ControlledNetworkPolicyProbe {
+    fn new(initial: shaman::preview_browser::NetworkPolicy) -> Self {
+        Self {
+            policy: Arc::new(std::sync::Mutex::new(initial)),
+        }
+    }
+
+    fn set(&self, next: shaman::preview_browser::NetworkPolicy) {
+        *self.policy.lock().expect("policy lock") = next;
+    }
+}
+
+#[async_trait]
+impl shaman::preview_browser::NetworkPolicyProbe for ControlledNetworkPolicyProbe {
+    async fn check(&self) -> shaman::preview_browser::NetworkPolicy {
+        self.policy.lock().expect("policy lock").clone()
+    }
+}
+
+fn build_controlled_browser_zip() -> (shaman::preview_browser::BrowserPlatform, String, Vec<u8>) {
+    use std::io::Write as _;
+    let host = shaman::preview_browser::HostSpec::current();
+    let platform = host
+        .resolve_platform()
+        .expect("tests run on a supported platform");
+    let exe_rel = platform.default_executable_relative_path().to_owned();
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut cursor);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored)
+            .unix_permissions(0o755);
+        writer.start_file(&exe_rel, options).unwrap();
+        writer
+            .write_all(b"controlled-chrome-headless-shell-binary-for-1220")
+            .unwrap();
+        writer
+            .start_file("chrome-headless-shell/icudtl.dat", options)
+            .unwrap();
+        writer.write_all(&vec![b'A'; 4096]).unwrap();
+        writer.finish().unwrap();
+    }
+    (platform, exe_rel, cursor.into_inner())
+}
+
+fn controlled_browser_manager(
+    data_dir: &std::path::Path,
+    platform: shaman::preview_browser::BrowserPlatform,
+    exe_rel: String,
+    url: String,
+    archive_bytes: &[u8],
+) -> shaman::preview_browser::PreviewBrowserManager {
+    let manifest =
+        shaman::preview_browser::BrowserManifest::single(shaman::preview_browser::PinnedArchive {
+            version: "999.0.0.1220".to_owned(),
+            platform,
+            url,
+            length: archive_bytes.len() as u64,
+            sha256: shaman::preview_browser::sha256_bytes(archive_bytes),
+            executable_relative_path: exe_rel,
+        });
+    shaman::preview_browser::PreviewBrowserManager::new(data_dir)
+        .with_manifest(manifest)
+        .with_http(shaman::preview_browser::PreviewBrowserHttp::for_loopback_fixtures())
+}
+
+fn gated_two_chunk_stream(
+    part1: Vec<u8>,
+    part2: Vec<u8>,
+    first_sent: Arc<Notify>,
+    release: Arc<Notify>,
+) -> impl futures_util::Stream<Item = Result<axum::body::Bytes, std::io::Error>> + Send + 'static {
+    futures_util::stream::unfold(
+        (Some(part1), Some(part2), first_sent, release),
+        |(first, second, first_sent, release)| async move {
+            if let Some(chunk) = first {
+                first_sent.notify_waiters();
+                return Some((
+                    Ok(axum::body::Bytes::from(chunk)),
+                    (None, second, first_sent, release),
+                ));
+            }
+            if let Some(chunk) = second {
+                release.notified().await;
+                return Some((
+                    Ok(axum::body::Bytes::from(chunk)),
+                    (None, None, first_sent, release),
+                ));
+            }
+            None
+        },
+    )
+}
+
+async fn serve_archive_router(app: axum::Router) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback archive server");
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (addr, handle)
+}
+
+fn timings_with_browser_policy(
+    runner: Arc<dyn VisualPreviewRunner>,
+    browser: shaman::preview_browser::PreviewBrowserManager,
+    network_policy: Arc<dyn shaman::preview_browser::NetworkPolicyProbe>,
+    clock: ServerClock,
+) -> ServerTimings {
+    let mut timings = timings_with_runner(runner, clock, VisualPreviewConfig::default());
+    timings.preview_browser = Some(shaman::server::SharedPreviewBrowserManager(browser));
+    timings.preview_network_policy = Some(shaman::server::SharedNetworkPolicyProbe(network_policy));
+    timings.visual_preview_progress_interval = Duration::from_millis(20);
+    timings
+}
+
+#[tokio::test]
+async fn preview_browser_policy_live_transitions_manual_disabled_and_mermaid_preservation() {
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let browser_dir = tempfile::tempdir().expect("browser dir");
+    let (platform, exe_rel, archive_bytes) = build_controlled_browser_zip();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let archive_for_server = archive_bytes.clone();
+    let app = axum::Router::new().route(
+        "/browser.zip",
+        axum::routing::get({
+            let requests = Arc::clone(&requests);
+            move || {
+                let requests = Arc::clone(&requests);
+                let bytes = archive_for_server.clone();
+                async move {
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    axum::body::Body::from(bytes)
+                }
+            }
+        }),
+    );
+    let (addr, server_task) = serve_archive_router(app).await;
+
+    let manager = controlled_browser_manager(
+        browser_dir.path(),
+        platform,
+        exe_rel,
+        format!("http://{addr}/browser.zip"),
+        &archive_bytes,
+    );
+    let probe = Arc::new(ControlledNetworkPolicyProbe::new(
+        shaman::preview_browser::NetworkPolicy::Unrestricted,
+    ));
+    let (runner, _) = ScriptedPreviewRunner::clean();
+    let (clock, _hand) = ServerClock::manual();
+    let mut hosted = host_providers_with_timings(
+        state_dir.path(),
+        "broker-preview-policy-live",
+        None,
+        timings_with_browser_policy(runner, manager.clone(), probe, clock),
+    )
+    .await;
+    let descriptor = hosted.server.descriptor().clone();
+    let workspace = hosted.workspace.path().to_owned();
+
+    let (session_id, handoff, provider) = start_session(
+        &descriptor,
+        &mut hosted.claude,
+        &workspace,
+        default_selection(&claude_models()),
+    )
+    .await;
+    let (_sidekick_id, mut sidekick, _sidekick_prov) =
+        start_sidekick(&descriptor, &mut hosted.claude).await;
+
+    // Emit an agent message containing a Mermaid diagram so we can verify
+    // Mermaid content stays intact across every previewBrowser policy mode.
+    provider
+        .emit_and_wait_until_observed(ProviderEvent::AgentMessageStarted)
+        .await;
+    provider
+        .emit_and_wait_until_observed(ProviderEvent::AgentMessageDelta {
+            content: "```mermaid\ngraph TD\n  A-->B\n```".to_owned(),
+        })
+        .await;
+
+    let mut client = McpClient::handed(&handoff);
+    client.initialize().await;
+
+    // Default mode is Automatic -> preview_visual is offered at discovery.
+    assert!(
+        client
+            .listed_tools()
+            .await
+            .contains(&PREVIEW_VISUAL_TOOL.to_owned()),
+        "default Automatic mode offers preview_visual"
+    );
+
+    // 1. Live switch to Manual when browser is not installed:
+    //    preview_visual stays discoverable, makes 0 download attempts, and
+    //    points directly to explicit CLI setup + Mermaid/Markdown fallback.
+    mutate_setting(
+        &descriptor,
+        SettingMutation::VisualsPreviewBrowser {
+            value: Some(shaman::protocol::PreviewBrowserMode::Manual),
+        },
+    )
+    .await;
+    assert!(
+        client
+            .listed_tools()
+            .await
+            .contains(&PREVIEW_VISUAL_TOOL.to_owned()),
+        "Manual mode still offers preview_visual"
+    );
+    let manual_refusal = client
+        .refusal(PREVIEW_VISUAL_TOOL, json!({ "html": "<p>manual</p>" }))
+        .await;
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        0,
+        "Manual mode must never trigger automatic download"
+    );
+    assert!(
+        manual_refusal.contains("shaman server preview-browser install")
+            && manual_refusal.contains("Mermaid"),
+        "Manual refusal should point to explicit setup and Mermaid fallback: {manual_refusal}"
+    );
+
+    // 2. Live switch to Disabled:
+    //    withholds HTML authoring at discovery AND invocation for both
+    //    ordinary agents and Sidekicks, while leaving Mermaid intact.
+    mutate_setting(
+        &descriptor,
+        SettingMutation::VisualsPreviewBrowser {
+            value: Some(shaman::protocol::PreviewBrowserMode::Disabled),
+        },
+    )
+    .await;
+    assert!(
+        !client
+            .listed_tools()
+            .await
+            .contains(&PREVIEW_VISUAL_TOOL.to_owned()),
+        "Disabled mode withholds preview_visual from ordinary agent discovery"
+    );
+    assert!(
+        !sidekick
+            .listed_tools()
+            .await
+            .contains(&PREVIEW_VISUAL_TOOL.to_owned()),
+        "Disabled mode withholds preview_visual from Sidekick discovery"
+    );
+    let disabled_refusal = client
+        .refusal(PREVIEW_VISUAL_TOOL, json!({ "html": "<p>disabled</p>" }))
+        .await;
+    assert!(
+        disabled_refusal.contains("visuals.previewBrowser")
+            && disabled_refusal.contains("disabled")
+            && disabled_refusal.contains("Mermaid"),
+        "Disabled invocation refusal should explain setting and fallback: {disabled_refusal}"
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
+
+    // Existing Mermaid message remains readable in Disabled mode.
+    let snap = read_until(
+        &descriptor,
+        session_id,
+        "Mermaid message stays readable while HTML authoring is disabled",
+        |s| s.messages.iter().any(|m| m.content.contains("```mermaid")),
+    )
+    .await;
+    assert!(
+        snap.messages
+            .iter()
+            .any(|m| m.content.contains("graph TD\n  A-->B"))
+    );
+
+    // 3. Explicit setup (`PreviewBrowserManager::install`, same path as CLI):
+    //    Disabled STILL refuses even with a verified browser on disk;
+    //    switching live to Manual immediately succeeds with 0 new downloads!
+    manager
+        .install(
+            shaman::preview_browser::InstallOptions { force: false },
+            |_| {},
+        )
+        .await
+        .expect("explicit browser installation succeeds");
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+    let still_disabled = client
+        .refusal(PREVIEW_VISUAL_TOOL, json!({ "html": "<p>still off</p>" }))
+        .await;
+    assert!(still_disabled.contains("disabled"), "{still_disabled}");
+
+    mutate_setting(
+        &descriptor,
+        SettingMutation::VisualsPreviewBrowser {
+            value: Some(shaman::protocol::PreviewBrowserMode::Manual),
+        },
+    )
+    .await;
+    assert!(
+        client
+            .listed_tools()
+            .await
+            .contains(&PREVIEW_VISUAL_TOOL.to_owned())
+    );
+    let ok = client
+        .call_tool(PREVIEW_VISUAL_TOOL, json!({ "html": "<p>manual ok</p>" }))
+        .await;
+    assert_png_image_block(&ok);
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        1,
+        "Manual mode reuses explicitly installed browser without downloading again"
+    );
+
+    hosted.server.shutdown().await.expect("shut down server");
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn automatic_mode_respects_low_data_and_metered_connections_and_reuses_installed_browser_offline()
+ {
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let browser_dir = tempfile::tempdir().expect("browser dir");
+    let (platform, exe_rel, archive_bytes) = build_controlled_browser_zip();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let archive_for_server = archive_bytes.clone();
+    let app = axum::Router::new().route(
+        "/browser.zip",
+        axum::routing::get({
+            let requests = Arc::clone(&requests);
+            move || {
+                let requests = Arc::clone(&requests);
+                let bytes = archive_for_server.clone();
+                async move {
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    axum::body::Body::from(bytes)
+                }
+            }
+        }),
+    );
+    let (addr, server_task) = serve_archive_router(app).await;
+
+    let manager = controlled_browser_manager(
+        browser_dir.path(),
+        platform,
+        exe_rel,
+        format!("http://{addr}/browser.zip"),
+        &archive_bytes,
+    );
+    let probe = Arc::new(ControlledNetworkPolicyProbe::new(
+        shaman::preview_browser::NetworkPolicy::Constrained {
+            kind: shaman::preview_browser::NetworkConstraintKind::LowData,
+            reason: "Low Data Mode is enabled".to_owned(),
+        },
+    ));
+    let (runner, _) = ScriptedPreviewRunner::clean();
+    let (clock, _hand) = ServerClock::manual();
+    let mut hosted = host_providers_with_timings(
+        state_dir.path(),
+        "broker-preview-low-data",
+        None,
+        timings_with_browser_policy(
+            runner,
+            manager,
+            Arc::clone(&probe) as Arc<dyn shaman::preview_browser::NetworkPolicyProbe>,
+            clock,
+        ),
+    )
+    .await;
+    let descriptor = hosted.server.descriptor().clone();
+    let workspace = hosted.workspace.path().to_owned();
+
+    let (_session_id, handoff, _provider) = start_session(
+        &descriptor,
+        &mut hosted.claude,
+        &workspace,
+        default_selection(&claude_models()),
+    )
+    .await;
+    let mut client = McpClient::handed(&handoff);
+    client.initialize().await;
+
+    // 1. Low-data connection defers automatic download (0 HTTP requests).
+    let low_data_err = client
+        .refusal(PREVIEW_VISUAL_TOOL, json!({ "html": "<p>low data</p>" }))
+        .await;
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
+    assert!(
+        low_data_err.contains("low-data")
+            && low_data_err.contains("shaman server preview-browser install")
+            && low_data_err.contains("Mermaid"),
+        "{low_data_err}"
+    );
+
+    // 2. Metered connection also defers automatic download (0 HTTP requests).
+    probe.set(shaman::preview_browser::NetworkPolicy::Constrained {
+        kind: shaman::preview_browser::NetworkConstraintKind::Metered,
+        reason: "Windows reports a metered connection".to_owned(),
+    });
+    let metered_err = client
+        .refusal(PREVIEW_VISUAL_TOOL, json!({ "html": "<p>metered</p>" }))
+        .await;
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
+    assert!(
+        metered_err.contains("metered")
+            && metered_err.contains("shaman server preview-browser install"),
+        "{metered_err}"
+    );
+
+    // 3. Unrestricted connection downloads automatically once and succeeds.
+    probe.set(shaman::preview_browser::NetworkPolicy::Unrestricted);
+    let ok = client
+        .call_tool(
+            PREVIEW_VISUAL_TOOL,
+            json!({ "html": "<p>unrestricted</p>" }),
+        )
+        .await;
+    assert_png_image_block(&ok);
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+    // 4. Once installed, even returning to low-data AND taking the download
+    //    host offline reuses the verified installation immediately.
+    probe.set(shaman::preview_browser::NetworkPolicy::Constrained {
+        kind: shaman::preview_browser::NetworkConstraintKind::LowData,
+        reason: "Low Data Mode is enabled again".to_owned(),
+    });
+    server_task.abort();
+
+    let offline_ok = client
+        .call_tool(
+            PREVIEW_VISUAL_TOOL,
+            json!({ "html": "<p>offline reuse</p>" }),
+        )
+        .await;
+    assert_png_image_block(&offline_ok);
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+    hosted.server.shutdown().await.expect("shut down server");
+}
+
+#[tokio::test]
+async fn concurrent_sessions_share_one_verified_install_with_live_row_progress_and_mcp_keepalives()
+{
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let browser_dir = tempfile::tempdir().expect("browser dir");
+    let (platform, exe_rel, archive_bytes) = build_controlled_browser_zip();
+    let len = archive_bytes.len();
+    let split = len / 2;
+    let part1 = archive_bytes[..split].to_vec();
+    let part2 = archive_bytes[split..].to_vec();
+
+    let requests = Arc::new(AtomicUsize::new(0));
+    let first_sent = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+
+    let app = axum::Router::new().route(
+        "/browser.zip",
+        axum::routing::get({
+            let requests = Arc::clone(&requests);
+            let first_sent = Arc::clone(&first_sent);
+            let release = Arc::clone(&release);
+            move || {
+                let requests = Arc::clone(&requests);
+                let first_sent = Arc::clone(&first_sent);
+                let release = Arc::clone(&release);
+                let part1 = part1.clone();
+                let part2 = part2.clone();
+                async move {
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    let stream = gated_two_chunk_stream(part1, part2, first_sent, release);
+                    (
+                        axum::http::StatusCode::OK,
+                        [(axum::http::header::CONTENT_LENGTH, len.to_string())],
+                        axum::body::Body::from_stream(stream),
+                    )
+                }
+            }
+        }),
+    );
+    let (addr, server_task) = serve_archive_router(app).await;
+
+    let manager = controlled_browser_manager(
+        browser_dir.path(),
+        platform,
+        exe_rel,
+        format!("http://{addr}/browser.zip"),
+        &archive_bytes,
+    );
+    let probe = Arc::new(ControlledNetworkPolicyProbe::new(
+        shaman::preview_browser::NetworkPolicy::Unrestricted,
+    ));
+    let (runner, _) = ScriptedPreviewRunner::clean();
+    let (clock, _hand) = ServerClock::manual();
+    let mut hosted = host_providers_with_timings(
+        state_dir.path(),
+        "broker-preview-concurrent-progress",
+        None,
+        timings_with_browser_policy(runner, manager, probe, clock),
+    )
+    .await;
+    let descriptor = hosted.server.descriptor().clone();
+    let workspace = hosted.workspace.path().to_owned();
+
+    let (session_a, handoff_a, prov_a) = start_session(
+        &descriptor,
+        &mut hosted.claude,
+        &workspace,
+        default_selection(&claude_models()),
+    )
+    .await;
+    let (session_b, handoff_b, prov_b) = start_session(
+        &descriptor,
+        &mut hosted.claude,
+        &workspace,
+        default_selection(&claude_models()),
+    )
+    .await;
+
+    // Emit active preview_visual ToolCall rows in BOTH sessions, as a real
+    // provider does when invoking the Broker tool.
+    let tool_a = ProviderActivityId::new("preview-a");
+    let tool_b = ProviderActivityId::new("preview-b");
+    prov_a
+        .emit_and_wait_until_observed(ProviderEvent::ToolCallStarted {
+            activity_id: tool_a.clone(),
+            name: PREVIEW_VISUAL_TOOL.to_owned(),
+            server: Some("shaman".to_owned()),
+            input: Some(ToolCallInput::of(
+                Some("shaman"),
+                PREVIEW_VISUAL_TOOL,
+                &json!({ "html": "<p>session A</p>" }),
+            )),
+            read: None,
+        })
+        .await;
+    prov_b
+        .emit_and_wait_until_observed(ProviderEvent::ToolCallStarted {
+            activity_id: tool_b.clone(),
+            name: PREVIEW_VISUAL_TOOL.to_owned(),
+            server: Some("shaman".to_owned()),
+            input: Some(ToolCallInput::of(
+                Some("shaman"),
+                PREVIEW_VISUAL_TOOL,
+                &json!({ "html": "<p>session B</p>" }),
+            )),
+            read: None,
+        })
+        .await;
+
+    let mut client_a = McpClient::handed(&handoff_a);
+    let mut client_b = McpClient::handed(&handoff_b);
+    client_a.initialize().await;
+    client_b.initialize().await;
+
+    let (seen_a_tx, mut seen_a_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (seen_b_tx, mut seen_b_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let call_a = tokio::spawn(async move {
+        client_a
+            .observe_tool(
+                PREVIEW_VISUAL_TOOL,
+                json!({ "html": "<p>session A</p>" }),
+                Some("preview-tok-a"),
+                Some(&seen_a_tx),
+            )
+            .await
+    });
+
+    // Wait for first chunk to be sent, then start concurrent Session B so it
+    // joins the in-flight download.
+    first_sent.notified().await;
+
+    let call_b = tokio::spawn(async move {
+        client_b
+            .observe_tool(
+                PREVIEW_VISUAL_TOOL,
+                json!({ "html": "<p>session B</p>" }),
+                Some("preview-tok-b"),
+                Some(&seen_b_tx),
+            )
+            .await
+    });
+
+    // Both Session A and Session B preview rows must show live download progress!
+    for (label, sid) in [("session A", session_a), ("session B", session_b)] {
+        let snap = read_until(
+            &descriptor,
+            sid,
+            &format!("{label} preview row displays actual download progress"),
+            |s| {
+                s.activities.iter().any(|a| {
+                    a.is_visual_preview()
+                        && matches!(
+                            a,
+                            Activity::ToolCall {
+                                progress: Some(text),
+                                ..
+                            } if text.contains("Downloading preview browser")
+                        )
+                })
+            },
+        )
+        .await;
+        let row = snap
+            .activities
+            .iter()
+            .find(|a| a.is_visual_preview())
+            .expect("preview activity present");
+        let summary = MemberSummary::of(row, &workspace).line();
+        assert!(
+            summary.starts_with("Preview visual · Downloading preview browser"),
+            "{label} summary should show live download progress: {summary}"
+        );
+    }
+
+    // Wait for at least two MCP progress notifications on BOTH streams while
+    // paused (confirming real download progress + keepalive heartbeat without polling).
+    for (label, rx) in [("A", &mut seen_a_rx), ("B", &mut seen_b_rx)] {
+        for index in 0..2 {
+            let note = timeout(PROGRESS_DEADLINE, rx.recv())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("timed out waiting for MCP progress #{index} on {label}")
+                })
+                .expect("progress channel open");
+            assert!(
+                note["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("Downloading preview browser")),
+                "unexpected progress message on {label}: {note}"
+            );
+        }
+    }
+
+    // Release chunk 2 and verify BOTH concurrent callers complete using ONE download!
+    release.notify_waiters();
+    let obs_a = call_a.await.expect("call A joins");
+    let obs_b = call_b.await.expect("call B joins");
+
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        1,
+        "concurrent sessions must share exactly one verified browser download"
+    );
+    assert_png_image_block(&obs_a.result);
+    assert_png_image_block(&obs_b.result);
+
+    for (label, obs) in [("A", &obs_a), ("B", &obs_b)] {
+        let messages: Vec<&str> = obs
+            .progress
+            .iter()
+            .filter_map(|p| p["message"].as_str())
+            .collect();
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("Downloading preview browser")),
+            "{label} MCP progress must include Downloading: {messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("Verifying preview browser")),
+            "{label} MCP progress must include Verifying: {messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("Extracting preview browser")),
+            "{label} MCP progress must include Extracting: {messages:?}"
+        );
+        assert!(
+            messages.iter().any(|m| m.contains("Preview browser ready")),
+            "{label} MCP progress must include terminal Ready milestone: {messages:?}"
+        );
+        // Progress numbers must be strictly monotonically increasing for MCP.
+        let nums: Vec<f64> = obs
+            .progress
+            .iter()
+            .filter_map(|p| p["progress"].as_f64())
+            .collect();
+        assert!(
+            nums.windows(2).all(|w| w[1] > w[0]),
+            "{label} MCP progress values must strictly increase: {nums:?}"
+        );
+    }
+
+    // Completing Session A's ToolCall clears progress and shows normal diagnostics.
+    let diag_json = serde_json::to_string(&obs_a.result["structuredContent"]).unwrap();
+    prov_a
+        .emit_and_wait_until_observed(ProviderEvent::ToolCallOutputDelta {
+            activity_id: tool_a.clone(),
+            content: diag_json,
+        })
+        .await;
+    prov_a
+        .emit_and_wait_until_observed(ProviderEvent::ToolCallCompleted {
+            activity_id: tool_a,
+            status: ProviderToolCallStatus::Completed,
+            omitted_parts: 0,
+            pictures: ToolCallPictures::new(),
+        })
+        .await;
+
+    let settled = read_until(
+        &descriptor,
+        session_a,
+        "settled preview row clears ephemeral progress and renders dimensions",
+        |s| {
+            s.activities.iter().any(|a| {
+                matches!(
+                    a,
+                    Activity::ToolCall {
+                        status: ActivityStatus::Completed,
+                        progress: None,
+                        ..
+                    } if a.is_visual_preview()
+                )
+            })
+        },
+    )
+    .await;
+    let settled_row = settled
+        .activities
+        .iter()
+        .find(|a| a.is_visual_preview())
+        .expect("settled preview row");
+    assert_eq!(
+        MemberSummary::of(settled_row, &workspace).line(),
+        "Preview visual · 760×480 px"
+    );
+
+    hosted.server.shutdown().await.expect("shut down server");
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn failed_downloads_offline_http_error_checksum_mismatch_and_live_cancellation_recover_cleanly()
+ {
+    let (platform, exe_rel, archive_bytes) = build_controlled_browser_zip();
+
+    // Part 1: Offline host (unreachable closed loopback port) gives actionable
+    // offline error without hanging.
+    {
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let state_dir = tempfile::tempdir().expect("state dir offline");
+        let browser_dir = tempfile::tempdir().expect("browser dir offline");
+        let manager = controlled_browser_manager(
+            browser_dir.path(),
+            platform,
+            exe_rel.clone(),
+            format!("http://{closed_addr}/browser.zip"),
+            &archive_bytes,
+        );
+        let probe = Arc::new(ControlledNetworkPolicyProbe::new(
+            shaman::preview_browser::NetworkPolicy::Unrestricted,
+        ));
+        let (runner, _) = ScriptedPreviewRunner::clean();
+        let (clock, _hand) = ServerClock::manual();
+        let mut hosted = host_providers_with_timings(
+            state_dir.path(),
+            "broker-preview-offline",
+            None,
+            timings_with_browser_policy(runner, manager, probe, clock),
+        )
+        .await;
+        let descriptor = hosted.server.descriptor().clone();
+        let workspace = hosted.workspace.path().to_owned();
+        let (_sid, handoff, _prov) = start_session(
+            &descriptor,
+            &mut hosted.claude,
+            &workspace,
+            default_selection(&claude_models()),
+        )
+        .await;
+        let mut client = McpClient::handed(&handoff);
+        client.initialize().await;
+
+        let err = client
+            .refusal(PREVIEW_VISUAL_TOOL, json!({ "html": "<p>offline</p>" }))
+            .await;
+        assert!(
+            err.contains("offline")
+                && err.contains("shaman server preview-browser install")
+                && err.contains("Mermaid"),
+            "offline error should be actionable: {err}"
+        );
+        hosted.server.shutdown().await.expect("shut down server");
+    }
+
+    // Part 2: HTTP 500 -> corrupted checksum -> healthy recovery on retry.
+    {
+        let attempt = Arc::new(AtomicUsize::new(0));
+        let good = archive_bytes.clone();
+        let mut corrupt = archive_bytes.clone();
+        corrupt[0] ^= 0xFF;
+
+        let app = axum::Router::new().route(
+            "/browser.zip",
+            axum::routing::get({
+                let attempt = Arc::clone(&attempt);
+                move || {
+                    let n = attempt.fetch_add(1, Ordering::SeqCst);
+                    let good = good.clone();
+                    let corrupt = corrupt.clone();
+                    async move {
+                        match n {
+                            0 => (
+                                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                axum::body::Body::from("upstream down"),
+                            ),
+                            1 => (axum::http::StatusCode::OK, axum::body::Body::from(corrupt)),
+                            _ => (axum::http::StatusCode::OK, axum::body::Body::from(good)),
+                        }
+                    }
+                }
+            }),
+        );
+        let (addr, server_task) = serve_archive_router(app).await;
+
+        let state_dir = tempfile::tempdir().expect("state dir recovery");
+        let browser_dir = tempfile::tempdir().expect("browser dir recovery");
+        let manager = controlled_browser_manager(
+            browser_dir.path(),
+            platform,
+            exe_rel.clone(),
+            format!("http://{addr}/browser.zip"),
+            &archive_bytes,
+        );
+        let probe = Arc::new(ControlledNetworkPolicyProbe::new(
+            shaman::preview_browser::NetworkPolicy::Unrestricted,
+        ));
+        let (runner, _) = ScriptedPreviewRunner::clean();
+        let (clock, _hand) = ServerClock::manual();
+        let mut hosted = host_providers_with_timings(
+            state_dir.path(),
+            "broker-preview-recovery",
+            None,
+            timings_with_browser_policy(runner, manager, probe, clock),
+        )
+        .await;
+        let descriptor = hosted.server.descriptor().clone();
+        let workspace = hosted.workspace.path().to_owned();
+        let (_sid, handoff, _prov) = start_session(
+            &descriptor,
+            &mut hosted.claude,
+            &workspace,
+            default_selection(&claude_models()),
+        )
+        .await;
+        let mut client = McpClient::handed(&handoff);
+        client.initialize().await;
+
+        let http_err = client
+            .refusal(PREVIEW_VISUAL_TOOL, json!({ "html": "<p>try 1</p>" }))
+            .await;
+        assert!(http_err.contains("HTTP 500"), "{http_err}");
+
+        let checksum_err = client
+            .refusal(PREVIEW_VISUAL_TOOL, json!({ "html": "<p>try 2</p>" }))
+            .await;
+        assert!(
+            checksum_err.contains("integrity") || checksum_err.contains("SHA-256"),
+            "{checksum_err}"
+        );
+
+        let recovered = client
+            .call_tool(PREVIEW_VISUAL_TOOL, json!({ "html": "<p>try 3</p>" }))
+            .await;
+        assert_png_image_block(&recovered);
+
+        hosted.server.shutdown().await.expect("shut down server");
+        server_task.abort();
+    }
+
+    // Part 3: Live switch from Automatic to Manual mid-download aborts cleanly,
+    // and switching back to Automatic recovers cleanly on the next call.
+    {
+        let len = archive_bytes.len();
+        let split = len / 2;
+        let part1 = archive_bytes[..split].to_vec();
+        let part2 = archive_bytes[split..].to_vec();
+        let first_sent = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let attempt = Arc::new(AtomicUsize::new(0));
+        let full = archive_bytes.clone();
+
+        let app = axum::Router::new().route(
+            "/browser.zip",
+            axum::routing::get({
+                let attempt = Arc::clone(&attempt);
+                let first_sent = Arc::clone(&first_sent);
+                let release = Arc::clone(&release);
+                move || {
+                    let n = attempt.fetch_add(1, Ordering::SeqCst);
+                    let first_sent = Arc::clone(&first_sent);
+                    let release = Arc::clone(&release);
+                    let part1 = part1.clone();
+                    let part2 = part2.clone();
+                    let full = full.clone();
+                    async move {
+                        if n == 0 {
+                            let stream = gated_two_chunk_stream(part1, part2, first_sent, release);
+                            (
+                                axum::http::StatusCode::OK,
+                                [(axum::http::header::CONTENT_LENGTH, len.to_string())],
+                                axum::body::Body::from_stream(stream),
+                            )
+                        } else {
+                            (
+                                axum::http::StatusCode::OK,
+                                [(axum::http::header::CONTENT_LENGTH, len.to_string())],
+                                axum::body::Body::from(full),
+                            )
+                        }
+                    }
+                }
+            }),
+        );
+        let (addr, server_task) = serve_archive_router(app).await;
+
+        let state_dir = tempfile::tempdir().expect("state dir live cancel");
+        let browser_dir = tempfile::tempdir().expect("browser dir live cancel");
+        let manager = controlled_browser_manager(
+            browser_dir.path(),
+            platform,
+            exe_rel,
+            format!("http://{addr}/browser.zip"),
+            &archive_bytes,
+        );
+        let probe = Arc::new(ControlledNetworkPolicyProbe::new(
+            shaman::preview_browser::NetworkPolicy::Unrestricted,
+        ));
+        let (runner, _) = ScriptedPreviewRunner::clean();
+        let (clock, _hand) = ServerClock::manual();
+        let mut hosted = host_providers_with_timings(
+            state_dir.path(),
+            "broker-preview-live-cancel",
+            None,
+            timings_with_browser_policy(runner, manager, probe, clock),
+        )
+        .await;
+        let descriptor = hosted.server.descriptor().clone();
+        let workspace = hosted.workspace.path().to_owned();
+        let (_sid, handoff, _prov) = start_session(
+            &descriptor,
+            &mut hosted.claude,
+            &workspace,
+            default_selection(&claude_models()),
+        )
+        .await;
+        let mut client_1 = McpClient::handed(&handoff);
+        client_1.initialize().await;
+
+        let task = tokio::spawn(async move {
+            client_1
+                .refusal(PREVIEW_VISUAL_TOOL, json!({ "html": "<p>cancel me</p>" }))
+                .await
+        });
+
+        first_sent.notified().await;
+        mutate_setting(
+            &descriptor,
+            SettingMutation::VisualsPreviewBrowser {
+                value: Some(shaman::protocol::PreviewBrowserMode::Manual),
+            },
+        )
+        .await;
+
+        let cancelled_err = timeout(PROGRESS_DEADLINE, task)
+            .await
+            .expect("switching to Manual stops in-flight automatic download promptly")
+            .expect("task joins");
+        assert!(
+            cancelled_err.contains("manual")
+                && cancelled_err.contains("shaman server preview-browser install"),
+            "{cancelled_err}"
+        );
+
+        // Switch back to Automatic -> next preview call recovers cleanly.
+        mutate_setting(
+            &descriptor,
+            SettingMutation::VisualsPreviewBrowser {
+                value: Some(shaman::protocol::PreviewBrowserMode::Automatic),
+            },
+        )
+        .await;
+        let mut client_2 = McpClient::handed(&handoff);
+        client_2.initialize().await;
+        let recovered = client_2
+            .call_tool(
+                PREVIEW_VISUAL_TOOL,
+                json!({ "html": "<p>after cancel</p>" }),
+            )
+            .await;
+        assert_png_image_block(&recovered);
+
+        hosted.server.shutdown().await.expect("shut down server");
+        server_task.abort();
+    }
 }

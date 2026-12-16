@@ -31,7 +31,9 @@ use super::{
 };
 use crate::{
     memories::{MemoryIndex, MemoryStore},
-    protocol::{BrokerForgeWrites, PostureCeiling, Session, SessionId, SettingsSnapshot},
+    protocol::{
+        BrokerForgeWrites, PostureCeiling, PreviewBrowserMode, Session, SessionId, SettingsSnapshot,
+    },
     provider::ProviderSubagentId,
     server::{PullRequests, operations::CloneRoots},
     sessions::SessionStore,
@@ -158,6 +160,7 @@ pub(crate) struct BrokerProfile {
     role: BrokerRole,
     cross_workspace_subagents: bool,
     forge: ForgeReach,
+    preview_browser: PreviewBrowserMode,
 }
 
 /// How far a caller reaches a Forge's pull requests, checks and issues
@@ -346,7 +349,8 @@ impl BrokerProfile {
         forge: Option<&ForgeStanding>,
     ) -> Self {
         let settings = settings.borrow().clone();
-        let profile = Self::new(role, settings.settings.broker.cross_workspace_subagents);
+        let profile = Self::new(role, settings.settings.broker.cross_workspace_subagents)
+            .with_preview_browser(settings.settings.visuals.preview_browser);
         match forge {
             Some(forge) => profile.reaching(forge.reach(session_id, role, &settings).await),
             None => profile,
@@ -360,7 +364,21 @@ impl BrokerProfile {
             role,
             cross_workspace_subagents,
             forge: ForgeReach::NONE,
+            preview_browser: PreviewBrowserMode::Automatic,
         }
+    }
+
+    /// This profile, with HTML visual authoring governed by `mode`.
+    pub(crate) const fn with_preview_browser(mut self, mode: PreviewBrowserMode) -> Self {
+        self.preview_browser = mode;
+        self
+    }
+
+    /// Whether HTML visual authoring tools (such as `preview_visual`) are
+    /// offered to callers under the Server's live `visuals.previewBrowser`
+    /// setting.
+    pub(crate) const fn html_authoring_enabled(self) -> bool {
+        !matches!(self.preview_browser, PreviewBrowserMode::Disabled)
     }
 
     /// This profile, reaching Forges as `forge` says.

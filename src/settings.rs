@@ -621,6 +621,17 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
                 })
             },
         },
+        // A change through `POST /v1/settings` takes effect immediately for
+        // Broker discovery, invocation, and preview browser preparation; an
+        // outside edit waits for the next start.
+        SettingMutation::VisualsPreviewBrowser { .. } => ServerDeclaration {
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |mode| {
+                    settings.visuals.preview_browser = mode;
+                })
+            },
+        },
     }
 }
 
@@ -1400,6 +1411,9 @@ fn pin_for(mutation: &SettingMutation) -> (Cow<'static, str>, Option<Value>) {
             (COMPACTION_SCHEDULED_SESSIONS, pinned(value))
         }
         SettingMutation::UpdatesMode { value } => (UPDATES_MODE, pinned(value)),
+        SettingMutation::VisualsPreviewBrowser { value } => {
+            (VISUALS_PREVIEW_BROWSER, pinned(value))
+        }
     };
     (Cow::Borrowed(key), value)
 }
@@ -2318,6 +2332,7 @@ mod tests {
                 "a dollar amount from 0 to 1000000, to the cent".to_owned(),
                 "one of \"active\" or \"all\"".to_owned(),
                 "one of \"auto\", \"check_only\", or \"off\"".to_owned(),
+                "one of \"automatic\", \"manual\", or \"disabled\"".to_owned(),
             ]
         );
     }
@@ -3091,11 +3106,12 @@ mod tests {
                 "compaction.scheduled.minimumPenalty",
                 "compaction.scheduled.sessions",
                 "updates.mode",
+                "visuals.previewBrowser",
             ]
         );
         assert_eq!(
             declaring(|access| access == SidekickAccess::ReadAndChange).len(),
-            SCHEMA.len() - 21
+            SCHEMA.len() - 22
         );
         for descriptor in SCHEMA {
             if let SidekickAccess::ReadOnly { why } = descriptor.sidekick {
@@ -3468,4 +3484,78 @@ mod tests {
     const RELATIVE_ELSEWHERE: &str = "/home/user/src";
     #[cfg(not(windows))]
     const RELATIVE_ELSEWHERE: &str = r"C:\Users\user\src";
+
+    #[test]
+    fn visuals_preview_browser_loads_pins_resets_and_rejects_unknown_values() {
+        let dir = tempfile::tempdir().expect("config dir");
+        let file = dir.path().join(PRIMARY_CONFIG_FILE);
+        let docs = ConfigDocuments::new(Some(dir.path()));
+
+        // Default is Automatic.
+        let initial = docs.load();
+        assert_eq!(
+            initial.settings.visuals.preview_browser,
+            crate::protocol::PreviewBrowserMode::Automatic
+        );
+
+        // Pin Manual, Disabled, then reset back to Automatic.
+        let manual = docs
+            .mutate(
+                &SettingMutation::VisualsPreviewBrowser {
+                    value: Some(crate::protocol::PreviewBrowserMode::Manual),
+                },
+                &initial,
+            )
+            .expect("pin manual");
+        assert_eq!(
+            manual.settings.visuals.preview_browser,
+            crate::protocol::PreviewBrowserMode::Manual
+        );
+        let disabled = docs
+            .mutate(
+                &SettingMutation::VisualsPreviewBrowser {
+                    value: Some(crate::protocol::PreviewBrowserMode::Disabled),
+                },
+                &manual,
+            )
+            .expect("pin disabled");
+        assert_eq!(
+            disabled.settings.visuals.preview_browser,
+            crate::protocol::PreviewBrowserMode::Disabled
+        );
+        let reset = docs
+            .mutate(
+                &SettingMutation::VisualsPreviewBrowser { value: None },
+                &disabled,
+            )
+            .expect("reset to automatic");
+        assert_eq!(
+            reset.settings.visuals.preview_browser,
+            crate::protocol::PreviewBrowserMode::Automatic
+        );
+
+        // Invalid value in Config Document produces a diagnostic naming accepted choices.
+        fs::write(
+            &file,
+            "{\n  \"visuals\": { \"previewBrowser\": \"bogus\" }\n}\n",
+        )
+        .expect("write invalid config");
+        let snap = docs.load();
+        assert_eq!(
+            snap.settings.visuals.preview_browser,
+            crate::protocol::PreviewBrowserMode::Automatic
+        );
+        let diag = snap
+            .diagnostics
+            .iter()
+            .find(|d| d.key.as_deref() == Some(VISUALS_PREVIEW_BROWSER))
+            .expect("diagnostic for invalid visuals.previewBrowser");
+        assert!(
+            diag.message.contains("automatic")
+                && diag.message.contains("manual")
+                && diag.message.contains("disabled"),
+            "{}",
+            diag.message
+        );
+    }
 }

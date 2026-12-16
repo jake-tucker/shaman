@@ -544,6 +544,7 @@ fn raw_user_prompts_and_tool_output_keep_mermaid_fences_unchanged() {
         omitted_parts: 0,
         pictures: Vec::new(),
         read: None,
+        progress: None,
     });
     snapshot.transcript.push(TranscriptItem::Activity {
         activity_id: tool_id,

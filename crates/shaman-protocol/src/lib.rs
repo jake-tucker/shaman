@@ -2862,6 +2862,32 @@ pub enum UpdateMode {
     Off,
 }
 
+/// How this Server prepares the managed preview browser and offers HTML visual
+/// authoring tools.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct VisualSettings {
+    pub preview_browser: PreviewBrowserMode,
+}
+
+/// Server policy governing automatic preview browser installation and HTML
+/// visual authoring eligibility. Mermaid diagrams and existing published
+/// visuals remain usable in every mode.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewBrowserMode {
+    /// Downloads and verifies the managed preview browser on first preview,
+    /// respecting low-data and metered network connections.
+    #[default]
+    Automatic,
+    /// Uses an already-installed preview browser without downloading
+    /// automatically; points to explicit setup when missing.
+    Manual,
+    /// Withholds HTML visual authoring tools at discovery and invocation.
+    Disabled,
+}
+
 /// A dollar figure a Lapse Penalty is held against, to the cent. A Config
 /// Document spells it as a number of USD, as `0.5`.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -3825,6 +3851,9 @@ pub struct EffectiveSettings {
     pub broker: BrokerSettings,
     pub compaction: CompactionSettings,
     pub updates: UpdateSettings,
+    /// How this Server prepares the managed preview browser for HTML visuals.
+    #[serde(default)]
+    pub visuals: VisualSettings,
     /// The Forge Hosts this Server reaches, and how (ADR-0109).
     pub forge: ForgeSettings,
     pub source_control: SourceControlSettings,
@@ -4274,6 +4303,9 @@ pub enum SettingMutation {
     },
     UpdatesMode {
         value: Option<UpdateMode>,
+    },
+    VisualsPreviewBrowser {
+        value: Option<PreviewBrowserMode>,
     },
 }
 
@@ -4880,6 +4912,12 @@ pub enum Activity {
         /// (added at protocol 125).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         read: Option<FileRead>,
+        /// Ephemeral live progress reported while an Active Tool Call is
+        /// preparing or running (for example, downloading the managed preview
+        /// browser on first use). Cleared when the Tool Call settles and never
+        /// persisted to storage (added at protocol 146).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        progress: Option<String>,
     },
     /// One block of Reasoning the Provider reported while working the Turn.
     Reasoning {
@@ -5899,6 +5937,7 @@ mod newer_kind_tests {
                 output_truncated: false,
                 omitted_parts: 0,
                 pictures: Vec::new(),
+                progress: None,
             },
             Activity::Reasoning {
                 id: id(),
@@ -8840,6 +8879,14 @@ pub enum SessionChange {
         /// 125).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         read: Option<FileRead>,
+    },
+    /// Ephemeral live progress shown on an Active Tool Call row (such as
+    /// preview browser download and verification progress), replacing any prior
+    /// progress text; `None` clears it (added at protocol 146).
+    ToolCallProgressChanged {
+        activity_id: ActivityId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        progress: Option<String>,
     },
     ToolCallOutputAppended {
         activity_id: ActivityId,

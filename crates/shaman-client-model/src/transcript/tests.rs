@@ -220,6 +220,7 @@ impl Entry {
                 output_truncated: false,
                 omitted_parts: 0,
                 pictures: Vec::new(),
+                progress: None,
             }),
             Self::Edit(paths) => Built::Activity(Activity::FileChange {
                 id: ActivityId::new(),

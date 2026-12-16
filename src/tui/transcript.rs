@@ -2884,12 +2884,13 @@ fn render_activity_with_model_names(
             output,
             output_truncated,
             omitted_parts,
+            progress,
             ..
         } => {
             let is_preview = activity.is_visual_preview();
             let is_publication = activity.is_visual_publication();
             let label = if is_preview {
-                crate::protocol::format_preview_visual_label(input, output)
+                crate::protocol::format_preview_visual_label(input, output, progress.as_deref())
             } else if is_publication {
                 crate::protocol::format_publish_visual_label(input, output)
             } else {
@@ -5502,6 +5503,7 @@ mod tests {
             output_truncated: true,
             omitted_parts: 2,
             pictures: Vec::new(),
+            progress: None,
         };
         let theme = Theme::system();
         let mut lines = Vec::new();
@@ -8638,6 +8640,7 @@ mod tests {
                         output_truncated,
                         omitted_parts,
                         pictures: Vec::new(),
+                        progress: None,
                     };
                     assert_folded_output_row(
                         &activity,
@@ -8791,6 +8794,7 @@ mod tests {
                 output_truncated: true,
                 omitted_parts: 0,
                 pictures: Vec::new(),
+                progress: None,
             },
             Activity::Compaction {
                 id: ActivityId::new(),

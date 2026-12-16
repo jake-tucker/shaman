@@ -2047,6 +2047,7 @@ fn tool_call_activity_lifecycle_uses_typed_incremental_updates() {
                     output_truncated: false,
                     omitted_parts: 0,
                     pictures: Vec::new(),
+                    progress: None,
                 },
             }],
         },

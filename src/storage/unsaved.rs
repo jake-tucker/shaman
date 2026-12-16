@@ -581,6 +581,7 @@ fn moved_row(change: &SessionChange) -> Option<Table> {
         | SessionChange::SessionMonitoringChanged { .. }
         | SessionChange::SessionWatchesChanged { .. }
         | SessionChange::SessionWaitingOnSubagentsChanged { .. }
+        | SessionChange::ToolCallProgressChanged { .. }
         | SessionChange::CurrentModelChanged { .. }
         | SessionChange::SessionStatusChanged { .. }
         | SessionChange::QueuedDelegationsChanged { .. }

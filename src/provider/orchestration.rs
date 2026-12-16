@@ -7640,6 +7640,7 @@ fn project_provider_event(
                                     output_truncated: false,
                                     omitted_parts: 0,
                                     pictures: Vec::new(),
+                                    progress: None,
                                 },
                             },
                         )

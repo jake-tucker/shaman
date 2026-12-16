@@ -4537,6 +4537,7 @@ fn pose_pictures_tool_call(window: &mut Window) {
             shaman_protocol::PictureOutcome::not_kept(shaman_protocol::PictureNotKept::TooMany),
         ],
         read: None,
+        progress: None,
     }];
     snapshot.transcript = vec![
         shaman_protocol::TranscriptItem::Message {

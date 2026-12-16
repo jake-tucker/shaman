@@ -1177,6 +1177,7 @@ fn tool_call_activity(
         omitted_parts,
         pictures,
         read: None,
+        progress: None,
     }
 }
 

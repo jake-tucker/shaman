@@ -331,6 +331,7 @@ impl BrokerTool {
         match self {
             Self::ListRemotes => profile.reaches_remotes(),
             Self::Forge(tool) => tool.is_offered_to(profile),
+            Self::PreviewVisual | Self::PublishVisual => profile.html_authoring_enabled(),
             Self::ListProviders
             | Self::SpawnSubagent
             | Self::ReadSubagent
@@ -338,9 +339,7 @@ impl BrokerTool {
             | Self::WaitSubagents
             | Self::StopSubagent
             | Self::ListWorkspaces
-            | Self::MoveSession
-            | Self::PreviewVisual
-            | Self::PublishVisual => true,
+            | Self::MoveSession => true,
             Self::ListSessions
             | Self::ReadSession
             | Self::SendPrompt
@@ -1061,6 +1060,7 @@ pub(crate) struct BrokerTools {
     standing: Option<ForgeStanding>,
     forge: Option<forge::ForgeServices>,
     visual_previews: Option<crate::visual_preview::VisualPreviewService>,
+    visual_preview_progress_interval: Duration,
 }
 
 impl BrokerTools {
@@ -1083,6 +1083,8 @@ impl BrokerTools {
             standing: None,
             forge: None,
             visual_previews: None,
+            visual_preview_progress_interval:
+                crate::visual_preview::DEFAULT_PREVIEW_PROGRESS_INTERVAL,
         }
     }
 
@@ -1092,6 +1094,13 @@ impl BrokerTools {
         visual_previews: crate::visual_preview::VisualPreviewService,
     ) -> Self {
         self.visual_previews = Some(visual_previews);
+        self
+    }
+
+    /// Sets the periodic MCP progress heartbeat interval used while
+    /// `preview_visual` prepares the managed preview browser.
+    pub(crate) fn with_visual_preview_progress_interval(mut self, interval: Duration) -> Self {
+        self.visual_preview_progress_interval = interval;
         self
     }
 

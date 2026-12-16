@@ -373,9 +373,17 @@ impl PreviewVisualDiagnostics {
 
 /// Compact one-line summary for a `shaman/preview_visual` Tool Call row across
 /// all states (active, completed, failed, interrupted).
-pub fn format_preview_visual_label(input: &str, output: &str) -> String {
+///
+/// While active and preparing the managed preview browser, `progress` carries
+/// the live installation milestone (download bytes/percent, verification,
+/// extraction) so readers see actual progress on the preview row. Once
+/// completed diagnostics arrive in `output`, the structured summary takes over.
+pub fn format_preview_visual_label(input: &str, output: &str, progress: Option<&str>) -> String {
     if let Some(diagnostics) = PreviewVisualDiagnostics::parse(output) {
         return diagnostics.compact_summary();
+    }
+    if let Some(progress) = progress.map(str::trim).filter(|p| !p.is_empty()) {
+        return format!("Preview visual · {progress}");
     }
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -714,7 +722,7 @@ mod tests {
         let diag = sample_diagnostics();
         let json = serde_json::to_string(&diag).expect("serialize diagnostics");
 
-        let label = format_preview_visual_label("html=inline HTML (1.2 KiB)", &json);
+        let label = format_preview_visual_label("html=inline HTML (1.2 KiB)", &json, None);
         assert_eq!(
             label,
             "Preview visual · 760×4000 px · truncated from 5100 px · horizontal overflow (920 px) · 1 exception · 1 blocked"
@@ -735,10 +743,18 @@ mod tests {
 
     #[test]
     fn active_or_failed_preview_uses_compact_input_or_plain_label() {
-        assert_eq!(format_preview_visual_label("", ""), "Preview visual");
+        assert_eq!(format_preview_visual_label("", "", None), "Preview visual");
         assert_eq!(
-            format_preview_visual_label("html=inline HTML (2.0 KiB) viewport_width=640", ""),
+            format_preview_visual_label("html=inline HTML (2.0 KiB) viewport_width=640", "", None),
             "Preview visual · html=inline HTML (2.0 KiB) viewport_width=640"
+        );
+        assert_eq!(
+            format_preview_visual_label(
+                "html=inline HTML (2.0 KiB)",
+                "",
+                Some("Downloading preview browser · 24.5 / 100.0 MiB (25%)"),
+            ),
+            "Preview visual · Downloading preview browser · 24.5 / 100.0 MiB (25%)"
         );
         assert_eq!(
             format_preview_visual_diagnostics("Preview browser is not installed."),

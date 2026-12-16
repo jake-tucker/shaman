@@ -1981,6 +1981,7 @@ mod tests {
             output_truncated: false,
             omitted_parts: 0,
             pictures: Vec::new(),
+            progress: None,
         });
         fixture.activity(Activity::Subagent {
             id: ActivityId::new(),

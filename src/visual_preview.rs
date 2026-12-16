@@ -29,7 +29,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 
 pub use cdp::{RealVisualPreviewRunner, isolated_preview_args};
 pub use store::{CapturedVisualAsset, StoredPreview};
@@ -38,12 +38,16 @@ pub(crate) use validation::VIEWPORT_HEIGHT_UNITS_DISPLAY;
 use crate::{
     attachments::describe_picture,
     clock::ServerClock,
-    preview_browser::FALLBACK_NOTE,
+    preview_browser::{
+        DownloadError, FALLBACK_NOTE, InstallError, InstallOptions, InstallProgress,
+        InstalledState, NetworkPolicy, NetworkPolicyProbe, PreviewBrowserManager,
+    },
     protocol::{
         AttachmentKind, MAX_PUBLISHED_VISUAL_BYTES, MAX_VISUAL_DESCRIPTION_CHARS,
-        MAX_VISUAL_TITLE_CHARS, MIN_VISUAL_DESCRIPTION_CHARS, PreviewConsoleEntry, PreviewId,
-        PreviewResourceIssue, PreviewScriptException, PreviewVisualDiagnostics,
-        PublishVisualResult, SessionId, TurnId, VisualAssetBinding, VisualId, VisualMeasurements,
+        MAX_VISUAL_TITLE_CHARS, MIN_VISUAL_DESCRIPTION_CHARS, PreviewBrowserMode,
+        PreviewConsoleEntry, PreviewId, PreviewResourceIssue, PreviewScriptException,
+        PreviewVisualDiagnostics, PublishVisualResult, SessionId, SettingsSnapshot, TurnId,
+        VisualAssetBinding, VisualId, VisualMeasurements,
     },
     sessions::SessionStore,
     storage::{NewPublishedVisual, NewVisualAsset, StorageRepository},
@@ -66,6 +70,16 @@ pub const MAX_CAPTURE_HEIGHT_PX: u32 = 4_000;
 
 /// Default execution timeout per preview call (20 seconds).
 pub const DEFAULT_PREVIEW_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Default overall timeout for automatic preview browser preparation
+/// (600 seconds — below the 900-second harness ceiling so calls stay pending
+/// within provider timeouts without polling loops).
+pub const DEFAULT_PREVIEW_INSTALL_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Default heartbeat interval for MCP progress notifications during preview
+/// browser installation (15 seconds — well inside Claude's 60s and Copilot's
+/// 180s idle windows).
+pub const DEFAULT_PREVIEW_PROGRESS_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Default maximum concurrent previews allowed per Server.
 pub const DEFAULT_MAX_CONCURRENT_PREVIEWS: usize = 2;
@@ -120,7 +134,9 @@ pub enum PreviewError {
     InvalidInput(String),
     HtmlTooLarge { bytes: usize, limit: usize },
     ViewportHeightFeedbackLoop { detail: String },
+    AuthoringDisabled,
     BrowserUnavailable { reason: String, remedy: String },
+    BrowserInstallTimedOut(Duration),
     TimedOut(Duration),
     ConcurrencyBusy(Duration),
     ExecutionFailed(String),
@@ -143,9 +159,21 @@ impl fmt::Display for PreviewError {
                  or content-driven layout instead of viewport-height units \
                  ({VIEWPORT_HEIGHT_UNITS_DISPLAY})."
             ),
+            Self::AuthoringDisabled => write!(
+                f,
+                "HTML visual authoring is disabled on this server (`visuals.previewBrowser` is \
+                 `disabled`). {FALLBACK_NOTE}"
+            ),
             Self::BrowserUnavailable { reason, remedy } => write!(
                 f,
                 "Visual preview is unavailable: {reason}. {remedy} {FALLBACK_NOTE}"
+            ),
+            Self::BrowserInstallTimedOut(timeout) => write!(
+                f,
+                "Preparing the managed preview browser timed out after {:.1}s. Install it \
+                 explicitly with `shaman server preview-browser install` (or check \
+                 `shaman server preview-browser diagnose`). {FALLBACK_NOTE}",
+                timeout.as_secs_f64()
             ),
             Self::TimedOut(timeout) => write!(
                 f,
@@ -194,6 +222,7 @@ pub struct PreviewSuccess {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VisualPreviewConfig {
     pub timeout: Duration,
+    pub install_timeout: Duration,
     pub max_concurrent: usize,
     pub ttl: Duration,
     pub sweep_interval: Duration,
@@ -203,6 +232,7 @@ impl Default for VisualPreviewConfig {
     fn default() -> Self {
         Self {
             timeout: DEFAULT_PREVIEW_TIMEOUT,
+            install_timeout: DEFAULT_PREVIEW_INSTALL_TIMEOUT,
             max_concurrent: DEFAULT_MAX_CONCURRENT_PREVIEWS,
             ttl: DEFAULT_PREVIEW_TTL,
             sweep_interval: DEFAULT_PREVIEW_SWEEP_INTERVAL,
@@ -295,11 +325,235 @@ pub(crate) fn validate_publish_metadata(
     Ok((title, description))
 }
 
-/// Server-owned service coordinating validation, concurrency limits, execution
-/// timeouts, bounded diagnostics, and session-scoped unpublished preview storage.
+/// Policy-aware browser preparation coordinator used before a preview renders.
+///
+/// Respects the Server's live `visuals.previewBrowser` setting (`Automatic`,
+/// `Manual`, `Disabled`) and the injectable [`NetworkPolicyProbe`] for
+/// low-data / metered connections, coalescing concurrent automatic
+/// installations onto [`PreviewBrowserManager`]'s single shared verified
+/// installation while streaming actual [`InstallProgress`] updates.
+#[derive(Clone)]
+pub struct PreviewBrowserPreparer {
+    browser: PreviewBrowserManager,
+    network_policy: Arc<dyn NetworkPolicyProbe>,
+    settings: watch::Receiver<SettingsSnapshot>,
+}
+
+impl PreviewBrowserPreparer {
+    pub fn new(
+        browser: PreviewBrowserManager,
+        network_policy: Arc<dyn NetworkPolicyProbe>,
+        settings: watch::Receiver<SettingsSnapshot>,
+    ) -> Self {
+        Self {
+            browser,
+            network_policy,
+            settings,
+        }
+    }
+
+    pub async fn prepare(
+        &self,
+        timeout: Duration,
+        mut on_progress: impl FnMut(InstallProgress),
+    ) -> Result<(), PreviewError> {
+        let mode = self.settings.borrow().settings.visuals.preview_browser;
+        if mode == PreviewBrowserMode::Disabled {
+            return Err(PreviewError::AuthoringDisabled);
+        }
+
+        let browser = self.browser.clone();
+        let installed = tokio::task::spawn_blocking(move || browser.installed())
+            .await
+            .map_err(|error| {
+                PreviewError::ExecutionFailed(format!(
+                    "failed to inspect managed preview browser installation: {error}"
+                ))
+            })?;
+
+        let state = match installed {
+            Ok(InstalledState::Ready(_)) => return Ok(()),
+            Ok(state) => state,
+            Err(unsupported) => {
+                return Err(PreviewError::BrowserUnavailable {
+                    reason: unsupported.to_string(),
+                    remedy: "Interactive HTML previews require a supported host architecture."
+                        .to_owned(),
+                });
+            }
+        };
+
+        match mode {
+            PreviewBrowserMode::Disabled => Err(PreviewError::AuthoringDisabled),
+            PreviewBrowserMode::Manual => match state {
+                InstalledState::NotInstalled => Err(PreviewError::BrowserUnavailable {
+                    reason: "the managed preview browser is not installed and automatic \
+                             installation is set to manual (`visuals.previewBrowser` is `manual`)"
+                        .to_owned(),
+                    remedy: "Run `shaman server preview-browser install` (or switch \
+                             `visuals.previewBrowser` to `automatic`) and try again."
+                        .to_owned(),
+                }),
+                InstalledState::Corrupt { reason, .. } => Err(PreviewError::BrowserUnavailable {
+                    reason: format!(
+                        "the managed preview browser installation is corrupt ({reason}) and \
+                         automatic installation is set to manual (`visuals.previewBrowser` is \
+                         `manual`)"
+                    ),
+                    remedy: "Repair it with `shaman server preview-browser install --force` (or \
+                             check `shaman server preview-browser diagnose`)."
+                        .to_owned(),
+                }),
+                InstalledState::Ready(_) => Ok(()),
+            },
+            PreviewBrowserMode::Automatic => {
+                if let NetworkPolicy::Constrained { kind, reason } =
+                    self.network_policy.check().await
+                {
+                    return Err(PreviewError::BrowserUnavailable {
+                        reason: format!(
+                            "automatic preview browser download was skipped on this {kind} \
+                             connection ({reason})"
+                        ),
+                        remedy: "Connect to an unmetered network or run `shaman server \
+                                 preview-browser install` explicitly when ready."
+                            .to_owned(),
+                    });
+                }
+
+                let mut settings_rx = self.settings.clone();
+                // Mark the current snapshot seen so only subsequent live changes trigger cancellation.
+                let _ = settings_rx.borrow_and_update();
+
+                let install_outcome = tokio::select! {
+                    outcome = self.browser.install(InstallOptions { force: false }, &mut on_progress) => {
+                        outcome.map_err(map_install_error)?
+                    }
+                    () = tokio::time::sleep(timeout) => {
+                        return Err(PreviewError::BrowserInstallTimedOut(timeout));
+                    }
+                    changed_mode = wait_for_non_automatic_mode(&mut settings_rx) => {
+                        return match changed_mode {
+                            PreviewBrowserMode::Disabled => Err(PreviewError::AuthoringDisabled),
+                            PreviewBrowserMode::Manual => Err(PreviewError::BrowserUnavailable {
+                                reason: "automatic preview browser download was stopped because \
+                                         `visuals.previewBrowser` changed to `manual`"
+                                    .to_owned(),
+                                remedy: "Run `shaman server preview-browser install` to finish \
+                                         setup explicitly, or switch `visuals.previewBrowser` back \
+                                         to `automatic`."
+                                    .to_owned(),
+                            }),
+                            PreviewBrowserMode::Automatic => unreachable!("only resolves on non-automatic"),
+                        };
+                    }
+                };
+                let _ = install_outcome;
+
+                if self.settings.borrow().settings.visuals.preview_browser
+                    == PreviewBrowserMode::Disabled
+                {
+                    return Err(PreviewError::AuthoringDisabled);
+                }
+
+                Ok(())
+            }
+        }
+    }
+}
+
+async fn wait_for_non_automatic_mode(
+    settings_rx: &mut watch::Receiver<SettingsSnapshot>,
+) -> PreviewBrowserMode {
+    loop {
+        if settings_rx.changed().await.is_err() {
+            return std::future::pending().await;
+        }
+        let mode = settings_rx.borrow().settings.visuals.preview_browser;
+        if mode != PreviewBrowserMode::Automatic {
+            return mode;
+        }
+    }
+}
+
+fn map_install_error(error: InstallError) -> PreviewError {
+    match error {
+        InstallError::UnsupportedHost(unsupported) => PreviewError::BrowserUnavailable {
+            reason: unsupported.to_string(),
+            remedy: "Interactive HTML previews require a supported host architecture.".to_owned(),
+        },
+        InstallError::InvalidManifest(reason) => PreviewError::BrowserUnavailable {
+            reason: format!("the pinned preview browser manifest is invalid ({reason})"),
+            remedy: "Update Shaman or run `shaman server preview-browser diagnose`.".to_owned(),
+        },
+        InstallError::Permissions { path, reason } => PreviewError::BrowserUnavailable {
+            reason: format!(
+                "cannot write the managed preview browser under `{}` ({reason})",
+                path.display()
+            ),
+            remedy: "Check directory permissions and run `shaman server preview-browser diagnose`."
+                .to_owned(),
+        },
+        InstallError::Download(DownloadError::Network(reason)) => {
+            PreviewError::BrowserUnavailable {
+                reason: format!(
+                    "could not download the managed preview browser (the server may be offline or \
+                     unable to reach the download host: {reason})"
+                ),
+                remedy: "Retry once online, or preinstall with `shaman server preview-browser \
+                         install`."
+                    .to_owned(),
+            }
+        }
+        InstallError::Download(DownloadError::HttpStatus { status, url }) => {
+            PreviewError::BrowserUnavailable {
+                reason: format!("preview browser download from `{url}` failed with HTTP {status}"),
+                remedy: "Retry shortly, or run `shaman server preview-browser install`.".to_owned(),
+            }
+        }
+        InstallError::Download(DownloadError::Stalled(idle)) => PreviewError::BrowserUnavailable {
+            reason: format!(
+                "preview browser download stalled with no data for {:.1}s",
+                idle.as_secs_f64()
+            ),
+            remedy: "Check network connectivity and retry, or run `shaman server preview-browser \
+                     install`."
+                .to_owned(),
+        },
+        InstallError::Download(
+            error @ (DownloadError::LengthMismatch { .. } | DownloadError::ChecksumMismatch { .. }),
+        ) => PreviewError::BrowserUnavailable {
+            reason: format!("preview browser integrity verification failed ({error})"),
+            remedy: "Corrupted partial files were removed; retry the preview or run `shaman \
+                     server preview-browser install`."
+                .to_owned(),
+        },
+        InstallError::Download(error) => PreviewError::BrowserUnavailable {
+            reason: error.to_string(),
+            remedy: "Run `shaman server preview-browser install` or `shaman server \
+                     preview-browser diagnose`."
+                .to_owned(),
+        },
+        InstallError::Unpack(error) => PreviewError::BrowserUnavailable {
+            reason: format!("could not extract the preview browser archive ({error})"),
+            remedy: "Run `shaman server preview-browser install --force` or check disk space."
+                .to_owned(),
+        },
+        InstallError::Io(reason) => PreviewError::BrowserUnavailable {
+            reason: format!("could not prepare the managed preview browser ({reason})"),
+            remedy: "Run `shaman server preview-browser diagnose` for details.".to_owned(),
+        },
+    }
+}
+
+/// Server-owned service coordinating validation, browser preparation policy,
+/// concurrency limits, execution timeouts, bounded diagnostics, and
+/// session-scoped unpublished preview storage.
 #[derive(Clone)]
 pub struct VisualPreviewService {
     runner: Arc<dyn VisualPreviewRunner>,
+    preparer: Option<PreviewBrowserPreparer>,
+    settings: Option<watch::Receiver<SettingsSnapshot>>,
     semaphore: Arc<Semaphore>,
     store: store::PreviewStore,
     storage: Option<StorageRepository>,
@@ -316,6 +570,8 @@ impl VisualPreviewService {
         let max_concurrent = config.max_concurrent.max(1);
         Self {
             runner,
+            preparer: None,
+            settings: None,
             semaphore: Arc::new(Semaphore::new(max_concurrent)),
             store: store::PreviewStore::new(clock.clone(), config.ttl),
             storage: None,
@@ -335,12 +591,30 @@ impl VisualPreviewService {
         self
     }
 
+    pub fn with_browser_preparer(mut self, preparer: PreviewBrowserPreparer) -> Self {
+        self.settings = Some(preparer.settings.clone());
+        self.preparer = Some(preparer);
+        self
+    }
+
+    pub fn with_settings(mut self, settings: watch::Receiver<SettingsSnapshot>) -> Self {
+        self.settings = Some(settings);
+        self
+    }
+
     pub fn config(&self) -> VisualPreviewConfig {
         self.config
     }
 
-    /// Validates, renders, bounds diagnostics for, and stores a private
-    /// unpublished preview scoped to `session_id`.
+    fn is_disabled(&self) -> bool {
+        self.settings.as_ref().is_some_and(|rx| {
+            rx.borrow().settings.visuals.preview_browser == PreviewBrowserMode::Disabled
+        })
+    }
+
+    /// Validates, prepares the browser as policy permits, renders, bounds
+    /// diagnostics for, and stores a private unpublished preview scoped to
+    /// `session_id`.
     pub async fn preview_inline(
         &self,
         session_id: SessionId,
@@ -348,8 +622,15 @@ impl VisualPreviewService {
         html: String,
         viewport_width: Option<u32>,
     ) -> Result<PreviewSuccess, PreviewError> {
-        self.preview_inline_checked(session_id, turn_id, html, viewport_width, || true)
-            .await
+        self.preview_inline_with_progress(
+            session_id,
+            turn_id,
+            html,
+            viewport_width,
+            || true,
+            |_| {},
+        )
+        .await
     }
 
     /// Like [`Self::preview_inline`], discarding the rendered preview instead
@@ -364,8 +645,49 @@ impl VisualPreviewService {
         viewport_width: Option<u32>,
         still_live: impl FnOnce() -> bool,
     ) -> Result<PreviewSuccess, PreviewError> {
+        self.preview_inline_with_progress(
+            session_id,
+            turn_id,
+            html,
+            viewport_width,
+            still_live,
+            |_| {},
+        )
+        .await
+    }
+
+    /// Like [`Self::preview_inline_checked`], forwarding live managed preview
+    /// browser installation progress to `on_progress` before acquiring a render
+    /// concurrency slot.
+    pub async fn preview_inline_with_progress(
+        &self,
+        session_id: SessionId,
+        turn_id: Option<TurnId>,
+        html: String,
+        viewport_width: Option<u32>,
+        still_live: impl FnOnce() -> bool,
+        on_progress: impl FnMut(InstallProgress),
+    ) -> Result<PreviewSuccess, PreviewError> {
+        if self.is_disabled() {
+            return Err(PreviewError::AuthoringDisabled);
+        }
+
         let viewport_width = viewport_width.unwrap_or(DEFAULT_VIEWPORT_WIDTH_PX);
         validation::validate_inline_request(&html, viewport_width)?;
+
+        // Prepare the managed browser BEFORE acquiring the 2-slot render
+        // semaphore and BEFORE starting the 20-second render execution timeout,
+        // so concurrent callers share one verified installation without
+        // colliding with render concurrency caps or timing out mid-download.
+        if let Some(preparer) = &self.preparer {
+            preparer
+                .prepare(self.config.install_timeout, on_progress)
+                .await?;
+        }
+
+        if self.is_disabled() {
+            return Err(PreviewError::AuthoringDisabled);
+        }
 
         let (_in_flight, start_generation) = self.store.begin_render(session_id);
         let started = Instant::now();
@@ -953,6 +1275,7 @@ mod tests {
                 max_concurrent: 2,
                 ttl: Duration::from_secs(60),
                 sweep_interval: Duration::from_secs(60),
+                ..VisualPreviewConfig::default()
             },
         );
 

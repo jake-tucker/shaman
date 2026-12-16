@@ -237,10 +237,15 @@ impl MemberSummary {
                 server,
                 input,
                 output,
+                progress,
                 ..
             } if member.is_visual_preview() => {
                 let _ = (name, server);
-                Self::Invocation(shaman_protocol::format_preview_visual_label(input, output))
+                Self::Invocation(shaman_protocol::format_preview_visual_label(
+                    input,
+                    output,
+                    progress.as_deref(),
+                ))
             }
             Activity::ToolCall {
                 name,
@@ -541,6 +546,7 @@ mod tests {
             output_truncated: false,
             omitted_parts: 0,
             pictures: Vec::new(),
+            progress: None,
         };
         assert_eq!(
             MemberSummary::of(&tool, workspace).line(),

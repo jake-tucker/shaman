@@ -482,10 +482,11 @@ pub(crate) fn row(
             server,
             input,
             output,
+            progress,
             ..
         } => {
             let label = if activity.is_visual_preview() {
-                shaman_protocol::format_preview_visual_label(input, output)
+                shaman_protocol::format_preview_visual_label(input, output, progress.as_deref())
             } else if activity.is_visual_publication() {
                 shaman_protocol::format_publish_visual_label(input, output)
             } else {

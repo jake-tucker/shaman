@@ -24,11 +24,12 @@ use crate::{
     AsideVisibility, AutoReclaim, AutoSettle, BrokerForgeWrites, ClaudePermissionMode,
     CodexApprovalPolicy, CodexSandboxMode, CommandAutoExpand, CopilotPermissions, DerivationErrand,
     EffectiveSettings, FoldPosture, GroupPosture, LandingPage,
-    MAX_WRITING_STYLE_INSTRUCTIONS_CHARS, NotificationEvents, PenaltyThreshold, ProviderId,
-    ReasoningSummaryDetail, ReasoningVisibility, RelayAddressError, ScheduledCompactionSessions,
-    SessionContentWidth, SettingMutation, SettingScope, SidebarRowDensity, SidebarScope,
-    SidebarVisibility, TextSelectionCopy, TextSelectionPlainText, ToolCallVisibility, UpdateMode,
-    WritingStyle, holdable_relay_address, holdable_relay_addresses, parse_relay_address,
+    MAX_WRITING_STYLE_INSTRUCTIONS_CHARS, NotificationEvents, PenaltyThreshold, PreviewBrowserMode,
+    ProviderId, ReasoningSummaryDetail, ReasoningVisibility, RelayAddressError,
+    ScheduledCompactionSessions, SessionContentWidth, SettingMutation, SettingScope,
+    SidebarRowDensity, SidebarScope, SidebarVisibility, TextSelectionCopy, TextSelectionPlainText,
+    ToolCallVisibility, UpdateMode, WritingStyle, holdable_relay_address, holdable_relay_addresses,
+    parse_relay_address,
 };
 
 use keys::*;
@@ -93,6 +94,7 @@ pub mod keys {
     pub const COMPACTION_SCHEDULED_MINIMUM_PENALTY: &str = "compaction.scheduled.minimumPenalty";
     pub const COMPACTION_SCHEDULED_SESSIONS: &str = "compaction.scheduled.sessions";
     pub const UPDATES_MODE: &str = "updates.mode";
+    pub const VISUALS_PREVIEW_BROWSER: &str = "visuals.previewBrowser";
     pub const FORGE_HOSTS: &str = "forge.hosts";
     /// The group every Provider's Settings are keyed under, an ACP
     /// Provider's as `provider.<id>.<name>`.
@@ -1328,6 +1330,9 @@ fn in_force(mutation: &SettingMutation, settings: &EffectiveSettings) -> Setting
         }
         SettingMutation::UpdatesMode { .. } => SettingMutation::UpdatesMode {
             value: Some(settings.updates.mode),
+        },
+        SettingMutation::VisualsPreviewBrowser { .. } => SettingMutation::VisualsPreviewBrowser {
+            value: Some(settings.visuals.preview_browser),
         },
     }
 }
@@ -2810,6 +2815,53 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         ]),
         reset: SettingMutation::UpdatesMode { value: None },
     },
+    SettingDescriptor {
+        key: VISUALS_PREVIEW_BROWSER,
+        label: "Preview browser",
+        description: "How this server prepares the headless browser for HTML visual previews",
+        group: SettingGroup::General,
+        scope: SettingScope::Server,
+        sidekick: SidekickAccess::ReadOnly {
+            why: "whether this server downloads the preview browser or allows HTML visual \
+                  authoring is the user's alone to choose",
+        },
+        values: SettingValues::Fixed(&[
+            SettingChoice {
+                value: "automatic",
+                plain: Some(PlainWords {
+                    words: "Automatic",
+                    meaning: "Download and verify the preview browser on first preview, unless on \
+                              a low-data or metered connection",
+                }),
+                build_mutation: || SettingMutation::VisualsPreviewBrowser {
+                    value: Some(PreviewBrowserMode::Automatic),
+                },
+            },
+            SettingChoice {
+                value: "manual",
+                plain: Some(PlainWords {
+                    words: "Manual",
+                    meaning: "Use an installed preview browser and point to explicit setup when \
+                              missing",
+                }),
+                build_mutation: || SettingMutation::VisualsPreviewBrowser {
+                    value: Some(PreviewBrowserMode::Manual),
+                },
+            },
+            SettingChoice {
+                value: "disabled",
+                plain: Some(PlainWords {
+                    words: "Disabled",
+                    meaning: "Withhold HTML visual authoring tools while keeping Mermaid diagrams \
+                              and existing visuals usable",
+                }),
+                build_mutation: || SettingMutation::VisualsPreviewBrowser {
+                    value: Some(PreviewBrowserMode::Disabled),
+                },
+            },
+        ]),
+        reset: SettingMutation::VisualsPreviewBrowser { value: None },
+    },
 ];
 
 /// The Setting through which the user turns one Provider on or off, which is
@@ -3362,6 +3414,30 @@ mod tests {
                 SettingMutation::BrokerCrossWorkspaceSubagents { value: Some(false) },
             ]
         );
+    }
+
+    #[test]
+    fn visuals_preview_browser_is_a_server_setting_defaulting_to_automatic() {
+        let descriptor = setting(keys::VISUALS_PREVIEW_BROWSER);
+        assert_eq!(descriptor.label, "Preview browser");
+        assert_eq!(descriptor.scope, SettingScope::Server);
+        assert_eq!(descriptor.group, SettingGroup::General);
+        assert!(matches!(
+            descriptor.sidekick,
+            SidekickAccess::ReadOnly { .. }
+        ));
+        assert_eq!(
+            EffectiveSettings::default().visuals.preview_browser,
+            PreviewBrowserMode::Automatic
+        );
+        let choices = descriptor.values.named();
+        let values: Vec<&str> = choices.iter().map(|c| c.value).collect();
+        assert_eq!(values, vec!["automatic", "manual", "disabled"]);
+        let labels: Vec<&str> = choices
+            .iter()
+            .map(|c| c.plain.expect("plain label").words)
+            .collect();
+        assert_eq!(labels, vec!["Automatic", "Manual", "Disabled"]);
     }
 
     /// What Agents may change on a Forge is a Server Setting the user alone

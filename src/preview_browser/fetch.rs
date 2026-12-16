@@ -36,6 +36,65 @@ pub enum InstallProgress {
     Complete,
 }
 
+impl InstallProgress {
+    /// Concise, user-facing progress label suitable for live `preview_visual`
+    /// transcript rows and MCP progress messages.
+    pub fn display_label(&self) -> String {
+        match *self {
+            Self::Downloading {
+                received_bytes,
+                total_bytes,
+            } => {
+                if total_bytes > 0 {
+                    let clamped = received_bytes.min(total_bytes);
+                    let pct = ((clamped.saturating_mul(100)) / total_bytes).min(100);
+                    format!(
+                        "Downloading preview browser · {} ({pct}%)",
+                        format_transfer_progress(clamped, total_bytes)
+                    )
+                } else {
+                    "Downloading preview browser".to_owned()
+                }
+            }
+            Self::Verifying => "Verifying preview browser".to_owned(),
+            Self::Extracting => "Extracting preview browser".to_owned(),
+            Self::Complete => "Preview browser ready".to_owned(),
+        }
+    }
+
+    /// Whether this update represents a phase transition or terminal milestone
+    /// that callers should always emit without byte-level throttling.
+    pub fn is_phase_milestone(&self) -> bool {
+        match *self {
+            Self::Downloading {
+                received_bytes,
+                total_bytes,
+            } => received_bytes == 0 || (total_bytes > 0 && received_bytes >= total_bytes),
+            Self::Verifying | Self::Extracting | Self::Complete => true,
+        }
+    }
+}
+
+fn format_transfer_progress(received_bytes: u64, total_bytes: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    const KIB: u64 = 1024;
+    if total_bytes >= MIB {
+        format!(
+            "{:.1} / {:.1} MiB",
+            received_bytes as f64 / MIB as f64,
+            total_bytes as f64 / MIB as f64
+        )
+    } else if total_bytes >= KIB {
+        format!(
+            "{:.1} / {:.1} KiB",
+            received_bytes as f64 / KIB as f64,
+            total_bytes as f64 / KIB as f64
+        )
+    } else {
+        format!("{received_bytes} / {total_bytes} B")
+    }
+}
+
 /// Errors produced while downloading and verifying a pinned archive.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DownloadError {

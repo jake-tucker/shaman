@@ -186,6 +186,26 @@ impl std::fmt::Debug for SharedVisualPreviewRunner {
     }
 }
 
+/// Shared injectable low-data / metered network policy probe for [`ServerTimings`].
+#[derive(Clone)]
+pub struct SharedNetworkPolicyProbe(pub Arc<dyn crate::preview_browser::NetworkPolicyProbe>);
+
+impl std::fmt::Debug for SharedNetworkPolicyProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SharedNetworkPolicyProbe(..)")
+    }
+}
+
+/// Shared injectable managed preview browser manager for [`ServerTimings`].
+#[derive(Clone)]
+pub struct SharedPreviewBrowserManager(pub crate::preview_browser::PreviewBrowserManager);
+
+impl std::fmt::Debug for SharedPreviewBrowserManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SharedPreviewBrowserManager(..)")
+    }
+}
+
 /// Wall-clock intervals the server schedules against; injectable so tests can
 /// observe periodic behavior without waiting out production-scale delays.
 #[derive(Clone, Debug)]
@@ -536,6 +556,16 @@ pub struct ServerTimings {
     /// Injectable headless browser runner for `preview_visual` (`None` uses the
     /// real sandboxed Chrome Headless Shell managed beneath `data_dir`).
     pub visual_preview_runner: Option<SharedVisualPreviewRunner>,
+    /// Injectable managed preview browser manager for exercising controlled
+    /// downloads, verification, coalescing, and policy transitions without
+    /// fetching from the public internet.
+    pub preview_browser: Option<SharedPreviewBrowserManager>,
+    /// Injectable low-data / metered connection probe for automatic preview
+    /// browser installation (`None` uses [`crate::preview_browser::SystemNetworkPolicyProbe`]).
+    pub preview_network_policy: Option<SharedNetworkPolicyProbe>,
+    /// Heartbeat interval for MCP progress notifications during preview browser
+    /// installation so provider harnesses keep the call pending without polling.
+    pub visual_preview_progress_interval: Duration,
     /// Execution timeout, concurrency cap, and expiry TTL for `preview_visual`.
     pub visual_preview: crate::visual_preview::VisualPreviewConfig,
 }
@@ -637,6 +667,10 @@ impl Default for ServerTimings {
             wsl_env_binary: None,
             identity_test_override: None,
             visual_preview_runner: None,
+            preview_browser: None,
+            preview_network_policy: None,
+            visual_preview_progress_interval:
+                crate::visual_preview::DEFAULT_PREVIEW_PROGRESS_INTERVAL,
             visual_preview: crate::visual_preview::VisualPreviewConfig::default(),
         }
     }
@@ -2820,19 +2854,54 @@ async fn started(
         apart: config.data_dir().join("pushes"),
         shutdown: git_action_shutdown,
     });
-    let visual_preview_runner: Arc<dyn crate::visual_preview::VisualPreviewRunner> =
-        match &timings.visual_preview_runner {
-            Some(runner) => Arc::clone(&runner.0),
-            None => Arc::new(crate::visual_preview::RealVisualPreviewRunner::new(
-                crate::preview_browser::PreviewBrowserManager::new(config.data_dir()),
-            )),
+    let preview_network_policy: Arc<dyn crate::preview_browser::NetworkPolicyProbe> =
+        match &timings.preview_network_policy {
+            Some(probe) => Arc::clone(&probe.0),
+            None => Arc::new(crate::preview_browser::SystemNetworkPolicyProbe::new()),
         };
-    let visual_previews = crate::visual_preview::VisualPreviewService::new(
+    let (visual_preview_runner, preview_browser_manager): (
+        Arc<dyn crate::visual_preview::VisualPreviewRunner>,
+        Option<crate::preview_browser::PreviewBrowserManager>,
+    ) = match (&timings.visual_preview_runner, &timings.preview_browser) {
+        (Some(runner), injected_browser) => (
+            Arc::clone(&runner.0),
+            injected_browser.as_ref().map(|b| b.0.clone()),
+        ),
+        (None, Some(injected_browser)) => {
+            let manager = injected_browser.0.clone();
+            (
+                Arc::new(crate::visual_preview::RealVisualPreviewRunner::new(
+                    manager.clone(),
+                )),
+                Some(manager),
+            )
+        }
+        (None, None) => {
+            let manager = crate::preview_browser::PreviewBrowserManager::new(config.data_dir());
+            (
+                Arc::new(crate::visual_preview::RealVisualPreviewRunner::new(
+                    manager.clone(),
+                )),
+                Some(manager),
+            )
+        }
+    };
+    let mut visual_previews = crate::visual_preview::VisualPreviewService::new(
         visual_preview_runner,
         timings.clock.clone(),
         timings.visual_preview,
     )
-    .with_storage(repository.clone());
+    .with_storage(repository.clone())
+    .with_settings(settings.subscribe());
+    if let Some(browser_manager) = preview_browser_manager {
+        visual_previews = visual_previews.with_browser_preparer(
+            crate::visual_preview::PreviewBrowserPreparer::new(
+                browser_manager,
+                preview_network_policy,
+                settings.subscribe(),
+            ),
+        );
+    }
     sessions.set_visual_previews(visual_previews.clone());
     if !timings.visual_preview.sweep_interval.is_zero() {
         let sweep_previews = visual_previews.clone();
@@ -2872,6 +2941,7 @@ async fn started(
         .placing_calls_within(timings.broker_call_placed_within)
         .with_clock(timings.clock.clone())
         .with_visual_previews(visual_previews.clone())
+        .with_visual_preview_progress_interval(timings.visual_preview_progress_interval)
         .with_forge(
             forge_standing,
             pull_requests.clone(),
