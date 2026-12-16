@@ -1989,3 +1989,49 @@ fn the_wheel_moves_what_it_stands_over() {
     wheel(&mut desk, 5);
     assert_eq!(desk.app.issues().selected().unwrap().issue.key, "11");
 }
+
+#[test]
+fn issue_descriptions_and_comments_render_mermaid_and_toggle_independently() {
+    let mut whole = detail(summary("acme/widgets", "12", "Diagram review", 5));
+    whole.body = concat!(
+        "Architecture:\n\n",
+        "```mermaid\nstateDiagram-v2\n  [*] --> Open\n  Open --> Closed\n```\n\n",
+        "```mermaid\npie title Share\n  \"A\" : 10\n```"
+    )
+    .to_owned();
+    whole.comments[0].body = "```mermaid\nflowchart TD\n  A[Ask] --> B[Answer]\n```".to_owned();
+    let mut desk = Desk::reading(whole);
+
+    let buffer = rendered_application_buffer(&desk.app, WIDE.0, WIDE.1);
+    let screen = buffer_rows(&buffer).join("\n");
+    assert!(screen.contains("State diagram · Show source"), "{screen}");
+    assert!(
+        screen.contains("Open") && screen.contains("Closed"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("mermaid · Unsupported diagram type: pie"),
+        "{screen}"
+    );
+    assert!(screen.contains("Flowchart · Show source"), "{screen}");
+    assert!(
+        screen.contains("Ask") && screen.contains("Answer"),
+        "{screen}"
+    );
+
+    // Clicking the description diagram toggles only the description diagram to source.
+    left_click_at(
+        &mut desk.app,
+        text_position(&buffer, "State diagram · Show source"),
+    );
+    let toggled = desk.frame(WIDE);
+    assert!(
+        toggled.contains("mermaid · State diagram · Show diagram")
+            && toggled.contains("[*] --> Open"),
+        "issue description diagram should switch to source:\n{toggled}"
+    );
+    assert!(
+        toggled.contains("Flowchart · Show source") && !toggled.contains("A[Ask] --> B[Answer]"),
+        "comment diagram must stay rendered independently:\n{toggled}"
+    );
+}

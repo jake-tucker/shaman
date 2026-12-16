@@ -14,13 +14,42 @@ use crate::protocol::TextSelectionPlainText;
 pub(crate) struct SourceRange {
     node: usize,
     range: Range<usize>,
+    /// True when a painted replacement (such as a rendered Mermaid diagram)
+    /// represents `range` atomically rather than mapping byte-for-byte.
+    whole: bool,
 }
 
 impl SourceRange {
+    fn new(node: usize, range: Range<usize>) -> Self {
+        Self {
+            node,
+            range,
+            whole: false,
+        }
+    }
+
+    pub(crate) fn whole(&self) -> Self {
+        Self {
+            node: self.node,
+            range: self.range.clone(),
+            whole: true,
+        }
+    }
+
+    pub(crate) fn extend_to(&mut self, other: &Self) {
+        if self.node == other.node {
+            self.range.end = self.range.end.max(other.range.end);
+        }
+    }
+
     pub(crate) fn slice(&self, range: Range<usize>) -> Self {
+        if self.whole {
+            return self.clone();
+        }
         Self {
             node: self.node,
             range: self.range.start + range.start..self.range.start + range.end,
+            whole: false,
         }
     }
 }
@@ -137,10 +166,7 @@ impl Builder {
         if matches!(event, Event::Rule) {
             let text = "─".repeat(usize::from(content_width));
             let node = self.add(Kind::Rule, &text);
-            return Some(SourceRange {
-                node,
-                range: 0..text.len(),
-            });
+            return Some(SourceRange::new(node, 0..text.len()));
         }
         let (kind, text) = match event {
             Event::Start(tag) => {
@@ -191,7 +217,7 @@ impl Builder {
             Event::End(end) => {
                 let source = if matches!(end, pulldown_cmark::TagEnd::TableCell) {
                     let node = self.add(Kind::CellBoundary, " | ");
-                    Some(SourceRange { node, range: 0..3 })
+                    Some(SourceRange::new(node, 0..3))
                 } else {
                     None
                 };
@@ -208,10 +234,7 @@ impl Builder {
                 let number = super::footnote_number(&self.footnote_numbers, label.as_ref());
                 let text = format!("[{number}]");
                 let node = self.add(Kind::FootnoteReference(label.to_string()), &text);
-                return Some(SourceRange {
-                    node,
-                    range: 0..text.len(),
-                });
+                return Some(SourceRange::new(node, 0..text.len()));
             }
             Event::TaskListMarker(checked) => {
                 let item = self
@@ -234,10 +257,7 @@ impl Builder {
             let node = &mut self.document.nodes[parent];
             let start = node.text.len();
             node.text.push_str(text);
-            return Some(SourceRange {
-                node: parent,
-                range: start..node.text.len(),
-            });
+            return Some(SourceRange::new(parent, start..node.text.len()));
         }
         // The parser splits one run of prose at every character that might have
         // been syntax. Whether it needs escaping depends on what stands beside
@@ -249,16 +269,10 @@ impl Builder {
             let node = &mut self.document.nodes[last];
             let start = node.text.len();
             node.text.push_str(text);
-            return Some(SourceRange {
-                node: last,
-                range: start..node.text.len(),
-            });
+            return Some(SourceRange::new(last, start..node.text.len()));
         }
         let node = self.add(kind, text);
-        Some(SourceRange {
-            node,
-            range: 0..text.len(),
-        })
+        Some(SourceRange::new(node, 0..text.len()))
     }
 
     pub(super) fn finish(mut self) -> Document {
@@ -297,7 +311,9 @@ impl Document {
                     .push(source.range.clone());
             }
         }
+        let any_whole = ranges.iter().any(|source| source.whole);
         let code_only = single_content
+            && !any_whole
             && selected.len() == 1
             && selected
                 .keys()
@@ -314,7 +330,10 @@ impl Document {
             }
             return content;
         }
-        if single_content && let Some(block) = self.confining_block(&selected) {
+        if single_content
+            && !any_whole
+            && let Some(block) = self.confining_block(&selected)
+        {
             let mut content = crate::tui::ClipboardContent::markdown(
                 protect_block_start(
                     self.block_content(block, |id| self.fragment(id, &selected, false)),
@@ -792,8 +811,10 @@ fn selected_text(node: &Node, ranges: &[Range<usize>]) -> String {
         if range.start > end && node.text[end..range.start].chars().all(char::is_whitespace) {
             text.push_str(&node.text[end..range.start]);
         }
-        text.push_str(&node.text[range.start.max(end)..range.end]);
-        end = range.end;
+        if range.end > end {
+            text.push_str(&node.text[range.start.max(end)..range.end]);
+            end = range.end;
+        }
     }
     text
 }

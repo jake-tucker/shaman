@@ -145,7 +145,9 @@ pub(super) fn command_for_monitoring_subagent_view_event(event: InputEvent) -> O
 /// chord simply ends.
 pub(super) fn command_for_subagent_view_leader_event(event: InputEvent) -> Option<CommandId> {
     match command_for_leader_event(event) {
-        command @ Some(CommandId::InvokeSemantic(SemanticCommandId::AsideToggle)) => command,
+        command @ Some(CommandId::InvokeSemantic(
+            SemanticCommandId::AsideToggle | SemanticCommandId::DiagramSourceToggle,
+        )) => command,
         _ => Some(CommandId::CloseCommandMode),
     }
 }

@@ -140,9 +140,10 @@ use super::{
     text_editor::CaretMove,
     theme_picker::ThemePicker,
     transcript::{
-        ActivityVisibility, Grouping, InterventionRows, MessageStart, PendingPrompt,
-        TranscriptCache, TranscriptDisclosure, TranscriptFolds, TranscriptGroups,
-        TranscriptModelNames, TranscriptTurnFolds, TranscriptView, UnitKey, UnitStart,
+        ActivityVisibility, DiagramToggleRow, Grouping, InterventionRows, MessageStart,
+        PendingPrompt, TranscriptCache, TranscriptDiagramId, TranscriptDiagrams,
+        TranscriptDisclosure, TranscriptFolds, TranscriptGroups, TranscriptModelNames,
+        TranscriptTurnFolds, TranscriptView, UnitKey, UnitStart,
     },
     workspace_picker::{WorkspacePickerChoice, WorkspacePickerView},
     worktree_picker::{
@@ -407,6 +408,8 @@ pub(super) struct SessionInteraction {
     pub(super) anchor: Cell<Option<TranscriptAnchor>>,
     /// Rendering records the latest terminal geometry so semantic page commands can use it.
     pub(super) viewport: RefCell<Option<TranscriptViewport>>,
+    /// Per-diagram Mermaid source toggles for this Session's Transcript.
+    pub(super) diagrams: TranscriptDiagrams,
 }
 
 impl SessionInteraction {
@@ -417,6 +420,7 @@ impl SessionInteraction {
             follow_latest: Cell::new(true),
             anchor: Cell::new(None),
             viewport: RefCell::new(None),
+            diagrams: TranscriptDiagrams::default(),
         }
     }
 }
@@ -434,6 +438,7 @@ pub(super) struct TranscriptViewport {
     pub(super) maximum_scroll: usize,
     pub(super) message_starts: Vec<MessageStart>,
     pub(super) unit_starts: Vec<UnitStart>,
+    pub(super) diagram_toggles: Vec<DiagramToggleRow>,
     /// Terminal row the first projected transcript row was drawn on, with the
     /// count of rows below it and the horizontal Session Content Column, so a
     /// pointer position maps back to a transcript row without re-deriving the
@@ -445,6 +450,28 @@ pub(super) struct TranscriptViewport {
 }
 
 impl TranscriptViewport {
+    /// The toggleable Mermaid diagram whose header covers `position`, if any.
+    fn diagram_toggle_at(&self, position: Position) -> Option<TranscriptDiagramId> {
+        let row = self.transcript_row(position)?;
+        self.diagram_toggles
+            .iter()
+            .find(|toggle| toggle.contains(row))
+            .map(|toggle| toggle.id)
+    }
+
+    /// The toggleable Mermaid diagram a keyboard toggle acts on: the last
+    /// toggleable diagram currently visible in the viewport, or the last one in
+    /// the Transcript when scrolled past all diagram headers.
+    fn active_diagram_toggle(&self) -> Option<TranscriptDiagramId> {
+        let top = self.scroll_position;
+        let bottom = top.saturating_add(self.height);
+        self.diagram_toggles
+            .iter()
+            .rev()
+            .find(|toggle| toggle.row < bottom && toggle.row + toggle.row_count > top)
+            .or_else(|| self.diagram_toggles.last())
+            .map(|toggle| toggle.id)
+    }
     /// The transcript row drawn at `screen_row`, or `None` when that terminal
     /// row belongs to another part of the frame.
     fn transcript_row(&self, position: Position) -> Option<usize> {
@@ -3215,6 +3242,11 @@ impl TuiState {
         let view = self.model.view(reference)?;
         let provisional = self.pending_prompts(snapshot.session.id);
         let pairings = self.model.pairings();
+        let default_diagrams = TranscriptDiagrams::default();
+        let diagrams = self
+            .session_interactions
+            .get(reference)
+            .map_or(&default_diagrams, |interaction| &interaction.diagrams);
         Some(view.read(|folds, groups, turns| {
             self.transcript_cache.view_with_model_names(
                 self.model.transcript_plan(),
@@ -3229,6 +3261,7 @@ impl TuiState {
                     grouping: Grouping::of(&self.settings().transcript),
                 },
                 &self.attachment_previews,
+                diagrams,
                 theme,
                 width,
                 self.hyperlinks,
@@ -3343,6 +3376,17 @@ impl TuiState {
     fn current_interaction(&mut self) -> Option<&SessionInteraction> {
         let session = self.model.open().reference().cloned()?;
         Some(self.ensure_interaction(session))
+    }
+
+    /// The toggleable Mermaid diagram header drawn at `position`, if any.
+    fn diagram_toggle_at(&self, position: Position) -> Option<TranscriptDiagramId> {
+        let session = self.model.open().reference()?;
+        self.session_interactions
+            .get(session)?
+            .viewport
+            .borrow()
+            .as_ref()?
+            .diagram_toggle_at(position)
     }
 
     /// Toggles the disclosure of the unit drawn at `screen_row`: the Fold of
@@ -3938,6 +3982,7 @@ impl TuiState {
         let turns = TranscriptTurnFolds::default();
         // The reader's own first Prompt, which no one sent on their behalf.
         let pending = PendingPrompt::users(provisional.prompt().clone());
+        let diagrams = TranscriptDiagrams::default();
         Some(self.transcript_cache.view_with_model_names(
             self.model.transcript_plan(),
             self.model.transcript_generation(),
@@ -3951,6 +3996,7 @@ impl TuiState {
                 grouping: Grouping::of(&self.settings().transcript),
             },
             &self.attachment_previews,
+            &diagrams,
             theme,
             width,
             self.hyperlinks,
@@ -8071,6 +8117,10 @@ impl Application {
         if let Some(target) = self.transcript_hyperlink(position) {
             return self.invoke_semantic(SemanticCommandId::HyperlinkOpen.on_hyperlink(target));
         }
+        if let Some(diagram) = self.state.diagram_toggle_at(position) {
+            return self
+                .invoke_semantic(SemanticCommandId::DiagramSourceToggle.on_diagram(diagram));
+        }
         if let Some(invocation) = self.state.toggle_disclosure_at(position) {
             return self.invoke_semantic(invocation);
         }
@@ -8089,6 +8139,34 @@ impl Application {
             return Ok(ApplicationTransition::Continue);
         }
         self.invoke_semantic(SemanticCommandId::ComposerFocus)
+    }
+
+    fn toggle_diagram_source(&mut self, subject: SemanticSubject) {
+        self.state.close_composer_mode();
+        if self.state.model.issues().is_open() {
+            self.state.issues.toggle_active_diagram();
+            return;
+        }
+        let Some(session) = self.state.model.open().reference().cloned() else {
+            return;
+        };
+        let target = match subject {
+            SemanticSubject::Diagram(id) => Some(id),
+            _ => self
+                .state
+                .session_interactions
+                .get(&session)
+                .and_then(|interaction| {
+                    interaction
+                        .viewport
+                        .borrow()
+                        .as_ref()
+                        .and_then(TranscriptViewport::active_diagram_toggle)
+                }),
+        };
+        if let Some(id) = target {
+            self.state.ensure_interaction(session).diagrams.toggle(id);
+        }
     }
 
     /// Answers what one press of the Sidebar came to. A press mints no
@@ -10950,6 +11028,7 @@ impl Application {
             | SemanticSubject::Origin(_)
             | SemanticSubject::Hyperlink(_)
             | SemanticSubject::Attachment(_)
+            | SemanticSubject::Diagram(_)
             | SemanticSubject::Workspace { .. }
             | SemanticSubject::Text(_)
             | SemanticSubject::Relay(_) => ApplicationTransition::Continue,
@@ -11072,10 +11151,13 @@ impl Application {
             // change: a thumbnail's click target reaches it, and it does
             // nothing yet.
             SemanticCommandId::AttachmentOpen => Ok(ApplicationTransition::Continue),
+            SemanticCommandId::DiagramSourceToggle => {
+                self.toggle_diagram_source(invocation.subject);
+                Ok(ApplicationTransition::Continue)
+            }
             // Desktop-only Mermaid diagram and expanded viewer commands
             // (`only: Some(ClientKind::Desktop)` in the catalog).
             SemanticCommandId::DiagramExpand
-            | SemanticCommandId::DiagramSourceToggle
             | SemanticCommandId::DiagramCopySource
             | SemanticCommandId::DiagramCopyImage
             | SemanticCommandId::DiagramSaveSvg
@@ -12204,6 +12286,7 @@ impl Application {
                 | SemanticSubject::Origin(_)
                 | SemanticSubject::Hyperlink(_)
                 | SemanticSubject::Attachment(_)
+                | SemanticSubject::Diagram(_)
                 | SemanticSubject::Workspace { .. }
                 | SemanticSubject::Text(_)
                 | SemanticSubject::Relay(_) => ApplicationTransition::Continue,
@@ -12228,6 +12311,7 @@ impl Application {
                 | SemanticSubject::Origin(_)
                 | SemanticSubject::Hyperlink(_)
                 | SemanticSubject::Attachment(_)
+                | SemanticSubject::Diagram(_)
                 | SemanticSubject::Workspace { .. }
                 | SemanticSubject::Text(_)
                 | SemanticSubject::Relay(_) => ApplicationTransition::Continue,
@@ -12540,6 +12624,7 @@ impl Application {
                     | SemanticSubject::Origin(_)
                     | SemanticSubject::Hyperlink(_)
                     | SemanticSubject::Attachment(_)
+                    | SemanticSubject::Diagram(_)
                     | SemanticSubject::Workspace { .. }
                     | SemanticSubject::Text(_)
                     | SemanticSubject::Relay(_) => self.session_reference(),
@@ -12807,6 +12892,7 @@ impl Application {
                 | SemanticSubject::Questionnaire(_)
                 | SemanticSubject::Hyperlink(_)
                 | SemanticSubject::Attachment(_)
+                | SemanticSubject::Diagram(_)
                 | SemanticSubject::Workspace { .. }
                 | SemanticSubject::Text(_)
                 | SemanticSubject::Relay(_) => ApplicationTransition::Continue,

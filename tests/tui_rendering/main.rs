@@ -30,6 +30,7 @@ mod issues;
 mod issues_served;
 mod landing_notice;
 mod limited_remotes;
+mod mermaid;
 mod metrics;
 mod model_options;
 mod model_picker;

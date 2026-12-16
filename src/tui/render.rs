@@ -8672,6 +8672,7 @@ fn render_session_surface(
         maximum_scroll,
         message_starts: transcript_view.message_starts().to_vec(),
         unit_starts: transcript_view.unit_starts().to_vec(),
+        diagram_toggles: transcript_view.diagram_toggles().to_vec(),
         content_top: transcript_area.y.saturating_add(border_rows),
         content_rows: transcript_area.height.saturating_sub(border_rows),
         content_left: transcript_area.x,

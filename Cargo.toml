@@ -148,6 +148,9 @@ if-addrs = "0.15.0"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 libsqlite3-sys = { version = "0.38.2", features = ["bundled"] }
 pulldown-cmark = { workspace = true, features = ["html"] }
+# Renders Mermaid fenced blocks in TUI Markdown surfaces as Unicode text (issue #1213). Without its default `cli`
+# feature it compiles no CLI parser or terminal color probing.
+mmdflux = { version = "2.6.1", default-features = false }
 # Draws an Invite as a QR code for a phone to scan, in `/serve` and `shaman serve invite --qr`. Without its defaults it
 # compiles no image encoder and depends on nothing.
 qrcode = { version = "0.15.0", default-features = false, features = ["std"] }

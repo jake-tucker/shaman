@@ -10,7 +10,11 @@
 //! the issue stepped into, one at a time. The Sidebar and the Aside are left
 //! as they stood beneath it.
 
-use std::{cell::Cell, time::Duration};
+use std::{
+    cell::Cell,
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use crossterm::event::{
     Event as InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
@@ -50,6 +54,21 @@ const A_PAGE: usize = 10;
 /// How many rows one turn of the wheel moves.
 const WHEEL_ROWS: isize = 3;
 
+/// Which Markdown body of an open issue holds a Mermaid diagram.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum IssueDiagramScope {
+    Description,
+    Comment(String),
+}
+
+/// One Mermaid diagram inside an open issue's description or comment.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct IssueDiagramId {
+    pub at: IssueAt,
+    pub scope: IssueDiagramScope,
+    pub index: usize,
+}
+
 /// What a frame drew that a pointer may act on.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum IssuesTarget {
@@ -73,6 +92,9 @@ pub enum IssuesTarget {
     /// What an error's guidance offers.
     Guidance(GuidanceAction),
     Link(String),
+    /// Toggles one Mermaid diagram in the issue description or a comment
+    /// between Unicode drawing and source.
+    DiagramToggle(IssueDiagramId),
     /// A row of the sheet, by its place.
     SheetRow(usize),
     /// Somewhere on the sheet that does nothing.
@@ -219,6 +241,10 @@ pub(super) struct IssuesSurface {
     caret: FieldCaret<TextField>,
     /// Bodies already laid out as Markdown, kept while they are drawn.
     pub(super) rendered: std::cell::RefCell<super::render::issues::RenderedBodies>,
+    /// Per-diagram Mermaid source toggles in issue descriptions and comments.
+    pub(super) diagram_sources: HashMap<(IssueAt, IssueDiagramScope), HashSet<usize>>,
+    /// Toggleable Mermaid diagrams visible in the last rendered issue reader.
+    pub(super) visible_diagrams: std::cell::RefCell<Vec<IssueDiagramId>>,
 }
 
 impl Default for IssuesSurface {
@@ -246,6 +272,39 @@ impl Default for IssuesSurface {
             field_width: Cell::new(u16::MAX),
             caret: FieldCaret::default(),
             rendered: std::cell::RefCell::default(),
+            diagram_sources: HashMap::new(),
+            visible_diagrams: std::cell::RefCell::default(),
+        }
+    }
+}
+
+impl IssuesSurface {
+    pub(super) fn toggle_diagram(&mut self, id: IssueDiagramId) {
+        let key = (id.at, id.scope);
+        let entry = self.diagram_sources.entry(key.clone()).or_default();
+        if entry.remove(&id.index) {
+            if entry.is_empty() {
+                self.diagram_sources.remove(&key);
+            }
+        } else {
+            entry.insert(id.index);
+        }
+    }
+
+    pub(super) fn shown_diagrams(
+        &self,
+        at: &IssueAt,
+        scope: &IssueDiagramScope,
+    ) -> Option<&HashSet<usize>> {
+        self.diagram_sources
+            .get(&(at.clone(), scope.clone()))
+            .filter(|set| !set.is_empty())
+    }
+
+    pub(super) fn toggle_active_diagram(&mut self) {
+        let target = self.visible_diagrams.borrow().first().cloned();
+        if let Some(id) = target {
+            self.toggle_diagram(id);
         }
     }
 }
@@ -953,6 +1012,10 @@ impl Application {
             }
             IssuesTarget::Guidance(action) => browser.act_on(action),
             IssuesTarget::Link(url) => IssuesOutcome::OpenLink(url),
+            IssuesTarget::DiagramToggle(id) => {
+                self.state.issues.toggle_diagram(id);
+                IssuesOutcome::Nothing
+            }
             IssuesTarget::SheetRow(place) => {
                 browser.sheet_point(place);
                 IssuesOutcome::Nothing

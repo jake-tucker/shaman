@@ -727,7 +727,6 @@ fn client_only_commands_declare_their_client() {
         SemanticCommandId::SettingsRowDetailsToggle,
         SemanticCommandId::SettingsRowKeyCopy,
         SemanticCommandId::DiagramExpand,
-        SemanticCommandId::DiagramSourceToggle,
         SemanticCommandId::DiagramCopySource,
         SemanticCommandId::DiagramCopyImage,
         SemanticCommandId::DiagramSaveSvg,

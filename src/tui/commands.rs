@@ -38,6 +38,9 @@ pub(super) enum SemanticSubject {
     Hyperlink(String),
     /// One Attachment, named by the thumbnail a reader pressed.
     Attachment(AttachmentId),
+    /// One Mermaid diagram inside a Transcript unit, named by the toggle header
+    /// a reader pressed.
+    Diagram(super::transcript::TranscriptDiagramId),
     /// Typed text a command carries as its own payload rather than acting
     /// on anything already in view state — the Icon Picker's search insert is
     /// the first of these.
@@ -113,6 +116,9 @@ pub(super) trait InvokeOn {
     /// names by pressing its thumbnail.
     fn on_attachment(self, attachment_id: AttachmentId) -> SemanticInvocation;
 
+    /// This command invoked against one Mermaid diagram in the Transcript.
+    fn on_diagram(self, diagram: super::transcript::TranscriptDiagramId) -> SemanticInvocation;
+
     fn on_hyperlink(self, target: String) -> SemanticInvocation;
 
     /// This command invoked with typed text as its own payload, which is what
@@ -177,6 +183,13 @@ impl InvokeOn for SemanticCommandId {
         SemanticInvocation {
             id: self,
             subject: SemanticSubject::Attachment(attachment_id),
+        }
+    }
+
+    fn on_diagram(self, diagram: super::transcript::TranscriptDiagramId) -> SemanticInvocation {
+        SemanticInvocation {
+            id: self,
+            subject: SemanticSubject::Diagram(diagram),
         }
     }
 

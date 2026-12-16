@@ -3685,10 +3685,10 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         title: "Toggle diagram source",
         reach: SemanticReach::Client,
         description: "Switch one diagram between its rendered view and source",
-        only: Some(ClientKind::Desktop),
+        only: None,
         listed: None,
         slash: None,
-        terminal: None,
+        terminal: Some(TerminalBinding::after_leader(Chord::plain('d'), "Ctrl+X D")),
         window: None,
     },
     SemanticCommandDescriptor {
