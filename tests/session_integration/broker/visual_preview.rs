@@ -22,7 +22,9 @@ use shaman::{
         Activity, ActivityStatus, ApprovalPosture, ClaudePermissionMode, CodexApprovalPolicy,
         CodexSandboxMode, IssueInviteRequest, IssuedInvite, PREVIEW_VISUAL_TOOL,
         PUBLISH_VISUAL_TOOL, PeerGrantPreset, PreviewConsoleEntry, PreviewId, PreviewResourceIssue,
-        PreviewScriptException, PublishedVisualSummary, RedeemInviteRequest, Way,
+        PreviewScriptException, PublishVisualResult, PublishedVisualSummary, RedeemInviteRequest,
+        Way, session_visual_asset_path, session_visual_document_path, session_visual_path,
+        session_visual_still_path,
     },
     provider::{
         ProviderActivityId, ProviderEvent, ProviderSubagentId, ProviderSubagentStatus,
@@ -30,9 +32,9 @@ use shaman::{
     },
     server::{ServerClock, ServerConfig, ServerTimings, SharedVisualPreviewRunner},
     visual_preview::{
-        DEFAULT_VIEWPORT_WIDTH_PX, MAX_CAPTURE_HEIGHT_PX, MAX_INLINE_HTML_BYTES, PNG_SIGNATURE,
-        PreviewError, PreviewRenderOutput, PreviewRequest, VisualPreviewConfig,
-        VisualPreviewRunner,
+        DEFAULT_VIEWPORT_WIDTH_PX, MAX_CAPTURE_HEIGHT_PX, MAX_EMBEDDED_IMAGE_BYTES,
+        MAX_HTML_FILE_BYTES, MAX_INLINE_HTML_BYTES, PNG_SIGNATURE, PreviewError,
+        PreviewRenderOutput, PreviewRequest, VisualPreviewConfig, VisualPreviewRunner,
     },
 };
 use shaman_client_model::transcript::{FoldStep, MemberSummary, Opening};
@@ -2775,4 +2777,781 @@ async fn live_policy_change_during_network_probe_aborts_install_without_download
 
     hosted.server.shutdown().await.expect("shut down server");
     server_task.abort();
+}
+
+/// Preview runner that records every [`PreviewRequest`] (including rewritten
+/// HTML and captured local image assets) for Broker integration assertions.
+struct CapturingPreviewRunner {
+    requests: Arc<std::sync::Mutex<Vec<PreviewRequest>>>,
+}
+
+impl CapturingPreviewRunner {
+    fn new() -> (Arc<Self>, Arc<std::sync::Mutex<Vec<PreviewRequest>>>) {
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        (
+            Arc::new(Self {
+                requests: Arc::clone(&requests),
+            }),
+            requests,
+        )
+    }
+}
+
+#[async_trait]
+impl VisualPreviewRunner for CapturingPreviewRunner {
+    async fn render(
+        &self,
+        request: &PreviewRequest,
+        _timeout: Duration,
+    ) -> Result<PreviewRenderOutput, PreviewError> {
+        self.requests
+            .lock()
+            .expect("requests lock")
+            .push(request.clone());
+        Ok(PreviewRenderOutput {
+            png: minimal_png(),
+            viewport_width: request.viewport_width,
+            content_width: request.viewport_width,
+            content_height: 480,
+            captured_height: 480,
+            console: vec![],
+            console_truncated: false,
+            exceptions: vec![],
+            exceptions_truncated: false,
+            blocked_resources: vec![],
+            blocked_resources_truncated: false,
+            missing_resources: vec![],
+            missing_resources_truncated: false,
+        })
+    }
+}
+
+fn fixture_jpeg() -> Vec<u8> {
+    let mut out = Vec::new();
+    let img = image::RgbImage::from_pixel(6, 4, image::Rgb([0xd0, 0x55, 0x20]));
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(
+            &mut std::io::Cursor::new(&mut out),
+            image::ImageFormat::Jpeg,
+        )
+        .expect("encode fixture JPEG");
+    out
+}
+
+fn fixture_gif() -> Vec<u8> {
+    b"GIF89a\x02\x00\x02\x00\x00\x00\x00".to_vec()
+}
+
+fn fixture_webp() -> Vec<u8> {
+    let mut webp = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\0\0\0\0".to_vec();
+    webp.extend_from_slice(&[3, 0, 0, 3, 0, 0]);
+    webp
+}
+
+#[tokio::test]
+async fn file_backed_html_preview_captures_local_images_survives_edits_and_deletion_and_publishes_assets()
+ {
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let (clock, _hand) = ServerClock::manual();
+    let (runner, recorded_requests) = CapturingPreviewRunner::new();
+    let mut hosted = host_providers_with_timings(
+        state_dir.path(),
+        "broker-preview-file-assets",
+        None,
+        timings_with_runner(runner, clock, VisualPreviewConfig::default()),
+    )
+    .await;
+    let descriptor = hosted.server.descriptor().clone();
+    let workspace = hosted.workspace.path().to_owned();
+
+    let (session_a, handoff_a, _prov_a) = start_session(
+        &descriptor,
+        &mut hosted.claude,
+        &workspace,
+        default_selection(&claude_models()),
+    )
+    .await;
+    let (session_b, _handoff_b, _prov_b) = start_session(
+        &descriptor,
+        &mut hosted.claude,
+        &workspace,
+        default_selection(&claude_models()),
+    )
+    .await;
+
+    let mut client = McpClient::handed(&handoff_a);
+    client.initialize().await;
+
+    // Mutual exclusivity: neither `html` nor `file_path`, and both together, are refused.
+    let neither = client.refusal(PREVIEW_VISUAL_TOOL, json!({})).await;
+    assert!(
+        neither.contains("exactly one")
+            && neither.contains("html")
+            && neither.contains("file_path"),
+        "{neither}"
+    );
+    let both = client
+        .refusal(
+            PREVIEW_VISUAL_TOOL,
+            json!({
+                "html": "<p>inline</p>",
+                "file_path": workspace.join("chart.html"),
+            }),
+        )
+        .await;
+    assert!(both.contains("not both"), "{both}");
+
+    // Relative file_path is refused.
+    let relative = client
+        .refusal(
+            PREVIEW_VISUAL_TOOL,
+            json!({ "file_path": "charts/dashboard.html" }),
+        )
+        .await;
+    assert!(relative.contains("absolute path"), "{relative}");
+
+    // Write a multi-format HTML document with PNG, JPEG, GIF, and WebP images.
+    let charts_dir = workspace.join("charts");
+    let shared_dir = workspace.join("shared");
+    std::fs::create_dir_all(&charts_dir).unwrap();
+    std::fs::create_dir_all(&shared_dir).unwrap();
+
+    let png_bytes = minimal_png();
+    let jpg_bytes = fixture_jpeg();
+    let gif_bytes = fixture_gif();
+    let webp_bytes = fixture_webp();
+
+    let png_path = charts_dir.join("before shot.png");
+    let jpg_path = shared_dir.join("after.jpg");
+    let gif_path = charts_dir.join("pulse.gif");
+    let webp_path = charts_dir.join("backdrop.webp");
+    std::fs::write(&png_path, &png_bytes).unwrap();
+    std::fs::write(&jpg_path, &jpg_bytes).unwrap();
+    std::fs::write(&gif_path, &gif_bytes).unwrap();
+    std::fs::write(&webp_path, &webp_bytes).unwrap();
+
+    let html_path = charts_dir.join("dashboard.html");
+    std::fs::write(
+        &html_path,
+        r#"<!doctype html>
+<html>
+<head>
+  <style>
+    .hero { background-image: url("./backdrop.webp"); }
+  </style>
+</head>
+<body>
+  <div class="hero">
+    <img src="before%20shot.png" alt="Before">
+    <picture>
+      <source srcset="pulse.gif 1x, ../shared/after.jpg 2x">
+      <img src="../shared/after.jpg" alt="After">
+    </picture>
+    <svg width="20" height="20"><image href="pulse.gif" /></svg>
+  </div>
+</body>
+</html>"#,
+    )
+    .unwrap();
+
+    let preview = client
+        .call_tool(
+            PREVIEW_VISUAL_TOOL,
+            json!({ "file_path": html_path, "viewport_width": 840 }),
+        )
+        .await;
+    assert_png_image_block(&preview);
+    let preview_id = preview_id_of(&preview);
+    assert_eq!(preview["structuredContent"]["viewport_width"], json!(840));
+
+    // Verify runner received the 4 captured assets and zero original filenames/paths in HTML.
+    {
+        let requests = recorded_requests.lock().expect("requests lock");
+        assert_eq!(requests.len(), 1);
+        let req = &requests[0];
+        assert_eq!(req.assets.len(), 4);
+        for leaked in [
+            "before%20shot.png",
+            "before shot.png",
+            "after.jpg",
+            "pulse.gif",
+            "backdrop.webp",
+            "../shared",
+        ] {
+            assert!(
+                !req.html.contains(leaked),
+                "preview HTML must be independent of original path `{leaked}`: {}",
+                req.html
+            );
+        }
+    }
+
+    // Mutate and delete the original HTML file and EVERY image file BEFORE publishing!
+    std::fs::write(
+        &html_path,
+        "<html><body>MUTATED_AFTER_PREVIEW</body></html>",
+    )
+    .unwrap();
+    std::fs::write(&png_path, b"corrupted").unwrap();
+    std::fs::remove_file(&html_path).unwrap();
+    std::fs::remove_file(&png_path).unwrap();
+    std::fs::remove_file(&jpg_path).unwrap();
+    std::fs::remove_file(&gif_path).unwrap();
+    std::fs::remove_file(&webp_path).unwrap();
+
+    let pub_raw = client
+        .call_tool(
+            PUBLISH_VISUAL_TOOL,
+            json!({
+                "preview_id": preview_id.as_str(),
+                "title": "Screenshot comparison",
+                "description": "Before and after dashboard screenshots captured from local PNG, JPEG, GIF, and WebP files.",
+            }),
+        )
+        .await;
+    assert_ne!(pub_raw["isError"], json!(true), "{pub_raw}");
+    let published: PublishVisualResult =
+        serde_json::from_value(pub_raw["structuredContent"].clone())
+            .expect("decode PublishVisualResult");
+    assert_eq!(published.assets.len(), 4);
+    assert_eq!(
+        recorded_requests.lock().unwrap().len(),
+        1,
+        "publish_visual must never re-render or reread source files"
+    );
+
+    // Real authorized HTTP reader fetches summary, document, still, and every captured asset.
+    let http = crate::support::loopback_client();
+    let summary: PublishedVisualSummary = http
+        .get(format!(
+            "{}{}",
+            descriptor.base_url,
+            session_visual_path(session_a, &published.visual_id)
+        ))
+        .bearer_auth(&descriptor.token)
+        .send()
+        .await
+        .expect("fetch summary")
+        .json()
+        .await
+        .expect("parse summary");
+    assert_eq!(summary.assets.len(), 4);
+
+    let doc_text = http
+        .get(format!(
+            "{}{}",
+            descriptor.base_url,
+            session_visual_document_path(session_a, &published.visual_id)
+        ))
+        .bearer_auth(&descriptor.token)
+        .send()
+        .await
+        .expect("fetch document")
+        .text()
+        .await
+        .expect("read document");
+    assert!(!doc_text.contains("MUTATED_AFTER_PREVIEW"));
+    assert!(!doc_text.contains("before%20shot.png"));
+    assert!(!doc_text.contains("after.jpg"));
+
+    let mut fetched_by_mime = std::collections::HashMap::new();
+    for binding in &summary.assets {
+        assert!(doc_text.contains(&binding.key), "{binding:?}");
+        let resp = http
+            .get(format!(
+                "{}{}",
+                descriptor.base_url,
+                session_visual_asset_path(session_a, &published.visual_id, &binding.content_hash)
+            ))
+            .bearer_auth(&descriptor.token)
+            .send()
+            .await
+            .expect("fetch captured asset");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            binding.mime_type
+        );
+        let bytes = resp.bytes().await.expect("asset bytes").to_vec();
+        fetched_by_mime.insert(binding.mime_type.clone(), bytes);
+
+        // Foreign session B is denied access to session A's captured image asset.
+        let denied = http
+            .get(format!(
+                "{}{}",
+                descriptor.base_url,
+                session_visual_asset_path(session_b, &published.visual_id, &binding.content_hash)
+            ))
+            .bearer_auth(&descriptor.token)
+            .send()
+            .await
+            .expect("foreign asset request");
+        assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+    }
+
+    assert_eq!(fetched_by_mime.get("image/png"), Some(&png_bytes));
+    assert_eq!(fetched_by_mime.get("image/jpeg"), Some(&jpg_bytes));
+    assert_eq!(fetched_by_mime.get("image/gif"), Some(&gif_bytes));
+    assert_eq!(fetched_by_mime.get("image/webp"), Some(&webp_bytes));
+
+    let still_resp = http
+        .get(format!(
+            "{}{}",
+            descriptor.base_url,
+            session_visual_still_path(session_a, &published.visual_id)
+        ))
+        .bearer_auth(&descriptor.token)
+        .send()
+        .await
+        .expect("fetch still");
+    assert_eq!(still_resp.status(), StatusCode::OK);
+    assert!(
+        still_resp
+            .bytes()
+            .await
+            .unwrap()
+            .starts_with(&PNG_SIGNATURE)
+    );
+
+    hosted.server.shutdown().await.expect("shut down server");
+}
+
+#[tokio::test]
+async fn file_backed_preview_enforces_scope_restrictions_limits_and_unestablished_scope() {
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let outside = tempfile::tempdir().expect("outside dir");
+    let (clock, _hand) = ServerClock::manual();
+    let (runner, recorded_requests) = CapturingPreviewRunner::new();
+    let mut hosted = host_providers_with_timings(
+        state_dir.path(),
+        "broker-preview-file-security",
+        None,
+        timings_with_runner(runner, clock, VisualPreviewConfig::default()),
+    )
+    .await;
+    let descriptor = hosted.server.descriptor().clone();
+    let workspace = hosted.workspace.path().to_owned();
+
+    let (_session_id, handoff, _prov) = start_session(
+        &descriptor,
+        &mut hosted.claude,
+        &workspace,
+        default_selection(&claude_models()),
+    )
+    .await;
+    let mut client = McpClient::handed(&handoff);
+    client.initialize().await;
+
+    let outside_html = outside.path().join("secret.html");
+    let outside_png = outside.path().join("secret.png");
+    std::fs::write(&outside_html, "<p>outside secret</p>").unwrap();
+    std::fs::write(&outside_png, minimal_png()).unwrap();
+
+    // 1. Out-of-scope HTML file is refused.
+    let err = client
+        .refusal(PREVIEW_VISUAL_TOOL, json!({ "file_path": outside_html }))
+        .await;
+    assert!(err.contains("permitted scope"), "{err}");
+
+    // 2. Non-HTML file inside scope is refused.
+    let secret_env = workspace.join(".env");
+    std::fs::write(&secret_env, "API_KEY=secret").unwrap();
+    let err = client
+        .refusal(PREVIEW_VISUAL_TOOL, json!({ "file_path": secret_env }))
+        .await;
+    assert!(err.contains(".html"), "{err}");
+
+    // 3. Missing HTML file inside scope explains missing input.
+    let err = client
+        .refusal(
+            PREVIEW_VISUAL_TOOL,
+            json!({ "file_path": workspace.join("missing.html") }),
+        )
+        .await;
+    assert!(err.contains("Missing file"), "{err}");
+
+    // 4. Directory passed as HTML file explains inaccessible input.
+    let dir_as_html = workspace.join("folder.html");
+    std::fs::create_dir_all(&dir_as_html).unwrap();
+    let err = client
+        .refusal(PREVIEW_VISUAL_TOOL, json!({ "file_path": dir_as_html }))
+        .await;
+    assert!(err.contains("Inaccessible file"), "{err}");
+
+    // 5. Missing referenced image inside scope explains missing input.
+    let missing_img_html = workspace.join("missing-img.html");
+    std::fs::write(&missing_img_html, r#"<img src="./nope.png">"#).unwrap();
+    let err = client
+        .refusal(
+            PREVIEW_VISUAL_TOOL,
+            json!({ "file_path": missing_img_html }),
+        )
+        .await;
+    assert!(
+        err.contains("Missing file") && err.contains("./nope.png"),
+        "{err}"
+    );
+
+    // 6. Arbitrary local references & unapproved external scripts/styles are rejected.
+    std::fs::write(workspace.join("notes.txt"), "plain text").unwrap();
+    std::fs::write(workspace.join("disguised.png"), "<svg></svg>").unwrap();
+    std::fs::write(workspace.join("local.js"), "console.log(1)").unwrap();
+    std::fs::write(workspace.join("local.css"), "body{}").unwrap();
+    for (label, body) in [
+        (
+            "external script",
+            r#"<script src="https://cdn.example.com/lib.js"></script>"#,
+        ),
+        ("local script", r#"<script src="./local.js"></script>"#),
+        (
+            "external stylesheet",
+            r#"<link rel="stylesheet" href="https://cdn.example.com/s.css">"#,
+        ),
+        (
+            "local stylesheet",
+            r#"<link rel="stylesheet" href="./local.css">"#,
+        ),
+        (
+            "external @import",
+            r#"<style>@import "https://cdn.example.com/s.css";</style>"#,
+        ),
+        (
+            "local @import",
+            r#"<style>@import url("./local.css");</style>"#,
+        ),
+        ("local text img", r#"<img src="./notes.txt">"#),
+        ("svg disguised as png", r#"<img src="./disguised.png">"#),
+        (
+            "local iframe",
+            r#"<iframe src="./missing-img.html"></iframe>"#,
+        ),
+    ] {
+        let html_file = workspace.join("rejected.html");
+        std::fs::write(&html_file, body).unwrap();
+        let err = client
+            .refusal(PREVIEW_VISUAL_TOOL, json!({ "file_path": html_file }))
+            .await;
+        assert!(
+            err.contains("Blocked reference") || err.contains("Rejected local asset"),
+            "{label}: unexpected refusal: {err}"
+        );
+    }
+
+    // 7. Oversized HTML file (> 2 MiB) and oversized embedded image (> 10 MiB) are explained.
+    let huge_html = workspace.join("huge.html");
+    std::fs::write(&huge_html, "a".repeat(MAX_HTML_FILE_BYTES + 1)).unwrap();
+    let err = client
+        .refusal(PREVIEW_VISUAL_TOOL, json!({ "file_path": huge_html }))
+        .await;
+    assert!(err.contains("2 MiB"), "{err}");
+
+    let mut huge_img = fixture_gif();
+    huge_img.resize(MAX_EMBEDDED_IMAGE_BYTES + 1, 0);
+    std::fs::write(workspace.join("huge.gif"), &huge_img).unwrap();
+    let with_huge_img = workspace.join("with-huge-img.html");
+    std::fs::write(&with_huge_img, r#"<img src="./huge.gif">"#).unwrap();
+    let err = client
+        .refusal(PREVIEW_VISUAL_TOOL, json!({ "file_path": with_huge_img }))
+        .await;
+    assert!(err.contains("10 MiB"), "{err}");
+
+    // None of the rejected calls ever touched the preview runner.
+    assert_eq!(recorded_requests.lock().unwrap().len(), 0);
+
+    // 8. When caller scope cannot be established (working directory removed),
+    //    file_path and local image references are refused requiring inline assets,
+    //    while inline HTML with inline data URLs still succeeds!
+    let doomed_dir = tempfile::tempdir().expect("doomed dir");
+    let doomed_path = doomed_dir.path().to_owned();
+    let (_doomed_session, doomed_handoff, _doomed_prov) = start_session(
+        &descriptor,
+        &mut hosted.claude,
+        &doomed_path,
+        default_selection(&claude_models()),
+    )
+    .await;
+    let mut doomed_client = McpClient::handed(&doomed_handoff);
+    doomed_client.initialize().await;
+
+    // Remove the session's execution directory so scope can no longer be established.
+    drop(doomed_dir);
+
+    let err = doomed_client
+        .refusal(
+            PREVIEW_VISUAL_TOOL,
+            json!({ "file_path": doomed_path.join("report.html") }),
+        )
+        .await;
+    assert!(
+        err.contains("permitted file scope") && err.contains("inline"),
+        "{err}"
+    );
+
+    let err = doomed_client
+        .refusal(
+            PREVIEW_VISUAL_TOOL,
+            json!({ "html": r#"<img src="./shot.png"><p>needs inline</p>"# }),
+        )
+        .await;
+    assert!(
+        err.contains("permitted file scope") && err.contains("inline"),
+        "{err}"
+    );
+
+    let inline_ok = doomed_client
+        .call_tool(
+            PREVIEW_VISUAL_TOOL,
+            json!({ "html": r#"<img src="data:image/png;base64,iVBORw0KGgo="><p>inline ok</p>"# }),
+        )
+        .await;
+    assert_png_image_block(&inline_ok);
+    assert_eq!(recorded_requests.lock().unwrap().len(), 1);
+
+    hosted.server.shutdown().await.expect("shut down server");
+}
+
+#[tokio::test]
+async fn remote_file_backed_preview_reads_only_on_owning_server_and_never_opens_viewer_paths() {
+    let remote_state = tempfile::tempdir().expect("remote state dir");
+    let local_state = tempfile::tempdir().expect("local state dir");
+    let remote_workspace = tempfile::tempdir().expect("remote workspace");
+
+    let (remote_clock, _remote_hand) = ServerClock::manual();
+    let (remote_runner, remote_requests) = CapturingPreviewRunner::new();
+    let (remote_claude_rt, mut remote_claude) =
+        ControlledProvider::with_provider(ProviderId::new("claude"), claude_models());
+    let remote_config = ServerConfig::new(remote_state.path(), "broker-preview-remote-file-owner")
+        .expect("remote config")
+        .with_home_dir(crate::support::own_home(remote_state.path()));
+    let remote_server = crate::support::enabled_server::spawn_with_source_control(
+        remote_config,
+        vec![remote_claude_rt],
+        timings_with_runner(remote_runner, remote_clock, VisualPreviewConfig::default()),
+        Arc::new(shaman::source_control::GitSourceControl::default()),
+    )
+    .await
+    .expect("spawn remote server");
+    let remote_desc = remote_server.descriptor().clone();
+
+    mutate_setting(
+        &remote_desc,
+        SettingMutation::ServingBindAddress {
+            value: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        },
+    )
+    .await;
+    mutate_setting(
+        &remote_desc,
+        SettingMutation::ServingPort { value: Some(0) },
+    )
+    .await;
+    mutate_setting(
+        &remote_desc,
+        SettingMutation::ServingListener { value: Some(true) },
+    )
+    .await;
+    mutate_setting(
+        &remote_desc,
+        SettingMutation::ServingEnabled { value: Some(true) },
+    )
+    .await;
+    let serving_addr = timeout(PROGRESS_DEADLINE, async {
+        loop {
+            if let Some(addr) = remote_server.serving_address() {
+                break addr;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("remote serving listener binds");
+
+    let invite: IssuedInvite = crate::support::loopback_client()
+        .post(format!("{}/v1/pairing/invites", remote_desc.base_url))
+        .bearer_auth(&remote_desc.token)
+        .json(
+            &IssueInviteRequest::offering(vec![Way::Direct(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                serving_addr.port(),
+            ))])
+            .granting(PeerGrantPreset::Full.grant()),
+        )
+        .send()
+        .await
+        .expect("issue invite")
+        .json()
+        .await
+        .expect("decode invite");
+
+    let (local_clock, _local_hand) = ServerClock::manual();
+    let (local_runner, local_requests) = CapturingPreviewRunner::new();
+    let mut local = host_providers_with_timings(
+        local_state.path(),
+        "broker-preview-local-viewer",
+        None,
+        timings_with_runner(local_runner, local_clock, VisualPreviewConfig::default()),
+    )
+    .await;
+    let local_desc = local.server.descriptor().clone();
+
+    let redeem = crate::support::loopback_client()
+        .post(format!("{}/v1/pairing/remotes", local_desc.base_url))
+        .bearer_auth(&local_desc.token)
+        .json(&RedeemInviteRequest {
+            name: Some("workstation".to_owned()),
+            invite: invite.invite,
+            ways: Vec::new(),
+            pair_back: false,
+        })
+        .send()
+        .await
+        .expect("redeem invite");
+    assert_eq!(redeem.status(), StatusCode::OK);
+
+    // Create a viewer-only HTML file + image on the local/viewer machine.
+    let local_ws = local.workspace.path().to_owned();
+    let viewer_only_html = local_ws.join("viewer-only.html");
+    std::fs::write(
+        &viewer_only_html,
+        r#"<img src="./viewer.png"><p>viewer</p>"#,
+    )
+    .unwrap();
+    std::fs::write(local_ws.join("viewer.png"), minimal_png()).unwrap();
+
+    // Create the owning remote server's HTML file + image in remote_workspace.
+    let remote_png = minimal_png();
+    let remote_png_path = remote_workspace.path().join("remote-shot.png");
+    let remote_html_path = remote_workspace.path().join("remote-report.html");
+    std::fs::write(&remote_png_path, &remote_png).unwrap();
+    std::fs::write(
+        &remote_html_path,
+        r#"<!doctype html><main><img src="./remote-shot.png" alt="Remote shot"></main>"#,
+    )
+    .unwrap();
+
+    let (_caller_id, caller_handoff, _caller_prov) = start_session(
+        &local_desc,
+        &mut local.claude,
+        &local_ws,
+        default_selection(&claude_models()),
+    )
+    .await;
+    let mut caller_client = McpClient::handed(&caller_handoff);
+    caller_client.initialize().await;
+
+    let mut spawn_args = researcher("claude", "haiku", json!({}));
+    spawn_args["origin"] = json!("workstation");
+    spawn_args["directory"] = json!(remote_workspace.path());
+    let remote_subagent_id = caller_client.spawn_subagent(spawn_args).await;
+
+    let remote_start = timeout(PROGRESS_DEADLINE, remote_claude.next_start())
+        .await
+        .expect("remote subagent starts on serving server");
+    let remote_handoff = remote_start
+        .broker()
+        .expect("remote subagent gets Broker handoff on serving server")
+        .clone();
+    let _remote_provider = remote_start.succeed(identity_for(AgentSelection {
+        provider: ProviderId::new("claude"),
+        model: ModelId::new("haiku"),
+        options: Vec::new(),
+    }));
+    let mut remote_client = McpClient::handed(&remote_handoff);
+    remote_client.initialize().await;
+
+    // 1. Remote subagent previews its file on the owning Serving Server.
+    let preview = remote_client
+        .call_tool(
+            PREVIEW_VISUAL_TOOL,
+            json!({ "file_path": remote_html_path }),
+        )
+        .await;
+    assert_png_image_block(&preview);
+    let preview_id = preview_id_of(&preview);
+
+    // 2. Attempting to preview a path from the viewer's machine is strictly refused
+    //    on the owning Serving Server and NEVER touches the viewer's machine.
+    let viewer_path_refusal = remote_client
+        .refusal(
+            PREVIEW_VISUAL_TOOL,
+            json!({ "file_path": viewer_only_html }),
+        )
+        .await;
+    assert!(
+        viewer_path_refusal.contains("permitted scope"),
+        "{viewer_path_refusal}"
+    );
+    assert_eq!(local_requests.lock().unwrap().len(), 0);
+    assert_eq!(remote_requests.lock().unwrap().len(), 1);
+    assert_eq!(remote_requests.lock().unwrap()[0].assets.len(), 1);
+    assert!(
+        !remote_requests.lock().unwrap()[0]
+            .html
+            .contains("remote-shot.png"),
+        "rewritten HTML must not contain the owning machine's original path"
+    );
+
+    // 3. Delete remote source files, then publish and verify the Serving Server serves
+    //    the captured document and image bytes independently of the deleted files.
+    std::fs::remove_file(&remote_html_path).unwrap();
+    std::fs::remove_file(&remote_png_path).unwrap();
+
+    let pub_raw = remote_client
+        .call_tool(
+            PUBLISH_VISUAL_TOOL,
+            json!({
+                "preview_id": preview_id.as_str(),
+                "title": "Remote screenshot report",
+                "description": "Report authored on the remote workstation with a captured local PNG screenshot.",
+            }),
+        )
+        .await;
+    assert_ne!(pub_raw["isError"], json!(true), "{pub_raw}");
+    let published: PublishVisualResult =
+        serde_json::from_value(pub_raw["structuredContent"].clone())
+            .expect("decode remote PublishVisualResult");
+    assert_eq!(published.assets.len(), 1);
+
+    let http = crate::support::loopback_client();
+    let doc = http
+        .get(format!(
+            "{}{}",
+            remote_desc.base_url,
+            session_visual_document_path(remote_subagent_id, &published.visual_id)
+        ))
+        .bearer_auth(&remote_desc.token)
+        .send()
+        .await
+        .expect("fetch remote visual document")
+        .text()
+        .await
+        .expect("read remote document");
+    assert!(doc.contains(&published.assets[0].key));
+    assert!(!doc.contains("remote-shot.png"));
+
+    let asset_bytes = http
+        .get(format!(
+            "{}{}",
+            remote_desc.base_url,
+            session_visual_asset_path(
+                remote_subagent_id,
+                &published.visual_id,
+                &published.assets[0].content_hash
+            )
+        ))
+        .bearer_auth(&remote_desc.token)
+        .send()
+        .await
+        .expect("fetch remote captured image")
+        .bytes()
+        .await
+        .expect("read remote captured image");
+    assert_eq!(asset_bytes.as_ref(), remote_png.as_slice());
+
+    local.server.shutdown().await.expect("shut down local");
+    remote_server.shutdown().await.expect("shut down remote");
 }

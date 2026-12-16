@@ -19,6 +19,7 @@
 //!   lifecycle path deterministically without fetching or launching a browser.
 
 pub mod cdp;
+mod document;
 mod store;
 mod validation;
 
@@ -32,6 +33,11 @@ use async_trait::async_trait;
 use tokio::sync::{Semaphore, watch};
 
 pub use cdp::{RealVisualPreviewRunner, isolated_preview_args};
+pub(crate) use document::compact_file_basename;
+pub use document::{
+    CAPTURED_ASSET_PREFIX, MAX_EMBEDDED_IMAGE_BYTES, MAX_HTML_FILE_BYTES, PreparedPreviewDocument,
+    PreviewFileScope, PreviewInput, prepare_preview_document,
+};
 pub use store::{CapturedVisualAsset, StoredPreview};
 pub(crate) use validation::VIEWPORT_HEIGHT_UNITS_DISPLAY;
 
@@ -108,6 +114,7 @@ pub const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, 
 pub struct PreviewRequest {
     pub html: String,
     pub viewport_width: u32,
+    pub assets: Vec<CapturedVisualAsset>,
 }
 
 /// Raw capture and diagnostics produced by a [`VisualPreviewRunner`].
@@ -132,10 +139,54 @@ pub struct PreviewRenderOutput {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PreviewError {
     InvalidInput(String),
-    HtmlTooLarge { bytes: usize, limit: usize },
-    ViewportHeightFeedbackLoop { detail: String },
+    HtmlTooLarge {
+        bytes: usize,
+        limit: usize,
+    },
+    HtmlFileTooLarge {
+        bytes: usize,
+        limit: usize,
+    },
+    ImageTooLarge {
+        reference: String,
+        bytes: usize,
+        limit: usize,
+    },
+    DocumentTooLarge {
+        bytes: usize,
+        limit: usize,
+    },
+    ScopeUnavailable {
+        detail: String,
+    },
+    PathOutsideScope {
+        reference: String,
+        detail: String,
+    },
+    MissingFile {
+        reference: String,
+        detail: String,
+    },
+    InaccessibleFile {
+        reference: String,
+        detail: String,
+    },
+    DisallowedReference {
+        reference: String,
+        detail: String,
+    },
+    UnsupportedLocalAsset {
+        reference: String,
+        detail: String,
+    },
+    ViewportHeightFeedbackLoop {
+        detail: String,
+    },
     AuthoringDisabled,
-    BrowserUnavailable { reason: String, remedy: String },
+    BrowserUnavailable {
+        reason: String,
+        remedy: String,
+    },
     BrowserInstallTimedOut(Duration),
     TimedOut(Duration),
     ConcurrencyBusy(Duration),
@@ -150,8 +201,57 @@ impl fmt::Display for PreviewError {
             Self::HtmlTooLarge { bytes, limit } => write!(
                 f,
                 "Inline HTML is {bytes} bytes, exceeding the {} KiB limit ({limit} bytes). \
+                 Reduce the document size or pass an absolute HTML file path via `file_path` \
+                 (up to {} MiB).",
+                limit / 1024,
+                MAX_HTML_FILE_BYTES / (1024 * 1024)
+            ),
+            Self::HtmlFileTooLarge { bytes, limit } => write!(
+                f,
+                "HTML file is {bytes} bytes, exceeding the {} MiB limit ({limit} bytes). \
                  Reduce the document size or simplify the visual.",
-                limit / 1024
+                limit / (1024 * 1024)
+            ),
+            Self::ImageTooLarge {
+                reference,
+                bytes,
+                limit,
+            } => write!(
+                f,
+                "Embedded image `{reference}` is {bytes} bytes, exceeding the {} MiB per-image \
+                 limit ({limit} bytes). Resize or compress the image and try again.",
+                limit / (1024 * 1024)
+            ),
+            Self::DocumentTooLarge { bytes, limit } => write!(
+                f,
+                "Complete visual document is {bytes} bytes, exceeding the {} MiB limit ({limit} \
+                 bytes) excluding bundled libraries. Reduce the HTML or embedded image sizes and \
+                 try again.",
+                limit / (1024 * 1024)
+            ),
+            Self::ScopeUnavailable { detail } => write!(
+                f,
+                "Cannot establish this session's permitted file scope: {detail}. Pass inline HTML \
+                 with inline assets (`data:` URLs or inline SVG) instead."
+            ),
+            Self::PathOutsideScope { reference, detail } => write!(
+                f,
+                "Blocked path `{reference}`: {detail}. Only files inside this session's permitted \
+                 scope may be read; use inline assets (`data:` URLs) for anything outside it."
+            ),
+            Self::MissingFile { reference, detail } => {
+                write!(f, "Missing file `{reference}`: {detail}.")
+            }
+            Self::InaccessibleFile { reference, detail } => {
+                write!(f, "Inaccessible file `{reference}`: {detail}.")
+            }
+            Self::DisallowedReference { reference, detail } => {
+                write!(f, "Blocked reference `{reference}`: {detail}.")
+            }
+            Self::UnsupportedLocalAsset { reference, detail } => write!(
+                f,
+                "Rejected local asset `{reference}`: {detail}. Only PNG, JPEG, GIF, and WebP \
+                 local images may be embedded."
             ),
             Self::ViewportHeightFeedbackLoop { detail } => write!(
                 f,
@@ -711,12 +811,52 @@ impl VisualPreviewService {
         still_live: impl FnOnce() -> bool,
         on_progress: impl FnMut(InstallProgress),
     ) -> Result<PreviewSuccess, PreviewError> {
+        self.preview_with_progress(
+            session_id,
+            turn_id,
+            PreviewInput::InlineHtml(html),
+            None,
+            None,
+            viewport_width,
+            still_live,
+            on_progress,
+        )
+        .await
+    }
+
+    /// Validates and prepares either inline HTML or a permitted file-backed
+    /// HTML document (capturing any embedded local PNG, JPEG, GIF, or WebP
+    /// images inside `scope`), prepares the managed browser as policy permits,
+    /// renders in isolation, and stores the private session-scoped preview.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn preview_with_progress(
+        &self,
+        session_id: SessionId,
+        turn_id: Option<TurnId>,
+        input: PreviewInput,
+        scope: Option<PreviewFileScope>,
+        scope_unavailable_reason: Option<String>,
+        viewport_width: Option<u32>,
+        still_live: impl FnOnce() -> bool,
+        on_progress: impl FnMut(InstallProgress),
+    ) -> Result<PreviewSuccess, PreviewError> {
         if self.is_disabled() {
             return Err(PreviewError::AuthoringDisabled);
         }
 
         let viewport_width = viewport_width.unwrap_or(DEFAULT_VIEWPORT_WIDTH_PX);
-        validation::validate_inline_request(&html, viewport_width)?;
+        let prepared = tokio::task::spawn_blocking(move || {
+            prepare_preview_document(
+                &input,
+                viewport_width,
+                scope.as_ref(),
+                scope_unavailable_reason.as_deref(),
+            )
+        })
+        .await
+        .map_err(|error| {
+            PreviewError::ExecutionFailed(format!("failed to prepare preview document: {error}"))
+        })??;
 
         // Prepare the managed browser BEFORE acquiring the 2-slot render
         // semaphore and BEFORE starting the 20-second render execution timeout,
@@ -748,8 +888,9 @@ impl VisualPreviewService {
             .ok_or(PreviewError::TimedOut(self.config.timeout))?;
 
         let request = PreviewRequest {
-            html: html.clone(),
+            html: prepared.html.clone(),
             viewport_width,
+            assets: prepared.assets.clone(),
         };
         let rendered = tokio::time::timeout(remaining, self.runner.render(&request, remaining))
             .await
@@ -829,9 +970,9 @@ impl VisualPreviewService {
             id: preview_id.clone(),
             session_id,
             turn_id,
-            html: Arc::from(html),
+            html: Arc::from(prepared.html),
             png: Arc::from(rendered.png.as_slice()),
-            assets: Vec::new(),
+            assets: prepared.assets,
             viewport_width,
             content_width,
             content_height,

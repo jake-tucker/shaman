@@ -41,9 +41,9 @@ use tokio::{
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use super::{
-    MAX_CAPTURE_HEIGHT_PX, MAX_CONSOLE_ENTRIES, MAX_EXCEPTION_ENTRIES, MAX_RESOURCE_ISSUES,
-    MAX_RESOURCE_URL_CHARS, PreviewError, PreviewRenderOutput, PreviewRequest, VisualPreviewRunner,
-    is_valid_png, truncate_chars,
+    CapturedVisualAsset, MAX_CAPTURE_HEIGHT_PX, MAX_CONSOLE_ENTRIES, MAX_EXCEPTION_ENTRIES,
+    MAX_RESOURCE_ISSUES, MAX_RESOURCE_URL_CHARS, PreviewError, PreviewRenderOutput, PreviewRequest,
+    VisualPreviewRunner, is_valid_png, truncate_chars,
 };
 use crate::{
     preview_browser::{
@@ -54,20 +54,26 @@ use crate::{
     protocol::{PreviewConsoleEntry, PreviewResourceIssue, PreviewScriptException},
 };
 
-/// Synthetic origin used to serve the single isolated inline HTML document via
-/// CDP `Fetch.fulfillRequest`. Never resolves on any network (`.invalid` TLD).
+/// Synthetic origin base used to serve the isolated HTML document and its
+/// memory-captured image assets via CDP `Fetch.fulfillRequest`. Never resolves
+/// on any network (`.invalid` TLD).
+const PREVIEW_ORIGIN_BASE: &str = "https://preview.shaman.invalid/";
+
+/// Synthetic URL of the single isolated HTML document.
 const PREVIEW_ORIGIN_URL: &str = "https://preview.shaman.invalid/index.html";
 
 /// Strict Content-Security-Policy header applied to the previewed document.
 ///
 /// `sandbox allow-scripts` gives the page an opaque (`null`) origin that
 /// denies storage, cookies, popups, forms, and top-level navigation while
-/// still allowing local JS, DOM, SVG, Canvas, and CSS animations.
+/// still allowing local JS, DOM, SVG, Canvas, and CSS animations. Captured
+/// local images are served strictly from memory under
+/// `https://preview.shaman.invalid/assets/`.
 pub const PREVIEW_CSP_HEADER: &str = "sandbox allow-scripts; \
     default-src 'none'; \
     script-src 'unsafe-inline'; \
     style-src 'unsafe-inline'; \
-    img-src data: blob:; \
+    img-src https://preview.shaman.invalid/assets/ data: blob:; \
     font-src data: blob:; \
     media-src data: blob:; \
     connect-src 'none'; \
@@ -449,6 +455,7 @@ struct CdpClient {
     next_id: u64,
     page_session_id: Option<String>,
     html_base64: String,
+    captured_assets: HashMap<String, (String, String)>,
     initial_document_served: bool,
     load_fired: bool,
     stopped_frames: HashSet<String>,
@@ -466,7 +473,11 @@ struct CdpClient {
 }
 
 impl CdpClient {
-    async fn connect(ws_url: &str, html: &str) -> Result<Self, PreviewError> {
+    async fn connect(
+        ws_url: &str,
+        html: &str,
+        assets: &[CapturedVisualAsset],
+    ) -> Result<Self, PreviewError> {
         let addr = parse_loopback_ws_addr(ws_url)?;
         let tcp = tokio::net::TcpStream::connect(addr)
             .await
@@ -482,11 +493,13 @@ impl CdpClient {
                     "failed to connect to preview browser DevTools endpoint: {error}"
                 ))
             })?;
+        let captured_assets = build_captured_asset_map(assets);
         Ok(Self {
             ws,
             next_id: 1,
             page_session_id: None,
             html_base64: base64::engine::general_purpose::STANDARD.encode(html.as_bytes()),
+            captured_assets,
             initial_document_served: false,
             load_fired: false,
             stopped_frames: HashSet::new(),
@@ -640,6 +653,26 @@ impl CdpClient {
                                     { "name": "Cache-Control", "value": "no-store" },
                                 ],
                                 "body": self.html_base64,
+                            }),
+                        )
+                        .await?;
+                } else if matches!(resource_type.as_str(), "Image" | "Media" | "Other")
+                    && let Some((mime_type, body_b64)) = self.captured_assets.get(&url).cloned()
+                {
+                    let _ = self
+                        .send_raw(
+                            sid.as_deref(),
+                            "Fetch.fulfillRequest",
+                            json!({
+                                "requestId": request_id,
+                                "responseCode": 200,
+                                "responseHeaders": [
+                                    { "name": "Content-Type", "value": mime_type },
+                                    { "name": "X-Content-Type-Options", "value": "nosniff" },
+                                    { "name": "Cache-Control", "value": "no-store" },
+                                    { "name": "Access-Control-Allow-Origin", "value": "*" },
+                                ],
+                                "body": body_b64,
                             }),
                         )
                         .await?;
@@ -840,7 +873,7 @@ async fn drive_cdp_session(
     ws_url: &str,
     request: &PreviewRequest,
 ) -> Result<PreviewRenderOutput, PreviewError> {
-    let mut cdp = CdpClient::connect(ws_url, &request.html).await?;
+    let mut cdp = CdpClient::connect(ws_url, &request.html, &request.assets).await?;
 
     let context_id = cdp
         .send_command(
@@ -1201,6 +1234,17 @@ async fn measure_in_isolated_world(
     })
 }
 
+fn build_captured_asset_map(assets: &[CapturedVisualAsset]) -> HashMap<String, (String, String)> {
+    assets
+        .iter()
+        .map(|asset| {
+            let url = format!("{PREVIEW_ORIGIN_BASE}{}", asset.key.trim_start_matches('/'));
+            let body = base64::engine::general_purpose::STANDARD.encode(&asset.bytes);
+            (url, (asset.mime_type.clone(), body))
+        })
+        .collect()
+}
+
 fn format_console_args(args: Option<&Vec<Value>>) -> String {
     let Some(args) = args else {
         return String::new();
@@ -1392,7 +1436,31 @@ mod tests {
         assert!(PREVIEW_CSP_HEADER.contains("sandbox allow-scripts"));
         assert!(!PREVIEW_CSP_HEADER.contains("allow-same-origin"));
         assert!(PREVIEW_CSP_HEADER.contains("default-src 'none'"));
+        assert!(
+            PREVIEW_CSP_HEADER
+                .contains("img-src https://preview.shaman.invalid/assets/ data: blob:")
+        );
         assert!(PREVIEW_CSP_HEADER.contains("connect-src 'none'"));
         assert!(PREVIEW_CSP_HEADER.contains("frame-src 'none'"));
+    }
+
+    #[test]
+    fn captured_asset_map_keys_synthetic_origin_urls_from_memory() {
+        let map = build_captured_asset_map(&[CapturedVisualAsset {
+            key: "assets/deadbeef.png".to_owned(),
+            content_hash: "deadbeef".to_owned(),
+            mime_type: "image/png".to_owned(),
+            bytes: Arc::from(&b"png-bytes"[..]),
+        }]);
+        let (mime, body) = map
+            .get("https://preview.shaman.invalid/assets/deadbeef.png")
+            .expect("synthetic origin URL registered");
+        assert_eq!(mime, "image/png");
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(body)
+                .unwrap(),
+            b"png-bytes"
+        );
     }
 }

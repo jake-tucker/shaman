@@ -14,15 +14,35 @@ pub(crate) const VIEWPORT_HEIGHT_UNITS: [&str; 10] = [
 pub(crate) const VIEWPORT_HEIGHT_UNITS_DISPLAY: &str =
     "vh, dvh, svh, lvh, vb, dvb, svb, lvb, vmin, vmax";
 
-/// Validates inline HTML content and viewport width before launching any
-/// browser work.
-pub(crate) fn validate_inline_request(html: &str, viewport_width: u32) -> Result<(), PreviewError> {
+/// Validates `viewport_width` against the supported CSS pixel bounds.
+pub(crate) fn validate_viewport_width(viewport_width: u32) -> Result<(), PreviewError> {
     if !(MIN_VIEWPORT_WIDTH_PX..=MAX_VIEWPORT_WIDTH_PX).contains(&viewport_width) {
         return Err(PreviewError::InvalidInput(format!(
             "viewport_width must be between {MIN_VIEWPORT_WIDTH_PX} and {MAX_VIEWPORT_WIDTH_PX} \
              CSS pixels; got {viewport_width}."
         )));
     }
+    Ok(())
+}
+
+/// Rejects CSS viewport-height units that create resizing feedback loops.
+pub(crate) fn reject_viewport_height_units(html: &str) -> Result<(), PreviewError> {
+    if let Some(offending) = find_viewport_height_unit_in_html(html) {
+        return Err(PreviewError::ViewportHeightFeedbackLoop {
+            detail: format!(
+                "CSS uses viewport-height unit `{offending}` (rejected units: \
+                 {VIEWPORT_HEIGHT_UNITS_DISPLAY}), which causes resizing feedback loops when \
+                 visuals auto-size to their content height"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Validates inline HTML content and viewport width before launching any
+/// browser work.
+pub(crate) fn validate_inline_request(html: &str, viewport_width: u32) -> Result<(), PreviewError> {
+    validate_viewport_width(viewport_width)?;
     if html.trim().is_empty() {
         return Err(PreviewError::InvalidInput(
             "html must be a non-empty inline HTML document.".to_owned(),
@@ -35,16 +55,7 @@ pub(crate) fn validate_inline_request(html: &str, viewport_width: u32) -> Result
             limit: MAX_INLINE_HTML_BYTES,
         });
     }
-    if let Some(offending) = find_viewport_height_unit_in_html(html) {
-        return Err(PreviewError::ViewportHeightFeedbackLoop {
-            detail: format!(
-                "CSS uses viewport-height unit `{offending}` (rejected units: \
-                 {VIEWPORT_HEIGHT_UNITS_DISPLAY}), which causes resizing feedback loops when \
-                 visuals auto-size to their content height"
-            ),
-        });
-    }
-    Ok(())
+    reject_viewport_height_units(html)
 }
 
 /// Scans `<style>` blocks and inline `style="..."` / `style='...'` attributes

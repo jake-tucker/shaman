@@ -1,9 +1,13 @@
 //! `preview_visual`: the Broker Tool through which an Agent asks the owning
-//! Server to render a self-contained inline HTML document in strict isolation
-//! and return a session-scoped preview ID, an actual PNG content block, and
+//! Server to render an inline HTML document or permitted HTML file (with
+//! embedded local PNG, JPEG, GIF, or WebP images) in strict isolation and
+//! return a session-scoped preview ID, an actual PNG content block, and
 //! compact bounded diagnostics.
 
-use std::time::{Duration, Instant};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use base64::Engine as _;
 use serde_json::{Map, Value, json};
@@ -17,27 +21,34 @@ use super::{
 use crate::{
     preview_browser::InstallProgress,
     protocol::{
-        MAX_VISUAL_DESCRIPTION_CHARS, MAX_VISUAL_TITLE_CHARS, MIN_VISUAL_DESCRIPTION_CHARS,
-        PreviewId,
+        MAX_PUBLISHED_VISUAL_BYTES, MAX_VISUAL_DESCRIPTION_CHARS, MAX_VISUAL_TITLE_CHARS,
+        MIN_VISUAL_DESCRIPTION_CHARS, PreviewId,
     },
     visual_preview::{
-        DEFAULT_VIEWPORT_WIDTH_PX, MAX_CAPTURE_HEIGHT_PX, MAX_INLINE_HTML_BYTES,
-        MAX_VIEWPORT_WIDTH_PX, MIN_VIEWPORT_WIDTH_PX, VIEWPORT_HEIGHT_UNITS_DISPLAY,
+        DEFAULT_VIEWPORT_WIDTH_PX, MAX_CAPTURE_HEIGHT_PX, MAX_EMBEDDED_IMAGE_BYTES,
+        MAX_HTML_FILE_BYTES, MAX_INLINE_HTML_BYTES, MAX_VIEWPORT_WIDTH_PX, MIN_VIEWPORT_WIDTH_PX,
+        PreviewFileScope, PreviewInput, VIEWPORT_HEIGHT_UNITS_DISPLAY, compact_file_basename,
         format_compact_bytes, truncate_chars,
     },
 };
 
 pub(super) const DESCRIPTION: &str = "\
-Render a self-contained inline HTML document privately on the owning server inside an isolated, \
-sandboxed headless browser and return a session-scoped preview_id, a PNG screenshot content block, \
-measured dimensions, and bounded diagnostics. Takes \"html\" (required string, up to 512 KiB) and \
-optional \"viewport_width\" (integer 240-1600 CSS pixels, default 760, the desktop transcript \
-width). The preview runs offline with network, filesystem, host APIs, credentials, navigation, and \
-Broker access denied; viewport-height sizing units (vh, dvh, svh, lvh, vb, dvb, svb, lvb, vmin, \
-vmax) are rejected to prevent resize feedback loops. Screenshots are capped at 4,000 px high \
-(setting \"truncated\": true when content is taller). Unpublished previews remain private to your \
-session and are discarded when your turn settles. If the preview browser is unavailable, use \
-Mermaid diagrams or ordinary Markdown instead.";
+Render an inline HTML document or a permitted HTML file privately on the owning server inside an \
+isolated, sandboxed headless browser and return a session-scoped preview_id, a PNG screenshot \
+content block, measured dimensions, and bounded diagnostics. Pass exactly one of \"html\" (inline \
+UTF-8 HTML string, up to 512 KiB) or \"file_path\" (absolute path to an .html or .htm file on the \
+owning server within this session's permitted scope, up to 2 MiB), plus optional \"viewport_width\" \
+(integer 240-1600 CSS pixels, default 760, the desktop transcript width). Permitted local PNG, \
+JPEG, GIF, and WebP images within the session's scope (up to 10 MiB each; 25 MiB complete document \
+excluding bundled libraries) are captured at preview time so the visual remains independent of \
+later file edits or deletions. Arbitrary local references and unapproved external scripts or styles \
+are rejected; when scope cannot be established, pass inline HTML with inline assets. The preview \
+runs offline with network, filesystem, host APIs, credentials, navigation, and Broker access \
+denied; viewport-height sizing units (vh, dvh, svh, lvh, vb, dvb, svb, lvb, vmin, vmax) are \
+rejected to prevent resize feedback loops. Screenshots are capped at 4,000 px high (setting \
+\"truncated\": true when content is taller). Unpublished previews remain private to your session \
+and are discarded when your turn settles. If the preview browser is unavailable, use Mermaid \
+diagrams or ordinary Markdown instead.";
 
 pub(super) fn input_schema() -> Value {
     json!({
@@ -47,9 +58,23 @@ pub(super) fn input_schema() -> Value {
                 "type": "string",
                 "description": format!(
                     "Self-contained inline HTML document to render in isolation (UTF-8, up to {} KiB). \
-                     Must not depend on external network/CDN/file URLs or viewport-height sizing \
-                     units ({VIEWPORT_HEIGHT_UNITS_DISPLAY}).",
+                     Provide either `html` or `file_path`, never both. Must not depend on external \
+                     scripts/styles, arbitrary local files, or viewport-height sizing units \
+                     ({VIEWPORT_HEIGHT_UNITS_DISPLAY}).",
                     MAX_INLINE_HTML_BYTES / 1024
+                ),
+            },
+            "file_path": {
+                "type": "string",
+                "description": format!(
+                    "Absolute path to an .html or .htm file on the owning server within this \
+                     session's permitted scope (UTF-8, up to {} MiB). Provide either `file_path` \
+                     or `html`, never both. Permitted local PNG, JPEG, GIF, and WebP images within \
+                     scope (up to {} MiB each; {} MiB complete document excluding bundled libraries) \
+                     are captured during preview.",
+                    MAX_HTML_FILE_BYTES / (1024 * 1024),
+                    MAX_EMBEDDED_IMAGE_BYTES / (1024 * 1024),
+                    MAX_PUBLISHED_VISUAL_BYTES / (1024 * 1024)
                 ),
             },
             "viewport_width": {
@@ -64,13 +89,12 @@ pub(super) fn input_schema() -> Value {
                 ),
             },
         },
-        "required": ["html"],
         "additionalProperties": false,
     })
 }
 
 /// What a Transcript keeps of `preview_visual`'s arguments: compact metadata
-/// alone, never raw HTML bytes.
+/// alone, never raw HTML bytes or full host filesystem paths.
 pub(super) fn recorded_preview_arguments(arguments: &Value) -> Value {
     let Some(obj) = arguments.as_object() else {
         return json!({ "html": "withheld" });
@@ -86,10 +110,23 @@ pub(super) fn recorded_preview_arguments(arguments: &Value) -> Value {
                 )),
             );
         }
+        Some(Value::Null) | None => {}
         Some(_) => {
             kept.insert("html".to_owned(), Value::String("withheld".to_owned()));
         }
-        None => {}
+    }
+    match obj.get("file_path") {
+        Some(Value::String(path)) => {
+            let summary = match compact_file_basename(path) {
+                Some(name) => format!("HTML file ({name})"),
+                None => "HTML file".to_owned(),
+            };
+            kept.insert("file_path".to_owned(), Value::String(summary));
+        }
+        Some(Value::Null) | None => {}
+        Some(_) => {
+            kept.insert("file_path".to_owned(), Value::String("withheld".to_owned()));
+        }
     }
     if let Some(width) = obj.get("viewport_width").and_then(Value::as_u64) {
         kept.insert("viewport_width".to_owned(), json!(width));
@@ -163,25 +200,52 @@ pub(super) fn recorded_publish_arguments(arguments: &Value) -> Value {
 }
 
 impl BrokerTools {
-    /// Answers `preview_visual`: renders isolated inline HTML on the owning
-    /// Server, stores the private session-scoped preview, and returns compact
-    /// structured diagnostics alongside an actual PNG image content block.
+    /// Answers `preview_visual`: renders isolated inline HTML or a permitted
+    /// HTML file (with captured local images) on the owning Server, stores the
+    /// private session-scoped preview, and returns compact structured
+    /// diagnostics alongside an actual PNG image content block.
     pub(super) async fn preview_visual(&self, call: ToolCall) -> Result<ToolAnswer, ToolRefusal> {
         let tool = BrokerTool::PreviewVisual;
-        takes_only(tool, &call.arguments, &["html", "viewport_width"])?;
+        takes_only(
+            tool,
+            &call.arguments,
+            &["html", "file_path", "viewport_width"],
+        )?;
 
         let html = match call.arguments.get("html") {
-            None | Some(Value::Null) => {
-                return Err(ToolRefusal::new(
-                    "preview_visual needs `html`, a self-contained inline HTML string.",
-                ));
-            }
-            Some(Value::String(html)) => html.clone(),
+            None | Some(Value::Null) => None,
+            Some(Value::String(html)) => Some(html.clone()),
             Some(_) => {
                 return Err(ToolRefusal::new(
                     "preview_visual's `html` must be a string.",
                 ));
             }
+        };
+
+        let file_path = match call.arguments.get("file_path") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(path)) => Some(path.clone()),
+            Some(_) => {
+                return Err(ToolRefusal::new(
+                    "preview_visual's `file_path` must be a string.",
+                ));
+            }
+        };
+
+        let input = match (html, file_path) {
+            (Some(_), Some(_)) => {
+                return Err(ToolRefusal::new(
+                    "preview_visual accepts either `html` or `file_path`, not both.",
+                ));
+            }
+            (None, None) => {
+                return Err(ToolRefusal::new(
+                    "preview_visual needs exactly one of `html` (an inline HTML string) or \
+                     `file_path` (an absolute HTML file path on the owning server).",
+                ));
+            }
+            (Some(html), None) => PreviewInput::InlineHtml(html),
+            (None, Some(path)) => PreviewInput::HtmlFile(PathBuf::from(path)),
         };
 
         let viewport_width = match call.arguments.get("viewport_width") {
@@ -220,6 +284,26 @@ impl BrokerTools {
 
         let session_id = call.caller.session_id();
         let turn_id = self.sessions.active_turn_id(session_id);
+        let session = self.sessions.session(session_id);
+        let (scope, scope_unavailable_reason) =
+            tokio::task::spawn_blocking(move || match session {
+                Some(session) => match PreviewFileScope::from_session(&session) {
+                    Ok(scope) => (Some(scope), None),
+                    Err(reason) => (None, Some(reason)),
+                },
+                None => (
+                    None,
+                    Some("the calling session could not be found on this server".to_owned()),
+                ),
+            })
+            .await
+            .unwrap_or_else(|error| {
+                (
+                    None,
+                    Some(format!("failed to inspect session scope: {error}")),
+                )
+            });
+
         let sessions = self.sessions.clone();
         let progress_guard = self.sessions.begin_visual_preview_progress(session_id);
         let progress_interval = self.visual_preview_progress_interval;
@@ -239,10 +323,12 @@ impl BrokerTools {
 
         let mut throttle = ProgressThrottle::new();
         let outcome = service
-            .preview_inline_with_progress(
+            .preview_with_progress(
                 session_id,
                 turn_id,
-                html,
+                input,
+                scope,
+                scope_unavailable_reason,
                 viewport_width,
                 move || sessions.preview_still_live(session_id, turn_id),
                 |progress| {
@@ -519,7 +605,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn recorded_preview_arguments_never_retain_raw_html() {
+    fn recorded_preview_arguments_never_retain_raw_html_or_full_file_paths() {
         let secret_html = "<!doctype html><h1>RAW_SECRET_PAYLOAD_DO_NOT_RECORD</h1>";
         let args = json!({
             "html": secret_html,
@@ -538,5 +624,27 @@ mod tests {
                 .is_some_and(|s| s.starts_with("inline HTML (")),
             "{recorded}"
         );
+
+        for full_path in [
+            r"C:\Users\secret-owner\private-project\charts\dashboard.html",
+            "/home/secret-owner/private-project/charts/dashboard.html",
+        ] {
+            let file_args = json!({
+                "file_path": full_path,
+                "viewport_width": 900,
+            });
+            let file_recorded = recorded_preview_arguments(&file_args);
+            let file_serialized = file_recorded.to_string();
+            assert!(
+                !file_serialized.contains("secret-owner")
+                    && !file_serialized.contains("private-project"),
+                "full host path must not appear in recorded arguments: {file_serialized}"
+            );
+            assert_eq!(
+                file_recorded["file_path"],
+                json!("HTML file (dashboard.html)")
+            );
+            assert_eq!(file_recorded["viewport_width"], json!(900));
+        }
     }
 }

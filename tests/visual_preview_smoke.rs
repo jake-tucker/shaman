@@ -110,6 +110,7 @@ async fn real_browser_captures_useful_screenshots_diagnostics_and_enforces_stric
             &PreviewRequest {
                 html: chart_html.to_owned(),
                 viewport_width: DEFAULT_VIEWPORT_WIDTH_PX,
+                assets: Vec::new(),
             },
             Duration::from_secs(20),
         )
@@ -174,6 +175,7 @@ async fn real_browser_captures_useful_screenshots_diagnostics_and_enforces_stric
             &PreviewRequest {
                 html: tall_wide_html.to_owned(),
                 viewport_width: DEFAULT_VIEWPORT_WIDTH_PX,
+                assets: Vec::new(),
             },
             Duration::from_secs(20),
         )
@@ -219,6 +221,7 @@ async fn real_browser_captures_useful_screenshots_diagnostics_and_enforces_stric
             &PreviewRequest {
                 html: dynamic_loop_html.to_owned(),
                 viewport_width: DEFAULT_VIEWPORT_WIDTH_PX,
+                assets: Vec::new(),
             },
             Duration::from_secs(20),
         )
@@ -298,6 +301,7 @@ async fn real_browser_captures_useful_screenshots_diagnostics_and_enforces_stric
             &PreviewRequest {
                 html: hostile_html,
                 viewport_width: DEFAULT_VIEWPORT_WIDTH_PX,
+                assets: Vec::new(),
             },
             Duration::from_secs(20),
         )
@@ -353,5 +357,53 @@ async fn real_browser_captures_useful_screenshots_diagnostics_and_enforces_stric
             .any(|e| e.text.contains("storage-ALLOWED")),
         "localStorage must never succeed: {:?}",
         isolated.console
+    );
+
+    // 5. Captured local image asset served from memory under `assets/<hash>.png`
+    //    renders real pixels without any filesystem access or CSP violation.
+    let mut swatch_png = Vec::new();
+    let swatch = image::RgbaImage::from_pixel(40, 40, image::Rgba([0xff, 0x00, 0x80, 0xff]));
+    image::DynamicImage::ImageRgba8(swatch)
+        .write_to(
+            &mut std::io::Cursor::new(&mut swatch_png),
+            image::ImageFormat::Png,
+        )
+        .expect("encode swatch PNG");
+    let captured_asset = shaman::visual_preview::CapturedVisualAsset {
+        key: "assets/0123456789abcdef.png".to_owned(),
+        content_hash: "0123456789abcdef".to_owned(),
+        mime_type: "image/png".to_owned(),
+        bytes: Arc::from(swatch_png.as_slice()),
+    };
+    let with_asset_html = r#"<!doctype html>
+<html>
+<body style="margin:0; padding:16px; background:#000;">
+  <img src="assets/0123456789abcdef.png" width="40" height="40" alt="Swatch">
+</body>
+</html>"#;
+    let with_asset = runner
+        .render(
+            &PreviewRequest {
+                html: with_asset_html.to_owned(),
+                viewport_width: DEFAULT_VIEWPORT_WIDTH_PX,
+                assets: vec![captured_asset],
+            },
+            Duration::from_secs(20),
+        )
+        .await
+        .expect("captured image asset renders under strict preview CSP");
+    assert!(
+        with_asset.blocked_resources.is_empty() && with_asset.missing_resources.is_empty(),
+        "captured image asset must load cleanly without blocked/missing diagnostics: {:?}",
+        (&with_asset.blocked_resources, &with_asset.missing_resources)
+    );
+    let asset_decoded = image::load_from_memory(&with_asset.png)
+        .expect("decode screenshot with captured image")
+        .to_rgba8();
+    assert!(
+        asset_decoded
+            .pixels()
+            .any(|p| p.0[0] > 200 && p.0[1] < 40 && p.0[2] > 100),
+        "expected magenta swatch pixels from captured image asset in rendered screenshot"
     );
 }
