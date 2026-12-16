@@ -658,6 +658,7 @@ fn accessibility_tree_reports_every_row_kind_roles_names_states_and_positions() 
 
     // Turn off grouping so the individual Activities and Tool Call stand as their own rows.
     let (mut rt, _, _) = reading_under(&snapshot, |settings| {
+        settings.transcript.compact_progress = false;
         settings.transcript.groups = GroupPosture::Off;
     });
     rt.update(|w, _| {
@@ -1186,6 +1187,7 @@ fn surface_accessibility_properties_and_transcript_row_actions() {
     snapshot.pending_approvals.push(pending_approval_id);
 
     let (mut rt, mut replies, _) = reading_under(&snapshot, |settings| {
+        settings.transcript.compact_progress = false;
         settings.transcript.groups = GroupPosture::Off;
     });
     // Dismiss the auto-opened Approval so keys return to the composer and the pending Approval row

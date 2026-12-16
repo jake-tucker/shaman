@@ -51,6 +51,7 @@ pub mod keys {
     pub const TRANSCRIPT_TOOL_CALL_VISIBILITY: &str = "transcript.toolCallVisibility";
     pub const TRANSCRIPT_COMMAND_AUTO_EXPAND: &str = "transcript.commandAutoExpand";
     pub const TRANSCRIPT_IMAGE_PREVIEWS: &str = "transcript.imagePreviews";
+    pub const TRANSCRIPT_COMPACT_PROGRESS: &str = "transcript.compactProgress";
     pub const SESSION_CONTENT_WIDTH: &str = "session.contentWidth";
     // Scoped to Titles and Icons alone rather than Errand-wide, so a compaction
     // Errand arriving later gets its own key and turning these off can never
@@ -1204,6 +1205,11 @@ fn in_force(mutation: &SettingMutation, settings: &EffectiveSettings) -> Setting
                 value: Some(settings.transcript.image_previews),
             }
         }
+        SettingMutation::TranscriptCompactProgress { .. } => {
+            SettingMutation::TranscriptCompactProgress {
+                value: Some(settings.transcript.compact_progress),
+            }
+        }
         SettingMutation::SessionContentWidth { .. } => SettingMutation::SessionContentWidth {
             value: Some(settings.session.content_width),
         },
@@ -1634,6 +1640,29 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             },
         ]),
         reset: SettingMutation::TranscriptImagePreviews { value: None },
+    },
+    SettingDescriptor {
+        key: TRANSCRIPT_COMPACT_PROGRESS,
+        label: "Compact progress",
+        description: "Show the current action and latest reply while working. Turn off to show the full transcript as it grows",
+        group: SettingGroup::Transcript,
+        scope: SettingScope::EVERY_CLIENT,
+        sidekick: SidekickAccess::ReadAndChange,
+        values: SettingValues::Fixed(&[
+            SettingChoice {
+                value: "true",
+                plain: None,
+                build_mutation: || SettingMutation::TranscriptCompactProgress { value: Some(true) },
+            },
+            SettingChoice {
+                value: "false",
+                plain: None,
+                build_mutation: || SettingMutation::TranscriptCompactProgress {
+                    value: Some(false),
+                },
+            },
+        ]),
+        reset: SettingMutation::TranscriptCompactProgress { value: None },
     },
     SettingDescriptor {
         key: SESSION_CONTENT_WIDTH,

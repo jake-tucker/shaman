@@ -44,6 +44,7 @@ fn application_with(
             SettingsSnapshot {
                 settings: EffectiveSettings {
                     transcript: TranscriptSettings {
+                        compact_progress: false,
                         command_auto_expand: CommandAutoExpand::AfterMillis(after_millis),
                         groups,
                         ..TranscriptSettings::default()

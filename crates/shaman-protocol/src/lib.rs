@@ -2022,6 +2022,8 @@ travels_as!(CommandAutoExpand, CommandAutoExpandDocument);
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TranscriptSettings {
+    /// Summarize the work of a running turn behind an expandable row.
+    pub compact_progress: bool,
     pub default_fold_posture: FoldPosture,
     pub groups: GroupPosture,
     pub reasoning_visibility: ReasoningVisibility,
@@ -2037,6 +2039,7 @@ pub struct TranscriptSettings {
 impl Default for TranscriptSettings {
     fn default() -> Self {
         Self {
+            compact_progress: true,
             default_fold_posture: FoldPosture::default(),
             groups: GroupPosture::default(),
             reasoning_visibility: ReasoningVisibility::default(),
@@ -4176,6 +4179,9 @@ pub enum SettingMutation {
     },
     TranscriptCommandAutoExpand {
         value: Option<CommandAutoExpand>,
+    },
+    TranscriptCompactProgress {
+        value: Option<bool>,
     },
     TranscriptImagePreviews {
         value: Option<bool>,

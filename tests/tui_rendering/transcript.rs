@@ -627,6 +627,7 @@ fn named_themes_leave_extended_sgr_foregrounds_and_backgrounds_untouched() {
                 ..AppearanceSettings::default()
             },
             transcript: TranscriptSettings {
+                compact_progress: false,
                 groups: GroupPosture::Off,
                 ..TranscriptSettings::default()
             },
@@ -2893,6 +2894,7 @@ fn streaming_blank_command_output_keeps_working_tail_visible() {
         workspace.path(),
         EffectiveSettings {
             transcript: TranscriptSettings {
+                compact_progress: false,
                 command_auto_expand: CommandAutoExpand::AfterMillis(0),
                 groups: GroupPosture::Off,
                 ..TranscriptSettings::default()
@@ -3324,6 +3326,17 @@ fn session_opened_under(
     application
 }
 
+/// Show the individual groups and messages while the turn is active.
+fn detailed_application(workspace: &std::path::Path) -> Application {
+    let mut application = connected_application(workspace);
+    let mut settings = EffectiveSettings::default();
+    settings.transcript.compact_progress = false;
+    settings.sidebar.initial_visibility = shaman::protocol::SidebarVisibility::Hidden;
+    settings.aside.initial_visibility = shaman::protocol::AsideVisibility::Hidden;
+    deliver_settings(&mut application, settings, &["transcript.compactProgress"]);
+    application
+}
+
 /// Turns grouping off for a client that has not received Settings yet, so a
 /// test about how one command, Tool Call or File Change folds, selects, or colors reads
 /// that entry's own row rather than the Group of one it would otherwise stand
@@ -3372,6 +3385,7 @@ fn session_opened_at(
         workspace,
         EffectiveSettings {
             transcript: TranscriptSettings {
+                compact_progress: false,
                 default_fold_posture: posture,
                 reasoning_visibility: ReasoningVisibility::Shown,
                 // A posture test reads each entry's own Fold, so no entry
@@ -3414,6 +3428,7 @@ fn client_showing_reasoning(workspace: &std::path::Path) -> Application {
 fn settings_with_reasoning(visibility: ReasoningVisibility) -> EffectiveSettings {
     EffectiveSettings {
         transcript: TranscriptSettings {
+            compact_progress: false,
             reasoning_visibility: visibility,
             ..TranscriptSettings::default()
         },
@@ -4615,6 +4630,7 @@ fn an_active_tool_call_streams_into_its_live_tail_after_the_configured_latency()
         &mut application,
         EffectiveSettings {
             transcript: TranscriptSettings {
+                compact_progress: false,
                 command_auto_expand: CommandAutoExpand::AfterMillis(500),
                 groups: GroupPosture::Off,
                 ..TranscriptSettings::default()
@@ -5842,6 +5858,7 @@ fn an_active_command_starts_folded_then_auto_promotes_under_the_expanded_opening
         workspace.path(),
         EffectiveSettings {
             transcript: TranscriptSettings {
+                compact_progress: false,
                 default_fold_posture: FoldPosture::Expanded,
                 command_auto_expand: CommandAutoExpand::AfterMillis(0),
                 groups: GroupPosture::Off,
@@ -5897,6 +5914,7 @@ fn an_active_command_is_promoted_to_its_live_tail_after_the_configured_latency()
         &mut application,
         EffectiveSettings {
             transcript: TranscriptSettings {
+                compact_progress: false,
                 command_auto_expand: CommandAutoExpand::AfterMillis(500),
                 groups: GroupPosture::Off,
                 ..TranscriptSettings::default()
@@ -5972,6 +5990,7 @@ fn a_saturated_live_command_tail_keeps_its_height_as_the_latest_line_wraps() {
         &mut application,
         EffectiveSettings {
             transcript: TranscriptSettings {
+                compact_progress: false,
                 command_auto_expand: CommandAutoExpand::AfterMillis(0),
                 groups: GroupPosture::Off,
                 ..TranscriptSettings::default()
@@ -6251,6 +6270,7 @@ fn clicking_an_empty_active_row_under_the_expanded_posture_does_not_block_auto_p
         workspace.path(),
         EffectiveSettings {
             transcript: TranscriptSettings {
+                compact_progress: false,
                 default_fold_posture: FoldPosture::Expanded,
                 command_auto_expand: CommandAutoExpand::AfterMillis(0),
                 groups: GroupPosture::Off,
@@ -6591,7 +6611,7 @@ fn a_run_of_successful_commands_collapses_to_one_group_row() {
         workspace.path(),
         &[SUCCESSFUL_COMMAND, SUCCESSFUL_COMMAND, SUCCESSFUL_COMMAND],
     );
-    let mut application = connected_application(workspace.path());
+    let mut application = detailed_application(workspace.path());
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("attach a session with a run of successful commands");
@@ -6721,7 +6741,7 @@ fn an_empty_reasoning_block_neither_breaks_a_command_run_nor_leaves_a_gap() {
             RunEntry::AgentMessage("The workflow is green."),
         ],
     );
-    let mut application = connected_application(workspace.path());
+    let mut application = detailed_application(workspace.path());
     application
         .handle_event(ApplicationEvent::SessionAttached(with_empty_blocks))
         .expect("attach a session whose command run is interleaved with empty reasoning");
@@ -6742,7 +6762,7 @@ fn an_empty_reasoning_block_neither_breaks_a_command_run_nor_leaves_a_gap() {
             RunEntry::AgentMessage("The workflow is green."),
         ],
     );
-    let mut without = connected_application(workspace.path());
+    let mut without = detailed_application(workspace.path());
     without
         .handle_event(ApplicationEvent::SessionAttached(without_empty_blocks))
         .expect("attach the same session without the empty reasoning blocks");
@@ -6797,7 +6817,7 @@ fn hidden_reasoning_neither_breaks_a_command_run_nor_leaves_a_gap() {
             RunEntry::AgentMessage("The workflow is green."),
         ],
     );
-    let mut without = connected_application(workspace.path());
+    let mut without = detailed_application(workspace.path());
     without
         .handle_event(ApplicationEvent::SessionAttached(without_reasoning))
         .expect("attach the same session without the reasoning between its commands");
@@ -6850,11 +6870,11 @@ fn model_calls_neither_break_command_groups_nor_leave_a_gap() {
         );
         with_calls.activities.push(calls);
 
-        let mut application = connected_application(workspace.path());
+        let mut application = detailed_application(workspace.path());
         application
             .handle_event(ApplicationEvent::SessionAttached(with_calls))
             .expect("attach a command run interleaved with model calls");
-        let mut without = connected_application(workspace.path());
+        let mut without = detailed_application(workspace.path());
         without
             .handle_event(ApplicationEvent::SessionAttached(without_calls))
             .expect("attach the same command run without model calls");
@@ -6920,7 +6940,7 @@ fn interrupting_a_turn_does_not_split_a_command_group_at_hidden_reasoning() {
     );
     let interrupted_turn = snapshot.turns[0].id;
     let revision = snapshot.revision;
-    let mut application = connected_application(workspace.path());
+    let mut application = detailed_application(workspace.path());
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("attach a live turn whose command run crosses hidden reasoning");
@@ -6973,7 +6993,7 @@ fn groups_have_no_size_cap() {
         .take(40)
         .collect::<Vec<_>>();
     let snapshot = command_run_snapshot(SessionId::new(), workspace.path(), &entries);
-    let mut application = connected_application(workspace.path());
+    let mut application = detailed_application(workspace.path());
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("attach a session with a long run of successful commands");
@@ -6997,7 +7017,7 @@ fn a_running_member_settling_settles_its_groups_marker_in_place() {
     let snapshot = live_command_run_snapshot(session_id, workspace.path());
     let running_id = snapshot.activities[2].id();
     let next_revision = SessionRevision(snapshot.revision.0 + 1);
-    let mut application = connected_application(workspace.path());
+    let mut application = detailed_application(workspace.path());
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("attach a session with a running command after a run");
@@ -7038,7 +7058,7 @@ fn an_interrupted_command_stays_in_its_group_and_opens_at_the_peek_it_was_watche
     }
     let running_id = snapshot.activities[2].id();
     let next_revision = SessionRevision(snapshot.revision.0 + 1);
-    let mut application = connected_application(workspace.path());
+    let mut application = detailed_application(workspace.path());
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("attach a session with a running command after a run");
@@ -7130,7 +7150,7 @@ fn clicking_a_collapsed_group_expands_it_into_indented_folded_members() {
         &[SUCCESSFUL_COMMAND, SUCCESSFUL_COMMAND, SUCCESSFUL_COMMAND],
     );
     set_member_output(&mut snapshot, "command 2", numbered_output(12));
-    let mut application = connected_application(workspace.path());
+    let mut application = detailed_application(workspace.path());
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("attach a session with a run of successful commands");
@@ -7176,7 +7196,7 @@ fn a_members_fold_toggles_independently_within_an_expanded_group() {
     );
     set_member_output(&mut snapshot, "command 1", prefixed_output("first", 12));
     set_member_output(&mut snapshot, "command 2", prefixed_output("second", 12));
-    let mut application = connected_application(workspace.path());
+    let mut application = detailed_application(workspace.path());
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("attach a session with a run of successful commands");
@@ -7234,7 +7254,7 @@ fn a_members_fold_override_survives_collapse_and_re_expansion() {
         &[SUCCESSFUL_COMMAND, SUCCESSFUL_COMMAND],
     );
     set_member_output(&mut snapshot, "command 1", numbered_output(12));
-    let mut application = connected_application(workspace.path());
+    let mut application = detailed_application(workspace.path());
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("attach a session with a run of successful commands");
@@ -7286,7 +7306,7 @@ fn an_expanded_group_recollapses_only_from_its_header_row() {
         workspace.path(),
         &[SUCCESSFUL_COMMAND, SUCCESSFUL_COMMAND, SUCCESSFUL_COMMAND],
     );
-    let mut application = connected_application(workspace.path());
+    let mut application = detailed_application(workspace.path());
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("attach a session with a run of successful commands");
@@ -7333,8 +7353,8 @@ fn group_state_stays_local_to_the_client_that_flipped_it() {
         workspace.path(),
         &[SUCCESSFUL_COMMAND, SUCCESSFUL_COMMAND, SUCCESSFUL_COMMAND],
     );
-    let mut reader = connected_application(workspace.path());
-    let mut observer = connected_application(workspace.path());
+    let mut reader = detailed_application(workspace.path());
+    let mut observer = detailed_application(workspace.path());
     for application in [&mut reader, &mut observer] {
         application
             .handle_event(ApplicationEvent::SessionAttached(snapshot.clone()))
@@ -7368,7 +7388,7 @@ fn a_running_member_of_an_expanded_group_settles_in_its_place() {
     let snapshot = live_command_run_snapshot(session_id, workspace.path());
     let running_id = snapshot.activities[2].id();
     let next_revision = SessionRevision(snapshot.revision.0 + 1);
-    let mut application = connected_application(workspace.path());
+    let mut application = detailed_application(workspace.path());
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("attach a session with a running command after a run");
@@ -7425,7 +7445,7 @@ fn toggling_the_group_posture_flips_every_group_and_clears_per_group_overrides()
             SUCCESSFUL_COMMAND,
         ],
     );
-    let mut application = connected_application(workspace.path());
+    let mut application = detailed_application(workspace.path());
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("attach a session with two groups");
@@ -7471,6 +7491,7 @@ fn toggling_the_group_posture_flips_every_group_and_clears_per_group_overrides()
 fn settings_with_groups(groups: GroupPosture) -> EffectiveSettings {
     EffectiveSettings {
         transcript: TranscriptSettings {
+            compact_progress: false,
             groups,
             ..TranscriptSettings::default()
         },
@@ -7486,7 +7507,7 @@ fn a_lone_running_command_is_a_collapsed_group_with_no_member_row() {
         workspace.path(),
         &[RunEntry::Command(ActivityStatus::Active, None)],
     );
-    let mut application = connected_application(workspace.path());
+    let mut application = detailed_application(workspace.path());
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("attach a session with one running command");
@@ -7527,7 +7548,7 @@ fn a_lone_settled_command_tool_call_or_file_change_reads_as_a_group_of_one() {
         (RunEntry::FileChange, "✓ 1 edit", "src/new.rs"),
     ] {
         let snapshot = command_run_snapshot(SessionId::new(), workspace.path(), &[entry]);
-        let mut application = connected_application(workspace.path());
+        let mut application = detailed_application(workspace.path());
         application
             .handle_event(ApplicationEvent::SessionAttached(snapshot))
             .expect("attach a session with one settled member");
@@ -7559,7 +7580,7 @@ fn adjacent_commands_tool_calls_and_file_changes_share_one_group_counted_by_kind
             COMPLETED_TOOL_CALL,
         ],
     );
-    let mut application = connected_application(workspace.path());
+    let mut application = detailed_application(workspace.path());
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("attach a session whose run mixes commands, tool calls and file changes");
@@ -7590,7 +7611,7 @@ fn a_failed_member_stays_in_its_group_and_opens_at_its_peek() {
         ],
     );
     set_member_output(&mut snapshot, "command 2", numbered_output(12));
-    let mut application = connected_application(workspace.path());
+    let mut application = detailed_application(workspace.path());
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("attach a session with a run holding a failed command");
@@ -7651,7 +7672,7 @@ fn a_groups_header_counts_failed_and_stopped_members_and_marks_the_worst() {
         ),
     ] {
         let snapshot = command_run_snapshot(SessionId::new(), workspace.path(), &entries);
-        let mut application = connected_application(workspace.path());
+        let mut application = detailed_application(workspace.path());
         application
             .handle_event(ApplicationEvent::SessionAttached(snapshot))
             .expect("attach a session with a run that did not all succeed");
@@ -7674,7 +7695,7 @@ fn a_running_group_names_its_running_member_and_settles_onto_its_counts() {
     let snapshot = live_command_run_snapshot(session_id, workspace.path());
     let running_id = snapshot.activities[2].id();
     let next_revision = SessionRevision(snapshot.revision.0 + 1);
-    let mut application = connected_application(workspace.path());
+    let mut application = detailed_application(workspace.path());
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("attach a session with a running command after a run");
@@ -7702,7 +7723,7 @@ fn a_running_group_names_its_running_member_and_settles_onto_its_counts() {
     );
 
     let tools = live_tool_call_run_snapshot(SessionId::new(), workspace.path());
-    let mut application = connected_application(workspace.path());
+    let mut application = detailed_application(workspace.path());
     application
         .handle_event(ApplicationEvent::SessionAttached(tools))
         .expect("attach a session with a running tool call after a run");
@@ -7759,6 +7780,7 @@ fn the_off_groups_setting_forms_no_groups_and_leaves_the_toggle_nothing_to_do() 
         ],
     );
     let mut settings = settings_with_groups(GroupPosture::Off);
+    settings.transcript.compact_progress = false;
     settings.transcript.reasoning_visibility = ReasoningVisibility::Shown;
     let mut application = session_opened_under(
         workspace.path(),
@@ -7821,6 +7843,7 @@ fn auto_expansion_never_promotes_a_member_hidden_in_a_collapsed_group() {
         workspace.path(),
         EffectiveSettings {
             transcript: TranscriptSettings {
+                compact_progress: false,
                 command_auto_expand: CommandAutoExpand::AfterMillis(0),
                 ..TranscriptSettings::default()
             },
@@ -7878,7 +7901,7 @@ fn each_disclosure_toggle_leaves_the_other_axis_untouched() {
     );
     set_member_output(&mut snapshot, "command 1", prefixed_output("member", 12));
     set_member_output(&mut snapshot, "command 3", prefixed_output("breaker", 12));
-    let mut application = connected_application(workspace.path());
+    let mut application = detailed_application(workspace.path());
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("attach a session with two groups and long outputs");
@@ -8016,7 +8039,7 @@ fn a_run_of_completed_tool_calls_collapses_to_one_group_row() {
             COMPLETED_TOOL_CALL,
         ],
     );
-    let mut application = connected_application(workspace.path());
+    let mut application = detailed_application(workspace.path());
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("attach a session with a run of completed tool calls");
@@ -8086,7 +8109,7 @@ fn a_group_names_its_running_file_change_by_the_first_path_it_reports() {
             path: workspace.path().join("src").join("new.rs"),
         },
     ];
-    let mut application = connected_application(workspace.path());
+    let mut application = detailed_application(workspace.path());
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("attach a session whose run ends on a running file change");
@@ -8114,7 +8137,7 @@ fn a_group_counts_the_members_that_failed_or_were_stopped_whatever_their_kind() 
             RunEntry::ToolCall(ActivityStatus::Interrupted),
         ],
     );
-    let mut application = connected_application(workspace.path());
+    let mut application = detailed_application(workspace.path());
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("attach a session whose run failed in one kind and was stopped in another");
@@ -8139,7 +8162,7 @@ fn a_group_row_too_narrow_for_its_outcomes_keeps_its_kind_counts() {
             RunEntry::ToolCall(ActivityStatus::Interrupted),
         ],
     );
-    let mut application = connected_application(workspace.path());
+    let mut application = detailed_application(workspace.path());
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("attach a session whose group header outruns a narrow frame");
@@ -8202,7 +8225,7 @@ fn work_of_different_kinds_interleaved_stays_one_group() {
             SUCCESSFUL_COMMAND,
         ],
     );
-    let mut application = connected_application(workspace.path());
+    let mut application = detailed_application(workspace.path());
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("attach a session interleaving commands, tool calls and a file change");
@@ -8258,7 +8281,7 @@ fn a_failed_tool_call_stays_in_its_run() {
             COMPLETED_TOOL_CALL,
         ],
     );
-    let mut application = connected_application(workspace.path());
+    let mut application = detailed_application(workspace.path());
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("attach a session whose tool call run holds a failure");
@@ -8278,7 +8301,7 @@ fn a_running_group_of_tool_calls_settles_in_place() {
     let snapshot = live_tool_call_run_snapshot(session_id, workspace.path());
     let running_id = snapshot.activities[2].id();
     let next_revision = SessionRevision(snapshot.revision.0 + 1);
-    let mut application = connected_application(workspace.path());
+    let mut application = detailed_application(workspace.path());
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("attach a session with a running tool call after a run");
@@ -8316,7 +8339,7 @@ fn a_running_tool_call_that_fails_is_counted_by_its_group() {
     let snapshot = live_tool_call_run_snapshot(session_id, workspace.path());
     let running_id = snapshot.activities[2].id();
     let next_revision = SessionRevision(snapshot.revision.0 + 1);
-    let mut application = connected_application(workspace.path());
+    let mut application = detailed_application(workspace.path());
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("attach a session with a running tool call after a run");
@@ -8351,7 +8374,7 @@ fn opening_a_tool_call_group_reveals_each_member_in_its_own_fold() {
         ],
     );
     set_tool_call_output(&mut snapshot, "tool_2", numbered_output(12));
-    let mut application = connected_application(workspace.path());
+    let mut application = detailed_application(workspace.path());
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("attach a session with a run of completed tool calls");
@@ -8430,7 +8453,7 @@ fn the_group_posture_opens_and_closes_a_group_of_mixed_work() {
             COMPLETED_TOOL_CALL,
         ],
     );
-    let mut application = connected_application(workspace.path());
+    let mut application = detailed_application(workspace.path());
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("attach a session with a group of commands and tool calls");
@@ -8466,6 +8489,7 @@ fn the_group_posture_opens_and_closes_a_group_of_mixed_work() {
 fn settings_with_tool_calls(visibility: ToolCallVisibility) -> EffectiveSettings {
     EffectiveSettings {
         transcript: TranscriptSettings {
+            compact_progress: false,
             tool_call_visibility: visibility,
             ..TranscriptSettings::default()
         },
@@ -8480,6 +8504,7 @@ fn hidden_tool_calls_neither_join_nor_break_the_runs_around_them_nor_leave_a_gap
     let mut hiding_them = settings_with_tool_calls(ToolCallVisibility::Hidden);
     hiding_them.transcript.reasoning_visibility = ReasoningVisibility::Shown;
     let mut without_them = EffectiveSettings::default();
+    without_them.transcript.compact_progress = false;
     without_them.transcript.reasoning_visibility = ReasoningVisibility::Shown;
     let pinned = [
         "transcript.reasoningVisibility",
@@ -8582,12 +8607,9 @@ fn tool_calls_are_shown_by_default_and_the_setting_hides_and_restores_them() {
             RunEntry::AgentMessage("Found it."),
         ],
     );
-    let mut application = session_opened_under(
-        workspace.path(),
-        EffectiveSettings::default(),
-        &[],
-        snapshot,
-    );
+    let mut detailed = EffectiveSettings::default();
+    detailed.transcript.compact_progress = false;
+    let mut application = session_opened_under(workspace.path(), detailed.clone(), &[], snapshot);
     let shown = rendered_application_rows_at(&application, 80, 24).join("\n");
     assert!(
         shown.contains("× 3 tools · 1 failed"),
@@ -8611,7 +8633,7 @@ fn tool_calls_are_shown_by_default_and_the_setting_hides_and_restores_them() {
         );
     }
 
-    deliver_settings(&mut application, EffectiveSettings::default(), &[]);
+    deliver_settings(&mut application, detailed, &[]);
     let restored = rendered_application_rows_at(&application, 80, 24).join("\n");
     assert_eq!(
         restored, shown,
@@ -10101,7 +10123,7 @@ fn a_word_from_any_block_copies_as_the_word_alone() {
 fn a_selection_across_messages_offers_visible_words_and_their_formatting() {
     let workspace = workspace_dir();
     let mut application = connected_application(workspace.path());
-    pin_release_copy(&mut application);
+    pin_release_copy_for_detailed_transcript(&mut application);
     application
         .handle_event(ApplicationEvent::SessionAttached(command_run_snapshot(
             SessionId::new(),
@@ -10307,7 +10329,7 @@ fn transcript_selection_clears_when_streaming_reprojects_but_survives_a_pure_app
         );
         snapshot.messages[0].status = MessageStatus::Streaming;
         let mut application = connected_application(workspace.path());
-        pin_release_copy(&mut application);
+        pin_release_copy_for_detailed_transcript(&mut application);
         application
             .handle_event(ApplicationEvent::SessionAttached(snapshot.clone()))
             .unwrap();
@@ -10764,12 +10786,24 @@ fn manual_selection_waits_for_copy_and_explicit_copy_clears_in_both_modes() {
 /// Copies on release, offering a text-only paste the selected Markdown.
 fn pin_markdown_copy(application: &mut Application) {
     let mut settings = EffectiveSettings::default();
+    settings.transcript.compact_progress = false;
     settings.text_selection.copy = shaman::protocol::TextSelectionCopy::Release;
     settings.text_selection.plain_text = shaman::protocol::TextSelectionPlainText::Markdown;
     deliver_settings(
         application,
         settings,
         &["textSelection.copy", "textSelection.plainText"],
+    );
+}
+
+fn pin_release_copy_for_detailed_transcript(application: &mut Application) {
+    let mut settings = EffectiveSettings::default();
+    settings.transcript.compact_progress = false;
+    settings.text_selection.copy = shaman::protocol::TextSelectionCopy::Release;
+    deliver_settings(
+        application,
+        settings,
+        &["textSelection.copy", "transcript.compactProgress"],
     );
 }
 
@@ -10785,6 +10819,7 @@ fn pin_release_copy(application: &mut Application) {
 fn pin_release_copy_ungrouped(application: &mut Application) {
     let mut settings = EffectiveSettings::default();
     settings.text_selection.copy = shaman::protocol::TextSelectionCopy::Release;
+    settings.transcript.compact_progress = false;
     settings.transcript.groups = GroupPosture::Off;
     deliver_settings(
         application,
@@ -11440,6 +11475,7 @@ fn markdown_selection_preserves_visible_reasoning_and_excludes_folded_body() {
     let workspace = workspace_dir();
     let mut application = client_showing_reasoning(workspace.path());
     let mut settings = EffectiveSettings::default();
+    settings.transcript.compact_progress = false;
     settings.transcript.reasoning_visibility = ReasoningVisibility::Shown;
     settings.sidebar.initial_visibility = shaman::protocol::SidebarVisibility::Hidden;
     settings.text_selection.copy = shaman::protocol::TextSelectionCopy::Release;
@@ -12633,6 +12669,7 @@ fn triple_click_copies_command_and_fold_words_without_affordances() {
         word_cells(command, 10)
     );
     let mut settings = EffectiveSettings::default();
+    settings.transcript.compact_progress = false;
     settings.transcript.reasoning_visibility = ReasoningVisibility::Shown;
     settings.text_selection.copy = shaman::protocol::TextSelectionCopy::Release;
     deliver_settings(

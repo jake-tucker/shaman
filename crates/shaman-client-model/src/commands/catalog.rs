@@ -1141,7 +1141,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         over_issues: OverIssues::Leaves,
         title: "Toggle turn fold",
         reach: SemanticReach::Client,
-        description: "Fold one settled turn to its marker, or open the work behind it",
+        description: "Fold one turn to its marker, or open the work behind it",
         // The command names the Turn it acts on, so it is invoked from that
         // Turn's marker rather than from a key or a slash that would have no
         // way to say which Turn it meant.
@@ -1156,7 +1156,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         over_issues: OverIssues::Leaves,
         title: "Toggle turn folds",
         reach: SemanticReach::Client,
-        description: "Open every settled turn's fold, or fold them back down",
+        description: "Open every turn's fold, or fold them back down",
         only: None,
         listed: None,
         slash: None,

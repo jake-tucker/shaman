@@ -121,7 +121,7 @@ pub enum PressedUnit {
 pub(crate) enum Unfolding {
     /// The reader pressed a unit.
     Press(PressedUnit),
-    /// The reader flips one settled Turn between its marker and its work.
+    /// The reader flips one Turn between its marker and its work.
     ToggleTurn(TurnId),
     /// The reader flips every Activity between folded and expanded by
     /// default.
@@ -131,7 +131,7 @@ pub(crate) enum Unfolding {
     /// flipped unseen would only surprise the reader when grouping came back,
     /// so it does nothing.
     ToggleGroupPosture,
-    /// The reader flips every settled Turn between folded and expanded by
+    /// The reader flips every Turn Fold between folded and expanded by
     /// default.
     ToggleTurnPosture,
 }
@@ -145,7 +145,7 @@ pub struct SessionView {
     folds: RefCell<TranscriptFolds>,
     /// Which Groups the reader has expanded.
     groups: RefCell<TranscriptGroups>,
-    /// Which settled Turns the reader has expanded out of their Turn Fold.
+    /// Which Turns the reader has expanded out of their Turn Fold.
     turns: RefCell<TranscriptTurnFolds>,
 }
 
@@ -318,7 +318,7 @@ impl SessionView {
         self.groups.borrow().is_open()
     }
 
-    /// Whether a settled Turn stands behind its Turn Fold.
+    /// Whether a Turn stands behind its Turn Fold.
     #[cfg(test)]
     pub(crate) fn is_turn_folded(&self, turn_id: TurnId) -> bool {
         self.turns.borrow().is_folded(turn_id)

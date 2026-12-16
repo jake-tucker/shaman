@@ -8,7 +8,7 @@
 //! adjacent Activities that form one sort of Group; a Turn Fold's marker
 //! holds none, standing instead where the entries its Turn hides would have
 //! been. Which entries a folded Turn hides is decided before the walk, in
-//! `TurnFolding`, because a Turn Fold keys on the Turn's Settle rather than
+//! `TurnFolding`, because a Turn Fold keys on the Turn rather than
 //! on the entry adjacency the walk reads.
 //!
 //! Disclosure is a Client's own: the Fold, Group and Turn Fold axes are held
@@ -420,7 +420,7 @@ impl TranscriptGroups {
     }
 }
 
-/// One client's Turn Fold state for one Session's Transcript: a settled Turn
+/// One client's Turn Fold state for one Session's Transcript: a Turn
 /// stands as its single marker row while its axis is closed. The axis is
 /// binary — a Turn Fold has no Peek — and, like the other two, it is view
 /// state of the client that holds it. See `DisclosureAxis` for the posture and
@@ -510,12 +510,13 @@ impl Grouping {
     }
 }
 
-/// Which kinds of Activity a reader has a Transcript draw at all — the kinds a
+/// How a reader sees work in progress and which kinds of Activity a
 /// Setting may hide wholesale — read off the effective settings as one value,
 /// so the walk deciding which entries are there to be read and the cache key
 /// deciding when to read them again cannot disagree about any kind.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ActivityVisibility {
+    pub compact_progress: bool,
     pub reasoning: ReasoningVisibility,
     pub tool_calls: ToolCallVisibility,
 }
@@ -523,6 +524,7 @@ pub struct ActivityVisibility {
 impl ActivityVisibility {
     pub const fn of(settings: &TranscriptSettings) -> Self {
         Self {
+            compact_progress: settings.compact_progress,
             reasoning: settings.reasoning_visibility,
             tool_calls: settings.tool_call_visibility,
         }
@@ -580,7 +582,7 @@ pub enum TranscriptUnit<'a> {
     /// keeps member-ness one seam: the inner unit's key, Fold, and click
     /// target all work exactly as they do standalone.
     TurnMember(Box<TranscriptUnit<'a>>),
-    /// A settled Turn's fold: the single marker row standing where the work
+    /// A Turn's fold: the single marker row standing where the work
     /// the fold hides happened. The entries behind it are absent from the
     /// plan rather than held by this unit, because a Turn Fold hides entries
     /// that are not adjacent — a steer Message and the final agent Message
@@ -613,7 +615,10 @@ impl TranscriptUnit<'_> {
             }
             Self::Group { members, .. } => UnitKey::Group(members[0].id()),
             Self::TurnMember(unit) => unit.key(),
-            Self::TurnFold(marker) => UnitKey::TurnFold(marker.turn_id),
+            Self::TurnFold(marker) => match marker.continuation {
+                Some(message) => UnitKey::TurnContinuation(marker.turn_id, message),
+                None => UnitKey::TurnFold(marker.turn_id),
+            },
             Self::Provisional(pending) => match &pending.author {
                 Some(Author::Sidekick { session_id, .. }) => UnitKey::SidekickPrompt {
                     prompt: pending.prompt.id,
@@ -658,61 +663,48 @@ impl TranscriptUnit<'_> {
     }
 }
 
-/// How a Turn settled, which is all a Turn Fold's marker says about it. Turn
-/// Folds only ever stand for settled Turns, so the Active status has no
-/// spelling here: an Active Turn cannot reach a marker because it cannot
-/// become one of these.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum SettledTurn {
+/// The live action or the outcome shown by a turn fold.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum TurnState {
+    Working(std::sync::Arc<str>),
     Completed,
     Interrupted,
     Failed,
 }
 
-impl SettledTurn {
-    /// How a Turn settled, or `None` while it is still Active.
-    const fn of(status: TurnStatus) -> Option<Self> {
-        match status {
-            TurnStatus::Active => None,
-            TurnStatus::Completed => Some(Self::Completed),
-            TurnStatus::Interrupted => Some(Self::Interrupted),
-            TurnStatus::Failed => Some(Self::Failed),
-            TurnStatus::Unknown => None,
-        }
-    }
-}
-
-/// The marker one settled Turn's fold stands as: which Turn it speaks for, how
-/// that Turn settled, how long it took to get there, what work it stands for,
-/// and whether its fold is closed as drawn. The marker outlives the fold
-/// closing, because it is the row the reader clicks in both directions —
-/// folded it stands for the work, and expanded it heads the work it opened
-/// onto.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+/// The marker keeps its identity through expansion and settlement. A steer
+/// starts another live segment under the same disclosure control.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct TurnMarker {
     pub turn_id: TurnId,
-    pub outcome: SettledTurn,
-    /// How long the Turn ran, or `None` when it is missing either of its
-    /// timestamps — which is every Turn stored before Shaman recorded them.
+    continuation: Option<MessageId>,
+    pub state: TurnState,
     pub duration_ms: Option<u64>,
-    /// The work the fold covers, kind by kind: what the reader is shown of
-    /// the Turn's commands, Tool Calls and File Changes, open or shut.
     pub work: WorkTally,
     pub folded: bool,
 }
 
 impl TurnMarker {
-    /// The marker a Turn would stand as, or `None` while it is still Active:
-    /// a marker only ever speaks for a Turn that has settled. What work it
-    /// covers is counted as its fold is decided.
-    fn of(turn: &Turn, folded: bool) -> Option<Self> {
-        SettledTurn::of(turn.status).map(|outcome| Self {
+    fn of(turn: &Turn, folded: bool, compact: bool) -> Option<Self> {
+        let state = match turn.status {
+            TurnStatus::Active if compact => TurnState::Working("Earlier updates".into()),
+            TurnStatus::Active | TurnStatus::Unknown => return None,
+            TurnStatus::Completed => TurnState::Completed,
+            TurnStatus::Interrupted => TurnState::Interrupted,
+            TurnStatus::Failed => TurnState::Failed,
+        };
+        Some(Self {
             turn_id: turn.id,
-            outcome,
+            continuation: None,
+            state,
             duration_ms: turn_duration_ms(turn),
             work: WorkTally::default(),
             folded,
         })
+    }
+
+    pub fn is_live(&self) -> bool {
+        matches!(self.state, TurnState::Working(_))
     }
 }
 
@@ -978,9 +970,9 @@ impl TranscriptEntry<'_> {
     }
 }
 
-/// What each settled Turn's fold covers, decided in one pass over the
+/// What each Turn's fold covers, decided in one pass over the
 /// Transcript so the unit walk only has to ask by position. A Turn Fold keys on
-/// the Turn's Settle rather than on entry adjacency, so it is answered here
+/// the Turn rather than on entry adjacency, so it is answered here
 /// rather than inside the walk that gathers adjacent entries into Groups.
 #[derive(Debug, Default)]
 struct TurnFolding {
@@ -1030,23 +1022,26 @@ pub(crate) struct FoldRun {
 }
 
 impl TurnFolding {
-    /// Decides every settled Turn's fold from the Transcript and the client's
-    /// axis. Every settled Turn takes part, because a Turn the reader expanded
-    /// still shows the marker it folds back from; only an Active Turn has no
-    /// fold at all. Which of them hide their work is the axis's answer alone.
+    /// Plan both open and closed folds, using the same disclosure identity
+    /// when a compact live turn settles.
     fn plan(
         snapshot: &SessionSnapshot,
         content: &TranscriptContent<'_>,
         axis: &TranscriptTurnFolds,
     ) -> Self {
-        let settled: HashMap<TurnId, TurnMarker> = snapshot
+        let foldable: HashMap<TurnId, TurnMarker> = snapshot
             .turns
             .iter()
             .filter_map(|turn| {
-                TurnMarker::of(turn, axis.is_folded(turn.id)).map(|marker| (turn.id, marker))
+                TurnMarker::of(
+                    turn,
+                    axis.is_folded(turn.id),
+                    content.visibility.compact_progress,
+                )
+                .map(|marker| (turn.id, marker))
             })
             .collect();
-        if settled.is_empty() {
+        if foldable.is_empty() {
             return Self::default();
         }
         let mut entries: Vec<Option<TurnEntry>> = Vec::with_capacity(snapshot.transcript.len());
@@ -1057,7 +1052,7 @@ impl TurnFolding {
             // disclose nothing, so no marker stands for it.
             let entry = content.entry(item).and_then(TranscriptEntry::in_turn);
             if let Some(entry) = entry
-                && settled.contains_key(&entry.turn_id)
+                && foldable.contains_key(&entry.turn_id)
             {
                 positions.entry(entry.turn_id).or_default().push(position);
             }
@@ -1069,7 +1064,7 @@ impl TurnFolding {
         let mut run_starts = HashMap::new();
         let mut covered_by = HashMap::new();
         for (turn_id, positions) in positions {
-            let mut turn_marker = settled[&turn_id];
+            let template = &foldable[&turn_id];
             let role_at = |position: usize| entries[position].map(|entry| entry.role);
             let final_agent_message = positions
                 .iter()
@@ -1080,7 +1075,7 @@ impl TurnFolding {
             // it worked past are work, but the one it ended on stays outside
             // the fold even when a closing Message trails it, because a
             // failure is the one thing a reader must never have to hunt for.
-            let terminal_error = (turn_marker.outcome == SettledTurn::Failed)
+            let terminal_error = (template.state == TurnState::Failed)
                 .then(|| {
                     positions
                         .iter()
@@ -1089,52 +1084,83 @@ impl TurnFolding {
                         .find(|position| role_at(*position) == Some(TurnEntryRole::Error))
                 })
                 .flatten();
-            let mut marker = None;
-            let mut covered = Vec::with_capacity(positions.len());
-            for &position in &positions {
-                covered.push(false);
-                if matches!(
-                    role_at(position),
-                    Some(
-                        TurnEntryRole::UserMessage
-                            | TurnEntryRole::Delegation
-                            | TurnEntryRole::Compaction
-                            | TurnEntryRole::Route
-                    )
-                ) || Some(position) == final_agent_message
-                    || Some(position) == terminal_error
+            // Keep the current action below the instruction that caused it.
+            // On settlement all segments return to the one historical fold.
+            let mut start = 0;
+            for end in 1..=positions.len() {
+                if end < positions.len()
+                    && !(template.is_live()
+                        && matches!(
+                            role_at(positions[end]),
+                            Some(TurnEntryRole::UserMessage | TurnEntryRole::Delegation)
+                        ))
                 {
                     continue;
                 }
-                // What the fold covers is the same whichever way the reader
-                // left it; only a closed one hides what it covers, and only
-                // an open one discloses it.
-                hidden[position] = turn_marker.folded;
-                disclosed[position] = !turn_marker.folded;
-                *covered.last_mut().expect("just pushed") = true;
-                marker.get_or_insert(position);
-                if let Some(TranscriptEntry::Activity(_, activity)) =
-                    content.entry(&snapshot.transcript[position])
+                let segment = &positions[start..end];
+                let mut turn_marker = template.clone();
+                if start > 0
+                    && let Some(TranscriptEntry::Message(_, message)) =
+                        content.entry(&snapshot.transcript[segment[0]])
                 {
-                    turn_marker.work.add(activity);
+                    turn_marker.continuation = Some(message.id);
                 }
-            }
-            if let Some(position) = marker {
-                // The marker stands where the hidden work happened, but never
-                // past the answer that work led to: a Turn whose only hidden
-                // entries trailed its final agent Message still marks them
-                // above it, so the Transcript always reads question, marker,
-                // answer.
-                let position = final_agent_message.map_or(position, |answer| position.min(answer));
-                markers.insert(position, turn_marker);
-            }
-            for (&at, &covers) in positions.iter().zip(&covered) {
-                if covers {
-                    covered_by.insert(at, turn_id);
+                start = end;
+                let mut marker = None;
+                let mut work = Vec::new();
+                for &position in segment {
+                    if matches!(
+                        role_at(position),
+                        Some(
+                            TurnEntryRole::UserMessage
+                                | TurnEntryRole::Delegation
+                                | TurnEntryRole::Compaction
+                                | TurnEntryRole::Route
+                        )
+                    ) || Some(position) == final_agent_message
+                        || Some(position) == terminal_error
+                    {
+                        continue;
+                    }
+                    if let Some(TranscriptEntry::Activity(_, activity)) =
+                        content.entry(&snapshot.transcript[position])
+                    {
+                        // Interventions, errors, subagent links and notices remain
+                        // actionable while the agent is working.
+                        if template.is_live() {
+                            if WorkKind::of(activity).is_none()
+                                && !matches!(activity, Activity::Reasoning { .. })
+                            {
+                                continue;
+                            }
+                            work.push(activity);
+                        }
+                        turn_marker.work.add(activity);
+                    }
+                    // What the fold covers is the same whichever way the reader
+                    // left it; only a closed one hides what it covers, and only
+                    // an open one discloses it.
+                    hidden[position] = turn_marker.folded;
+                    disclosed[position] = !turn_marker.folded;
+                    covered_by.insert(position, turn_id);
+                    marker.get_or_insert(position);
+                }
+                if let Some(position) = marker {
+                    if let Some(label) =
+                        words::live_action(&work, &snapshot.session.execution_directory.path)
+                    {
+                        turn_marker.state = TurnState::Working(label.into());
+                    }
+                    // Even if the first call followed the commentary, put the
+                    // marker above it, without crossing a steer.
+                    let position = final_agent_message
+                        .filter(|answer| *answer >= segment[0])
+                        .map_or(position, |answer| position.min(answer));
+                    markers.insert(position, turn_marker);
                 }
             }
         }
-        // Each settled Turn's covered work falls into runs, read in the order
+        // Each Turn's covered work falls into runs, read in the order
         // the Transcript is read: from its marker on, any entry planned as a
         // unit of its own between two of its covered entries ends the run
         // before it, whether the fold keeps it outside (a steer, a Route, the
@@ -1183,7 +1209,7 @@ impl TurnFolding {
                         FoldRunStart {
                             turn_id: *turn_id,
                             first,
-                            folded: settled[turn_id].folded,
+                            folded: foldable[turn_id].folded,
                         },
                     );
                 }
@@ -1217,7 +1243,7 @@ impl TurnFolding {
     }
 
     fn marker_at(&self, position: usize) -> Option<TurnMarker> {
-        self.markers.get(&position).copied()
+        self.markers.get(&position).cloned()
     }
 }
 
@@ -1323,7 +1349,7 @@ impl PlannedUnit {
             },
             Self::GroupMember(index) => TranscriptUnit::GroupMember(activity(index)?),
             Self::TurnMember(unit) => TranscriptUnit::TurnMember(Box::new(unit.resolve(snapshot)?)),
-            Self::TurnFold(marker) => TranscriptUnit::TurnFold(*marker),
+            Self::TurnFold(marker) => TranscriptUnit::TurnFold(marker.clone()),
         })
     }
 
@@ -1668,6 +1694,7 @@ pub enum UnitKey {
     /// A Turn Fold, identified by the Turn it stands for: the marker keeps its
     /// key as the Turn's hidden work grows behind it.
     TurnFold(TurnId),
+    TurnContinuation(TurnId, MessageId),
     Provisional(PromptId),
 }
 

@@ -11,7 +11,7 @@ use shaman_protocol::{
     Activity, ActivityStatus, CompactionTrigger, MoveLocation, WatchOutcomeStatus,
 };
 
-use super::{SettledTurn, TurnMarker, WorkKind, WorkTally, reasoning_heading};
+use super::{TurnMarker, TurnState, WorkKind, WorkTally, reasoning_heading};
 use crate::figures::compact_count;
 
 /// What an Active Reasoning block shows before the Provider sends a title or
@@ -393,33 +393,77 @@ pub fn spoken_duration(duration_ms: u64) -> String {
     }
 }
 
-/// How the marker words a Turn's outcome: the word it states the outcome in,
-/// and the preposition that word takes when a duration follows it. The two are
-/// one phrase: a Turn that ran to completion worked *for* the span it took,
-/// while one cut short stopped or failed *after* it, the span being the run-up
-/// to an ending rather than the shape of the work. The wording is status-true
-/// and permanent, as a Transcript says Thought for settled Reasoning, so a
-/// reader scrolling back reads how each Turn ended however long ago it did.
-const fn settled_phrasing(outcome: SettledTurn) -> (&'static str, &'static str) {
-    match outcome {
-        SettledTurn::Completed => ("Worked", "for"),
-        SettledTurn::Interrupted => ("Stopped", "after"),
-        SettledTurn::Failed => ("Failed", "after"),
+/// Prefer running work over a newer call that has already finished. Keep
+/// the last result between calls, without implying it is still running.
+pub(super) fn live_action(work: &[&Activity], workspace: &Path) -> Option<String> {
+    let member = running_member(work).or_else(|| work.last().copied())?;
+    let status = member.status()?;
+    let running = status == ActivityStatus::Active;
+    let action = match member {
+        Activity::Reasoning { .. } => reasoning_label(status).to_owned(),
+        _ => {
+            let (verb, detail) = match member {
+                Activity::Command {
+                    read: Some(read), ..
+                }
+                | Activity::ToolCall {
+                    read: Some(read), ..
+                } => (
+                    if running { "Reading" } else { "Read" },
+                    transcript_path(&read.path, workspace),
+                ),
+                Activity::Command { .. } => (
+                    if running { "Running" } else { "Ran" },
+                    MemberSummary::of(member, workspace).line(),
+                ),
+                Activity::FileChange { .. } => (
+                    if running { "Editing" } else { "Edited" },
+                    MemberSummary::of(member, workspace).line(),
+                ),
+                Activity::ToolCall { name, .. } => {
+                    (if running { "Calling" } else { "Called" }, name.clone())
+                }
+                _ => return None,
+            };
+            let verb = match status {
+                ActivityStatus::Failed => "Failed",
+                ActivityStatus::Interrupted => "Stopped",
+                ActivityStatus::Unknown => "Activity",
+                _ => verb,
+            };
+            format!("{verb} {detail}")
+        }
+    };
+    let mut parts = vec![
+        action
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>(),
+    ];
+    let running = work
+        .iter()
+        .filter(|item| item.status() == Some(ActivityStatus::Active))
+        .count();
+    if running > 1 {
+        parts.push(format!("{running} running"));
     }
+    let tally = SettledTally::of(work);
+    parts.extend(tally.counts().into_iter().map(|(_, count)| count));
+    Some(parts.join(" · "))
 }
 
 impl TurnMarker {
     /// What the marker reads, which is the outcome word alone where the Turn
     /// carries no duration: a Turn stored before Shaman recorded Turn timing
     /// still says how it ended, only not how long it took.
-    pub fn label(self) -> String {
+    pub fn label(&self) -> String {
         self.phrased(humanized_duration)
     }
 
     /// What the marker reads where it counts the Turn's work too, as the
     /// desktop app's marker does: its label, then each kind of work it stands for,
     /// `Worked for 48s · 1 tool · 1 command · 1 edit`.
-    pub fn counted(self) -> String {
+    pub fn counted(&self) -> String {
         let mut said = vec![self.label()];
         said.extend(self.work.counts());
         said.join(" · ")
@@ -428,7 +472,7 @@ impl TurnMarker {
     /// What the counted marker says to a screen reader: the same words, each
     /// duration's unit said in full and each part after a comma, `Worked for
     /// 48 seconds, 1 tool, 1 command, 1 edit`.
-    pub fn spoken(self) -> String {
+    pub fn spoken(&self) -> String {
         let mut said = vec![self.phrased(spoken_duration)];
         said.extend(self.work.counts());
         said.join(", ")
@@ -436,8 +480,13 @@ impl TurnMarker {
 
     /// The outcome word, then the duration as `put` puts it where the Turn
     /// carries one.
-    fn phrased(self, put: fn(u64) -> String) -> String {
-        let (word, preposition) = settled_phrasing(self.outcome);
+    fn phrased(&self, put: fn(u64) -> String) -> String {
+        let (word, preposition) = match &self.state {
+            TurnState::Working(label) => return label.to_string(),
+            TurnState::Completed => ("Worked", "for"),
+            TurnState::Interrupted => ("Stopped", "after"),
+            TurnState::Failed => ("Failed", "after"),
+        };
         self.duration_ms.map_or_else(
             || word.to_owned(),
             |duration_ms| format!("{word} {preposition} {}", put(duration_ms)),

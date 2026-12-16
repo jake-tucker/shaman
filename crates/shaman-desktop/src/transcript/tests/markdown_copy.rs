@@ -353,6 +353,7 @@ fn reasoning_blocks_copy_code_and_quotes_including_inside_an_open_turn_fold() {
     );
 
     let (mut rt, _replies, recorded) = reading_under(&snapshot, |settings| {
+        settings.transcript.compact_progress = false;
         settings.transcript.reasoning_visibility = ReasoningVisibility::Shown;
     });
 

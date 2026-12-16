@@ -31,6 +31,7 @@ fn model_with_snapshot(
 ) -> (ClientModel, SessionReference) {
     let mut model = ClientModel::new(Workspace::directory(workspace()));
     let mut settings = SettingsSnapshot::default();
+    settings.settings.transcript.compact_progress = false;
     settings.settings.transcript.groups = GroupPosture::Off;
     model
         .apply(ClientEvent::SettingsReported(Box::new(settings)))

@@ -46,7 +46,7 @@ pub(super) use shaman_client_model::transcript::{
 };
 use shaman_client_model::transcript::{
     ChangedPath, GroupableKind, LIVE_TAIL, OUTPUT_TRUNCATED, PEEK_TAIL, RunColour, RunStyle,
-    SettledTurn, TranscriptUnit, TurnMarker, WorkKind, output_disclosure, output_lines,
+    TranscriptUnit, TurnMarker, TurnState, WorkKind, output_disclosure, output_lines,
     reasoning_heading, resolved_fold_step,
 };
 
@@ -1310,9 +1310,7 @@ impl UnitRendering for TranscriptUnit<'_> {
             // so a newer Session revision cannot reuse stale lines.
             Self::TurnFold(marker) => {
                 let mut hasher = std::hash::DefaultHasher::new();
-                (marker.outcome as u64).hash(&mut hasher);
-                marker.duration_ms.hash(&mut hasher);
-                marker.folded.hash(&mut hasher);
+                marker.hash(&mut hasher);
                 hasher.finish()
             }
             // A provisional prompt's text only grows and carries no Fold, so
@@ -1466,7 +1464,9 @@ impl UnitRendering for TranscriptUnit<'_> {
                 }
                 anchor
             }
-            Self::TurnFold(marker) => Some(render_turn_fold(projection.lines, *marker, theme)),
+            Self::TurnFold(marker) => {
+                Some(render_turn_fold(projection.lines, marker, theme, width))
+            }
             Self::Provisional(pending) => match &pending.author {
                 None => {
                     let attachments = &prompt_attachments(pending, context);
@@ -2943,21 +2943,45 @@ fn render_work_group(
     UnitAnchor::binary(1, !expanded)
 }
 
-/// Projects a Turn Fold's marker: the row a settled Turn stands as, drawn in
-/// the settled Activity-header idiom with the outcome word styled as the toggle
-/// affordance it is. The marker only exists when its fold covers something, so
-/// closed it reports as holding content back; open it is the header the Turn
-/// folds back from, exactly as a Group's header is.
-fn render_turn_fold(lines: &mut Vec<StyledLine>, marker: TurnMarker, theme: &Theme) -> UnitAnchor {
-    let glyph = match marker.outcome {
-        SettledTurn::Completed => "✓ ",
-        SettledTurn::Interrupted | SettledTurn::Failed => "× ",
+/// A live marker names the current action, then takes on the outcome of
+/// the settled turn. Both are single-row disclosure controls.
+fn render_turn_fold(
+    lines: &mut Vec<StyledLine>,
+    marker: &TurnMarker,
+    theme: &Theme,
+    width: u16,
+) -> UnitAnchor {
+    let glyph = match marker.state {
+        TurnState::Working(_) if marker.folded => "▸ ",
+        TurnState::Working(_) => "▾ ",
+        TurnState::Completed => "✓ ",
+        TurnState::Interrupted | TurnState::Failed => "× ",
     };
-    let style = role_style(WorkStanding::of_turn(marker.outcome).role(), theme);
-    lines.push(StyledLine::from(vec![
-        StyledSpan::chrome(format!("  {glyph}"), style),
-        StyledSpan::text(marker.label(), theme.action.primary),
-    ]));
+    let style = role_style(WorkStanding::of_turn(&marker.state).role(), theme);
+    let label = if marker.is_live() {
+        sanitize_content(&marker.counted()).into_owned()
+    } else {
+        marker.label()
+    };
+    lines.push(StyledLine::from(
+        truncate_slot_text(
+            vec![
+                SlotText::new(format!("  {glyph}"), style),
+                SlotText::new(label, theme.action.primary),
+            ],
+            usize::from(width),
+        )
+        .into_iter()
+        .enumerate()
+        .map(|(i, item)| {
+            if i == 0 {
+                StyledSpan::chrome(item.text, item.style)
+            } else {
+                StyledSpan::text(item.text, item.style)
+            }
+        })
+        .collect::<Vec<_>>(),
+    ));
     UnitAnchor::binary(1, marker.folded)
 }
 
@@ -4623,6 +4647,7 @@ mod tests {
     /// A reader who asked to see every kind a Setting may hide, so a test
     /// about how an entry renders is never about whether it renders at all.
     const SHOWING_EVERY_KIND: ActivityVisibility = ActivityVisibility {
+        compact_progress: false,
         reasoning: ReasoningVisibility::Shown,
         tool_calls: ToolCallVisibility::Shown,
     };
@@ -6669,7 +6694,7 @@ mod tests {
     }
 
     #[test]
-    fn an_active_turn_never_folds() {
+    fn turning_off_compact_progress_shows_the_active_turn_in_full() {
         let mut entries = vec![Entry::Message(user_message("run the tests"))];
         entries.extend(hidden_work());
         let (snapshot, _) = turn_snapshot(vec![(TurnStatus::Active, entries)]);

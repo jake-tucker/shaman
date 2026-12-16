@@ -235,6 +235,14 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
                 })
             },
         },
+        SettingMutation::TranscriptCompactProgress { .. } => ServerDeclaration {
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |compact_progress| {
+                    settings.transcript.compact_progress = compact_progress;
+                })
+            },
+        },
         SettingMutation::SessionContentWidth { .. } => ServerDeclaration {
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
@@ -1343,6 +1351,9 @@ fn pin_for(mutation: &SettingMutation) -> (Cow<'static, str>, Option<Value>) {
         }
         SettingMutation::TranscriptImagePreviews { value } => {
             (TRANSCRIPT_IMAGE_PREVIEWS, pinned(value))
+        }
+        SettingMutation::TranscriptCompactProgress { value } => {
+            (TRANSCRIPT_COMPACT_PROGRESS, pinned(value))
         }
         SettingMutation::SessionContentWidth { value } => (SESSION_CONTENT_WIDTH, pinned(value)),
         SettingMutation::DerivationErrand { value } => (DERIVATION_ERRAND, pinned(value)),

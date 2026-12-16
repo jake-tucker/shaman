@@ -64,21 +64,22 @@ impl ClientModel {
     pub(crate) fn reveal_activity(&mut self, activity_id: ActivityId) -> Option<RevealedActivity> {
         self.close_diff_sheet();
         let reference = self.open.reference()?.clone();
-        let settled_turn = {
+        let foldable_turn = {
             let snapshot = self.open.snapshot()?;
             let activity = snapshot
                 .activities
                 .iter()
                 .find(|activity| activity.id() == activity_id)?;
             activity.turn_id().filter(|turn_id| {
-                snapshot
-                    .turns
-                    .iter()
-                    .any(|turn| turn.id == *turn_id && turn.status != TurnStatus::Active)
+                snapshot.turns.iter().any(|turn| {
+                    turn.id == *turn_id
+                        && (turn.status != TurnStatus::Active
+                            || self.settings.transcript.compact_progress)
+                })
             })
         };
         let view = self.hold_view(reference.clone());
-        if let Some(turn_id) = settled_turn {
+        if let Some(turn_id) = foldable_turn {
             view.expand_turn(turn_id);
         }
 

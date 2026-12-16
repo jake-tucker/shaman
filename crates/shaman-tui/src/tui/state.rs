@@ -3533,7 +3533,7 @@ impl TuiState {
             UnitKey::Group(group_id) => {
                 self.press(PressedUnit::Group { group_id, press });
             }
-            UnitKey::TurnFold(turn_id) => {
+            UnitKey::TurnFold(turn_id) | UnitKey::TurnContinuation(turn_id, _) => {
                 return Some(SemanticCommandId::TranscriptTurnToggle.on_turn(turn_id));
             }
             // The whole row is the way into the child Session it names, on

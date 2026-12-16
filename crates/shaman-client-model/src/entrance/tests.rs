@@ -558,6 +558,7 @@ fn running_command(id: ActivityId) -> SessionSnapshot {
 fn a_command_shown_long_enough_grows_on_the_tick_and_lets_its_growth_go_once_it_settles() {
     let mut model = model();
     let mut settings = EffectiveSettings::default();
+    settings.transcript.compact_progress = false;
     settings.transcript.command_auto_expand = CommandAutoExpand::AfterMillis(500);
     // A lone Command stands as its own unit, not a collapsed Group's member,
     // whose growth would wait for the Group to open.
@@ -616,6 +617,7 @@ fn a_command_shown_long_enough_grows_on_the_tick_and_lets_its_growth_go_once_it_
 fn growing_under(session: &SessionSnapshot, groups: shaman_protocol::GroupPosture) -> ClientModel {
     let mut model = model();
     let mut settings = EffectiveSettings::default();
+    settings.transcript.compact_progress = false;
     settings.transcript.command_auto_expand = CommandAutoExpand::AfterMillis(0);
     settings.transcript.groups = groups;
     apply(

@@ -134,6 +134,7 @@ fn content_width_snapshot(
             // A fold test clicks a lone command's own row, which a Group of
             // one would otherwise stand in for.
             transcript: TranscriptSettings {
+                compact_progress: false,
                 groups: GroupPosture::Off,
                 ..TranscriptSettings::default()
             },

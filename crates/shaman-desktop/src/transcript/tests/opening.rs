@@ -61,6 +61,7 @@ fn lone(
     edit: impl FnOnce(&mut EffectiveSettings),
 ) -> (Runtime<Window>, Replies) {
     let (rt, replies, _) = reading_under(snapshot, |settings| {
+        settings.transcript.compact_progress = false;
         settings.transcript.groups = GroupPosture::Off;
         edit(settings);
     });
@@ -279,6 +280,7 @@ fn a_running_command_keeps_its_last_three_lines_on_show_once_command_auto_expand
     // With the Setting at no delay, the reply that lands the Session wants ticks, and a tick grows it.
     let (mut rt, mut replies, _) =
         listing_under(&[(snapshot.session.clone(), "Opening")], |settings| {
+            settings.transcript.compact_progress = false;
             settings.transcript.groups = GroupPosture::Off;
             settings.transcript.command_auto_expand = CommandAutoExpand::AfterMillis(0);
         });

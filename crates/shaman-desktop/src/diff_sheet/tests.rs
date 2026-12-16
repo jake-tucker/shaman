@@ -85,6 +85,7 @@ fn open_session(
     land(
         &mut rt,
         settings_as(|settings| {
+            settings.transcript.compact_progress = false;
             settings.transcript.groups = GroupPosture::Off;
             edit_settings(settings);
         }),
@@ -798,6 +799,7 @@ fn reconcile_in_window_fetches_diffs_on_expanded_posture_switch_back_and_active_
     land(
         &mut rt,
         settings_as(|settings| {
+            settings.transcript.compact_progress = false;
             settings.transcript.groups = GroupPosture::Off;
             settings.transcript.default_fold_posture = shaman_protocol::FoldPosture::Expanded;
         }),

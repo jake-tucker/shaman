@@ -310,12 +310,14 @@ fn a_stopped_turns_marker_and_an_activity_of_a_kind_unknown_here_say_what_they_c
 }
 
 #[test]
-fn a_turn_still_working_shows_its_work_unfolded_and_its_group_opens_in_place() {
+fn with_compact_progress_off_a_working_turn_shows_its_group_and_opens_in_place() {
     let session = fixtures::session();
     let mut snapshot = fixtures::snapshot(&session, "Working");
     fixtures::worked(&mut snapshot);
     let (working, [built, testing]) = fixtures::still_working(&mut snapshot);
-    let (mut rt, _replies) = reading(&snapshot);
+    let (mut rt, _replies, _) = reading_under(&snapshot, |settings| {
+        settings.transcript.compact_progress = false
+    });
 
     assert!(
         !drawn(&rt, &fold_key(working)),
@@ -409,6 +411,7 @@ fn reasoning_renders_inline_as_dimmed_prose_without_folding_or_grouping() {
         },
     );
     let (rt, _, _) = reading_under(&snapshot, |settings| {
+        settings.transcript.compact_progress = false;
         settings.transcript.reasoning_visibility = ReasoningVisibility::Shown;
     });
 
@@ -463,8 +466,10 @@ fn the_transcript_reads_the_settings_both_clients_share() {
         thought(working, "Which test", ActivityStatus::Completed, 2_000),
     );
 
-    // As Shaman ships: Groups collapsed, Reasoning hidden, Tool Calls shown, Folds folded.
-    let (rt, _) = reading(&snapshot);
+    // With live work visible, Groups start collapsed.
+    let (rt, _, _) = reading_under(&snapshot, |settings| {
+        settings.transcript.compact_progress = false
+    });
     assert!(drawn(&rt, &group_key(built)));
     assert!(!drawn(&rt, &activity_key(thinking)), "Reasoning is hidden");
     assert_eq!(
@@ -476,6 +481,7 @@ fn the_transcript_reads_the_settings_both_clients_share() {
 
     // Groups off: each Activity a row of its own.
     let (rt, _, _) = reading_under(&snapshot, |settings| {
+        settings.transcript.compact_progress = false;
         settings.transcript.groups = GroupPosture::Off;
     });
     assert!(!drawn(&rt, &group_key(built)));
@@ -494,6 +500,7 @@ fn the_transcript_reads_the_settings_both_clients_share() {
     // Groups expanded: a Group stands open onto its members. The fold posture expanded: a member's Fold stands open,
     // as the model reads it for the window.
     let (rt, _, _) = reading_under(&snapshot, |settings| {
+        settings.transcript.compact_progress = false;
         settings.transcript.groups = GroupPosture::Expanded;
         settings.transcript.default_fold_posture = FoldPosture::Expanded;
     });
@@ -511,6 +518,7 @@ fn the_transcript_reads_the_settings_both_clients_share() {
 
     // Reasoning shown, Tool Calls hidden: Reasoning renders inline, no Tool Call is drawn or counted.
     let (rt, _, _) = reading_under(&snapshot, |settings| {
+        settings.transcript.compact_progress = false;
         settings.transcript.reasoning_visibility = ReasoningVisibility::Shown;
         settings.transcript.tool_call_visibility = ToolCallVisibility::Hidden;
     });

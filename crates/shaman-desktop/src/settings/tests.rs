@@ -449,9 +449,9 @@ fn real_schema_lists_all_eight_groups_and_all_desktop_fixed_client_and_server_se
         }
     }
 
-    // Total non-Providers listed Settings offered to Desktop: 37 (24 Fixed + 4 pure Numeric + 4 hybrid Numeric +
+    // Total non-Providers listed Settings offered to Desktop: 38 (25 Fixed + 4 pure Numeric + 4 hybrid Numeric +
     // serving.bindAddress + 2 TextList + 1 Text + 1 AgentSelection, including serving.interactivePairing).
-    assert_eq!(all_seen.len(), 37);
+    assert_eq!(all_seen.len(), 38);
 
     // All 8 Fixed Server Settings plus the 4 pure Numeric, 4 hybrid Numeric, serving.bindAddress, 2 TextList, and
     // AgentSelection Open Settings are present.
@@ -1506,7 +1506,7 @@ fn changing_fold_settings_from_sheet_refolds_open_transcript_behind_sheet_and_pa
     let (mut rt, mut replies) = attached_window(Platform::Mac);
     let session = fixtures::session();
     let mut snapshot = fixtures::snapshot(&session, "Refold");
-    let (_working, [built, _]) = fixtures::still_working(&mut snapshot);
+    let (working, [built, _]) = fixtures::still_working(&mut snapshot);
     let open_ref = SessionReference::new(Outlook::Local, session.id);
     let parked_ref = SessionReference::new(Outlook::Remote("studio".to_owned()), SessionId::new());
     let parked_activity = shaman_protocol::ActivityId::new();
@@ -1527,6 +1527,7 @@ fn changing_fold_settings_from_sheet_refolds_open_transcript_behind_sheet_and_pa
     rt.update({
         let parked_ref = parked_ref.clone();
         move |window, _| {
+            window.toggle_turn(working);
             let parked = window.model.hold_view(parked_ref);
             parked.expand_group(parked_group);
             parked.fold_activity(parked_activity);
@@ -5121,8 +5122,7 @@ fn debug_scene_settings_orchestration_renders_numeric_bind_address_and_relays() 
 }
 
 #[test]
-fn all_forty_three_in_scope_schema_settings_render_across_all_eight_groups_with_no_duplicates_or_tui_only()
- {
+fn all_in_scope_schema_settings_render_across_all_eight_groups_with_no_duplicates_or_tui_only() {
     use shaman_protocol::{ClientKind, ProviderId, settings::keys};
 
     let expected_in_scope: std::collections::BTreeSet<&'static str> = SCHEMA
@@ -5140,7 +5140,7 @@ fn all_forty_three_in_scope_schema_settings_render_across_all_eight_groups_with_
         .filter(|d| !d.scope.offered_to(ClientKind::Desktop))
         .map(|d| d.key)
         .collect();
-    assert_eq!(expected_in_scope.len(), 45);
+    assert_eq!(expected_in_scope.len(), 46);
     assert_eq!(
         expected_unlisted,
         std::collections::BTreeSet::from([keys::FORGE_HOSTS, keys::SERVER_DESCRIPTION])

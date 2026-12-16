@@ -770,7 +770,7 @@ fn drawn_row(
 ) -> El {
     let row = match units {
         [TranscriptUnit::TurnFold(marker), work @ ..] => {
-            turn_fold(key, *marker, work, drawing, window, selected)
+            turn_fold(key, marker, work, drawing, window, selected)
         }
         // Keep growth-row `.streaming(false)` even while `Markdown::streaming(true)` parses a live
         // Message: Rune's `.streaming(true)` withholds up to 82% of an unfilled final line via
@@ -865,7 +865,7 @@ fn disclosed(
 /// row of its own ([`fold_run_row`]).
 fn turn_fold(
     key: &str,
-    marker: TurnMarker,
+    marker: &TurnMarker,
     work: &[TranscriptUnit<'_>],
     drawing: &Drawing,
     window: &Window,
@@ -892,6 +892,8 @@ fn turn_fold(
                 .child(chevron(open, k))
                 .child(
                     text(marker.label())
+                        .truncate()
+                        .min_w(0.0)
                         .key(text_key(&marker_key))
                         .font(k.ty.small_medium)
                         .color(c.text_muted),
@@ -1093,7 +1095,7 @@ fn drawn_unit(
             drawn_unit(memo_key, key, inner, drawing, window, selected, place)
         }
         // A Turn Fold heads its own row, never one inside another's.
-        TranscriptUnit::TurnFold(marker) => turn_fold(key, *marker, &[], drawing, window, selected),
+        TranscriptUnit::TurnFold(marker) => turn_fold(key, marker, &[], drawing, window, selected),
     }
 }
 

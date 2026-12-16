@@ -13,9 +13,9 @@ use shaman_protocol::{
 };
 
 use super::{
-    ActivityVisibility, FoldStep, GroupableKind, Grouping, PendingPrompt, SettledTurn,
-    TranscriptDisclosure, TranscriptFolds, TranscriptGroups, TranscriptPlanner,
-    TranscriptTurnFolds, TranscriptUnit, UnitKey, resolved_fold_step,
+    ActivityVisibility, FoldStep, GroupableKind, Grouping, PendingPrompt, TranscriptDisclosure,
+    TranscriptFolds, TranscriptGroups, TranscriptPlanner, TranscriptTurnFolds, TranscriptUnit,
+    TurnState, UnitKey, resolved_fold_step,
 };
 
 /// The reader's three disclosure axes for one Session view, and the two
@@ -31,6 +31,7 @@ impl View {
     fn opening_at(groups: GroupPosture) -> Self {
         let settings = TranscriptSettings {
             groups,
+            compact_progress: false,
             ..TranscriptSettings::default()
         };
         Self {
@@ -280,7 +281,7 @@ enum Shape {
     Group { members: usize, expanded: bool },
     GroupMember,
     TurnMember(Box<Shape>),
-    TurnFold { outcome: SettledTurn, folded: bool },
+    TurnFold { outcome: TurnState, folded: bool },
     Provisional,
 }
 
@@ -297,7 +298,7 @@ fn shape(unit: &TranscriptUnit<'_>) -> Shape {
         TranscriptUnit::GroupMember(_) => Shape::GroupMember,
         TranscriptUnit::TurnMember(unit) => Shape::TurnMember(Box::new(shape(unit))),
         TranscriptUnit::TurnFold(marker) => Shape::TurnFold {
-            outcome: marker.outcome,
+            outcome: marker.state.clone(),
             folded: marker.folded,
         },
         TranscriptUnit::Provisional(_) => Shape::Provisional,
@@ -467,12 +468,12 @@ fn a_settled_turn_folds_its_work_behind_a_marker_between_question_and_answer() {
         ],
         "the question and the answer stand outside the fold, and the work hides behind it"
     );
-    let TranscriptUnit::TurnFold(marker) = units[1] else {
+    let TranscriptUnit::TurnFold(marker) = &units[1] else {
         unreachable!("the plan's second unit is the Turn's marker")
     };
     assert_eq!(
-        (marker.outcome, marker.duration_ms, marker.folded),
-        (SettledTurn::Completed, Some(3_000), true)
+        (marker.state.clone(), marker.duration_ms, marker.folded),
+        (TurnState::Completed, Some(3_000), true)
     );
 
     view.turns.toggle(turn_id);
@@ -494,7 +495,7 @@ fn a_settled_turn_folds_its_work_behind_a_marker_between_question_and_answer() {
         shapes(&units)[1..5],
         [
             Shape::TurnFold {
-                outcome: SettledTurn::Completed,
+                outcome: TurnState::Completed,
                 folded: false
             },
             Shape::TurnMember(Box::new(Shape::Group {
@@ -566,7 +567,7 @@ fn a_turn_folds_marker_counts_the_work_it_stands_for_open_or_shut() {
 }
 
 #[test]
-fn an_active_turn_has_no_fold() {
+fn an_active_turn_has_no_fold_with_compact_progress_off() {
     let snapshot = session(
         TurnStatus::Active,
         vec![
@@ -752,10 +753,10 @@ fn a_failed_turn_keeps_the_error_it_ended_on_outside_its_fold() {
         ],
         "the Errors it worked past fold away with its work, and the last stays in sight"
     );
-    let TranscriptUnit::TurnFold(marker) = units[1] else {
+    let TranscriptUnit::TurnFold(marker) = &units[1] else {
         unreachable!("the plan's second unit is the Turn's marker")
     };
-    assert_eq!(marker.outcome, SettledTurn::Failed);
+    assert_eq!(marker.state.clone(), TurnState::Failed);
 }
 
 #[test]

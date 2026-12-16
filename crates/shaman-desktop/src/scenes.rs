@@ -362,14 +362,32 @@ pub(crate) const SCENES: &[Scene] = &[
         let turn = worked(w);
         w.toggle_turn(turn);
     }),
+    // A live fold with an explanation below it, following a completed turn.
+    ("compact-progress", |w| {
+        attached(w, Platform::current());
+        let open = listed(w);
+        let mut snapshot = fixtures::snapshot(&open, TITLES[0]);
+        fixtures::worked(&mut snapshot);
+        let (turn, _) = fixtures::still_working(&mut snapshot);
+        snapshot.session.working_since = Some(fixtures::before(w.session_clock.now(), 18_000));
+        fixtures::say(
+            &mut snapshot,
+            turn,
+            shaman_protocol::MessageRole::Agent,
+            shaman_protocol::MessageStatus::Completed,
+            "The build passed. I’m checking whether the reconnect test still fails.",
+        );
+        fixtures::open(w, snapshot);
+    }),
     // A Turn still working, its work unfolded, its Group open onto a command done and one running.
     ("group-open", |w| {
         attached(w, Platform::current());
         let open = listed(w);
         let mut snapshot = fixtures::snapshot(&open, TITLES[0]);
         fixtures::worked(&mut snapshot);
-        let (_, [built, _]) = fixtures::still_working(&mut snapshot);
+        let (turn, [built, _]) = fixtures::still_working(&mut snapshot);
         fixtures::open(w, snapshot);
+        w.toggle_turn(turn);
         w.press_group(built, true);
     }),
     // That Group's members open in place: the file read whole, highlighted; the command onto its last lines; the edit
@@ -932,6 +950,7 @@ pub(crate) const SCENES: &[Scene] = &[
         ));
         let coloured = fixtures::act(&mut snapshot, fixtures::coloured(working));
         fixtures::open(w, snapshot);
+        w.toggle_turn(working);
         w.open_further(coloured);
         w.open_further(coloured);
     }),

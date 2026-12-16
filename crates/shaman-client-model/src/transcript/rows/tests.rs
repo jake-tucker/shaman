@@ -82,6 +82,17 @@ fn stream(
     );
 }
 
+fn detailed_transcript(session: &SessionSnapshot) -> ClientModel {
+    let mut model = open_on(session);
+    let mut settings = shaman_protocol::SettingsSnapshot::default();
+    settings.settings.transcript.compact_progress = false;
+    apply(
+        &mut model,
+        ClientEvent::SettingsReported(Box::new(settings)),
+    );
+    model
+}
+
 fn rows(model: &ClientModel) -> Vec<TranscriptRow> {
     model
         .transcript_rows()
@@ -164,7 +175,7 @@ fn a_message_streaming_moves_its_own_row_alone_and_keeps_every_key() {
 #[test]
 fn a_message_added_appends_a_row_and_leaves_the_keys_version() {
     let session = streaming();
-    let mut model = open_on(&session);
+    let mut model = detailed_transcript(&session);
     let before = rows(&model);
     let version = keys_version(&model);
     let added = message(
@@ -572,7 +583,7 @@ fn a_turn_still_working_after_an_open_fold_keeps_its_rows() {
     session.turns.push(working);
     session.messages.extend([next.clone(), replying.clone()]);
     session.activities.push(shipping.clone());
-    let model = open_on(&session);
+    let model = detailed_transcript(&session);
 
     let (_, open) = opens_in_place(&model, settled);
     assert_eq!(
@@ -615,7 +626,7 @@ fn a_group_opening_brings_rows_between_others_and_moves_the_keys_version() {
         },
     );
     session.activities = vec![first.clone(), second];
-    let model = open_on(&session);
+    let model = detailed_transcript(&session);
     let collapsed = rows(&model);
     let version = keys_version(&model);
     assert_eq!(collapsed[1].key, unit(UnitKey::Group(first.id())));

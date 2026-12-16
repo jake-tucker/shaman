@@ -6,7 +6,7 @@
 
 use shaman_protocol::{Activity, ActivityStatus, SessionStanding};
 
-use crate::transcript::{CutShort, SettledTurn};
+use crate::transcript::{CutShort, TurnState};
 
 /// A role a theme paints a status in.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -52,12 +52,13 @@ pub enum WorkStanding {
 }
 
 impl WorkStanding {
-    /// How a settled Turn stands.
-    pub const fn of_turn(outcome: SettledTurn) -> Self {
+    /// How a Turn stands.
+    pub const fn of_turn(outcome: &TurnState) -> Self {
         match outcome {
-            SettledTurn::Completed => Self::Done,
-            SettledTurn::Interrupted => Self::Short(CutShort::Stopped),
-            SettledTurn::Failed => Self::Short(CutShort::Failed),
+            TurnState::Working(_) => Self::Running,
+            TurnState::Completed => Self::Done,
+            TurnState::Interrupted => Self::Short(CutShort::Stopped),
+            TurnState::Failed => Self::Short(CutShort::Failed),
         }
     }
 
@@ -150,7 +151,7 @@ mod tests {
         assert_eq!(StatusRole::of_status(ActivityStatus::Unknown), None);
         assert_eq!(WorkStanding::of_status(ActivityStatus::Unknown), None);
         assert_eq!(
-            WorkStanding::of_turn(SettledTurn::Interrupted).role(),
+            WorkStanding::of_turn(&TurnState::Interrupted).role(),
             StatusRole::Warning
         );
         assert_eq!(WorkStanding::settled(None).role(), StatusRole::Success);

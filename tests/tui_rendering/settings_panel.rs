@@ -6437,6 +6437,7 @@ fn changing_default_fold_posture_from_the_panel_refolds_the_open_transcript_at_o
 
     let workspace = workspace_dir();
     let mut settings = EffectiveSettings::default();
+    settings.transcript.compact_progress = false;
     settings.transcript.groups = GroupPosture::Off;
     settings.sidebar.initial_visibility = SidebarVisibility::Hidden;
     settings.aside.initial_visibility = AsideVisibility::Hidden;
@@ -6553,6 +6554,7 @@ fn changing_transcript_groups_from_the_panel_refolds_the_open_transcript_at_once
 
     let workspace = workspace_dir();
     let mut settings = EffectiveSettings::default();
+    settings.transcript.compact_progress = false;
     settings.sidebar.initial_visibility = SidebarVisibility::Hidden;
     settings.aside.initial_visibility = AsideVisibility::Hidden;
     let mut application = client_showing(workspace.path(), settings.clone(), &[]);

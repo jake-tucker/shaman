@@ -1243,6 +1243,7 @@ fn open_running_ungrouped(
     land(
         &mut rt,
         settings_as(|settings| {
+            settings.transcript.compact_progress = false;
             settings.transcript.groups = GroupPosture::Off;
         }),
     );
@@ -1848,6 +1849,11 @@ fn tool_call_inside_work_group_fetches_and_draws_only_when_group_and_member_open
     );
     // Default GroupPosture is Collapsed.
     let (mut rt, mut replies, _) = open_running(snapshot);
+    land(
+        &mut rt,
+        settings_as(|settings| settings.transcript.compact_progress = false),
+    );
+    settle(&mut rt);
     assert!(
         thumbnail_asks(&mut replies).is_empty(),
         "collapsed work Group must not fetch Tool Call pictures"
@@ -1927,6 +1933,10 @@ fn remote_rename_rekeys_open_picture_viewer_and_visible_rows() {
 
     let mut rt = Opening::new().open().rt;
     let mut replies = running(&mut rt);
+    land(
+        &mut rt,
+        settings_as(|settings| settings.transcript.compact_progress = false),
+    );
     let _ = asked(&mut replies);
 
     land(

@@ -705,6 +705,7 @@ fn changing_default_fold_posture_refolds_every_held_view_and_drops_manual_folds(
     let mut model = open_on(&session);
     // Turn grouping off so the open Session's command stands as its own row.
     let mut ungrouped = SettingsSnapshot::default();
+    ungrouped.settings.transcript.compact_progress = false;
     ungrouped.settings.transcript.groups = GroupPosture::Off;
     model
         .apply(ClientEvent::SettingsReported(Box::new(ungrouped.clone())))
@@ -862,6 +863,11 @@ fn changing_transcript_groups_refolds_every_held_view_and_moves_the_plan_stamp()
     }
 
     let mut model = open_on(&session);
+    let mut detailed = SettingsSnapshot::default();
+    detailed.settings.transcript.compact_progress = false;
+    model
+        .apply(ClientEvent::SettingsReported(Box::new(detailed.clone())))
+        .unwrap();
     let open = model.in_outlook(session.session.id);
     let parked_local = another_on(Outlook::Local);
     let parked_remote = another_on(Outlook::Remote("studio".to_owned()));
@@ -890,7 +896,7 @@ fn changing_transcript_groups_refolds_every_held_view_and_moves_the_plan_stamp()
 
     // Switch transcript.groups to Expanded: every held view expands its Groups
     // and the open Transcript immediately projects the Group's members.
-    let mut expanded = SettingsSnapshot::default();
+    let mut expanded = detailed.clone();
     expanded.settings.transcript.groups = GroupPosture::Expanded;
     model
         .apply(ClientEvent::SettingsReported(Box::new(expanded)))
@@ -939,7 +945,7 @@ fn changing_transcript_groups_refolds_every_held_view_and_moves_the_plan_stamp()
             .expect("held")
             .collapse_group(first_cmd);
     }
-    let mut off = SettingsSnapshot::default();
+    let mut off = detailed.clone();
     off.settings.transcript.groups = GroupPosture::Off;
     model
         .apply(ClientEvent::SettingsReported(Box::new(off)))
@@ -960,7 +966,7 @@ fn changing_transcript_groups_refolds_every_held_view_and_moves_the_plan_stamp()
         "groups off lays out each command as its own row"
     );
 
-    let mut collapsed = SettingsSnapshot::default();
+    let mut collapsed = detailed;
     collapsed.settings.transcript.groups = GroupPosture::Collapsed;
     model
         .apply(ClientEvent::SettingsReported(Box::new(collapsed)))
