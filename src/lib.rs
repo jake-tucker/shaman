@@ -24,6 +24,7 @@ mod identity_admin;
 #[cfg(windows)]
 pub mod interrupt;
 pub mod issues;
+mod lan_discovery;
 pub mod logging;
 pub mod login_start;
 mod memories;

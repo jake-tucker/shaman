@@ -122,7 +122,7 @@ impl OpenTcpListener {
 
     /// Whether an already-normalized IP address falls within the address
     /// families this wildcard listener covers.
-    fn covers_family(self, ip: IpAddr) -> bool {
+    pub(crate) fn covers_family(self, ip: IpAddr) -> bool {
         match self.address.ip().to_canonical() {
             IpAddr::V4(_) => ip.is_ipv4(),
             IpAddr::V6(_) => ip.is_ipv6() || self.dual_stack,

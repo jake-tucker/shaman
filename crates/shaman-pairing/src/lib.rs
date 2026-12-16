@@ -58,6 +58,7 @@ pub mod direct_resolver;
 pub mod discovery;
 pub mod discovery_store;
 pub mod invite_v2;
+pub mod lan_discovery;
 mod peer_name;
 pub mod pq;
 pub mod reconnect;
@@ -91,13 +92,20 @@ pub use direct_resolver::{
     DEFAULT_ADDRESS_ATTEMPT_STAGGER, DEFAULT_DIRECT_ATTEMPT_TIMEOUT, DEFAULT_DNS_LOOKUP_TIMEOUT,
     DirectDialLimits, HostResolver, MAX_CONCURRENT_DIRECT_ATTEMPTS, MAX_CONCURRENT_OS_DNS_LOOKUPS,
     MAX_RESOLVED_ADDRESSES_PER_NAME, OsHostResolver, ResolveOutcome, StagedDialFailed,
-    StagedDialWinner, dial_staged_ways, filter_dedup_interleave_resolved,
-    resolve_hostname_for_dial,
+    StagedDialInput, StagedDialWinner, dial_staged_input, dial_staged_ways,
+    filter_dedup_interleave_resolved, resolve_hostname_for_dial,
 };
 pub use discovery_store::{
     DiscoveryApplyOutcome, DiscoveryFileWriter, MatchedRemoteDiscovery,
     REMOTE_DISCOVERY_SECRETS_FILE, clear_remote_discovery_secrets_file,
     default_discovery_file_writer,
+};
+pub use lan_discovery::{
+    DEFAULT_DISCOVERY_CANDIDATE_MAX_TTL, DEFAULT_DISCOVERY_CANDIDATE_MIN_TTL,
+    DISCOVERY_QUIC_TXT_KEY, DiscoveryCandidateKey, DiscoveryInterface, IpPrefix,
+    LanCandidateRejection, LanDiscoveryCache, LanDiscoveryCandidate, LanDiscoveryIngestOutcome,
+    MAX_CACHED_LAN_CANDIDATES_PER_REMOTE, MAX_CACHED_LAN_CANDIDATES_TOTAL, ObservedLanService,
+    format_discovery_txt_records, parse_discovery_txt_quic_port,
 };
 pub use peer_name::{MAX_PEER_NAME_CHARS, PeerNameRefusal, shown_peer_name};
 pub use reconnect::{
@@ -105,9 +113,9 @@ pub use reconnect::{
     RelayRecoveryBackoff, RemoteReconnectCoordinator,
 };
 pub use redeemer::{
-    AWAITED_AT_ONCE, Carried, ConnectionsChecked, Followed, PairingUpdateApplyOutcome,
-    PairingUpdateFence, REMOTES_FILE, Redeemer, RedeemerHooks, RedeemerTimings, Redemption,
-    RemoteProbe, StoredMadeOffer, StoredRemote, WayStanding,
+    AWAITED_AT_ONCE, Carried, ConnectionsChecked, Followed, LanSuspendedProbeOutcome,
+    PairingUpdateApplyOutcome, PairingUpdateFence, REMOTES_FILE, Redeemer, RedeemerHooks,
+    RedeemerTimings, Redemption, RemoteProbe, StoredMadeOffer, StoredRemote, WayStanding,
 };
 pub use speaking::{Behind, PairingProtocol, stated_version};
 pub use updates::{

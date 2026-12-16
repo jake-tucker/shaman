@@ -55,7 +55,7 @@ rustls-platform-verifier = "0.7.1"
 schemars = { version = "1.2.2", default-features = false, features = ["derive", "std", "uuid1"], optional = true }
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = { version = "1.0.143", features = ["preserve_order"] }
-socket2 = "0.6.5"
+socket2 = { version = "0.6.5", features = ["all"] }
 subtle = "2.6.1"
 tokio = { version = "1.47.1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12"] }
@@ -73,6 +73,7 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Netwo
 libc = "0.2"
 
 [dev-dependencies]
+if-addrs = "0.15.0"
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring"] }
 shaman-identity = { path = "../shaman-identity", features = ["test-support"] }
 # A real Relay in-process, which the redeeming half of the Relays is tested against.

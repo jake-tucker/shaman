@@ -59,8 +59,9 @@ use super::{
     relay_refusal, small_answer,
 };
 use crate::{
-    DirectAddressPolicy, DirectDialLimits, DirectEndpointKey, DirectHostname, HostResolver,
-    HostnameKey, StagedDirectWay, StagedWay, canonical_relay, dial_staged_ways,
+    DirectAddressPolicy, DirectDialLimits, DirectEndpointKey, DirectHostname,
+    DiscoveryCandidateKey, HostResolver, HostnameKey, LanDiscoveryCandidate, StagedDialInput,
+    StagedDirectWay, StagedWay, canonical_relay, dial_staged_input,
     protocol::{SessionError, SessionErrorCode, Way},
 };
 
@@ -197,6 +198,162 @@ pub(crate) async fn open_direct_socket(
         None => connected(direct_dialer(), target).await?,
     };
     Ok(Box::new(socket.into_inner()))
+}
+
+/// Opens a direct TCP socket confined strictly to the receiving OS interface
+/// `(interface_index, interface_name)` for a matched on-link LAN discovery
+/// candidate (ADR-0120, #1174).
+///
+/// Guarantees:
+/// - NEVER tunnels through any HTTP proxy.
+/// - Fails closed when `interface_index == 0`, `interface_name` is empty,
+///   `address` is ineligible under `policy`, or the platform cannot enforce
+///   interface confinement on the socket.
+/// - Applies the same `TCP_NODELAY`, `SO_KEEPALIVE`, and Linux
+///   `TCP_USER_TIMEOUT` options as [`direct_dialer`].
+pub(crate) async fn open_direct_socket_on_interface(
+    address: SocketAddr,
+    interface_index: u32,
+    interface_name: &str,
+    policy: DirectAddressPolicy,
+) -> std::io::Result<Box<dyn ByteStream>> {
+    if interface_index == 0 || interface_name.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "LAN discovery candidate interface confinement is uncertain",
+        ));
+    }
+    let address = policy.normalize_socket_addr(address).map_err(|reason| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("direct address {address} is not eligible: {reason}"),
+        )
+    })?;
+    let socket = match address {
+        SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
+    };
+    {
+        let sock_ref = socket2::SockRef::from(&socket);
+        sock_ref.set_tcp_nodelay(true)?;
+        let keepalive = socket2::TcpKeepalive::new()
+            .with_time(SOCKET_KEEPALIVE)
+            .with_interval(SOCKET_KEEPALIVE)
+            .with_retries(SOCKET_KEEPALIVE_PROBES);
+        sock_ref.set_tcp_keepalive(&keepalive)?;
+        #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+        sock_ref.set_tcp_user_timeout(Some(SOCKET_USER_TIMEOUT))?;
+        bind_socket_to_interface(
+            &sock_ref,
+            address.is_ipv4(),
+            interface_index,
+            interface_name,
+        )?;
+    }
+    let stream = socket.connect(address).await?;
+    Ok(Box::new(stream))
+}
+
+fn bind_socket_to_interface(
+    sock_ref: &socket2::SockRef<'_>,
+    is_ipv4: bool,
+    interface_index: u32,
+    interface_name: &str,
+) -> std::io::Result<()> {
+    let Some(idx) = std::num::NonZeroU32::new(interface_index) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "interface index must be nonzero",
+        ));
+    };
+
+    #[cfg(any(
+        target_os = "ios",
+        target_os = "visionos",
+        target_os = "macos",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "illumos",
+        target_os = "solaris",
+    ))]
+    {
+        let _ = interface_name;
+        if is_ipv4 {
+            sock_ref.bind_device_by_index_v4(Some(idx))
+        } else {
+            sock_ref.bind_device_by_index_v6(Some(idx))
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let by_index = if is_ipv4 {
+            sock_ref.bind_device_by_index_v4(Some(idx))
+        } else {
+            sock_ref.bind_device_by_index_v6(Some(idx))
+        };
+        match by_index {
+            Ok(()) => Ok(()),
+            Err(err) if err.raw_os_error() == Some(libc::ENOPROTOOPT) => {
+                sock_ref.bind_device(Some(interface_name.as_bytes()))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket as _;
+        use windows_sys::Win32::Networking::WinSock::{
+            IP_UNICAST_IF, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, SOCKET, SOCKET_ERROR,
+            setsockopt,
+        };
+        let _ = interface_name;
+        let raw_socket = sock_ref.as_raw_socket() as SOCKET;
+        // Per WinSock documentation: IP_UNICAST_IF takes interface index in
+        // network byte order, whereas IPV6_UNICAST_IF takes host byte order.
+        let (level, optname, value) = if is_ipv4 {
+            (IPPROTO_IP, IP_UNICAST_IF, idx.get().to_be())
+        } else {
+            (IPPROTO_IPV6, IPV6_UNICAST_IF, idx.get())
+        };
+        // SAFETY: `raw_socket` is a live Winsock handle owned by `sock_ref`,
+        // and `value` is a properly aligned 4-byte `u32` option buffer.
+        let rc = unsafe {
+            setsockopt(
+                raw_socket,
+                level,
+                optname,
+                (&raw const value).cast(),
+                std::mem::size_of::<u32>() as i32,
+            )
+        };
+        if rc == SOCKET_ERROR {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    #[cfg(not(any(
+        target_os = "ios",
+        target_os = "visionos",
+        target_os = "macos",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "illumos",
+        target_os = "solaris",
+        target_os = "linux",
+        target_os = "android",
+        windows,
+    )))]
+    {
+        let _ = (sock_ref, is_ipv4, idx, interface_name);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "interface confinement is unsupported on this platform",
+        ))
+    }
 }
 
 /// Obtains a connection to the Serving Server `way` reaches, as `dialer`
@@ -455,6 +612,14 @@ pub struct PairingHttpClient {
     /// resolution (never persisted to `remotes.json`), cleared when direct ways
     /// are suspended (`Closed`) or the hostname is withdrawn.
     pub standing_direct_hostname: StdMutex<Option<(HostnameKey, SocketAddr, Carrier)>>,
+    /// Ephemeral standing direct HTTP/2 connection established via a fresh
+    /// interface-confined LAN discovery match (never persisted to
+    /// `remotes.json`), cleared on wake, network/interface/policy change,
+    /// listener closure, or membership change.
+    pub standing_direct_lan: StdMutex<Option<(DiscoveryCandidateKey, Carrier)>>,
+    /// Coalesced in-flight guard preventing duplicate concurrent bounded LAN
+    /// recovery probes while a Remote's listener is suspended (`Closed`).
+    pub suspended_lan_probe_active: Arc<tokio::sync::Mutex<()>>,
     /// In-flight way-race dials coalesced across concurrent callers sharing the
     /// same ways snapshot for this remote, preserving the direct/WSL head start
     /// racing relay ways without aborting concurrent single-way probes.
@@ -596,6 +761,7 @@ pub type DirectRetrySuccessHook = Arc<dyn Fn(DirectEndpointKey) + Send + Sync>;
 /// Parameters for one coalesced changed-offer direct retry pass.
 pub struct ChangedOfferRetryRequest {
     pub direct: Vec<StagedWay>,
+    pub lan_candidates: Vec<LanDiscoveryCandidate>,
     pub relayed: Vec<Way>,
     pub protocol: PairingProtocol,
     pub resolver: Arc<dyn HostResolver>,
@@ -660,6 +826,12 @@ impl PairingHttpClient {
         }
         if let Some((addr, standing)) = self.standing_hostname_direct() {
             let way = Way::Direct(addr);
+            if !asked.failed.contains(&way) {
+                return Some((way, standing));
+            }
+        }
+        if let Some((key, standing)) = self.standing_lan_direct() {
+            let way = Way::Direct(key.tcp_socket_addr());
             if !asked.failed.contains(&way) {
                 return Some((way, standing));
             }
@@ -907,6 +1079,63 @@ impl PairingHttpClient {
         }
     }
 
+    /// Returns a live ephemeral standing direct connection established via a
+    /// matched interface-confined LAN discovery candidate, clearing it if
+    /// closed.
+    pub fn standing_lan_direct(&self) -> Option<(DiscoveryCandidateKey, Carrier)> {
+        let mut slot = self
+            .standing_direct_lan
+            .lock()
+            .expect("standing LAN direct lock is not poisoned");
+        match slot.as_ref() {
+            Some((key, carrier)) if !carrier.sender.is_closed() => Some((
+                *key,
+                Carrier {
+                    standing: true,
+                    ..carrier.clone()
+                },
+            )),
+            Some(_) => {
+                *slot = None;
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Installs an already-authenticated ephemeral LAN discovery carrier for
+    /// future requests (never persisted to `remotes.json`).
+    pub fn install_standing_lan(&self, key: DiscoveryCandidateKey, carrier: Carrier) {
+        *self
+            .standing_direct_lan
+            .lock()
+            .expect("standing LAN direct lock is not poisoned") = Some((key, carrier));
+    }
+
+    /// Clears the ephemeral standing LAN discovery carrier for future requests
+    /// (without interrupting already in-flight requests).
+    pub fn clear_standing_lan(&self) {
+        *self
+            .standing_direct_lan
+            .lock()
+            .expect("standing LAN direct lock is not poisoned") = None;
+    }
+
+    /// Clears the ephemeral standing LAN discovery carrier if it belonged to
+    /// `interface_index`.
+    pub fn clear_standing_lan_for_interface(&self, interface_index: u32) {
+        let mut slot = self
+            .standing_direct_lan
+            .lock()
+            .expect("standing LAN direct lock is not poisoned");
+        if slot
+            .as_ref()
+            .is_some_and(|(key, _)| key.interface_index == interface_index)
+        {
+            *slot = None;
+        }
+    }
+
     /// Checks the ephemeral standing hostname direct connection, if any, within
     /// `deadline`, keeping it if it answers and evicting + giving it up if not.
     pub async fn check_standing_hostname(
@@ -990,6 +1219,7 @@ impl PairingHttpClient {
                 .standing_direct_hostname
                 .lock()
                 .expect("standing hostname direct lock is not poisoned") = None;
+            self.clear_standing_lan();
         }
     }
 
@@ -1071,6 +1301,35 @@ impl PairingHttpClient {
         limits: DirectDialLimits,
         on_success: Option<DirectRetrySuccessHook>,
     ) -> bool {
+        self.retry_direct_on_changed_offer_with_lan(
+            direct,
+            &[],
+            relayed,
+            protocol,
+            resolver,
+            limits,
+            on_success,
+        )
+    }
+
+    /// Like [`Self::retry_direct_on_changed_offer`], also racing fresh matched
+    /// interface-confined `lan_candidates` within the same coalesced bounded
+    /// direct upgrade pass during active Relay use.
+    ///
+    /// A winning LAN candidate is installed strictly as an ephemeral
+    /// `standing_direct_lan` carrier (never passed to `on_success` and never
+    /// persisted to `remotes.json`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn retry_direct_on_changed_offer_with_lan(
+        self: &Arc<Self>,
+        direct: &[StagedWay],
+        lan_candidates: &[LanDiscoveryCandidate],
+        relayed: &[Way],
+        protocol: PairingProtocol,
+        resolver: Arc<dyn HostResolver>,
+        limits: DirectDialLimits,
+        on_success: Option<DirectRetrySuccessHook>,
+    ) -> bool {
         let direct: Vec<StagedWay> = direct
             .iter()
             .filter(|way| match way {
@@ -1083,8 +1342,26 @@ impl PairingHttpClient {
             })
             .cloned()
             .collect();
-        if direct.is_empty()
+        let lan_candidates: Vec<LanDiscoveryCandidate> = lan_candidates
+            .iter()
+            .filter(|cand| {
+                cand.interface_index != 0
+                    && !cand.interface_name.is_empty()
+                    && self
+                        .dialer
+                        .direct_address_policy
+                        .is_eligible_socket_addr(cand.tcp_socket_addr())
+                    && self
+                        .dialer
+                        .proxies
+                        .for_address(cand.tcp_socket_addr())
+                        .is_none()
+            })
+            .cloned()
+            .collect();
+        if (direct.is_empty() && lan_candidates.is_empty())
             || self.has_standing_direct_staged(&direct)
+            || self.standing_lan_direct().is_some()
             || !self.has_standing_relay(relayed)
         {
             // Supersede and cancel any older in-flight retry pass (and clear
@@ -1096,6 +1373,7 @@ impl PairingHttpClient {
         }
         let req = ChangedOfferRetryRequest {
             direct,
+            lan_candidates,
             relayed: relayed.to_vec(),
             protocol,
             resolver,
@@ -1144,6 +1422,7 @@ impl PairingHttpClient {
                 let attempt = async {
                     let client = weak_client.upgrade()?;
                     if client.has_standing_direct_staged(&current_req.direct)
+                        || client.standing_lan_direct().is_some()
                         || !client.has_standing_relay(&current_req.relayed)
                     {
                         return None;
@@ -1152,8 +1431,12 @@ impl PairingHttpClient {
                     let dialer = client.dialer.clone();
                     drop(client);
 
-                    let Ok(winner) = dial_staged_ways(
+                    let dial_input = StagedDialInput::from_staged_ways_and_lan(
                         &current_req.direct,
+                        current_req.lan_candidates.clone(),
+                    );
+                    let Ok(winner) = dial_staged_input(
+                        dial_input,
                         tls,
                         dialer,
                         Arc::clone(&current_req.resolver),
@@ -1225,30 +1508,37 @@ impl PairingHttpClient {
                     let still_current = retry.generation == current_gen;
                     if let Some(winner) = pass_result {
                         if still_current && let Some(client) = weak_client.upgrade() {
-                            let endpoint_key = match &winner.way {
-                                StagedWay::Direct(StagedDirectWay::Ip(ip)) => {
-                                    client
-                                        .over(&Way::Direct(ip.tcp_socket_addr()))
-                                        .install_standing(winner.carrier);
-                                    Some(ip.direct_key())
-                                }
-                                StagedWay::Direct(StagedDirectWay::Hostname(host)) => {
-                                    if let Some(resolved_addr) = winner.resolved_address {
-                                        *client.standing_direct_hostname.lock().expect(
-                                            "standing hostname direct lock is not poisoned",
-                                        ) = Some((host.key(), resolved_addr, winner.carrier));
-                                    } else if let Some(liveness) = &winner.carrier.liveness {
-                                        liveness.give_up();
+                            let endpoint_key = if let Some(lan_key) = winner.lan_candidate {
+                                // Ephemeral LAN match: install in memory only,
+                                // NEVER persist to `remotes.json` or `answered_direct`.
+                                client.install_standing_lan(lan_key, winner.carrier);
+                                None
+                            } else {
+                                match &winner.way {
+                                    StagedWay::Direct(StagedDirectWay::Ip(ip)) => {
+                                        client
+                                            .over(&Way::Direct(ip.tcp_socket_addr()))
+                                            .install_standing(winner.carrier);
+                                        Some(ip.direct_key())
                                     }
-                                    Some(host.direct_key())
+                                    StagedWay::Direct(StagedDirectWay::Hostname(host)) => {
+                                        if let Some(resolved_addr) = winner.resolved_address {
+                                            *client.standing_direct_hostname.lock().expect(
+                                                "standing hostname direct lock is not poisoned",
+                                            ) = Some((host.key(), resolved_addr, winner.carrier));
+                                        } else if let Some(liveness) = &winner.carrier.liveness {
+                                            liveness.give_up();
+                                        }
+                                        Some(host.direct_key())
+                                    }
+                                    StagedWay::Wsl { port } => {
+                                        client
+                                            .over(&Way::Wsl { port: *port })
+                                            .install_standing(winner.carrier);
+                                        None
+                                    }
+                                    StagedWay::Relay(_) => None,
                                 }
-                                StagedWay::Wsl { port } => {
-                                    client
-                                        .over(&Way::Wsl { port: *port })
-                                        .install_standing(winner.carrier);
-                                    None
-                                }
-                                StagedWay::Relay(_) => None,
                             };
                             if let (Some(cb), Some(key)) =
                                 (current_req.on_success.clone(), endpoint_key)
@@ -2503,6 +2793,8 @@ impl PairingHttpClient {
             dialer,
             over_ways: StdMutex::default(),
             standing_direct_hostname: StdMutex::default(),
+            standing_direct_lan: StdMutex::default(),
+            suspended_lan_probe_active: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_dial: Arc::default(),
             remote_dials_started: AtomicU64::default(),
             remote_dials_coalesced: AtomicU64::default(),

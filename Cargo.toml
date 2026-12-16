@@ -166,6 +166,10 @@ http-body-util = "0.1.5"
 hyper = { version = "1.11.0", features = ["client", "http1", "http2", "server"] }
 hyper-util = { version = "0.1.20", features = ["client-legacy", "client-proxy", "http1", "http2", "service", "tokio"] }
 if-addrs = "0.15.0"
+# Pure-Rust per-interface mDNS/DNS-SD adapter for macOS, Windows, and Linux (including headless Linux
+# without Avahi/D-Bus; ADR-0120, #1174). Kept out of `shaman-pairing` and `shaman-thin-client` so iOS
+# uses native Bonjour/NWBrowser alone.
+mdns-sd = { version = "0.23.0", default-features = false, features = ["async"] }
 libsqlite3-sys = { version = "0.38.2", features = ["bundled"] }
 pulldown-cmark = { workspace = true }
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring"] }
