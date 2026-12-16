@@ -849,7 +849,7 @@ impl PqServingCore {
         // `awaiting_revocation` so peer insertion, tombstone clearing, and
         // attaching pre-Commit connections are atomic with respect to
         // `revoke_peer`.
-        let held_before = {
+        let (held_before, discovery_secret) = {
             let mut peers = self.peers.write().expect("PQ peers lock is not poisoned");
             let others: Vec<String> = peers
                 .iter()
@@ -921,7 +921,6 @@ impl PqServingCore {
 
             (existing.map(|peer| peer.grant), discovery_secret)
         };
-        let (held_before, discovery_secret) = held_before;
 
         if let Some(previous) = held_before {
             self.grant_replacements

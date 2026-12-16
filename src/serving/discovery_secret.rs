@@ -18,9 +18,12 @@
 //!    the remaining enrolled peer pins, then notify remaining peers and
 //!    advertisers.
 //!
-//! Any interrupted write, disk failure, corrupt file, identity mismatch, or
-//! missing authorized peer on restart fails closed (`Suppressed`) without ever
-//! preventing peer removal.
+//! Any disk write failure, corrupt file, identity mismatch, interrupted
+//! identity replacement under the old identity, or missing authorized peer in
+//! an `Active` file fails closed (`Suppressed`) without ever preventing peer
+//! removal. Restarting from a valid durable `Invalidated` file written during
+//! peer removal or withdrawal safely mints a fresh secret bound only to the
+//! surviving peers in `peers.json`.
 
 use std::{
     collections::BTreeSet,
@@ -308,12 +311,15 @@ impl fmt::Debug for ServingDiscoveryStore {
 }
 
 impl ServingDiscoveryStore {
-    /// Loads existing serving discovery state from `data_dir` or generates one
-    /// fresh 32-byte secret for `current_serving_pin` when starting cleanly.
+    /// Loads existing serving discovery state from `data_dir`, recovers from a
+    /// valid durable `Invalidated` removal/withdrawal marker by minting a fresh
+    /// secret for the surviving enrolled peers, or generates one fresh 32-byte
+    /// secret for `current_serving_pin` when starting cleanly.
     ///
-    /// Never fails server startup: any corrupt file, invalidation marker from
-    /// an interrupted rotation, identity mismatch, missing authorized peer, or
-    /// write error transitions to fail-closed `Suppressed` state.
+    /// Never fails server startup: any corrupt file, interrupted identity
+    /// replacement under the same identity, identity mismatch, missing
+    /// authorized peer in an `Active` file, or write error transitions to
+    /// fail-closed `Suppressed` state.
     pub(crate) fn load_or_init(
         data_dir: &Path,
         current_serving_pin: Option<Fingerprint>,
@@ -438,6 +444,7 @@ impl ServingDiscoveryStore {
                 &inner.write_file,
                 &inner.secret_generator,
                 current_serving_pin,
+                next_gen,
                 next_gen,
                 authorized_pins,
                 SuppressionReason::UnsafeState,
@@ -628,30 +635,17 @@ impl ServingDiscoveryStore {
         let authorized_pins: BTreeSet<Fingerprint> = remaining_peers.iter().copied().collect();
         // On failure, disk still holds `Invalidated` from Phase 1; stay fail-closed
         // at `guard.generation` until recovery or restart.
-        inner.state = match mint_active(
+        inner.state = mint_active(
             &inner.path,
             &inner.write_file,
             &inner.secret_generator,
             pin,
             next_gen,
+            guard.generation,
             authorized_pins,
             SuppressionReason::Invalidated(guard.reason),
             "replacement",
-        ) {
-            active @ InnerState::Active { .. } => active,
-            InnerState::Suppressed {
-                serving_pin,
-                reason,
-                ..
-            } => InnerState::Suppressed {
-                serving_pin,
-                generation: guard.generation,
-                reason,
-            },
-            InnerState::Uninitialized { .. } => {
-                unreachable!("mint_active never returns Uninitialized")
-            }
-        };
+        );
         self.publish_state(&inner.state);
         self.notify_updates();
     }
@@ -765,6 +759,7 @@ impl ServingDiscoveryStore {
             &inner.secret_generator,
             new_pin,
             next_gen,
+            next_gen,
             authorized_pins,
             SuppressionReason::UnsafeState,
             "new-identity",
@@ -828,6 +823,7 @@ fn load_initial_state(
                 secret_generator,
                 serving_pin,
                 1,
+                1,
                 authorized_pins,
                 SuppressionReason::UnsafeState,
                 "initial",
@@ -872,12 +868,14 @@ fn load_initial_state(
                                 && let Some(new_pin) = current_serving_pin
                                 && old_pin != Some(new_pin)
                             {
+                                let next_gen = generation.saturating_add(1);
                                 return mint_active(
                                     path,
                                     write_file,
                                     secret_generator,
                                     new_pin,
-                                    generation.saturating_add(1),
+                                    next_gen,
+                                    next_gen,
                                     BTreeSet::new(),
                                     SuppressionReason::UnsafeState,
                                     "post-identity-replacement",
@@ -915,12 +913,14 @@ fn load_initial_state(
                             }
                             let authorized_pins: BTreeSet<Fingerprint> =
                                 current_enrolled_pins.iter().copied().collect();
+                            let next_gen = generation.saturating_add(1);
                             mint_active(
                                 path,
                                 write_file,
                                 secret_generator,
                                 current_pin,
-                                generation.saturating_add(1),
+                                next_gen,
+                                next_gen,
                                 authorized_pins,
                                 SuppressionReason::UnsafeState,
                                 "post-invalidation-recovery",
@@ -1023,7 +1023,8 @@ fn mint_active(
     write_file: &DiscoveryFileWriter,
     secret_generator: &ServingSecretGenerator,
     serving_pin: Fingerprint,
-    generation: u64,
+    active_generation: u64,
+    failure_generation: u64,
     authorized_pins: BTreeSet<Fingerprint>,
     failure_reason: SuppressionReason,
     context: &str,
@@ -1036,7 +1037,7 @@ fn mint_active(
             );
             return InnerState::Suppressed {
                 serving_pin: Some(serving_pin),
-                generation,
+                generation: failure_generation,
                 reason: failure_reason,
             };
         }
@@ -1045,7 +1046,7 @@ fn mint_active(
         path,
         write_file,
         serving_pin,
-        generation,
+        active_generation,
         &secret,
         &authorized_pins,
     ) {
@@ -1054,13 +1055,13 @@ fn mint_active(
         );
         return InnerState::Suppressed {
             serving_pin: Some(serving_pin),
-            generation,
+            generation: failure_generation,
             reason: failure_reason,
         };
     }
     InnerState::Active {
         serving_pin,
-        generation,
+        generation: active_generation,
         secret,
         authorized_pins,
     }

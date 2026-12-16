@@ -478,7 +478,7 @@ impl PeerRecords {
         &self,
         change: impl FnOnce(&mut Vec<StoredPeer>) -> std::result::Result<T, PairingFailure>,
     ) -> std::result::Result<(T, bool), PairingFailure> {
-        self.change_coordinated(None, |_| {}, change)
+        self.change_coordinated(None, || Ok(()), || {}, change)
     }
 
     /// Like [`Self::change`], but when the mutation removes at least one
@@ -494,14 +494,21 @@ impl PeerRecords {
         reason: InvalidationReason,
         change: impl FnOnce(&mut Vec<StoredPeer>) -> std::result::Result<T, PairingFailure>,
     ) -> std::result::Result<(T, bool), PairingFailure> {
-        self.change_coordinated(Some((discovery, serving_pin, reason)), |_| {}, change)
+        self.change_coordinated(
+            Some((discovery, serving_pin, reason)),
+            || Ok(()),
+            || {},
+            change,
+        )
     }
 
-    /// Single synchronized mutation path holding `self.changing` across
-    /// optional discovery invalidation/rotation, `peers.json` persistence,
-    /// in-memory `records`/`ceilings`/`behind` updates, and optional
-    /// post-commit hook (such as authorizing a newly committed Peer's
-    /// discovery secret before releasing the membership lock).
+    /// Single synchronized mutation path holding `self.changing` across an
+    /// optional fallible `before_store` hook (e.g. identity-replacement
+    /// discovery invalidation), optional discovery invalidation/rotation on
+    /// membership removal, `peers.json` persistence, in-memory
+    /// `records`/`ceilings`/`behind` updates, and an optional `after_commit`
+    /// hook (e.g. authorizing a newly committed Peer's discovery secret before
+    /// releasing the membership lock).
     fn change_coordinated<T>(
         &self,
         rotation: Option<(
@@ -509,13 +516,15 @@ impl PeerRecords {
             Option<Fingerprint>,
             InvalidationReason,
         )>,
-        after_commit: impl FnOnce(&[StoredPeer]),
+        before_store: impl FnOnce() -> std::result::Result<(), PairingFailure>,
+        after_commit: impl FnOnce(),
         change: impl FnOnce(&mut Vec<StoredPeer>) -> std::result::Result<T, PairingFailure>,
     ) -> std::result::Result<(T, bool), PairingFailure> {
         let _changing = self
             .changing
             .lock()
             .expect("Peer change lock is not poisoned");
+        before_store()?;
         let before = self.read().clone();
         let mut changed = before.clone();
         let answer = change(&mut changed)?;
@@ -564,13 +573,12 @@ impl PeerRecords {
                 });
             self.tell();
         }
-        let committed_snapshot = held.clone();
         drop(held);
 
         if let Some((discovery, serving_pin, guard)) = guard {
             discovery.finish_membership_removal(guard, serving_pin, &remaining_pins, true);
         }
-        after_commit(&committed_snapshot);
+        after_commit();
 
         Ok((answer, moved))
     }
@@ -2109,8 +2117,10 @@ impl ServingController {
     }
 
     /// Changes the Peers' records as `change` says, stored whole or not at all
-    /// and told to whatever follows the offers on them. The one way those
-    /// records are written once the Server runs.
+    /// and told to whatever follows the offers on them. Every live write to
+    /// `peers.json` goes through [`PeerRecords::change_coordinated`] (via this
+    /// method, [`Self::change_peers_removing`], [`Self::enroll`], or
+    /// [`Self::clear_peers_for_identity_replacement`]).
     fn change_peers<T>(
         &self,
         change: impl FnOnce(&mut Vec<StoredPeer>) -> std::result::Result<T, PairingFailure>,
@@ -2163,36 +2173,25 @@ impl ServingController {
     }
 
     /// Atomically invalidates the serving discovery secret and clears
-    /// `peers.json` under `peers.changing` so no concurrent secret read or
-    /// authorization can race with identity replacement.
+    /// `peers.json` through [`PeerRecords::change_coordinated`] so no
+    /// concurrent secret read or authorization can race with identity
+    /// replacement and pending last-seen activity is drained cleanly.
     fn clear_peers_for_identity_replacement(&self) -> Result<Vec<StoredPeer>> {
         let serving_pin = self.current_serving_pin();
-        let (cleared, changed) = {
-            let _changing = self
-                .peers
-                .changing
-                .lock()
-                .expect("Peer change lock is not poisoned");
-            self.discovery_secret
-                .invalidate_for_identity_replacement(serving_pin)
-                .context("invalidate the serving discovery secret")?;
-            let before = self.peers.read().clone();
-            let empty: Vec<StoredPeer> = Vec::new();
-            let moved = !before.is_empty();
-            if moved {
-                write_private_json(&self.peers.file, &empty).context("clear the peers' records")?;
-                let mut held = self.peers.write();
-                *held = empty;
-                self.peers.ceilings.take_up(&held);
-                self.peers
-                    .behind
-                    .lock()
-                    .expect("behind Peer lock is not poisoned")
-                    .clear();
-                self.peers.tell();
-            }
-            (before, moved)
-        };
+        let (cleared, changed) = self
+            .peers
+            .change_coordinated(
+                None,
+                || {
+                    self.discovery_secret
+                        .invalidate_for_identity_replacement(serving_pin)
+                        .context("invalidate the serving discovery secret")
+                        .map_err(internal_pairing_failure)
+                },
+                || {},
+                |peers| Ok(std::mem::take(peers)),
+            )
+            .map_err(|failure| anyhow::anyhow!("clear the peers' records: {}", failure.message))?;
         if changed {
             self.pair_back.offers_changed(&self.redeemer);
         }
@@ -2952,7 +2951,8 @@ impl ServingController {
         let serving_pin = self.current_serving_pin();
         let ((paired, held_before), changed) = self.peers.change_coordinated(
             None,
-            |_| {
+            || Ok(()),
+            || {
                 if let Some(serving_pin) = serving_pin {
                     let _ = self
                         .discovery_secret

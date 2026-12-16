@@ -700,6 +700,13 @@ mod tests {
         assert_eq!(second.as_bytes().len(), 32);
         assert_ne!(first, second);
 
+        // Staged for #1174/#1175 advertisers & browsers.
+        assert_eq!(DISCOVERY_SERVICE_TYPE, "_shaman._tcp.local.");
+        let nonce_a = DiscoveryNonce::generate().expect("generate first nonce");
+        let nonce_b = DiscoveryNonce::generate().expect("generate second nonce");
+        assert_eq!(nonce_a.as_bytes().len(), DISCOVERY_NONCE_LEN);
+        assert_ne!(nonce_a, nonce_b);
+
         let encoded = first.to_base64url();
         assert_eq!(encoded.len(), DISCOVERY_SECRET_BASE64URL_LEN);
         assert_eq!(DiscoverySecret::from_base64url(&encoded), Ok(first.clone()));
