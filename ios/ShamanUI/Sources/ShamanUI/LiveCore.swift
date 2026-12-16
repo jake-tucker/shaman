@@ -85,6 +85,59 @@ public final class LiveCore: DeviceCore {
     client.pathChanged(hasPath: hasPath)
   }
 
+  public func networkPathUpdated(_ update: NetworkPathUpdate) {
+    client.networkPathUpdated(update: update)
+  }
+
+  @discardableResult
+  public func noteSystemWake() -> LanDiscoveryDirective {
+    client.noteSystemWake()
+  }
+
+  @discardableResult
+  public func setLanDiscoveryStagedEnabled(_ enabled: Bool) -> LanDiscoveryDirective {
+    client.setLanDiscoveryStagedEnabled(enabled: enabled)
+  }
+
+  public func lanDiscoveryDirective() -> LanDiscoveryDirective {
+    client.lanDiscoveryDirective()
+  }
+
+  public func lanDiscoveryDirectives() -> AsyncStream<LanDiscoveryDirective> {
+    listened { send in client.watchLanDiscovery(listener: Forwarder(send)) }
+  }
+
+  public func matchLanDiscoveryInstance(
+    instanceName: String, interfaceIndex: UInt32, interfaceName: String, browseGeneration: UInt64
+  ) -> LanMatchDecision {
+    client.matchLanDiscoveryInstance(
+      instanceName: instanceName, interfaceIndex: interfaceIndex, interfaceName: interfaceName,
+      browseGeneration: browseGeneration)
+  }
+
+  @discardableResult
+  public func reportLanDiscoveryResolved(_ service: LanResolvedService) -> LanIngestReport {
+    client.reportLanDiscoveryResolved(service: service)
+  }
+
+  @discardableResult
+  public func reportLanDiscoveryRemoved(
+    instanceName: String, interfaceIndex: UInt32, browseGeneration: UInt64
+  ) -> UInt32 {
+    client.reportLanDiscoveryRemoved(
+      instanceName: instanceName, interfaceIndex: interfaceIndex, browseGeneration: browseGeneration)
+  }
+
+  @discardableResult
+  public func reportLanInterfaceRemoved(interfaceIndex: UInt32) -> UInt32 {
+    client.reportLanInterfaceRemoved(interfaceIndex: interfaceIndex)
+  }
+
+  @discardableResult
+  public func reportLanDiscoveryPermission(_ permission: LanDiscoveryPermission) -> LanDiscoveryDirective {
+    client.reportLanDiscoveryPermission(permission: permission)
+  }
+
   public func pairingPrompt() -> String {
     client.pairingPrompt()
   }

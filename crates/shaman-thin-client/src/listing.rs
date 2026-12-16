@@ -567,6 +567,8 @@ pub(crate) struct Answered {
     /// Whether every way it is dialled by is an address on the local
     /// network.
     pub local_only: bool,
+    /// Whether iOS has confirmed local network access is denied for Shaman.
+    pub local_network_denied: bool,
     /// Why a Relay it is offered through may keep it out of reach, where
     /// one may.
     pub relay_hint: Option<RelayHint>,
@@ -986,7 +988,9 @@ fn unreachable_row(remote: &Answered, why: Unreached, origin_named: bool) -> Unr
         (Unreached::NoNetwork, _) => UnreachableHint::NoNetwork,
         (Unreached::NoWay, Some(RelayHint::LoginNeeded { .. })) => UnreachableHint::LoginNeeded,
         (Unreached::NoWay, Some(RelayHint::OtherAccount { .. })) => UnreachableHint::OtherAccount,
-        (Unreached::NoWay, None) if remote.local_only => UnreachableHint::LocalNetwork,
+        (Unreached::NoWay, None) if remote.local_only || remote.local_network_denied => {
+            UnreachableHint::LocalNetwork
+        }
         (Unreached::NoWay, None) => UnreachableHint::Plain,
     };
     let relay_hint = remote.relay_hint.as_ref().filter(|_| {
@@ -1000,6 +1004,16 @@ fn unreachable_row(remote: &Answered, why: Unreached, origin_named: bool) -> Unr
             "This phone has no network connection. Shaman tries again as soon as it has one."
                 .to_owned()
         }
+        UnreachableHint::LocalNetwork if remote.local_network_denied && remote.local_only => {
+            format!(
+                "Local network access is off for Shaman, so it cannot reach or rediscover {named} \
+                 on this network. Turn it on in Settings, then try again."
+            )
+        }
+        UnreachableHint::LocalNetwork if remote.local_network_denied => format!(
+            "No way to {named} answered, and local network access is off for Shaman. Turn it on \
+             in Settings to rediscover {named} on this network, then try again."
+        ),
         UnreachableHint::LocalNetwork => format!(
             "Every way to {named} is on the local network, and local network access may be off \
              for Shaman. Turn it on in Settings, then try again."
@@ -1305,6 +1319,8 @@ struct Shared {
     /// Each composer's draft, which a Session absent from a listing its
     /// Remote answered with, or a Remote no longer followed, drops.
     drafts: Drafts,
+    /// Whether iOS has confirmed local network access is denied for Shaman.
+    local_network_denied: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Default)]
@@ -1391,6 +1407,7 @@ impl Listings {
             settling: Notify::new(),
             drafts,
             ended: Mutex::default(),
+            local_network_denied: std::sync::atomic::AtomicBool::new(false),
         });
         runtime.spawn(settle_when_left_alone(shared.clone()));
         Self { shared }
@@ -1535,6 +1552,27 @@ impl Listings {
             reach::check(redeemer, name, transport, reach, deadline)
         }))
         .await;
+    }
+
+    /// Notes whether iOS has confirmed local network access is denied for
+    /// Shaman: unreachable Remotes without a Relay login issue offer Settings
+    /// when relevant, while reachable Remotes over Relays or other ways stay
+    /// unaffected.
+    pub fn set_local_network_denied(&self, denied: bool) {
+        let prev = self
+            .shared
+            .local_network_denied
+            .swap(denied, Ordering::AcqRel);
+        if prev == denied {
+            return;
+        }
+        {
+            let mut state = self.shared.lock();
+            for followed in &mut state.remotes {
+                followed.answered.local_network_denied = denied;
+            }
+        }
+        self.shared.render();
     }
 
     /// Notes whether the phone has a network path at all: without one
@@ -2458,6 +2496,7 @@ impl Shared {
                 unreached: None,
                 behind: None,
                 local_only: false,
+                local_network_denied: self.local_network_denied.load(Ordering::Acquire),
                 relay_hint: None,
                 agent: None,
                 providers: UNCATALOGUED.clone(),

@@ -62,6 +62,46 @@ public protocol DeviceCore: AnyObject, Sendable {
   /// Tells the core the network path changed, and whether there is one at all.
   func pathChanged(hasPath: Bool)
 
+  /// Tells the core a typed network path or VPN update from `NWPathMonitor`, even while connectivity stays satisfied.
+  func networkPathUpdated(_ update: NetworkPathUpdate)
+
+  /// Tells the core the device woke (including same-address wake), invalidating transient LAN candidates and bumping
+  /// the browse generation.
+  @discardableResult
+  func noteSystemWake() -> LanDiscoveryDirective
+
+  /// Enables or disables staged Phase 1 LAN discovery activation. Defaults to false until coordinated cutover (#1177).
+  @discardableResult
+  func setLanDiscoveryStagedEnabled(_ enabled: Bool) -> LanDiscoveryDirective
+
+  /// Current authoritative foreground Bonjour discovery directive.
+  func lanDiscoveryDirective() -> LanDiscoveryDirective
+
+  /// Authoritative foreground Bonjour discovery directives, now and on every change.
+  func lanDiscoveryDirectives() -> AsyncStream<LanDiscoveryDirective>
+
+  /// Matches a discovered Bonjour instance and interface against paired Remotes' private discovery secrets in Rust
+  /// BEFORE Swift resolves the service.
+  func matchLanDiscoveryInstance(
+    instanceName: String, interfaceIndex: UInt32, interfaceName: String, browseGeneration: UInt64
+  ) -> LanMatchDecision
+
+  /// Validates and ingests a resolved Bonjour service in Rust, keeping all secrets and route confinement in Rust.
+  @discardableResult
+  func reportLanDiscoveryResolved(_ service: LanResolvedService) -> LanIngestReport
+
+  /// Reports a Bonjour service goodbye/removal, fenced by `browseGeneration`.
+  @discardableResult
+  func reportLanDiscoveryRemoved(instanceName: String, interfaceIndex: UInt32, browseGeneration: UInt64) -> UInt32
+
+  /// Reports that a local network interface went down or disappeared.
+  @discardableResult
+  func reportLanInterfaceRemoved(interfaceIndex: UInt32) -> UInt32
+
+  /// Reports iOS local network permission state (`Unknown`, `Allowed`, `Denied`).
+  @discardableResult
+  func reportLanDiscoveryPermission(_ permission: LanDiscoveryPermission) -> LanDiscoveryDirective
+
   /// What the screen where pairing begins says to do.
   func pairingPrompt() -> String
 

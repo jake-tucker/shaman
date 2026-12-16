@@ -134,6 +134,21 @@
     private let unanswered: [String]
     /// What it was told of the front, in order: true as the app came to it and false as it left.
     let toldOfFront = Mutex<[Bool]>([])
+    /// Synthetic LAN discovery state held by the fake core.
+    private struct FakeLanDiscoveryState: Sendable {
+      var stagedEnabled = false
+      var isForeground = false
+      var hasPath = true
+      var hasSeenPath = false
+      var permission: LanDiscoveryPermission = .unknown
+      var browseGeneration: UInt64 = 1
+      var matchedInstances: Set<String> = []
+      var resolved: [LanResolvedService] = []
+      var removed: [(String, UInt32, UInt64)] = []
+      var removedInterfaces: [UInt32] = []
+    }
+    private let lanDiscoveryState = Mutex(FakeLanDiscoveryState())
+    private let lanDiscoveryListeners = Listeners<LanDiscoveryDirective>()
     /// The Remotes held that read Unreachable, and why.
     private let unreachable: Mutex<[String: UnreachableHint]>
     /// The Remotes held that answer but that the phone and they no longer work together across, and which side is to
@@ -641,11 +656,30 @@
 
     public func cameToFront() {
       toldOfFront.withLock { $0.append(true) }
+      let directive = lanDiscoveryState.withLock { state -> LanDiscoveryDirective in
+        if !state.isForeground {
+          state.isForeground = true
+          state.browseGeneration += 1
+          if state.permission == .denied {
+            state.permission = .unknown
+          }
+        }
+        return makeLanDiscoveryDirective(state)
+      }
+      lanDiscoveryListeners.tell(directive)
     }
 
     /// Every draft is kept, and every login under way given up, as the core does both.
     public func leftFront() {
       toldOfFront.withLock { $0.append(false) }
+      let directive = lanDiscoveryState.withLock { state -> LanDiscoveryDirective in
+        if state.isForeground {
+          state.isForeground = false
+          state.browseGeneration += 1
+        }
+        return makeLanDiscoveryDirective(state)
+      }
+      lanDiscoveryListeners.tell(directive)
       acts.keepDrafts()
       let given = loggingIn.withLock { logins in
         defer { logins.removeAll() }
@@ -664,8 +698,182 @@
       }
     }
 
-    /// The fake's network never changes: its scenario says which Remotes read Unreachable.
-    public func pathChanged(hasPath: Bool) {}
+    /// The fake's network never changes its canned reachability, while still forwarding path changes to LAN discovery.
+    public func pathChanged(hasPath: Bool) {
+      networkPathUpdated(
+        NetworkPathUpdate(
+          hasPath: hasPath, interfaceSignature: "", hasVpn: false, isExpensive: false, isConstrained: false))
+    }
+
+    public func networkPathUpdated(_ update: NetworkPathUpdate) {
+      let directive = lanDiscoveryState.withLock { state -> LanDiscoveryDirective in
+        state.hasPath = update.hasPath
+        if state.hasSeenPath || !update.hasPath {
+          state.browseGeneration += 1
+        }
+        state.hasSeenPath = true
+        return makeLanDiscoveryDirective(state)
+      }
+      lanDiscoveryListeners.tell(directive)
+    }
+
+    @discardableResult
+    public func noteSystemWake() -> LanDiscoveryDirective {
+      let directive = lanDiscoveryState.withLock { state -> LanDiscoveryDirective in
+        state.browseGeneration += 1
+        if state.permission == .denied {
+          state.permission = .unknown
+        }
+        return makeLanDiscoveryDirective(state)
+      }
+      lanDiscoveryListeners.tell(directive)
+      return directive
+    }
+
+    @discardableResult
+    public func setLanDiscoveryStagedEnabled(_ enabled: Bool) -> LanDiscoveryDirective {
+      let directive = lanDiscoveryState.withLock { state -> LanDiscoveryDirective in
+        if state.stagedEnabled != enabled {
+          state.stagedEnabled = enabled
+          if !enabled {
+            state.browseGeneration += 1
+          }
+        }
+        return makeLanDiscoveryDirective(state)
+      }
+      lanDiscoveryListeners.tell(directive)
+      return directive
+    }
+
+    public func lanDiscoveryDirective() -> LanDiscoveryDirective {
+      lanDiscoveryState.withLock { makeLanDiscoveryDirective($0) }
+    }
+
+    public func lanDiscoveryDirectives() -> AsyncStream<LanDiscoveryDirective> {
+      lanDiscoveryListeners.stream(now: lanDiscoveryDirective())
+    }
+
+    public func matchLanDiscoveryInstance(
+      instanceName: String, interfaceIndex: UInt32, interfaceName: String, browseGeneration: UInt64
+    ) -> LanMatchDecision {
+      lanDiscoveryState.withLock { state in
+        guard state.stagedEnabled, state.isForeground, state.hasPath, state.permission != .denied,
+          state.browseGeneration == browseGeneration
+        else {
+          return .staleOrInactive
+        }
+        guard interfaceIndex != 0, !interfaceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+          return .noMatch
+        }
+        return state.matchedInstances.contains(instanceName.lowercased()) ? .match : .noMatch
+      }
+    }
+
+    @discardableResult
+    public func reportLanDiscoveryResolved(_ service: LanResolvedService) -> LanIngestReport {
+      lanDiscoveryState.withLock { state in
+        guard state.stagedEnabled, state.permission != .denied else {
+          return LanIngestReport(
+            status: .rejectedPolicyDisabled, admittedCount: 0, changedRemoteCount: 0, skippedProxyCount: 0,
+            skippedIneligibleOrOffLinkCount: 0)
+        }
+        guard state.isForeground, state.hasPath, state.browseGeneration == service.browseGeneration else {
+          return LanIngestReport(
+            status: .rejectedStaleGeneration, admittedCount: 0, changedRemoteCount: 0, skippedProxyCount: 0,
+            skippedIneligibleOrOffLinkCount: 0)
+        }
+        guard service.interface.index != 0, !service.interface.name.isEmpty,
+          !service.interface.onLinkPrefixes.isEmpty
+        else {
+          return LanIngestReport(
+            status: .rejectedUncertainConfinement, admittedCount: 0, changedRemoteCount: 0, skippedProxyCount: 0,
+            skippedIneligibleOrOffLinkCount: 0)
+        }
+        guard service.tcpPort != 0 else {
+          return LanIngestReport(
+            status: .rejectedZeroPort, admittedCount: 0, changedRemoteCount: 0, skippedProxyCount: 0,
+            skippedIneligibleOrOffLinkCount: 0)
+        }
+        guard state.matchedInstances.contains(service.instanceName.lowercased()) else {
+          return LanIngestReport(
+            status: .rejectedUnmatchedInstance, admittedCount: 0, changedRemoteCount: 0, skippedProxyCount: 0,
+            skippedIneligibleOrOffLinkCount: 0)
+        }
+        state.resolved.append(service)
+        return LanIngestReport(
+          status: .admitted, admittedCount: UInt32(service.addresses.count), changedRemoteCount: 1,
+          skippedProxyCount: 0, skippedIneligibleOrOffLinkCount: 0)
+      }
+    }
+
+    @discardableResult
+    public func reportLanDiscoveryRemoved(
+      instanceName: String, interfaceIndex: UInt32, browseGeneration: UInt64
+    ) -> UInt32 {
+      lanDiscoveryState.withLock { state in
+        guard state.browseGeneration == browseGeneration else { return 0 }
+        state.removed.append((instanceName, interfaceIndex, browseGeneration))
+        return 1
+      }
+    }
+
+    @discardableResult
+    public func reportLanInterfaceRemoved(interfaceIndex: UInt32) -> UInt32 {
+      lanDiscoveryState.withLock { state in
+        state.removedInterfaces.append(interfaceIndex)
+        return 1
+      }
+    }
+
+    @discardableResult
+    public func reportLanDiscoveryPermission(_ permission: LanDiscoveryPermission) -> LanDiscoveryDirective {
+      let directive = lanDiscoveryState.withLock { state -> LanDiscoveryDirective in
+        let wasDenied = state.permission == .denied
+        let nowDenied = permission == .denied
+        state.permission = permission
+        if wasDenied != nowDenied {
+          state.browseGeneration += 1
+        }
+        return makeLanDiscoveryDirective(state)
+      }
+      lanDiscoveryListeners.tell(directive)
+      return directive
+    }
+
+    /// Configures which synthetic instance names match in tests over `FakeCore`.
+    func setFakeMatchedLanInstances(_ instances: Set<String>) {
+      lanDiscoveryState.withLock { $0.matchedInstances = Set(instances.map { $0.lowercased() }) }
+    }
+
+    /// Resolved services admitted by `FakeCore`, for test assertions.
+    func recordedFakeLanResolutions() -> [LanResolvedService] {
+      lanDiscoveryState.withLock { $0.resolved }
+    }
+
+    /// Service removals recorded by `FakeCore`, for test assertions.
+    func recordedFakeLanRemovals() -> [(String, UInt32, UInt64)] {
+      lanDiscoveryState.withLock { $0.removed }
+    }
+
+    private func makeLanDiscoveryDirective(_ state: FakeLanDiscoveryState) -> LanDiscoveryDirective {
+      let hasRemotes = !held.withLock { $0.isEmpty }
+      let shouldBrowse =
+        state.stagedEnabled && state.isForeground && state.hasPath && state.permission != .denied && hasRemotes
+      let remedy: LanDiscoveryRemedy? =
+        (state.stagedEnabled && state.permission == .denied && hasRemotes)
+        ? LanDiscoveryRemedy(
+          message:
+            "Local network access is off for Shaman. Turn it on in Settings to rediscover paired servers on this "
+            + "network.",
+          openSettings: "Open Settings")
+        : nil
+      return LanDiscoveryDirective(
+        shouldBrowse: shouldBrowse,
+        browseGeneration: state.browseGeneration,
+        serviceType: "_shaman._tcp",
+        permission: state.permission,
+        remedy: remedy)
+    }
 
     private func settling(_ session: String, to settled: Bool) async throws(ActError) {
       try? await Task.sleep(for: .milliseconds(150))

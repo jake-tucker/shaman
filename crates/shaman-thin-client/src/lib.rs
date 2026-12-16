@@ -42,6 +42,7 @@ mod device;
 mod drafts;
 mod frame;
 mod intervention;
+mod lan_discovery;
 mod listing;
 mod models;
 mod notices;
@@ -74,6 +75,12 @@ pub use frame::{
 pub use intervention::{
     AnswerField, ChoiceCard, DecisionKind, DecisionOffer, GivenAnswer, Intervention,
     PendingApproval, PendingQuestion, PendingQuestionnaire,
+};
+use lan_discovery::LanDiscoveryController;
+pub use lan_discovery::{
+    BONJOUR_SERVICE_TYPE, LanDiscoveryDirective, LanDiscoveryListener, LanDiscoveryPermission,
+    LanDiscoveryRemedy, LanIngestReport, LanIngestStatus, LanInterface, LanInterfacePrefix,
+    LanMatchDecision, LanResolvedService, LanTxtEntry, NetworkPathUpdate,
 };
 use listing::Listings;
 pub use listing::{
@@ -226,6 +233,9 @@ pub(crate) struct Inner {
     /// Each Pairing that ended while no window lived, for a window whose
     /// scene kept its Outlook there to say.
     ended_unclaimed: Mutex<Vec<EndedUnclaimed>>,
+    /// Coordinates Swift's single shared foreground Bonjour browser with
+    /// Rust's private secret matching, validation, and candidate scheduling.
+    lan_discovery: LanDiscoveryController,
     timings: CoreTimings,
 }
 
@@ -388,6 +398,10 @@ impl ThinClient {
     /// resumes by a fresh snapshot. Each Remote holds its last state while
     /// that settles.
     pub fn came_to_front(&self) {
+        let (_, directive) = self.inner.lan_discovery.on_entered_front();
+        self.inner
+            .listing
+            .set_local_network_denied(directive.permission == LanDiscoveryPermission::Denied);
         self.check();
     }
 
@@ -398,9 +412,110 @@ impl ThinClient {
     /// suspended. Every draft is written before it returns, so it is there
     /// however iOS ends the app.
     pub fn left_front(&self) {
+        self.inner.lan_discovery.on_left_front();
         self.inner.drafts.write_now();
         self.inner.redeemer.flush_pending_writes_sync();
         self.inner.relays.leave();
+    }
+
+    /// Records a system wake event (including same-address wake while in the
+    /// foreground): evicts transient memory-only LAN candidates, clears
+    /// standing LAN carriers, bumps `browse_generation`, resets confirmed
+    /// denial to re-check permission, and checks Remotes if foreground with a
+    /// network path.
+    pub fn note_system_wake(&self) -> LanDiscoveryDirective {
+        let directive = self.inner.lan_discovery.on_system_wake();
+        self.inner
+            .listing
+            .set_local_network_denied(directive.permission == LanDiscoveryPermission::Denied);
+        if self.inner.lan_discovery.is_foreground() && self.inner.lan_discovery.has_network_path() {
+            self.check();
+        }
+        directive
+    }
+
+    /// Enables or disables staged Phase 1 LAN discovery activation. Default is
+    /// `false` until the coordinated cutover (#1177); tests enable it
+    /// explicitly.
+    pub fn set_lan_discovery_staged_enabled(&self, enabled: bool) -> LanDiscoveryDirective {
+        self.inner.lan_discovery.set_staged_enabled(enabled)
+    }
+
+    /// Current authoritative foreground Bonjour discovery directive.
+    pub fn lan_discovery_directive(&self) -> LanDiscoveryDirective {
+        self.inner.lan_discovery.directive()
+    }
+
+    /// Watches authoritative foreground Bonjour discovery directives, at once
+    /// and on every change, until the subscription is cancelled.
+    pub fn watch_lan_discovery(
+        &self,
+        listener: Arc<dyn LanDiscoveryListener>,
+    ) -> Arc<Subscription> {
+        self.watch(self.inner.lan_discovery.watch(), move |directive| {
+            listener.changed(directive);
+        })
+    }
+
+    /// Matches a discovered Bonjour instance name and interface against paired
+    /// Remotes' private discovery secrets in Rust BEFORE Swift invokes
+    /// `DNSServiceResolve` or `DNSServiceGetAddrInfo`.
+    pub fn match_lan_discovery_instance(
+        &self,
+        instance_name: String,
+        interface_index: u32,
+        interface_name: String,
+        browse_generation: u64,
+    ) -> LanMatchDecision {
+        self.inner.lan_discovery.match_instance(
+            &instance_name,
+            interface_index,
+            &interface_name,
+            browse_generation,
+        )
+    }
+
+    /// Validates, filters, and ingests one typed resolved Bonjour service
+    /// produced by interface-pinned `DNSServiceResolve` +
+    /// `DNSServiceGetAddrInfo` into the memory-only LAN candidate cache,
+    /// scheduling bounded coalesced upgrade or suspended-listener recovery
+    /// where changed.
+    pub fn report_lan_discovery_resolved(&self, service: LanResolvedService) -> LanIngestReport {
+        self.inner
+            .lan_discovery
+            .ingest_resolved(service, self.runtime().handle())
+    }
+
+    /// Handles a Bonjour service removal / goodbye callback, fenced by
+    /// `browse_generation`.
+    pub fn report_lan_discovery_removed(
+        &self,
+        instance_name: String,
+        interface_index: u32,
+        browse_generation: u64,
+    ) -> u32 {
+        self.inner
+            .lan_discovery
+            .remove_instance(&instance_name, interface_index, browse_generation)
+    }
+
+    /// Handles a local network interface disappearing or going down.
+    pub fn report_lan_interface_removed(&self, interface_index: u32) -> u32 {
+        self.inner.lan_discovery.remove_interface(interface_index)
+    }
+
+    /// Reports iOS local network permission state (`Unknown`, `Allowed`,
+    /// `Denied`), stopping affected discovery work and offering Settings when
+    /// confirmed denied while leaving other ways working.
+    pub fn report_lan_discovery_permission(
+        &self,
+        permission: LanDiscoveryPermission,
+    ) -> LanDiscoveryDirective {
+        let directive = self.inner.lan_discovery.on_permission_changed(permission);
+        self.inner
+            .listing
+            .set_local_network_denied(directive.permission == LanDiscoveryPermission::Denied);
+        directive
     }
 
     /// Logs in at the Relay `relay` names, which a Remote of this phone's,
@@ -489,6 +604,22 @@ impl ThinClient {
     /// all: with none nothing is dialled and every Remote reads Unreachable;
     /// with one every Remote is checked, as on a return to the front.
     pub fn path_changed(&self, has_path: bool) {
+        self.network_path_updated(NetworkPathUpdate {
+            has_path,
+            interface_signature: String::new(),
+            has_vpn: false,
+            is_expensive: false,
+            is_constrained: false,
+        });
+    }
+
+    /// Hears a typed network path or VPN change from `NWPathMonitor`, even
+    /// while connectivity stays satisfied: evicts transient LAN candidates,
+    /// bumps `browse_generation`, updates the browse directive, and checks
+    /// Remotes when a path is present.
+    pub fn network_path_updated(&self, update: NetworkPathUpdate) {
+        let has_path = update.has_path;
+        let _ = self.inner.lan_discovery.on_network_path_updated(update);
         self.inner.listing.network_path(has_path);
         if has_path {
             self.check();
@@ -682,6 +813,7 @@ impl ThinClient {
         );
         listing.follow(&remotes.held());
         let trees = tree::Trees::new(runtime.handle().clone(), listing.notices());
+        let lan_discovery = LanDiscoveryController::new(redeemer.clone());
         let inner = Arc::new(Inner {
             records,
             agents: watch::Sender::new(record.agents.clone()),
@@ -704,6 +836,7 @@ impl ThinClient {
             windows: Mutex::default(),
             windows_made: std::sync::atomic::AtomicU64::new(0),
             ended_unclaimed: Mutex::default(),
+            lan_discovery,
             timings,
         });
         {
@@ -787,6 +920,18 @@ impl ThinClient {
                     }
                 }
                 seen = now;
+            }
+        });
+        // Recompute LAN discovery browsing eligibility whenever paired Remotes
+        // or their private discovery secrets change.
+        let mut discovery_eligibility = inner.redeemer.subscribe_discovery_eligibility();
+        let discovery_watcher = Arc::downgrade(&inner);
+        runtime.spawn(async move {
+            while discovery_eligibility.changed().await.is_ok() {
+                let Some(inner) = discovery_watcher.upgrade() else {
+                    return;
+                };
+                let _ = inner.lan_discovery.on_eligibility_changed();
             }
         });
         Ok(Arc::new(Self {
@@ -1136,6 +1281,7 @@ impl Inner {
         self.half_answers.forget_remote(&stored.remote.fingerprint);
         self.remotes.forget_ways(&name);
         self.remotes.forget_turned(&name);
+        let _ = self.lan_discovery.on_eligibility_changed();
         // A window whose Outlook stood elsewhere is turned by nothing and says
         // nothing, and no window says a turn that is not its own. Where no
         // window's stood there, what the phone is still to hear, that the
@@ -2413,5 +2559,610 @@ mod tests {
                 .iter()
                 .all(|w| !matches!(w, Way::Direct(_)))
         );
+    }
+
+    #[test]
+    fn lan_discovery_staged_gate_matching_confinement_malformed_hints_and_lifecycle() {
+        use shaman_identity::Fingerprint;
+        use shaman_pairing::{
+            DirectAddressPolicy, DirectIpEndpoint, DirectPorts, DiscoveryApplyOutcome,
+            IpProvenance, StagedDirectWay, StagedWay, StoredDirectWays,
+            discovery::{DiscoveryInstance, DiscoveryNonce, DiscoverySecret},
+        };
+        use shaman_protocol::Way;
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        let directory = tempfile::tempdir().unwrap();
+        let hw = TestPhoneHardware::new();
+        let core = ThinClient::open_with(
+            directory.path().to_string_lossy().into_owned(),
+            hw.enclave.clone(),
+            hw.store.clone(),
+            None,
+            CoreTimings::default(),
+        )
+        .unwrap();
+
+        // 1. Live default keeps LAN discovery staged OFF until #1177 cutover.
+        let initial = core.lan_discovery_directive();
+        assert!(!initial.should_browse);
+        assert_eq!(initial.service_type, BONJOUR_SERVICE_TYPE);
+        assert_eq!(initial.permission, LanDiscoveryPermission::Unknown);
+        assert!(initial.remedy.is_none());
+
+        // 2. Pair a synthetic Remote with a private discovery secret in Rust.
+        let server_pin = Fingerprint::from_bytes([0x42; 32]);
+        let secret = DiscoverySecret::from_bytes([0x7A; 32]);
+        let policy = DirectAddressPolicy::default();
+        let saved_ip: SocketAddr = "192.168.10.20:7777".parse().unwrap();
+        let direct_ways = StoredDirectWays::from_staged_ways(
+            &[StagedWay::Direct(StagedDirectWay::Ip(DirectIpEndpoint {
+                ip: saved_ip.ip(),
+                ports: DirectPorts::from_tcp(7777).unwrap(),
+                provenance: IpProvenance::Automatic,
+            }))],
+            policy,
+        );
+        let stored = shaman_pairing::StoredRemote {
+            remote: shaman_protocol::Remote {
+                name: "studio".to_owned(),
+                fingerprint: server_pin.to_hex(),
+                ways: vec![
+                    Way::Direct(saved_ip),
+                    Way::Relay("https://relay.example.com".to_owned()),
+                ],
+                status: shaman_protocol::RemoteStatus::Available,
+                icon: None,
+                capabilities: None,
+                posture_ceiling: None,
+                identity: None,
+            },
+            server_pin,
+            answered: Vec::new(),
+            generation: 1,
+            offer: None,
+            uncommitted: false,
+            direct_ways,
+        };
+        core.inner
+            .redeemer
+            .change_remotes(|remotes| {
+                remotes.push(stored.clone());
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        let commit_response = shaman_pairing::discovery::StagedEnrollmentResponse {
+            hostname: "studio".to_owned(),
+            protocol_version: PairingProtocol::CURRENT.version,
+            grant: shaman_protocol::PeerGrant::new(
+                [shaman_protocol::PeerCapability::SessionsRead],
+                shaman_protocol::PostureCeiling::Ask,
+            )
+            .into(),
+            discovery_secret: Some(secret.clone()),
+        };
+        assert_eq!(
+            core.inner.redeemer.apply_staged_commit_discovery(
+                &stored,
+                core.inner.redeemer.identity_epoch(),
+                core.inner.redeemer.next_discovery_update_seq(),
+                &commit_response,
+            ),
+            DiscoveryApplyOutcome::Applied
+        );
+
+        // Even with an eligible Remote and foreground active, staged_enabled=false keeps browsing off.
+        core.came_to_front();
+        assert!(!core.lan_discovery_directive().should_browse);
+
+        // 3. Enable staged discovery: directive instructs Swift to browse now.
+        let d_active = core.set_lan_discovery_staged_enabled(true);
+        assert!(d_active.should_browse);
+        let gen1 = d_active.browse_generation;
+
+        // 4. Match before resolve: valid instance matches (case-insensitively),
+        //    unpaired/random instance returns NoMatch, interface 0 returns NoMatch,
+        //    stale generation returns StaleOrInactive.
+        let valid_instance = DiscoveryInstance::for_announcement(
+            &secret,
+            &server_pin,
+            DiscoveryNonce::from_bytes([0x11; 16]),
+        )
+        .encode();
+        let wrong_secret_instance = DiscoveryInstance::for_announcement(
+            &DiscoverySecret::from_bytes([0x99; 32]),
+            &server_pin,
+            DiscoveryNonce::from_bytes([0x22; 16]),
+        )
+        .encode();
+
+        assert_eq!(
+            core.match_lan_discovery_instance(
+                valid_instance.to_ascii_uppercase(),
+                14,
+                "en0".to_owned(),
+                gen1,
+            ),
+            LanMatchDecision::Match
+        );
+        assert_eq!(
+            core.match_lan_discovery_instance(
+                wrong_secret_instance.clone(),
+                14,
+                "en0".to_owned(),
+                gen1,
+            ),
+            LanMatchDecision::NoMatch
+        );
+        assert_eq!(
+            core.match_lan_discovery_instance(
+                "not-a-valid-shaman-instance".to_owned(),
+                14,
+                "en0".to_owned(),
+                gen1,
+            ),
+            LanMatchDecision::NoMatch
+        );
+        assert_eq!(
+            core.match_lan_discovery_instance(valid_instance.clone(), 0, "en0".to_owned(), gen1),
+            LanMatchDecision::NoMatch
+        );
+        assert_eq!(
+            core.match_lan_discovery_instance(
+                valid_instance.clone(),
+                14,
+                "en0".to_owned(),
+                gen1.saturating_sub(1),
+            ),
+            LanMatchDecision::StaleOrInactive
+        );
+
+        // 5. Route confinement & malformed hints validation in Rust:
+        let en0 = LanInterface {
+            index: 14,
+            name: "en0".to_owned(),
+            on_link_prefixes: vec![LanInterfacePrefix {
+                address: "192.168.10.5".to_owned(),
+                prefix_len: 24,
+            }],
+        };
+
+        // Uncertain confinement (missing prefixes or /0 default route only) -> rejected.
+        let uncertain = core.report_lan_discovery_resolved(LanResolvedService {
+            instance_name: valid_instance.clone(),
+            tcp_port: 8443,
+            txt_records: Vec::new(),
+            addresses: vec!["192.168.10.55".to_owned()],
+            interface: LanInterface {
+                index: 14,
+                name: "en0".to_owned(),
+                on_link_prefixes: vec![LanInterfacePrefix {
+                    address: "0.0.0.0".to_owned(),
+                    prefix_len: 0,
+                }],
+            },
+            ttl_seconds: 120,
+            browse_generation: gen1,
+        });
+        assert_eq!(
+            uncertain.status,
+            LanIngestStatus::RejectedUncertainConfinement
+        );
+        assert_eq!(uncertain.admitted_count, 0);
+
+        // Zero TCP port -> rejected.
+        let zero_port = core.report_lan_discovery_resolved(LanResolvedService {
+            instance_name: valid_instance.clone(),
+            tcp_port: 0,
+            txt_records: Vec::new(),
+            addresses: vec!["192.168.10.55".to_owned()],
+            interface: en0.clone(),
+            ttl_seconds: 120,
+            browse_generation: gen1,
+        });
+        assert_eq!(zero_port.status, LanIngestStatus::RejectedZeroPort);
+
+        // Off-link + link-local + malformed IP strings -> all filtered out -> NoEligibleOnLinkAddresses.
+        let off_link = core.report_lan_discovery_resolved(LanResolvedService {
+            instance_name: valid_instance.clone(),
+            tcp_port: 8443,
+            txt_records: Vec::new(),
+            addresses: vec![
+                "10.20.30.40".to_owned(),
+                "169.254.1.5".to_owned(),
+                "fe80::1".to_owned(),
+                "not-an-ip".to_owned(),
+            ],
+            interface: en0.clone(),
+            ttl_seconds: 120,
+            browse_generation: gen1,
+        });
+        assert_eq!(
+            off_link.status,
+            LanIngestStatus::RejectedNoEligibleOnLinkAddresses
+        );
+        assert_eq!(off_link.skipped_ineligible_or_off_link_count, 4);
+
+        // Malformed TXT `q` hint + unknown TXT key + mixed valid/invalid IPs:
+        // TCP candidate MUST still be admitted with `udp: None`!
+        let admitted = core.report_lan_discovery_resolved(LanResolvedService {
+            instance_name: valid_instance.clone(),
+            tcp_port: 8443,
+            txt_records: vec![
+                LanTxtEntry {
+                    key: "q".to_owned(),
+                    value: Some(b"not-a-port".to_vec()),
+                },
+                LanTxtEntry {
+                    key: "unknown".to_owned(),
+                    value: Some(b"ignored".to_vec()),
+                },
+            ],
+            addresses: vec![
+                "192.168.10.55".to_owned(),
+                "10.0.0.99".to_owned(),
+                "garbage".to_owned(),
+            ],
+            interface: en0.clone(),
+            ttl_seconds: 120,
+            browse_generation: gen1,
+        });
+        assert_eq!(admitted.status, LanIngestStatus::Admitted);
+        assert_eq!(admitted.admitted_count, 1);
+        assert_eq!(admitted.changed_remote_count, 1);
+        assert_eq!(admitted.skipped_ineligible_or_off_link_count, 2);
+
+        let cached = core.inner.redeemer.fresh_lan_candidates_for(&stored);
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].ip, IpAddr::V4(Ipv4Addr::new(192, 168, 10, 55)));
+        assert_eq!(cached[0].ports.tcp.get(), 8443);
+        assert_eq!(cached[0].ports.udp, None);
+        assert_eq!(cached[0].interface_index, 14);
+        assert_eq!(cached[0].interface_name, "en0");
+
+        // Memory-only invariant: `remotes.json` MUST NOT contain the discovered IP!
+        let persisted: Vec<shaman_pairing::StoredRemote> =
+            shaman_pairing::read_records(&directory.path().join(shaman_pairing::REMOTES_FILE))
+                .unwrap();
+        let persisted_json = serde_json::to_string(&persisted).unwrap();
+        assert!(!persisted_json.contains("192.168.10.55"));
+
+        // 6. Overlay alone (`came_to_front` while already foreground) does NOT evict cache or bump generation.
+        core.came_to_front();
+        assert_eq!(core.lan_discovery_directive().browse_generation, gen1);
+        assert_eq!(
+            core.inner.redeemer.fresh_lan_candidates_for(&stored).len(),
+            1
+        );
+
+        // 7. Same-address wake invalidates transient LAN cache and bumps generation.
+        let d_wake = core.note_system_wake();
+        assert!(d_wake.should_browse);
+        assert!(d_wake.browse_generation > gen1);
+        assert!(
+            core.inner
+                .redeemer
+                .fresh_lan_candidates_for(&stored)
+                .is_empty()
+        );
+
+        // Stale callback from `gen1` is rejected after wake.
+        let stale = core.report_lan_discovery_resolved(LanResolvedService {
+            instance_name: valid_instance.clone(),
+            tcp_port: 8443,
+            txt_records: Vec::new(),
+            addresses: vec!["192.168.10.55".to_owned()],
+            interface: en0.clone(),
+            ttl_seconds: 120,
+            browse_generation: gen1,
+        });
+        assert_eq!(stale.status, LanIngestStatus::RejectedStaleGeneration);
+
+        // 8. VPN / network path change while still satisfied bumps generation & evicts cache.
+        let gen_wake = d_wake.browse_generation;
+        assert_eq!(
+            core.report_lan_discovery_resolved(LanResolvedService {
+                instance_name: valid_instance.clone(),
+                tcp_port: 8443,
+                txt_records: vec![LanTxtEntry {
+                    key: "q".to_owned(),
+                    value: Some(b"9443".to_vec()),
+                }],
+                addresses: vec!["192.168.10.55".to_owned()],
+                interface: en0.clone(),
+                ttl_seconds: 120,
+                browse_generation: gen_wake,
+            })
+            .status,
+            LanIngestStatus::Admitted
+        );
+        assert_eq!(
+            core.inner.redeemer.fresh_lan_candidates_for(&stored)[0]
+                .ports
+                .udp
+                .map(std::num::NonZeroU16::get),
+            Some(9443)
+        );
+        core.network_path_updated(NetworkPathUpdate {
+            has_path: true,
+            interface_signature: "en0:14:wifi".to_owned(),
+            has_vpn: false,
+            is_expensive: false,
+            is_constrained: false,
+        });
+        // Second update (VPN turned on while still satisfied) MUST invalidate & bump generation.
+        core.network_path_updated(NetworkPathUpdate {
+            has_path: true,
+            interface_signature: "en0:14:wifi,utun3:22:other".to_owned(),
+            has_vpn: true,
+            is_expensive: false,
+            is_constrained: false,
+        });
+        let d_vpn = core.lan_discovery_directive();
+        assert!(d_vpn.should_browse);
+        assert!(d_vpn.browse_generation > gen_wake);
+        assert!(
+            core.inner
+                .redeemer
+                .fresh_lan_candidates_for(&stored)
+                .is_empty()
+        );
+
+        // 9. Confirmed local network permission denial stops browsing, offers Settings remedy,
+        //    rejects resolution, and leaves Relay / other ways intact!
+        let d_denied = core.report_lan_discovery_permission(LanDiscoveryPermission::Denied);
+        assert!(!d_denied.should_browse);
+        assert_eq!(d_denied.permission, LanDiscoveryPermission::Denied);
+        let remedy = d_denied
+            .remedy
+            .expect("Settings remedy offered when paired remotes exist");
+        assert_eq!(remedy.open_settings, "Open Settings");
+        assert!(remedy.message.contains("Local network access is off"));
+        assert_eq!(
+            core.match_lan_discovery_instance(
+                valid_instance.clone(),
+                14,
+                "en0".to_owned(),
+                d_denied.browse_generation,
+            ),
+            LanMatchDecision::StaleOrInactive
+        );
+        // Saved Relay way on the Remote remains untouched for non-LAN reachability.
+        let reloaded = core
+            .inner
+            .redeemer
+            .stored_remote("studio")
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        assert!(
+            reloaded
+                .dialling_order(policy)
+                .iter()
+                .any(|w| matches!(w, Way::Relay(_)))
+        );
+
+        // 10. Last background transition -> return to front resets Denied -> Unknown so iOS re-checks!
+        core.left_front();
+        assert!(!core.lan_discovery_directive().should_browse);
+        core.came_to_front();
+        let d_returned = core.lan_discovery_directive();
+        assert_eq!(d_returned.permission, LanDiscoveryPermission::Unknown);
+        assert!(d_returned.should_browse);
+        assert!(d_returned.remedy.is_none());
+
+        // 11. Goodbye removal fenced by generation.
+        let gen_ret = d_returned.browse_generation;
+        assert_eq!(
+            core.report_lan_discovery_resolved(LanResolvedService {
+                instance_name: valid_instance.clone(),
+                tcp_port: 8443,
+                txt_records: Vec::new(),
+                addresses: vec!["192.168.10.55".to_owned()],
+                interface: en0,
+                ttl_seconds: 120,
+                browse_generation: gen_ret,
+            })
+            .status,
+            LanIngestStatus::Admitted
+        );
+        // Stale removal does nothing.
+        assert_eq!(
+            core.report_lan_discovery_removed(valid_instance.clone(), 14, gen_ret - 1),
+            0
+        );
+        assert_eq!(
+            core.inner.redeemer.fresh_lan_candidates_for(&stored).len(),
+            1
+        );
+        // Current-generation removal evicts it cleanly.
+        assert_eq!(
+            core.report_lan_discovery_removed(valid_instance, 14, gen_ret),
+            1
+        );
+        assert!(
+            core.inner
+                .redeemer
+                .fresh_lan_candidates_for(&stored)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn lan_discovery_isolates_overlapping_subnets_and_stops_when_last_remote_goes() {
+        use shaman_identity::Fingerprint;
+        use shaman_pairing::{
+            DirectAddressPolicy, DirectIpEndpoint, DirectPorts, DiscoveryApplyOutcome,
+            IpProvenance, StagedDirectWay, StagedWay, StoredDirectWays,
+            discovery::{DiscoveryInstance, DiscoveryNonce, DiscoverySecret},
+        };
+        use shaman_protocol::Way;
+        use std::net::SocketAddr;
+
+        struct RecordingDirectiveListener(Mutex<Vec<LanDiscoveryDirective>>);
+        impl LanDiscoveryListener for RecordingDirectiveListener {
+            fn changed(&self, directive: LanDiscoveryDirective) {
+                self.0.lock().unwrap().push(directive);
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let hw = TestPhoneHardware::new();
+        let core = ThinClient::open_with(
+            directory.path().to_string_lossy().into_owned(),
+            hw.enclave.clone(),
+            hw.store.clone(),
+            None,
+            CoreTimings::default(),
+        )
+        .unwrap();
+
+        let listener = Arc::new(RecordingDirectiveListener(Mutex::new(Vec::new())));
+        let _sub = core.watch_lan_discovery(listener.clone());
+
+        let server_pin = Fingerprint::from_bytes([0x51; 32]);
+        let secret = DiscoverySecret::from_bytes([0x61; 32]);
+        let policy = DirectAddressPolicy::default();
+        let saved_ip: SocketAddr = "192.168.10.20:7777".parse().unwrap();
+        let stored = shaman_pairing::StoredRemote {
+            remote: shaman_protocol::Remote {
+                name: "lab".to_owned(),
+                fingerprint: server_pin.to_hex(),
+                ways: vec![Way::Direct(saved_ip)],
+                status: shaman_protocol::RemoteStatus::Available,
+                icon: None,
+                capabilities: None,
+                posture_ceiling: None,
+                identity: None,
+            },
+            server_pin,
+            answered: Vec::new(),
+            generation: 1,
+            offer: None,
+            uncommitted: false,
+            direct_ways: StoredDirectWays::from_staged_ways(
+                &[StagedWay::Direct(StagedDirectWay::Ip(DirectIpEndpoint {
+                    ip: saved_ip.ip(),
+                    ports: DirectPorts::from_tcp(7777).unwrap(),
+                    provenance: IpProvenance::Automatic,
+                }))],
+                policy,
+            ),
+        };
+        core.inner
+            .redeemer
+            .change_remotes(|remotes| {
+                remotes.push(stored.clone());
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        let commit_response = shaman_pairing::discovery::StagedEnrollmentResponse {
+            hostname: "lab".to_owned(),
+            protocol_version: PairingProtocol::CURRENT.version,
+            grant: shaman_protocol::PeerGrant::new(
+                [shaman_protocol::PeerCapability::SessionsRead],
+                shaman_protocol::PostureCeiling::Ask,
+            )
+            .into(),
+            discovery_secret: Some(secret.clone()),
+        };
+        assert_eq!(
+            core.inner.redeemer.apply_staged_commit_discovery(
+                &stored,
+                core.inner.redeemer.identity_epoch(),
+                core.inner.redeemer.next_discovery_update_seq(),
+                &commit_response,
+            ),
+            DiscoveryApplyOutcome::Applied
+        );
+
+        core.came_to_front();
+        let d = core.set_lan_discovery_staged_enabled(true);
+        assert!(d.should_browse);
+        let browse_gen = d.browse_generation;
+
+        // Overlapping 192.168.10.0/24 on en0 (14) and en1 (15) stay isolated.
+        let instance_a = DiscoveryInstance::for_announcement(
+            &secret,
+            &server_pin,
+            DiscoveryNonce::from_bytes([0x31; 16]),
+        )
+        .encode();
+        let instance_b = DiscoveryInstance::for_announcement(
+            &secret,
+            &server_pin,
+            DiscoveryNonce::from_bytes([0x32; 16]),
+        )
+        .encode();
+
+        let en0 = LanInterface {
+            index: 14,
+            name: "en0".to_owned(),
+            on_link_prefixes: vec![LanInterfacePrefix {
+                address: "192.168.10.2".to_owned(),
+                prefix_len: 24,
+            }],
+        };
+        let en1 = LanInterface {
+            index: 15,
+            name: "en1".to_owned(),
+            on_link_prefixes: vec![LanInterfacePrefix {
+                address: "192.168.10.3".to_owned(),
+                prefix_len: 24,
+            }],
+        };
+        assert_eq!(
+            core.report_lan_discovery_resolved(LanResolvedService {
+                instance_name: instance_a,
+                tcp_port: 8443,
+                txt_records: Vec::new(),
+                addresses: vec!["192.168.10.55".to_owned()],
+                interface: en0,
+                ttl_seconds: 120,
+                browse_generation: browse_gen,
+            })
+            .status,
+            LanIngestStatus::Admitted
+        );
+        assert_eq!(
+            core.report_lan_discovery_resolved(LanResolvedService {
+                instance_name: instance_b,
+                tcp_port: 8443,
+                txt_records: Vec::new(),
+                addresses: vec!["192.168.10.55".to_owned()],
+                interface: en1,
+                ttl_seconds: 120,
+                browse_generation: browse_gen,
+            })
+            .status,
+            LanIngestStatus::Admitted
+        );
+        assert_eq!(
+            core.inner.redeemer.fresh_lan_candidates_for(&stored).len(),
+            2
+        );
+
+        // Removing en0 evicts ONLY en0's candidate, leaving en1's intact.
+        assert_eq!(core.report_lan_interface_removed(14), 1);
+        let remaining = core.inner.redeemer.fresh_lan_candidates_for(&stored);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].interface_index, 15);
+
+        // Removing the last paired Remote immediately disables browsing and clears
+        // any Settings remedy (never acting as an unpaired-device picker).
+        let _ = core.report_lan_discovery_permission(LanDiscoveryPermission::Denied);
+        assert!(core.lan_discovery_directive().remedy.is_some());
+        core.inner
+            .redeemer
+            .delete_remote("lab")
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while core.lan_discovery_directive().remedy.is_some()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let after_delete = core.lan_discovery_directive();
+        assert!(!after_delete.should_browse);
+        assert!(after_delete.remedy.is_none());
+        assert!(!listener.0.lock().unwrap().is_empty());
     }
 }

@@ -1,0 +1,764 @@
+import Darwin
+import Foundation
+import Network
+import ShamanCore
+import SwiftUI
+import Synchronization
+import Testing
+
+@testable import ShamanUI
+
+// MARK: - Deterministic Simulator Doubles
+
+private final class FakeBrowserHandle: BonjourBrowserHandle {
+  let browseGeneration: UInt64
+  let serviceType: String
+  let cancelled = Atomic<Bool>(false)
+  private let onEvent: @Sendable (UInt64, BonjourBrowseEvent) -> Void
+
+  init(
+    browseGeneration: UInt64,
+    serviceType: String,
+    onEvent: @escaping @Sendable (UInt64, BonjourBrowseEvent) -> Void
+  ) {
+    self.browseGeneration = browseGeneration
+    self.serviceType = serviceType
+    self.onEvent = onEvent
+  }
+
+  func emit(_ event: BonjourBrowseEvent) {
+    onEvent(browseGeneration, event)
+  }
+
+  var isCancelled: Bool {
+    cancelled.load(ordering: .acquiring)
+  }
+
+  func cancel() {
+    cancelled.store(true, ordering: .releasing)
+  }
+}
+
+private final class FakeBrowserFactory: BonjourBrowserFactory {
+  let handles = Mutex<[FakeBrowserHandle]>([])
+
+  var startCount: Int {
+    handles.withLock { $0.count }
+  }
+
+  var activeHandles: [FakeBrowserHandle] {
+    handles.withLock { $0.filter { !$0.cancelled.load(ordering: .acquiring) } }
+  }
+
+  var latest: FakeBrowserHandle? {
+    handles.withLock { $0.last }
+  }
+
+  func start(
+    serviceType: String,
+    browseGeneration: UInt64,
+    onEvent: @escaping @Sendable (UInt64, BonjourBrowseEvent) -> Void
+  ) -> any BonjourBrowserHandle {
+    let handle = FakeBrowserHandle(
+      browseGeneration: browseGeneration,
+      serviceType: serviceType,
+      onEvent: onEvent)
+    handles.withLock { $0.append(handle) }
+    return handle
+  }
+}
+
+private struct ResolveRequest: Sendable, Equatable {
+  let instanceName: String
+  let serviceType: String
+  let domain: String
+  let interfaceIndex: UInt32
+}
+
+private final class FakeServiceResolver: BonjourServiceResolver {
+  enum Mode: Sendable {
+    case immediate(Result<BonjourResolutionOutput, BonjourResolveFailure>)
+    case suspended
+  }
+
+  let requests = Mutex<[ResolveRequest]>([])
+  let cancelledCount = Atomic<Int>(0)
+  let mode: Mutex<Mode>
+  private let pendingContinuations = Mutex<[CheckedContinuation<BonjourResolutionOutput, any Error>]>([])
+
+  init(
+    _ mode: Mode = .immediate(
+      .success(BonjourResolutionOutput(tcpPort: 8443, txtRecords: [], addresses: ["192.168.10.55"], ttlSeconds: 120)))
+  ) {
+    self.mode = Mutex(mode)
+  }
+
+  func setMode(_ next: Mode) {
+    mode.withLock { $0 = next }
+  }
+
+  func resumeNextSuspended(with result: Result<BonjourResolutionOutput, BonjourResolveFailure>) {
+    let next = pendingContinuations.withLock { list -> CheckedContinuation<BonjourResolutionOutput, any Error>? in
+      guard !list.isEmpty else { return nil }
+      return list.removeFirst()
+    }
+    guard let next else { return }
+    switch result {
+    case .success(let value): next.resume(returning: value)
+    case .failure(let error): next.resume(throwing: error)
+    }
+  }
+
+  func resolve(
+    instanceName: String,
+    serviceType: String,
+    domain: String,
+    interfaceIndex: UInt32
+  ) async throws(BonjourResolveFailure) -> BonjourResolutionOutput {
+    requests.withLock {
+      $0.append(
+        ResolveRequest(
+          instanceName: instanceName,
+          serviceType: serviceType,
+          domain: domain,
+          interfaceIndex: interfaceIndex))
+    }
+    let current = mode.withLock { $0 }
+    switch current {
+    case .immediate(.success(let output)):
+      return output
+    case .immediate(.failure(let failure)):
+      throw failure
+    case .suspended:
+      do {
+        return try await withTaskCancellationHandler {
+          try await withCheckedThrowingContinuation { continuation in
+            pendingContinuations.withLock { $0.append(continuation) }
+          }
+        } onCancel: {
+          self.cancelledCount.add(1, ordering: .relaxed)
+          let toCancel = self.pendingContinuations.withLock {
+            list -> [CheckedContinuation<BonjourResolutionOutput, any Error>] in
+            defer { list.removeAll() }
+            return list
+          }
+          for cont in toCancel {
+            cont.resume(throwing: BonjourResolveFailure.cancelled)
+          }
+        }
+      } catch let error as BonjourResolveFailure {
+        throw error
+      } catch {
+        throw .cancelled
+      }
+    }
+  }
+}
+
+private final class FakeInterfacePrefixProvider: InterfacePrefixProvider {
+  let table: Mutex<[UInt32: LanInterface]>
+
+  init(_ interfaces: [UInt32: LanInterface]) {
+    self.table = Mutex(interfaces)
+  }
+
+  func set(_ interface: LanInterface) {
+    table.withLock { $0[interface.index] = interface }
+  }
+
+  func interface(index: UInt32, name: String) -> LanInterface {
+    table.withLock { $0[index] } ?? LanInterface(index: index, name: name, onLinkPrefixes: [])
+  }
+}
+
+// MARK: - Helpers
+
+private func until(_ condition: @MainActor () -> Bool) async throws {
+  for _ in 0..<250 where !(await condition()) {
+    try await Task.sleep(for: .milliseconds(10))
+  }
+  #expect(await condition())
+}
+
+/// Deterministic Vector 1 from `crates/shaman-pairing/src/discovery.rs` (zero real secrets).
+private enum SyntheticVector1 {
+  static let secretBytes: [UInt8] = (0..<32).map { UInt8(($0 * 7 + 1) & 0xFF) }
+  static let pinBytes: [UInt8] = (0..<32).map { UInt8((0xA0 + $0) & 0xFF) }
+  static let instanceLower = "caireeyuculbogazdinryhi6d4-yyqcs6irafeobvktu6wg45fp7u"
+
+  static var pinHex: String {
+    pinBytes.map { String(format: "%02x", $0) }.joined()
+  }
+
+  static var secretBase64Url: String {
+    Data(secretBytes).base64EncodedString()
+      .replacingOccurrences(of: "+", with: "-")
+      .replacingOccurrences(of: "/", with: "_")
+      .replacingOccurrences(of: "=", with: "")
+  }
+}
+
+// MARK: - Pure Parsing & Classification Tests
+
+@Suite struct LanDiscoveryHelpersTests {
+  @Test func dnsSdTxtRecordParserHandlesEmptyKeysValuesAndTruncatedInput() {
+    #expect(parseDnsSdTxtRecord(Data()).isEmpty)
+
+    // RFC 6763 length-prefixed: "q=54321", "flag", "other=abc", empty 0-length entry, binary value.
+    var raw = Data()
+    for item in ["q=54321", "flag", "other=abc"] {
+      let bytes = Data(item.utf8)
+      raw.append(UInt8(bytes.count))
+      raw.append(bytes)
+    }
+    raw.append(0)
+    let binaryEntry = Data("bin=".utf8) + Data([0xFF, 0x00, 0xFE])
+    raw.append(UInt8(binaryEntry.count))
+    raw.append(binaryEntry)
+
+    let parsed = parseDnsSdTxtRecord(raw)
+    #expect(parsed.count == 4)
+    #expect(parsed[0] == LanTxtEntry(key: "q", value: Data("54321".utf8)))
+    #expect(parsed[1] == LanTxtEntry(key: "flag", value: nil))
+    #expect(parsed[2] == LanTxtEntry(key: "other", value: Data("abc".utf8)))
+    #expect(parsed[3] == LanTxtEntry(key: "bin", value: Data([0xFF, 0x00, 0xFE])))
+
+    // Truncated trailing entry stops cleanly without crashing.
+    let truncated = Data([7]) + Data("q=54321".utf8) + Data([20, UInt8(ascii: "x")])
+    #expect(parseDnsSdTxtRecord(truncated) == [LanTxtEntry(key: "q", value: Data("54321".utf8))])
+  }
+
+  @Test func ipv4AndIpv6NetmaskPrefixLengthRejectsZeroAndNonContiguousMasks() {
+    #expect(ipv4PrefixLength(netmask: in_addr(s_addr: UInt32(0xFFFF_FF00).bigEndian)) == 24)
+    #expect(ipv4PrefixLength(netmask: in_addr(s_addr: UInt32(0xFFFF_FFFF).bigEndian)) == 32)
+    #expect(ipv4PrefixLength(netmask: in_addr(s_addr: 0)) == nil)
+    #expect(ipv4PrefixLength(netmask: in_addr(s_addr: UInt32(0xFF00_FF00).bigEndian)) == nil)
+
+    var v6Slash64 = in6_addr()
+    withUnsafeMutableBytes(of: &v6Slash64) { buf in
+      for i in 0..<8 { buf[i] = 0xFF }
+    }
+    #expect(ipv6PrefixLength(netmask: v6Slash64) == 64)
+
+    let v6Zero = in6_addr()
+    #expect(ipv6PrefixLength(netmask: v6Zero) == nil)
+
+    var v6NonContiguous = in6_addr()
+    withUnsafeMutableBytes(of: &v6NonContiguous) { buf in
+      buf[0] = 0xFF
+      buf[2] = 0xFF
+    }
+    #expect(ipv6PrefixLength(netmask: v6NonContiguous) == nil)
+  }
+
+  @Test func vpnInterfaceDetectionIdentifiesTunnelInterfaces() {
+    #expect(NetworkPath.isVpnInterface(name: "utun4", type: .other))
+    #expect(NetworkPath.isVpnInterface(name: "utun0", type: .wifi))
+    #expect(NetworkPath.isVpnInterface(name: "ipsec0", type: .cellular))
+    #expect(NetworkPath.isVpnInterface(name: "wg0", type: .wiredEthernet))
+    #expect(!NetworkPath.isVpnInterface(name: "en0", type: .wifi))
+    #expect(!NetworkPath.isVpnInterface(name: "pdp_ip0", type: .cellular))
+  }
+}
+
+// MARK: - Multi-Window, Lifecycle, Wake, VPN, Permission, and Stale-Callback Tests
+
+@Suite @MainActor struct LanDiscoveryCoordinatorTests {
+  @Test func twoWindowsShareOneBrowserAndStopOnlyOnLastBackgroundTransition() async throws {
+    let core = FakeCore(.paired)
+    core.setFakeMatchedLanInstances([SyntheticVector1.instanceLower])
+    let browserFactory = FakeBrowserFactory()
+    let resolver = FakeServiceResolver(.suspended)
+    let prefixes = FakeInterfacePrefixProvider([
+      14: LanInterface(
+        index: 14, name: "en0",
+        onLinkPrefixes: [LanInterfacePrefix(address: "192.168.10.2", prefixLen: 24)])
+    ])
+    let coordinator = LanDiscoveryCoordinator(
+      browserFactory: browserFactory, resolver: resolver, prefixProvider: prefixes)
+    coordinator.follow(core)
+    defer { coordinator.stop() }
+
+    let front = Front { change in
+      switch change {
+      case .came: core.cameToFront()
+      case .left: core.leftFront()
+      }
+    }
+    let scene1 = NSObject()
+    let scene2 = NSObject()
+    let window1 = ObjectIdentifier(scene1)
+    let window2 = ObjectIdentifier(scene2)
+
+    // Staged OFF by default: live launch starts ZERO browsers even in foreground.
+    front.scene(window1, became: .active)
+    try await Task.sleep(for: .milliseconds(30))
+    #expect(browserFactory.startCount == 0)
+    #expect(!coordinator.isBrowsing)
+
+    // Enable staged cutover gate -> single shared NWBrowser starts for window 1.
+    _ = core.setLanDiscoveryStagedEnabled(true)
+    try await until { browserFactory.startCount == 1 && coordinator.isBrowsing }
+    let firstBrowser = try #require(browserFactory.latest)
+
+    // Second window becomes active -> still the SAME single browser.
+    front.scene(window2, became: .active)
+    try await Task.sleep(for: .milliseconds(30))
+    #expect(browserFactory.startCount == 1)
+    #expect(browserFactory.activeHandles.count == 1)
+
+    // Start an in-flight resolve on the matched instance.
+    firstBrowser.emit(
+      .added(
+        instanceName: SyntheticVector1.instanceLower, serviceType: "_shaman._tcp", domain: "local.",
+        interfaceIndex: 14, interfaceName: "en0"))
+    try await until { resolver.requests.withLock { $0.count } == 1 }
+
+    // Window 1 backgrounds while window 2 stays active -> browser & resolve keep running.
+    front.scene(window1, became: .inactive)
+    front.scene(window1, became: .background)
+    try await Task.sleep(for: .milliseconds(30))
+    #expect(browserFactory.startCount == 1)
+    #expect(!firstBrowser.isCancelled)
+    #expect(resolver.cancelledCount.load(ordering: .acquiring) == 0)
+
+    // System overlay on window 2 (.active -> .inactive -> .active) does NOT restart browser.
+    front.scene(window2, became: .inactive)
+    front.scene(window2, became: .active)
+    try await Task.sleep(for: .milliseconds(30))
+    #expect(browserFactory.startCount == 1)
+    #expect(!firstBrowser.isCancelled)
+
+    // Last window backgrounds -> browser stops AND in-flight resolve cancels immediately.
+    front.scene(window2, became: .inactive)
+    front.scene(window2, became: .background)
+    try await until {
+      !coordinator.isBrowsing
+        && firstBrowser.cancelled.load(ordering: .acquiring)
+        && resolver.cancelledCount.load(ordering: .acquiring) == 1
+    }
+
+    // Genuine return from background -> fresh browser starts with bumped generation.
+    front.scene(window1, became: .inactive)
+    front.scene(window1, became: .active)
+    try await until { browserFactory.startCount == 2 && coordinator.isBrowsing }
+    let secondBrowser = try #require(browserFactory.latest)
+    #expect(secondBrowser.browseGeneration > firstBrowser.browseGeneration)
+  }
+
+  @Test func sameAddressWakeVpnChangeAndStaleCallbacksAreFenced() async throws {
+    let core = FakeCore(.paired)
+    core.setFakeMatchedLanInstances([SyntheticVector1.instanceLower])
+    let browserFactory = FakeBrowserFactory()
+    let resolver = FakeServiceResolver()
+    let prefixes = FakeInterfacePrefixProvider([
+      14: LanInterface(
+        index: 14, name: "en0",
+        onLinkPrefixes: [LanInterfacePrefix(address: "192.168.10.2", prefixLen: 24)])
+    ])
+    let coordinator = LanDiscoveryCoordinator(
+      browserFactory: browserFactory, resolver: resolver, prefixProvider: prefixes)
+
+    let (pathStream, pathContinuation) = AsyncStream.makeStream(of: NetworkPathUpdate.self)
+    let (wakeStream, wakeContinuation) = AsyncStream.makeStream(of: Void.self)
+    let follower = AppFollower(
+      scenes: NotificationCenter(),
+      paths: { pathStream },
+      wakes: { wakeStream },
+      lanDiscovery: coordinator)
+    follower.follow(core, tasks: NoopBackgroundTasks())
+    defer {
+      pathContinuation.finish()
+      wakeContinuation.finish()
+      coordinator.stop()
+    }
+
+    core.cameToFront()
+    _ = core.setLanDiscoveryStagedEnabled(true)
+    pathContinuation.yield(
+      NetworkPathUpdate(
+        hasPath: true, interfaceSignature: "en0:14:wifi", hasVpn: false, isExpensive: false, isConstrained: false))
+    try await until { browserFactory.startCount == 1 && coordinator.isBrowsing }
+    let browser1 = try #require(browserFactory.latest)
+    let gen1 = browser1.browseGeneration
+
+    // Same-address wake bumps generation, cancels old browser, and starts a fresh one.
+    wakeContinuation.yield(())
+    try await until {
+      browserFactory.startCount == 2
+        && browser1.cancelled.load(ordering: .acquiring)
+        && (coordinator.activeGeneration ?? 0) > gen1
+    }
+    let browser2 = try #require(browserFactory.latest)
+    let gen2 = browser2.browseGeneration
+
+    // Stale callback from browser1 (gen1) is completely ignored (zero resolve calls).
+    browser1.emit(
+      .added(
+        instanceName: SyntheticVector1.instanceLower, serviceType: "_shaman._tcp", domain: "local.",
+        interfaceIndex: 14, interfaceName: "en0"))
+    try await Task.sleep(for: .milliseconds(30))
+    #expect(resolver.requests.withLock { $0.isEmpty })
+
+    // VPN toggle while connectivity stays satisfied bumps generation and restarts browser.
+    pathContinuation.yield(
+      NetworkPathUpdate(
+        hasPath: true, interfaceSignature: "en0:14:wifi,utun3:22:other", hasVpn: true, isExpensive: false,
+        isConstrained: false))
+    try await until {
+      browserFactory.startCount == 3
+        && browser2.cancelled.load(ordering: .acquiring)
+        && (coordinator.activeGeneration ?? 0) > gen2
+    }
+    let browser3 = try #require(browserFactory.latest)
+
+    // Losing network stops browsing immediately.
+    pathContinuation.yield(
+      NetworkPathUpdate(
+        hasPath: false, interfaceSignature: "", hasVpn: false, isExpensive: false, isConstrained: false))
+    try await until { !coordinator.isBrowsing && browser3.cancelled.load(ordering: .acquiring) }
+
+    // Regaining network restarts with a new generation.
+    pathContinuation.yield(
+      NetworkPathUpdate(
+        hasPath: true, interfaceSignature: "en0:14:wifi", hasVpn: false, isExpensive: false, isConstrained: false))
+    try await until { browserFactory.startCount == 4 && coordinator.isBrowsing }
+  }
+
+  @Test func confirmedPermissionDenialStopsWorkOffersSettingsAndRecoversAfterReturn() async throws {
+    let core = FakeCore(.relayed)
+    core.setFakeMatchedLanInstances([SyntheticVector1.instanceLower])
+    let browserFactory = FakeBrowserFactory()
+    let resolver = FakeServiceResolver(.suspended)
+    let prefixes = FakeInterfacePrefixProvider([
+      14: LanInterface(
+        index: 14, name: "en0",
+        onLinkPrefixes: [LanInterfacePrefix(address: "192.168.10.2", prefixLen: 24)])
+    ])
+    let coordinator = LanDiscoveryCoordinator(
+      browserFactory: browserFactory, resolver: resolver, prefixProvider: prefixes)
+    coordinator.follow(core)
+    defer { coordinator.stop() }
+
+    core.cameToFront()
+    _ = core.setLanDiscoveryStagedEnabled(true)
+    try await until { browserFactory.startCount == 1 && coordinator.isBrowsing }
+    let browser1 = try #require(browserFactory.latest)
+
+    // `.ready` confirms permission `.allowed` without restarting the active browser.
+    browser1.emit(.ready)
+    try await until { core.lanDiscoveryDirective().permission == .allowed }
+    #expect(core.lanDiscoveryDirective().remedy == nil)
+    #expect(browserFactory.startCount == 1)
+    #expect(!browser1.isCancelled)
+
+    // Start an in-flight resolve, then simulate iOS reporting `kDNSServiceErr_PolicyDenied`.
+    browser1.emit(
+      .added(
+        instanceName: SyntheticVector1.instanceLower, serviceType: "_shaman._tcp", domain: "local.",
+        interfaceIndex: 14, interfaceName: "en0"))
+    try await until { resolver.requests.withLock { $0.count } == 1 }
+
+    browser1.emit(.policyDenied)
+    try await until {
+      !coordinator.isBrowsing
+        && browser1.cancelled.load(ordering: .acquiring)
+        && resolver.cancelledCount.load(ordering: .acquiring) == 1
+        && core.lanDiscoveryDirective().permission == .denied
+    }
+
+    // Offers Settings when relevant (paired remotes exist), no retry loop, and Relay way stays intact.
+    let deniedDirective = core.lanDiscoveryDirective()
+    let remedy = try #require(deniedDirective.remedy)
+    #expect(remedy.openSettings == "Open Settings")
+    #expect(remedy.message.contains("Settings"))
+    try await Task.sleep(for: .milliseconds(50))
+    #expect(browserFactory.startCount == 1, "must not spin in a retry loop after denial")
+
+    var serversIter = core.servers().makeAsyncIterator()
+    let servers = try #require(await serversIter.next())
+    #expect(
+      servers.remotes.contains { remote in
+        remote.ways.contains { $0.address.contains("relay.example.com") && $0.state == .answering }
+      },
+      "relay ways keep working when local network permission is denied")
+
+    // Leaving front (e.g. to iOS Settings) and returning resets permission to Unknown and probes anew.
+    core.leftFront()
+    core.cameToFront()
+    try await until { browserFactory.startCount == 2 && coordinator.isBrowsing }
+    let browser2 = try #require(browserFactory.latest)
+    browser2.emit(.ready)
+    try await until {
+      core.lanDiscoveryDirective().permission == .allowed && core.lanDiscoveryDirective().remedy == nil
+    }
+  }
+
+  @Test func freshUnpairedPhoneNeverBrowsesAndNeverOffersNearbyPickerOrSettingsRemedy() async throws {
+    let core = FakeCore(.fresh)
+    let browserFactory = FakeBrowserFactory()
+    let coordinator = LanDiscoveryCoordinator(
+      browserFactory: browserFactory, resolver: FakeServiceResolver(), prefixProvider: FakeInterfacePrefixProvider([:]))
+    coordinator.follow(core)
+    defer { coordinator.stop() }
+
+    core.cameToFront()
+    _ = core.setLanDiscoveryStagedEnabled(true)
+    try await Task.sleep(for: .milliseconds(30))
+    #expect(!coordinator.isBrowsing)
+    #expect(browserFactory.startCount == 0)
+
+    let denied = core.reportLanDiscoveryPermission(.denied)
+    #expect(!denied.shouldBrowse)
+    #expect(denied.remedy == nil, "no Settings remedy for LAN discovery when no servers are paired")
+  }
+
+  @Test func serviceRemovedCancelsInFlightResolveAndResolverPolicyDeniedStopsWork() async throws {
+    let core = FakeCore(.paired)
+    core.setFakeMatchedLanInstances([SyntheticVector1.instanceLower])
+    let browserFactory = FakeBrowserFactory()
+    let resolver = FakeServiceResolver(.suspended)
+    let prefixes = FakeInterfacePrefixProvider([
+      14: LanInterface(
+        index: 14, name: "en0",
+        onLinkPrefixes: [LanInterfacePrefix(address: "192.168.10.2", prefixLen: 24)])
+    ])
+    let coordinator = LanDiscoveryCoordinator(
+      browserFactory: browserFactory, resolver: resolver, prefixProvider: prefixes)
+    coordinator.follow(core)
+    defer { coordinator.stop() }
+
+    core.cameToFront()
+    _ = core.setLanDiscoveryStagedEnabled(true)
+    try await until { browserFactory.startCount == 1 && coordinator.isBrowsing }
+    let browser = try #require(browserFactory.latest)
+
+    // Start an in-flight resolve, then receive `.removed` -> cancels resolve & forwards goodbye.
+    browser.emit(
+      .added(
+        instanceName: SyntheticVector1.instanceLower, serviceType: "_shaman._tcp", domain: "local.",
+        interfaceIndex: 14, interfaceName: "en0"))
+    try await until { resolver.requests.withLock { $0.count } == 1 }
+    browser.emit(.removed(instanceName: SyntheticVector1.instanceLower, interfaceIndex: 14))
+    try await until {
+      resolver.cancelledCount.load(ordering: .acquiring) == 1
+        && core.recordedFakeLanRemovals().count == 1
+    }
+
+    // Resolver returning `.policyDenied` stops browsing and surfaces Settings remedy.
+    resolver.setMode(.immediate(.failure(.policyDenied)))
+    browser.emit(
+      .added(
+        instanceName: SyntheticVector1.instanceLower, serviceType: "_shaman._tcp", domain: "local.",
+        interfaceIndex: 14, interfaceName: "en0"))
+    try await until {
+      !coordinator.isBrowsing
+        && browser.isCancelled
+        && core.lanDiscoveryDirective().permission == .denied
+        && core.lanDiscoveryDirective().remedy?.openSettings == "Open Settings"
+    }
+  }
+}
+
+// MARK: - End-to-End Real Rust LiveCore / UniFFI Integration Test
+
+@Suite @MainActor struct LanDiscoveryLiveCoreBridgeTests {
+  @Test func realRustLiveCoreMatchesSecretOnlyInRustValidatesConfinementAndMalformedHints() async throws {
+    let tempDir = FileManager.default.temporaryDirectory
+      .appending(path: "shaman-lan-bridge-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    // Create a synthetic phone identity in the temp dir using the simulator enclave + memory store
+    // (zero Keychain entitlement needed).
+    let store = MemoryPhoneBlobStore()
+    let enclave = ApplePhoneEnclaveBridge()
+    let custody = PhoneIdentityCustody(
+      directory: tempDir.path(percentEncoded: false), bridge: enclave, store: store)
+    let loadedIdentity = try custody.loadOrCreate()
+
+    // Seed one synthetic paired Remote and Vector 1 private discovery secret on disk.
+    let remotesFile = tempDir.appending(path: "remotes.json")
+    let remotesJson = """
+      [
+        {
+          "name": "studio",
+          "fingerprint": "\(SyntheticVector1.pinHex)",
+          "ways": [
+            { "direct": "192.168.10.20:7777" },
+            { "relay": "https://relay.example.com" }
+          ],
+          "status": "available",
+          "server_pin": "\(SyntheticVector1.pinHex)",
+          "answered": []
+        }
+      ]
+      """
+    try Data(remotesJson.utf8).write(to: remotesFile)
+
+    let secretsFile = tempDir.appending(path: "remote-discovery-secrets.json")
+    let secretsJson = """
+      {
+        "version": 1,
+        "local_identity_pin": "\(loadedIdentity.fingerprint())",
+        "entries": [
+          {
+            "remote_name": "studio",
+            "server_pin": "\(SyntheticVector1.pinHex)",
+            "secret": "\(SyntheticVector1.secretBase64Url)"
+          }
+        ]
+      }
+      """
+    try Data(secretsJson.utf8).write(to: secretsFile)
+
+    // Open the REAL Rust ThinClient across UniFFI!
+    let core = try LiveCore(
+      directory: tempDir, enclave: enclave, store: store, legacyKeychainAccount: nil)
+
+    // 1. Default live launch keeps staged LAN discovery disabled until #1177.
+    #expect(!core.lanDiscoveryDirective().shouldBrowse)
+    core.cameToFront()
+    #expect(!core.lanDiscoveryDirective().shouldBrowse)
+
+    let browserFactory = FakeBrowserFactory()
+    let resolver = FakeServiceResolver(
+      .immediate(
+        .success(
+          BonjourResolutionOutput(
+            tcpPort: 8443,
+            txtRecords: [
+              LanTxtEntry(key: "q", value: Data("not-a-port".utf8)),
+              LanTxtEntry(key: "extra", value: Data("ignored".utf8)),
+            ],
+            addresses: ["192.168.10.55", "10.99.0.1", "169.254.1.2", "fe80::1"],
+            ttlSeconds: 120))))
+    let prefixes = FakeInterfacePrefixProvider([
+      14: LanInterface(
+        index: 14, name: "en0",
+        onLinkPrefixes: [LanInterfacePrefix(address: "192.168.10.5", prefixLen: 24)])
+    ])
+    let coordinator = LanDiscoveryCoordinator(
+      browserFactory: browserFactory, resolver: resolver, prefixProvider: prefixes)
+    coordinator.follow(core)
+    defer { coordinator.stop() }
+
+    // 2. Enable staged cutover gate -> single foreground NWBrowser starts with serviceType `_shaman._tcp`.
+    _ = core.setLanDiscoveryStagedEnabled(true)
+    try await until { browserFactory.startCount == 1 && coordinator.isBrowsing }
+    let browser = try #require(browserFactory.latest)
+    #expect(browser.serviceType == "_shaman._tcp")
+    let gen = browser.browseGeneration
+
+    // 3. Unmatched / unpaired instance MUST NOT invoke DNSServiceResolve / DNSServiceGetAddrInfo!
+    browser.emit(
+      .added(
+        instanceName: "aaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbb",
+        serviceType: "_shaman._tcp",
+        domain: "local.",
+        interfaceIndex: 14,
+        interfaceName: "en0"))
+    try await Task.sleep(for: .milliseconds(40))
+    #expect(resolver.requests.withLock { $0.isEmpty })
+
+    // 4. Matched Vector 1 instance (UPPERCASE for case-insensitive DNS matching) resolves pinned to index 14!
+    browser.emit(
+      .added(
+        instanceName: SyntheticVector1.instanceLower.uppercased(),
+        serviceType: "_shaman._tcp",
+        domain: "local.",
+        interfaceIndex: 14,
+        interfaceName: "en0"))
+    try await until { resolver.requests.withLock { $0.count } == 1 }
+    let req = try #require(resolver.requests.withLock { $0.first })
+    #expect(req.interfaceIndex == 14)
+
+    // 5. Direct UniFFI validation checks in Rust:
+    //    - Route confinement: empty prefixes -> rejectedUncertainConfinement
+    let noPrefixes = core.reportLanDiscoveryResolved(
+      LanResolvedService(
+        instanceName: SyntheticVector1.instanceLower,
+        tcpPort: 8443,
+        txtRecords: [],
+        addresses: ["192.168.10.55"],
+        interface: LanInterface(index: 14, name: "en0", onLinkPrefixes: []),
+        ttlSeconds: 120,
+        browseGeneration: gen))
+    #expect(noPrefixes.status == .rejectedUncertainConfinement)
+
+    //    - Off-link + link-local only -> rejectedNoEligibleOnLinkAddresses
+    let offLink = core.reportLanDiscoveryResolved(
+      LanResolvedService(
+        instanceName: SyntheticVector1.instanceLower,
+        tcpPort: 8443,
+        txtRecords: [],
+        addresses: ["10.99.0.1", "169.254.1.2", "fe80::1"],
+        interface: prefixes.interface(index: 14, name: "en0"),
+        ttlSeconds: 120,
+        browseGeneration: gen))
+    #expect(offLink.status == .rejectedNoEligibleOnLinkAddresses)
+    #expect(offLink.skippedIneligibleOrOffLinkCount == 3)
+
+    //    - Zero port -> rejectedZeroPort
+    let zeroPort = core.reportLanDiscoveryResolved(
+      LanResolvedService(
+        instanceName: SyntheticVector1.instanceLower,
+        tcpPort: 0,
+        txtRecords: [],
+        addresses: ["192.168.10.55"],
+        interface: prefixes.interface(index: 14, name: "en0"),
+        ttlSeconds: 120,
+        browseGeneration: gen))
+    #expect(zeroPort.status == .rejectedZeroPort)
+
+    //    - Valid on-link with malformed TXT `q` hint -> admitted with TCP intact!
+    let admitted = core.reportLanDiscoveryResolved(
+      LanResolvedService(
+        instanceName: SyntheticVector1.instanceLower,
+        tcpPort: 8443,
+        txtRecords: [LanTxtEntry(key: "q", value: Data("0".utf8))],
+        addresses: ["192.168.10.55"],
+        interface: prefixes.interface(index: 14, name: "en0"),
+        ttlSeconds: 120,
+        browseGeneration: gen))
+    #expect(admitted.status == .admitted)
+    #expect(admitted.admittedCount == 1)
+
+    //    - Memory-only invariant: `remotes.json` on disk MUST NOT contain discovered IP `192.168.10.55`.
+    let persistedRemotes = try String(contentsOf: remotesFile, encoding: .utf8)
+    #expect(!persistedRemotes.contains("192.168.10.55"))
+
+    // 6. Stale generation after wake is rejected by Rust.
+    let afterWake = core.noteSystemWake()
+    #expect(afterWake.browseGeneration > gen)
+    let staleReport = core.reportLanDiscoveryResolved(
+      LanResolvedService(
+        instanceName: SyntheticVector1.instanceLower,
+        tcpPort: 8443,
+        txtRecords: [],
+        addresses: ["192.168.10.55"],
+        interface: prefixes.interface(index: 14, name: "en0"),
+        ttlSeconds: 120,
+        browseGeneration: gen))
+    #expect(staleReport.status == .rejectedStaleGeneration)
+
+    // 7. Confirmed denial stops browsing & offers Settings remedy.
+    try await until { browserFactory.startCount == 2 && coordinator.isBrowsing }
+    let browser2 = try #require(browserFactory.latest)
+    browser2.emit(.policyDenied)
+    try await until {
+      !coordinator.isBrowsing && core.lanDiscoveryDirective().permission == .denied
+    }
+    let denied = core.lanDiscoveryDirective()
+    #expect(denied.remedy?.openSettings == "Open Settings")
+  }
+}
+
+@MainActor
+private final class NoopBackgroundTasks: BackgroundTasks {
+  func begin(expired: @escaping @MainActor @Sendable () -> Void) -> UIBackgroundTaskIdentifier {
+    .invalid
+  }
+
+  func end(_ task: UIBackgroundTaskIdentifier) {}
+}

@@ -75,6 +75,7 @@ pub(crate) fn remote(name: &str, sessions: Vec<SessionSummary>) -> Answered {
         unreached: None,
         behind: None,
         local_only: false,
+        local_network_denied: false,
         relay_hint: None,
         agent: None,
         providers: crate::providers::UNCATALOGUED.clone(),
@@ -1604,6 +1605,25 @@ fn where_every_way_is_on_the_local_network_the_offer_says_access_may_be_off() {
         sheet.explanation,
         "Every way to desk is on the local network, and local network access may be off for \
          Shaman. Turn it on in Settings, then try again."
+    );
+
+    let desk_for_denied = Answered {
+        local_only: true,
+        ..unreachable("desk", vec![recent("Mine", 1)], Unreached::NoWay)
+    };
+    let confirmed_denied = Answered {
+        local_network_denied: true,
+        local_only: false,
+        ..desk_for_denied
+    };
+    let denied_listing = read(&[confirmed_denied]);
+    let denied_sheet = &denied_listing.unreachable[0].sheet;
+    assert_eq!(denied_sheet.hint, UnreachableHint::LocalNetwork);
+    assert_eq!(denied_sheet.open_settings.as_deref(), Some("Open Settings"));
+    assert_eq!(
+        denied_sheet.explanation,
+        "No way to the server answered, and local network access is off for Shaman. Turn it on \
+         in Settings to rediscover the server on this network, then try again."
     );
 }
 

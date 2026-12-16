@@ -17,6 +17,16 @@ import Testing
     #expect(why?.isEmpty == false)
   }
 
+  /// Bonjour discovery browses `_shaman._tcp` for paired machines alone and explains local network access clearly.
+  @Test func theAppDeclaresBonjourDiscoveryAndLocalNetworkUsage() throws {
+    let services = try #require(info["NSBonjourServices"] as? [String])
+    #expect(services == ["_shaman._tcp"])
+    let why = try #require(info["NSLocalNetworkUsageDescription"] as? String)
+    #expect(!why.isEmpty)
+    #expect(why.contains("pair"))
+    #expect(why.contains("local network"))
+  }
+
   /// Every iPhone turns, as no device is told from another, but none is held upside down.
   @Test func theAppTurnsToEitherSideAndNotUpsideDown() throws {
     let held = try #require(info["UISupportedInterfaceOrientations"] as? [String])

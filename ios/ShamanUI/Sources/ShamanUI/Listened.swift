@@ -114,3 +114,9 @@ extension Forwarder: DeviceLoginListener where Model == DeviceLogin {
     send(login)
   }
 }
+
+extension Forwarder: LanDiscoveryListener where Model == LanDiscoveryDirective {
+  func changed(directive: LanDiscoveryDirective) {
+    send(directive)
+  }
+}
