@@ -1210,10 +1210,49 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         && let Some(PickerRow::Remote(remote)) = selected_row
     {
         let content_width = area.width.saturating_sub(2);
+        let known = state.model.remotes().named(&remote.name).unwrap_or(remote);
+        let presented_access = shaman_client_model::connectivity::PresentedAccess::of(known);
         let mut details = vec![Line::styled(
             format!("Remote details · {}", remote.name),
             theme.text.primary.add_modifier(Modifier::BOLD),
         )];
+        details.extend(wrapped_lines(
+            &format!(
+                "Connection: {} · Access: {}",
+                overlay.status_label(&remote.name),
+                presented_access.label
+            ),
+            content_width,
+            theme.text.primary,
+        ));
+        if let Some(remedy) = presented_access.remedy {
+            details.extend(wrapped_lines(
+                &remedy,
+                content_width,
+                theme.feedback.warning,
+            ));
+        }
+        details.extend(wrapped_lines(
+            &format!(
+                "LAN discovery: {}",
+                shaman_client_model::connectivity::BrowsingDiscoveryState::StagedOff.words()
+            ),
+            content_width,
+            theme.text.subdued,
+        ));
+        if !known.ways.is_empty() {
+            let ways_summary = known
+                .ways
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            details.extend(wrapped_lines(
+                &format!("Ways: {ways_summary}"),
+                content_width,
+                theme.text.subdued,
+            ));
+        }
         details.extend(wrapped_lines(
             &format!("Fingerprint: {}", remote.fingerprint),
             content_width,
@@ -1251,8 +1290,13 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
                 ));
             }
         }
+        let detail_actions = if overlay.is_checking_remote(&remote.name) {
+            "Checking connectivity… · y copy fingerprint · v hide details"
+        } else {
+            "c check connectivity · y copy fingerprint · v hide details"
+        };
         details.extend(wrapped_lines(
-            "y copy fingerprint · v hide details",
+            detail_actions,
             content_width,
             theme.text.subdued,
         ));
@@ -1260,8 +1304,37 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
     } else {
         Vec::new()
     };
+    let footer_text = match (
+        overlay.removal_armed(),
+        selected_row,
+        overlay.offer_to_withdraw().is_some(),
+    ) {
+        (true, Some(PickerRow::Offer(_)), _) => "x confirm declining · any other key cancels",
+        (true, Some(PickerRow::Remote(remote)), _)
+            if overlay.offers().made_to(&remote.name).is_some() =>
+        {
+            "x confirm removal, which ends the offer too · any other key cancels"
+        }
+        (true, _, _) => "x confirm removal · any other key cancels",
+        (false, Some(PickerRow::Offer(_)), _) => {
+            "↑↓ choose · Enter name & accept · x decline · Esc close"
+        }
+        (false, _, true) => {
+            "↑↓ choose · c check · a pair another · w withdraw offer · x remove · Esc close"
+        }
+        (false, Some(PickerRow::Remote(_)), false) => {
+            "↑↓ choose · c check · v details · a pair another · x remove · Esc close"
+        }
+        (false, _, false) => "↑↓ choose · a pair another · x remove · Esc close",
+    };
+    let footer_lines = wrapped_lines(
+        footer_text,
+        area.width.saturating_sub(2),
+        theme.text.subdued,
+    );
     let remote_capacity = usize::from(area.height.saturating_sub(2)).saturating_sub(
-        2 + note_rows
+        1 + footer_lines.len()
+            + note_rows
             + step_notice.len()
             + detail.len()
             + through.len()
@@ -1349,29 +1422,7 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
     }
     // An armed removal says so where the keys are taught, so the second press
     // is the reader's own and every other key is plainly the way out.
-    lines.push(Line::styled(
-        match (
-            overlay.removal_armed(),
-            selected_row,
-            overlay.offer_to_withdraw().is_some(),
-        ) {
-            (true, Some(PickerRow::Offer(_)), _) => "x confirm declining · any other key cancels",
-            (true, Some(PickerRow::Remote(remote)), _)
-                if overlay.offers().made_to(&remote.name).is_some() =>
-            {
-                "x confirm removal, which ends the offer too · any other key cancels"
-            }
-            (true, _, _) => "x confirm removal · any other key cancels",
-            (false, Some(PickerRow::Offer(_)), _) => {
-                "↑↓ choose · Enter name & accept · x decline · Esc close"
-            }
-            (false, _, true) => {
-                "↑↓ choose · a pair another · w withdraw offer · x remove · Esc close"
-            }
-            (false, _, false) => "↑↓ choose · a pair another · x remove · Esc close",
-        },
-        theme.text.subdued,
-    ));
+    lines.extend(footer_lines);
     render_overlay_box(
         frame,
         state,
@@ -2579,13 +2630,17 @@ fn serve_picker_lines(
             serve_candidate_lines(candidate, index == selected, content_width, theme)
         })
         .collect::<Vec<_>>();
-    let (focused_way, statement) = rows
-        .get(selected)
-        .map_or((0, 0), |row| (row.way.len(), row.statement.len()));
+    let (focused_way, statement, focused_notes) = rows.get(selected).map_or((0, 0, 0), |row| {
+        (row.way.len(), row.statement.len(), row.notes.len())
+    });
     let statement_fits = ServePickerLayout::statement_fits(focused_way, statement, height);
 
     let listener = match ways.listener {
-        ListenerState::Open { .. } if ways.listener.reachable_by_others() => Vec::new(),
+        ListenerState::Open { .. } if ways.listener.reachable_by_others() => overlay
+            .disclosure_notice(ways)
+            .map_or_else(Vec::new, |notice| {
+                wrapped_lines(notice, content_width, theme.feedback.warning)
+            }),
         ListenerState::Open { .. } => {
             wrapped_lines(LISTENER_LOOPBACK, content_width, theme.text.subdued)
         }
@@ -2653,6 +2708,7 @@ fn serve_picker_lines(
         listener: listener.len(),
         focused_way,
         statement,
+        focused_notes,
         too_small: too_small.len(),
         turned_on: turned_on.len(),
         grant: access.len(),
@@ -2685,8 +2741,11 @@ fn serve_picker_lines(
     let shown = overlay
         .window()
         .settle(&entries, layout.ways, Some(selected));
-    if layout.shows_statement(&entries, &shown, selected) && state.serve_overlay_has_the_keys() {
-        overlay.drew_statement(&candidates[selected].way);
+    if layout.shows_statement(&entries, &shown, selected)
+        && state.serve_overlay_has_the_keys()
+        && let Some(way) = candidates[selected].single_way()
+    {
+        overlay.drew_statement(way);
     }
 
     let mut lines = Vec::new();
@@ -2784,7 +2843,7 @@ fn serve_candidate_lines(
     };
     let way = way_lines(
         marker,
-        &candidate.way.to_string(),
+        &candidate.label(),
         candidate.withheld.map(|withheld| withheld.brief()),
         width,
         style,

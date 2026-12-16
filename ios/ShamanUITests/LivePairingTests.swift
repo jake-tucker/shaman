@@ -102,6 +102,9 @@ final class LivePairingTests: XCTestCase {
     let shown = beginsIn.label
     beginASession(app)
     app.buttons["home.servers"].tap()
+    let check = app.buttons.matching(NSPredicate(format: "identifier ENDSWITH '.check'")).firstMatch
+    XCTAssertTrue(check.waitForExistence(timeout: 10))
+    check.tap()
     let way = app.descendants(matching: .any).matching(NSPredicate(format: "identifier ENDSWITH '.way.0'")).firstMatch
     XCTAssertTrue(way.waitForExistence(timeout: 10))
     let answering = NSPredicate(format: "label ENDSWITH ', answering'")

@@ -18,6 +18,8 @@ schema = ["dep:schemars"]
 [dependencies]
 anyhow = "1.0.99"
 blake3 = "1.8.2"
+# UTS #46 IDNA conversion and validation for `serving.hostnames` and direct hostname ways (ADR-0119, #506, #1176).
+idna = "1.1.0"
 # Describes each wire type a Peer may be sent or answered, so the Pairing wire's schema is built from the types
 # themselves; only `shaman-pairing-wire` turns it on, so neither the Server nor a thin Client builds it.
 schemars = { version = "1.2.2", default-features = false, features = ["derive", "std", "uuid1"], optional = true }

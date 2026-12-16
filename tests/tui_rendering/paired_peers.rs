@@ -139,7 +139,7 @@ fn serve_and_peers_open_on_the_peers_turning_nothing_on_and_issuing_nothing() {
 #[test]
 fn the_view_says_how_serving_stands_and_follows_it() {
     let mut application = opened(true, Vec::new());
-    assert_says(&application, "Serving is on · listening at [::]:7777");
+    assert_says(&application, "Serving is on · listening on TCP [::]:7777");
     assert_says(&application, "No peers paired yet");
 
     deliver_listener(
@@ -150,7 +150,7 @@ fn the_view_says_how_serving_stands_and_follows_it() {
     );
     assert_says(
         &application,
-        "Serving is on, and its listener is not listening: address already in use",
+        "Serving is on, and its TCP listener is not listening: address already in use",
     );
     deliver_listener(&mut application, ListenerState::Off);
     assert_says(&application, "Serving is on · its listener is off");
@@ -444,7 +444,7 @@ fn beginning_an_invite_says_it_turns_serving_on_and_whom_that_lets_in() {
          leaves it on; /settings turns it off",
     );
     press_each(&mut application, [KeyCode::Esc]);
-    assert_says(&application, "Serving is on · listening at");
+    assert_says(&application, "Serving is on · listening on TCP");
     assert_says(&application, "i issue invite");
 
     // Where it was on already, nothing of that is said.

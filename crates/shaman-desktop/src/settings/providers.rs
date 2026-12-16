@@ -763,6 +763,14 @@ impl Window {
                 self.land_identity_rotated(request_id, result, tx);
                 return Vec::new();
             }
+            OwnAnswer::RemoteConnectivityChecked {
+                request_id: _,
+                remote,
+                result,
+            } => {
+                self.land_remote_connectivity_checked(remote, result);
+                return Vec::new();
+            }
         };
         match answer {
             ProvidersAnswer::RegistryRead { request_id, result } => {

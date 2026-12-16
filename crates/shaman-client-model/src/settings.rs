@@ -242,10 +242,12 @@ pub fn validate_text_list_entry(
     }
     let mut next = existing.to_vec();
     next.push(trimmed.to_owned());
-    if let (Ok(before), Ok(after)) = (choice.accept(existing.to_vec()), choice.accept(next))
-        && before == after
-    {
-        return Err(format!("{trimmed} is already listed."));
+    match (choice.accept(existing.to_vec()), choice.accept(next)) {
+        (_, Err(refused)) => return Err(refused.reason),
+        (Ok(before), Ok(after)) if before == after => {
+            return Err(format!("{trimmed} is already listed."));
+        }
+        _ => {}
     }
     Ok(trimmed.to_owned())
 }

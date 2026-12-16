@@ -449,11 +449,12 @@ fn real_schema_lists_all_eight_groups_and_all_desktop_fixed_client_and_server_se
         }
     }
 
-    // Total non-Providers listed Settings offered to Desktop: 38 (25 Fixed + 4 pure Numeric + 4 hybrid Numeric +
-    // serving.bindAddress + 2 TextList + 1 Text + 1 AgentSelection, including serving.interactivePairing).
-    assert_eq!(all_seen.len(), 38);
+    // Total non-Providers listed Settings offered to Desktop: 40 (26 Fixed + 4 pure Numeric + 4 hybrid Numeric +
+    // serving.bindAddress + 3 TextList + 1 Text + 1 AgentSelection, including serving.hostnames, serving.discovery,
+    // and serving.interactivePairing).
+    assert_eq!(all_seen.len(), 40);
 
-    // All 8 Fixed Server Settings plus the 4 pure Numeric, 4 hybrid Numeric, serving.bindAddress, 2 TextList, and
+    // All Fixed Server Settings plus the 4 pure Numeric, 4 hybrid Numeric, serving.bindAddress, 3 TextList, and
     // AgentSelection Open Settings are present.
     for expected_key in [
         "derivation.errand",
@@ -468,6 +469,8 @@ fn real_schema_lists_all_eight_groups_and_all_desktop_fixed_client_and_server_se
         "serving.port",
         "serving.bindAddress",
         "serving.relays",
+        "serving.hostnames",
+        "serving.discovery",
         "workspace.roots",
         "provider.copilot.fusionTiers",
         "compaction.scheduled.enabled",
@@ -3265,6 +3268,7 @@ fn text_list_workspace_roots_and_serving_relays_add_remove_validate_announce_and
     rt.frame(0.0);
     // The entry just added stands above it, and may have moved it out of view.
     scroll_list_to(&mut rt, &row_list_add_key(relays_key));
+    settled(&mut rt);
     press(&mut rt, &row_list_add_key(relays_key));
     assert!(setting_mutations(&mut replies).is_empty());
     assert_eq!(
@@ -5116,6 +5120,8 @@ fn debug_scene_settings_orchestration_renders_numeric_bind_address_and_relays() 
         ("serving.relays entry", row_list_entry_key(relays_key, 0)),
         ("serving.relays input", row_list_input_key(relays_key)),
     ] {
+        rt.update(|w, _| w.settings.preview_scroll_bottom = false);
+        scroll_list_to(&mut rt, &key);
         let r = rect(&rt, &key);
         assert!(
             r.y >= list_r.y - 0.5 && r.bottom() <= list_r.bottom() + 0.5,
@@ -5355,6 +5361,12 @@ fn open_control_families_compose_with_inline_diagnostics_and_info_disclosures_ac
             "changed outside Shaman; takes effect at the next start",
         ),
         (
+            SettingGroup::Orchestration,
+            keys::SERVING_HOSTNAMES,
+            SettingsDiagnosticSeverity::AtNextStart,
+            "changed outside Shaman; takes effect at the next start",
+        ),
+        (
             SettingGroup::Experimental,
             keys::COMPACTION_SCHEDULED_MINIMUM_PENALTY,
             SettingsDiagnosticSeverity::Warning,
@@ -5373,6 +5385,7 @@ fn open_control_families_compose_with_inline_diagnostics_and_info_disclosures_ac
     snapshot.settings.broker.max_depth = 6;
     snapshot.settings.serving.bind_address = custom_ip;
     snapshot.settings.serving.relays = vec!["https://relay.shaman.test".to_owned()];
+    snapshot.settings.serving.hostnames = vec!["workstation.home.arpa".to_owned()];
     snapshot.settings.compaction.scheduled.minimum_penalty =
         PenaltyThreshold::from_cents(250).expect("250 cents is valid");
 
@@ -5479,7 +5492,7 @@ fn open_control_families_compose_with_inline_diagnostics_and_info_disclosures_ac
                     assert!(find(&rt, &row_list_entry_key(key, 0)).is_some());
                     assert!(find(&rt, &row_list_browse_key(key)).is_some());
                 }
-                keys::SERVING_RELAYS => {
+                keys::SERVING_RELAYS | keys::SERVING_HOSTNAMES => {
                     assert!(find(&rt, &row_list_entry_key(key, 0)).is_some());
                     assert!(find(&rt, &row_list_browse_key(key)).is_none());
                 }
@@ -5510,7 +5523,10 @@ fn open_control_families_compose_with_inline_diagnostics_and_info_disclosures_ac
             }
 
             // Stacked layout check for non-TextList Open rows at 520pt.
-            if key != keys::WORKSPACE_ROOTS && key != keys::SERVING_RELAYS {
+            if key != keys::WORKSPACE_ROOTS
+                && key != keys::SERVING_RELAYS
+                && key != keys::SERVING_HOSTNAMES
+            {
                 let label_r = rect(&rt, &row_label_key(key));
                 let desc_r = rect(&rt, &row_description_key(key));
                 if expect_stacked {
@@ -5699,4 +5715,212 @@ fn writing_instructions_are_saved_from_the_field() {
             }
         );
     }
+}
+
+// ---- #1176: serving.hostnames, serving.discovery, passive status & Check connectivity ----
+
+#[test]
+fn serving_hostnames_and_discovery_settings_validate_and_mutate() {
+    use shaman_protocol::settings::keys;
+
+    let (mut rt, mut replies) = attached_window(Platform::Mac);
+    rt.update(|window, tx| window.open_settings(tx));
+    rt.frame(0.0);
+    press(&mut rt, &nav_key(SettingGroup::Orchestration));
+    let _ = asked(&mut replies);
+
+    // Toggle `serving.discovery` (defaults to true -> switching off pins false).
+    scroll_list_to(&mut rt, &row_key(keys::SERVING_DISCOVERY));
+    press(&mut rt, &row_control_key(keys::SERVING_DISCOVERY));
+    let mutations = setting_mutations(&mut replies);
+    assert_eq!(mutations.len(), 1);
+    assert_eq!(
+        mutations[0].1,
+        SettingMutation::ServingDiscovery { value: Some(false) }
+    );
+
+    // Reject IP literal / disguised IP in `serving.hostnames` with inline error.
+    scroll_list_to(&mut rt, &row_key(keys::SERVING_HOSTNAMES));
+    let add_key = row_list_add_key(keys::SERVING_HOSTNAMES);
+    rt.update(|w, _| {
+        sync_edit(
+            w.settings.list_input_mut(keys::SERVING_HOSTNAMES),
+            "192.168.1.10",
+        );
+    });
+    rt.frame(0.0);
+    scroll_list_to(&mut rt, &add_key);
+    press(&mut rt, &add_key);
+    assert!(setting_mutations(&mut replies).is_empty());
+    assert!(
+        find(&rt, &row_error_key(keys::SERVING_HOSTNAMES)).is_some(),
+        "IP literal in serving.hostnames must show inline validation error"
+    );
+
+    // Valid hostname is accepted and emits SettingMutation::ServingHostnames.
+    rt.update(|w, _| {
+        sync_edit(
+            w.settings.list_input_mut(keys::SERVING_HOSTNAMES),
+            "workstation.home.arpa:8443",
+        );
+    });
+    rt.frame(0.0);
+    press(&mut rt, &add_key);
+    let mutations = setting_mutations(&mut replies);
+    assert_eq!(mutations.len(), 1);
+    assert_eq!(
+        mutations[0].1,
+        SettingMutation::ServingHostnames {
+            value: Some(vec!["workstation.home.arpa:8443".to_owned()])
+        }
+    );
+}
+
+#[test]
+fn orchestration_shows_passive_serving_summary_and_coalesced_remote_check() {
+    use crate::run::own::{OwnAnswer, OwnRequest};
+    use crate::settings::serving::{
+        SUMMARY_DISCLOSURE_KEY, SUMMARY_DISCOVERY_KEY, SUMMARY_HOSTNAMES_KEY, SUMMARY_TCP_KEY,
+        remote_part_key,
+    };
+    use shaman_client_model::connectivity::{
+        ALL_PEER_DISCLOSURE, BrowsingDiscoveryState, LOCAL_NETWORK_PERMISSION_REMEDY,
+        PAUSED_ACCESS_REMEDY, WRONG_PIN_ATTEMPT_MESSAGE,
+    };
+    use shaman_protocol::{
+        ListenerState, Remote, RemoteHealth, RemoteStatus, UnreachableReason, Way,
+    };
+
+    let (mut rt, mut replies) = attached_window(Platform::Mac);
+    let mut snapshot = SettingsSnapshot::default();
+    snapshot.settings.serving.enabled = true;
+    snapshot.settings.serving.hostnames = vec!["studio.home.arpa".to_owned()];
+    snapshot.settings.serving.discovery = true;
+    land(&mut rt, server(ManagedEvent::SettingsSnapshot(snapshot)));
+    land(
+        &mut rt,
+        server(ManagedEvent::ServingListener(ListenerState::Open {
+            address: "[::]:7443".parse().unwrap(),
+        })),
+    );
+    let remote = Remote {
+        name: "studio".to_owned(),
+        fingerprint: "a".repeat(64),
+        ways: vec![
+            Way::Direct("192.168.1.20:7443".parse().unwrap()),
+            Way::Relay("https://relay.example.com".to_owned()),
+        ],
+        status: RemoteStatus::Available,
+        icon: None,
+        capabilities: Some(Vec::new()),
+        posture_ceiling: None,
+        identity: None,
+    };
+    land(&mut rt, server(ManagedEvent::Remotes(vec![remote.clone()])));
+
+    rt.update(|window, tx| window.open_settings(tx));
+    rt.frame(0.0);
+    press(&mut rt, &nav_key(SettingGroup::Orchestration));
+    rt.frame(0.0);
+
+    // Strictly passive on open: zero connectivity checks emitted automatically.
+    let initial_asks = asked(&mut replies);
+    assert!(
+        !initial_asks
+            .iter()
+            .any(|ask| matches!(ask, Ask::Own(OwnRequest::CheckRemoteConnectivity { .. }))),
+        "opening Orchestration must never auto-probe remotes: {initial_asks:?}"
+    );
+
+    // Passive Serving summary separates TCP listener, LAN discovery, hostnames,
+    // and all-peer disclosure (including paused peers), with zero UDP claims.
+    assert!(text_of(&rt, SUMMARY_TCP_KEY).contains("[::]:7443"));
+    assert!(text_of(&rt, SUMMARY_DISCOVERY_KEY).contains("LAN discovery:"));
+    assert!(text_of(&rt, SUMMARY_HOSTNAMES_KEY).contains("studio.home.arpa"));
+    assert_eq!(text_of(&rt, SUMMARY_DISCLOSURE_KEY), ALL_PEER_DISCLOSURE);
+    assert!(!text_of(&rt, SUMMARY_TCP_KEY).to_lowercase().contains("udp"));
+
+    // Paused remote access is shown separately from connection state with its remedy.
+    let status = text_of(&rt, &remote_part_key("studio", "status"));
+    assert!(status.contains("Connection: Connected"), "{status}");
+    assert!(status.contains("Access: Access paused"), "{status}");
+    assert_eq!(
+        text_of(&rt, &remote_part_key("studio", "paused-remedy")),
+        PAUSED_ACCESS_REMEDY
+    );
+
+    // Opening passive details shows ways, LAN discovery, and permission remedy
+    // when denied — still zero network probes.
+    rt.update(|w, _| {
+        w.settings
+            .serving
+            .set_browsing_discovery_for_test(BrowsingDiscoveryState::PermissionDenied);
+    });
+    rt.frame(0.0);
+    scroll_list_to(&mut rt, &remote_part_key("studio", "details-toggle"));
+    settled(&mut rt);
+    press(&mut rt, &remote_part_key("studio", "details-toggle"));
+    assert!(
+        asked(&mut replies)
+            .iter()
+            .all(|ask| !matches!(ask, Ask::Own(OwnRequest::CheckRemoteConnectivity { .. })))
+    );
+    assert!(text_of(&rt, &remote_part_key("studio", "ways")).contains("192.168.1.20:7443"));
+    assert_eq!(
+        text_of(&rt, &remote_part_key("studio", "permission-remedy")),
+        LOCAL_NETWORK_PERMISSION_REMEDY
+    );
+
+    // Explicit Check connectivity emits one bounded check and coalesces duplicate clicks.
+    scroll_list_to(&mut rt, &remote_part_key("studio", "check"));
+    settled(&mut rt);
+    press(&mut rt, &remote_part_key("studio", "check"));
+    press(&mut rt, &remote_part_key("studio", "check"));
+    let check_asks: Vec<_> = asked(&mut replies)
+        .into_iter()
+        .filter_map(|ask| match ask {
+            Ask::Own(OwnRequest::CheckRemoteConnectivity { request_id, remote }) => {
+                Some((request_id, remote))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(check_asks.len(), 1, "duplicate clicks must coalesce");
+    assert_eq!(check_asks[0].1, "studio");
+
+    // Login-needed result shows actionable login remedy button.
+    crate::testing::hand_own(
+        &mut rt,
+        OwnAnswer::RemoteConnectivityChecked {
+            request_id: check_asks[0].0,
+            remote: "studio".to_owned(),
+            result: Ok(RemoteHealth {
+                protocol_version: None,
+                status: RemoteStatus::Unavailable,
+                unreachable: Some(UnreachableReason::RelayLoginNeeded {
+                    relay: "https://relay.example.com".to_owned(),
+                }),
+                host: None,
+            }),
+        },
+    );
+    assert!(find(&rt, &remote_part_key("studio", "login-remedy")).is_some());
+
+    // Wrong-pin attempt reports mismatch without ever claiming revoked.
+    rt.update(|w, _| w.settings.serving.record_wrong_pin_for_test(&remote));
+    rt.frame(0.0);
+    let wrong_pin = text_of(&rt, &remote_part_key("studio", "wrong-pin"));
+    assert_eq!(wrong_pin, WRONG_PIN_ATTEMPT_MESSAGE);
+    assert!(!wrong_pin.to_lowercase().contains("revoked"));
+
+    // Updating the remote's ways expires the cached observation.
+    let mut changed = remote;
+    changed
+        .ways
+        .push(Way::Direct("10.0.0.5:7443".parse().unwrap()));
+    land(&mut rt, server(ManagedEvent::Remotes(vec![changed])));
+    assert!(
+        find(&rt, &remote_part_key("studio", "wrong-pin")).is_none(),
+        "way change must expire prior check observation"
+    );
 }

@@ -807,6 +807,9 @@ pub(super) fn command_for_serve_overlay_event(
                 Some(SemanticCommandId::ServeEditPeer)
             }
             (KeyCode::Char('i'), KeyModifiers::NONE) => Some(SemanticCommandId::ServeIssueInvite),
+            (KeyCode::Char('r'), KeyModifiers::NONE) => {
+                Some(SemanticCommandId::ServeRegenerateInvite)
+            }
             (KeyCode::Char('c'), KeyModifiers::CONTROL) => Some(SemanticCommandId::ServeCopyInvite),
             (KeyCode::Char('q'), KeyModifiers::NONE) => Some(SemanticCommandId::ServeShowQrCode),
             (KeyCode::Char('p'), KeyModifiers::NONE) => {
@@ -1019,6 +1022,9 @@ pub(super) fn command_for_connect_overlay_event(
         ),
         (ConnectInputMode::Picker, KeyCode::Char('v'), KeyModifiers::NONE) => Some(
             CommandId::InvokeSemantic(SemanticCommandId::ConnectToggleRemoteDetails),
+        ),
+        (ConnectInputMode::Picker, KeyCode::Char('c'), KeyModifiers::NONE) => Some(
+            CommandId::InvokeSemantic(SemanticCommandId::ConnectCheckConnectivity),
         ),
         (ConnectInputMode::Picker, KeyCode::Char('y'), KeyModifiers::NONE) => Some(
             CommandId::InvokeSemantic(SemanticCommandId::ConnectCopyFingerprint),

@@ -1757,6 +1757,7 @@ mod tests {
                 port: 0,
                 bind_address: std::net::Ipv4Addr::LOCALHOST.into(),
                 relays: Vec::new(),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -2278,6 +2279,7 @@ mod tests {
                 port: 0,
                 bind_address: std::net::Ipv4Addr::UNSPECIFIED.into(),
                 relays: Vec::new(),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -2714,6 +2716,7 @@ mod tests {
             port: 0,
             bind_address: Ipv4Addr::UNSPECIFIED.into(),
             relays: Vec::new(),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -2893,6 +2896,7 @@ mod tests {
             port: 0,
             bind_address: Ipv4Addr::UNSPECIFIED.into(),
             relays: relays_16.clone(),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -3008,6 +3012,7 @@ mod tests {
                 port: 0,
                 bind_address: Ipv4Addr::UNSPECIFIED.into(),
                 relays: Vec::new(),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -3152,6 +3157,7 @@ mod tests {
             port: 0,
             bind_address: Ipv4Addr::UNSPECIFIED.into(),
             relays: Vec::new(),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -3268,6 +3274,7 @@ mod tests {
             port: 0,
             bind_address: Ipv4Addr::LOCALHOST.into(),
             relays: Vec::new(),
+            ..Default::default()
         })
         .await
         .unwrap();

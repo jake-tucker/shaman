@@ -63,6 +63,7 @@ pub mod commands;
 pub mod compaction;
 pub mod completion;
 pub mod connection;
+pub mod connectivity;
 pub mod context;
 pub mod destination;
 pub mod directory_browser;

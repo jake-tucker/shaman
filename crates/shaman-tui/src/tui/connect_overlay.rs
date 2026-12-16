@@ -30,7 +30,7 @@
 //! own until answered, and one it made stands with the Remote it was made to,
 //! until it is withdrawn or settled.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use uuid::Uuid;
 
@@ -72,6 +72,9 @@ pub(super) struct ConnectOverlay {
     known_names: Vec<String>,
     known_remotes: Vec<Remote>,
     remote_statuses: HashMap<String, RemoteProbeStatus>,
+    /// Remotes currently undergoing an explicit bounded Check connectivity
+    /// probe; coalesces duplicate Check connectivity requests per remote.
+    checking_remotes: HashSet<String>,
     /// The window over the paired Remotes the picker offers.
     remotes_window: ListWindow,
     /// The window over the ways of reaching the Remote being configured.
@@ -523,14 +526,16 @@ impl ConnectOverlay {
 
     pub(super) fn load_remotes(&mut self, remotes: Vec<Remote>, outlook: &Outlook) {
         self.known_names = remotes.iter().map(|remote| remote.name.clone()).collect();
+        // Opening `/connect` is strictly passive (ADR-0124, #1176): display
+        // locally remembered standing without initiating network probes.
+        self.checking_remotes.clear();
         self.remote_statuses = remotes
             .iter()
             .map(|remote| {
-                let status = match remote.status {
-                    RemoteStatus::Available => RemoteProbeStatus::Checking,
-                    status => RemoteProbeStatus::remembered(status),
-                };
-                (remote.name.clone(), status)
+                (
+                    remote.name.clone(),
+                    RemoteProbeStatus::remembered(remote.status),
+                )
             })
             .collect();
         self.known_remotes = remotes;
@@ -586,14 +591,26 @@ impl ConnectOverlay {
                     (name, status)
                 })
                 .collect();
+        self.checking_remotes = std::mem::take(&mut self.checking_remotes)
+            .into_iter()
+            .filter(|name| !removed.contains(name.as_str()))
+            .map(|name| renames.renamed_name(&name).map_or(name, str::to_owned))
+            .collect();
         self.remote_statuses = remotes
             .iter()
             .map(|remote| {
-                let status = if remote.status == RemoteStatus::Available {
+                let previous_ways = self
+                    .known_remotes
+                    .iter()
+                    .find(|known| known.fingerprint == remote.fingerprint)
+                    .map(|known| &known.ways);
+                let ways_changed = previous_ways != Some(&remote.ways);
+                let status = if remote.status == RemoteStatus::Available && !ways_changed {
                     previous_statuses
                         .remove(&remote.name)
                         .unwrap_or_else(|| RemoteProbeStatus::remembered(remote.status))
                 } else {
+                    // Expire prior check results when status or offered ways change.
                     RemoteProbeStatus::remembered(remote.status)
                 };
                 (remote.name.clone(), status)
@@ -1501,7 +1518,30 @@ impl ConnectOverlay {
         }
     }
 
+    /// Explicitly starts a bounded connectivity check for the currently
+    /// selected Remote, coalescing duplicate presses while a check for that
+    /// Remote is already in flight (ADR-0124, #1176).
+    pub(super) fn begin_check_connectivity(&mut self) -> Option<String> {
+        let ConnectOverlayState::RemotePicker { selected, .. } = &self.state else {
+            return None;
+        };
+        let remote = selected
+            .checked_sub(1)
+            .and_then(|index| self.known_remotes.get(index))?;
+        if !self.checking_remotes.insert(remote.name.clone()) {
+            return None;
+        }
+        self.remote_statuses
+            .insert(remote.name.clone(), RemoteProbeStatus::Checking);
+        Some(remote.name.clone())
+    }
+
+    pub(super) fn is_checking_remote(&self, name: &str) -> bool {
+        self.checking_remotes.contains(name)
+    }
+
     pub(super) fn remote_probed(&mut self, name: &str, result: Result<RemoteHealth, String>) {
+        self.checking_remotes.remove(name);
         let Some(status) = self.remote_statuses.get_mut(name) else {
             return;
         };

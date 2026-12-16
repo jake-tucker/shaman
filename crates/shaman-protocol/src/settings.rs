@@ -23,13 +23,14 @@ use crate::{
     AcpProviderPin, AcpProviderSettings, AfterWorktreeCreation, AgentSelection, AppearanceMode,
     AsideVisibility, AutoReclaim, AutoSettle, BrokerForgeWrites, ClaudePermissionMode,
     CodexApprovalPolicy, CodexSandboxMode, CommandAutoExpand, CopilotPermissions, DerivationErrand,
-    EffectiveSettings, FoldPosture, GroupPosture, LandingPage,
+    EffectiveSettings, FoldPosture, GroupPosture, LandingPage, MAX_DIRECT_HOSTNAMES,
     MAX_WRITING_STYLE_INSTRUCTIONS_CHARS, NotificationEvents, PenaltyThreshold, ProviderId,
     ReasoningSummaryDetail, ReasoningVisibility, RelayAddressError, ScheduledCompactionSessions,
     SessionContentWidth, SettingMutation, SettingScope, SidebarRowDensity, SidebarScope,
     SidebarVisibility, SubagentInactivityTimeout, TextSelectionCopy, TextSelectionPlainText,
     ToolCallVisibility, UpdateMode, WritingStyle, holdable_relay_address, holdable_relay_addresses,
-    parse_relay_address,
+    holdable_serving_hostname, holdable_serving_hostnames, parse_relay_address,
+    parse_serving_hostname,
 };
 
 use keys::*;
@@ -85,6 +86,8 @@ pub mod keys {
     pub const SERVING_PORT: &str = "serving.port";
     pub const SERVING_BIND_ADDRESS: &str = "serving.bindAddress";
     pub const SERVING_RELAYS: &str = "serving.relays";
+    pub const SERVING_HOSTNAMES: &str = "serving.hostnames";
+    pub const SERVING_DISCOVERY: &str = "serving.discovery";
     pub const SERVER_DESCRIPTION: &str = "server.description";
     pub const BROKER_ENABLED: &str = "broker.enabled";
     pub const BROKER_CROSS_WORKSPACE_SUBAGENTS: &str = "broker.crossWorkspaceSubagents";
@@ -587,6 +590,8 @@ pub struct TextListSettingChoice {
     /// Whether each entry names a directory on the Server, which the editor
     /// may then choose in the Directory Browser rather than have typed.
     names_directories: bool,
+    /// Optional maximum number of entries accepted by this list Setting.
+    max_entries: Option<usize>,
 }
 
 /// An entry a list Setting refuses: where it stands in the list, and why,
@@ -615,7 +620,21 @@ impl TextListSettingChoice {
             seed,
             pin,
             names_directories: false,
+            max_entries: None,
         }
+    }
+
+    /// Caps the list to at most `max_entries` entries.
+    pub const fn with_max_entries(self, max_entries: usize) -> Self {
+        Self {
+            max_entries: Some(max_entries),
+            ..self
+        }
+    }
+
+    /// Maximum number of entries this list Setting accepts, if bounded.
+    pub const fn max_entries(self) -> Option<usize> {
+        self.max_entries
     }
 
     /// The same list, each entry of which names a directory on the Server.
@@ -656,17 +675,25 @@ impl TextListSettingChoice {
     /// The one mutation pinning `entries` whole, or the first of them the
     /// Setting refuses, so nothing is pinned until every entry is one it takes.
     pub fn accept(self, entries: Vec<String>) -> Result<SettingMutation, RefusedEntry> {
-        match entries.iter().position(|entry| !(self.admits)(entry)) {
-            Some(index) => Err(RefusedEntry {
+        if let Some(index) = entries.iter().position(|entry| !(self.admits)(entry)) {
+            return Err(RefusedEntry {
                 index,
                 reason: format!(
                     "\"{}\" {}",
                     entries[index],
                     self.fault(Some(&entries[index]))
                 ),
-            }),
-            None => Ok((self.pin)(entries)),
+            });
         }
+        if let Some(limit) = self.max_entries
+            && entries.len() > limit
+        {
+            return Err(RefusedEntry {
+                index: limit,
+                reason: format!("at most {limit} entries are allowed"),
+            });
+        }
+        Ok((self.pin)(entries))
     }
 
     /// Whether the Setting takes `entry` as one of the list's.
@@ -724,6 +751,24 @@ pub const SERVING_RELAYS_LIST: TextListSettingChoice = TextListSettingChoice::ne
 .explaining(|address| match parse_relay_address(address) {
     Err(refusal @ RelayAddressError::NotHttps) => Some(refusal.to_string()),
     Err(RelayAddressError::Malformed) | Ok(_) => None,
+});
+
+/// The configured direct hostnames list (`serving.hostnames`, ADR-0119, #506, #1176).
+pub const SERVING_HOSTNAMES_LIST: TextListSettingChoice = TextListSettingChoice::new(
+    "Hostnames offered to paired peers",
+    "add a hostname or host:port",
+    "a valid hostname (HOST or HOST:PORT), not an IP address or URL",
+    |entry| holdable_serving_hostname(entry).is_some(),
+    |settings| settings.serving.hostnames.clone(),
+    |entries| SettingMutation::ServingHostnames {
+        value: Some(holdable_serving_hostnames(entries)),
+    },
+)
+.with_max_entries(MAX_DIRECT_HOSTNAMES)
+.explaining(|entry| {
+    parse_serving_hostname(entry)
+        .err()
+        .map(|err| err.to_string())
 });
 
 fn spell_session_content_width(maximum: u64) -> String {
@@ -1263,6 +1308,12 @@ fn in_force(mutation: &SettingMutation, settings: &EffectiveSettings) -> Setting
         },
         SettingMutation::ServingRelays { .. } => SettingMutation::ServingRelays {
             value: Some(settings.serving.relays.clone()),
+        },
+        SettingMutation::ServingHostnames { .. } => SettingMutation::ServingHostnames {
+            value: Some(settings.serving.hostnames.clone()),
+        },
+        SettingMutation::ServingDiscovery { .. } => SettingMutation::ServingDiscovery {
+            value: Some(settings.serving.discovery),
         },
         SettingMutation::ForgeHosts { .. } => SettingMutation::ForgeHosts {
             value: Some(settings.forge.hosts.clone()),
@@ -2734,6 +2785,45 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         reset: SettingMutation::ServingRelays { value: None },
     },
     SettingDescriptor {
+        key: SERVING_HOSTNAMES,
+        label: "Serving hostnames",
+        description: "Persistent hostnames (HOST or HOST:PORT) offered to every enrolled peer while the serving listener is open; bare names follow the listener port",
+        group: SettingGroup::Orchestration,
+        scope: SettingScope::Server,
+        sidekick: SidekickAccess::Hidden,
+        values: SettingValues::Open {
+            named: &[],
+            accepts: "a list of up to 16 hostnames (HOST or HOST:PORT), without IP addresses or URLs",
+            spell: |settings| match settings.serving.hostnames.as_slice() {
+                [] => "none".to_owned(),
+                hostnames => hostnames.join(", "),
+            },
+            chosen_at: Some(SettingChoiceSurface::TextList(SERVING_HOSTNAMES_LIST)),
+        },
+        reset: SettingMutation::ServingHostnames { value: None },
+    },
+    SettingDescriptor {
+        key: SERVING_DISCOVERY,
+        label: "LAN discovery",
+        description: "Whether to advertise this server for paired peers on the local network while the serving listener is open; turning this off stops advertising without disabling direct connections",
+        group: SettingGroup::Orchestration,
+        scope: SettingScope::Server,
+        sidekick: SidekickAccess::Hidden,
+        values: SettingValues::Fixed(&[
+            SettingChoice {
+                value: "true",
+                plain: None,
+                build_mutation: || SettingMutation::ServingDiscovery { value: Some(true) },
+            },
+            SettingChoice {
+                value: "false",
+                plain: None,
+                build_mutation: || SettingMutation::ServingDiscovery { value: Some(false) },
+            },
+        ]),
+        reset: SettingMutation::ServingDiscovery { value: None },
+    },
+    SettingDescriptor {
         key: FORGE_HOSTS,
         label: "Forge hosts",
         description: "The GitHub hosts this server reaches, each by its name: whether it is on, the account gh is asked for, and the SSH aliases a remote names it by. Tokens are never kept here",
@@ -3373,6 +3463,8 @@ mod tests {
                 keys::SERVING_PORT,
                 keys::SERVING_BIND_ADDRESS,
                 keys::SERVING_RELAYS,
+                keys::SERVING_HOSTNAMES,
+                keys::SERVING_DISCOVERY,
                 keys::SERVER_DESCRIPTION,
             ]
         );
@@ -4177,5 +4269,76 @@ mod tests {
             .iter()
             .find(|setting| setting.key == key)
             .unwrap_or_else(|| panic!("{key} is declared"))
+    }
+
+    #[test]
+    fn serving_hostnames_and_discovery_declare_defaults_and_validate_strictly() {
+        let defaults = EffectiveSettings::default();
+        assert!(defaults.serving.hostnames.is_empty());
+        assert!(defaults.serving.discovery);
+
+        let hostnames = setting(keys::SERVING_HOSTNAMES);
+        assert_eq!(hostnames.group, SettingGroup::Orchestration);
+        assert_eq!(hostnames.sidekick, SidekickAccess::Hidden);
+        assert_eq!(hostnames.spelling(&defaults).as_deref(), Some("none"));
+
+        let discovery = setting(keys::SERVING_DISCOVERY);
+        assert_eq!(discovery.group, SettingGroup::Orchestration);
+        assert_eq!(discovery.sidekick, SidekickAccess::Hidden);
+        assert_eq!(discovery.spelling(&defaults).as_deref(), Some("true"));
+
+        let list = match hostnames.chosen_at() {
+            Some(SettingChoiceSurface::TextList(list)) => list,
+            _ => panic!("serving.hostnames must use TextList"),
+        };
+        assert_eq!(list.max_entries(), Some(MAX_DIRECT_HOSTNAMES));
+
+        let valid = vec![
+            "Workstation".to_owned(),
+            "Büro.Example.".to_owned(),
+            "Edge.Example:443".to_owned(),
+            "lab.local".to_owned(),
+        ];
+        assert_eq!(
+            list.accept(valid.clone()),
+            Ok(SettingMutation::ServingHostnames { value: Some(valid) })
+        );
+
+        assert_eq!(
+            list.accept(vec![
+                "Workstation.Local".to_owned(),
+                "workstation.local".to_owned(),
+            ]),
+            Ok(SettingMutation::ServingHostnames {
+                value: Some(vec!["Workstation.Local".to_owned()])
+            })
+        );
+
+        for bad in [
+            "192.168.1.20",
+            "192.168.1.20:7777",
+            "[2001:db8::1]:7777",
+            "2130706433",
+            "0x7f000001",
+            "127.1",
+            "１２７．０．０．１",
+            "https://box.example",
+            "user@box.example",
+            "box.example/path",
+            "box.example:0",
+            "box.example:65536",
+            "box.example:07777",
+        ] {
+            assert!(
+                !list.admits(bad),
+                "serving.hostnames must reject invalid entry {bad:?}"
+            );
+            assert!(list.accept(vec![bad.to_owned()]).is_err());
+        }
+
+        let sixteen: Vec<String> = (1..=16).map(|n| format!("host{n}.example")).collect();
+        assert!(list.accept(sixteen).is_ok());
+        let seventeen: Vec<String> = (1..=17).map(|n| format!("host{n}.example")).collect();
+        assert!(list.accept(seventeen).is_err());
     }
 }

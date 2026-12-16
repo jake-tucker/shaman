@@ -223,6 +223,10 @@ impl LanDiscoveryController {
         self.lock().has_network_path
     }
 
+    pub fn is_staged_enabled(&self) -> bool {
+        self.lock().staged_enabled
+    }
+
     /// Enables or disables the staged Phase 1 discovery gate. Live app launch
     /// leaves this `false` until the coordinated cutover (#1177); tests enable
     /// it explicitly.

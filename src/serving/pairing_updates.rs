@@ -560,6 +560,7 @@ mod tests {
                 port: 0,
                 bind_address: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
                 relays: vec!["https://relay-init.example.com".to_owned()],
+                ..ServingSettings::default()
             })
             .await
             .unwrap();
@@ -662,6 +663,7 @@ mod tests {
                 port: 0,
                 bind_address: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
                 relays: Vec::new(),
+                ..ServingSettings::default()
             })
             .await
             .unwrap();
@@ -838,6 +840,7 @@ mod tests {
                 port: 0,
                 bind_address: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
                 relays: Vec::new(),
+                ..ServingSettings::default()
             })
             .await
             .unwrap();
@@ -1047,6 +1050,7 @@ mod tests {
                 port: 0,
                 bind_address: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
                 relays: Vec::new(),
+                ..ServingSettings::default()
             })
             .await
             .unwrap();

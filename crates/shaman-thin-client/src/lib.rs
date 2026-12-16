@@ -153,7 +153,11 @@ pub struct CoreTimings {
     /// sooner.
     pub unreachable_after: Duration,
     /// How long a way that did not answer waits before it is asked again,
-    /// while the sheet listing it is up.
+    /// Total wall-clock budget for an explicit bounded Check connectivity run
+    /// (Spec #1168 Phase 1, ADR-0124; defaults to 10 s, injectable in tests).
+    pub connectivity_check_deadline: Duration,
+    /// Legacy interval field retained for test timing configuration; automatic
+    /// background way polling is removed in Phase 1 (ADR-0124).
     pub ways_asked_again: Duration,
     /// How long a draft waits after its last change before it is written to
     /// the core's directory: a moment after typing stops.
@@ -176,6 +180,7 @@ impl Default for CoreTimings {
             settle_after: listing::SETTLE_AFTER,
             check_deadline: Duration::from_secs(2),
             unreachable_after: Duration::from_secs(3),
+            connectivity_check_deadline: shaman_client_model::connectivity::CHECK_TOTAL_DEADLINE,
             ways_asked_again: Duration::from_secs(5),
             draft_written_after: Duration::from_secs(1),
         }
@@ -331,18 +336,34 @@ impl ThinClient {
     }
 
     /// Tells `listener` what the Servers section of the sheet shows now, and
-    /// again on every change, until the subscription is cancelled. A way that
-    /// reads as not answering is asked again meanwhile, as the sheet is up.
+    /// again on every change, until the subscription is cancelled. Opening
+    /// this view is strictly passive and initiates no diagnostic polling
+    /// (ADR-0124, #1176); call [`Self::check_connectivity`] when the user asks
+    /// to test a Remote's ways.
     pub fn watch_servers(&self, listener: Arc<dyn ServersListener>) -> Arc<Subscription> {
-        let remotes = self.inner.remotes.clone();
-        let pace = self.inner.timings.ways_asked_again;
-        let telling = telling(remotes.servers(), move |servers| listener.changed(servers));
-        Subscription::of(self.runtime().spawn(async move {
-            tokio::select! {
-                () = telling => {}
-                () = remotes.ask_unanswered_again(pace) => {}
-            }
-        }))
+        self.watch(self.inner.remotes.servers(), move |servers| {
+            listener.changed(servers);
+        })
+    }
+
+    /// Runs an explicit, bounded, coalesced connectivity check for `remote`
+    /// (identified by the fingerprint from [`ServerRow::remote`], or by name),
+    /// updating [`Servers`] once its ways answer or time out without
+    /// interfering with active work sessions (Spec #1168 Phase 1, ADR-0124).
+    pub async fn check_connectivity(&self, remote: String) -> Result<(), ActError> {
+        let inner = self.inner.clone();
+        self.run(async move {
+            let stored = inner.held_remote(&remote).ok_or_else(remotes::gone)?;
+            inner
+                .remotes
+                .check_connectivity(
+                    &stored.remote.name,
+                    inner.timings.connectivity_check_deadline,
+                )
+                .await;
+            Ok(())
+        })
+        .await?
     }
 
     /// What was last half given the Questionnaire `questionnaire` of the
@@ -543,10 +564,11 @@ impl ThinClient {
             move || {
                 let asked = inner.clone();
                 tokio::spawn(async move {
-                    for name in asked.remotes.names() {
-                        let asking = asked.clone();
-                        tokio::spawn(async move { asking.remotes.ask_ways(&name).await });
-                    }
+                    // Expire prior connectivity check results when a relay
+                    // login completes without firing automatic diagnostic
+                    // probes (ADR-0124).
+                    asked.remotes.forget_all_ways();
+                    asked.remotes.refresh();
                     asked.listing.check(asked.timings.check_deadline).await;
                 });
             },
@@ -560,12 +582,9 @@ impl ThinClient {
         let inner = self.inner.clone();
         self.run(async move {
             inner.relays.remove(&relay).await?;
-            // A way that answered through it, or beside it, is asked anew,
-            // so none reads answering while its Remote no longer does.
-            for name in inner.remotes.names() {
-                let asking = inner.clone();
-                tokio::spawn(async move { asking.remotes.ask_ways(&name).await });
-            }
+            // Expire prior check results without launching automatic probes.
+            inner.remotes.forget_all_ways();
+            inner.remotes.refresh();
             Ok(())
         })
         .await?
@@ -606,6 +625,10 @@ impl ThinClient {
         if !changed {
             return;
         }
+        // Expire prior connectivity check results on network/VPN changes
+        // without starting unsolicited diagnostic probes (ADR-0124).
+        self.inner.remotes.forget_all_ways();
+        self.inner.remotes.refresh();
         self.inner.listing.network_path(has_path);
         if has_path {
             self.check();
@@ -850,10 +873,9 @@ impl ThinClient {
                 }
             }));
         }
-        for name in inner.remotes.names() {
-            let inner = inner.clone();
-            runtime.spawn(async move { inner.remotes.ask_ways(&name).await });
-        }
+        // Opening the core is strictly passive with respect to diagnostic way
+        // checks (ADR-0124, #1176): no unsolicited per-way probing runs at
+        // startup.
         // A Remote that refuses this phone's key has ended the Pairing on its
         // side, and is forgotten here too.
         let (ended, mut endings) = tokio::sync::mpsc::unbounded_channel();
@@ -900,14 +922,38 @@ impl ThinClient {
                 inner.listing.records_changed();
                 for (name, ways) in &now {
                     if seen.get(name) != Some(ways) {
-                        let inner = inner.clone();
-                        let name = name.clone();
-                        tokio::spawn(async move { inner.remotes.ask_ways_again(&name).await });
+                        // Expire prior check results when a Remote's ways
+                        // change rather than running automatic probes
+                        // (ADR-0124).
+                        inner.remotes.forget_ways(name);
                     }
                 }
+                inner.remotes.refresh();
                 seen = now;
             }
         });
+        // Keep passive LAN discovery status and permission remedy in `Servers`
+        // synchronized with `LanDiscoveryDirective` without ever leaking
+        // secrets or listing unpaired devices.
+        {
+            let initial = inner.lan_discovery.directive();
+            let (status, remedy) =
+                discovery_presentation(&initial, inner.lan_discovery.is_staged_enabled());
+            inner.remotes.set_discovery_presentation(status, remedy);
+            let mut directives = inner.lan_discovery.watch();
+            let sync_inner = Arc::downgrade(&inner);
+            runtime.spawn(async move {
+                while directives.changed().await.is_ok() {
+                    let Some(inner) = sync_inner.upgrade() else {
+                        return;
+                    };
+                    let directive = directives.borrow().clone();
+                    let (status, remedy) =
+                        discovery_presentation(&directive, inner.lan_discovery.is_staged_enabled());
+                    inner.remotes.set_discovery_presentation(status, remedy);
+                }
+            });
+        }
         // Recompute LAN discovery browsing eligibility whenever paired Remotes
         // or their private discovery secrets change.
         let mut discovery_eligibility = inner.redeemer.subscribe_discovery_eligibility();
@@ -1055,6 +1101,28 @@ impl Drop for ThinClient {
             runtime.shutdown_background();
         }
     }
+}
+
+/// Passive LAN discovery status and optional Settings remedy for [`Servers`],
+/// derived strictly from local controller state without leaking secrets or
+/// making UDP claims.
+fn discovery_presentation(
+    directive: &LanDiscoveryDirective,
+    staged_enabled: bool,
+) -> (String, Option<String>) {
+    let state = match directive.permission {
+        LanDiscoveryPermission::Denied => {
+            shaman_client_model::connectivity::BrowsingDiscoveryState::PermissionDenied
+        }
+        _ if directive.should_browse => {
+            shaman_client_model::connectivity::BrowsingDiscoveryState::Browsing
+        }
+        _ if !staged_enabled => {
+            shaman_client_model::connectivity::BrowsingDiscoveryState::StagedOff
+        }
+        _ => shaman_client_model::connectivity::BrowsingDiscoveryState::Idle,
+    };
+    (state.words().to_owned(), state.remedy().map(str::to_owned))
 }
 
 /// The ways of each Remote of `held`, by its name.

@@ -38,6 +38,9 @@ public protocol DeviceCore: AnyObject, Sendable {
   /// The Servers section of the sheet of Servers, Relays and This device, now and on every change.
   func servers() -> AsyncStream<Servers>
 
+  /// Runs an explicit, bounded, coalesced connectivity check for `remote` without interfering with active work.
+  func checkConnectivity(_ remote: String) async throws(ActError)
+
   /// Sets the Session a row names aside as done for now, once its Server has answered.
   func settle(_ session: String) async throws(ActError)
 

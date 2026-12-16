@@ -8,12 +8,14 @@
 //! anything else. Whatever the Server answered, refusal or error, is shown as the plain sentence it said; only a
 //! request that never had an answer from the Server says it isn't answering.
 
-use shaman_client_model::provider_management::refusal_sentence;
+use shaman_client_model::{
+    connectivity::CHECK_TOTAL_DEADLINE, provider_management::refusal_sentence,
+};
 use shaman_managed_client::{ManagedClient, ProviderRefusal, ProviderRefusalKind};
 use shaman_protocol::{
     AcpChannel, ManualAcpProvider, ManualAcpProviderSaved, ProviderId, ProviderInventory,
-    RegistryCatalog, RegistryInstall, RegistryInstallRequest, RegistryUpdate, SessionError,
-    UpdatePeerRequest,
+    RegistryCatalog, RegistryInstall, RegistryInstallRequest, RegistryUpdate, RemoteHealth,
+    SessionError, UpdatePeerRequest,
 };
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -33,6 +35,12 @@ pub enum OwnRequest {
     RotateIdentity {
         request_id: u64,
     },
+    /// `GET /v1/pairing/remotes/{remote}/probe`: explicit, user-triggered,
+    /// bounded connectivity check (ADR-0124, #1176).
+    CheckRemoteConnectivity {
+        request_id: u64,
+        remote: String,
+    },
 }
 
 /// What one of the window's own requests answered.
@@ -47,6 +55,11 @@ pub enum OwnAnswer {
     IdentityRotated {
         request_id: u64,
         result: Result<(), ProviderFailure>,
+    },
+    RemoteConnectivityChecked {
+        request_id: u64,
+        remote: String,
+        result: Result<RemoteHealth, ProviderFailure>,
     },
 }
 
@@ -227,6 +240,25 @@ pub(crate) fn carry_out(
                     .map(drop)
                     .map_err(failure);
                 let _ = answers.send(OwnAnswer::IdentityRotated { request_id, result });
+            }
+            OwnRequest::CheckRemoteConnectivity { request_id, remote } => {
+                let result = match tokio::time::timeout(
+                    CHECK_TOTAL_DEADLINE,
+                    administration.probe_remote(&remote),
+                )
+                .await
+                {
+                    Ok(answer) => answer.map_err(failure),
+                    Err(_) => Err(ProviderFailure {
+                        kind: None,
+                        message: "Connectivity check timed out.".to_owned(),
+                    }),
+                };
+                let _ = answers.send(OwnAnswer::RemoteConnectivityChecked {
+                    request_id,
+                    remote,
+                    result,
+                });
             }
             OwnRequest::Peers(request) => {
                 let answer = match request {

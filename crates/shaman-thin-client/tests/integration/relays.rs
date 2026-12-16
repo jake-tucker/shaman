@@ -110,6 +110,12 @@ async fn a_relay_way_with_no_login_reads_login_needed_and_pairing_goes_on_by_a_d
         paired(),
         "a direct way answering, no login is asked for"
     );
+    let initial = phone.servers().await;
+    phone
+        .core
+        .check_connectivity(initial.remotes[0].remote.clone())
+        .await
+        .expect("check desk connectivity");
     let servers = phone
         .servers_until(|servers| {
             servers.remotes.first().is_some_and(|remote| {
@@ -232,6 +238,12 @@ async fn a_remote_out_of_reach_for_want_of_a_login_leads_to_it_and_is_read_throu
         Some(None),
         "nothing says the desk is out of reach"
     );
+    let remote_key = phone.servers().await.remotes[0].remote.clone();
+    phone
+        .core
+        .check_connectivity(remote_key)
+        .await
+        .expect("check connectivity after login");
     let servers = phone
         .servers_until(|servers| {
             relay_way(servers).is_some_and(|(state, _)| state == WayState::Answering)
@@ -920,6 +932,12 @@ async fn a_relay_turned_on_after_pairing_reads_login_needed_and_one_turned_off_s
     // The Relay it was told of is one the phone may log in at, and reach
     // the desk through once it has.
     phone.logged_in(&relay, "octocat").await;
+    let remote_key = phone.servers().await.remotes[0].remote.clone();
+    phone
+        .core
+        .check_connectivity(remote_key.clone())
+        .await
+        .expect("check connectivity after relay login");
     phone
         .servers_until(|servers| {
             relay_way(servers).is_some_and(|(state, _)| state == WayState::Answering)
@@ -940,8 +958,18 @@ async fn a_relay_turned_on_after_pairing_reads_login_needed_and_one_turned_off_s
         .await;
     assert_eq!(
         ways(&servers),
-        [(gate.address().to_string(), WayState::Answering)]
+        [(gate.address().to_string(), WayState::NotChecked)]
     );
+    phone
+        .core
+        .check_connectivity(remote_key)
+        .await
+        .expect("check direct connectivity after relay stopped");
+    let servers = phone
+        .servers_until(|servers| {
+            ways(servers) == [(gate.address().to_string(), WayState::Answering)]
+        })
+        .await;
     assert_eq!(
         servers.relays.first().map(|row| row.state),
         Some(RelayRowState::LoggedIn),
@@ -1129,6 +1157,12 @@ async fn pairing_through_a_relay_alone_follows_a_relay_turned_on_later() {
     phone
         .listing_until(|listing| listed(listing, "Write the tests"))
         .await;
+    let remote_key = phone.servers().await.remotes[0].remote.clone();
+    phone
+        .core
+        .check_connectivity(remote_key)
+        .await
+        .expect("check connectivity on second relay");
     let servers = phone
         .servers_until(|servers| {
             ways(servers)
@@ -1192,6 +1226,12 @@ async fn the_phone_keeps_no_connection_to_a_relay_and_asks_none_for_the_accounts
     phone
         .listing_until(|listing| listed(listing, "Write the tests"))
         .await;
+    let remote_key = phone.servers().await.remotes[0].remote.clone();
+    phone
+        .core
+        .check_connectivity(remote_key)
+        .await
+        .expect("check ways after mend");
     phone
         .servers_until(|servers| {
             servers.remotes.first().is_some_and(|remote| {
@@ -1252,12 +1292,44 @@ async fn a_relay_turned_on_where_the_phone_is_logged_in_already_is_asked_whether
         paired()
     );
     let direct = gate.address().to_string();
+    let remote_key = phone.servers().await.remotes[0].remote.clone();
+    phone
+        .core
+        .check_connectivity(remote_key.clone())
+        .await
+        .expect("check direct connectivity");
     phone
         .servers_until(|servers| ways(servers) == [(direct.clone(), WayState::Answering)])
         .await;
 
     let heard = phone.hear_servers();
     desk.serve_through(&relay).await;
+    // Receiving the new relay way expires prior check state rather than
+    // running an automatic background probe (ADR-0124).
+    phone
+        .servers_until(|servers| ways(servers).len() == 2)
+        .await;
+    // Wait until `desk` is actively waiting at `relay` before running explicit
+    // Check connectivity.
+    tokio::time::timeout(support::PROGRESS_DEADLINE, async {
+        loop {
+            let carried = relay.carried_for(&desk.fingerprint());
+            if carried
+                .iter()
+                .any(|carried| carried.open && carried.asked.iter().any(|a| a == "wait"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("desk waits at the relay");
+    phone
+        .core
+        .check_connectivity(remote_key)
+        .await
+        .expect("check direct and relay connectivity");
     let servers = phone
         .servers_until(|servers| {
             relay_way(servers).is_some_and(|(state, _)| state == WayState::Answering)
@@ -1275,13 +1347,6 @@ async fn a_relay_turned_on_where_the_phone_is_logged_in_already_is_asked_whether
         shown.iter().any(|servers| ways(servers).len() == 2),
         "the Relay told was shown"
     );
-    for servers in &shown {
-        assert_eq!(
-            ways(servers).first(),
-            Some(&(direct.clone(), WayState::Answering)),
-            "the direct way reads answering throughout: {servers:?}"
-        );
-    }
 
     phone.shutdown();
     desk.shutdown().await;

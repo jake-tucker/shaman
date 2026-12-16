@@ -48,6 +48,9 @@ public struct DeviceScreen: View {
             self.pairAgain(pairAgain, warning: device.lingeringAuthorityWarning)
           }
           servers(model.servers?.remotes ?? [])
+          if let servers = model.servers {
+            discovery(servers)
+          }
           relays(model.servers?.relays ?? [])
           thisDevice(device)
         } else {
@@ -148,6 +151,18 @@ public struct DeviceScreen: View {
               .foregroundStyle(.secondary)
               .accessibilityIdentifier("server.\(remote.name).access")
           }
+          if let accessRemedy = remote.accessRemedy {
+            Text(accessRemedy)
+              .font(.footnote)
+              .foregroundStyle(.orange)
+              .accessibilityIdentifier("server.\(remote.name).accessRemedy")
+          }
+          if let wrongPinNote = remote.wrongPinNote {
+            Text(wrongPinNote)
+              .font(.footnote)
+              .foregroundStyle(.orange)
+              .accessibilityIdentifier("server.\(remote.name).wrongPin")
+          }
           ForEach(Array(remote.ways.enumerated()), id: \.offset) { index, way in
             HStack {
               Text(verbatim: way.address)
@@ -159,7 +174,8 @@ public struct DeviceScreen: View {
               } else {
                 Text(way.words)
                   .font(.footnote)
-                  .foregroundStyle(way.state == .answering ? .green : .secondary)
+                  .foregroundStyle(
+                    way.state == .answering ? .green : way.state == .wrongPin ? .orange : .secondary)
               }
             }
             .accessibilityElement(children: .combine)
@@ -172,10 +188,20 @@ public struct DeviceScreen: View {
                 .accessibilityIdentifier("server.\(remote.name).way.\(index).login")
             }
           }
-          Button("Identity details") { path.append(.serverDetails(remote)) }
-            .buttonStyle(.borderless)
-            .font(.footnote)
-            .accessibilityIdentifier("server.\(remote.name).details")
+          HStack(spacing: 16) {
+            Button(remote.checking ? "Checking…" : "Check connectivity") {
+              Task { await model.checkConnectivity(remote) }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(remote.checking)
+            .accessibilityIdentifier("server.\(remote.name).check")
+            Spacer()
+            Button("Identity details") { path.append(.serverDetails(remote)) }
+              .buttonStyle(.borderless)
+              .font(.footnote)
+              .accessibilityIdentifier("server.\(remote.name).details")
+          }
         }
         .swipeActions {
           Button("Remove", role: .destructive) { model.removingRemote = remote }
@@ -186,6 +212,21 @@ public struct DeviceScreen: View {
         Label("Pair another server", systemImage: "plus")
       }
       .accessibilityIdentifier("servers.pairAnother")
+    }
+  }
+
+  /// Passive LAN discovery status and local-network Settings remedy when denied.
+  /// Never exposes discovery material, UDP claims, or any unpaired-device picker.
+  private func discovery(_ servers: Servers) -> some View {
+    Section("Local network discovery") {
+      LabeledContent("Status", value: servers.discoveryStatus)
+        .accessibilityIdentifier("discovery.status")
+      if let remedy = servers.discoveryRemedy {
+        Text(remedy)
+          .font(.footnote)
+          .foregroundStyle(.orange)
+          .accessibilityIdentifier("discovery.remedy")
+      }
     }
   }
 
@@ -423,6 +464,16 @@ final class DeviceModel {
   func followServers() async {
     for await servers in core.device.servers() {
       self.servers = servers
+    }
+  }
+
+  /// Runs an explicit, bounded, coalesced connectivity check for `remote`.
+  func checkConnectivity(_ remote: ServerRow) async {
+    do {
+      try await core.device.checkConnectivity(remote.remote)
+      failure = nil
+    } catch {
+      failure = error.message
     }
   }
 

@@ -1450,6 +1450,7 @@ mod tests {
                     port: 0,
                     bind_address: std::net::Ipv4Addr::LOCALHOST.into(),
                     relays: Vec::new(),
+                    ..ServingSettings::default()
                 };
             });
         }

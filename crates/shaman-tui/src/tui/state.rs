@@ -2234,7 +2234,11 @@ impl TuiState {
 
     /// What the ways `/serve` may offer stand on, as they stand now.
     pub(super) fn serve_ways(&self) -> ServeWays<'_> {
-        ServeWays::of(&self.serving_listener, &self.relay_overlay)
+        ServeWays::with_hostnames(
+            &self.serving_listener,
+            &self.relay_overlay,
+            &self.model.settings().serving.hostnames,
+        )
     }
 
     /// Has `/serve`'s overlay do `act` with the ways as they stand now.
@@ -2247,7 +2251,11 @@ impl TuiState {
         &mut self,
         act: impl FnOnce(&mut ServeOverlay, ServeWays<'_>) -> T,
     ) -> T {
-        let ways = ServeWays::of(&self.serving_listener, &self.relay_overlay);
+        let ways = ServeWays::with_hostnames(
+            &self.serving_listener,
+            &self.relay_overlay,
+            &self.model.settings().serving.hostnames,
+        );
         act(&mut self.serve_overlay, ways)
     }
 
@@ -2260,7 +2268,11 @@ impl TuiState {
 
     /// Moves the keys `step` rows on in `/serve`'s overlay.
     fn step_serve(&mut self, step: isize) {
-        let ways = ServeWays::of(&self.serving_listener, &self.relay_overlay);
+        let ways = ServeWays::with_hostnames(
+            &self.serving_listener,
+            &self.relay_overlay,
+            &self.model.settings().serving.hostnames,
+        );
         self.serve_overlay.step(ways, self.model.peers(), step);
     }
 
@@ -5185,6 +5197,9 @@ pub enum ApplicationTransition {
     /// End the Pairing with the named Remote, which the reader confirmed by
     /// pressing the removal key a second time.
     RemoveRemote(String),
+    /// Explicitly runs a bounded connectivity check for one Remote in
+    /// `/connect` (replaces automatic diagnostic polling on open, ADR-0124).
+    CheckRemoteConnectivity(String),
     /// Answers the offer to pair back `id` as its reader did.
     AnswerOffer {
         id: uuid::Uuid,
@@ -6356,7 +6371,8 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::InviteIssued { request, invite } => {
-                self.state.serve_overlay.show_invite(request, invite);
+                self.state
+                    .with_serve_ways(|overlay, ways| overlay.show_invite(request, invite, ways));
                 // The Server may have told of what came of it before this.
                 let standing = self.state.invite_standing.clone();
                 self.state.serve_overlay.hear_invite_standing(&standing);
@@ -11865,6 +11881,20 @@ impl Application {
                 }
                 Ok(ApplicationTransition::Continue)
             }
+            SemanticCommandId::ServeRegenerateInvite => {
+                if self.serve_input_mode() != Some(ServeInputMode::Peers) {
+                    return Ok(ApplicationTransition::Continue);
+                }
+                let stale = self
+                    .state
+                    .serve_overlay
+                    .is_invite_stale(self.state.serve_ways());
+                if !stale {
+                    return Ok(ApplicationTransition::Continue);
+                }
+                let request = self.state.begin_invite();
+                Ok(ApplicationTransition::BeginServing { request })
+            }
             SemanticCommandId::ConnectToggleRemoteDetails => {
                 if matches!(
                     self.state.connect_overlay.selected_row(),
@@ -11875,6 +11905,14 @@ impl Application {
                 }
                 Ok(ApplicationTransition::Continue)
             }
+            SemanticCommandId::ConnectCheckConnectivity => Ok(self
+                .state
+                .connect_overlay
+                .begin_check_connectivity()
+                .map_or(
+                    ApplicationTransition::Continue,
+                    ApplicationTransition::CheckRemoteConnectivity,
+                )),
             SemanticCommandId::ConnectCopyFingerprint => {
                 let text = if let Some(preview) = self.state.connect_overlay.confirmation() {
                     Some(preview.fingerprint.clone())

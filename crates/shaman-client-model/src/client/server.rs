@@ -444,6 +444,9 @@ impl ClientModel {
                 self.notices.receive_identity_standing(standing);
                 self.hear_identity_standing(standing.clone());
             }
+            ManagedEvent::ServingListener(state) => {
+                self.hear_serving_listener(state.clone());
+            }
             ManagedEvent::SettingsSnapshot(snapshot) => {
                 let (diagnostics, withdrawals) = self.take_settings(snapshot.clone());
                 self.notices.receive_settings_diagnostics(&diagnostics);

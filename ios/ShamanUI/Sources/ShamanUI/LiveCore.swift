@@ -57,6 +57,10 @@ public final class LiveCore: DeviceCore {
     listened { send in client.watchServers(listener: Forwarder(send)) }
   }
 
+  public func checkConnectivity(_ remote: String) async throws(ActError) {
+    try await acted { try await client.checkConnectivity(remote: remote) }
+  }
+
   public func settle(_ session: String) async throws(ActError) {
     try await acted { try await client.settle(session: session) }
   }

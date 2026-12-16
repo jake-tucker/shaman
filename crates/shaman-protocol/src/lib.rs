@@ -80,6 +80,8 @@ macro_rules! travels_as {
 }
 
 pub mod approval;
+pub mod direct_address;
+pub mod direct_hostname;
 mod file_change_diffs;
 mod identity;
 pub mod interactive_pairing;
@@ -90,6 +92,16 @@ pub mod update;
 pub mod wsl;
 
 mod workspace_paths;
+pub use direct_address::{
+    DirectAddressPolicy, DirectAddressRejection, MAX_DIRECT_ADDRESSES, is_local_network_direct_ip,
+};
+pub use direct_hostname::{
+    DirectEndpointKey, DirectHostname, DirectHostnameEndpoint, DirectIpEndpoint, DirectPorts,
+    EndpointParseError, HostnameKey, HostnamePortMode, HostnameProvenance, HostnameSpec,
+    IpEndpointKey, IpProvenance, MAX_DIRECT_HOSTNAMES, MAX_DNS_LABEL_BYTES,
+    MAX_DNS_NAME_ASCII_BYTES, MAX_HOSTNAME_INPUT_BYTES, ManualEndpoint, ManualIpEndpoint,
+    holdable_serving_hostname, holdable_serving_hostnames, parse_serving_hostname,
+};
 pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths};
 
 /// The protocol version this build speaks: stated on every request a Peer
@@ -2777,6 +2789,21 @@ pub struct ServingSettings {
     /// Relay's is and held once. The Relay entries follow this, and the
     /// listener never does.
     pub relays: Vec<String>,
+    /// Persistent direct hostnames (`HOST` or `HOST:PORT`) offered to paired
+    /// Peers while the Serving listener is open (ADR-0119, #506, #1176).
+    /// Bare names follow the listener's bound port; explicit ports stay fixed.
+    #[serde(default)]
+    pub hostnames: Vec<String>,
+    /// Whether this Server advertises itself for private LAN rediscovery
+    /// (`_shaman._tcp.local.`) while the Serving listener is open and at least
+    /// one Peer is enrolled (ADR-0120, #1176). Turning this off stops LAN
+    /// advertising while leaving direct connections available.
+    #[serde(default = "default_serving_discovery")]
+    pub discovery: bool,
+}
+
+const fn default_serving_discovery() -> bool {
+    true
 }
 
 /// Settings describing this Server itself.
@@ -3246,6 +3273,12 @@ pub struct ServingStanding {
     /// until it is put in force (ADR-0067).
     pub enabled: bool,
     pub listener: ListenerState,
+    /// Configured persistent direct hostnames (`serving.hostnames`).
+    #[serde(default)]
+    pub hostnames: Vec<String>,
+    /// Whether LAN discovery advertising (`serving.discovery`) is enabled.
+    #[serde(default = "default_serving_discovery")]
+    pub discovery: bool,
 }
 
 /// What came of making a Server ready to issue an Invite, as every surface that
@@ -3811,6 +3844,8 @@ impl Default for ServingSettings {
             // on them would strand every Invite it issues.
             bind_address: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
             relays: Vec::new(),
+            hostnames: Vec::new(),
+            discovery: true,
         }
     }
 }
@@ -4264,6 +4299,16 @@ pub enum SettingMutation {
     /// Pins the whole list of Relay addresses at once.
     ServingRelays {
         value: Option<Vec<String>>,
+    },
+    /// Pins the whole list of configured direct hostnames (`HOST[:PORT]`) at
+    /// once (ADR-0119, #1176).
+    ServingHostnames {
+        value: Option<Vec<String>>,
+    },
+    /// Pins whether this Server advertises private LAN discovery while the
+    /// Serving listener is open and Peers are enrolled (ADR-0120, #1176).
+    ServingDiscovery {
+        value: Option<bool>,
     },
     /// Pins every Forge Host's configuration at once, by the host's name
     /// (ADR-0109).

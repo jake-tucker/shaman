@@ -168,8 +168,8 @@ pub enum ServeCommand {
 
 #[derive(Args, Debug)]
 pub struct InviteArguments {
-    /// Offers none of this machine's own addresses, for an Invite reached only
-    /// through a Relay.
+    /// Omits this machine's automatic direct ways (listener addresses and
+    /// configured hostnames) from this invite alone.
     #[arg(long)]
     no_addresses: bool,
     /// Offers no Relay.
@@ -179,6 +179,15 @@ pub struct InviteArguments {
     /// where the Server cannot offer one.
     #[arg(long, value_name = "ADDRESS")]
     relay: Vec<String>,
+    /// Adds an invite-only direct hostname (`HOST` or `HOST:PORT`); repeatable.
+    /// Bare names follow the open serving listener's port; explicit ports stay
+    /// fixed TCP-only.
+    #[arg(long, value_name = "HOST[:PORT]")]
+    hostname: Vec<String>,
+    /// Adds an explicit manual direct IP endpoint (`IP:PORT` or `[IPV6]:PORT`);
+    /// repeatable.
+    #[arg(long, value_name = "IP:PORT")]
+    address: Vec<String>,
     /// Offers the host-only WSL way (Hyper-V / vsock) when WSL serving is enabled.
     #[arg(long)]
     wsl: bool,
@@ -194,15 +203,131 @@ pub struct InviteArguments {
     identity: Option<IdentityStrategyArg>,
 }
 
+/// Validated explicit direct extras parsed from `shaman serve invite` flags.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ParsedDirectExtras {
+    pub hostnames: Vec<crate::protocol::HostnameSpec>,
+    pub manual_ips: Vec<crate::protocol::ManualIpEndpoint>,
+}
+
 impl InviteArguments {
+    /// Parses and validates repeatable `--hostname HOST[:PORT]` and
+    /// `--address IP:PORT` arguments locally using `#506`'s shared parser.
+    pub fn parsed_direct_extras(&self) -> std::result::Result<ParsedDirectExtras, String> {
+        use std::collections::HashSet;
+
+        use crate::protocol::{
+            DirectAddressPolicy, HostnameSpec, MAX_DIRECT_ADDRESSES, MAX_DIRECT_HOSTNAMES,
+            ManualIpEndpoint,
+        };
+
+        let mut hostnames = Vec::with_capacity(self.hostname.len());
+        let mut seen_hostnames = HashSet::with_capacity(self.hostname.len());
+        for raw in &self.hostname {
+            let spec = HostnameSpec::parse(raw)
+                .map_err(|err| format!("invalid --hostname {raw:?}: {err}"))?;
+            if !seen_hostnames.insert(spec.canonical_key()) {
+                return Err(format!("duplicate --hostname {raw:?}"));
+            }
+            hostnames.push(spec);
+        }
+        if hostnames.len() > MAX_DIRECT_HOSTNAMES {
+            return Err(format!(
+                "at most {MAX_DIRECT_HOSTNAMES} --hostname entries are allowed (got {})",
+                hostnames.len()
+            ));
+        }
+
+        let mut manual_ips = Vec::with_capacity(self.address.len());
+        let mut seen_ips = HashSet::with_capacity(self.address.len());
+        for raw in &self.address {
+            let ep = ManualIpEndpoint::parse(raw, DirectAddressPolicy::STANDARD)
+                .map_err(|err| format!("invalid --address {raw:?}: {err}"))?;
+            if !seen_ips.insert(ep.key()) {
+                return Err(format!("duplicate --address {raw:?}"));
+            }
+            manual_ips.push(ep);
+        }
+        if manual_ips.len() > MAX_DIRECT_ADDRESSES {
+            return Err(format!(
+                "at most {MAX_DIRECT_ADDRESSES} --address entries are allowed (got {})",
+                manual_ips.len()
+            ));
+        }
+
+        Ok(ParsedDirectExtras {
+            hostnames,
+            manual_ips,
+        })
+    }
+
+    /// Builds a staged Phase 1 offer from these CLI arguments against staged
+    /// listener, automatic-address, configured-hostname, relay, and WSL state
+    /// (Spec #1168 Phase 1, #1176).
+    pub fn build_staged_offer(
+        &self,
+        listener_ports: Option<crate::protocol::DirectPorts>,
+        automatic_ips: Vec<std::net::SocketAddr>,
+        persistent_hostnames: Vec<crate::protocol::HostnameSpec>,
+        relays: Vec<String>,
+        wsl_port: Option<u32>,
+    ) -> std::result::Result<crate::pairing::StagedOffer, String> {
+        let extras = self.parsed_direct_extras()?;
+        if self.no_relays && !self.relay.is_empty() {
+            return Err("--no-relays offers no relay, and --relay names one to offer".to_owned());
+        }
+        let chosen_relays = if self.no_relays {
+            Vec::new()
+        } else if self.relay.is_empty() {
+            relays
+        } else {
+            self.relay.clone()
+        };
+        let has_other_offerable = (listener_ports.is_some()
+            && ((!self.no_addresses
+                && (!automatic_ips.is_empty() || !persistent_hostnames.is_empty()))
+                || !extras.hostnames.is_empty()
+                || !extras.manual_ips.is_empty()))
+            || !chosen_relays.is_empty();
+        let chosen_wsl = if self.wsl || !has_other_offerable {
+            wsl_port
+        } else {
+            None
+        };
+        crate::pairing::StagedOffer::build(&crate::pairing::StagedOfferInput {
+            listener_ports,
+            automatic_ips,
+            persistent_hostnames,
+            omit_automatic_direct: self.no_addresses,
+            invite_only_hostnames: extras.hostnames,
+            manual_ips: extras.manual_ips,
+            relays: chosen_relays,
+            wsl_port: chosen_wsl,
+            policy: crate::protocol::DirectAddressPolicy::STANDARD,
+        })
+        .map_err(|err| err.to_string())
+    }
+
     /// What the Server is asked for, or why nothing could come of asking, which
     /// says more than clap's own word on arguments that conflict would.
-    fn request(&self) -> std::result::Result<OfferInviteRequest, &'static str> {
-        if self.no_addresses && self.no_relays && !self.wsl {
-            return Err("--no-addresses and --no-relays together leave an invite no way to offer");
+    fn request(&self) -> std::result::Result<OfferInviteRequest, String> {
+        let extras = self.parsed_direct_extras()?;
+        let has_direct_extras = !extras.hostnames.is_empty() || !extras.manual_ips.is_empty();
+        if self.no_addresses && self.no_relays && !self.wsl && !has_direct_extras {
+            return Err(
+                "--no-addresses and --no-relays together leave an invite no way to offer"
+                    .to_owned(),
+            );
         }
         if self.no_relays && !self.relay.is_empty() {
-            return Err("--no-relays offers no relay, and --relay names one to offer");
+            return Err("--no-relays offers no relay, and --relay names one to offer".to_owned());
+        }
+        if has_direct_extras {
+            return Err(
+                "invite-only --hostname and --address ways are staged and will activate at the \
+                 phase 1 pairing cutover"
+                    .to_owned(),
+            );
         }
         Ok(OfferInviteRequest {
             addresses: !self.no_addresses,
@@ -267,6 +392,51 @@ pub async fn relay(mut config: ManagedClientConfig, command: RelayCommand) -> u8
         RelayCommand::Remove { address } => remove(&client, &address, &mut err).await,
     };
     finished.unwrap_or_else(|error| failed(&error, &mut err))
+}
+
+/// Passive local Serving summary printed by `shaman server status`: actual TCP
+/// listener bind/port, LAN discovery state, configured hostnames, serving
+/// relays, peer count, and all-peer disclosure when the listener is open.
+///
+/// Strictly local administration over loopback: never dials any peer or relay,
+/// never exposes discovery secrets, and makes no UDP claims in Phase 1.
+pub async fn serving_status_lines(
+    administration: &crate::managed_client::Administration,
+) -> Vec<String> {
+    let Ok(standing) = administration.serving_standing().await else {
+        return Vec::new();
+    };
+    let serving_relays = administration
+        .list_relays()
+        .await
+        .map(|listing| {
+            listing
+                .relays
+                .into_iter()
+                .filter(|relay| relay.serve_through && relay.state == RelayState::LoggedIn)
+                .map(|relay| relay.address)
+                .collect()
+        })
+        .unwrap_or_default();
+    let peer_count = administration
+        .list_peers()
+        .await
+        .map(|peers| peers.len())
+        .unwrap_or(0);
+    let settings = crate::protocol::ServingSettings {
+        enabled: standing.enabled,
+        hostnames: standing.hostnames,
+        discovery: standing.discovery,
+        ..Default::default()
+    };
+    shaman_client_model::connectivity::PassiveServingSummary::of(
+        &settings,
+        &standing.listener,
+        serving_relays,
+        peer_count,
+        false,
+    )
+    .cli_status_lines()
 }
 
 /// Runs `command` against the Channel's Server, as [`relay`] does.
@@ -958,6 +1128,9 @@ fn print_invite(
     for way in &issued.ways {
         say(err, &format!("It offers {way}"));
     }
+    if issued.ways.iter().any(|way| matches!(way, Way::Direct(_))) {
+        say(err, shaman_client_model::connectivity::ALL_PEER_DISCLOSURE);
+    }
     say(
         err,
         &format!("Access for whoever redeems it: {}", offered.grant.summary()),
@@ -1243,6 +1416,8 @@ mod tests {
             no_addresses: true,
             no_relays: true,
             relay: Vec::new(),
+            hostname: Vec::new(),
+            address: Vec::new(),
             wsl: false,
             grant: InviteGrantArguments::default(),
             json: false,
@@ -1257,6 +1432,8 @@ mod tests {
             no_addresses: true,
             no_relays: true,
             relay: Vec::new(),
+            hostname: Vec::new(),
+            address: Vec::new(),
             wsl: true,
             grant: InviteGrantArguments::default(),
             json: false,
@@ -1271,6 +1448,8 @@ mod tests {
             no_addresses: false,
             no_relays: false,
             relay: Vec::new(),
+            hostname: Vec::new(),
+            address: Vec::new(),
             wsl: false,
             grant: InviteGrantArguments::default(),
             json: false,
@@ -1282,6 +1461,114 @@ mod tests {
         let printed = printed_way(&Way::Wsl { port: 0x5348_0001 });
         assert_eq!(printed.kind, "wsl");
         assert_eq!(printed.address, 0x5348_0001u32.to_string());
+    }
+
+    #[test]
+    fn cli_invite_accepts_repeatable_hostname_and_address_flags_and_enforces_staged_rules() {
+        let args = InviteArguments {
+            no_addresses: true,
+            no_relays: true,
+            relay: Vec::new(),
+            hostname: vec![
+                "Workstation".to_owned(),
+                "Büro.Example.".to_owned(),
+                "Edge.Example:443".to_owned(),
+            ],
+            address: vec!["198.51.100.10:8443".to_owned()],
+            wsl: false,
+            grant: InviteGrantArguments::default(),
+            json: false,
+            identity: None,
+        };
+        // Live pre-cutover request keeps unavailable wire features out until #1177.
+        let staged_err = args.request().unwrap_err();
+        assert!(staged_err.contains("staged"), "{staged_err}");
+
+        // Staged offer accepts repeatable --hostname + --address with --no-addresses.
+        let offer = args
+            .build_staged_offer(
+                Some(crate::protocol::DirectPorts::from_tcp(7777).unwrap()),
+                vec!["192.168.1.20:7777".parse().unwrap()],
+                vec![crate::protocol::HostnameSpec::parse("persistent.example").unwrap()],
+                vec!["https://relay.example.com".to_owned()],
+                None,
+            )
+            .unwrap();
+        let addresses: Vec<String> = offer
+            .display_entries()
+            .into_iter()
+            .map(|entry| entry.address)
+            .collect();
+        assert_eq!(
+            addresses,
+            vec![
+                "198.51.100.10:8443",
+                "Workstation:7777",
+                "Büro.Example.:7777",
+                "Edge.Example:443",
+            ]
+        );
+
+        // Hostname-only invite works when listener is open and automatic ways are omitted.
+        let hostname_only = InviteArguments {
+            no_addresses: true,
+            no_relays: true,
+            relay: Vec::new(),
+            hostname: vec!["desk.local".to_owned()],
+            address: Vec::new(),
+            wsl: false,
+            grant: InviteGrantArguments::default(),
+            json: false,
+            identity: None,
+        };
+        let offer = hostname_only
+            .build_staged_offer(
+                Some(crate::protocol::DirectPorts::from_tcp(7777).unwrap()),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(offer.display_entries().len(), 1);
+        assert_eq!(offer.display_entries()[0].address, "desk.local:7777");
+
+        // Rejects invalid hostnames, IPs in --hostname, disguised IPs, and link-local --address.
+        for bad_host in ["192.168.1.20", "2130706433", "https://edge.example"] {
+            let bad = InviteArguments {
+                no_addresses: false,
+                no_relays: false,
+                relay: Vec::new(),
+                hostname: vec![bad_host.to_owned()],
+                address: Vec::new(),
+                wsl: false,
+                grant: InviteGrantArguments::default(),
+                json: false,
+                identity: None,
+            };
+            assert!(bad.parsed_direct_extras().is_err(), "{bad_host}");
+        }
+        for bad_addr in ["169.254.1.2:7777", "[fe80::1]:7777", "127.0.0.1:7777"] {
+            let bad = InviteArguments {
+                no_addresses: false,
+                no_relays: false,
+                relay: Vec::new(),
+                hostname: Vec::new(),
+                address: vec![bad_addr.to_owned()],
+                wsl: false,
+                grant: InviteGrantArguments::default(),
+                json: false,
+                identity: None,
+            };
+            assert!(bad.parsed_direct_extras().is_err(), "{bad_addr}");
+        }
+
+        // Listener off rejects explicit --hostname and --address extras.
+        assert!(
+            hostname_only
+                .build_staged_offer(None, Vec::new(), Vec::new(), Vec::new(), None)
+                .is_err()
+        );
     }
 
     #[test]

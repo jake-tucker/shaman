@@ -11,7 +11,10 @@ use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
 };
-use shaman_client_model::paired_peers::{ALLOWED, PeerReading};
+use shaman_client_model::{
+    connectivity::ServingDiscoveryState,
+    paired_peers::{ALLOWED, PeerReading},
+};
 
 use crate::{
     protocol::{ListenerState, Peer, RelayState, SessionTimestamp},
@@ -184,8 +187,9 @@ pub(super) fn peers_lines(state: &TuiState, area: Rect, theme: &Theme) -> Vec<Li
     lines
 }
 
-/// How Serving stands: whether it is on, where its listener listens, and the
-/// Relays it is reached through.
+/// How Serving stands: actual TCP listener state (no UDP claims in Phase 1),
+/// LAN discovery state (never exposing discovery material), configured
+/// hostnames, and the Relays it is reached through.
 fn serving_lines(state: &TuiState, width: u16, theme: &Theme) -> Vec<Line<'static>> {
     if !state.settings().serving.enabled {
         return wrapped_lines(
@@ -210,12 +214,12 @@ fn serving_lines(state: &TuiState, width: u16, theme: &Theme) -> Vec<Line<'stati
     };
     let (said, style) = match ways.listener {
         ListenerState::Open { address } if ways.listener.reachable_by_others() => (
-            format!("Serving is on · listening at {address}{through}"),
+            format!("Serving is on · listening on TCP {address}{through}"),
             theme.feedback.success,
         ),
         ListenerState::Open { address } => (
             format!(
-                "Serving is on · listening at {address}, where only this machine can reach \
+                "Serving is on · listening on TCP {address}, where only this machine can reach \
                  it{through}"
             ),
             theme.feedback.warning,
@@ -229,11 +233,26 @@ fn serving_lines(state: &TuiState, width: u16, theme: &Theme) -> Vec<Line<'stati
             },
         ),
         ListenerState::Failed { reason } => (
-            format!("Serving is on, and its listener is not listening: {reason}{through}"),
+            format!("Serving is on, and its TCP listener is not listening: {reason}{through}"),
             theme.feedback.error,
         ),
     };
-    wrapped_lines(&said, width, style)
+    let mut lines = wrapped_lines(&said, width, style);
+    let discovery = ServingDiscoveryState::of(
+        &state.settings().serving,
+        ways.listener,
+        state.model.peers().len(),
+        false,
+    );
+    let mut meta = format!("LAN discovery: {}", discovery.words());
+    if !state.settings().serving.hostnames.is_empty() {
+        meta.push_str(&format!(
+            " · hostnames: {}",
+            state.settings().serving.hostnames.join(", ")
+        ));
+    }
+    lines.extend(wrapped_lines(&meta, width, theme.text.subdued));
+    lines
 }
 
 /// What the picker says first where beginning its Invite turned Serving on: that
@@ -300,6 +319,11 @@ fn invite_lines(state: &TuiState, width: u16, theme: &Theme) -> Vec<Line<'static
         }
     };
     // An Invite that has ended is not on the screen to be read or selected.
+    if ended.is_none()
+        && let Some(warning) = overlay.stale_warning(state.serve_ways())
+    {
+        lines.extend(wrapped_lines(warning, width, theme.feedback.warning));
+    }
     lines.extend(wrapped_lines(
         ended.map_or(invite.invite.0.as_str(), |ended| ended.said()),
         width,
@@ -326,11 +350,13 @@ fn peers_keys(state: &TuiState, armed: bool, width: u16, theme: &Theme) -> Vec<L
     }
     let serving = state.settings().serving.enabled;
     let live = overlay.invite().is_some() && overlay.invite_ended().is_none();
+    let stale = live && overlay.is_invite_stale(state.serve_ways());
     let keys = [
         (peers.len() > 1, "↑↓ choose peer"),
         (!peers.is_empty(), "Enter edit access"),
         (serving, "i issue invite"),
         (!serving, "i turn serving on and issue invite"),
+        (stale, "r regenerate invite"),
         (live, "Ctrl+C copy invite"),
         (live, "q QR code"),
         (

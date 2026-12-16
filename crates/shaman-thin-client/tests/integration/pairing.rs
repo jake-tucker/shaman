@@ -166,13 +166,21 @@ async fn pairing_names_both_sides_turns_the_outlook_and_survives_a_relaunch() {
         begins_in: BeginsIn::remote(DESK, None),
     };
     assert_eq!(phone.outlook().await, outlook);
+    let initial = phone.servers().await;
+    assert_eq!(initial.remotes.len(), 1);
+    assert_eq!(initial.remotes[0].ways[0].state, WayState::NotChecked);
+    phone
+        .core
+        .check_connectivity(initial.remotes[0].remote.clone())
+        .await
+        .expect("check connectivity");
     let servers = phone
         .servers_until(|servers| {
             servers.remotes.iter().all(|remote| {
                 remote
                     .ways
                     .iter()
-                    .all(|way| way.state != WayState::Checking)
+                    .all(|way| way.state == WayState::Answering)
             })
         })
         .await;
@@ -203,6 +211,16 @@ async fn pairing_names_both_sides_turns_the_outlook_and_survives_a_relaunch() {
 
     let phone = phone.relaunched();
     assert_eq!(phone.outlook().await, outlook);
+    let relaunched_initial = phone.servers().await;
+    assert_eq!(
+        relaunched_initial.remotes[0].ways[0].state,
+        WayState::NotChecked
+    );
+    phone
+        .core
+        .check_connectivity(relaunched_initial.remotes[0].remote.clone())
+        .await
+        .expect("check relaunched connectivity");
     let servers = phone
         .servers_until(|servers| {
             servers
@@ -266,6 +284,12 @@ async fn pairing_and_relaunch_succeed_with_ml_dsa_65_phone_identity() {
         relaunched_device.identity_status,
         "In the Secure Enclave (ML-DSA-65)"
     );
+    let relaunched_initial = phone.servers().await;
+    phone
+        .core
+        .check_connectivity(relaunched_initial.remotes[0].remote.clone())
+        .await
+        .expect("check ml-dsa-65 connectivity");
     let servers = phone
         .servers_until(|servers| {
             servers
@@ -689,12 +713,18 @@ async fn a_way_that_does_not_answer_reads_as_not_answering() {
             .await,
         PairingOutcome::Paired { .. }
     ));
+    let initial = phone.servers().await;
+    phone
+        .core
+        .check_connectivity(initial.remotes[0].remote.clone())
+        .await
+        .expect("check ways connectivity");
     let servers = phone
         .servers_until(|servers| {
             servers.remotes[0]
                 .ways
                 .iter()
-                .all(|way| way.state != WayState::Checking)
+                .all(|way| !matches!(way.state, WayState::NotChecked | WayState::Checking))
         })
         .await;
     let ways = &servers.remotes[0].ways;
@@ -733,6 +763,11 @@ async fn a_slow_way_answering_late_leaves_the_outlook_at_the_remote_paired_since
             .await,
         PairingOutcome::Paired { .. }
     ));
+    // Start a slow Check connectivity on `first` before pairing `second`; when
+    // the slow way settles, the Outlook stays on `second`.
+    let first_key = phone.servers().await.remotes[0].remote.clone();
+    let check_core = phone.core.clone();
+    let check_first = tokio::spawn(async move { check_core.check_connectivity(first_key).await });
     let invite = second
         .invite(vec![Way::Direct(second.serving_address())])
         .await;
@@ -745,6 +780,10 @@ async fn a_slow_way_answering_late_leaves_the_outlook_at_the_remote_paired_since
     ));
 
     // The first Remote's slow way is heard from after the second is paired.
+    check_first
+        .await
+        .expect("check task completed")
+        .expect("check succeeded");
     phone
         .servers_until(|servers| {
             servers.remotes.iter().any(|remote| {
@@ -873,7 +912,10 @@ async fn what_a_replaced_pairings_slow_way_says_is_not_shown_of_the_pairing_in_i
         PairingOutcome::Paired { .. }
     ));
     // Paired again at once, under the same name, by a way of its own, while
-    // the first Pairing's slow way is still being asked.
+    // the first Pairing's slow Check connectivity is still running.
+    let first_key = phone.servers().await.remotes[0].remote.clone();
+    let check_core = phone.core.clone();
+    let _slow_check = tokio::spawn(async move { check_core.check_connectivity(first_key).await });
     let after = Gate::open(server.serving_address()).await;
     let invite = server.invite(vec![Way::Direct(after.address())]).await;
     assert!(matches!(
@@ -883,6 +925,12 @@ async fn what_a_replaced_pairings_slow_way_says_is_not_shown_of_the_pairing_in_i
             .await,
         PairingOutcome::Paired { .. }
     ));
+    let new_key = phone.servers().await.remotes[0].remote.clone();
+    phone
+        .core
+        .check_connectivity(new_key)
+        .await
+        .expect("check replacement pairing");
     let answering = |servers: &shaman_thin_client::Servers| {
         servers.remotes.len() == 1
             && servers.remotes[0].ways.len() == 1
@@ -1202,15 +1250,11 @@ async fn lost_commit_reply_during_replacement_preserves_previous_pairing_across_
             name: DESK.to_owned()
         }
     );
-    // Wait for initial pairing's background way probe to finish before resetting counters.
-    phone
-        .servers_until(|servers| {
-            servers
-                .remotes
-                .first()
-                .is_some_and(|r| r.ways.iter().all(|w| w.state != WayState::Checking))
-        })
-        .await;
+    // No background way probe runs after pairing; counters are immediately quiet.
+    assert_eq!(
+        phone.servers().await.remotes[0].ways[0].state,
+        WayState::NotChecked
+    );
 
     server.reset_counters();
     server.set_drop_reply_after_spend(true);

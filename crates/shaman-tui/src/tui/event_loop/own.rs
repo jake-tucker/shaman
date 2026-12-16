@@ -10,7 +10,6 @@
 use std::{collections::HashMap, future::Future, time::Duration};
 
 use anyhow::Result;
-use futures_util::StreamExt;
 use shaman_client_runtime::{Client, OwnRequestContext, Refusals, Whereabouts};
 use tokio::{sync::mpsc::UnboundedSender, task::JoinHandle};
 
@@ -515,6 +514,9 @@ impl TuiClient {
             }
             ApplicationTransition::RemoveRemote(name) => {
                 spawn_remote_removal(managed.administration(), name, pairing());
+            }
+            ApplicationTransition::CheckRemoteConnectivity(name) => {
+                spawn_check_connectivity(managed.administration(), name, pairing());
             }
             ApplicationTransition::AnswerOffer { id, answer } => {
                 let commands = managed.administration();
@@ -1302,6 +1304,9 @@ fn spawn_machine_finding(
     });
 }
 
+/// Lists saved Remotes passively without initiating network diagnostic probes
+/// (ADR-0124, #1176). Connectivity is checked only on explicit `Check
+/// connectivity` (`spawn_check_connectivity`).
 fn spawn_remote_listing(commands: Administration, results: Answers<PairingResult>) {
     tokio::spawn(async move {
         let remotes = match commands.list_remotes().await {
@@ -1311,32 +1316,25 @@ fn spawn_remote_listing(commands: Administration, results: Answers<PairingResult
                 return;
             }
         };
-        if results
-            .send(PairingResult::RemotesListed(remotes.clone()))
-            .is_err()
-        {
-            return;
-        }
-        let mut probes = futures_util::stream::iter(remotes)
-            .map(|remote| {
-                let commands = commands.clone();
-                async move {
-                    let result = commands
-                        .probe_remote(&remote.name)
-                        .await
-                        .map_err(|error| error.to_string());
-                    (remote.name, result)
-                }
-            })
-            .buffer_unordered(8);
-        while let Some((name, result)) = probes.next().await {
-            if results
-                .send(PairingResult::RemoteProbed { name, result })
-                .is_err()
-            {
-                return;
-            }
-        }
+        let _ = results.send(PairingResult::RemotesListed(remotes));
+    });
+}
+
+/// Runs one explicit bounded connectivity check for `name` (independent of
+/// active session/catalog streams), bounded by the shared 10 s deadline
+/// (ADR-0124, Spec #1168).
+fn spawn_check_connectivity(
+    commands: Administration,
+    name: String,
+    results: Answers<PairingResult>,
+) {
+    tokio::spawn(async move {
+        let deadline = shaman_client_model::connectivity::CHECK_TOTAL_DEADLINE;
+        let result = match tokio::time::timeout(deadline, commands.probe_remote(&name)).await {
+            Ok(outcome) => outcome.map_err(|error| error.to_string()),
+            Err(_) => Err("connectivity check timed out".to_owned()),
+        };
+        let _ = results.send(PairingResult::RemoteProbed { name, result });
     });
 }
 

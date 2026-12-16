@@ -116,6 +116,18 @@ async fn a_remote_renamed_keeps_its_pairing_and_what_was_remembered_for_it() {
         .outlook_until(|outlook| standing(outlook) == Some(("desk", "desk · shaman")))
         .await;
     let peers = desk.peers().await;
+    let desk_key = reference(&phone, "desk").await;
+    let lab_key = reference(&phone, "lab").await;
+    phone
+        .core
+        .check_connectivity(desk_key.clone())
+        .await
+        .expect("check desk connectivity");
+    phone
+        .core
+        .check_connectivity(lab_key)
+        .await
+        .expect("check lab connectivity");
     phone
         .servers_until(|servers| {
             servers
@@ -126,7 +138,6 @@ async fn a_remote_renamed_keeps_its_pairing_and_what_was_remembered_for_it() {
         .await;
     let (dialled, signed) = (gate.dialled(), phone.signed());
 
-    let desk_key = reference(&phone, "desk").await;
     phone
         .core
         .rename_remote(desk_key.clone(), " study ".to_owned())
@@ -201,23 +212,47 @@ async fn a_remote_renamed_keeps_its_pairing_and_what_was_remembered_for_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_way_that_did_not_answer_is_asked_again_while_the_sheet_listing_it_is_up() {
-    let desk = ServingServer::start("thin-asked-again").await;
+async fn servers_view_is_passive_and_explicit_check_connectivity_updates_ways() {
+    let desk = ServingServer::start("thin-explicit-check").await;
     let gate = Gate::open(desk.serving_address()).await;
     let phone = Phone::new();
     pair_by(&phone, &desk, Way::Direct(gate.address()), "desk").await;
-    // The app is opened as nothing reaches it.
+    // The app is opened while the way is closed: passive Servers view does NOT
+    // poll automatically; ways read NotChecked until Check connectivity runs.
     gate.shut_now();
     let phone = phone.relaunched();
     let reads = |servers: &shaman_thin_client::Servers, state| {
         servers.remotes[0].ways.iter().all(|way| way.state == state)
     };
     let sheet = phone.hear_servers();
+    let initial = phone.servers().await;
+    assert!(
+        reads(&initial, WayState::NotChecked),
+        "opening Servers must be strictly passive: {initial:?}"
+    );
+    assert!(!initial.discovery_status.to_lowercase().contains("udp"));
+
+    // Explicit Check connectivity while shut reports NotAnswering.
+    let desk_key = reference(&phone, "desk").await;
+    phone
+        .core
+        .check_connectivity(desk_key.clone())
+        .await
+        .expect("check while shut");
     phone
         .servers_until(|servers| reads(servers, WayState::NotAnswering))
         .await;
 
+    // Opening the gate does NOT flip the sheet automatically (no background polling);
+    // calling Check connectivity concurrently from two callers coalesces cleanly
+    // and updates the sheet to Answering.
     gate.open_now();
+    let (first, second) = tokio::join!(
+        phone.core.check_connectivity(desk_key.clone()),
+        phone.core.check_connectivity(desk_key.clone()),
+    );
+    first.expect("first coalesced check");
+    second.expect("second coalesced check");
     tokio::time::timeout(support::PROGRESS_DEADLINE, async {
         while !sheet
             .heard()
@@ -228,10 +263,94 @@ async fn a_way_that_did_not_answer_is_asked_again_while_the_sheet_listing_it_is_
         }
     })
     .await
-    .expect("it answers now, and the sheet says so");
+    .expect("explicit check reports answering");
+
+    // Network path change expires prior check results back to NotChecked.
+    phone
+        .core
+        .network_path_updated(shaman_thin_client::NetworkPathUpdate {
+            has_path: true,
+            interface_signature: "utun0:1:vpn".to_owned(),
+            has_vpn: true,
+        });
+    phone
+        .servers_until(|servers| reads(servers, WayState::NotChecked))
+        .await;
+
+    // Confirmed iOS local network denial surfaces the Settings remedy passively.
+    let _ = phone
+        .core
+        .report_lan_discovery_permission(shaman_thin_client::LanDiscoveryPermission::Denied);
+    let denied = phone
+        .servers_until(|servers| servers.discovery_remedy.is_some())
+        .await;
+    assert_eq!(denied.discovery_status, "local network access denied");
+    assert!(
+        denied
+            .discovery_remedy
+            .as_deref()
+            .is_some_and(|remedy| remedy.to_lowercase().contains("local network"))
+    );
 
     drop(sheet);
     desk.shutdown().await;
+    phone.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn check_connectivity_reports_wrong_pin_without_revoking_saved_pairing() {
+    let desk = ServingServer::start("thin-wrong-pin-desk").await;
+    let impostor = ServingServer::start("thin-wrong-pin-impostor").await;
+    let phone = Phone::new();
+    let invite = desk
+        .invite(vec![
+            Way::Direct(desk.serving_address()),
+            Way::Direct(impostor.serving_address()),
+        ])
+        .await;
+    assert_eq!(
+        phone
+            .window
+            .confirm_pairing(invite, "desk".to_owned(), "Pocket".to_owned())
+            .await,
+        PairingOutcome::Paired {
+            name: "desk".to_owned()
+        }
+    );
+
+    let desk_key = reference(&phone, "desk").await;
+    phone
+        .core
+        .check_connectivity(desk_key)
+        .await
+        .expect("check connectivity");
+    let servers = phone
+        .servers_until(|servers| {
+            servers.remotes.first().is_some_and(|row| {
+                row.ways.len() == 2
+                    && row.ways[0].state == WayState::Answering
+                    && row.ways[1].state == WayState::WrongPin
+            })
+        })
+        .await;
+    let row = &servers.remotes[0];
+    assert_eq!(row.fingerprint, desk.fingerprint());
+    assert_eq!(row.ways[1].words, "wrong server identity");
+    let note = row
+        .wrong_pin_note
+        .as_deref()
+        .expect("wrong-pin guidance shown");
+    assert!(
+        !note.to_lowercase().contains("revoked"),
+        "wrong pin must never say revoked: {note}"
+    );
+    assert!(
+        note.to_lowercase().contains("saved pairing"),
+        "wrong pin must state saved pairing is intact: {note}"
+    );
+
+    desk.shutdown().await;
+    impostor.shutdown().await;
     phone.shutdown();
 }
 

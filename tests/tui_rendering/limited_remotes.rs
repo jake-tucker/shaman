@@ -116,12 +116,12 @@ fn connect_says_what_each_remote_lets_this_side_do() {
             .find(|row| row.contains(&format!("{name}  ")))
             .unwrap_or_else(|| panic!("{name} is listed"))
     };
-    assert!(row(&application, "attic").contains("Checking… · Paused"));
+    assert!(row(&application, "attic").contains("Available · Paused"));
     assert!(row(&application, "desk").contains("· Operate · routine"));
     assert!(
         row(&application, "old")
             .trim_matches(|character: char| character == '│' || character.is_whitespace())
-            .ends_with("Checking…"),
+            .ends_with("Available"),
         "nothing is said of one that says nothing"
     );
     assert!(row(&application, "studio").contains("· Full"));

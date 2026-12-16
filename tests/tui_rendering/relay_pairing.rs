@@ -335,7 +335,10 @@ fn serve_offers_each_relay_served_through_and_logged_in_at_and_the_invite_carrie
 
     let ways = rendered_application_rows(&application).join("\n");
     assert!(ways.contains("Choose invite addresses"), "{ways}");
-    assert!(ways.contains("[x] 10.0.0.8:7777"), "{ways}");
+    assert!(
+        ways.contains("[x] Automatic direct ways (10.0.0.8:7777)"),
+        "{ways}"
+    );
     assert!(ways.contains(&format!("[x] Relay {COMPANY}")), "{ways}");
     assert!(
         ways.contains(&format!("[-] Relay {HOME} · login needed")),
@@ -435,7 +438,10 @@ fn serve_offers_no_address_while_the_listener_is_off_and_follows_it_as_it_turns(
     deliver_settings(&mut application, listening(true));
     deliver_listener(&mut application, open_at(7777));
     let ways = prose(&application);
-    assert!(ways.contains("[x] 10.0.0.8:7777"), "{ways}");
+    assert!(
+        ways.contains("[x] Automatic direct ways (10.0.0.8:7777)"),
+        "{ways}"
+    );
     assert!(!ways.contains(LISTENER_OFF), "{ways}");
 
     // Closed again before the Invite is issued, it offers it no more.
@@ -584,7 +590,10 @@ fn serve_opened_after_the_listener_could_not_open_offers_its_addresses_once_it_l
 
         deliver_listener(&mut application, open_at(9000));
         let shown = prose_at(&application, width);
-        assert!(shown.contains("[x] 10.0.0.8:9000"), "{shown}");
+        assert!(
+            shown.contains("[x] Automatic direct ways (10.0.0.8:9000)"),
+            "{shown}"
+        );
         assert!(!shown.contains(LISTENER_FAILED), "{shown}");
         let (_, issuance) = issuance(press(&mut application, KeyCode::Enter));
         assert_eq!(
@@ -667,7 +676,8 @@ fn an_invite_the_server_refuses_says_why_and_keeps_the_ways_chosen() {
             "the refusal is wrapped whole at {width} columns: {shown}"
         );
         assert!(
-            shown.contains("[ ] 10.0.0.8:7777") && shown.contains(&format!("[x] Relay {COMPANY}")),
+            shown.contains("[ ] Automatic direct ways (omitted from this invite)")
+                && shown.contains(&format!("[x] Relay {COMPANY}")),
             "the ways stay as the reader chose them: {shown}"
         );
         assert!(
@@ -1724,7 +1734,7 @@ fn a_late_serving_preparation_lands_nowhere() {
         .expect("take the late failure");
     let shown = prose(&application);
     assert!(
-        shown.contains("[ ] 10.0.0.8:7777") && shown.contains("[x] 10.0.0.9:7777"),
+        shown.contains("[ ] Automatic direct ways (omitted from this invite)"),
         "what the reader left out stays left out: {shown}"
     );
     assert!(!shown.contains("could not list"), "{shown}");
@@ -2459,7 +2469,10 @@ fn putting_a_relay_right_leaves_every_other_choice_as_the_reader_made_it() {
     relisted(&mut application, asked, 2, served);
 
     let shown = prose(&application);
-    assert!(shown.contains("[ ] 10.0.0.8:7777"), "{shown}");
+    assert!(
+        shown.contains("[ ] Automatic direct ways (omitted from this invite)"),
+        "{shown}"
+    );
     assert!(shown.contains(&format!("[ ] Relay {COMPANY}")), "{shown}");
     assert!(shown.contains(&format!("[x] Relay {HOME}")), "{shown}");
     press(&mut application, KeyCode::Char(' '));

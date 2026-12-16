@@ -232,6 +232,9 @@ pub struct ClientModel {
     /// How this machine's own Server's identity key stands, as its lifecycle
     /// stream last said.
     identity_standing: Option<shaman_protocol::IdentityStanding>,
+    /// How this machine's own Server's Serving TCP listener stands, as its
+    /// lifecycle stream last said.
+    serving_listener: shaman_protocol::ListenerState,
     /// The per-tree Subagent subscription followed for the open Session.
     pub(crate) subagent_tree: SubagentTreeFollow,
     /// The Subagent Picker's selection state.
@@ -345,6 +348,7 @@ impl ClientModel {
             announcements: OpenSessionAnnouncements::default(),
             local_onboarded: None,
             identity_standing: None,
+            serving_listener: shaman_protocol::ListenerState::Off,
         }
     }
 
@@ -1567,6 +1571,16 @@ impl ClientModel {
 
     pub(crate) fn hear_identity_standing(&mut self, standing: shaman_protocol::IdentityStanding) {
         self.identity_standing = Some(standing);
+    }
+
+    /// How this machine's own Server's Serving TCP listener stands, as last
+    /// reported by its lifecycle stream.
+    pub fn serving_listener(&self) -> &shaman_protocol::ListenerState {
+        &self.serving_listener
+    }
+
+    pub(crate) fn hear_serving_listener(&mut self, state: shaman_protocol::ListenerState) {
+        self.serving_listener = state;
     }
 
     /// The Session the main view has open.

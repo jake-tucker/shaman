@@ -119,6 +119,7 @@ impl Serving {
                 port: 0,
                 bind_address: Ipv4Addr::LOCALHOST.into(),
                 relays: Vec::new(),
+                ..ServingSettings::default()
             })
             .await
             .unwrap();

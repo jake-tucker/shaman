@@ -475,8 +475,12 @@ pub enum SemanticCommandId {
     ServeCopyFingerprint,
     /// Reveals or hides the selected peer's saved identity details in `/serve`.
     ServeTogglePeerDetails,
-    /// Reveals or hides the selected remote's saved identity details in `/connect`.
+    /// Regenerates a stale invite in `/serve` with current direct ways.
+    ServeRegenerateInvite,
+    /// Reveals or hides the selected remote's passive connection and identity details in `/connect`.
     ConnectToggleRemoteDetails,
+    /// Runs an explicit bounded Check connectivity probe for the selected remote in `/connect`.
+    ConnectCheckConnectivity,
     /// Copies the full fingerprint shown in `/connect` preview or remote details.
     ConnectCopyFingerprint,
     /// Moves backward in the inline first-use identity step.
@@ -1097,7 +1101,9 @@ impl SemanticCommandId {
             Self::ServeToggleFingerprint => "serve.identity.toggle-fingerprint",
             Self::ServeCopyFingerprint => "serve.identity.copy-fingerprint",
             Self::ServeTogglePeerDetails => "serve.peer.toggle-details",
+            Self::ServeRegenerateInvite => "serve.invite.regenerate",
             Self::ConnectToggleRemoteDetails => "connect.remote.toggle-details",
+            Self::ConnectCheckConnectivity => "connect.remote.check-connectivity",
             Self::ConnectCopyFingerprint => "connect.fingerprint.copy",
             Self::IdentityStepPrevious => "identity.step.previous",
             Self::IdentityStepNext => "identity.step.next",

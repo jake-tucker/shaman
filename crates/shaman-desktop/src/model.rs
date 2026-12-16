@@ -1082,6 +1082,7 @@ impl Window {
             }
         }
         self.access_told(asks);
+        self.reconcile_remote_checks();
         let listed = self.model.remotes().listed().to_vec();
         let requests = self.model.sidebar_mut().take_remotes(&listed);
         let catalog_origins = self.catalog_origins();

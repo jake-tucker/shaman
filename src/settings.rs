@@ -62,8 +62,8 @@ use crate::protocol::{
     NATIVE_PROVIDER_IDS, ProviderId, SettingMutation, SettingScope, SettingsDiagnostic,
     SettingsDiagnosticSeverity, SettingsSnapshot, holdable_relay_addresses,
     settings::{
-        MINIMUM_BROKER_CAP, MINIMUM_SIDE_COLUMN_WIDTH, SERVING_RELAYS_LIST, SettingChoice,
-        SettingDescriptor, TextListSettingChoice, WORKSPACE_ROOTS_LIST,
+        MINIMUM_BROKER_CAP, MINIMUM_SIDE_COLUMN_WIDTH, SERVING_HOSTNAMES_LIST, SERVING_RELAYS_LIST,
+        SettingChoice, SettingDescriptor, TextListSettingChoice, WORKSPACE_ROOTS_LIST,
         WRITING_STYLE_INSTRUCTIONS_TEXT, keys::*,
     },
 };
@@ -511,6 +511,20 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
                 })
             },
         },
+        SettingMutation::ServingHostnames { .. } => ServerDeclaration {
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_serving_hostnames(value, &mut settings.serving.hostnames)
+            },
+        },
+        SettingMutation::ServingDiscovery { .. } => ServerDeclaration {
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |discovery| {
+                    settings.serving.discovery = discovery;
+                })
+            },
+        },
         SettingMutation::ForgeHosts { .. } => ServerDeclaration {
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| apply_forge_hosts(value, &mut settings.forge.hosts),
@@ -856,6 +870,57 @@ fn apply_list(
         })
         .collect();
     write(taken);
+    if ignored.is_empty() {
+        Applied::Whole
+    } else {
+        Applied::Partly(ignored)
+    }
+}
+
+/// Validates `serving.hostnames` from a Config Document using `#506`'s shared
+/// hostname parser, preserving first display spelling while deduplicating by
+/// canonical ASCII + port mode and capping at `MAX_DIRECT_HOSTNAMES` (16).
+fn apply_serving_hostnames(value: &Value, hostnames: &mut Vec<String>) -> Applied {
+    let Value::Array(entries) = value else {
+        return Applied::Refused;
+    };
+    let mut ignored = Vec::new();
+    let mut taken = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let Some(text) = entry.as_str() else {
+            let fault = SERVING_HOSTNAMES_LIST.fault(None);
+            ignored.push(format!("ignored entry {} because it {fault}", index + 1));
+            continue;
+        };
+        let spec = match crate::protocol::HostnameSpec::parse(text) {
+            Ok(spec) => spec,
+            Err(error) => {
+                ignored.push(format!(
+                    "ignored entry {} because it cannot be used: {error}",
+                    index + 1
+                ));
+                continue;
+            }
+        };
+        if !seen.insert(spec.canonical_key()) {
+            ignored.push(format!(
+                "ignored entry {} because an earlier entry already names the same hostname",
+                index + 1
+            ));
+            continue;
+        }
+        if taken.len() >= crate::protocol::MAX_DIRECT_HOSTNAMES {
+            ignored.push(format!(
+                "ignored entry {} because at most {} serving hostnames are allowed",
+                index + 1,
+                crate::protocol::MAX_DIRECT_HOSTNAMES
+            ));
+            continue;
+        }
+        taken.push(spec.to_string());
+    }
+    *hostnames = taken;
     if ignored.is_empty() {
         Applied::Whole
     } else {
@@ -1410,6 +1475,8 @@ fn pin_for(mutation: &SettingMutation) -> (Cow<'static, str>, Option<Value>) {
         SettingMutation::ServingPort { value } => (SERVING_PORT, pinned(value)),
         SettingMutation::ServingBindAddress { value } => (SERVING_BIND_ADDRESS, pinned(value)),
         SettingMutation::ServingRelays { value } => (SERVING_RELAYS, pinned(value)),
+        SettingMutation::ServingHostnames { value } => (SERVING_HOSTNAMES, pinned(value)),
+        SettingMutation::ServingDiscovery { value } => (SERVING_DISCOVERY, pinned(value)),
         SettingMutation::ForgeHosts { value } => (FORGE_HOSTS, pinned(value)),
         SettingMutation::ServerDescription { value } => (SERVER_DESCRIPTION, pinned(value)),
         SettingMutation::BrokerEnabled { value } => (BROKER_ENABLED, pinned(value)),
@@ -2345,6 +2412,9 @@ mod tests {
                 "a list of https:// addresses each naming a relay's host, or http:// ones on this \
                  machine's loopback"
                     .to_owned(),
+                "a list of up to 16 hostnames (HOST or HOST:PORT), without IP addresses or URLs"
+                    .to_owned(),
+                "one of true or false".to_owned(),
                 // An object-valued Setting says what each of its entries holds.
                 "an object naming each host, with its enabled, preferredUser and sshAliases"
                     .to_owned(),
@@ -2850,6 +2920,8 @@ mod tests {
                     IpAddr::V4(Ipv4Addr::LOCALHOST)
                 },
                 relays: vec!["https://relay.example.com".to_owned()],
+                hostnames: vec!["workstation.example".to_owned()],
+                discovery: !defaults.serving.discovery,
             },
             ..defaults.clone()
         };
@@ -2872,7 +2944,9 @@ mod tests {
                 SERVING_LISTENER,
                 SERVING_PORT,
                 SERVING_BIND_ADDRESS,
-                SERVING_RELAYS
+                SERVING_RELAYS,
+                SERVING_HOSTNAMES,
+                SERVING_DISCOVERY
             ]
         );
     }
@@ -3107,7 +3181,9 @@ mod tests {
                 "serving.listener",
                 "serving.port",
                 "serving.bindAddress",
-                "serving.relays"
+                "serving.relays",
+                "serving.hostnames",
+                "serving.discovery"
             ]
         );
         assert_eq!(
@@ -3135,7 +3211,7 @@ mod tests {
         );
         assert_eq!(
             declaring(|access| access == SidekickAccess::ReadAndChange).len(),
-            SCHEMA.len() - 23
+            SCHEMA.len() - 25
         );
         for descriptor in SCHEMA {
             if let SidekickAccess::ReadOnly { why } = descriptor.sidekick {
@@ -3475,10 +3551,14 @@ mod tests {
                     .or_else(|_| numeric.accept(&(seed - 1).to_string()))
                     .expect("a numeric editor admits a number beside its seed")
             }
-            SettingChoiceSurface::TextList(list) => [ABSOLUTE_ROOT, "https://relay.example.test"]
-                .into_iter()
-                .find_map(|entry| list.accept(vec![entry.to_owned()]).ok())
-                .expect("a list takes one of the test's entries"),
+            SettingChoiceSurface::TextList(list) => [
+                ABSOLUTE_ROOT,
+                "https://relay.example.test",
+                "workstation.example",
+            ]
+            .into_iter()
+            .find_map(|entry| list.accept(vec![entry.to_owned()]).ok())
+            .expect("a list takes one of the test's entries"),
             SettingChoiceSurface::Text(text) => text
                 .accept("a few words of the test's")
                 .expect("a text editor admits a few words"),
@@ -3508,4 +3588,66 @@ mod tests {
     const RELATIVE_ELSEWHERE: &str = "/home/user/src";
     #[cfg(not(windows))]
     const RELATIVE_ELSEWHERE: &str = r"C:\Users\user\src";
+
+    #[test]
+    fn serving_hostnames_and_discovery_load_validate_dedup_cap_and_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PRIMARY_CONFIG_FILE);
+        let mut entries: Vec<String> = (1..=17).map(|n| format!("Host{n}.Example")).collect();
+        entries.insert(1, "host1.example".to_owned());
+        entries.insert(2, "192.168.1.20:7777".to_owned());
+        entries.insert(3, "2130706433".to_owned());
+        entries.insert(4, "https://edge.example".to_owned());
+        entries.insert(5, "Büro.Example.:443".to_owned());
+        let doc = serde_json::json!({
+            "serving": {
+                "hostnames": entries,
+                "discovery": false
+            }
+        });
+        fs::write(&path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+
+        let loaded = load(Some(dir.path()));
+        assert!(!loaded.settings.serving.discovery);
+        assert_eq!(
+            loaded.settings.serving.hostnames.len(),
+            crate::protocol::MAX_DIRECT_HOSTNAMES
+        );
+        assert_eq!(loaded.settings.serving.hostnames[0], "Host1.Example");
+        assert_eq!(loaded.settings.serving.hostnames[1], "Büro.Example.:443");
+        let messages: Vec<&str> = loaded
+            .diagnostics
+            .iter()
+            .filter(|d| d.key.as_deref() == Some(SERVING_HOSTNAMES))
+            .map(|d| d.message.as_str())
+            .collect();
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("already names the same hostname")),
+            "expected canonical duplicate diagnostic: {messages:?}"
+        );
+        assert!(
+            messages.iter().any(|m| m.contains("IP address")),
+            "expected IP rejection diagnostic: {messages:?}"
+        );
+        assert!(
+            messages.iter().any(|m| m.contains("URL scheme")),
+            "expected URL rejection diagnostic: {messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("at most 16 serving hostnames")),
+            "expected max-16 diagnostic: {messages:?}"
+        );
+        assert_eq!(
+            setting(SERVING_HOSTNAMES).outside_edit(),
+            OutsideEdit::AtNextStart
+        );
+        assert_eq!(
+            setting(SERVING_DISCOVERY).outside_edit(),
+            OutsideEdit::AtNextStart
+        );
+    }
 }

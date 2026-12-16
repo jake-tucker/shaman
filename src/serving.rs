@@ -4902,6 +4902,7 @@ mod tests {
             port: 0,
             bind_address: std::net::Ipv4Addr::LOCALHOST.into(),
             relays: Vec::new(),
+            ..ServingSettings::default()
         };
         // Whether the Serving side took the connection whose far end is
         // `far`: a connection it drops ends there and then.
@@ -4958,6 +4959,7 @@ mod tests {
             port: 0,
             bind_address: std::net::Ipv4Addr::LOCALHOST.into(),
             relays: Vec::new(),
+            ..ServingSettings::default()
         };
         // Whether the far end of a connection the Serving side took is still
         // open: a connection it lets go ends there and then.
@@ -5056,6 +5058,7 @@ mod tests {
             port: 0,
             bind_address: std::net::Ipv4Addr::LOCALHOST.into(),
             relays: Vec::new(),
+            ..ServingSettings::default()
         };
         let open = |far: &mut tokio::io::DuplexStream| {
             let mut byte = [0];
@@ -5139,6 +5142,7 @@ mod tests {
             port: 0,
             bind_address: std::net::Ipv4Addr::LOCALHOST.into(),
             relays: Vec::new(),
+            ..ServingSettings::default()
         };
         serving.adopt(settings.clone()).await.unwrap();
         let address = serving.address().expect("the listener opens");
@@ -6851,6 +6855,7 @@ mod tests {
                 port: 0,
                 bind_address: std::net::Ipv4Addr::LOCALHOST.into(),
                 relays: Vec::new(),
+                ..ServingSettings::default()
             })
             .await
             .expect_err("nothing Serves without the identity key");
@@ -6915,6 +6920,7 @@ mod tests {
             port: 0,
             bind_address: std::net::Ipv4Addr::LOCALHOST.into(),
             relays: Vec::new(),
+            ..ServingSettings::default()
         };
 
         store.set_available(false);
@@ -7043,6 +7049,7 @@ mod tests {
             port: 0,
             bind_address: std::net::Ipv4Addr::LOCALHOST.into(),
             relays: Vec::new(),
+            ..ServingSettings::default()
         };
         let serving = ServingController::for_tests(
             serving_data.path(),
@@ -7178,6 +7185,7 @@ mod tests {
                 port: 0,
                 bind_address: std::net::Ipv4Addr::LOCALHOST.into(),
                 relays: Vec::new(),
+                ..ServingSettings::default()
             })
             .await
             .unwrap();
@@ -7266,6 +7274,7 @@ mod tests {
                 port: 0,
                 bind_address: std::net::Ipv4Addr::LOCALHOST.into(),
                 relays: Vec::new(),
+                ..ServingSettings::default()
             })
             .await
             .unwrap();
@@ -7383,6 +7392,7 @@ mod tests {
                 port,
                 bind_address: std::net::Ipv4Addr::LOCALHOST.into(),
                 relays: Vec::new(),
+                ..ServingSettings::default()
             };
 
             let peer_material = IdentityMaterial::fresh();
@@ -7648,6 +7658,7 @@ mod tests {
                 port: 0,
                 bind_address: Ipv4Addr::LOCALHOST.into(),
                 relays: Vec::new(),
+                ..ServingSettings::default()
             })
             .await
             .unwrap();
@@ -7792,6 +7803,7 @@ mod tests {
                 port: 0,
                 bind_address: Ipv4Addr::LOCALHOST.into(),
                 relays: Vec::new(),
+                ..ServingSettings::default()
             })
             .await
             .unwrap();
@@ -8021,6 +8033,7 @@ mod tests {
                 port: 0,
                 bind_address: Ipv4Addr::LOCALHOST.into(),
                 relays: Vec::new(),
+                ..ServingSettings::default()
             })
             .await
             .unwrap();
@@ -8254,6 +8267,7 @@ mod tests {
                 port: 0,
                 bind_address: Ipv4Addr::LOCALHOST.into(),
                 relays: Vec::new(),
+                ..ServingSettings::default()
             })
             .await
             .unwrap();
@@ -8390,6 +8404,7 @@ mod tests {
                 port: 0,
                 bind_address: Ipv4Addr::LOCALHOST.into(),
                 relays: Vec::new(),
+                ..ServingSettings::default()
             })
             .await
             .unwrap();
@@ -8439,6 +8454,7 @@ mod tests {
                 port: 0,
                 bind_address: Ipv4Addr::LOCALHOST.into(),
                 relays: Vec::new(),
+                ..ServingSettings::default()
             })
             .await
             .unwrap();
@@ -8494,6 +8510,7 @@ mod tests {
                 port: 0,
                 bind_address: Ipv4Addr::LOCALHOST.into(),
                 relays: Vec::new(),
+                ..ServingSettings::default()
             })
             .await
             .unwrap();
@@ -8563,6 +8580,7 @@ mod tests {
                 port: 0,
                 bind_address: Ipv4Addr::LOCALHOST.into(),
                 relays: Vec::new(),
+                ..ServingSettings::default()
             })
             .await
             .unwrap();
@@ -8685,6 +8703,7 @@ mod tests {
                     port: 0,
                     bind_address: Ipv4Addr::LOCALHOST.into(),
                     relays: Vec::new(),
+                    ..ServingSettings::default()
                 })
                 .await
                 .unwrap();
@@ -8908,6 +8927,7 @@ mod tests {
                 port: 0,
                 bind_address: Ipv4Addr::LOCALHOST.into(),
                 relays: Vec::new(),
+                ..ServingSettings::default()
             })
             .await
             .unwrap();

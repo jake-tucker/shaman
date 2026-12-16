@@ -39,9 +39,12 @@ async fn serving_standing(State(state): State<AppState>, headers: HeaderMap) -> 
     if !is_authenticated(&headers, &state.descriptor.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    let serving = state.settings.borrow().settings.serving.clone();
     Json(ServingStanding {
-        enabled: state.settings.borrow().settings.serving.enabled,
+        enabled: serving.enabled,
         listener: state.serving.listener().borrow().clone(),
+        hostnames: serving.hostnames,
+        discovery: serving.discovery,
     })
     .into_response()
 }

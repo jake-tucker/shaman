@@ -325,9 +325,10 @@ pub(crate) async fn confirm(
         tracing::warn!("a pairing was made but this phone's records were not kept: {error}");
     }
     inner.listing.follow(&inner.remotes.held());
-    let asked = inner.clone();
-    let asked_name = name.clone();
-    tokio::spawn(async move { asked.remotes.ask_ways(&asked_name).await });
+    // Newly paired Remotes start passive until the user runs Check connectivity
+    // (ADR-0124, #1176).
+    inner.remotes.forget_ways(&name);
+    inner.remotes.refresh();
     PairingOutcome::Paired { name }
 }
 

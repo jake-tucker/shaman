@@ -1,0 +1,643 @@
+//! Passive Serving status and Paired remotes connectivity sections inside the
+//! `Orchestration` settings group (Spec #1168 Phase 1, ADRs 0119/0120/0124,
+//! #1176).
+//!
+//! Opening either section is strictly passive: it reads only what the Server
+//! has already pushed (`serving_listener`, `effective_settings`, `remotes`)
+//! and never starts automatic diagnostic polling. An explicit **Check
+//! connectivity** action runs a bounded, coalesced check per remote without
+//! interfering with active sessions.
+
+use std::collections::{HashMap, HashSet};
+
+use rune::{El, LiveRegion, Tx, col, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
+use shaman_client_model::{
+    connection::{relay_login_command, unreachable_reason_actionable_in_full},
+    connectivity::{
+        ALL_PEER_DISCLOSURE, BrowsingDiscoveryState, CHECK_CONNECTIVITY_LABEL,
+        PAUSED_ACCESS_REMEDY, PassiveRemoteDetails, PassiveServingSummary, PresentedWay,
+        PresentedWayOrigin, PresentedWayStanding, WRONG_PIN_ATTEMPT_MESSAGE,
+    },
+    identity_copy::describe_saved_identity,
+    status::StatusRole,
+};
+use shaman_protocol::{Remote, RemoteHealth, RemoteStatus, UnreachableReason, Way};
+
+use crate::run::Ask;
+use crate::run::own::{OwnRequest, ProviderFailure};
+use crate::theme;
+use crate::window::Window;
+
+/// Element keys for the passive Serving status section.
+pub(crate) const SUMMARY_SECTION_KEY: &str = "settings-serving-summary";
+pub(crate) const SUMMARY_HEADING_KEY: &str = "settings-serving-summary-heading";
+pub(crate) const SUMMARY_TCP_KEY: &str = "settings-serving-summary-tcp";
+pub(crate) const SUMMARY_DISCOVERY_KEY: &str = "settings-serving-summary-discovery";
+pub(crate) const SUMMARY_HOSTNAMES_KEY: &str = "settings-serving-summary-hostnames";
+pub(crate) const SUMMARY_DISCLOSURE_KEY: &str = "settings-serving-summary-disclosure";
+
+/// Element keys for the passive Paired remotes connectivity section.
+pub(crate) const REMOTES_SECTION_KEY: &str = "settings-remotes";
+pub(crate) const REMOTES_HEADING_KEY: &str = "settings-remotes-heading";
+pub(crate) const REMOTES_EMPTY_KEY: &str = "settings-remotes-empty";
+
+pub(crate) const SUMMARY_HEADING: &str = "Serving status";
+pub(crate) const REMOTES_HEADING: &str = "Paired remotes";
+pub(crate) const NO_REMOTES: &str =
+    "No paired remotes yet. Pair another machine from `/connect` or `shaman pair`.";
+
+pub(crate) fn remote_row_key(name: &str) -> String {
+    format!("settings-remote-{name}")
+}
+
+pub(crate) fn remote_part_key(name: &str, part: &str) -> String {
+    format!("settings-remote-{name}-{part}")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RemoteObservation {
+    ways: Vec<Way>,
+    base_status: RemoteStatus,
+    health: Result<RemoteHealth, String>,
+    wrong_pin: bool,
+}
+
+/// Transient view state for the passive Serving status and Paired remotes
+/// sections inside `Orchestration` settings.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ServingView {
+    /// Remote whose passive details drawer is expanded.
+    expanded_remote: Option<String>,
+    /// Remotes with an explicit Check connectivity request currently in flight
+    /// (coalesced per remote).
+    checking_remotes: HashSet<String>,
+    /// Latest Check connectivity result per remote, expired automatically
+    /// whenever the remote's ways or status change.
+    observations: HashMap<String, RemoteObservation>,
+    /// Remote whose full fingerprint was copied most recently.
+    copied_fingerprint: Option<String>,
+    /// Optional local-network permission override for browsing discovery
+    /// presentation (defaults to `InactivePreCutover` until Phase 1 cutover).
+    browsing_discovery: Option<BrowsingDiscoveryState>,
+    next_request_id: u64,
+}
+
+impl ServingView {
+    pub(super) fn clear(&mut self) {
+        *self = Self {
+            next_request_id: self.next_request_id,
+            ..Self::default()
+        };
+    }
+
+    fn take_request_id(&mut self) -> u64 {
+        self.next_request_id += 1;
+        self.next_request_id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_browsing_discovery_for_test(&mut self, state: BrowsingDiscoveryState) {
+        self.browsing_discovery = Some(state);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_wrong_pin_for_test(&mut self, remote: &Remote) {
+        self.observations.insert(
+            remote.name.clone(),
+            RemoteObservation {
+                ways: remote.ways.clone(),
+                base_status: remote.status,
+                health: Err(WRONG_PIN_ATTEMPT_MESSAGE.to_owned()),
+                wrong_pin: true,
+            },
+        );
+    }
+}
+
+impl Window {
+    /// Toggles the passive details panel for paired remote `name` without
+    /// initiating any network probe.
+    pub(crate) fn toggle_remote_details(&mut self, name: &str) {
+        let expanded = &mut self.settings.serving.expanded_remote;
+        if expanded.as_deref() == Some(name) {
+            *expanded = None;
+        } else {
+            *expanded = Some(name.to_owned());
+        }
+    }
+
+    /// Starts an explicit, bounded, coalesced connectivity check for `name`.
+    /// Duplicate clicks while a check is already in flight for `name` are
+    /// coalesced into the active check.
+    pub(crate) fn check_remote_connectivity(&mut self, name: &str) {
+        if !self
+            .settings
+            .serving
+            .checking_remotes
+            .insert(name.to_owned())
+        {
+            return;
+        }
+        let request_id = self.settings.serving.take_request_id();
+        self.reply(vec![Ask::Own(OwnRequest::CheckRemoteConnectivity {
+            request_id,
+            remote: name.to_owned(),
+        })]);
+    }
+
+    /// Applies the answer to [`OwnRequest::CheckRemoteConnectivity`].
+    pub(crate) fn land_remote_connectivity_checked(
+        &mut self,
+        remote: String,
+        result: Result<RemoteHealth, ProviderFailure>,
+    ) {
+        self.settings.serving.checking_remotes.remove(&remote);
+        let Some(listed) = self.model.remotes().named(&remote) else {
+            self.settings.serving.observations.remove(&remote);
+            return;
+        };
+        let ways = listed.ways.clone();
+        let base_status = listed.status;
+        let wrong_pin = matches!(
+            &result,
+            Err(failure) if failure.message.to_lowercase().contains("identity key did not match")
+        );
+        self.settings.serving.observations.insert(
+            remote,
+            RemoteObservation {
+                ways,
+                base_status,
+                health: result.map_err(|failure| failure.message),
+                wrong_pin,
+            },
+        );
+    }
+
+    /// Expires cached Check connectivity observations whenever a remote is
+    /// removed or its ways/status change (ADR-0124, #1176).
+    pub(crate) fn reconcile_remote_checks(&mut self) {
+        let listed = self.model.remotes().listed();
+        let by_name: HashMap<&str, &Remote> = listed
+            .iter()
+            .map(|remote| (remote.name.as_str(), remote))
+            .collect();
+        self.settings.serving.observations.retain(|name, obs| {
+            by_name
+                .get(name.as_str())
+                .is_some_and(|remote| remote.ways == obs.ways && remote.status == obs.base_status)
+        });
+        self.settings
+            .serving
+            .checking_remotes
+            .retain(|name| by_name.contains_key(name.as_str()));
+        if let Some(expanded) = &self.settings.serving.expanded_remote
+            && !by_name.contains_key(expanded.as_str())
+        {
+            self.settings.serving.expanded_remote = None;
+        }
+    }
+
+    /// Copies the complete 64-hex fingerprint of paired remote `name`.
+    pub(crate) fn copy_remote_fingerprint(&mut self, name: &str, tx: &mut Tx) {
+        let Some(remote) = self.model.remotes().named(name) else {
+            return;
+        };
+        self.services.clipboard.copy(tx, remote.fingerprint.clone());
+        self.settings.serving.copied_fingerprint = Some(name.to_owned());
+    }
+}
+
+/// Renders the passive **Serving status** section inside `Orchestration`
+/// settings showing actual TCP listener state, LAN discovery state, configured
+/// hostnames, and all-peer disclosure (including paused peers). Never makes
+/// UDP claims and never exposes discovery material.
+pub(super) fn summary_section(window: &Window, _stacked: bool, kit: &Kit) -> El {
+    let c = &kit.c;
+    let listener = window.model.serving_listener();
+    let serving = &window.model.settings().serving;
+    let summary = PassiveServingSummary::of(
+        serving,
+        listener,
+        serving.relays.clone(),
+        window.model.peers().len(),
+        false,
+    );
+
+    let hostnames_text = if summary.configured_hostnames.is_empty() {
+        "Configured hostnames: none".to_owned()
+    } else {
+        format!(
+            "Configured hostnames: {}",
+            summary.configured_hostnames.join(", ")
+        )
+    };
+
+    let mut card = col()
+        .w_full()
+        .min_w(0.0)
+        .padding(12.0)
+        .gap(6.0)
+        .radius(kit.radius.lg)
+        .fill(c.bg_base)
+        .border(1.0, c.border_base)
+        .child(
+            text(format!("TCP listener: {}", summary.tcp_listener.words()))
+                .key(SUMMARY_TCP_KEY)
+                .font(kit.ty.ui_medium)
+                .color(c.text_base)
+                .wrap(),
+        )
+        .child(
+            text(format!("LAN discovery: {}", summary.discovery.words()))
+                .key(SUMMARY_DISCOVERY_KEY)
+                .font(kit.ty.small)
+                .color(c.text_muted)
+                .wrap(),
+        )
+        .child(
+            text(hostnames_text)
+                .key(SUMMARY_HOSTNAMES_KEY)
+                .font(kit.ty.small)
+                .color(c.text_muted)
+                .wrap(),
+        );
+
+    if let Some(disclosure) = summary.disclosure.or_else(|| {
+        (listener.reachable_by_others() || serving.enabled).then_some(ALL_PEER_DISCLOSURE)
+    }) {
+        card = card.child(
+            text(disclosure)
+                .key(SUMMARY_DISCLOSURE_KEY)
+                .font(kit.ty.small)
+                .color(theme::role(kit, StatusRole::Warning))
+                .wrap(),
+        );
+    }
+
+    col()
+        .key(SUMMARY_SECTION_KEY)
+        .role("region")
+        .label(SUMMARY_HEADING)
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .pt(8.0)
+        .pb(8.0)
+        .gap(8.0)
+        .child(
+            text(SUMMARY_HEADING)
+                .key(SUMMARY_HEADING_KEY)
+                .font(kit.ty.ui_medium)
+                .color(c.text_base)
+                .px(8.0),
+        )
+        .child(card)
+}
+
+/// Renders the passive **Paired remotes** section inside `Orchestration`
+/// settings with separate connection, access, LAN discovery, and ways display
+/// plus explicit bounded coalesced **Check connectivity**.
+pub(super) fn remotes_section(window: &Window, _stacked: bool, kit: &Kit) -> El {
+    let c = &kit.c;
+    let remotes = window.model.remotes().listed();
+
+    let mut section = col()
+        .key(REMOTES_SECTION_KEY)
+        .role("region")
+        .label(REMOTES_HEADING)
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .pt(8.0)
+        .pb(16.0)
+        .gap(8.0)
+        .child(
+            text(REMOTES_HEADING)
+                .key(REMOTES_HEADING_KEY)
+                .font(kit.ty.ui_medium)
+                .color(c.text_base)
+                .px(8.0),
+        );
+
+    if remotes.is_empty() {
+        return section.child(
+            text(NO_REMOTES)
+                .key(REMOTES_EMPTY_KEY)
+                .font(kit.ty.small)
+                .color(c.text_muted)
+                .px(8.0)
+                .wrap(),
+        );
+    }
+
+    for remote in remotes {
+        section = section.child(remote_card(window, remote, kit));
+    }
+    section
+}
+
+fn remote_card(window: &Window, remote: &Remote, kit: &Kit) -> El {
+    let c = &kit.c;
+    let view = &window.settings.serving;
+    let checking = view.checking_remotes.contains(&remote.name);
+    let observation = view.observations.get(&remote.name);
+    let discovery = view
+        .browsing_discovery
+        .unwrap_or(BrowsingDiscoveryState::StagedOff);
+
+    let (effective_status, unreachable_reason, probe_error, wrong_pin) = match observation {
+        Some(obs) => match &obs.health {
+            Ok(health) => (
+                health.status,
+                health.unreachable.clone(),
+                None,
+                obs.wrong_pin,
+            ),
+            Err(message) => (
+                RemoteStatus::Unavailable,
+                None,
+                Some(message.clone()),
+                obs.wrong_pin,
+            ),
+        },
+        None => (remote.status, None, None, false),
+    };
+
+    let mut effective_remote = remote.clone();
+    effective_remote.status = effective_status;
+    let presented_ways = remote
+        .ways
+        .iter()
+        .map(|way| {
+            let origin = match way {
+                Way::Direct(_) => PresentedWayOrigin::AutomaticIp,
+                Way::Relay(_) => PresentedWayOrigin::Relay,
+                Way::Wsl { .. } => PresentedWayOrigin::Wsl,
+                Way::Unknown => PresentedWayOrigin::ManualIp,
+            };
+            let standing = if checking {
+                PresentedWayStanding::Checking
+            } else if wrong_pin {
+                PresentedWayStanding::WrongPin
+            } else {
+                PresentedWayStanding::NotChecked
+            };
+            PresentedWay {
+                address: way.to_string(),
+                origin,
+                standing,
+                remedy: None,
+            }
+        })
+        .collect();
+
+    let details = PassiveRemoteDetails::from_local(
+        &effective_remote,
+        discovery,
+        presented_ways,
+        unreachable_reason.as_ref(),
+        checking,
+    );
+
+    let connection_label = if checking {
+        "Checking…".to_owned()
+    } else {
+        details.connection.label().to_owned()
+    };
+    let access_label = details.access.label.as_str();
+    let is_paused = details.access.paused;
+
+    let name_for_check = remote.name.clone();
+    let name_for_details = remote.name.clone();
+    let expanded = view.expanded_remote.as_deref() == Some(remote.name.as_str());
+
+    let check_button = if checking {
+        crate::controls::busy_button("Checking…", ControlSize::Small, kit)
+            .key(remote_part_key(&remote.name, "check"))
+    } else {
+        Button::new(CHECK_CONNECTIVITY_LABEL)
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press(move |window: &mut Window, _tx: &mut Tx| {
+                window.check_remote_connectivity(&name_for_check);
+            })
+            .build(kit)
+            .key(remote_part_key(&remote.name, "check"))
+    };
+
+    let details_button = Button::new(if expanded { "Hide details" } else { "Details" })
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .on_press(move |window: &mut Window, _tx: &mut Tx| {
+            window.toggle_remote_details(&name_for_details);
+        })
+        .build(kit)
+        .key(remote_part_key(&remote.name, "details-toggle"));
+
+    let header = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(remote.name.clone())
+                .key(remote_part_key(&remote.name, "name"))
+                .font(kit.ty.ui_medium)
+                .color(c.text_base)
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(details_button)
+        .child(check_button);
+
+    let status_line = text(format!(
+        "Connection: {connection_label} · Access: {access_label}"
+    ))
+    .key(remote_part_key(&remote.name, "status"))
+    .role("status")
+    .live_region(LiveRegion::Polite)
+    .font(kit.ty.small)
+    .color(if is_paused || wrong_pin {
+        theme::role(kit, StatusRole::Warning)
+    } else {
+        c.text_muted
+    })
+    .wrap();
+
+    let mut card = col()
+        .key(remote_row_key(&remote.name))
+        .w_full()
+        .min_w(0.0)
+        .padding(12.0)
+        .gap(6.0)
+        .radius(kit.radius.lg)
+        .fill(c.bg_base)
+        .border(1.0, c.border_base)
+        .child(header)
+        .child(status_line);
+
+    if is_paused {
+        card = card.child(
+            text(PAUSED_ACCESS_REMEDY)
+                .key(remote_part_key(&remote.name, "paused-remedy"))
+                .font(kit.ty.small)
+                .color(theme::role(kit, StatusRole::Warning))
+                .wrap(),
+        );
+    }
+
+    if wrong_pin {
+        card = card.child(
+            text(WRONG_PIN_ATTEMPT_MESSAGE)
+                .key(remote_part_key(&remote.name, "wrong-pin"))
+                .font(kit.ty.small)
+                .color(theme::role(kit, StatusRole::Warning))
+                .wrap(),
+        );
+    } else if let Some(error) = probe_error {
+        card = card.child(
+            text(error)
+                .key(remote_part_key(&remote.name, "probe-error"))
+                .font(kit.ty.small)
+                .color(c.danger.fg)
+                .wrap(),
+        );
+    }
+
+    if let Some(reason) = &unreachable_reason
+        && let Some(sentence) = unreachable_reason_actionable_in_full(reason)
+    {
+        card = card.child(
+            text(sentence)
+                .key(remote_part_key(&remote.name, "unreachable-detail"))
+                .font(kit.ty.small)
+                .color(theme::role(kit, StatusRole::Warning))
+                .wrap(),
+        );
+        if let UnreachableReason::RelayLoginNeeded { relay } = reason {
+            let command = relay_login_command(relay);
+            card = card.child(
+                Button::new("Copy login command")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |window: &mut Window, tx: &mut Tx| {
+                        window.services.clipboard.copy(tx, command.clone());
+                    })
+                    .build(kit)
+                    .key(remote_part_key(&remote.name, "login-remedy")),
+            );
+        }
+    }
+
+    if expanded {
+        card = card.child(remote_details_drawer(window, remote, &details, kit));
+    }
+
+    card
+}
+
+fn remote_details_drawer(
+    window: &Window,
+    remote: &Remote,
+    details: &PassiveRemoteDetails,
+    kit: &Kit,
+) -> El {
+    let c = &kit.c;
+    let ways_text = if details.ways.is_empty() {
+        "Ways: none saved".to_owned()
+    } else {
+        let items = details
+            .ways
+            .iter()
+            .map(|way| format!("{} ({})", way.address, way.origin.label()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("Ways: {items}")
+    };
+
+    let mut drawer = col()
+        .key(remote_part_key(&remote.name, "details"))
+        .w_full()
+        .min_w(0.0)
+        .pt(8.0)
+        .gap(6.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_muted)
+        .child(
+            text(format!("LAN discovery: {}", details.discovery.words()))
+                .key(remote_part_key(&remote.name, "discovery"))
+                .font(kit.ty.small)
+                .color(c.text_muted)
+                .wrap(),
+        )
+        .child(
+            text(ways_text)
+                .key(remote_part_key(&remote.name, "ways"))
+                .font(kit.ty.small)
+                .color(c.text_muted)
+                .wrap(),
+        );
+
+    if let Some(remedy) = details.discovery.remedy() {
+        drawer = drawer.child(
+            text(remedy)
+                .key(remote_part_key(&remote.name, "permission-remedy"))
+                .font(kit.ty.small)
+                .color(theme::role(kit, StatusRole::Warning))
+                .wrap(),
+        );
+    }
+
+    if let Some(saved) = remote.identity.as_ref().map(describe_saved_identity) {
+        if let Some(alg) = saved.algorithm
+            && !saved.unknown
+        {
+            drawer = drawer.child(
+                text(format!("Algorithm: {alg}"))
+                    .font(kit.ty.small)
+                    .color(c.text_muted)
+                    .wrap(),
+            );
+        }
+        drawer = drawer.child(
+            text(saved.storage_claim)
+                .font(kit.ty.small)
+                .color(c.text_muted)
+                .wrap(),
+        );
+    }
+
+    let copy_label =
+        if window.settings.serving.copied_fingerprint.as_deref() == Some(remote.name.as_str()) {
+            "Copied"
+        } else {
+            "Copy fingerprint"
+        };
+    let name_for_copy = remote.name.clone();
+    drawer.child(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .center_y()
+            .child(
+                text(format!("Fingerprint: {}", remote.fingerprint))
+                    .key(remote_part_key(&remote.name, "fingerprint"))
+                    .font(kit.ty.mono)
+                    .color(c.text_muted)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap(),
+            )
+            .child(
+                Button::new(copy_label)
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |window: &mut Window, tx: &mut Tx| {
+                        window.copy_remote_fingerprint(&name_for_copy, tx);
+                    })
+                    .build(kit)
+                    .key(remote_part_key(&remote.name, "copy-fingerprint")),
+            ),
+    )
+}

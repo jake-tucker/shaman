@@ -216,15 +216,25 @@ fn serve_enables_serving_and_invites_only_the_selected_candidate_ways() {
     // The Server tells its Clients where the listener Serving opened listens.
     deliver_listener(&mut application, open_at(7443));
 
-    let ways = rendered_application_rows(&application).join("\n");
-    assert!(ways.contains("Choose invite addresses"));
-    assert!(ways.contains("[x] 10.0.0.8:7443"));
-    assert!(ways.contains("[x] 192.168.1.24:7443"));
-
-    assert_eq!(
-        press(&mut application, KeyCode::Char(' ')),
-        ApplicationTransition::Continue
+    let ways = rendered_application_rows_at(&application, 120, 28)
+        .join(" ")
+        .replace('│', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(ways.contains("Choose invite addresses"), "{ways}");
+    assert!(
+        ways.contains("every enrolled peer, including paused and relay-only peers"),
+        "{ways}"
     );
+    assert!(
+        ways.contains("[x] Automatic direct ways (2 addresses)"),
+        "{ways}"
+    );
+    assert!(ways.contains("direct TCP: 10.0.0.8:7443"), "{ways}");
+    assert!(ways.contains("direct TCP: 192.168.1.24:7443"), "{ways}");
+
+    // All eligible automatic direct addresses are offered together unless omitted.
     let ApplicationTransition::IssueInvite { issuance, .. } =
         press(&mut application, KeyCode::Enter)
     else {
@@ -232,10 +242,10 @@ fn serve_enables_serving_and_invites_only_the_selected_candidate_ways() {
     };
     assert_eq!(
         issuance,
-        offering(vec![Way::Direct(SocketAddr::from((
-            Ipv4Addr::new(192, 168, 1, 24),
-            7443
-        )))])
+        offering(vec![
+            Way::Direct(SocketAddr::from((Ipv4Addr::new(10, 0, 0, 8), 7443))),
+            Way::Direct(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 24), 7443))),
+        ])
     );
 }
 
@@ -247,26 +257,47 @@ fn serve_lists_scroll_to_keep_the_focused_candidate_and_peer_fully_visible() {
     settings.serving.port = 7777;
     deliver_settings(&mut application, settings);
     deliver_listener(&mut application, open_at(7777));
+    let relays = (1..=20)
+        .map(|index| shaman::protocol::Relay {
+            address: format!("https://relay-{index:02}.example"),
+            state: shaman::protocol::RelayState::LoggedIn,
+            unreachable: None,
+            account: None,
+            login: None,
+            serve_through: true,
+            login_needed_notice: None,
+            pinned_in: None,
+        })
+        .collect::<Vec<_>>();
+    application
+        .handle_event(ApplicationEvent::Managed(ManagedEvent::Relays(
+            shaman::protocol::RelayListing {
+                instance: uuid::Uuid::nil(),
+                revision: 1,
+                relays,
+            },
+        )))
+        .expect("deliver serving relays");
     let request = begin_invite(&mut application);
 
-    let candidates = (1..=20)
-        .map(|last| Way::Direct(SocketAddr::from((Ipv4Addr::new(10, 0, 0, last), 7777))))
-        .collect::<Vec<_>>();
     application
         .handle_event(ApplicationEvent::ServingPrepared {
             request,
             settings: None,
-            candidates,
+            candidates: vec![Way::Direct(SocketAddr::from((
+                Ipv4Addr::new(10, 0, 0, 8),
+                7777,
+            )))],
             addresses_unavailable: None,
         })
         .expect("load more candidates than one frame holds");
-    for _ in 1..20 {
+    for _ in 0..20 {
         press(&mut application, KeyCode::Down);
     }
     assert!(
         rendered_application_rows_at(&application, 60, 15)
             .join("\n")
-            .contains("10.0.0.20:7777")
+            .contains("https://relay-20.example")
     );
     let ApplicationTransition::IssueInvite { request, .. } =
         press(&mut application, KeyCode::Enter)
@@ -1189,4 +1220,129 @@ fn invite_above_qr_capacity_offers_copy_fallback_and_ended_invite_refuses_copy()
         ApplicationTransition::Continue,
         "expired invite must not be copied"
     );
+}
+
+#[test]
+fn serve_disclosure_omission_stale_regenerate_and_passive_summary() {
+    let mut application = Application::default();
+    let mut settings = EffectiveSettings::default();
+    settings.serving.enabled = true;
+    settings.serving.port = 7443;
+    settings.serving.hostnames = vec!["workstation.home.arpa".to_owned()];
+    settings.serving.discovery = true;
+    deliver_settings(&mut application, settings);
+    deliver_listener(&mut application, open_at(7443));
+
+    // Passive `/serve` summary separates TCP listener, LAN discovery, and hostnames,
+    // with zero UDP claims and zero discovery secrets.
+    type_terminal_text(&mut application, "/serve");
+    press(&mut application, KeyCode::Enter);
+    let summary = rendered_application_rows_at(&application, 100, 26).join("\n");
+    assert!(summary.contains("TCP"), "{summary}");
+    assert!(summary.contains("7443"), "{summary}");
+    assert!(summary.contains("LAN discovery:"), "{summary}");
+    assert!(summary.contains("workstation.home.arpa"), "{summary}");
+    assert!(!summary.to_lowercase().contains("udp"), "{summary}");
+    assert!(
+        !summary.to_lowercase().contains("discovery_secret"),
+        "{summary}"
+    );
+
+    // Opening invite creation shows all-peer disclosure (including paused peers)
+    // and replaces per-IP selection with automatic direct-way omission.
+    let ApplicationTransition::BeginServing { request } =
+        press(&mut application, KeyCode::Char('i'))
+    else {
+        panic!("i begins invite creation");
+    };
+    application
+        .handle_event(ApplicationEvent::ServingPrepared {
+            request,
+            settings: None,
+            candidates: vec![
+                Way::Direct(SocketAddr::from((Ipv4Addr::new(10, 0, 0, 8), 7443))),
+                Way::Direct(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 24), 7443))),
+            ],
+            addresses_unavailable: None,
+        })
+        .expect("prepare serving candidates");
+    let picker = rendered_application_rows_at(&application, 140, 26)
+        .join(" ")
+        .replace('│', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        picker.contains("every enrolled peer, including paused and relay-only peers"),
+        "{picker}"
+    );
+    assert!(
+        picker.contains("Automatic direct ways (2 addresses, 1 configured hostname)"),
+        "{picker}"
+    );
+    assert!(
+        picker.contains("configured hostname: workstation.home.arpa"),
+        "{picker}"
+    );
+
+    // Omitting automatic direct ways with no relay/WSL leaves no usable ways.
+    assert_eq!(
+        press(&mut application, KeyCode::Char(' ')),
+        ApplicationTransition::Continue
+    );
+    let omitted = rendered_application_rows_at(&application, 100, 26).join("\n");
+    assert!(omitted.contains("omitted from this invite"), "{omitted}");
+    assert_eq!(
+        press(&mut application, KeyCode::Enter),
+        ApplicationTransition::Continue,
+        "cannot issue an invite with zero usable ways"
+    );
+
+    // Re-enabling automatic direct ways issues a single fixed invite.
+    assert_eq!(
+        press(&mut application, KeyCode::Char(' ')),
+        ApplicationTransition::Continue
+    );
+    let ApplicationTransition::IssueInvite { request, .. } =
+        press(&mut application, KeyCode::Enter)
+    else {
+        panic!("Enter issues invite");
+    };
+    application
+        .handle_event(ApplicationEvent::InviteIssued {
+            request,
+            invite: IssuedInvite {
+                invite: SYNTHETIC_V2_LAN_RELAY.to_owned().into(),
+                serial: 1,
+                ways: vec![
+                    Way::Direct(SocketAddr::from((Ipv4Addr::new(10, 0, 0, 8), 7443))),
+                    Way::Direct(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 24), 7443))),
+                ],
+            },
+        })
+        .expect("receive fixed invite");
+
+    // Changing the listener marks the issued invite stale without mutating the
+    // fixed invite copied across delivery methods; `r` starts regeneration.
+    deliver_listener(&mut application, open_at(7999));
+    let stale_view = rendered_application_rows_at(&application, 120, 26)
+        .join(" ")
+        .replace('│', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        stale_view.contains("changed since this invite was issued"),
+        "{stale_view}"
+    );
+    assert!(stale_view.contains("r regenerate invite"), "{stale_view}");
+    assert_eq!(
+        press_with(&mut application, KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ApplicationTransition::CopyToClipboard(SYNTHETIC_V2_LAN_RELAY.into()),
+        "stale invite remains fixed across copy until regenerated"
+    );
+    assert!(matches!(
+        press(&mut application, KeyCode::Char('r')),
+        ApplicationTransition::BeginServing { .. }
+    ));
 }

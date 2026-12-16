@@ -510,7 +510,9 @@ const fn needed_by(id: SemanticCommandId) -> Option<PeerCapability> {
         | Id::ServeToggleFingerprint
         | Id::ServeCopyFingerprint
         | Id::ServeTogglePeerDetails
+        | Id::ServeRegenerateInvite
         | Id::ConnectToggleRemoteDetails
+        | Id::ConnectCheckConnectivity
         | Id::ConnectCopyFingerprint
         | Id::IdentityStepPrevious
         | Id::IdentityStepNext

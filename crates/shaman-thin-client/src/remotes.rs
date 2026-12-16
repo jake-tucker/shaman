@@ -20,12 +20,17 @@ use std::{
     time::Duration,
 };
 
-use shaman_client_model::{identity_copy::describe_saved_identity, remote_access::RemoteAccess};
-use shaman_pairing::{
-    JitteredBackoff, Redeemer, StoredRemote, WayStanding, canonical_relay, relay::undiallable,
+use shaman_client_model::{
+    connectivity::{
+        BrowsingDiscoveryState, CHECK_MAX_CONCURRENT_DIRECT_ATTEMPTS, PAUSED_ACCESS_REMEDY,
+        WRONG_PIN_ATTEMPT_MESSAGE,
+    },
+    identity_copy::describe_saved_identity,
+    remote_access::{Barred, RemoteAccess},
 };
+use shaman_pairing::{Redeemer, StoredRemote, WayStanding, canonical_relay, relay::undiallable};
 use shaman_protocol::{Remote, Way};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 use crate::{
     device::RememberedWorkspace,
@@ -41,6 +46,12 @@ pub struct Servers {
     /// Each Relay this phone holds a Login at, or is logging in at, in the
     /// order it was first logged in at.
     pub relays: Vec<RelayRow>,
+    /// Passive LAN discovery state on this device (never exposes discovery
+    /// material, never makes UDP claims, and never lists unpaired devices).
+    pub discovery_status: String,
+    /// Actionable local-network Settings remedy shown only when iOS has
+    /// confirmed local network permission is denied.
+    pub discovery_remedy: Option<String>,
 }
 
 /// One Remote, as the sheet lists it.
@@ -55,6 +66,15 @@ pub struct ServerRow {
     /// What it lets this phone do, in a few words, as it last said: "Full",
     /// "Operate · routine", "Paused". None where its Shaman is too old to say.
     pub access: Option<String>,
+    /// Actionable remedy when access is paused on the serving server, kept
+    /// separate from connection reachability.
+    pub access_remedy: Option<String>,
+    /// True while an explicit bounded Check connectivity request is in flight
+    /// for this Remote (coalesced across windows).
+    pub checking: bool,
+    /// Attempt-scoped wrong-pin guidance when a way answered with a different
+    /// server identity pin; never calls the saved pairing revoked.
+    pub wrong_pin_note: Option<String>,
     /// Its ways, in the order they are dialled in.
     pub ways: Vec<WayRow>,
     /// What removing it asks before it is done.
@@ -88,10 +108,16 @@ pub struct WayRow {
 /// How a way of a Remote stood when it was last asked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum WayState {
-    /// Not yet asked since the core opened or the Remote was paired.
+    /// Passive default before the user runs Check connectivity or after a
+    /// network, pairing, or way change expired earlier check results.
+    NotChecked,
+    /// Explicit bounded Check connectivity is currently running.
     Checking,
     Answering,
     NotAnswering,
+    /// An endpoint answered TLS with a different server identity pin; this
+    /// attempt failed alone without revoking the saved pairing.
+    WrongPin,
     /// A Relay way at a Relay this phone holds no Login at that stands,
     /// which it does not dial.
     LoginNeeded,
@@ -103,9 +129,11 @@ pub enum WayState {
 impl WayState {
     fn words(self) -> &'static str {
         match self {
+            Self::NotChecked => "not checked",
             Self::Checking => "",
             Self::Answering => "answering",
             Self::NotAnswering => "not answering",
+            Self::WrongPin => "wrong server identity",
             Self::LoginNeeded => "login needed",
             Self::OtherAccount => "under another account",
         }
@@ -117,6 +145,7 @@ impl From<WayStanding> for WayState {
         match standing {
             WayStanding::Answering => Self::Answering,
             WayStanding::NotAnswering => Self::NotAnswering,
+            WayStanding::WrongPin => Self::WrongPin,
             WayStanding::NotDialled => Self::LoginNeeded,
         }
     }
@@ -272,6 +301,10 @@ struct KeptOutlook {
 /// How each way of one Remote stood when last asked.
 type Standings = Vec<(Way, WayStanding)>;
 
+/// Coalesced in-flight connectivity check waiters keyed by `(Remote name,
+/// pairing generation)`.
+type InFlightChecks = Arc<Mutex<HashMap<(String, u64), Arc<Notify>>>>;
+
 /// What was last shown of how one Remote's ways stood.
 #[derive(Clone, Debug, PartialEq)]
 struct Asked {
@@ -325,6 +358,12 @@ pub(crate) struct Remotes {
     /// How many times the core has asked a Remote's ways, so what each
     /// asking found is shown only where no later one's is.
     askings: Arc<AtomicU64>,
+    /// In-flight explicit Check connectivity runs keyed by `(Remote name,
+    /// pairing generation)` so concurrent checks for the same pairing coalesce
+    /// across windows while a replaced pairing starts its own check cleanly.
+    in_flight: InFlightChecks,
+    /// Passive LAN discovery status and optional Settings remedy for `Servers`.
+    discovery: Arc<Mutex<(String, Option<String>)>>,
     /// The Remotes, by name, in the order last turned toward by any window,
     /// as last shown: where a new window's Outlook begins, and where one
     /// stands that no Remote it was turned toward is held for.
@@ -343,20 +382,37 @@ impl Remotes {
         turned: &[String],
         workspaces: &BTreeMap<String, RememberedWorkspace>,
     ) -> Self {
+        let initial_status = BrowsingDiscoveryState::StagedOff.words().to_owned();
         let remotes = Self {
             redeemer,
             relays,
             servers: watch::Sender::new(Servers {
                 remotes: Vec::new(),
                 relays: Vec::new(),
+                discovery_status: initial_status.clone(),
+                discovery_remedy: None,
             }),
             standings: Arc::default(),
             askings: Arc::default(),
+            in_flight: Arc::default(),
+            discovery: Arc::new(Mutex::new((initial_status, None))),
             turned: Arc::default(),
             windows: Arc::default(),
         };
         remotes.show(turned, workspaces);
         remotes
+    }
+
+    /// Updates the passive LAN discovery presentation shown in [`Servers`].
+    pub fn set_discovery_presentation(&self, status: String, remedy: Option<String>) {
+        {
+            let mut held = self
+                .discovery
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            *held = (status, remedy);
+        }
+        self.refresh();
     }
 
     pub fn servers(&self) -> watch::Receiver<Servers> {
@@ -670,6 +726,18 @@ impl Remotes {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .clone();
+        let checking_keys: std::collections::HashSet<(String, u64)> = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        let (discovery_status, discovery_remedy) = self
+            .discovery
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
         let servers = Servers {
             remotes: held
                 .iter()
@@ -678,10 +746,14 @@ impl Remotes {
                         .get(&stored.remote.name)
                         .filter(|asked| asked.generation == stored.generation)
                         .and_then(|asked| asked.standings.as_ref());
-                    row(&stored.remote, asked, &self.relays)
+                    let checking =
+                        checking_keys.contains(&(stored.remote.name.clone(), stored.generation));
+                    row(&stored.remote, asked, checking, &self.relays)
                 })
                 .collect(),
             relays: self.relays.rows(),
+            discovery_status,
+            discovery_remedy,
         };
         self.servers.send_if_modified(|shown| {
             let changed = *shown != servers;
@@ -690,76 +762,79 @@ impl Remotes {
         });
     }
 
-    /// Asks each way of the Remote `name` alone whether it answers, showing
-    /// how each stands once all have said, where the Pairing asked still
-    /// stands then.
-    pub async fn ask_ways(&self, name: &str) {
-        if self.generation_of(name).is_none() {
-            return;
-        }
-        self.forget_ways(name);
-        self.refresh();
-        self.ask_ways_again(name).await;
-    }
-
-    /// Asks each way of the Remote `name` alone whether it answers, as
-    /// [`Self::ask_ways`] does, but showing how each stood when last asked
-    /// until all have said: a way it has just told of reads as being asked
-    /// meanwhile.
-    pub async fn ask_ways_again(&self, name: &str) {
+    /// Runs an explicit, bounded, coalesced connectivity check for `name`
+    /// (Spec #1168 Phase 1, ADR-0124, #1176).
+    ///
+    /// Concurrent callers for the same Remote await the single in-flight check
+    /// rather than issuing duplicate network probes. Never disturbs active work
+    /// transports because [`Redeemer::probe_ways_bounded`] uses an isolated
+    /// diagnostic client.
+    pub async fn check_connectivity(&self, name: &str, deadline: Duration) {
         let Some(generation) = self.generation_of(name) else {
             return;
         };
-        let asking = self.askings.fetch_add(1, Ordering::SeqCst) + 1;
-        let Ok(standings) = self.redeemer.probe_ways(name).await else {
-            // Gone meanwhile: nothing of it is shown.
-            return;
+        let key = (name.to_owned(), generation);
+        let waiter = {
+            let mut active = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if let Some(existing) = active.get(&key) {
+                Some(Arc::clone(existing))
+            } else {
+                active.insert(key.clone(), Arc::new(Notify::new()));
+                None
+            }
         };
-        {
+        if let Some(notify) = waiter {
+            notify.notified().await;
+            return;
+        }
+        struct InFlightGuard {
+            in_flight: InFlightChecks,
+            key: (String, u64),
+        }
+        impl Drop for InFlightGuard {
+            fn drop(&mut self) {
+                let notify = self
+                    .in_flight
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .remove(&self.key);
+                if let Some(notify) = notify {
+                    notify.notify_waiters();
+                }
+            }
+        }
+        let _guard = InFlightGuard {
+            in_flight: Arc::clone(&self.in_flight),
+            key,
+        };
+        self.refresh();
+        let asking = self.askings.fetch_add(1, Ordering::SeqCst) + 1;
+        let result = self
+            .redeemer
+            .probe_ways_bounded(name, CHECK_MAX_CONCURRENT_DIRECT_ATTEMPTS, deadline)
+            .await;
+        if let Ok(standings) = result {
             let mut held = self
                 .standings
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            // What a Pairing since replaced said is not the Pairing in its
-            // place's to show.
-            if self.generation_of(name) != Some(generation)
-                || !land(&mut held, name, generation, asking, standings)
-            {
-                return;
+            if self.generation_of(name) == Some(generation) {
+                let _ = land(&mut held, name, generation, asking, standings);
             }
         }
+        drop(_guard);
         self.refresh();
     }
 
-    /// Asks again, on a jittered exponential schedule starting at `pace` while
-    /// unanswered ways remain (resetting once all answer), for as long as this
-    /// is awaited: what kept a way from answering may have passed, and nothing
-    /// else would ever say so.
-    pub async fn ask_unanswered_again(&self, pace: Duration) {
-        let mut backoff = JitteredBackoff::new(pace, pace.saturating_mul(8).max(pace));
-        loop {
-            let unanswered = self
-                .servers
-                .borrow()
-                .remotes
-                .iter()
-                .filter(|row| {
-                    row.ways
-                        .iter()
-                        .any(|way| way.state == WayState::NotAnswering)
-                })
-                .map(|row| row.name.clone())
-                .collect::<Vec<_>>();
-            if unanswered.is_empty() {
-                backoff.reset();
-                tokio::time::sleep(pace).await;
-            } else {
-                futures_util::future::join_all(
-                    unanswered.iter().map(|name| self.ask_ways_again(name)),
-                )
-                .await;
-                tokio::time::sleep(backoff.next()).await;
-            }
+    /// Expires cached Check connectivity standings across every Remote (e.g.
+    /// after a network path or VPN change).
+    pub fn forget_all_ways(&self) {
+        let names = self.names();
+        for name in names {
+            self.forget_ways(&name);
         }
     }
 
@@ -945,14 +1020,28 @@ impl shaman_pairing::RedeemerHooks for Endings {
 
 /// `remote` as the sheet lists it, its ways standing as `standings` last
 /// said, and a Relay way as this phone stands at its Relay now.
-fn row(remote: &Remote, standings: Option<&Standings>, relays: &Relays) -> ServerRow {
-    let ways = remote
+fn row(
+    remote: &Remote,
+    standings: Option<&Standings>,
+    checking: bool,
+    relays: &Relays,
+) -> ServerRow {
+    let default_state = if checking {
+        WayState::Checking
+    } else {
+        WayState::NotChecked
+    };
+    let ways: Vec<WayRow> = remote
         .ways
         .iter()
         .map(|way| {
-            let asked = standings
-                .and_then(|standings| standings.iter().find(|(asked, _)| asked == way))
-                .map_or(WayState::Checking, |(_, standing)| (*standing).into());
+            let asked = if checking {
+                WayState::Checking
+            } else {
+                standings
+                    .and_then(|standings| standings.iter().find(|(asked, _)| asked == way))
+                    .map_or(default_state, |(_, standing)| (*standing).into())
+            };
             let unusable = match way {
                 Way::Relay(relay) if !canonical_relay(relay) => Some(undiallable(relay)),
                 _ => None,
@@ -964,11 +1053,7 @@ fn row(remote: &Remote, standings: Option<&Standings>, relays: &Relays) -> Serve
                     Standing::OtherAccount(_) => {
                         (WayState::OtherAccount, Some(relays::log_in_again(relay)))
                     }
-                    // A Login that stands was not dialled when last asked
-                    // only where it was not formed yet: it is asked anew.
-                    Standing::Stands if asked == WayState::LoginNeeded => {
-                        (WayState::Checking, None)
-                    }
+                    Standing::Stands if asked == WayState::LoginNeeded => (default_state, None),
                     Standing::Stands => (asked, None),
                 },
                 _ => (asked, None),
@@ -981,12 +1066,19 @@ fn row(remote: &Remote, standings: Option<&Standings>, relays: &Relays) -> Serve
             }
         })
         .collect();
+    let any_wrong_pin = ways.iter().any(|way| way.state == WayState::WrongPin);
+    let access_info = RemoteAccess::of(remote);
+    let access_remedy =
+        (access_info.barred() == Some(Barred::Paused)).then(|| PAUSED_ACCESS_REMEDY.to_owned());
     let saved_identity = remote.identity.as_ref().map(describe_saved_identity);
     ServerRow {
         remote: remote.fingerprint.clone(),
         name: remote.name.clone(),
         fingerprint: remote.fingerprint.clone(),
-        access: RemoteAccess::of(remote).summary(),
+        access: access_info.summary(),
+        access_remedy,
+        checking,
+        wrong_pin_note: any_wrong_pin.then(|| WRONG_PIN_ATTEMPT_MESSAGE.to_owned()),
         ways,
         removal: format!(
             "This phone removes {name}, with what it was writing there, and asks {name} to \

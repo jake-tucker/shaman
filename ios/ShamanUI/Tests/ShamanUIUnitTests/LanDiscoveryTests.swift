@@ -867,6 +867,40 @@ private enum SyntheticVector1 {
     coordinator.apply(preDenial)
     #expect(!coordinator.isBrowsing)
   }
+
+  @Test @MainActor func passiveServersViewShowsDiscoveryRemedyPausedAccessAndCoalescedCheckConnectivity() async throws {
+    let core = FakeCore(.limited)
+    let window = core.window()
+    let model = DeviceModel(core: window)
+    let following = Task { await model.followServers() }
+    defer { following.cancel() }
+
+    try await until { model.servers != nil }
+    let initial = try #require(model.servers)
+    #expect(initial.discoveryStatus == "not active yet")
+    #expect(initial.discoveryRemedy == nil)
+    #expect(!initial.discoveryStatus.lowercased().contains("udp"))
+
+    // Paused access surfaces its dedicated remedy separately from way status.
+    let paused = try #require(initial.remotes.first { $0.name == "homelab" })
+    #expect(paused.access == "Paused")
+    #expect(paused.accessRemedy?.contains("paused") == true)
+
+    // Denied local network permission surfaces Settings remedy passively without auto-probing.
+    _ = core.reportLanDiscoveryPermission(.denied)
+    try await until { model.servers?.discoveryRemedy != nil }
+    let denied = try #require(model.servers)
+    #expect(denied.discoveryStatus == "local network access denied")
+    #expect(denied.discoveryRemedy?.contains("Local Network") == true)
+    #expect(core.connectivityCheckCount.load(ordering: .relaxed) == 0)
+
+    // Explicit Check connectivity coalesces concurrent calls into a single check.
+    let target = try #require(initial.remotes.first)
+    async let first: () = model.checkConnectivity(target)
+    async let second: () = model.checkConnectivity(target)
+    _ = await (first, second)
+    #expect(core.connectivityCheckCount.load(ordering: .relaxed) == 1)
+  }
 }
 
 @MainActor

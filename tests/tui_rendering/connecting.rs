@@ -867,6 +867,22 @@ fn paired_remote_picker_shows_each_pairing_status() {
             remote("offline"),
         ]))
         .unwrap();
+    // Opening `/connect` is strictly passive (ADR-0124, #1176): no automatic
+    // probing runs until the user asks to check connectivity with `c`.
+    let passive = rendered_application_rows(&application).join("\n");
+    assert!(!passive.contains("Checking…"), "{passive}");
+    assert!(passive.contains("studio  Available"), "{passive}");
+
+    press(&mut application, KeyCode::Down);
+    assert_eq!(
+        press(&mut application, KeyCode::Char('c')),
+        ApplicationTransition::CheckRemoteConnectivity("studio".to_owned())
+    );
+    // Pressing `c` again while in flight coalesces rather than starting a second check.
+    assert_eq!(
+        press(&mut application, KeyCode::Char('c')),
+        ApplicationTransition::Continue
+    );
     assert!(
         rendered_application_rows(&application)
             .join("\n")
@@ -1006,7 +1022,10 @@ fn a_remote_its_relay_joins_nothing_more_for_names_the_cap_on_its_row_and_says_w
             "the selected remote says why in full at {width} columns: {picker}"
         );
         assert!(
-            width < 80 || picker.contains("↑↓ choose · a pair another · x remove · Esc close"),
+            width < 80
+                || picker.contains(
+                    "↑↓ choose · c check · v details · a pair another · x remove · Esc close"
+                ),
             "{picker}"
         );
     }
@@ -1520,7 +1539,7 @@ fn pairing_another_remote_keeps_every_paired_remote_in_the_picker() {
         .unwrap();
 
     let picker = rendered_application_rows(&application).join("\n");
-    assert!(picker.contains("studio  Checking…"));
+    assert!(picker.contains("studio  Available"));
     assert!(picker.contains("laptop  Available"));
 }
 
@@ -2678,4 +2697,62 @@ fn pair_paste_and_preview_show_full_v2_pin_and_update_guidance() {
             .join(" ");
         assert!(prose.contains(expected), "{sample}: {prose}");
     }
+}
+
+#[test]
+fn connect_passive_details_show_paused_access_discovery_ways_and_coalesced_check() {
+    let mut application = Application::default();
+    open_connect(&mut application);
+    application
+        .handle_event(ApplicationEvent::RemotesListed(vec![Remote {
+            name: "studio".to_owned(),
+            fingerprint: "a".repeat(64),
+            ways: vec![
+                Way::Direct("192.168.1.20:7443".parse().unwrap()),
+                Way::Relay("https://relay.example.com".to_owned()),
+            ],
+            status: RemoteStatus::Available,
+            icon: None,
+            capabilities: Some(Vec::new()),
+            posture_ceiling: None,
+            identity: None,
+        }]))
+        .expect("list remotes");
+
+    // Select studio and open details (`v`): strictly passive, shows connection,
+    // paused access separately with remedy, LAN discovery state, and ways,
+    // with zero UDP claims and zero discovery material.
+    press(&mut application, KeyCode::Down);
+    assert_eq!(
+        press(&mut application, KeyCode::Char('v')),
+        ApplicationTransition::Continue
+    );
+    let details = rendered_application_rows_at(&application, 100, 30).join("\n");
+    assert!(details.contains("Connection: Available"), "{details}");
+    assert!(details.contains("Access: Access paused"), "{details}");
+    assert!(
+        details.contains("Access is paused on that server. Ask its owner to resume access there."),
+        "{details}"
+    );
+    assert!(details.contains("LAN discovery:"), "{details}");
+    assert!(details.contains("192.168.1.20:7443"), "{details}");
+    assert!(details.contains("https://relay.example.com"), "{details}");
+    assert!(details.contains("c check connectivity"), "{details}");
+    assert!(!details.to_lowercase().contains("udp"), "{details}");
+    assert!(
+        !details.to_lowercase().contains("discovery_secret"),
+        "{details}"
+    );
+
+    // Explicit `c` checks connectivity; second press while checking coalesces.
+    assert_eq!(
+        press(&mut application, KeyCode::Char('c')),
+        ApplicationTransition::CheckRemoteConnectivity("studio".to_owned())
+    );
+    assert_eq!(
+        press(&mut application, KeyCode::Char('c')),
+        ApplicationTransition::Continue
+    );
+    let checking = rendered_application_rows_at(&application, 100, 30).join("\n");
+    assert!(checking.contains("Checking connectivity…"), "{checking}");
 }

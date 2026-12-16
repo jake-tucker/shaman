@@ -148,6 +148,10 @@
     }
     private let lanDiscoveryState = Mutex(FakeLanDiscoveryState())
     private let lanDiscoveryListeners = Listeners<LanDiscoveryDirective>()
+    /// Remotes currently running an explicit synthetic connectivity check.
+    private let checkingRemotes = Mutex<Set<String>>([])
+    /// Number of synthetic connectivity checks executed (for unit-test coalescing assertions).
+    let connectivityCheckCount = Atomic<Int>(0)
     /// The Remotes held that read Unreachable, and why.
     private let unreachable: Mutex<[String: UnreachableHint]>
     /// The Remotes held that answer but that the phone and they no longer work together across, and which side is to
@@ -726,6 +730,7 @@
         return makeLanDiscoveryDirective(state)
       }
       lanDiscoveryListeners.tell(directive)
+      tellServers()
       return directive
     }
 
@@ -741,6 +746,7 @@
         return makeLanDiscoveryDirective(state)
       }
       lanDiscoveryListeners.tell(directive)
+      tellServers()
       return directive
     }
 
@@ -828,6 +834,7 @@
         return makeLanDiscoveryDirective(state)
       }
       lanDiscoveryListeners.tell(directive)
+      tellServers()
       return directive
     }
 
@@ -907,16 +914,59 @@
       serversListeners.stream(now: currentServers())
     }
 
+    public func checkConnectivity(_ remote: String) async throws(ActError) {
+      let exists = held.withLock { $0.contains { $0.remote == remote } }
+      guard exists else {
+        throw .Gone(message: "This phone is no longer paired with that server")
+      }
+      let started = checkingRemotes.withLock { $0.insert(remote).inserted }
+      guard started else {
+        // Coalesce concurrent checks while one is already running.
+        while checkingRemotes.withLock({ $0.contains(remote) }) {
+          try? await Task.sleep(for: .milliseconds(10))
+        }
+        return
+      }
+      _ = connectivityCheckCount.add(1, ordering: .relaxed)
+      tellServers()
+      try? await Task.sleep(for: .milliseconds(40))
+      checkingRemotes.withLock { _ = $0.remove(remote) }
+      tellServers()
+    }
+
     /// The Servers and Relays sections as the core would show them: a Remote reached through the relay with that way
     /// as this phone stands there.
     private func currentServers() -> Servers {
       let standings = relayStandings.withLock { $0 }
       let relayed = relayed.withLock { $0 }
+      let checking = checkingRemotes.withLock { $0 }
+      let lan = lanDiscoveryState.withLock { $0 }
+      let (discoveryStatus, discoveryRemedy): (String, String?) =
+        switch lan.permission {
+        case .denied:
+          (
+            "local network access denied",
+            "Local network discovery is blocked. Allow Local Network access for Shaman in Settings, or connect by relay or manual address."
+          )
+        default:
+          if lan.stagedEnabled && lan.isForeground && lan.hasPath {
+            ("looking for paired servers on the local network", nil)
+          } else if !lan.stagedEnabled {
+            ("not active yet", nil)
+          } else {
+            ("idle", nil)
+          }
+        }
       let remotes = held.withLock { $0 }.map { held in
         var row = held
         row.name = shown(held.name)
         row.removal = Self.removal(of: row.name)
-        row.access = access(of: held.name).summary
+        let accessSummary = access(of: held.name).summary
+        row.access = accessSummary
+        row.accessRemedy =
+          accessSummary == "Paused"
+          ? "Access is paused on that server. Ask its owner to resume access there." : nil
+        row.checking = checking.contains(held.remote)
         if relayed.contains(held.name) {
           row.ways.append(Self.relayWay(standings[Self.relay]))
         }
@@ -929,7 +979,8 @@
       if underWay && standings[Self.relay] == nil {
         relays.append(Self.relayRow(Self.relay, standing: .loggingIn(nil)))
       }
-      return Servers(remotes: remotes, relays: relays)
+      return Servers(
+        remotes: remotes, relays: relays, discoveryStatus: discoveryStatus, discoveryRemedy: discoveryRemedy)
     }
 
     private func tellServers() {
@@ -1295,7 +1346,8 @@
 
     private static func workstation(named name: String) -> ServerRow {
       ServerRow(
-        remote: fingerprint, name: name, fingerprint: fingerprint, access: "Full",
+        remote: fingerprint, name: name, fingerprint: fingerprint, access: "Full", accessRemedy: nil,
+        checking: false, wrongPinNote: nil,
         ways: [
           WayRow(address: "192.168.1.20:7791", state: .answering, words: "answering", login: nil),
           WayRow(address: "100.64.0.7:7791", state: .notAnswering, words: "not answering", login: nil),
@@ -1315,6 +1367,7 @@
     private static let scratch = ServerRow(
       remote: "0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9", name: "scratch",
       fingerprint: "0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9", access: "Full",
+      accessRemedy: nil, checking: false, wrongPinNote: nil,
       ways: [WayRow(address: "192.168.1.50:7791", state: .answering, words: "answering", login: nil)],
       removal: removal(of: "scratch"),
       identityAlgorithm: "P-256 with ML-DSA-65",
@@ -1324,6 +1377,7 @@
     private static let laptop = ServerRow(
       remote: "5d1e8f0a2c4b6d8e0f1a3c5e7b9d2f4a6c8e0b1d3f5a7c9e2b4d6f8a0c1e3b5d", name: "laptop",
       fingerprint: "5d1e8f0a2c4b6d8e0f1a3c5e7b9d2f4a6c8e0b1d3f5a7c9e2b4d6f8a0c1e3b5d", access: "Full",
+      accessRemedy: nil, checking: false, wrongPinNote: nil,
       ways: [WayRow(address: "100.84.12.7:7791", state: .answering, words: "answering", login: nil)],
       removal: removal(of: "laptop"),
       identityAlgorithm: "ML-DSA-87",
@@ -1333,6 +1387,7 @@
     private static let homelab = ServerRow(
       remote: "e2b4d6f8a0c1e3b55d1e8f0a2c4b6d8e0f1a3c5e7b9d2f4a6c8e0b1d3f5a7c9a", name: "homelab",
       fingerprint: "e2b4d6f8a0c1e3b55d1e8f0a2c4b6d8e0f1a3c5e7b9d2f4a6c8e0b1d3f5a7c9a", access: "Full",
+      accessRemedy: nil, checking: false, wrongPinNote: nil,
       ways: [WayRow(address: "192.168.1.40:7791", state: .answering, words: "answering", login: nil)],
       removal: removal(of: "homelab"),
       identityAlgorithm: "ML-DSA-87",

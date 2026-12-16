@@ -67,6 +67,7 @@ pub(crate) mod integrations;
 mod notification_permission;
 pub(crate) mod peers;
 pub(crate) mod providers;
+pub(crate) mod serving;
 pub(crate) mod split;
 #[cfg(test)]
 mod tests;
@@ -683,6 +684,8 @@ pub(crate) struct SettingsView {
     pub(crate) identity: identity::IdentityView,
     /// What "Paired peers" holds beneath the Orchestration group's rows.
     pub(crate) peers: peers::PeersView,
+    /// What "Serving status" and "Paired remotes" hold beneath the Orchestration group's rows.
+    pub(crate) serving: serving::ServingView,
     /// What the Integrations group holds beside the shared model's state.
     pub(crate) integrations: integrations::IntegrationsView,
     /// Per-group selected row index while the sheet stays open (reset to `0` on close/reopen).
@@ -732,6 +735,7 @@ impl Default for SettingsView {
             providers: providers::ProvidersView::default(),
             identity: identity::IdentityView::default(),
             peers: peers::PeersView::default(),
+            serving: serving::ServingView::default(),
             integrations: integrations::IntegrationsView::default(),
             selected_by_group: [0; PANEL_GROUPS.len()],
             expanded_info: HashSet::new(),
@@ -954,6 +958,7 @@ impl SettingsView {
         self.providers.shut();
         self.peers.clear();
         self.identity.clear();
+        self.serving.clear();
     }
 
     /// Clears transient in-flight edits and errors (used on Server reattach so fresh Settings refill the sheet).
@@ -966,6 +971,7 @@ impl SettingsView {
         self.providers.clear_transient();
         self.peers.clear();
         self.identity.clear();
+        self.serving.clear();
     }
 
     /// Closes the settings sheet and clears all transient state (used when the run ends, so it never shows without a
@@ -978,6 +984,7 @@ impl SettingsView {
         self.providers.clear_transient();
         self.peers.clear();
         self.identity.clear();
+        self.serving.clear();
     }
 
     /// Drops any optimistic pending edit whose target value and pin status now match the authoritative `settings`
@@ -1471,6 +1478,7 @@ impl Window {
         self.settings.providers.shut();
         self.settings.peers.clear();
         self.settings.identity.clear();
+        self.settings.serving.clear();
         self.focus_main_foot(tx);
     }
 
@@ -3237,8 +3245,10 @@ fn group_content(
     ));
     if group == SettingGroup::Orchestration {
         scroll = scroll
+            .child(serving::summary_section(window, stacked, kit))
             .child(identity::section(window, stacked, kit))
-            .child(peers::section(window, stacked, kit));
+            .child(peers::section(window, stacked, kit))
+            .child(serving::remotes_section(window, stacked, kit));
     }
 
     let mut pane = col()

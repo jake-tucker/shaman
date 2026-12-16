@@ -339,6 +339,9 @@ async fn carry_out(asked: std::result::Result<Cli, ExitCode>) -> Result<ExitCode
                         "{}",
                         on_the_heap(|| cli::identity_line(&administration)).await
                     );
+                    for line in on_the_heap(|| cli::serving_status_lines(&administration)).await {
+                        println!("{line}");
+                    }
                 }
                 Ok(())
             } else {

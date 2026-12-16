@@ -206,8 +206,12 @@ pub struct Redemption {
 pub enum WayStanding {
     /// It answered as the Serving Server paired with.
     Answering,
-    /// It was dialled and did not answer, or answered as something else.
+    /// It was dialled and did not answer.
     NotAnswering,
+    /// It answered TLS, but with a server identity pin other than the saved
+    /// pairing's pin. This fails the attempt alone without revoking or
+    /// replacing the saved pairing (ADR-0120, #1176).
+    WrongPin,
     /// It is not dialled: a Relay way at a Relay this redeemer holds no
     /// entry for.
     NotDialled,
@@ -2291,21 +2295,59 @@ impl Redeemer {
     }
 
     /// Asks the Remote `name` whether it answers by each of its ways alone,
-    /// all at once: how each stood, in the order the ways are dialled in.
+    /// bounded by the shared Phase 1 Check connectivity limits (at most 4
+    /// concurrent direct attempts, 10 s overall deadline) on an isolated
+    /// diagnostic client so live work carriers are never disturbed
+    /// (Spec #1168 Phase 1, ADR-0124, #1176).
     /// Nothing is recorded of what answered.
     pub async fn probe_ways(
         &self,
         name: &str,
     ) -> std::result::Result<Vec<(Way, WayStanding)>, PairingFailure> {
+        self.probe_ways_bounded(name, 4, std::time::Duration::from_secs(10))
+            .await
+    }
+
+    /// Bounded connectivity check over each way of Remote `name` alone, using
+    /// an isolated diagnostic [`PairingHttpClient`] so active session/work
+    /// transports are never disturbed, gating direct ways to at most
+    /// `max_concurrent_direct` simultaneous attempts and capping total wall
+    /// time at `deadline`.
+    pub async fn probe_ways_bounded(
+        &self,
+        name: &str,
+        max_concurrent_direct: usize,
+        deadline: std::time::Duration,
+    ) -> std::result::Result<Vec<(Way, WayStanding)>, PairingFailure> {
         let remote = self.stored_remote(name)?;
-        let client = self.pairing_client(&remote).await?;
+        let identity = self.identity.material().await?;
+        let tls = self
+            .pinned_tls(&remote, &identity)
+            .map_err(internal_pairing_failure)?;
+        let client = Arc::new(PairingHttpClient {
+            generation: remote.generation,
+            observations: Arc::clone(&self.observations),
+            ..PairingHttpClient::asking_over(tls, self.way_dialer(remote.server_pin))
+        });
         let protocol = self.protocol;
+        let direct_budget = Arc::new(tokio::sync::Semaphore::new(max_concurrent_direct.max(1)));
+        let deadline_at = tokio::time::Instant::now() + deadline;
         let probes = remote.remote.ways.iter().map(|way| {
-            let client = client.clone();
+            let client = Arc::clone(&client);
+            let direct_budget = Arc::clone(&direct_budget);
             async move {
                 if !client.dialer.dials(way) {
                     return (way.clone(), WayStanding::NotDialled);
                 }
+                let _permit = if matches!(way, Way::Direct(_)) {
+                    match tokio::time::timeout_at(deadline_at, direct_budget.acquire_owned()).await
+                    {
+                        Ok(Ok(permit)) => Some(permit),
+                        _ => return (way.clone(), WayStanding::NotAnswering),
+                    }
+                } else {
+                    None
+                };
                 let asking = || {
                     let mut request = Request::get("/health")
                         .body(RequestBody::default())
@@ -2313,7 +2355,7 @@ impl Redeemer {
                     request.headers_mut().extend(protocol.stated());
                     request
                 };
-                let answered =
+                let probe =
                     first_answer(&client, std::slice::from_ref(way), asking, |answer| async {
                         match answer {
                             Ok(response) if response.status().is_success() => {
@@ -2335,12 +2377,15 @@ impl Redeemer {
                             }
                             Ok(_) | Err(_) => WayAttempt::TryNext,
                         }
-                    })
-                    .await;
-                let standing = if answered.is_ok() {
-                    WayStanding::Answering
-                } else {
-                    WayStanding::NotAnswering
+                    });
+                let standing = match tokio::time::timeout_at(deadline_at, probe).await {
+                    Ok(Ok(_)) => WayStanding::Answering,
+                    Ok(Err(NoAnswer::Unreached(failures)))
+                        if matches!(failures.primary(), PrimaryUnreached::WrongPin) =>
+                    {
+                        WayStanding::WrongPin
+                    }
+                    Ok(Err(_)) | Err(_) => WayStanding::NotAnswering,
                 };
                 (way.clone(), standing)
             }
@@ -6774,7 +6819,7 @@ mod tests {
         assert_eq!(
             standings,
             vec![
-                (wrong_way, WayStanding::NotAnswering),
+                (wrong_way, WayStanding::WrongPin),
                 (valid_way, WayStanding::Answering),
             ]
         );
