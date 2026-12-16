@@ -1282,17 +1282,25 @@ async fn coalesced_install_delivers_all_phase_and_terminal_progress_milestones()
     first_sent.notified().await;
 
     let m2 = manager.clone();
+    let second_joined = Arc::new(Notify::new());
+    let second_joined_cb = Arc::clone(&second_joined);
     let t2 = tokio::spawn(async move {
         let mut seen = Vec::new();
         let outcome = m2
-            .install(InstallOptions { force: false }, |p| seen.push(p))
+            .install(InstallOptions { force: false }, |p| {
+                if matches!(p, InstallProgress::Downloading { .. }) {
+                    second_joined_cb.notify_one();
+                }
+                seen.push(p);
+            })
             .await
             .expect("second caller succeeds");
         (outcome, seen)
     });
 
-    // Give second caller a moment to subscribe to the in-flight slot before releasing.
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    // Wait deterministically until the second caller has subscribed to the
+    // in-flight installation and received the initial Downloading milestone.
+    second_joined.notified().await;
     release.notify_waiters();
 
     let (r1, r2) = tokio::join!(t1, t2);

@@ -2048,7 +2048,7 @@ async fn concurrent_sessions_share_one_verified_install_with_live_row_progress_a
                             Activity::ToolCall {
                                 progress: Some(text),
                                 ..
-                            } if text.contains("Downloading preview browser")
+                            } if text.contains("downloading preview browser")
                         )
                 })
             },
@@ -2061,15 +2061,15 @@ async fn concurrent_sessions_share_one_verified_install_with_live_row_progress_a
             .expect("preview activity present");
         let summary = MemberSummary::of(row, &workspace).line();
         assert!(
-            summary.starts_with("Preview visual · Downloading preview browser"),
+            summary.starts_with("Preview visual · downloading preview browser"),
             "{label} summary should show live download progress: {summary}"
         );
     }
 
-    // Wait for at least two MCP progress notifications on BOTH streams while
-    // paused (confirming real download progress + keepalive heartbeat without polling).
+    // Wait for at least three MCP progress notifications on BOTH streams while
+    // paused (preparing + download progress + keepalive heartbeat without polling).
     for (label, rx) in [("A", &mut seen_a_rx), ("B", &mut seen_b_rx)] {
-        for index in 0..2 {
+        for index in 0..3 {
             let note = timeout(PROGRESS_DEADLINE, rx.recv())
                 .await
                 .unwrap_or_else(|_| {
@@ -2077,9 +2077,10 @@ async fn concurrent_sessions_share_one_verified_install_with_live_row_progress_a
                 })
                 .expect("progress channel open");
             assert!(
-                note["message"]
-                    .as_str()
-                    .is_some_and(|m| m.contains("Downloading preview browser")),
+                note["message"].as_str().is_some_and(|m| {
+                    m.contains("preparing preview browser")
+                        || m.contains("downloading preview browser")
+                }),
                 "unexpected progress message on {label}: {note}"
             );
         }
@@ -2107,23 +2108,29 @@ async fn concurrent_sessions_share_one_verified_install_with_live_row_progress_a
         assert!(
             messages
                 .iter()
-                .any(|m| m.contains("Downloading preview browser")),
+                .any(|m| m.contains("preparing preview browser")),
+            "{label} MCP progress must include Preparing: {messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("downloading preview browser")),
             "{label} MCP progress must include Downloading: {messages:?}"
         );
         assert!(
             messages
                 .iter()
-                .any(|m| m.contains("Verifying preview browser")),
+                .any(|m| m.contains("verifying preview browser")),
             "{label} MCP progress must include Verifying: {messages:?}"
         );
         assert!(
             messages
                 .iter()
-                .any(|m| m.contains("Extracting preview browser")),
+                .any(|m| m.contains("extracting preview browser")),
             "{label} MCP progress must include Extracting: {messages:?}"
         );
         assert!(
-            messages.iter().any(|m| m.contains("Preview browser ready")),
+            messages.iter().any(|m| m.contains("preview browser ready")),
             "{label} MCP progress must include terminal Ready milestone: {messages:?}"
         );
         // Progress numbers must be strictly monotonically increasing for MCP.
@@ -2454,4 +2461,233 @@ async fn failed_downloads_offline_http_error_checksum_mismatch_and_live_cancella
         hosted.server.shutdown().await.expect("shut down server");
         server_task.abort();
     }
+}
+
+#[tokio::test]
+async fn install_timeout_emits_preparing_keepalives_before_headers_refuses_actionably_and_recovers()
+{
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let browser_dir = tempfile::tempdir().expect("browser dir");
+    let (platform, exe_rel, archive_bytes) = build_controlled_browser_zip();
+    let attempt = Arc::new(AtomicUsize::new(0));
+    let full = archive_bytes.clone();
+
+    // First request stalls BEFORE sending HTTP response headers; second returns
+    // the valid pinned archive immediately.
+    let app = axum::Router::new().route(
+        "/browser.zip",
+        axum::routing::get({
+            let attempt = Arc::clone(&attempt);
+            move || {
+                let n = attempt.fetch_add(1, Ordering::SeqCst);
+                let full = full.clone();
+                async move {
+                    if n == 0 {
+                        std::future::pending::<()>().await;
+                    }
+                    (
+                        axum::http::StatusCode::OK,
+                        [(axum::http::header::CONTENT_LENGTH, full.len().to_string())],
+                        axum::body::Body::from(full),
+                    )
+                }
+            }
+        }),
+    );
+    let (addr, server_task) = serve_archive_router(app).await;
+
+    let manager = controlled_browser_manager(
+        browser_dir.path(),
+        platform,
+        exe_rel,
+        format!("http://{addr}/browser.zip"),
+        &archive_bytes,
+    );
+    let probe = Arc::new(ControlledNetworkPolicyProbe::new(
+        shaman::preview_browser::NetworkPolicy::Unrestricted,
+    ));
+    let (runner, _) = ScriptedPreviewRunner::clean();
+    let (clock, _hand) = ServerClock::manual();
+    let mut timings = timings_with_browser_policy(runner, manager, probe, clock);
+    timings.visual_preview.install_timeout = Duration::from_millis(120);
+    timings.visual_preview_progress_interval = Duration::from_millis(20);
+
+    let mut hosted = host_providers_with_timings(
+        state_dir.path(),
+        "broker-preview-install-timeout",
+        None,
+        timings,
+    )
+    .await;
+    let descriptor = hosted.server.descriptor().clone();
+    let workspace = hosted.workspace.path().to_owned();
+    let (_sid, handoff, _prov) = start_session(
+        &descriptor,
+        &mut hosted.claude,
+        &workspace,
+        default_selection(&claude_models()),
+    )
+    .await;
+
+    let mut client = McpClient::handed(&handoff);
+    client.initialize().await;
+
+    // 1. First call stalls before HTTP response headers, emits immediate
+    //    `preparing preview browser` progress + keepalive heartbeats, and times
+    //    out cleanly at millisecond scale.
+    let (seen_tx, _seen_rx) = tokio::sync::mpsc::unbounded_channel();
+    let observed = client
+        .observe_tool(
+            PREVIEW_VISUAL_TOOL,
+            json!({ "html": "<p>stalled headers</p>" }),
+            Some("tok-timeout"),
+            Some(&seen_tx),
+        )
+        .await;
+    assert_eq!(
+        observed.result["isError"],
+        json!(true),
+        "{}",
+        observed.result
+    );
+    let refusal = observed.result["content"][0]["text"]
+        .as_str()
+        .expect("refusal text");
+    assert!(
+        refusal.contains("timed out")
+            && refusal.contains("shaman server preview-browser install")
+            && refusal.contains("Mermaid")
+            && refusal.contains("Markdown"),
+        "install timeout refusal must be actionable: {refusal}"
+    );
+    let preparing_notes: Vec<&str> = observed
+        .progress
+        .iter()
+        .filter_map(|p| p["message"].as_str())
+        .filter(|m| m.contains("preparing preview browser"))
+        .collect();
+    assert!(
+        preparing_notes.len() >= 2,
+        "expected initial preparing notification plus keepalive heartbeat before headers arrived: {:?}",
+        observed.progress
+    );
+
+    // 2. Subsequent call recovers cleanly once the download host answers.
+    let recovered = client
+        .call_tool(
+            PREVIEW_VISUAL_TOOL,
+            json!({ "html": "<p>recovered after timeout</p>" }),
+        )
+        .await;
+    assert_png_image_block(&recovered);
+
+    hosted.server.shutdown().await.expect("shut down server");
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn live_policy_change_during_network_probe_aborts_install_without_downloading() {
+    struct GatedNetworkProbe {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl shaman::preview_browser::NetworkPolicyProbe for GatedNetworkProbe {
+        async fn check(&self) -> shaman::preview_browser::NetworkPolicy {
+            self.entered.notify_waiters();
+            self.release.notified().await;
+            shaman::preview_browser::NetworkPolicy::Unrestricted
+        }
+    }
+
+    let (platform, exe_rel, archive_bytes) = build_controlled_browser_zip();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let full = archive_bytes.clone();
+    let app = axum::Router::new().route(
+        "/browser.zip",
+        axum::routing::get({
+            let requests = Arc::clone(&requests);
+            move || {
+                let requests = Arc::clone(&requests);
+                let full = full.clone();
+                async move {
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    axum::body::Body::from(full)
+                }
+            }
+        }),
+    );
+    let (addr, server_task) = serve_archive_router(app).await;
+
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let browser_dir = tempfile::tempdir().expect("browser dir");
+    let manager = controlled_browser_manager(
+        browser_dir.path(),
+        platform,
+        exe_rel,
+        format!("http://{addr}/browser.zip"),
+        &archive_bytes,
+    );
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let probe: Arc<dyn shaman::preview_browser::NetworkPolicyProbe> = Arc::new(GatedNetworkProbe {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    });
+    let (runner, _) = ScriptedPreviewRunner::clean();
+    let (clock, _hand) = ServerClock::manual();
+    let mut hosted = host_providers_with_timings(
+        state_dir.path(),
+        "broker-preview-probe-race",
+        None,
+        timings_with_browser_policy(runner, manager, probe, clock),
+    )
+    .await;
+    let descriptor = hosted.server.descriptor().clone();
+    let workspace = hosted.workspace.path().to_owned();
+    let (_sid, handoff, _prov) = start_session(
+        &descriptor,
+        &mut hosted.claude,
+        &workspace,
+        default_selection(&claude_models()),
+    )
+    .await;
+
+    let mut client = McpClient::handed(&handoff);
+    client.initialize().await;
+
+    // Switch live to Manual while the async network probe is paused; once the
+    // probe completes, prepare() must honour Manual and make 0 HTTP requests.
+    let call = tokio::spawn(async move {
+        client
+            .refusal(PREVIEW_VISUAL_TOOL, json!({ "html": "<p>probe race</p>" }))
+            .await
+    });
+    entered.notified().await;
+    mutate_setting(
+        &descriptor,
+        SettingMutation::VisualsPreviewBrowser {
+            value: Some(shaman::protocol::PreviewBrowserMode::Manual),
+        },
+    )
+    .await;
+    release.notify_waiters();
+
+    let refusal = timeout(PROGRESS_DEADLINE, call)
+        .await
+        .expect("call finishes promptly")
+        .expect("task joins");
+    assert!(
+        refusal.contains("manual") && refusal.contains("shaman server preview-browser install"),
+        "expected Manual refusal after live policy switch during probe: {refusal}"
+    );
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        0,
+        "switching to Manual during network probe must prevent download"
+    );
+
+    hosted.server.shutdown().await.expect("shut down server");
+    server_task.abort();
 }

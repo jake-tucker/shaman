@@ -27,6 +27,9 @@ pub const DEFAULT_DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Progress milestones emitted while preparing the managed preview browser.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum InstallProgress {
+    /// Installation is starting (waiting for cross-process lock or initial
+    /// download response headers).
+    Preparing,
     Downloading {
         received_bytes: u64,
         total_bytes: u64,
@@ -41,6 +44,7 @@ impl InstallProgress {
     /// transcript rows and MCP progress messages.
     pub fn display_label(&self) -> String {
         match *self {
+            Self::Preparing => "preparing preview browser".to_owned(),
             Self::Downloading {
                 received_bytes,
                 total_bytes,
@@ -49,16 +53,16 @@ impl InstallProgress {
                     let clamped = received_bytes.min(total_bytes);
                     let pct = ((clamped.saturating_mul(100)) / total_bytes).min(100);
                     format!(
-                        "Downloading preview browser · {} ({pct}%)",
+                        "downloading preview browser · {} ({pct}%)",
                         format_transfer_progress(clamped, total_bytes)
                     )
                 } else {
-                    "Downloading preview browser".to_owned()
+                    "downloading preview browser".to_owned()
                 }
             }
-            Self::Verifying => "Verifying preview browser".to_owned(),
-            Self::Extracting => "Extracting preview browser".to_owned(),
-            Self::Complete => "Preview browser ready".to_owned(),
+            Self::Verifying => "verifying preview browser".to_owned(),
+            Self::Extracting => "extracting preview browser".to_owned(),
+            Self::Complete => "preview browser ready".to_owned(),
         }
     }
 
@@ -70,7 +74,7 @@ impl InstallProgress {
                 received_bytes,
                 total_bytes,
             } => received_bytes == 0 || (total_bytes > 0 && received_bytes >= total_bytes),
-            Self::Verifying | Self::Extracting | Self::Complete => true,
+            Self::Preparing | Self::Verifying | Self::Extracting | Self::Complete => true,
         }
     }
 }

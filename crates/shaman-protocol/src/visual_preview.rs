@@ -8,7 +8,10 @@
 //! expandable diagnostics while keeping raw HTML and unpublished image bytes
 //! out of ordinary tool details.
 
-use std::fmt::{self, Write as _};
+use std::{
+    borrow::Cow,
+    fmt::{self, Write as _},
+};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -383,7 +386,7 @@ pub fn format_preview_visual_label(input: &str, output: &str, progress: Option<&
         return diagnostics.compact_summary();
     }
     if let Some(progress) = progress.map(str::trim).filter(|p| !p.is_empty()) {
-        return format!("Preview visual · {progress}");
+        return format!("Preview visual · {}", lowercase_leading(progress));
     }
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -670,6 +673,22 @@ fn compact_bytes(bytes: u64) -> String {
     }
 }
 
+fn lowercase_leading(text: &str) -> Cow<'_, str> {
+    let mut chars = text.chars();
+    let Some(first) = chars.next() else {
+        return Cow::Borrowed(text);
+    };
+    if !first.is_uppercase() {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    for ch in first.to_lowercase() {
+        out.push(ch);
+    }
+    out.push_str(chars.as_str());
+    Cow::Owned(out)
+}
+
 fn counted(count: usize, singular: &str, plural: &str) -> String {
     if count == 1 {
         format!("1 {singular}")
@@ -754,7 +773,15 @@ mod tests {
                 "",
                 Some("Downloading preview browser · 24.5 / 100.0 MiB (25%)"),
             ),
-            "Preview visual · Downloading preview browser · 24.5 / 100.0 MiB (25%)"
+            "Preview visual · downloading preview browser · 24.5 / 100.0 MiB (25%)"
+        );
+        assert_eq!(
+            format_preview_visual_label(
+                "html=inline HTML (2.0 KiB)",
+                "",
+                Some("preparing preview browser"),
+            ),
+            "Preview visual · preparing preview browser"
         );
         assert_eq!(
             format_preview_visual_diagnostics("Preview browser is not installed."),

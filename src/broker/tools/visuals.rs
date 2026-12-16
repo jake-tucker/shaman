@@ -496,13 +496,14 @@ async fn forward_mcp_install_progress(
 
 fn progress_fraction(progress: &InstallProgress) -> f64 {
     match *progress {
+        InstallProgress::Preparing => 0.5,
         InstallProgress::Downloading {
             received_bytes,
             total_bytes,
         } => {
             if total_bytes > 0 {
                 let ratio = (received_bytes.min(total_bytes) as f64) / (total_bytes as f64);
-                (ratio * 85.0).clamp(0.0, 85.0)
+                (1.0 + ratio * 84.0).clamp(1.0, 85.0)
             } else {
                 1.0
             }

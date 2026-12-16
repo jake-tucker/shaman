@@ -357,8 +357,14 @@ impl PreviewBrowserPreparer {
         timeout: Duration,
         mut on_progress: impl FnMut(InstallProgress),
     ) -> Result<(), PreviewError> {
-        let mode = self.settings.borrow().settings.visuals.preview_browser;
-        if mode == PreviewBrowserMode::Disabled {
+        let mut settings_rx = self.settings.clone();
+        if settings_rx
+            .borrow_and_update()
+            .settings
+            .visuals
+            .preview_browser
+            == PreviewBrowserMode::Disabled
+        {
             return Err(PreviewError::AuthoringDisabled);
         }
 
@@ -372,7 +378,14 @@ impl PreviewBrowserPreparer {
             })?;
 
         let state = match installed {
-            Ok(InstalledState::Ready(_)) => return Ok(()),
+            Ok(InstalledState::Ready(_)) => {
+                if settings_rx.borrow().settings.visuals.preview_browser
+                    == PreviewBrowserMode::Disabled
+                {
+                    return Err(PreviewError::AuthoringDisabled);
+                }
+                return Ok(());
+            }
             Ok(state) => state,
             Err(unsupported) => {
                 return Err(PreviewError::BrowserUnavailable {
@@ -383,29 +396,14 @@ impl PreviewBrowserPreparer {
             }
         };
 
+        let mode = settings_rx
+            .borrow_and_update()
+            .settings
+            .visuals
+            .preview_browser;
         match mode {
             PreviewBrowserMode::Disabled => Err(PreviewError::AuthoringDisabled),
-            PreviewBrowserMode::Manual => match state {
-                InstalledState::NotInstalled => Err(PreviewError::BrowserUnavailable {
-                    reason: "the managed preview browser is not installed and automatic \
-                             installation is set to manual (`visuals.previewBrowser` is `manual`)"
-                        .to_owned(),
-                    remedy: "Run `shaman server preview-browser install` (or switch \
-                             `visuals.previewBrowser` to `automatic`) and try again."
-                        .to_owned(),
-                }),
-                InstalledState::Corrupt { reason, .. } => Err(PreviewError::BrowserUnavailable {
-                    reason: format!(
-                        "the managed preview browser installation is corrupt ({reason}) and \
-                         automatic installation is set to manual (`visuals.previewBrowser` is \
-                         `manual`)"
-                    ),
-                    remedy: "Repair it with `shaman server preview-browser install --force` (or \
-                             check `shaman server preview-browser diagnose`)."
-                        .to_owned(),
-                }),
-                InstalledState::Ready(_) => Ok(()),
-            },
+            PreviewBrowserMode::Manual => Err(manual_browser_unavailable(&state)),
             PreviewBrowserMode::Automatic => {
                 if let NetworkPolicy::Constrained { kind, reason } =
                     self.network_policy.check().await
@@ -421,13 +419,28 @@ impl PreviewBrowserPreparer {
                     });
                 }
 
-                let mut settings_rx = self.settings.clone();
-                // Mark the current snapshot seen so only subsequent live changes trigger cancellation.
-                let _ = settings_rx.borrow_and_update();
+                // Re-read and mark seen right after the async network probe so
+                // any live policy switch during disk inspection or probing is
+                // honoured immediately rather than swallowed before `select!`.
+                match settings_rx
+                    .borrow_and_update()
+                    .settings
+                    .visuals
+                    .preview_browser
+                {
+                    PreviewBrowserMode::Disabled => return Err(PreviewError::AuthoringDisabled),
+                    PreviewBrowserMode::Manual => return Err(manual_browser_unavailable(&state)),
+                    PreviewBrowserMode::Automatic => {}
+                }
 
-                let install_outcome = tokio::select! {
+                // Emit Preparing immediately before entering `browser.install`
+                // so preview rows show status and MCP keepalives start even if
+                // blocked on the cross-process lock or slow response headers.
+                on_progress(InstallProgress::Preparing);
+
+                tokio::select! {
                     outcome = self.browser.install(InstallOptions { force: false }, &mut on_progress) => {
-                        outcome.map_err(map_install_error)?
+                        outcome.map_err(map_install_error)?;
                     }
                     () = tokio::time::sleep(timeout) => {
                         return Err(PreviewError::BrowserInstallTimedOut(timeout));
@@ -447,10 +460,9 @@ impl PreviewBrowserPreparer {
                             PreviewBrowserMode::Automatic => unreachable!("only resolves on non-automatic"),
                         };
                     }
-                };
-                let _ = install_outcome;
+                }
 
-                if self.settings.borrow().settings.visuals.preview_browser
+                if settings_rx.borrow().settings.visuals.preview_browser
                     == PreviewBrowserMode::Disabled
                 {
                     return Err(PreviewError::AuthoringDisabled);
@@ -459,6 +471,31 @@ impl PreviewBrowserPreparer {
                 Ok(())
             }
         }
+    }
+}
+
+fn manual_browser_unavailable(state: &InstalledState) -> PreviewError {
+    match state {
+        InstalledState::NotInstalled | InstalledState::Ready(_) => {
+            PreviewError::BrowserUnavailable {
+                reason: "the managed preview browser is not installed and automatic \
+                     installation is set to manual (`visuals.previewBrowser` is `manual`)"
+                    .to_owned(),
+                remedy: "Run `shaman server preview-browser install` (or switch \
+                     `visuals.previewBrowser` to `automatic`) and try again."
+                    .to_owned(),
+            }
+        }
+        InstalledState::Corrupt { reason, .. } => PreviewError::BrowserUnavailable {
+            reason: format!(
+                "the managed preview browser installation is corrupt ({reason}) and \
+                 automatic installation is set to manual (`visuals.previewBrowser` is \
+                 `manual`)"
+            ),
+            remedy: "Repair it with `shaman server preview-browser install --force` (or \
+                     check `shaman server preview-browser diagnose`)."
+                .to_owned(),
+        },
     }
 }
 

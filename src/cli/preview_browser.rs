@@ -227,6 +227,7 @@ impl<'a> ProgressPrinter<'a> {
 
     fn report(&mut self, progress: InstallProgress) {
         match progress {
+            InstallProgress::Preparing => {}
             InstallProgress::Downloading {
                 received_bytes,
                 total_bytes,
