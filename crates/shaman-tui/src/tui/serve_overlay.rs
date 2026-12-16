@@ -994,7 +994,12 @@ impl ServeOverlay {
     /// Offers the machine's `addresses` the preparation `request` found —
     /// listed at the port the Serving listener listens on, whichever they
     /// were found at — where it is the one awaited.
-    pub(super) fn load_candidates(&mut self, request: ServeRequest, mut candidates: Vec<Way>) {
+    pub(super) fn load_candidates(
+        &mut self,
+        request: ServeRequest,
+        mut candidates: Vec<Way>,
+        addresses_unavailable: Option<String>,
+    ) {
         if !self.awaits_preparation(request) {
             return;
         }
@@ -1011,6 +1016,7 @@ impl ServeOverlay {
         self.state = ServeOverlayState::Choosing(Choice {
             addresses,
             wsl,
+            error: addresses_unavailable,
             turned_serving_on: self.turns_serving_on(),
             ..Choice::default()
         });
@@ -1853,7 +1859,7 @@ mod tests {
         // When LAN is open alongside WSL, WSL is opt-in (unchecked by default) and toggleable.
         let mut overlay = ServeOverlay::default();
         let req = overlay.begin_invite(false);
-        overlay.load_candidates(req, vec![Way::Direct(lan_addr), wsl_way.clone()]);
+        overlay.load_candidates(req, vec![Way::Direct(lan_addr), wsl_way.clone()], None);
         let open_listener = ListenerState::Open { address: lan_addr };
         let ways_with_lan = ServeWays::of(&open_listener, &relays);
         let candidates = overlay.candidates(ways_with_lan);
@@ -1879,7 +1885,7 @@ mod tests {
         // When WSL is the only enabled way (LAN listener off, no relays), it is pre-selected.
         let mut wsl_only = ServeOverlay::default();
         let req = wsl_only.begin_invite(false);
-        wsl_only.load_candidates(req, vec![wsl_way.clone()]);
+        wsl_only.load_candidates(req, vec![wsl_way.clone()], None);
         let off_listener = ListenerState::Off;
         let ways_wsl_only = ServeWays::of(&off_listener, &relays);
         assert_eq!(wsl_only.nothing_to_offer(ways_wsl_only), None);
@@ -1894,5 +1900,35 @@ mod tests {
             .issue_request(ways_wsl_only)
             .expect("issues WSL-only invite");
         assert_eq!(issued_only.ways, vec![wsl_way]);
+    }
+
+    #[test]
+    fn addresses_unavailable_preserves_wsl_and_relay_candidates_with_error_reason() {
+        let wsl_way = Way::Wsl { port: 0x5348_0042 };
+        let open_listener = ListenerState::Open {
+            address: "0.0.0.0:7777".parse().unwrap(),
+        };
+        let relays = RelayOverlay::default();
+        let reason = "could not find this machine's addresses: machine has 65 eligible direct \
+                      addresses (limit 64)"
+            .to_owned();
+
+        let mut overlay = ServeOverlay::default();
+        let req = overlay.begin_invite(false);
+        overlay.load_candidates(req, vec![wsl_way.clone()], Some(reason.clone()));
+
+        let ways = ServeWays::of(&open_listener, &relays);
+        assert_eq!(overlay.error(), Some(reason.as_str()));
+        let candidates = overlay.candidates(ways);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].way, wsl_way);
+        assert!(
+            candidates[0].chosen,
+            "WSL way stays preserved and selectable when direct addresses are unavailable"
+        );
+        let (_, issued) = overlay
+            .issue_request(ways)
+            .expect("picker can still issue WSL invite when direct scan failed/overflowed");
+        assert_eq!(issued.ways, vec![wsl_way]);
     }
 }

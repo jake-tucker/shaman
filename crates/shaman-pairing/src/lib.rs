@@ -73,7 +73,6 @@ pub use client::{
 };
 pub use direct_address::{
     DirectAddressPolicy, DirectAddressRejection, MAX_DIRECT_ADDRESSES, is_local_network_direct_ip,
-    normalize_direct_ip, normalize_direct_socket_addr,
 };
 pub use peer_name::{MAX_PEER_NAME_CHARS, PeerNameRefusal, shown_peer_name};
 pub use reconnect::{

@@ -2292,3 +2292,221 @@ async fn picker_and_cli_share_live_direct_addresses_without_polling_when_closed(
 
     server.shutdown().await;
 }
+
+/// On both 65-IP overflow and first-scan I/O error, the picker
+/// (`prepare_serving`) and CLI (`offer_invite`) stay consistent: the listener
+/// remains open, `wsl_way` and Relays are preserved (never discarded as a
+/// listener failure), direct addresses are empty, and both surfaces expose the
+/// exact unavailable/overflow reason.
+#[tokio::test]
+async fn picker_and_cli_preserve_wsl_and_relays_on_overflow_and_first_scan_failure() {
+    use std::{
+        future::Future,
+        net::{IpAddr, Ipv4Addr},
+        pin::Pin,
+        sync::{Arc, Mutex},
+    };
+
+    use shaman::{
+        protocol::EnableWslServingRequest,
+        server::{InterfaceAddress, InterfaceScanner},
+    };
+    use shaman_pairing::{VmId, wsl::testing::VirtualWslBus};
+    use uuid::Uuid;
+
+    struct ControllableScanner {
+        current: Mutex<std::io::Result<Vec<InterfaceAddress>>>,
+    }
+
+    impl ControllableScanner {
+        fn new(initial: std::io::Result<Vec<InterfaceAddress>>) -> Arc<Self> {
+            Arc::new(Self {
+                current: Mutex::new(initial),
+            })
+        }
+
+        fn set(&self, next: std::io::Result<Vec<InterfaceAddress>>) {
+            *self.current.lock().unwrap() = next;
+        }
+    }
+
+    impl InterfaceScanner for ControllableScanner {
+        fn scan(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = std::io::Result<Vec<InterfaceAddress>>> + Send + 'static>>
+        {
+            let snapshot = match &*self.current.lock().unwrap() {
+                Ok(list) => Ok(list.clone()),
+                Err(err) => Err(std::io::Error::new(err.kind(), err.to_string())),
+            };
+            Box::pin(async move { snapshot })
+        }
+    }
+
+    let overflow_ifaces: Vec<InterfaceAddress> = (0..65_usize)
+        .map(|i| InterfaceAddress {
+            name: format!("eth{i}"),
+            ip: IpAddr::V4(Ipv4Addr::new(10, 6, 0, u8::try_from(i + 1).unwrap())),
+            is_up: true,
+            scope_id: None,
+        })
+        .collect();
+    let scanner = ControllableScanner::new(Ok(overflow_ifaces));
+    let bus = VirtualWslBus::new(VmId(Uuid::new_v4()));
+    let relay = TestRelay::start().await;
+    let relay_addr = relay.address();
+
+    let timings = ServerTimings {
+        shutdown_grace: Duration::from_millis(5),
+        ..ServerTimings::default()
+    }
+    .with_relay_retry_backoff(Duration::from_millis(5), Duration::from_millis(25))
+    .with_direct_address_refresh_interval(Duration::from_secs(60))
+    .with_direct_address_scanner(scanner.clone())
+    .with_wsl_transport(bus.windows_transport());
+    let server = TestServer::with_timings("picker-cli-scan-unavailable", timings).await;
+
+    for mutation in [
+        SettingMutation::ServingPort { value: Some(0) },
+        SettingMutation::ServingBindAddress {
+            value: Some(Ipv4Addr::UNSPECIFIED.into()),
+        },
+        SettingMutation::ServingListener { value: Some(true) },
+    ] {
+        server.client.mutate_setting(mutation).await.unwrap();
+    }
+    server.client.add_relay(relay_addr.clone()).await.unwrap();
+    server.log_in(&relay, "1", "octocat").await;
+    server
+        .client
+        .set_relay_serve_through(&relay_addr, true)
+        .await
+        .unwrap();
+
+    // Enable WSL serving alongside the open wildcard TCP listener and Relay.
+    let wsl_enabled = server
+        .client
+        .enable_wsl_serving(EnableWslServingRequest {
+            distro: Some("Ubuntu".to_owned()),
+            host_only: false,
+        })
+        .await
+        .expect("enable WSL serving");
+    let expected_wsl_way = wsl_enabled
+        .wsl_way
+        .expect("WSL serving reports its live Way::Wsl");
+    assert!(
+        server.listening_at().is_some(),
+        "TCP listener remains open on overflow"
+    );
+
+    // 1. Overflow (65 IPs): picker preserves wsl_way and reports overflow reason.
+    let prep_overflow = server
+        .client
+        .prepare_serving()
+        .await
+        .expect("prepare_serving succeeds on overflow while preserving WSL/Relays");
+    assert!(prep_overflow.addresses.is_empty());
+    assert_eq!(prep_overflow.wsl_way, Some(expected_wsl_way.clone()));
+    let overflow_reason = prep_overflow
+        .addresses_unavailable
+        .as_deref()
+        .expect("picker surfaces overflow reason");
+    assert!(
+        overflow_reason.contains("64") && overflow_reason.contains("--no-addresses"),
+        "expected overflow remedy from picker, got {overflow_reason:?}"
+    );
+
+    // CLI with Relay + WSL also preserves both and reports AddressesUnknown with the same remedy.
+    let cli_overflow = server
+        .client
+        .offer_invite(OfferInviteRequest {
+            addresses: true,
+            relays: InviteRelays::Every,
+            wsl: Some(true),
+            grant: Default::default(),
+        })
+        .await
+        .unwrap();
+    let InviteOfferAnswer::Issued(cli_overflow) = cli_overflow else {
+        panic!("expected Issued invite with Relay + WSL on overflow, got {cli_overflow:?}");
+    };
+    assert_eq!(
+        cli_overflow.issued.ways,
+        vec![expected_wsl_way.clone(), Way::Relay(relay_addr.clone())]
+    );
+    assert!(
+        matches!(
+            cli_overflow.left_out.as_slice(),
+            [WayLeftOut::AddressesUnknown { reason }]
+                if reason.contains("64") && reason.contains("--no-addresses")
+        ),
+        "expected overflow AddressesUnknown from CLI, got {:?}",
+        cli_overflow.left_out
+    );
+
+    // 2. First-scan I/O error (close + reopen into scan failure): picker and CLI
+    //    again preserve wsl_way and Relay and report the scan error consistently.
+    server
+        .client
+        .mutate_setting(SettingMutation::ServingListener { value: Some(false) })
+        .await
+        .unwrap();
+    scanner.set(Err(std::io::Error::other(
+        "simulated interface scan failure",
+    )));
+    server
+        .client
+        .mutate_setting(SettingMutation::ServingListener { value: Some(true) })
+        .await
+        .unwrap();
+    assert!(
+        server.listening_at().is_some(),
+        "TCP listener remains open on first-scan I/O failure"
+    );
+
+    let prep_error = server
+        .client
+        .prepare_serving()
+        .await
+        .expect("prepare_serving succeeds on first-scan failure while preserving WSL/Relays");
+    assert!(prep_error.addresses.is_empty());
+    assert_eq!(prep_error.wsl_way, Some(expected_wsl_way.clone()));
+    let error_reason = prep_error
+        .addresses_unavailable
+        .as_deref()
+        .expect("picker surfaces first-scan error");
+    assert!(
+        error_reason.contains("simulated interface scan failure"),
+        "expected scan error from picker, got {error_reason:?}"
+    );
+
+    let cli_error = server
+        .client
+        .offer_invite(OfferInviteRequest {
+            addresses: true,
+            relays: InviteRelays::Every,
+            wsl: Some(true),
+            grant: Default::default(),
+        })
+        .await
+        .unwrap();
+    let InviteOfferAnswer::Issued(cli_error) = cli_error else {
+        panic!("expected Issued invite with Relay + WSL on first-scan failure, got {cli_error:?}");
+    };
+    assert_eq!(
+        cli_error.issued.ways,
+        vec![expected_wsl_way, Way::Relay(relay_addr)]
+    );
+    assert!(
+        matches!(
+            cli_error.left_out.as_slice(),
+            [WayLeftOut::AddressesUnknown { reason }]
+                if reason.contains("simulated interface scan failure")
+        ),
+        "expected scan error AddressesUnknown from CLI, got {:?}",
+        cli_error.left_out
+    );
+
+    server.shutdown().await;
+}

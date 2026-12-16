@@ -3267,6 +3267,11 @@ pub struct ServingPreparation {
     /// when it is the only enabled way).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wsl_way: Option<Way>,
+    /// Why this machine's direct addresses could not be listed even though the
+    /// Serving listener is open (e.g. first interface scan failed or exceeded
+    /// the direct-address limit), while preserving `wsl_way` and Relay choices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub addresses_unavailable: Option<String>,
 }
 
 /// Request to enable host-only WSL serving on the local Server (loopback

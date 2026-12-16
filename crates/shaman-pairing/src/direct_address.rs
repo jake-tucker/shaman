@@ -82,11 +82,6 @@ impl DirectAddressPolicy {
         allow_loopback: true,
     };
 
-    /// Returns whether this policy admits loopback direct addresses.
-    pub const fn allows_loopback(self) -> bool {
-        self.allow_loopback
-    }
-
     /// Normalizes IPv4-mapped IPv6 addresses to IPv4 and checks whether `ip`
     /// is eligible as a direct way under this policy.
     pub fn normalize_ip(self, ip: IpAddr) -> Result<IpAddr, DirectAddressRejection> {
@@ -149,11 +144,6 @@ impl DirectAddressPolicy {
         })
     }
 
-    /// Whether `ip` is eligible under this policy.
-    pub fn is_eligible_ip(self, ip: IpAddr) -> bool {
-        self.normalize_ip(ip).is_ok()
-    }
-
     /// Whether `address` is eligible under this policy.
     pub fn is_eligible_socket_addr(self, address: SocketAddr) -> bool {
         self.normalize_socket_addr(address).is_ok()
@@ -184,18 +174,6 @@ impl DirectAddressPolicy {
         }
         kept
     }
-}
-
-/// Normalizes an IP under [`DirectAddressPolicy::STANDARD`].
-pub fn normalize_direct_ip(ip: IpAddr) -> Result<IpAddr, DirectAddressRejection> {
-    DirectAddressPolicy::STANDARD.normalize_ip(ip)
-}
-
-/// Normalizes a direct `SocketAddr` under [`DirectAddressPolicy::STANDARD`].
-pub fn normalize_direct_socket_addr(
-    address: SocketAddr,
-) -> Result<SocketAddr, DirectAddressRejection> {
-    DirectAddressPolicy::STANDARD.normalize_socket_addr(address)
 }
 
 /// Whether `ip` is a local-network address governed by iOS local-network
@@ -247,7 +225,7 @@ mod tests {
             let addr: SocketAddr = input.parse().unwrap();
             let want: SocketAddr = expected.parse().unwrap();
             assert_eq!(
-                normalize_direct_socket_addr(addr),
+                DirectAddressPolicy::STANDARD.normalize_socket_addr(addr),
                 Ok(want),
                 "input {input} should normalize to {expected}"
             );
@@ -261,7 +239,7 @@ mod tests {
             0,
         ));
         assert_eq!(
-            normalize_direct_socket_addr(with_flow),
+            DirectAddressPolicy::STANDARD.normalize_socket_addr(with_flow),
             Ok(SocketAddr::V6(SocketAddrV6::new(
                 "2001:db8::1".parse().unwrap(),
                 7777,
@@ -322,7 +300,7 @@ mod tests {
         for (input, expected) in rejected {
             let addr: SocketAddr = input.parse().unwrap();
             assert_eq!(
-                normalize_direct_socket_addr(addr),
+                DirectAddressPolicy::STANDARD.normalize_socket_addr(addr),
                 Err(expected),
                 "input {input} must be rejected with {expected:?}"
             );
@@ -338,7 +316,7 @@ mod tests {
         ] {
             let scoped = SocketAddr::V6(SocketAddrV6::new(ip, 7777, 0, 2));
             assert_eq!(
-                normalize_direct_socket_addr(scoped),
+                DirectAddressPolicy::STANDARD.normalize_socket_addr(scoped),
                 Err(DirectAddressRejection::InterfaceScope),
                 "scoped {scoped} must be rejected"
             );
@@ -438,5 +416,54 @@ mod tests {
         assert!(!is_local_network_direct_ip("100.64.0.7".parse().unwrap()));
         assert!(!is_local_network_direct_ip("127.0.0.1".parse().unwrap()));
         assert!(!is_local_network_direct_ip("203.0.113.9".parse().unwrap()));
+    }
+
+    #[test]
+    fn listener_state_reachable_by_others_matches_standard_direct_policy() {
+        use shaman_protocol::ListenerState;
+
+        for (addr, expected) in [
+            // Wildcard binds can reach others via up host interfaces.
+            ("0.0.0.0:7777", true),
+            ("[::]:7777", true),
+            ("[::ffff:0.0.0.0]:7777", true),
+            // Eligible specific binds.
+            ("192.168.1.20:7777", true),
+            ("100.64.0.7:7777", true),
+            ("[::ffff:192.168.1.20]:7777", true),
+            ("[fd7a:115c::1]:7777", true),
+            ("[2001:db8::1]:7777", true),
+            // Ineligible specific binds.
+            ("127.0.0.1:7777", false),
+            ("[::1]:7777", false),
+            ("[::ffff:127.0.0.1]:7777", false),
+            ("169.254.1.2:7777", false),
+            ("[::ffff:169.254.1.2]:7777", false),
+            ("[fe80::1]:7777", false),
+            ("224.0.0.1:7777", false),
+            ("[ff02::1]:7777", false),
+            ("255.255.255.255:7777", false),
+        ] {
+            let address: SocketAddr = addr.parse().unwrap();
+            assert_eq!(
+                ListenerState::Open { address }.reachable_by_others(),
+                expected,
+                "{addr}"
+            );
+            if !address.ip().to_canonical().is_unspecified() {
+                assert_eq!(
+                    DirectAddressPolicy::STANDARD.is_eligible_socket_addr(address),
+                    expected,
+                    "{addr} agrees with standard policy"
+                );
+            }
+        }
+        let scoped = SocketAddr::V6(SocketAddrV6::new(
+            "2001:db8::1".parse().unwrap(),
+            7777,
+            0,
+            2,
+        ));
+        assert!(!ListenerState::Open { address: scoped }.reachable_by_others());
     }
 }

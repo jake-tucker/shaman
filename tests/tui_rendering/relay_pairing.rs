@@ -3604,6 +3604,7 @@ fn prepared(application: &mut Application, request: ServeRequest, addresses: Vec
             request,
             settings: None,
             candidates: addresses,
+            addresses_unavailable: None,
         })
         .expect("load the machine's addresses");
 }

@@ -2404,4 +2404,206 @@ mod tests {
         );
         b.shutdown().await;
     }
+
+    /// When a live direct-address scan publishes a new eligible address while
+    /// pair-back settlement is parked waiting to retry (`OfferHeldUp::NoWay`),
+    /// `PairBack::settle` wakes immediately on the `DirectAddressMonitor`
+    /// change (without waiting for the retry interval) and completes the
+    /// pair-back pairing with the updated direct way.
+    #[tokio::test]
+    async fn direct_address_change_wakes_pair_back_and_completes_pairing() {
+        use std::{
+            future::Future,
+            net::{IpAddr, Ipv4Addr, SocketAddr},
+            pin::Pin,
+            sync::{Arc, Mutex},
+        };
+
+        use super::super::direct_addresses::{InterfaceAddress, InterfaceScanner};
+
+        struct ControllableScanner {
+            current: Mutex<Vec<InterfaceAddress>>,
+        }
+
+        impl ControllableScanner {
+            fn new(initial: Vec<InterfaceAddress>) -> Arc<Self> {
+                Arc::new(Self {
+                    current: Mutex::new(initial),
+                })
+            }
+
+            fn set(&self, next: Vec<InterfaceAddress>) {
+                *self.current.lock().unwrap() = next;
+            }
+        }
+
+        impl InterfaceScanner for ControllableScanner {
+            fn scan(
+                &self,
+            ) -> Pin<
+                Box<dyn Future<Output = std::io::Result<Vec<InterfaceAddress>>> + Send + 'static>,
+            > {
+                let snapshot = self.current.lock().unwrap().clone();
+                Box::pin(async move { Ok(snapshot) })
+            }
+        }
+
+        // Start with an eligible address so A is permitted to make the
+        // pair-back offer during initial redemption, then drop to
+        // link-local-only before B accepts so settlement parks on NoWay.
+        let scanner = ControllableScanner::new(vec![InterfaceAddress {
+            name: "en0".to_owned(),
+            ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+            is_up: true,
+            scope_id: None,
+        }]);
+
+        let a_data = tempfile::tempdir().unwrap();
+        let b_data = tempfile::tempdir().unwrap();
+        // Both retry_interval and refresh_interval are 60 s so only the
+        // direct-address change notification can wake settlement in time.
+        let a = server(&a_data)
+            .offering_loopback(true)
+            .with_direct_address_scanner(scanner.clone())
+            .with_direct_address_refresh_interval(60 * SECOND)
+            .with_pair_back_timings(5 * SECOND, 60 * SECOND);
+        let b = server(&b_data).offering_loopback(true);
+
+        a.adopt(crate::protocol::ServingSettings {
+            enabled: true,
+            listener: true,
+            port: 0,
+            bind_address: Ipv4Addr::UNSPECIFIED.into(),
+            relays: Vec::new(),
+        })
+        .await
+        .unwrap();
+        let a_port = a.address().expect("A wildcard listener is open").port();
+        assert_ne!(a_port, 0);
+        assert_eq!(
+            a.offered_direct_ways().unwrap(),
+            vec![Way::Direct(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+                a_port
+            ))]
+        );
+        let way_b = serving(&b).await;
+
+        // A pairs with B and makes a pair-back offer.
+        let invite = b
+            .issue_invite(IssueInviteRequest::offering(vec![way_b]))
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message))
+            .invite;
+        a.redeemer()
+            .redeem_invite(RedeemInviteRequest {
+                invite,
+                name: Some("b".to_owned()),
+                ways: Vec::new(),
+                pair_back: true,
+            })
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message));
+
+        // Drop A's interfaces to link-local-only before B accepts.
+        scanner.set(vec![InterfaceAddress {
+            name: "en0".to_owned(),
+            ip: IpAddr::V4(Ipv4Addr::new(169, 254, 1, 2)),
+            is_up: true,
+            scope_id: None,
+        }]);
+        let _ = a.refresh_direct_addresses().await;
+        assert_eq!(
+            a.offered_direct_ways().unwrap(),
+            Vec::new(),
+            "link-local-only scan withdraws all automatic direct ways"
+        );
+
+        let offer_id = a.offers().borrow().made[0].id;
+        b.answer_offer(
+            offer_id,
+            AnswerOfferRequest::Accept {
+                name: "a".to_owned(),
+            },
+        )
+        .unwrap_or_else(|e| panic!("{}", e.message));
+
+        a.redeemer()
+            .probe_remote("b")
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        let client_to_b = a.redeemer().client_of("b").expect("live client to B");
+        let remote_b = a
+            .redeemer()
+            .stored_remote("b")
+            .unwrap_or_else(|e| panic!("{}", e.message));
+
+        // Start settlement: A initially has no eligible direct addresses and
+        // parks on OfferHeldUp::NoWay with a 60 s retry timer.
+        let mut a_offers = a.offers();
+        a.pair_back.take_up_told_offer(
+            a.redeemer(),
+            &remote_b,
+            &client_to_b,
+            Some(ToldOffer {
+                id: offer_id,
+                accepted: true,
+            }),
+        );
+        let held_up = tokio::time::timeout(
+            5 * SECOND,
+            a_offers.wait_for(|offers| {
+                offers
+                    .made
+                    .iter()
+                    .any(|offer| offer.id == offer_id && offer.held_up == Some(OfferHeldUp::NoWay))
+            }),
+        )
+        .await
+        .map(|res| res.is_ok());
+        assert_eq!(
+            held_up,
+            Ok(true),
+            "pair-back must park on OfferHeldUp::NoWay when only link-local addresses exist"
+        );
+        assert!(b.redeemer().list_remotes().is_empty());
+
+        // Publish a newly eligible address via DirectAddressMonitor: PairBack
+        // must wake immediately (well before the 60 s retry timer) and pair B
+        // back to A with the updated address.
+        scanner.set(vec![InterfaceAddress {
+            name: "lo0".to_owned(),
+            ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            is_up: true,
+            scope_id: None,
+        }]);
+        let _ = a.refresh_direct_addresses().await;
+
+        let settled = tokio::time::timeout(
+            5 * SECOND,
+            a_offers.wait_for(|offers| offers.made.is_empty()),
+        )
+        .await
+        .map(|res| res.is_ok());
+        assert_eq!(
+            settled,
+            Ok(true),
+            "direct-address change must wake pair-back immediately and settle the offer"
+        );
+
+        let b_remotes = b.redeemer().list_remotes();
+        assert_eq!(b_remotes.len(), 1);
+        assert_eq!(b_remotes[0].name, "a");
+        assert_eq!(
+            b_remotes[0].ways,
+            vec![Way::Direct(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                a_port
+            ))],
+            "pair-back invite must carry the newly published direct address"
+        );
+
+        a.shutdown().await;
+        b.shutdown().await;
+    }
 }

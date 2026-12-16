@@ -240,55 +240,76 @@ struct MonitorState {
     /// Last good scan for the current `generation` alone; cleared on rebind or
     /// close.
     last_good: Option<Vec<SocketAddr>>,
+    /// Most recently published snapshot, always synchronized with `snapshot`
+    /// while holding the state mutex.
+    published: DirectAddressSnapshot,
     /// Periodic wildcard refresh task; `None` whenever closed or on a specific
     /// bind.
     poller: Option<JoinHandle<()>>,
     /// Currently running scan task, aborted on close, rebind, or newer scan.
     in_flight: Option<InFlightScan>,
+    /// Callers waiting on the current generation's in-flight scan. Preserved
+    /// when a newer scan supersedes an older scan within the same generation so
+    /// every caller receives the fresh result; flushed immediately on close or
+    /// rebind.
+    waiters: Vec<tokio::sync::oneshot::Sender<DirectAddressSnapshot>>,
+}
+
+impl MonitorState {
+    fn abort_tasks(&mut self) {
+        if let Some(poller) = self.poller.take() {
+            poller.abort();
+        }
+        if let Some(in_flight) = self.in_flight.take() {
+            in_flight.task.abort();
+        }
+    }
+
+    fn notify_waiters(&mut self, snapshot: &DirectAddressSnapshot) {
+        for waiter in self.waiters.drain(..) {
+            let _ = waiter.send(snapshot.clone());
+        }
+    }
 }
 
 /// Live direct-address monitor bound to the Serving TCP listener lifecycle.
+///
+/// Lock ordering: always acquire `state` before writing to `snapshot`
+/// (`watch::Sender::send_if_modified`), and never acquire `state` while holding
+/// a `watch::Ref`.
 pub(crate) struct DirectAddressMonitor {
     scanner: Arc<dyn InterfaceScanner>,
     refresh_interval: Duration,
-    offers_loopback: bool,
+    policy: DirectAddressPolicy,
     state: StdMutex<MonitorState>,
     snapshot: watch::Sender<DirectAddressSnapshot>,
 }
 
 impl DirectAddressMonitor {
-    /// Creates a closed monitor with the production OS interface scanner and
-    /// default 5-second refresh interval.
+    /// Creates a closed monitor backed by `scanner`, refreshing open wildcard
+    /// listeners every `refresh_interval` and filtering addresses with
+    /// `policy`.
     pub(crate) fn new(
         scanner: Arc<dyn InterfaceScanner>,
         refresh_interval: Duration,
-        offers_loopback: bool,
+        policy: DirectAddressPolicy,
     ) -> Arc<Self> {
         Arc::new(Self {
             scanner,
             refresh_interval: refresh_interval.max(Duration::from_millis(1)),
-            offers_loopback,
+            policy,
             state: StdMutex::new(MonitorState {
                 generation: 0,
                 scan_seq: 0,
                 open: None,
                 last_good: None,
+                published: DirectAddressSnapshot::Closed,
                 poller: None,
                 in_flight: None,
+                waiters: Vec::new(),
             }),
             snapshot: watch::Sender::new(DirectAddressSnapshot::Closed),
         })
-    }
-
-    /// The policy this monitor applies to listener addresses: `STANDARD` in
-    /// production, or `ALLOWING_LOOPBACK` only when `offers_loopback` is set in
-    /// tests.
-    fn policy(&self) -> DirectAddressPolicy {
-        if self.offers_loopback {
-            DirectAddressPolicy::ALLOWING_LOOPBACK
-        } else {
-            DirectAddressPolicy::STANDARD
-        }
     }
 
     /// Current snapshot without triggering a new scan.
@@ -308,42 +329,66 @@ impl DirectAddressMonitor {
 
     /// Records that the Serving TCP listener opened or rebound to `open`,
     /// cancels any obsolete scan or poller from the previous listener, clears
-    /// any previous listener's last good scan, runs an immediate scan for the
-    /// new listener, and starts periodic polling if `open` is a wildcard bind.
+    /// any previous listener's last good scan and published addresses, runs an
+    /// immediate scan for the new listener, and starts periodic polling if
+    /// `open` is a wildcard bind.
     ///
     /// Returns the new listener generation token so unexpected listener exit
     /// can close only if still at that generation.
     pub(crate) async fn listener_opened(self: &Arc<Self>, open: OpenTcpListener) -> u64 {
-        let generation = {
+        let (generation, initial_scan) = {
             let mut state = self.lock_state();
             state.generation = state.generation.saturating_add(1);
             let generation = state.generation;
-            if let Some(poller) = state.poller.take() {
-                poller.abort();
-            }
-            if let Some(in_flight) = state.in_flight.take() {
-                in_flight.task.abort();
-            }
+            state.abort_tasks();
             state.open = Some(open);
             state.last_good = None;
-            generation
+
+            if !open.is_wildcard() {
+                // Specific binds are completely determined by the bound socket
+                // address itself: no OS interface enumeration is needed.
+                let addresses = select_specific_bind(open, self.policy);
+                state.last_good = Some(addresses.clone());
+                let next = DirectAddressSnapshot::Open {
+                    listener: open.address,
+                    addresses,
+                    last_error: None,
+                };
+                self.publish_locked(&mut state, next.clone());
+                state.notify_waiters(&next);
+                return generation;
+            }
+
+            // Immediately clear any previous listener's addresses/port before
+            // the new wildcard scan runs so a rebind never exposes stale data.
+            let pending = DirectAddressSnapshot::OpenUnavailable {
+                listener: open.address,
+                reason: DirectScanFailure::ScanFailed {
+                    reason: "direct address scan in progress".to_owned(),
+                },
+            };
+            self.publish_locked(&mut state, pending.clone());
+            // Wake any waiters from the previous listener generation so they do
+            // not wait on a scan for the new listener.
+            state.notify_waiters(&pending);
+            let done_rx = self.start_wildcard_scan_locked(&mut state, generation, open);
+            (generation, done_rx)
         };
 
-        // Run the initial scan immediately before starting the periodic timer.
-        let _ = self.scan_for_generation(generation, open).await;
+        // Wait for the initial scan (or a superseding scan / close / rebind)
+        // before starting the periodic timer.
+        let _ = initial_scan.await;
 
         // Start periodic polling ONLY while a wildcard listener is still open
         // at this same generation.
-        if open.is_wildcard() {
-            let mut state = self.lock_state();
-            if state.generation == generation && state.open == Some(open) {
-                let weak = Arc::downgrade(self);
-                let interval = self.refresh_interval;
-                let poller = tokio::spawn(async move {
-                    poll_wildcard_listener(weak, generation, open, interval).await;
-                });
-                state.poller = Some(poller);
-            }
+        let mut state = self.lock_state();
+        if state.generation == generation && state.open == Some(open) {
+            let weak = Arc::downgrade(self);
+            let interval = self.refresh_interval;
+            let poller = tokio::spawn(async move {
+                poll_wildcard_listener(weak, generation, open, interval).await;
+            });
+            state.poller = Some(poller);
         }
         generation
     }
@@ -353,17 +398,7 @@ impl DirectAddressMonitor {
     /// and publishes [`DirectAddressSnapshot::Closed`].
     pub(crate) fn listener_closed(&self) {
         let mut state = self.lock_state();
-        state.generation = state.generation.saturating_add(1);
-        if let Some(poller) = state.poller.take() {
-            poller.abort();
-        }
-        if let Some(in_flight) = state.in_flight.take() {
-            in_flight.task.abort();
-        }
-        state.open = None;
-        state.last_good = None;
-        drop(state);
-        self.publish(DirectAddressSnapshot::Closed);
+        self.close_locked(&mut state);
     }
 
     /// Closes only if the monitor is still at `generation` (used when a
@@ -373,17 +408,17 @@ impl DirectAddressMonitor {
         if state.generation != generation {
             return;
         }
+        self.close_locked(&mut state);
+    }
+
+    fn close_locked(&self, state: &mut MonitorState) {
         state.generation = state.generation.saturating_add(1);
-        if let Some(poller) = state.poller.take() {
-            poller.abort();
-        }
-        if let Some(in_flight) = state.in_flight.take() {
-            in_flight.task.abort();
-        }
+        state.abort_tasks();
         state.open = None;
         state.last_good = None;
-        drop(state);
-        self.publish(DirectAddressSnapshot::Closed);
+        let next = DirectAddressSnapshot::Closed;
+        self.publish_locked(state, next.clone());
+        state.notify_waiters(&next);
     }
 
     /// Triggers an immediate refresh if a TCP listener is currently open (e.g.
@@ -409,10 +444,10 @@ impl DirectAddressMonitor {
         // Specific binds are completely determined by the bound socket address
         // itself: no OS interface enumeration is needed or performed.
         if !open.is_wildcard() {
-            let addresses = select_specific_bind(open, self.policy());
+            let addresses = select_specific_bind(open, self.policy);
             let mut state = self.lock_state();
             if state.generation != generation || state.open != Some(open) {
-                return self.snapshot();
+                return state.published.clone();
             }
             state.last_good = Some(addresses.clone());
             let next = DirectAddressSnapshot::Open {
@@ -420,44 +455,54 @@ impl DirectAddressMonitor {
                 addresses,
                 last_error: None,
             };
-            drop(state);
-            self.publish(next.clone());
+            self.publish_locked(&mut state, next.clone());
+            state.notify_waiters(&next);
             return next;
         }
 
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        let seq = {
+        let done_rx = {
             let mut state = self.lock_state();
             if state.generation != generation || state.open != Some(open) {
-                return self.snapshot();
+                return state.published.clone();
             }
-            if let Some(previous) = state.in_flight.take() {
-                previous.task.abort();
-            }
-            state.scan_seq = state.scan_seq.saturating_add(1);
-            let seq = state.scan_seq;
-            let monitor = Arc::clone(self);
-            let scan_future = self.scanner.scan();
-            let task = tokio::spawn(async move {
-                let raw = scan_future.await;
-                let snapshot = monitor.commit_wildcard_scan(generation, seq, open, raw);
-                let _ = done_tx.send(snapshot);
-            });
-            state.in_flight = Some(InFlightScan {
-                generation,
-                seq,
-                task,
-            });
-            seq
+            self.start_wildcard_scan_locked(&mut state, generation, open)
         };
 
-        // Wait for our scan task to finish or be cancelled by a newer scan /
-        // rebind / close.
-        let _ = seq;
+        // Wait for this scan (or a superseding scan on the same generation) to
+        // commit, or for a close/rebind to flush waiters immediately.
         match done_rx.await {
             Ok(snapshot) => snapshot,
             Err(_) => self.snapshot(),
         }
+    }
+
+    fn start_wildcard_scan_locked(
+        self: &Arc<Self>,
+        state: &mut MonitorState,
+        generation: u64,
+        open: OpenTcpListener,
+    ) -> tokio::sync::oneshot::Receiver<DirectAddressSnapshot> {
+        if let Some(previous) = state.in_flight.take() {
+            previous.task.abort();
+        }
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        // Keep any existing waiters from the same generation so a caller whose
+        // scan was superseded receives the superseding scan's fresh result.
+        state.waiters.push(done_tx);
+        state.scan_seq = state.scan_seq.saturating_add(1);
+        let seq = state.scan_seq;
+        let monitor = Arc::clone(self);
+        let scan_future = self.scanner.scan();
+        let task = tokio::spawn(async move {
+            let raw = scan_future.await;
+            monitor.commit_wildcard_scan(generation, seq, open, raw);
+        });
+        state.in_flight = Some(InFlightScan {
+            generation,
+            seq,
+            task,
+        });
+        done_rx
     }
 
     fn commit_wildcard_scan(
@@ -466,8 +511,8 @@ impl DirectAddressMonitor {
         seq: u64,
         open: OpenTcpListener,
         raw: std::io::Result<Vec<InterfaceAddress>>,
-    ) -> DirectAddressSnapshot {
-        let evaluated = evaluate_wildcard_interfaces(open, raw, self.policy());
+    ) {
+        let evaluated = evaluate_wildcard_interfaces(open, raw, self.policy);
         let mut state = self.lock_state();
         // Clear in-flight handle if it still points to this scan.
         if state
@@ -480,7 +525,7 @@ impl DirectAddressMonitor {
         // Reject obsolete scans from a superseded listener generation or an
         // older scan sequence.
         if state.generation != generation || state.scan_seq != seq || state.open != Some(open) {
-            return self.snapshot();
+            return;
         }
         let next = match evaluated {
             Ok(addresses) => {
@@ -503,12 +548,12 @@ impl DirectAddressMonitor {
                 },
             },
         };
-        drop(state);
-        self.publish(next.clone());
-        next
+        self.publish_locked(&mut state, next.clone());
+        state.notify_waiters(&next);
     }
 
-    fn publish(&self, next: DirectAddressSnapshot) {
+    fn publish_locked(&self, state: &mut MonitorState, next: DirectAddressSnapshot) {
+        state.published = next.clone();
         self.snapshot.send_if_modified(|current| {
             if *current == next {
                 false
@@ -532,12 +577,8 @@ impl Drop for DirectAddressMonitor {
             .state
             .get_mut()
             .expect("direct address monitor state lock is not poisoned");
-        if let Some(poller) = state.poller.take() {
-            poller.abort();
-        }
-        if let Some(in_flight) = state.in_flight.take() {
-            in_flight.task.abort();
-        }
+        state.abort_tasks();
+        state.waiters.clear();
     }
 }
 
@@ -570,12 +611,9 @@ async fn poll_wildcard_listener(
 
 /// Evaluates a specific (non-wildcard) TCP listener bind against `policy`.
 fn select_specific_bind(open: OpenTcpListener, policy: DirectAddressPolicy) -> Vec<SocketAddr> {
-    if open.address.port() == 0 {
-        return Vec::new();
-    }
-    // Strip any interface scope on the bound socket only to test the canonical
-    // IP; a specific link-local bind is still rejected by `normalize_ip`, and
-    // any scoped IPv6 bind is never exported.
+    // `normalize_socket_addr` rejects port 0, ineligible IPs (such as
+    // link-local or loopback under `STANDARD`), and any IPv6 socket address
+    // carrying a non-zero interface scope.
     match policy.normalize_socket_addr(open.address) {
         Ok(normalized) => vec![normalized],
         Err(_) => Vec::new(),
@@ -797,7 +835,11 @@ mod tests {
 
         // 1. IPv4 wildcard -> IPv4 only (sorted, deduplicated, mapped IPv4 normalized).
         let scanner = ScriptedScanner::new(vec![Ok(interfaces.clone())]);
-        let monitor = DirectAddressMonitor::new(scanner, Duration::from_secs(60), false);
+        let monitor = DirectAddressMonitor::new(
+            scanner,
+            Duration::from_secs(60),
+            DirectAddressPolicy::STANDARD,
+        );
         monitor
             .listener_opened(OpenTcpListener {
                 address: "0.0.0.0:7777".parse().unwrap(),
@@ -819,7 +861,11 @@ mod tests {
 
         // 2. Dual-stack IPv6 wildcard (`[::]:port`, dual_stack = true) -> both IPv4 & IPv6, zero scope_id.
         let scanner = ScriptedScanner::new(vec![Ok(interfaces.clone())]);
-        let monitor = DirectAddressMonitor::new(scanner, Duration::from_secs(60), false);
+        let monitor = DirectAddressMonitor::new(
+            scanner,
+            Duration::from_secs(60),
+            DirectAddressPolicy::STANDARD,
+        );
         monitor
             .listener_opened(OpenTcpListener {
                 address: "[::]:8443".parse().unwrap(),
@@ -850,7 +896,11 @@ mod tests {
 
         // 3. IPv6-only wildcard (`[::]:port`, dual_stack = false) -> IPv6 only.
         let scanner = ScriptedScanner::new(vec![Ok(interfaces)]);
-        let monitor = DirectAddressMonitor::new(scanner, Duration::from_secs(60), false);
+        let monitor = DirectAddressMonitor::new(
+            scanner,
+            Duration::from_secs(60),
+            DirectAddressPolicy::STANDARD,
+        );
         monitor
             .listener_opened(OpenTcpListener {
                 address: "[::]:9000".parse().unwrap(),
@@ -873,7 +923,11 @@ mod tests {
     #[tokio::test]
     async fn specific_binds_offer_only_that_eligible_address_without_scanning_interfaces() {
         let scanner = ScriptedScanner::new(vec![Ok(vec![iface("en0", "10.0.0.99", true, None)])]);
-        let monitor = DirectAddressMonitor::new(scanner.clone(), Duration::from_millis(10), false);
+        let monitor = DirectAddressMonitor::new(
+            scanner.clone(),
+            Duration::from_millis(10),
+            DirectAddressPolicy::STANDARD,
+        );
 
         // Eligible specific IPv4 bind.
         monitor
@@ -929,9 +983,12 @@ mod tests {
         }
         assert_eq!(scanner.calls(), 0);
 
-        // Test-only `offers_loopback` admits a specific loopback bind.
-        let loopback_monitor =
-            DirectAddressMonitor::new(scanner.clone(), Duration::from_secs(60), true);
+        // Test-only `ALLOWING_LOOPBACK` admits a specific loopback bind.
+        let loopback_monitor = DirectAddressMonitor::new(
+            scanner.clone(),
+            Duration::from_secs(60),
+            DirectAddressPolicy::ALLOWING_LOOPBACK,
+        );
         loopback_monitor
             .listener_opened(OpenTcpListener {
                 address: "127.0.0.1:7777".parse().unwrap(),
@@ -965,7 +1022,11 @@ mod tests {
             //    (must NOT leak old listener's last good addresses!).
             Err(std::io::Error::other("first scan after rebind failed")),
         ]);
-        let monitor = DirectAddressMonitor::new(scanner.clone(), Duration::from_secs(60), false);
+        let monitor = DirectAddressMonitor::new(
+            scanner.clone(),
+            Duration::from_secs(60),
+            DirectAddressPolicy::STANDARD,
+        );
         let listener_a = OpenTcpListener {
             address: "[::]:7001".parse().unwrap(),
             dual_stack: true,
@@ -1066,7 +1127,11 @@ mod tests {
             Ok(make_ips(MAX_DIRECT_ADDRESSES)),
             Ok(make_ips(MAX_DIRECT_ADDRESSES + 2)),
         ]);
-        let monitor = DirectAddressMonitor::new(scanner, Duration::from_secs(60), false);
+        let monitor = DirectAddressMonitor::new(
+            scanner,
+            Duration::from_secs(60),
+            DirectAddressPolicy::STANDARD,
+        );
         let listener = OpenTcpListener {
             address: "0.0.0.0:7777".parse().unwrap(),
             dual_stack: false,
@@ -1123,7 +1188,11 @@ mod tests {
         ])
         .with_fallback(Ok(vec![iface("en0", "192.168.1.20", true, None)]));
 
-        let monitor = DirectAddressMonitor::new(scanner.clone(), Duration::from_millis(15), false);
+        let monitor = DirectAddressMonitor::new(
+            scanner.clone(),
+            Duration::from_millis(15),
+            DirectAddressPolicy::STANDARD,
+        );
         let mut updates = monitor.subscribe();
 
         // While closed: zero polling, even after multiple intervals and explicit refresh().
@@ -1175,7 +1244,11 @@ mod tests {
     #[tokio::test]
     async fn cancels_obsolete_scans_on_rebind_and_close() {
         let scanner = GatedScanner::new();
-        let monitor = DirectAddressMonitor::new(scanner.clone(), Duration::from_secs(60), false);
+        let monitor = DirectAddressMonitor::new(
+            scanner.clone(),
+            Duration::from_secs(60),
+            DirectAddressPolicy::STANDARD,
+        );
 
         // Start open scan on listener A, pause inside scanner.
         let (entered_a, release_a) = scanner.push_gate();
@@ -1245,7 +1318,11 @@ mod tests {
     async fn specific_ipv6_scoped_bind_is_never_exported_and_port_zero_uses_bound_port() {
         let scanner =
             ScriptedScanner::new(vec![Ok(vec![iface("en0", "192.168.1.20", true, None)])]);
-        let monitor = DirectAddressMonitor::new(scanner.clone(), Duration::from_secs(60), false);
+        let monitor = DirectAddressMonitor::new(
+            scanner.clone(),
+            Duration::from_secs(60),
+            DirectAddressPolicy::STANDARD,
+        );
 
         // Scoped IPv6 specific bind -> excluded (never export interface scope).
         monitor
@@ -1284,6 +1361,185 @@ mod tests {
                     bound_port
                 ))][..]
             )
+        );
+    }
+
+    #[tokio::test]
+    async fn late_scan_commit_after_listener_close_cannot_overwrite_closed() {
+        let scanner = GatedScanner::new();
+        let monitor = DirectAddressMonitor::new(
+            scanner.clone(),
+            Duration::from_secs(60),
+            DirectAddressPolicy::STANDARD,
+        );
+        let open = OpenTcpListener {
+            address: "0.0.0.0:7001".parse().unwrap(),
+            dual_stack: false,
+        };
+
+        let (entered, _release) = scanner.push_gate();
+        let monitor_open = Arc::clone(&monitor);
+        let open_task = tokio::spawn(async move { monitor_open.listener_opened(open).await });
+        entered.notified().await;
+
+        let (generation, seq) = {
+            let state = monitor.lock_state();
+            (state.generation, state.scan_seq)
+        };
+
+        // Close the listener while the scan is in flight.
+        monitor.listener_closed();
+        let _ = open_task.await;
+        assert_eq!(monitor.snapshot(), DirectAddressSnapshot::Closed);
+
+        // Even if the scan's commit runs after close (e.g. a late race before
+        // abort takes effect), publishing under the state lock guarantees it
+        // cannot overwrite `Closed`.
+        monitor.commit_wildcard_scan(
+            generation,
+            seq,
+            open,
+            Ok(vec![iface("en0", "192.168.1.20", true, None)]),
+        );
+        assert_eq!(monitor.snapshot(), DirectAddressSnapshot::Closed);
+    }
+
+    #[tokio::test]
+    async fn concurrent_refresh_superseding_in_flight_scan_returns_fresh_result_to_both_callers() {
+        let scanner = GatedScanner::new();
+        let monitor = DirectAddressMonitor::new(
+            scanner.clone(),
+            Duration::from_secs(60),
+            DirectAddressPolicy::STANDARD,
+        );
+        let open = OpenTcpListener {
+            address: "0.0.0.0:7777".parse().unwrap(),
+            dual_stack: false,
+        };
+
+        // Initial open populates an old address.
+        let (entered_init, release_init) = scanner.push_gate();
+        let monitor_init = Arc::clone(&monitor);
+        let init_task = tokio::spawn(async move { monitor_init.listener_opened(open).await });
+        entered_init.notified().await;
+        release_init
+            .send(Ok(vec![iface("en0", "192.168.1.10", true, None)]))
+            .unwrap();
+        let _ = init_task.await;
+        assert_eq!(
+            monitor.snapshot().addresses(),
+            Some(&["192.168.1.10:7777".parse().unwrap()][..])
+        );
+
+        // Caller 1 starts a refresh scan and pauses in flight.
+        let (entered_1, release_1) = scanner.push_gate();
+        let monitor_1 = Arc::clone(&monitor);
+        let refresh_1 = tokio::spawn(async move { monitor_1.refresh().await });
+        entered_1.notified().await;
+
+        // Caller 2 starts a superseding refresh on the same generation.
+        let (entered_2, release_2) = scanner.push_gate();
+        let monitor_2 = Arc::clone(&monitor);
+        let refresh_2 = tokio::spawn(async move { monitor_2.refresh().await });
+        entered_2.notified().await;
+
+        assert_eq!(
+            scanner.dropped.load(Ordering::Acquire),
+            1,
+            "superseding same-generation scan must abort the older scan"
+        );
+        // Releasing the cancelled scan does nothing.
+        let _ = release_1.send(Ok(vec![iface("en0", "192.168.1.99", true, None)]));
+
+        // Complete the superseding scan with the fresh address.
+        release_2
+            .send(Ok(vec![iface("en0", "10.0.0.42", true, None)]))
+            .unwrap();
+
+        let expected = DirectAddressSnapshot::Open {
+            listener: open.address,
+            addresses: vec!["10.0.0.42:7777".parse().unwrap()],
+            last_error: None,
+        };
+        let (res_1, res_2) = tokio::join!(refresh_1, refresh_2);
+        assert_eq!(
+            res_1.unwrap(),
+            expected,
+            "superseded caller must receive the superseding scan's fresh result, not stale data"
+        );
+        assert_eq!(res_2.unwrap(), expected);
+        assert_eq!(monitor.snapshot(), expected);
+    }
+
+    #[tokio::test]
+    async fn rebind_clears_previous_listener_addresses_while_new_scan_is_in_flight() {
+        let scanner = GatedScanner::new();
+        let monitor = DirectAddressMonitor::new(
+            scanner.clone(),
+            Duration::from_secs(60),
+            DirectAddressPolicy::STANDARD,
+        );
+
+        // Open listener A on port 7001 and finish its scan.
+        let (entered_a, release_a) = scanner.push_gate();
+        let monitor_a = Arc::clone(&monitor);
+        let open_a = tokio::spawn(async move {
+            monitor_a
+                .listener_opened(OpenTcpListener {
+                    address: "0.0.0.0:7001".parse().unwrap(),
+                    dual_stack: false,
+                })
+                .await
+        });
+        entered_a.notified().await;
+        release_a
+            .send(Ok(vec![iface("en0", "192.168.1.10", true, None)]))
+            .unwrap();
+        let _ = open_a.await;
+        assert_eq!(
+            monitor.snapshot().addresses(),
+            Some(&["192.168.1.10:7001".parse().unwrap()][..])
+        );
+
+        // Rebind to listener B on port 7002 and pause while B's initial scan is
+        // still in flight.
+        let (entered_b, release_b) = scanner.push_gate();
+        let monitor_b = Arc::clone(&monitor);
+        let open_b = tokio::spawn(async move {
+            monitor_b
+                .listener_opened(OpenTcpListener {
+                    address: "0.0.0.0:7002".parse().unwrap(),
+                    dual_stack: false,
+                })
+                .await
+        });
+        entered_b.notified().await;
+
+        // While B's scan is still in flight, snapshot must NEVER expose A's
+        // port or addresses!
+        assert!(
+            matches!(
+                monitor.snapshot(),
+                DirectAddressSnapshot::OpenUnavailable { listener, .. }
+                    if listener == "0.0.0.0:7002".parse::<SocketAddr>().unwrap()
+            ),
+            "rebind must clear previous listener's addresses immediately, got {:?}",
+            monitor.snapshot()
+        );
+        assert!(monitor.active_offered_ways().is_err());
+
+        // Complete B's scan and verify B's addresses publish cleanly.
+        release_b
+            .send(Ok(vec![iface("en0", "10.0.0.20", true, None)]))
+            .unwrap();
+        let _ = open_b.await;
+        assert_eq!(
+            monitor.snapshot(),
+            DirectAddressSnapshot::Open {
+                listener: "0.0.0.0:7002".parse().unwrap(),
+                addresses: vec!["10.0.0.20:7002".parse().unwrap()],
+                last_error: None,
+            }
         );
     }
 }

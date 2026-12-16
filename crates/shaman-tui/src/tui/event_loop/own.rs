@@ -796,6 +796,7 @@ pub(super) enum PairingResult {
         request: crate::tui::ServeRequest,
         settings: Option<Box<SettingsSnapshot>>,
         candidates: Vec<crate::protocol::Way>,
+        addresses_unavailable: Option<String>,
     },
     PreparationFailed {
         request: crate::tui::ServeRequest,
@@ -1372,6 +1373,7 @@ fn spawn_serving_preparation(
                     request,
                     settings: preparation.settings.map(Box::new),
                     candidates,
+                    addresses_unavailable: preparation.addresses_unavailable,
                 }
             }
             Err(error) => PairingResult::PreparationFailed {

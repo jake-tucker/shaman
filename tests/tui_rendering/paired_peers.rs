@@ -186,6 +186,7 @@ fn an_invite_is_begun_by_a_key_of_its_own_and_gives_what_is_chosen() {
             request,
             settings: None,
             candidates: vec![way.clone()],
+            addresses_unavailable: None,
         })
         .expect("load the ways");
     assert_says(&application, "Whoever redeems it gets: Operate · routine");
@@ -434,6 +435,7 @@ fn beginning_an_invite_says_it_turns_serving_on_and_whom_that_lets_in() {
             request,
             settings: None,
             candidates: Vec::new(),
+            addresses_unavailable: None,
         })
         .expect("load the ways");
     assert_says(
@@ -453,6 +455,7 @@ fn beginning_an_invite_says_it_turns_serving_on_and_whom_that_lets_in() {
             request,
             settings: None,
             candidates: Vec::new(),
+            addresses_unavailable: None,
         })
         .expect("load the ways");
     let picker = said(&application, (140, 40));

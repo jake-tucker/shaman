@@ -1892,10 +1892,12 @@ impl RunLoop {
                 request,
                 settings,
                 candidates,
+                addresses_unavailable,
             } => ApplicationEvent::ServingPrepared {
                 request,
                 settings: settings.map(|settings| *settings),
                 candidates,
+                addresses_unavailable,
             },
             PairingResult::PreparationFailed {
                 request,

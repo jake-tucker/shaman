@@ -54,6 +54,7 @@ fn serving_shows_a_fresh_copyable_invite_and_removes_enrolled_peers() {
                 Ipv4Addr::new(10, 0, 0, 8),
                 7777,
             )))],
+            addresses_unavailable: None,
         })
         .expect("load serving candidates");
     let ApplicationTransition::IssueInvite { request, .. } =
@@ -209,6 +210,7 @@ fn serve_enables_serving_and_invites_only_the_selected_candidate_ways() {
                 Way::Direct(SocketAddr::from((Ipv4Addr::new(10, 0, 0, 8), 7443))),
                 Way::Direct(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 24), 7443))),
             ],
+            addresses_unavailable: None,
         })
         .expect("load serving candidates");
     // The Server tells its Clients where the listener Serving opened listens.
@@ -255,6 +257,7 @@ fn serve_lists_scroll_to_keep_the_focused_candidate_and_peer_fully_visible() {
             request,
             settings: None,
             candidates,
+            addresses_unavailable: None,
         })
         .expect("load more candidates than one frame holds");
     for _ in 1..20 {
@@ -346,6 +349,7 @@ fn showing_an_invite_beside(invite: &str, peers: Vec<Peer>) -> Application {
                 Ipv4Addr::new(10, 0, 0, 8),
                 7777,
             )))],
+            addresses_unavailable: None,
         })
         .expect("load serving candidates");
     let ApplicationTransition::IssueInvite { request, .. } =
@@ -383,6 +387,7 @@ fn showing_a_direct_invite(serial: u64) -> Application {
             request,
             settings: None,
             candidates: vec![way.clone()],
+            addresses_unavailable: None,
         })
         .expect("load serving candidates");
     let ApplicationTransition::IssueInvite { request, .. } =
@@ -486,6 +491,7 @@ fn an_invite_said_to_have_ended_before_it_was_shown_is_shown_ended() {
             request,
             settings: None,
             candidates: vec![way.clone()],
+            addresses_unavailable: None,
         })
         .expect("load serving candidates");
     let ApplicationTransition::IssueInvite { request, .. } =
@@ -525,6 +531,7 @@ fn reopening_serve_says_an_invite_with_no_code_stands() {
                     Ipv4Addr::new(10, 0, 0, 8),
                     7777,
                 )))],
+                addresses_unavailable: None,
             })
             .expect("load serving candidates");
         rendered_application_rows(&application).join(" ")
@@ -616,6 +623,7 @@ fn showing_an_invite(invite_text: &str, theme: Option<(&str, AppearanceMode)>) -
             request,
             settings: None,
             candidates: vec![way.clone()],
+            addresses_unavailable: None,
         })
         .expect("load serving candidates");
     let ApplicationTransition::IssueInvite { request, .. } =

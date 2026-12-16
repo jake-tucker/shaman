@@ -123,16 +123,21 @@ async fn prepare_serving(State(state): State<AppState>, headers: HeaderMap) -> R
     if listener_open {
         let _ = state.serving.refresh_direct_addresses().await;
     }
-    match state.serving.offered_direct_ways() {
-        Ok(addresses) => Json(ServingPreparation {
-            change: prepared.change,
-            settings: prepared.settings,
-            addresses,
-            wsl_way,
-        })
-        .into_response(),
-        Err(error) => listener_failed(format!("could not find this machine's addresses: {error}")),
-    }
+    let (addresses, addresses_unavailable) = match state.serving.offered_direct_ways() {
+        Ok(addresses) => (addresses, None),
+        Err(error) => (
+            Vec::new(),
+            Some(format!("could not find this machine's addresses: {error}")),
+        ),
+    };
+    Json(ServingPreparation {
+        change: prepared.change,
+        settings: prepared.settings,
+        addresses,
+        wsl_way,
+        addresses_unavailable,
+    })
+    .into_response()
 }
 
 /// Enables host-only WSL serving in channel-local `data_dir` state and turns
@@ -345,11 +350,7 @@ fn addresses_cannot_be_offered(state: &AppState, settings: &ServingSettings) -> 
     if at.is_unspecified() {
         return None;
     }
-    let policy = if state.serving.offers_loopback() {
-        crate::pairing::DirectAddressPolicy::ALLOWING_LOOPBACK
-    } else {
-        crate::pairing::DirectAddressPolicy::STANDARD
-    };
+    let policy = state.serving.offered_direct_address_policy();
     match policy.normalize_ip(at) {
         Ok(_) => None,
         Err(crate::pairing::DirectAddressRejection::Loopback) => {

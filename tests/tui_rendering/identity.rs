@@ -566,6 +566,7 @@ fn serving_with(standing: IdentityStanding) -> Application {
             request,
             settings: None,
             candidates: Vec::new(),
+            addresses_unavailable: None,
         })
         .expect("prepare serving");
     application
@@ -702,6 +703,7 @@ fn an_invite_refused_for_want_of_the_key_is_issued_again_once_put_right() {
             request,
             settings: None,
             candidates: vec![Way::Direct("10.0.0.8:7777".parse().unwrap())],
+            addresses_unavailable: None,
         })
         .expect("prepare serving");
     let ApplicationTransition::IssueInvite { request, issuance } =
@@ -862,6 +864,7 @@ fn moving_to_hardware_from_an_invite_lists_the_peers_anew() {
             request,
             settings: None,
             candidates: vec![Way::Direct("10.0.0.8:7777".parse().unwrap())],
+            addresses_unavailable: None,
         })
         .unwrap();
     let ApplicationTransition::IssueInvite { request, .. } =

@@ -4369,6 +4369,7 @@ pub enum ApplicationEvent {
         request: ServeRequest,
         settings: Option<SettingsSnapshot>,
         candidates: Vec<crate::protocol::Way>,
+        addresses_unavailable: Option<String>,
     },
     ServingPreparationFailed {
         request: ServeRequest,
@@ -6323,6 +6324,7 @@ impl Application {
                 request,
                 settings,
                 candidates,
+                addresses_unavailable,
             } => {
                 if !self.state.serve_overlay.awaits_preparation(request) {
                     return Ok(ApplicationTransition::Continue);
@@ -6333,9 +6335,11 @@ impl Application {
                         .apply_event(ClientEvent::SettingsReported(Box::new(settings)));
                     self.state.adopt_settings();
                 }
-                self.state
-                    .serve_overlay
-                    .load_candidates(request, candidates);
+                self.state.serve_overlay.load_candidates(
+                    request,
+                    candidates,
+                    addresses_unavailable,
+                );
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::ServingPreparationFailed {

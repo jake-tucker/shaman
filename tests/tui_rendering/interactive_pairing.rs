@@ -85,6 +85,7 @@ fn open_serve_with_relay_invite(application: &mut Application, interactive_enabl
             request,
             settings: None,
             candidates: Vec::new(),
+            addresses_unavailable: None,
         })
         .expect("load serving candidates");
     let ApplicationTransition::IssueInvite { request, .. } = press(application, KeyCode::Enter)

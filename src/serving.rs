@@ -259,8 +259,10 @@ pub(crate) struct ServingController {
     /// holds and has made, beside the records of them on its Peers and
     /// Remotes, attached to the redeemer by its hooks.
     pair_back: Arc<PairBack>,
-    /// Whether a listener bound to a loopback address counts as a way to offer.
-    offers_loopback: bool,
+    /// Policy applied to automatically offered direct listener addresses
+    /// (`STANDARD` in production; `ALLOWING_LOOPBACK` only in test harnesses
+    /// that opt into offering loopback binds).
+    offered_direct_address_policy: DirectAddressPolicy,
     /// The Server's Channel (e.g. `"release"`, `"dev"`), reported to Peers on
     /// health probes.
     channel: Option<String>,
@@ -1143,10 +1145,11 @@ impl ServingController {
         let direct_address_scanner: Arc<dyn InterfaceScanner> = Arc::new(OsInterfaceScanner);
         let direct_address_refresh_interval = DEFAULT_DIRECT_ADDRESS_REFRESH_INTERVAL;
         let direct_address_policy = redeemer.direct_address_policy();
+        let offered_direct_address_policy = DirectAddressPolicy::STANDARD;
         let direct_addresses = DirectAddressMonitor::new(
             Arc::clone(&direct_address_scanner),
             direct_address_refresh_interval,
-            false,
+            offered_direct_address_policy,
         );
         let wsl_listening = watch::Sender::new(WslListenerState::Off);
         let wsl_state = Arc::new(StdMutex::new(wsl::read_wsl_serving_state(&data_dir)?));
@@ -1224,7 +1227,7 @@ impl ServingController {
             forwarded_author_proof: URL_SAFE_NO_PAD.encode(new_token().as_bytes()).into(),
             offered_relays,
             pair_back,
-            offers_loopback: false,
+            offered_direct_address_policy,
             channel: None,
             description: Arc::new(StdMutex::new(String::new())),
             interactive_pairing: watch::channel(false).0,
@@ -1351,7 +1354,11 @@ impl ServingController {
     /// Has a listener bound to a loopback address count as a way to offer, for
     /// the tests whose machines are one machine.
     pub(crate) fn offering_loopback(mut self, loopback: bool) -> Self {
-        self.offers_loopback = loopback;
+        self.offered_direct_address_policy = if loopback {
+            DirectAddressPolicy::ALLOWING_LOOPBACK
+        } else {
+            DirectAddressPolicy::STANDARD
+        };
         self.rebuild_direct_addresses();
         let (invite_ttl, retry_interval) = self.pair_back.timings();
         self.with_pair_back_timings(invite_ttl, retry_interval)
@@ -1385,14 +1392,14 @@ impl ServingController {
         self.direct_addresses = DirectAddressMonitor::new(
             Arc::clone(&self.direct_address_scanner),
             self.direct_address_refresh_interval,
-            self.offers_loopback,
+            self.offered_direct_address_policy,
         );
     }
 
-    /// Whether a listener bound to a loopback address counts as an automatic
-    /// offered way (false in production; test opt-in only).
-    pub(crate) fn offers_loopback(&self) -> bool {
-        self.offers_loopback
+    /// Policy applied to automatically offered direct listener addresses
+    /// (`STANDARD` in production; `ALLOWING_LOOPBACK` only in test opt-in).
+    pub(crate) fn offered_direct_address_policy(&self) -> DirectAddressPolicy {
+        self.offered_direct_address_policy
     }
 
     /// Current live snapshot of the Serving TCP listener's direct addresses
@@ -1696,7 +1703,7 @@ impl ServingController {
             return Err(PairingFailure::new(
                 SessionErrorCode::InvalidInviteWays,
                 format!(
-                    "an Invite may offer at most {MAX_DIRECT_ADDRESSES} direct addresses \
+                    "an invite may offer at most {MAX_DIRECT_ADDRESSES} direct addresses \
                      (requested {direct_count}); bind serving.bindAddress to a specific address \
                      or omit automatic addresses with --no-addresses"
                 ),
