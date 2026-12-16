@@ -20,9 +20,9 @@ use serde_json::{Value, json};
 use shaman::{
     protocol::{
         Activity, ActivityStatus, ApprovalPosture, ClaudePermissionMode, CodexApprovalPolicy,
-        CodexSandboxMode, IssueInviteRequest, IssuedInvite, PREVIEW_VISUAL_TOOL, PeerGrantPreset,
-        PreviewConsoleEntry, PreviewId, PreviewResourceIssue, PreviewScriptException,
-        RedeemInviteRequest, Way,
+        CodexSandboxMode, IssueInviteRequest, IssuedInvite, PREVIEW_VISUAL_TOOL,
+        PUBLISH_VISUAL_TOOL, PeerGrantPreset, PreviewConsoleEntry, PreviewId, PreviewResourceIssue,
+        PreviewScriptException, PublishedVisualSummary, RedeemInviteRequest, Way,
     },
     provider::{
         ProviderActivityId, ProviderEvent, ProviderSubagentId, ProviderSubagentStatus,
@@ -1636,18 +1636,17 @@ async fn preview_browser_policy_live_transitions_manual_disabled_and_mermaid_pre
     let mut client = McpClient::handed(&handoff);
     client.initialize().await;
 
-    // Default mode is Automatic -> preview_visual is offered at discovery.
+    // Default mode is Automatic -> preview_visual and publish_visual are offered at discovery.
+    let initial_tools = client.listed_tools().await;
     assert!(
-        client
-            .listed_tools()
-            .await
-            .contains(&PREVIEW_VISUAL_TOOL.to_owned()),
-        "default Automatic mode offers preview_visual"
+        initial_tools.contains(&PREVIEW_VISUAL_TOOL.to_owned())
+            && initial_tools.contains(&PUBLISH_VISUAL_TOOL.to_owned()),
+        "default Automatic mode offers preview_visual and publish_visual: {initial_tools:?}"
     );
 
     // 1. Live switch to Manual when browser is not installed:
-    //    preview_visual stays discoverable, makes 0 download attempts, and
-    //    points directly to explicit CLI setup + Mermaid/Markdown fallback.
+    //    preview_visual and publish_visual stay discoverable, make 0 download
+    //    attempts, and point directly to explicit CLI setup + Mermaid/Markdown fallback.
     mutate_setting(
         &descriptor,
         SettingMutation::VisualsPreviewBrowser {
@@ -1655,12 +1654,11 @@ async fn preview_browser_policy_live_transitions_manual_disabled_and_mermaid_pre
         },
     )
     .await;
+    let manual_tools = client.listed_tools().await;
     assert!(
-        client
-            .listed_tools()
-            .await
-            .contains(&PREVIEW_VISUAL_TOOL.to_owned()),
-        "Manual mode still offers preview_visual"
+        manual_tools.contains(&PREVIEW_VISUAL_TOOL.to_owned())
+            && manual_tools.contains(&PUBLISH_VISUAL_TOOL.to_owned()),
+        "Manual mode still offers preview_visual and publish_visual: {manual_tools:?}"
     );
     let manual_refusal = client
         .refusal(PREVIEW_VISUAL_TOOL, json!({ "html": "<p>manual</p>" }))
@@ -1677,8 +1675,9 @@ async fn preview_browser_policy_live_transitions_manual_disabled_and_mermaid_pre
     );
 
     // 2. Live switch to Disabled:
-    //    withholds HTML authoring at discovery AND invocation for both
-    //    ordinary agents and Sidekicks, while leaving Mermaid intact.
+    //    withholds HTML authoring (`preview_visual` and `publish_visual`) at
+    //    discovery AND invocation for both ordinary agents and Sidekicks, while
+    //    leaving Mermaid intact.
     mutate_setting(
         &descriptor,
         SettingMutation::VisualsPreviewBrowser {
@@ -1686,19 +1685,17 @@ async fn preview_browser_policy_live_transitions_manual_disabled_and_mermaid_pre
         },
     )
     .await;
+    let disabled_agent_tools = client.listed_tools().await;
     assert!(
-        !client
-            .listed_tools()
-            .await
-            .contains(&PREVIEW_VISUAL_TOOL.to_owned()),
-        "Disabled mode withholds preview_visual from ordinary agent discovery"
+        !disabled_agent_tools.contains(&PREVIEW_VISUAL_TOOL.to_owned())
+            && !disabled_agent_tools.contains(&PUBLISH_VISUAL_TOOL.to_owned()),
+        "Disabled mode withholds preview_visual and publish_visual from ordinary agent discovery: {disabled_agent_tools:?}"
     );
+    let disabled_sidekick_tools = sidekick.listed_tools().await;
     assert!(
-        !sidekick
-            .listed_tools()
-            .await
-            .contains(&PREVIEW_VISUAL_TOOL.to_owned()),
-        "Disabled mode withholds preview_visual from Sidekick discovery"
+        !disabled_sidekick_tools.contains(&PREVIEW_VISUAL_TOOL.to_owned())
+            && !disabled_sidekick_tools.contains(&PUBLISH_VISUAL_TOOL.to_owned()),
+        "Disabled mode withholds preview_visual and publish_visual from Sidekick discovery: {disabled_sidekick_tools:?}"
     );
     let disabled_refusal = client
         .refusal(PREVIEW_VISUAL_TOOL, json!({ "html": "<p>disabled</p>" }))
@@ -1708,6 +1705,22 @@ async fn preview_browser_policy_live_transitions_manual_disabled_and_mermaid_pre
             && disabled_refusal.contains("disabled")
             && disabled_refusal.contains("Mermaid"),
         "Disabled invocation refusal should explain setting and fallback: {disabled_refusal}"
+    );
+    let disabled_publish_refusal = client
+        .refusal(
+            PUBLISH_VISUAL_TOOL,
+            json!({
+                "preview_id": "pv_00000000000000000000000000000001",
+                "title": "Latency chart",
+                "description": "Bar chart comparing build latency before and after caching."
+            }),
+        )
+        .await;
+    assert!(
+        disabled_publish_refusal.contains("visuals.previewBrowser")
+            && disabled_publish_refusal.contains("disabled")
+            && disabled_publish_refusal.contains("Mermaid"),
+        "Disabled publish_visual refusal should explain setting and fallback: {disabled_publish_refusal}"
     );
     assert_eq!(requests.load(Ordering::SeqCst), 0);
 
@@ -1764,6 +1777,78 @@ async fn preview_browser_policy_live_transitions_manual_disabled_and_mermaid_pre
         1,
         "Manual mode reuses explicitly installed browser without downloading again"
     );
+
+    // 4. Publish that verified preview, then switch live back to Disabled:
+    //    new authoring (`preview_visual` and `publish_visual`) is withheld again,
+    //    while reading the already-published visual stays fully usable.
+    let published = client
+        .call_tool(
+            PUBLISH_VISUAL_TOOL,
+            json!({
+                "preview_id": preview_id_of(&ok).as_str(),
+                "title": "Manual check visual",
+                "description": "Simple card confirming an explicitly installed preview browser works."
+            }),
+        )
+        .await;
+    let published_id = published["structuredContent"]["visual_id"]
+        .as_str()
+        .expect("publish_visual returns visual_id")
+        .to_owned();
+
+    mutate_setting(
+        &descriptor,
+        SettingMutation::VisualsPreviewBrowser {
+            value: Some(shaman::protocol::PreviewBrowserMode::Disabled),
+        },
+    )
+    .await;
+    assert!(
+        !client
+            .listed_tools()
+            .await
+            .contains(&PUBLISH_VISUAL_TOOL.to_owned()),
+        "Disabled mode withholds publish_visual again after publishing"
+    );
+    let http = crate::support::loopback_client();
+    let summary_resp = http
+        .get(format!(
+            "{}/v1/sessions/{session_id}/visuals/{published_id}",
+            descriptor.base_url
+        ))
+        .bearer_auth(&descriptor.token)
+        .send()
+        .await
+        .expect("fetch published visual summary while Disabled");
+    assert_eq!(summary_resp.status(), StatusCode::OK);
+    let summary: PublishedVisualSummary = summary_resp.json().await.expect("decode visual summary");
+    assert_eq!(summary.title, "Manual check visual");
+
+    let still_resp = http
+        .get(format!(
+            "{}/v1/sessions/{session_id}/visuals/{published_id}/still",
+            descriptor.base_url
+        ))
+        .bearer_auth(&descriptor.token)
+        .send()
+        .await
+        .expect("fetch published still while Disabled");
+    assert_eq!(still_resp.status(), StatusCode::OK);
+    let still_bytes = still_resp.bytes().await.expect("read still bytes");
+    assert!(still_bytes.starts_with(&PNG_SIGNATURE));
+
+    let doc_resp = http
+        .get(format!(
+            "{}/v1/sessions/{session_id}/visuals/{published_id}/document",
+            descriptor.base_url
+        ))
+        .bearer_auth(&descriptor.token)
+        .send()
+        .await
+        .expect("fetch published document while Disabled");
+    assert_eq!(doc_resp.status(), StatusCode::OK);
+    let doc_text = doc_resp.text().await.expect("read document text");
+    assert!(doc_text.contains("<p>manual ok</p>"), "{doc_text}");
 
     hosted.server.shutdown().await.expect("shut down server");
     server_task.abort();
@@ -2509,8 +2594,8 @@ async fn install_timeout_emits_preparing_keepalives_before_headers_refuses_actio
     let (runner, _) = ScriptedPreviewRunner::clean();
     let (clock, _hand) = ServerClock::manual();
     let mut timings = timings_with_browser_policy(runner, manager, probe, clock);
-    timings.visual_preview.install_timeout = Duration::from_millis(120);
-    timings.visual_preview_progress_interval = Duration::from_millis(20);
+    timings.visual_preview.install_timeout = Duration::from_millis(500);
+    timings.visual_preview_progress_interval = Duration::from_millis(50);
 
     let mut hosted = host_providers_with_timings(
         state_dir.path(),

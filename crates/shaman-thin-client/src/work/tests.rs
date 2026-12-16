@@ -1703,6 +1703,7 @@ fn a_publish_visual_tool_call_uses_the_compact_label_and_formatted_details() {
         output_truncated: false,
         omitted_parts: 0,
         pictures: Vec::new(),
+        progress: None,
     });
 
     let work = built.work(turn);

@@ -379,13 +379,16 @@ impl ServerHandler for BrokerServer {
             return Ok(CallToolResult::error(vec![ContentBlock::text(withheld)]).into());
         }
         // When HTML visual authoring is disabled via `visuals.previewBrowser`,
-        // withhold `preview_visual` at invocation as well as discovery with a
-        // clear explanation (a list read moments earlier may still have named it).
-        if named == Some(BrokerTool::PreviewVisual) && !profile.html_authoring_enabled() {
+        // withhold `preview_visual` and `publish_visual` at invocation as well
+        // as discovery with a clear explanation (a list read moments earlier
+        // may still have named them).
+        if let Some(tool @ (BrokerTool::PreviewVisual | BrokerTool::PublishVisual)) = named
+            && !profile.html_authoring_enabled()
+        {
             let withheld = format!(
                 "{} is not offered: HTML visual authoring is disabled on this server \
                  (`visuals.previewBrowser` is `disabled`). {}",
-                BrokerTool::PreviewVisual.name(),
+                tool.name(),
                 crate::preview_browser::FALLBACK_NOTE
             );
             return Ok(CallToolResult::error(vec![ContentBlock::text(withheld)]).into());

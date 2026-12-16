@@ -243,6 +243,7 @@ impl Default for VisualPreviewConfig {
 /// Actionable failure returned when a visual cannot be published.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PublishError {
+    AuthoringDisabled,
     InvalidInput(String),
     PreviewNotFound(PreviewId),
     TooLarge { bytes: usize, limit: usize },
@@ -253,6 +254,11 @@ pub enum PublishError {
 impl fmt::Display for PublishError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::AuthoringDisabled => write!(
+                f,
+                "HTML visual authoring is disabled on this server (`visuals.previewBrowser` is \
+                 `disabled`). {FALLBACK_NOTE}"
+            ),
             Self::InvalidInput(reason) => write!(f, "{reason}"),
             Self::PreviewNotFound(id) => write!(
                 f,
@@ -893,6 +899,9 @@ impl VisualPreviewService {
         raw_description: &str,
         sessions: &SessionStore,
     ) -> Result<PublishVisualResult, PublishError> {
+        if self.is_disabled() {
+            return Err(PublishError::AuthoringDisabled);
+        }
         let (title, description) = validate_publish_metadata(raw_title, raw_description)?;
         let Some(storage) = &self.storage else {
             return Err(PublishError::StorageUnavailable);

@@ -394,6 +394,7 @@ pub(crate) const SCENES: &[Scene] = &[
             omitted_parts: 0,
             read: None,
             pictures: Vec::new(),
+            progress: None,
         };
         let activity_id = activity.id();
         snapshot.activities.push(activity);

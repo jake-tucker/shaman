@@ -849,6 +849,7 @@ mod tests {
             omitted_parts: 0,
             read: None,
             pictures: Vec::new(),
+            progress: None,
         };
 
         let Opening::Output(output) = Opening::of(&activity, FoldStep::Expanded) else {

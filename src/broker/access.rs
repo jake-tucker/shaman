@@ -374,9 +374,9 @@ impl BrokerProfile {
         self
     }
 
-    /// Whether HTML visual authoring tools (such as `preview_visual`) are
-    /// offered to callers under the Server's live `visuals.previewBrowser`
-    /// setting.
+    /// Whether HTML visual authoring tools (`preview_visual` and
+    /// `publish_visual`) are offered to callers under the Server's live
+    /// `visuals.previewBrowser` setting.
     pub(crate) const fn html_authoring_enabled(self) -> bool {
         !matches!(self.preview_browser, PreviewBrowserMode::Disabled)
     }

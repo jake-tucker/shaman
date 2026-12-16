@@ -94,7 +94,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 146;
+pub const PROTOCOL_VERSION: u32 = 147;
 
 /// The first protocol version whose issue listings take
 /// [`IssueFilter::mentions`] and [`IssueFilter::sort`]: a Server speaking an
@@ -4915,7 +4915,7 @@ pub enum Activity {
         /// Ephemeral live progress reported while an Active Tool Call is
         /// preparing or running (for example, downloading the managed preview
         /// browser on first use). Cleared when the Tool Call settles and never
-        /// persisted to storage (added at protocol 146).
+        /// persisted to storage (added at protocol 147).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         progress: Option<String>,
     },
@@ -8882,7 +8882,7 @@ pub enum SessionChange {
     },
     /// Ephemeral live progress shown on an Active Tool Call row (such as
     /// preview browser download and verification progress), replacing any prior
-    /// progress text; `None` clears it (added at protocol 146).
+    /// progress text; `None` clears it (added at protocol 147).
     ToolCallProgressChanged {
         activity_id: ActivityId,
         #[serde(default, skip_serializing_if = "Option::is_none")]

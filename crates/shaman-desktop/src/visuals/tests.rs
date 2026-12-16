@@ -96,6 +96,7 @@ fn open_with_published_activity(
         omitted_parts: 0,
         read: None,
         pictures: Vec::new(),
+        progress: None,
     };
     snapshot.activities.push(activity);
     snapshot
