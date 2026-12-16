@@ -53,6 +53,15 @@ use crate::{
 /// truncation.
 pub const MAX_DIRECT_HOSTNAMES: usize = 16;
 
+/// Maximum Relays staged in a single Serving offer (Spec #1168, ADR-0119).
+/// Matches [`shaman_protocol::MAX_TOLD_RELAYS`]. Offers exceeding this bound
+/// are rejected locally without truncation.
+pub const MAX_RELAYS: usize = shaman_protocol::MAX_TOLD_RELAYS;
+
+/// Maximum host-only WSL vsock ways staged in a single Serving offer
+/// (Spec #1168, ADR-0103).
+pub const MAX_WSL_WAYS: usize = 1;
+
 /// Maximum ASCII byte length of one DNS label (RFC 1035).
 pub const MAX_DNS_LABEL_BYTES: usize = 63;
 
@@ -834,6 +843,8 @@ pub enum StagedOfferError {
     TooManyDirectAddresses { count: usize, limit: usize },
     /// Direct hostnames exceeded [`MAX_DIRECT_HOSTNAMES`] (16).
     TooManyHostnames { count: usize, limit: usize },
+    /// Offered Relays exceeded [`MAX_RELAYS`] (16).
+    TooManyRelays { count: usize, limit: usize },
     /// A manual IP endpoint failed eligibility validation under the active
     /// [`DirectAddressPolicy`].
     IneligibleManualAddress {
@@ -866,6 +877,11 @@ impl fmt::Display for StagedOfferError {
                 formatter,
                 "offer has {count} direct hostnames, exceeding the {limit}-hostname limit; remove \
                  extra hostnames before issuing"
+            ),
+            Self::TooManyRelays { count, limit } => write!(
+                formatter,
+                "offer has {count} relays, exceeding the {limit}-relay limit; remove extra relays \
+                 before issuing"
             ),
             Self::IneligibleManualAddress { address, reason } => {
                 write!(
@@ -1018,10 +1034,18 @@ impl StagedOffer {
         }
 
         // 5. Offered Relays.
+        let mut relay_count = 0usize;
         for relay in &input.relays {
             if relay_keys.insert(relay.clone()) {
+                relay_count += 1;
                 ways.push(StagedWay::Relay(relay.clone()));
             }
+        }
+        if relay_count > MAX_RELAYS {
+            return Err(StagedOfferError::TooManyRelays {
+                count: relay_count,
+                limit: MAX_RELAYS,
+            });
         }
 
         if ways.is_empty() {
@@ -1181,11 +1205,22 @@ impl StagedInvitePreview {
         server_pin: Fingerprint,
         offer: &StagedOffer,
     ) -> Self {
+        Self::from_ways(raw_suggested_name, server_pin, &offer.ways)
+    }
+
+    /// Builds a staged preview directly from sanitized staged ways while
+    /// keeping `raw_suggested_name` display-only and never adding it to
+    /// `dial_ways`.
+    pub fn from_ways(
+        raw_suggested_name: &str,
+        server_pin: Fingerprint,
+        ways: &[StagedWay],
+    ) -> Self {
         Self {
             suggested_name: shown_invite_hostname(raw_suggested_name, &server_pin),
             server_pin,
-            ways: offer.display_entries(),
-            dial_ways: offer.dial_plan(),
+            ways: ways.iter().map(StagedWayDisplay::from_way).collect(),
+            dial_ways: deduplicate_for_dialling(ways),
         }
     }
 
@@ -1977,6 +2012,31 @@ mod tests {
         assert_eq!(
             StagedOffer::build(&StagedOfferInput::default()),
             Err(StagedOfferError::NoUsableWay)
+        );
+
+        // Exactly MAX_RELAYS (16) relays succeeds; 17 relays fails explicitly
+        // without truncating.
+        let exact_relays: Vec<String> = (1..=MAX_RELAYS)
+            .map(|i| format!("https://relay-{i}.example"))
+            .collect();
+        let ok_relays = StagedOffer::build(&StagedOfferInput {
+            relays: exact_relays.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(ok_relays.ways.len(), MAX_RELAYS);
+
+        let mut too_many_relays = exact_relays;
+        too_many_relays.push("https://relay-17.example".to_owned());
+        assert_eq!(
+            StagedOffer::build(&StagedOfferInput {
+                relays: too_many_relays,
+                ..Default::default()
+            }),
+            Err(StagedOfferError::TooManyRelays {
+                count: MAX_RELAYS + 1,
+                limit: MAX_RELAYS,
+            })
         );
     }
 }

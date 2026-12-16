@@ -23,6 +23,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    num::NonZeroU16,
     sync::{Arc, Mutex as StdMutex, Weak},
 };
 
@@ -37,16 +38,23 @@ use bytes::Bytes;
 use http_body_util::Full;
 use serde::{Deserialize, Serialize};
 use shaman_identity::Fingerprint;
-use shaman_pairing::{DirectAddressPolicy, invite_v2::InviteToken};
+use shaman_pairing::{
+    DirectAddressPolicy, DirectPorts, HostnameSpec, MAX_DIRECT_ADDRESSES, MAX_DIRECT_HOSTNAMES,
+    MAX_RELAYS, MAX_WSL_WAYS, StagedOffer, StagedOfferError, StagedOfferInput,
+    invite_v2::{
+        InviteEncodeError, InviteToken, StagedInviteV2, WayLimitOverflow,
+        encode_staged_invite_v2_with_policy, parse_staged_invite_v2,
+    },
+};
 use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::{
-    DirectAddressMonitor, GivenRelays, IdentityKey, InviteLedger, IssuedToken, MAX_PEER_NAME_CHARS,
-    PEERS_FILE, PairingFailure, PeerRecords, ServingConnectionInfo, ServingController,
-    ServingState, ServingStretch, StoredPeer, TokenState, Way, WslListenerState,
-    direct_addresses::PRE_CUTOVER_DIRECT_WAY_LIMIT, failure_response, invite_text, new_token,
-    parse_invite,
+    DirectAddressMonitor, DirectAddressSnapshot, DirectScanFailure, GivenRelays, IdentityKey,
+    InviteLedger, IssuedToken, MAX_PEER_NAME_CHARS, PEERS_FILE, PairingFailure, PeerRecords,
+    ServingConnectionInfo, ServingController, ServingState, ServingStretch, StoredPeer, TokenState,
+    Way, WslListenerState, direct_addresses::PRE_CUTOVER_DIRECT_WAY_LIMIT, failure_response,
+    internal_pairing_failure, invite_text, machine_hostname, new_token, parse_invite,
 };
 use crate::{
     pairing::{
@@ -71,6 +79,77 @@ pub(super) const OFFER_PATH: &str = "/v1/pairing/offer";
 /// another machine could have this one dial in turn.
 const MOST_WAYS_DIALLED: usize =
     PRE_CUTOVER_DIRECT_WAY_LIMIT + 1 + crate::protocol::MAX_TOLD_RELAYS;
+
+/// Staged Phase 1 per-category pair-back way limits (Spec #1168, ADR-0119, #1172),
+/// activated across live writers and receivers at the coordinated cutover (#1177).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) const STAGED_MAX_DIRECT_ADDRESSES: usize = MAX_DIRECT_ADDRESSES;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) const STAGED_MAX_DIRECT_HOSTNAMES: usize = MAX_DIRECT_HOSTNAMES;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) const STAGED_MAX_RELAYS: usize = MAX_RELAYS;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) const STAGED_MAX_WSL_WAYS: usize = MAX_WSL_WAYS;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) const STAGED_MOST_WAYS_DIALLED: usize = STAGED_MAX_DIRECT_ADDRESSES
+    + STAGED_MAX_DIRECT_HOSTNAMES
+    + STAGED_MAX_RELAYS
+    + STAGED_MAX_WSL_WAYS;
+
+/// Why building a staged Phase 1 pair-back offer failed locally without
+/// truncating or changing Serving/listener/Relay enablement (#1172).
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum StagedPairBackOfferError {
+    CannotOffer(CannotOffer),
+    Offer(StagedOfferError),
+}
+
+/// Why validating an incoming staged Phase 1 bound pair-back Invite failed
+/// undialled (#1172).
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum StagedOfferedInviteError {
+    Malformed,
+    WrongKey,
+    TooManyWays(WayLimitOverflow),
+}
+
+impl StagedOfferedInviteError {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) const fn as_offer_failure(&self) -> (OfferAnswer, RedemptionFailure) {
+        match self {
+            Self::Malformed => (OfferAnswer::NotFormed, RedemptionFailure::Malformed),
+            Self::WrongKey => (OfferAnswer::WrongKey, RedemptionFailure::WrongKey),
+            Self::TooManyWays(_) => (OfferAnswer::NotFormed, RedemptionFailure::TooManyWays),
+        }
+    }
+}
+
+/// Validates an incoming staged Phase 1 bound pair-back Invite on the receiving
+/// side: enforces the 32 KiB ceiling, strict v2 framing (types `1..=15`, skipping
+/// unknown records, rejecting unknown-only and per-origin duplicates),
+/// per-category bounds (`64` IPs, `16` hostnames, `16` Relays, `1` WSL way),
+/// and full 32-byte fingerprint binding to `expected_pin`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn validate_staged_offered_invite(
+    invite: &InviteText,
+    expected_pin: Fingerprint,
+) -> std::result::Result<StagedInviteV2, StagedOfferedInviteError> {
+    let parsed = match parse_staged_invite_v2(invite) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return Err(match err.way_limit_exceeded() {
+                Some(overflow) => StagedOfferedInviteError::TooManyWays(overflow),
+                None => StagedOfferedInviteError::Malformed,
+            });
+        }
+    };
+    if parsed.serving_pin != expected_pin {
+        return Err(StagedOfferedInviteError::WrongKey);
+    }
+    Ok(parsed)
+}
 
 /// An offer as the Server it was made to holds it, on the Peer that made it.
 /// Nothing in it came from that Peer but its id: a reader knows it by the name
@@ -594,6 +673,93 @@ impl PairBack {
         Ok(ways)
     }
 
+    /// Staged Phase 1 full pair-back offer builder: uses the full live
+    /// direct-address snapshot (up to 64 IPs), configured persistent hostnames
+    /// (up to 16), offered Relays with live Logins (up to 16), and at most one
+    /// applicable host-only WSL way. Never emits dual-port offers in Phase 1,
+    /// never truncates on overflow, and never alters Serving/listener/Relay
+    /// enablement (#1172, Spec #1168).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn staged_offerable_ways(
+        &self,
+        for_wsl_peer: bool,
+        persistent_hostnames: &[HostnameSpec],
+    ) -> std::result::Result<StagedOffer, StagedPairBackOfferError> {
+        let offering = &self.offering;
+        if !offering.serving.borrow().serving {
+            return Err(StagedPairBackOfferError::CannotOffer(
+                CannotOffer::ServingOff,
+            ));
+        }
+
+        let (listener_ports, automatic_ips) = match offering.direct_addresses.snapshot() {
+            DirectAddressSnapshot::Closed => (None, Vec::new()),
+            DirectAddressSnapshot::OpenUnavailable {
+                reason: DirectScanFailure::Overflow { count, limit },
+                ..
+            } => {
+                return Err(StagedPairBackOfferError::Offer(
+                    StagedOfferError::TooManyDirectAddresses { count, limit },
+                ));
+            }
+            DirectAddressSnapshot::OpenUnavailable { listener, .. } => (
+                NonZeroU16::new(listener.port()).map(DirectPorts::tcp_only),
+                Vec::new(),
+            ),
+            DirectAddressSnapshot::Open {
+                listener,
+                addresses,
+                ..
+            } => (
+                NonZeroU16::new(listener.port()).map(DirectPorts::tcp_only),
+                addresses,
+            ),
+        };
+
+        let relays: Vec<String> = offering
+            .relays
+            .get()
+            .map(|relays| {
+                offering
+                    .offered_relays
+                    .borrow()
+                    .iter()
+                    .filter_map(|relay| relays.served_through(relay))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let has_direct_ways = listener_ports.is_some()
+            && (!automatic_ips.is_empty() || !persistent_hostnames.is_empty());
+        let wsl_only = !has_direct_ways && relays.is_empty();
+        let wsl_port = if for_wsl_peer || wsl_only {
+            match offering.wsl_listening.borrow().open_way() {
+                Some(Way::Wsl { port }) => Some(port),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        StagedOffer::build(&StagedOfferInput {
+            listener_ports,
+            automatic_ips,
+            persistent_hostnames: persistent_hostnames.to_vec(),
+            omit_automatic_direct: false,
+            invite_only_hostnames: Vec::new(),
+            manual_ips: Vec::new(),
+            relays,
+            wsl_port,
+            policy: offering.direct_address_policy,
+        })
+        .map_err(|err| match err {
+            StagedOfferError::NoUsableWay => {
+                StagedPairBackOfferError::CannotOffer(CannotOffer::NoWay)
+            }
+            other => StagedPairBackOfferError::Offer(other),
+        })
+    }
+
     /// Ends every token bound to `pin`, however it stands.
     pub(super) fn retire_bound_tokens(&self, pin: Fingerprint) {
         self.offering
@@ -769,8 +935,10 @@ impl PairBack {
         told: &LastHeard,
         client: &StrongClient,
     ) -> Settled {
-        let made = redeemer.offers_made_to(pin);
+        // Read in-flight offers before committed offers so an offer transitioning
+        // from uncommitted -> committed between the two reads is never missed.
         let in_flight = redeemer.in_flight_offers_made_to(pin);
+        let made = redeemer.offers_made_to(pin);
         match settling(&made, &in_flight, told.offer) {
             Settle::Nothing => {
                 if let Some(offer) = told.offer {
@@ -918,6 +1086,73 @@ impl PairBack {
             return Err(offer_not_found());
         }
         Ok((token, invite.into()))
+    }
+
+    /// Staged Phase 1 counterpart to [`Self::issue_bound_invite`]: encodes a
+    /// full [`StagedOffer`] (up to 64 IPs, 16 hostnames, 16 Relays, 1 WSL way,
+    /// subject to 32 KiB encoded) into a fixed `shaman-v2-` string bound to
+    /// `pin` alone, never truncating or modifying ledger/enablement on error.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) async fn issue_staged_bound_invite(
+        &self,
+        redeemer: &Redeemer,
+        pin: Fingerprint,
+        id: Uuid,
+        offer: &StagedOffer,
+    ) -> std::result::Result<(InviteToken, InviteText), PairingFailure> {
+        let identity = self
+            .offering
+            .identity
+            .material()
+            .await
+            .map_err(super::identity_failure)?;
+        let token = new_token();
+        let invite = encode_staged_invite_v2_with_policy(
+            &StagedInviteV2 {
+                serving_pin: identity.fingerprint(),
+                token: token.clone(),
+                hostname: machine_hostname(),
+                ways: offer.ways.clone(),
+            },
+            self.offering.direct_address_policy,
+        )
+        .map_err(|err| match err {
+            InviteEncodeError::TooManyWays(_) | InviteEncodeError::TooLarge { .. } => {
+                PairingFailure::new(SessionErrorCode::InvalidInviteWays, err.to_string())
+            }
+            other => internal_pairing_failure(anyhow::anyhow!(
+                "could not encode staged v2 Invite: {other}"
+            )),
+        })?;
+        let standing = || {
+            redeemer
+                .offers_made_to(pin)
+                .iter()
+                .any(|offer| offer.id == id && !offer.withdrawn)
+        };
+        if !standing() {
+            return Err(offer_not_found());
+        }
+        {
+            let mut invites = self
+                .offering
+                .invites
+                .lock()
+                .expect("Invite ledger lock is not poisoned");
+            invites.issued.retain(|issued| issued.bound_to != Some(pin));
+            invites.issued.push(IssuedToken {
+                token: token.clone(),
+                expires_at: tokio::time::Instant::now() + self.invite_ttl,
+                state: TokenState::Outstanding,
+                bound_to: Some(pin),
+                grant: crate::protocol::PeerGrantPreset::Operate.grant(),
+            });
+        }
+        if !standing() {
+            self.retire_bound_tokens(pin);
+            return Err(offer_not_found());
+        }
+        Ok((token, invite))
     }
 
     /// Says `word` to the Remote the telling came from.
@@ -2604,6 +2839,702 @@ mod tests {
         );
 
         a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    /// Staged Phase 1 pair-back accepts up to 64 IPs, 16 configured hostnames,
+    /// 16 relays and 1 applicable WSL way (subject to 32 KiB encoded), and
+    /// rejects every overflow explicitly without truncating or changing
+    /// serving, listener, or relay enablement (#1172).
+    #[tokio::test]
+    async fn staged_pair_back_allows_full_limits_and_rejects_overflow_without_changing_enablement()
+    {
+        use std::{
+            future::Future,
+            net::{IpAddr, Ipv4Addr},
+            pin::Pin,
+            sync::{Arc, Mutex},
+        };
+
+        use shaman_pairing::{
+            HostnameSpec, MAX_DIRECT_ADDRESSES, MAX_DIRECT_HOSTNAMES, MAX_RELAYS, MAX_WSL_WAYS,
+            StagedOfferError,
+            invite_v2::{
+                InviteToken, MAX_INVITE_ENCODED_BYTES, StagedInviteV2, WayLimitKind,
+                WayLimitOverflow, encode_staged_invite_v2_binary,
+            },
+        };
+
+        use super::super::direct_addresses::{InterfaceAddress, InterfaceScanner};
+
+        struct SwappableScanner(Mutex<Vec<InterfaceAddress>>);
+        impl InterfaceScanner for SwappableScanner {
+            fn scan(
+                &self,
+            ) -> Pin<
+                Box<dyn Future<Output = std::io::Result<Vec<InterfaceAddress>>> + Send + 'static>,
+            > {
+                let list = self.0.lock().unwrap().clone();
+                Box::pin(async move { Ok(list) })
+            }
+        }
+
+        let ips_64: Vec<InterfaceAddress> = (1..=MAX_DIRECT_ADDRESSES as u8)
+            .map(|i| InterfaceAddress {
+                name: "en0".to_owned(),
+                ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, i)),
+                is_up: true,
+                scope_id: None,
+            })
+            .collect();
+        let scanner = Arc::new(SwappableScanner(Mutex::new(ips_64.clone())));
+
+        let a_data = tempfile::tempdir().unwrap();
+        let b_data = tempfile::tempdir().unwrap();
+        let a = server(&a_data)
+            .with_direct_address_scanner(scanner.clone())
+            .with_direct_address_refresh_interval(60 * SECOND);
+        let b = server(&b_data);
+
+        let relays_16: Vec<String> = (1..=MAX_RELAYS)
+            .map(|i| format!("https://relay-{i}.example.com"))
+            .collect();
+        a.reach_relays_through(Arc::new(OneRelay));
+        a.adopt(crate::protocol::ServingSettings {
+            enabled: true,
+            listener: true,
+            port: 0,
+            bind_address: Ipv4Addr::UNSPECIFIED.into(),
+            relays: relays_16.clone(),
+        })
+        .await
+        .unwrap();
+        a.pair_back
+            .offering
+            .offered_relays
+            .send_replace(relays_16.clone());
+        // Simulate an open host-only WSL listener alongside TCP + Relays.
+        a.pair_back
+            .offering
+            .wsl_listening
+            .send_replace(WslListenerState::Open {
+                port: 4096,
+                vm_id: Some(crate::pairing::VmId(Uuid::from_u128(1))),
+            });
+
+        let hostnames_16: Vec<HostnameSpec> = (1..=MAX_DIRECT_HOSTNAMES)
+            .map(|i| HostnameSpec::parse(&format!("Host-{i}.Example")).unwrap())
+            .collect();
+
+        // Full 64 IPs + 16 names + 16 relays + 1 applicable WSL way = 97 ways!
+        let full_offer = a
+            .pair_back
+            .staged_offerable_ways(true, &hostnames_16)
+            .expect("full 64+16+16+1 offer must succeed");
+        assert_eq!(full_offer.ways.len(), STAGED_MOST_WAYS_DIALLED);
+        assert_eq!(
+            STAGED_MOST_WAYS_DIALLED,
+            MAX_DIRECT_ADDRESSES + MAX_DIRECT_HOSTNAMES + MAX_RELAYS + MAX_WSL_WAYS
+        );
+
+        let a_pin = a.identity_key().fingerprint_pin().await.unwrap();
+        let b_pin = b.identity_key().fingerprint_pin().await.unwrap();
+        let offer_id = offered_to(&a, b_pin);
+
+        let (_token, bound_invite) = a
+            .pair_back
+            .issue_staged_bound_invite(a.redeemer(), b_pin, offer_id, &full_offer)
+            .await
+            .unwrap_or_else(|e| panic!("issue staged bound invite: {}", e.message));
+        assert!(bound_invite.0.len() <= MAX_INVITE_ENCODED_BYTES);
+
+        // Receiver validates all 97 ways when pin matches, and rejects wrong pin.
+        let validated = validate_staged_offered_invite(&bound_invite, a_pin)
+            .expect("receiver accepts full 97-way bound invite from matching pin");
+        assert_eq!(validated.ways.len(), STAGED_MOST_WAYS_DIALLED);
+        let wrong_key = validate_staged_offered_invite(&bound_invite, b_pin).unwrap_err();
+        assert_eq!(wrong_key, StagedOfferedInviteError::WrongKey);
+        assert_eq!(
+            wrong_key.as_offer_failure(),
+            (OfferAnswer::WrongKey, RedemptionFailure::WrongKey)
+        );
+
+        // Non-WSL peer omits WSL when TCP/relays are available (96 ways).
+        let non_wsl_offer = a
+            .pair_back
+            .staged_offerable_ways(false, &hostnames_16)
+            .unwrap();
+        assert_eq!(non_wsl_offer.ways.len(), STAGED_MOST_WAYS_DIALLED - 1);
+
+        // Overflow 1: 17 configured hostnames -> rejected explicitly without changing enablement.
+        let mut hostnames_17 = hostnames_16.clone();
+        hostnames_17.push(HostnameSpec::parse("extra.example").unwrap());
+        assert_eq!(
+            a.pair_back.staged_offerable_ways(true, &hostnames_17),
+            Err(StagedPairBackOfferError::Offer(
+                StagedOfferError::TooManyHostnames {
+                    count: MAX_DIRECT_HOSTNAMES + 1,
+                    limit: MAX_DIRECT_HOSTNAMES,
+                }
+            ))
+        );
+        assert!(a.pair_back.offering.serving.borrow().serving);
+        assert!(matches!(*a.listener().borrow(), ListenerState::Open { .. }));
+        assert_eq!(
+            a.pair_back.offering.offered_relays.borrow().len(),
+            MAX_RELAYS
+        );
+
+        // Overflow 2: 17 relays -> rejected explicitly without truncating or changing enablement.
+        let mut relays_17 = relays_16.clone();
+        relays_17.push("https://relay-17.example.com".to_owned());
+        a.pair_back.offering.offered_relays.send_replace(relays_17);
+        assert_eq!(
+            a.pair_back.staged_offerable_ways(false, &hostnames_16),
+            Err(StagedPairBackOfferError::Offer(
+                StagedOfferError::TooManyRelays {
+                    count: MAX_RELAYS + 1,
+                    limit: MAX_RELAYS,
+                }
+            ))
+        );
+        assert!(a.pair_back.offering.serving.borrow().serving);
+        assert!(matches!(*a.listener().borrow(), ListenerState::Open { .. }));
+        a.pair_back.offering.offered_relays.send_replace(relays_16);
+
+        // Overflow 3: 65 IPs on a fresh listener scan -> rejected explicitly without truncating.
+        let mut ips_65 = ips_64;
+        ips_65.push(InterfaceAddress {
+            name: "en0".to_owned(),
+            ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 65)),
+            is_up: true,
+            scope_id: None,
+        });
+        let overflow_data = tempfile::tempdir().unwrap();
+        let overflow_server = server(&overflow_data)
+            .with_direct_address_scanner(Arc::new(SwappableScanner(Mutex::new(ips_65))))
+            .with_direct_address_refresh_interval(60 * SECOND);
+        overflow_server
+            .adopt(crate::protocol::ServingSettings {
+                enabled: true,
+                listener: true,
+                port: 0,
+                bind_address: Ipv4Addr::UNSPECIFIED.into(),
+                relays: Vec::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            overflow_server.pair_back.staged_offerable_ways(false, &[]),
+            Err(StagedPairBackOfferError::Offer(
+                StagedOfferError::TooManyDirectAddresses {
+                    count: MAX_DIRECT_ADDRESSES + 1,
+                    limit: MAX_DIRECT_ADDRESSES,
+                }
+            ))
+        );
+        assert!(overflow_server.pair_back.offering.serving.borrow().serving);
+        assert!(matches!(
+            *overflow_server.listener().borrow(),
+            ListenerState::Open { .. }
+        ));
+        overflow_server.shutdown().await;
+
+        // Overflow 4: within category counts (16 huge relays) but > 32 KiB encoded ->
+        // issue_staged_bound_invite refuses explicitly, inserts no token, keeps enablement.
+        let huge_offer = shaman_pairing::StagedOffer::build(&shaman_pairing::StagedOfferInput {
+            relays: (0..MAX_RELAYS)
+                .map(|i| format!("https://relay-{i}.example.com/{}", "z".repeat(1_400)))
+                .collect(),
+            ..Default::default()
+        })
+        .unwrap();
+        let tokens_before = a.invites.lock().unwrap().issued.len();
+        assert!(
+            a.pair_back
+                .issue_staged_bound_invite(a.redeemer(), b_pin, offer_id, &huge_offer)
+                .await
+                .is_err()
+        );
+        assert_eq!(a.invites.lock().unwrap().issued.len(), tokens_before);
+        assert!(a.pair_back.offering.serving.borrow().serving);
+
+        // Receiver rejects 65 IPs (TooManyWays) and > 32 KiB (Malformed) undialled.
+        let mut raw_65 = encode_staged_invite_v2_binary(&StagedInviteV2 {
+            serving_pin: a_pin,
+            token: InviteToken::from_bytes([0x44; 32]),
+            hostname: "host".to_owned(),
+            ways: full_offer.ways.clone(),
+        })
+        .unwrap();
+        raw_65.extend_from_slice(&[
+            shaman_pairing::invite_v2::WAY_TYPE_MANUAL_IPV4,
+            6,
+            203,
+            0,
+            113,
+            99,
+            0x1e,
+            0x61,
+        ]);
+        let over_65_text = InviteText(format!(
+            "{}{}",
+            shaman_pairing::invite_v2::INVITE_V2_PREFIX,
+            base32_test_encode(&raw_65)
+        ));
+        let too_many_err = validate_staged_offered_invite(&over_65_text, a_pin).unwrap_err();
+        assert_eq!(
+            too_many_err,
+            StagedOfferedInviteError::TooManyWays(WayLimitOverflow {
+                kind: WayLimitKind::DirectAddresses,
+                count: MAX_DIRECT_ADDRESSES + 1,
+                limit: MAX_DIRECT_ADDRESSES,
+            })
+        );
+        assert_eq!(
+            too_many_err.as_offer_failure(),
+            (OfferAnswer::NotFormed, RedemptionFailure::TooManyWays)
+        );
+        let over_32k = InviteText(format!(
+            "{}{}",
+            shaman_pairing::invite_v2::INVITE_V2_PREFIX,
+            "A".repeat(MAX_INVITE_ENCODED_BYTES + 1)
+        ));
+        let malformed_err = validate_staged_offered_invite(&over_32k, a_pin).unwrap_err();
+        assert_eq!(malformed_err, StagedOfferedInviteError::Malformed);
+        assert_eq!(
+            malformed_err.as_offer_failure(),
+            (OfferAnswer::NotFormed, RedemptionFailure::Malformed)
+        );
+
+        a.shutdown().await;
+    }
+
+    fn base32_test_encode(bytes: &[u8]) -> String {
+        const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+        let mut out = String::new();
+        let mut acc: u32 = 0;
+        let mut bits: u32 = 0;
+        for &byte in bytes {
+            acc = (acc << 8) | u32::from(byte);
+            bits += 8;
+            while bits >= 5 {
+                bits -= 5;
+                out.push(ALPHABET[((acc >> bits) & 0x1F) as usize] as char);
+            }
+        }
+        if bits > 0 {
+            out.push(ALPHABET[((acc << (5 - bits)) & 0x1F) as usize] as char);
+        }
+        out
+    }
+
+    /// Issued ordinary and bound invites stay fixed once issued even as live
+    /// ways change, bound delivery uses current ways when regenerated, and a
+    /// listener move invalidates both ordinary and bound invites (#1172).
+    #[tokio::test]
+    async fn issued_ordinary_and_bound_invites_stay_fixed_and_invalidate_on_listener_move() {
+        use std::{
+            future::Future,
+            net::{IpAddr, Ipv4Addr, SocketAddr},
+            pin::Pin,
+            sync::{Arc, Mutex},
+        };
+
+        use shaman_pairing::{
+            DirectIpEndpoint, DirectPorts, HostnameSpec, IpProvenance, StagedDirectWay, StagedWay,
+            invite_v2::parse_staged_invite_v2,
+        };
+
+        use super::super::direct_addresses::{InterfaceAddress, InterfaceScanner};
+
+        struct MutableScanner(Mutex<Vec<InterfaceAddress>>);
+        impl InterfaceScanner for MutableScanner {
+            fn scan(
+                &self,
+            ) -> Pin<
+                Box<dyn Future<Output = std::io::Result<Vec<InterfaceAddress>>> + Send + 'static>,
+            > {
+                let list = self.0.lock().unwrap().clone();
+                Box::pin(async move { Ok(list) })
+            }
+        }
+
+        let scanner = Arc::new(MutableScanner(Mutex::new(vec![InterfaceAddress {
+            name: "en0".to_owned(),
+            ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+            is_up: true,
+            scope_id: None,
+        }])));
+
+        let dirs = [(); 3].map(|()| tempfile::tempdir().unwrap());
+        let [a_dir, b_dir, c_dir] = dirs;
+        let a = server(&a_dir)
+            .offering_loopback(true)
+            .with_direct_address_scanner(scanner.clone())
+            .with_direct_address_refresh_interval(60 * SECOND);
+        let b = server(&b_dir);
+        let c = server(&c_dir);
+
+        a.adopt(crate::protocol::ServingSettings {
+            enabled: true,
+            listener: true,
+            port: 0,
+            bind_address: Ipv4Addr::UNSPECIFIED.into(),
+            relays: Vec::new(),
+        })
+        .await
+        .unwrap();
+        let first_port = a.address().unwrap().port();
+        let b_pin = b.identity_key().fingerprint_pin().await.unwrap();
+        let c_pin = c.identity_key().fingerprint_pin().await.unwrap();
+        let id_b = offered_to(&a, b_pin);
+        let id_c = offered_to(&a, c_pin);
+
+        // Issue an ordinary invite and a staged bound invite using current ways (192.0.2.10).
+        let ordinary_v1 = a
+            .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), first_port),
+            )]))
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message))
+            .invite;
+        let offer_v1 = a
+            .pair_back
+            .staged_offerable_ways(false, &[HostnameSpec::parse("first.example").unwrap()])
+            .unwrap();
+        let (_, bound_v1) = a
+            .pair_back
+            .issue_staged_bound_invite(a.redeemer(), b_pin, id_b, &offer_v1)
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message));
+
+        // Update live addresses to 198.51.100.20 and refresh.
+        *scanner.0.lock().unwrap() = vec![InterfaceAddress {
+            name: "en0".to_owned(),
+            ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
+            is_up: true,
+            scope_id: None,
+        }];
+        let _ = a.refresh_direct_addresses().await;
+
+        // Already-issued strings remain FIXED to what was offered at issuance.
+        let decoded_bound_v1 = parse_staged_invite_v2(&bound_v1).unwrap();
+        assert_eq!(
+            decoded_bound_v1.ways[0],
+            StagedWay::Direct(StagedDirectWay::Ip(DirectIpEndpoint {
+                ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+                ports: DirectPorts::from_tcp(first_port).unwrap(),
+                provenance: IpProvenance::Automatic,
+            }))
+        );
+        assert_eq!(
+            parse_invite(&ordinary_v1).ok().unwrap().ways,
+            vec![Way::Direct(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                first_port
+            ))]
+        );
+
+        // Regenerating bound delivery picks up the CURRENT ways (198.51.100.20 + new name).
+        let offer_v2 = a
+            .pair_back
+            .staged_offerable_ways(false, &[HostnameSpec::parse("second.example").unwrap()])
+            .unwrap();
+        let (_, bound_v2) = a
+            .pair_back
+            .issue_staged_bound_invite(a.redeemer(), b_pin, id_b, &offer_v2)
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        assert_ne!(bound_v1.0, bound_v2.0);
+        let decoded_bound_v2 = parse_staged_invite_v2(&bound_v2).unwrap();
+        assert_eq!(
+            decoded_bound_v2.ways[0],
+            StagedWay::Direct(StagedDirectWay::Ip(DirectIpEndpoint {
+                ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
+                ports: DirectPorts::from_tcp(first_port).unwrap(),
+                provenance: IpProvenance::Automatic,
+            }))
+        );
+
+        // Issuing a bound invite for pin C leaves pin B's bound invite and ordinary invite intact.
+        let (_, bound_c) = a
+            .pair_back
+            .issue_bound_invite(
+                a.redeemer(),
+                c_pin,
+                id_c,
+                &[Way::Direct(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    first_port,
+                ))],
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        assert_eq!(
+            a.invites
+                .lock()
+                .unwrap()
+                .issued
+                .iter()
+                .filter(|issued| issued.bound_to.is_some())
+                .count(),
+            2,
+            "one live bound token per distinct peer pin"
+        );
+
+        // Now move the Serving listener to a new loopback port: BOTH ordinary
+        // and bound invites must be invalidated!
+        let old_way = Way::Direct(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), first_port));
+        let (_, bound_b_live) = a
+            .pair_back
+            .issue_bound_invite(a.redeemer(), b_pin, id_b, std::slice::from_ref(&old_way))
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message));
+
+        a.adopt(crate::protocol::ServingSettings {
+            enabled: true,
+            listener: true,
+            port: 0,
+            bind_address: Ipv4Addr::LOCALHOST.into(),
+            relays: Vec::new(),
+        })
+        .await
+        .unwrap();
+        let moved_way = Way::Direct(a.address().unwrap());
+        assert_ne!(moved_way, old_way);
+        assert!(
+            a.invites.lock().unwrap().issued.is_empty(),
+            "listener move discards both ordinary and bound tokens"
+        );
+
+        // Even dialling the new listener address with the pre-move ordinary or
+        // bound tokens fails because the ledger cleared all tokens on listener move.
+        let a_pin = a.identity_key().fingerprint_pin().await.unwrap();
+        for (redeemer, pre_move_invite, name) in [
+            (c.redeemer(), &ordinary_v1, "ordinary-after-move"),
+            (b.redeemer(), &bound_b_live, "bound-b-after-move"),
+            (c.redeemer(), &bound_c, "bound-c-after-move"),
+        ] {
+            let pre_move_parsed = parse_invite(pre_move_invite).ok().unwrap();
+            let redirected = shaman_pairing::invite_v2::encode_invite_v2_with_policy(
+                &shaman_pairing::invite_v2::InviteV2 {
+                    serving_pin: a_pin,
+                    token: pre_move_parsed.token,
+                    hostname: pre_move_parsed.hostname,
+                    ways: vec![moved_way.clone()],
+                },
+                DirectAddressPolicy::ALLOWING_LOOPBACK,
+            )
+            .unwrap();
+            let err = redeemer
+                .redeem_invite(RedeemInviteRequest {
+                    invite: redirected,
+                    name: Some(name.to_owned()),
+                    ways: Vec::new(),
+                    pair_back: false,
+                })
+                .await
+                .expect_err("pre-move token must be rejected on moved listener");
+            assert_eq!(
+                err.code,
+                SessionErrorCode::PairingConnectionFailed,
+                "{name}: {}",
+                err.message
+            );
+        }
+
+        a.shutdown().await;
+    }
+
+    /// Pair-back enforces retry intervals (`OfferAnswer::TooSoon`) and
+    /// redemption limits (`TooManyWays` undialled, `WrongKey`, `NotAccepted`,
+    /// `Gone`) (#1172).
+    #[tokio::test]
+    async fn pair_back_enforces_retry_interval_and_redemption_limits() {
+        let b_data = tempfile::tempdir().unwrap();
+        let b = server(&b_data).with_pair_back_timings(5 * SECOND, 60 * SECOND);
+        let peer_pin = Fingerprint::from_bytes([0x55; 32]);
+        let other_pin = Fingerprint::from_bytes([0x66; 32]);
+        let offer_id = Uuid::new_v4();
+
+        // Unknown offer id -> Gone.
+        assert_eq!(
+            b.pair_back
+                .take_word(
+                    b.redeemer(),
+                    peer_pin,
+                    OfferWord::CannotOffer {
+                        id: offer_id,
+                        why: CannotOffer::NoWay,
+                    }
+                )
+                .await,
+            OfferAnswer::Gone
+        );
+
+        // Record a waiting offer for peer_pin.
+        b.peers
+            .change(|peers| {
+                peers.push(StoredPeer {
+                    id: peer_pin.to_hex(),
+                    pin: peer_pin,
+                    name: "peer-a".to_owned(),
+                    offer: Some(StoredHeldOffer::taken(offer_id)),
+                    arrived_via_wsl: false,
+                    capabilities: crate::protocol::PeerGrantPreset::Operate
+                        .grant()
+                        .capabilities()
+                        .to_vec(),
+                    posture_ceiling: crate::protocol::PeerGrantPreset::Operate
+                        .grant()
+                        .posture_ceiling(),
+                    paired_at: Some(SessionTimestamp::now()),
+                    last_seen_at: Some(SessionTimestamp::now()),
+                    identity: None,
+                    grant_edits: 0,
+                });
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("{}", e.message));
+
+        // Before acceptance -> NotAccepted.
+        assert_eq!(
+            b.pair_back
+                .take_word(
+                    b.redeemer(),
+                    peer_pin,
+                    OfferWord::CannotOffer {
+                        id: offer_id,
+                        why: CannotOffer::NoWay,
+                    }
+                )
+                .await,
+            OfferAnswer::NotAccepted
+        );
+
+        // Accept the offer.
+        b.answer_offer(
+            offer_id,
+            AnswerOfferRequest::Accept {
+                name: "peer-a".to_owned(),
+            },
+        )
+        .unwrap_or_else(|e| panic!("{}", e.message));
+
+        // CannotOffer rate-limited after first report within retry_interval.
+        assert_eq!(
+            b.pair_back
+                .take_word(
+                    b.redeemer(),
+                    peer_pin,
+                    OfferWord::CannotOffer {
+                        id: offer_id,
+                        why: CannotOffer::NoWay,
+                    }
+                )
+                .await,
+            OfferAnswer::Noted
+        );
+        assert_eq!(
+            b.pair_back
+                .take_word(
+                    b.redeemer(),
+                    peer_pin,
+                    OfferWord::CannotOffer {
+                        id: offer_id,
+                        why: CannotOffer::ServingOff,
+                    }
+                )
+                .await,
+            OfferAnswer::TooSoon
+        );
+
+        // Wrong pin invite -> WrongKey (and starts retry throttle!).
+        let wrong_pin_invite =
+            shaman_pairing::invite_v2::encode_invite_v2(&shaman_pairing::invite_v2::InviteV2 {
+                serving_pin: other_pin,
+                token: InviteToken::from_bytes([0x11; 32]),
+                hostname: "stranger".to_owned(),
+                ways: vec![Way::Direct("192.0.2.10:7777".parse().unwrap())],
+            })
+            .unwrap();
+        assert_eq!(
+            b.pair_back
+                .take_word(
+                    b.redeemer(),
+                    peer_pin,
+                    OfferWord::Invite {
+                        id: offer_id,
+                        invite: wrong_pin_invite,
+                    }
+                )
+                .await,
+            OfferAnswer::WrongKey
+        );
+
+        // Immediate retry within retry_interval -> TooSoon!
+        let valid_invite =
+            shaman_pairing::invite_v2::encode_invite_v2(&shaman_pairing::invite_v2::InviteV2 {
+                serving_pin: peer_pin,
+                token: InviteToken::from_bytes([0x22; 32]),
+                hostname: "peer-a".to_owned(),
+                ways: vec![Way::Direct("192.0.2.10:7777".parse().unwrap())],
+            })
+            .unwrap();
+        assert_eq!(
+            b.pair_back
+                .take_word(
+                    b.redeemer(),
+                    peer_pin,
+                    OfferWord::Invite {
+                        id: offer_id,
+                        invite: valid_invite,
+                    }
+                )
+                .await,
+            OfferAnswer::TooSoon
+        );
+
+        // Reset throttle and send > MOST_WAYS_DIALLED ways -> NotFormed with
+        // RedemptionFailure::TooManyWays (undialled!).
+        b.pair_back.start_afresh(offer_id);
+        let too_many_ways: Vec<Way> = (1..=(MOST_WAYS_DIALLED as u16 + 1))
+            .map(|i| {
+                Way::Direct(
+                    format!("198.51.100.{}:{}", (i % 200) + 1, 7000 + i)
+                        .parse()
+                        .unwrap(),
+                )
+            })
+            .collect();
+        let over_invite =
+            shaman_pairing::invite_v2::encode_invite_v2(&shaman_pairing::invite_v2::InviteV2 {
+                serving_pin: peer_pin,
+                token: InviteToken::from_bytes([0x33; 32]),
+                hostname: "peer-a".to_owned(),
+                ways: too_many_ways,
+            })
+            .unwrap();
+        assert_eq!(
+            b.pair_back
+                .take_word(
+                    b.redeemer(),
+                    peer_pin,
+                    OfferWord::Invite {
+                        id: offer_id,
+                        invite: over_invite,
+                    }
+                )
+                .await,
+            OfferAnswer::NotFormed
+        );
+        assert_eq!(
+            b.pair_back.held_up(offer_id),
+            Some(OfferHeldUp::RedemptionFailed {
+                why: RedemptionFailure::TooManyWays,
+            })
+        );
         b.shutdown().await;
     }
 }

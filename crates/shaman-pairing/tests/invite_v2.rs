@@ -1449,3 +1449,1018 @@ fn identity_pin_enforces_canonical_64_lowercase_hex() {
         assert!(IdentityPin::from_hex(&bad).is_err(), "{bad:?}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Staged Phase 1 v2 Invite codec (types 1..=15, #1172, Spec #1168)
+// ---------------------------------------------------------------------------
+
+mod staged_v2 {
+    use std::{
+        net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+        num::NonZeroU16,
+    };
+
+    use serde::Deserialize;
+    use shaman_pairing::{
+        DirectAddressPolicy, DirectHostname, DirectHostnameEndpoint, DirectIpEndpoint, DirectPorts,
+        HostnameProvenance, IpProvenance, MAX_DIRECT_ADDRESSES, MAX_DIRECT_HOSTNAMES, MAX_RELAYS,
+        MAX_WSL_WAYS, StagedDirectWay, StagedWay,
+        invite_v2::{
+            EXTENDED_LENGTH_MARKER, INVITE_V2_PREFIX, IdentityPin, InviteEncodeError,
+            InviteErrorKind, InviteToken, MAX_INVITE_BINARY_BYTES, MAX_INVITE_ENCODED_BYTES,
+            NEWER_INVITE_VERSION_MESSAGE, NEWER_INVITE_WAYS_MESSAGE, OLD_INVITE_MESSAGE,
+            StagedInviteV2, WAY_TYPE_CONFIGURED_HOSTNAME, WAY_TYPE_DUAL_CONFIGURED_HOSTNAME,
+            WAY_TYPE_DUAL_INVITE_ONLY_HOSTNAME, WAY_TYPE_DUAL_IPV4, WAY_TYPE_DUAL_IPV6,
+            WAY_TYPE_DUAL_MANUAL_IPV4, WAY_TYPE_DUAL_MANUAL_IPV6, WAY_TYPE_HTTPS_RELAY,
+            WAY_TYPE_INVITE_ONLY_HOSTNAME, WAY_TYPE_IPV4, WAY_TYPE_IPV6,
+            WAY_TYPE_LOOPBACK_HTTP_RELAY, WAY_TYPE_MANUAL_IPV4, WAY_TYPE_MANUAL_IPV6, WAY_TYPE_WSL,
+            WayLimitKind, WayLimitOverflow, decode_staged_invite_v2_binary,
+            encode_staged_invite_v2, encode_staged_invite_v2_binary,
+            encode_staged_invite_v2_with_policy, parse_staged_invite_v2,
+            parse_staged_user_invite_v2, preview_staged_invite_v2,
+        },
+    };
+
+    use super::{
+        decode_hex, encode_hex, raw_header, sample_pin, sample_token, test_base32_encode,
+        wrap_raw_v2,
+    };
+
+    #[derive(Deserialize)]
+    struct StagedFixtureFile {
+        round_trip: Vec<StagedRoundTripVector>,
+        decode_mixed_unknown: Vec<StagedMixedUnknownVector>,
+        decode_unknown_only: Vec<StagedUnknownOnlyVector>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum FixtureWay {
+        Ip {
+            origin: IpProvenance,
+            ip: IpAddr,
+            tcp: u16,
+            #[serde(default)]
+            udp: Option<u16>,
+        },
+        Hostname {
+            origin: HostnameProvenance,
+            host: String,
+            tcp: u16,
+            #[serde(default)]
+            udp: Option<u16>,
+        },
+        Relay {
+            url: String,
+        },
+        Wsl {
+            port: u32,
+        },
+    }
+
+    impl FixtureWay {
+        fn to_staged(&self) -> StagedWay {
+            match self {
+                Self::Ip {
+                    origin,
+                    ip,
+                    tcp,
+                    udp,
+                } => StagedWay::Direct(StagedDirectWay::Ip(DirectIpEndpoint {
+                    ip: *ip,
+                    ports: DirectPorts {
+                        tcp: NonZeroU16::new(*tcp).unwrap(),
+                        udp: udp.map(|p| NonZeroU16::new(p).unwrap()),
+                    },
+                    provenance: *origin,
+                })),
+                Self::Hostname {
+                    origin,
+                    host,
+                    tcp,
+                    udp,
+                } => StagedWay::Direct(StagedDirectWay::Hostname(DirectHostnameEndpoint {
+                    host: DirectHostname::parse_exact(host).unwrap(),
+                    ports: DirectPorts {
+                        tcp: NonZeroU16::new(*tcp).unwrap(),
+                        udp: udp.map(|p| NonZeroU16::new(p).unwrap()),
+                    },
+                    provenance: *origin,
+                    follows_listener: false,
+                })),
+                Self::Relay { url } => StagedWay::Relay(url.clone()),
+                Self::Wsl { port } => StagedWay::Wsl { port: *port },
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct StagedRoundTripVector {
+        name: String,
+        pin_hex: String,
+        token_hex: String,
+        enrollment_cn: String,
+        hostname: String,
+        binary_len: usize,
+        text_len: usize,
+        binary_hex: String,
+        text: String,
+        ways: Vec<FixtureWay>,
+    }
+
+    #[derive(Deserialize)]
+    struct StagedMixedUnknownVector {
+        name: String,
+        pin_hex: String,
+        token_hex: String,
+        enrollment_cn: String,
+        hostname: String,
+        binary_len: usize,
+        text_len: usize,
+        binary_hex: String,
+        text: String,
+        expected_ways: Vec<FixtureWay>,
+    }
+
+    #[derive(Deserialize)]
+    struct StagedUnknownOnlyVector {
+        name: String,
+        binary_len: usize,
+        text_len: usize,
+        binary_hex: String,
+        text: String,
+    }
+
+    fn staged_fixtures() -> StagedFixtureFile {
+        serde_json::from_str(include_str!("fixtures/invite_v2_staged_vectors.json"))
+            .expect("parse frozen staged invite v2 fixtures")
+    }
+
+    fn auto_ip(ip: &str, tcp: u16, udp: Option<u16>) -> StagedWay {
+        StagedWay::Direct(StagedDirectWay::Ip(DirectIpEndpoint {
+            ip: ip.parse().unwrap(),
+            ports: DirectPorts {
+                tcp: NonZeroU16::new(tcp).unwrap(),
+                udp: udp.map(|p| NonZeroU16::new(p).unwrap()),
+            },
+            provenance: IpProvenance::Automatic,
+        }))
+    }
+
+    fn manual_ip(ip: &str, tcp: u16, udp: Option<u16>) -> StagedWay {
+        StagedWay::Direct(StagedDirectWay::Ip(DirectIpEndpoint {
+            ip: ip.parse().unwrap(),
+            ports: DirectPorts {
+                tcp: NonZeroU16::new(tcp).unwrap(),
+                udp: udp.map(|p| NonZeroU16::new(p).unwrap()),
+            },
+            provenance: IpProvenance::Manual,
+        }))
+    }
+
+    fn host_way(
+        host: &str,
+        tcp: u16,
+        udp: Option<u16>,
+        provenance: HostnameProvenance,
+    ) -> StagedWay {
+        StagedWay::Direct(StagedDirectWay::Hostname(DirectHostnameEndpoint {
+            host: DirectHostname::parse_exact(host).unwrap(),
+            ports: DirectPorts {
+                tcp: NonZeroU16::new(tcp).unwrap(),
+                udp: udp.map(|p| NonZeroU16::new(p).unwrap()),
+            },
+            provenance,
+            follows_listener: false,
+        }))
+    }
+
+    fn sample_staged(ways: Vec<StagedWay>) -> StagedInviteV2 {
+        StagedInviteV2 {
+            serving_pin: sample_pin(),
+            token: sample_token(),
+            hostname: "office-workstation".to_owned(),
+            ways,
+        }
+    }
+
+    fn assert_no_version_or_floor_words(message: &str) {
+        let lower = message.to_ascii_lowercase();
+        assert!(
+            !lower.contains("version") && !lower.contains("floor"),
+            "update guidance must never mention 'version' or 'floor': {message:?}"
+        );
+    }
+
+    #[test]
+    fn staged_frozen_independent_vectors_pin_exact_bytes_for_types_1_through_15() {
+        assert_eq!(WAY_TYPE_IPV4, 1);
+        assert_eq!(WAY_TYPE_IPV6, 2);
+        assert_eq!(WAY_TYPE_HTTPS_RELAY, 3);
+        assert_eq!(WAY_TYPE_LOOPBACK_HTTP_RELAY, 4);
+        assert_eq!(WAY_TYPE_WSL, 5);
+        assert_eq!(WAY_TYPE_CONFIGURED_HOSTNAME, 6);
+        assert_eq!(WAY_TYPE_MANUAL_IPV4, 7);
+        assert_eq!(WAY_TYPE_MANUAL_IPV6, 8);
+        assert_eq!(WAY_TYPE_INVITE_ONLY_HOSTNAME, 9);
+        assert_eq!(WAY_TYPE_DUAL_IPV4, 10);
+        assert_eq!(WAY_TYPE_DUAL_IPV6, 11);
+        assert_eq!(WAY_TYPE_DUAL_CONFIGURED_HOSTNAME, 12);
+        assert_eq!(WAY_TYPE_DUAL_MANUAL_IPV4, 13);
+        assert_eq!(WAY_TYPE_DUAL_MANUAL_IPV6, 14);
+        assert_eq!(WAY_TYPE_DUAL_INVITE_ONLY_HOSTNAME, 15);
+
+        let fixtures = staged_fixtures();
+        assert_eq!(fixtures.round_trip.len(), 4);
+
+        for vector in &fixtures.round_trip {
+            let pin = IdentityPin::from_hex(&vector.pin_hex).unwrap();
+            let token = InviteToken::from_bytes(decode_hex(&vector.token_hex).try_into().unwrap());
+            let expected_binary = decode_hex(&vector.binary_hex);
+            assert_eq!(expected_binary.len(), vector.binary_len, "{}", vector.name);
+            assert_eq!(vector.text.len(), vector.text_len, "{}", vector.name);
+
+            let invite = StagedInviteV2 {
+                serving_pin: pin,
+                token: token.clone(),
+                hostname: vector.hostname.clone(),
+                ways: vector.ways.iter().map(FixtureWay::to_staged).collect(),
+            };
+
+            let encoded_binary = encode_staged_invite_v2_binary(&invite)
+                .unwrap_or_else(|err| panic!("{}: binary encode failed: {err}", vector.name));
+            assert_eq!(
+                encode_hex(&encoded_binary),
+                vector.binary_hex,
+                "{}: binary bytes mismatch",
+                vector.name
+            );
+
+            let encoded_text = encode_staged_invite_v2(&invite)
+                .unwrap_or_else(|err| panic!("{}: text encode failed: {err}", vector.name));
+            assert_eq!(
+                &*encoded_text, vector.text,
+                "{}: text mismatch",
+                vector.name
+            );
+
+            assert_eq!(
+                decode_staged_invite_v2_binary(&expected_binary).unwrap(),
+                invite,
+                "{}: binary decode",
+                vector.name
+            );
+            assert_eq!(
+                parse_staged_invite_v2(&vector.text).unwrap(),
+                invite,
+                "{}: strict text decode",
+                vector.name
+            );
+            assert_eq!(
+                parse_staged_user_invite_v2(&format!("  {}\n", vector.text)).unwrap(),
+                invite,
+                "{}: user text decode",
+                vector.name
+            );
+
+            let preview = preview_staged_invite_v2(&vector.text).unwrap();
+            assert_eq!(preview.server_pin, pin, "{}", vector.name);
+            assert_eq!(preview.suggested_name, vector.hostname, "{}", vector.name);
+            assert_eq!(preview.ways.len(), invite.ways.len(), "{}", vector.name);
+            assert_eq!(
+                token.enrollment_common_name().as_str(),
+                vector.enrollment_cn,
+                "{}",
+                vector.name
+            );
+        }
+
+        for vector in &fixtures.decode_mixed_unknown {
+            let raw = decode_hex(&vector.binary_hex);
+            assert_eq!(raw.len(), vector.binary_len, "{}", vector.name);
+            assert_eq!(vector.text.len(), vector.text_len, "{}", vector.name);
+            let pin = IdentityPin::from_hex(&vector.pin_hex).unwrap();
+            let token = InviteToken::from_bytes(decode_hex(&vector.token_hex).try_into().unwrap());
+            let expected = StagedInviteV2 {
+                serving_pin: pin,
+                token: token.clone(),
+                hostname: vector.hostname.clone(),
+                ways: vector
+                    .expected_ways
+                    .iter()
+                    .map(FixtureWay::to_staged)
+                    .collect(),
+            };
+            assert_eq!(decode_staged_invite_v2_binary(&raw).unwrap(), expected);
+            assert_eq!(parse_staged_invite_v2(&vector.text).unwrap(), expected);
+            assert_eq!(
+                token.enrollment_common_name().as_str(),
+                vector.enrollment_cn
+            );
+        }
+
+        for vector in &fixtures.decode_unknown_only {
+            let raw = decode_hex(&vector.binary_hex);
+            assert_eq!(raw.len(), vector.binary_len, "{}", vector.name);
+            assert_eq!(vector.text.len(), vector.text_len, "{}", vector.name);
+            for err in [
+                decode_staged_invite_v2_binary(&raw).unwrap_err(),
+                parse_staged_invite_v2(&vector.text).unwrap_err(),
+                parse_staged_user_invite_v2(&vector.text).unwrap_err(),
+                preview_staged_invite_v2(&vector.text).unwrap_err(),
+            ] {
+                assert_eq!(err.kind(), InviteErrorKind::NewerVersion, "{}", vector.name);
+                assert_eq!(err.message(), NEWER_INVITE_WAYS_MESSAGE, "{}", vector.name);
+                assert_no_version_or_floor_words(err.message());
+            }
+        }
+
+        assert_no_version_or_floor_words(OLD_INVITE_MESSAGE);
+        assert_no_version_or_floor_words(NEWER_INVITE_VERSION_MESSAGE);
+        assert_no_version_or_floor_words(NEWER_INVITE_WAYS_MESSAGE);
+    }
+
+    #[test]
+    fn staged_malformed_lengths_zero_ports_utf8_hostnames_and_nonminimal_framing() {
+        let ipv6_bytes: [u8; 16] = "2001:db8::1".parse::<Ipv6Addr>().unwrap().octets();
+
+        // Wrong lengths and zero ports for TCP IPv4/IPv6 (types 1, 2, 7, 8)
+        // and dual-port IPv4/IPv6 (types 10, 11, 13, 14).
+        let mut bad_records: Vec<(String, Vec<u8>)> = Vec::new();
+        for t in [WAY_TYPE_IPV4, WAY_TYPE_MANUAL_IPV4] {
+            bad_records.push((format!("type {t} empty"), vec![t, 0]));
+            bad_records.push((format!("type {t} short 5"), vec![t, 5, 192, 0, 2, 1, 1]));
+            bad_records.push((
+                format!("type {t} long 7"),
+                vec![t, 7, 192, 0, 2, 1, 0x1e, 0x61, 0],
+            ));
+            bad_records.push((
+                format!("type {t} dual-sized 8"),
+                vec![t, 8, 192, 0, 2, 1, 0x1e, 0x61, 0x1e, 0x61],
+            ));
+            bad_records.push((format!("type {t} tcp 0"), vec![t, 6, 192, 0, 2, 1, 0, 0]));
+        }
+        for t in [WAY_TYPE_DUAL_IPV4, WAY_TYPE_DUAL_MANUAL_IPV4] {
+            bad_records.push((format!("type {t} empty"), vec![t, 0]));
+            bad_records.push((
+                format!("type {t} tcp-sized 6"),
+                vec![t, 6, 192, 0, 2, 1, 0x1e, 0x61],
+            ));
+            bad_records.push((
+                format!("type {t} short 7"),
+                vec![t, 7, 192, 0, 2, 1, 0x1e, 0x61, 0x1e],
+            ));
+            bad_records.push((
+                format!("type {t} long 9"),
+                vec![t, 9, 192, 0, 2, 1, 0x1e, 0x61, 0x1e, 0x61, 0],
+            ));
+            bad_records.push((
+                format!("type {t} tcp 0"),
+                vec![t, 8, 192, 0, 2, 1, 0, 0, 0x1e, 0x61],
+            ));
+            bad_records.push((
+                format!("type {t} udp 0"),
+                vec![t, 8, 192, 0, 2, 1, 0x1e, 0x61, 0, 0],
+            ));
+            bad_records.push((
+                format!("type {t} both 0"),
+                vec![t, 8, 192, 0, 2, 1, 0, 0, 0, 0],
+            ));
+        }
+        for t in [WAY_TYPE_IPV6, WAY_TYPE_MANUAL_IPV6] {
+            let mut short = vec![t, 17];
+            short.extend_from_slice(&ipv6_bytes);
+            short.push(1);
+            bad_records.push((format!("type {t} short 17"), short));
+
+            let mut long = vec![t, 19];
+            long.extend_from_slice(&ipv6_bytes);
+            long.extend_from_slice(&[0x1e, 0x61, 0]);
+            bad_records.push((format!("type {t} long 19"), long));
+
+            let mut zero = vec![t, 18];
+            zero.extend_from_slice(&ipv6_bytes);
+            zero.extend_from_slice(&[0, 0]);
+            bad_records.push((format!("type {t} tcp 0"), zero));
+        }
+        for t in [WAY_TYPE_DUAL_IPV6, WAY_TYPE_DUAL_MANUAL_IPV6] {
+            let mut short = vec![t, 18];
+            short.extend_from_slice(&ipv6_bytes);
+            short.extend_from_slice(&[0x1e, 0x61]);
+            bad_records.push((format!("type {t} tcp-sized 18"), short));
+
+            let mut long = vec![t, 21];
+            long.extend_from_slice(&ipv6_bytes);
+            long.extend_from_slice(&[0x1e, 0x61, 0x1e, 0x61, 0]);
+            bad_records.push((format!("type {t} long 21"), long));
+
+            let mut tcp_zero = vec![t, 20];
+            tcp_zero.extend_from_slice(&ipv6_bytes);
+            tcp_zero.extend_from_slice(&[0, 0, 0x1e, 0x61]);
+            bad_records.push((format!("type {t} tcp 0"), tcp_zero));
+
+            let mut udp_zero = vec![t, 20];
+            udp_zero.extend_from_slice(&ipv6_bytes);
+            udp_zero.extend_from_slice(&[0x1e, 0x61, 0, 0]);
+            bad_records.push((format!("type {t} udp 0"), udp_zero));
+        }
+
+        // Hostname types 6, 9 (TCP) and 12, 15 (dual): short lengths, zero ports,
+        // invalid UTF-8, IP literals, disguised IPs, URLs, credentials, paths,
+        // whitespace, control/bidi, oversized labels.
+        for t in [WAY_TYPE_CONFIGURED_HOSTNAME, WAY_TYPE_INVITE_ONLY_HOSTNAME] {
+            bad_records.push((format!("type {t} empty"), vec![t, 0]));
+            bad_records.push((format!("type {t} len 1"), vec![t, 1, b'a']));
+            bad_records.push((format!("type {t} len 2 empty host"), vec![t, 2, 0x1e, 0x61]));
+            bad_records.push((
+                format!("type {t} tcp 0"),
+                [&[t, 13][..], b"box.example", &[0, 0]].concat(),
+            ));
+            bad_records.push((
+                format!("type {t} invalid utf8"),
+                vec![t, 4, 0xff, 0xfe, 0x1e, 0x61],
+            ));
+            for bad_host in [
+                " 1.example",
+                "box.example ",
+                "https://box.example",
+                "user@box.example",
+                "box.example/path",
+                "192.168.1.20",
+                "2130706433",
+                "0x7f000001",
+                "box\u{202e}.example",
+                "box\n.example",
+                &"a".repeat(64),
+            ] {
+                let mut val = bad_host.as_bytes().to_vec();
+                val.extend_from_slice(&7777_u16.to_be_bytes());
+                let mut rec = vec![t, u8::try_from(val.len()).unwrap()];
+                rec.extend_from_slice(&val);
+                bad_records.push((format!("type {t} bad host {bad_host:?}"), rec));
+            }
+        }
+        for t in [
+            WAY_TYPE_DUAL_CONFIGURED_HOSTNAME,
+            WAY_TYPE_DUAL_INVITE_ONLY_HOSTNAME,
+        ] {
+            bad_records.push((format!("type {t} empty"), vec![t, 0]));
+            bad_records.push((format!("type {t} len 3"), vec![t, 3, b'a', 0x1e, 0x61]));
+            bad_records.push((
+                format!("type {t} len 4 empty host"),
+                vec![t, 4, 0x1e, 0x61, 0x1e, 0x61],
+            ));
+            bad_records.push((
+                format!("type {t} tcp 0"),
+                [&[t, 15][..], b"box.example", &[0, 0, 0x1e, 0x61]].concat(),
+            ));
+            bad_records.push((
+                format!("type {t} udp 0"),
+                [&[t, 15][..], b"box.example", &[0x1e, 0x61, 0, 0]].concat(),
+            ));
+            bad_records.push((
+                format!("type {t} invalid utf8"),
+                vec![t, 6, 0xff, 0xfe, 0x1e, 0x61, 0x1e, 0x61],
+            ));
+            bad_records.push((
+                format!("type {t} ip literal"),
+                [&[t, 16][..], b"192.168.1.20", &[0x1e, 0x61, 0x1e, 0x61]].concat(),
+            ));
+        }
+
+        // Nonminimal extended length (`0xFF` + u16 < 255) on types 6..=15 & unknown 16.
+        for (label, way_type, value) in [
+            (
+                "nonminimal type 6",
+                WAY_TYPE_CONFIGURED_HOSTNAME,
+                [b"box.example".as_slice(), &7777_u16.to_be_bytes()].concat(),
+            ),
+            (
+                "nonminimal type 7",
+                WAY_TYPE_MANUAL_IPV4,
+                vec![192, 0, 2, 1, 0x1e, 0x61],
+            ),
+            (
+                "nonminimal type 10",
+                WAY_TYPE_DUAL_IPV4,
+                vec![192, 0, 2, 1, 0x1e, 0x61, 0x1e, 0x61],
+            ),
+            (
+                "nonminimal type 15",
+                WAY_TYPE_DUAL_INVITE_ONLY_HOSTNAME,
+                [
+                    b"box.example".as_slice(),
+                    &7777_u16.to_be_bytes(),
+                    &7777_u16.to_be_bytes(),
+                ]
+                .concat(),
+            ),
+            ("nonminimal unknown 16", 16, vec![1, 2, 3]),
+        ] {
+            let mut rec = vec![way_type, EXTENDED_LENGTH_MARKER];
+            rec.extend_from_slice(&u16::try_from(value.len()).unwrap().to_be_bytes());
+            rec.extend_from_slice(&value);
+            if way_type == 16 {
+                rec.extend_from_slice(&[WAY_TYPE_IPV4, 6, 192, 0, 2, 1, 0x1e, 0x61]);
+            }
+            bad_records.push((label.to_owned(), rec));
+        }
+
+        for (label, rec) in &bad_records {
+            let mut raw = raw_header("workstation");
+            raw.extend_from_slice(rec);
+            let err = decode_staged_invite_v2_binary(&raw).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                InviteErrorKind::Malformed,
+                "staged binary decode must reject {label}"
+            );
+            assert_eq!(
+                parse_staged_invite_v2(&wrap_raw_v2(&raw))
+                    .unwrap_err()
+                    .kind(),
+                InviteErrorKind::Malformed,
+                "staged text decode must reject {label}"
+            );
+        }
+
+        // Mixed unknown + malformed known type 6 -> Malformed (not NewerVersion).
+        let mut mixed_bad = raw_header("workstation");
+        mixed_bad.extend_from_slice(&[16, 3, 1, 2, 3]);
+        mixed_bad.extend_from_slice(&[WAY_TYPE_CONFIGURED_HOSTNAME, 2, 0x1e, 0x61]);
+        assert_eq!(
+            decode_staged_invite_v2_binary(&mixed_bad)
+                .unwrap_err()
+                .kind(),
+            InviteErrorKind::Malformed
+        );
+
+        // Ineligible direct IP rejected on encode, skipped on preview without losing valid ways.
+        for ineligible in [
+            auto_ip("169.254.1.2", 7777, None),
+            manual_ip("fe80::1", 7777, Some(7777)),
+            auto_ip("127.0.0.1", 7777, None),
+            manual_ip("::ffff:127.0.0.1", 7777, None),
+            auto_ip("0.0.0.0", 7777, None),
+            manual_ip("224.0.0.1", 7777, None),
+            auto_ip("255.255.255.255", 7777, None),
+        ] {
+            assert!(
+                matches!(
+                    encode_staged_invite_v2(&sample_staged(vec![ineligible.clone()])),
+                    Err(InviteEncodeError::InvalidWay(_))
+                ),
+                "encode must reject ineligible {ineligible:?}"
+            );
+        }
+        // Loopback is allowed only under explicit ALLOWING_LOOPBACK policy.
+        let loopback_invite = sample_staged(vec![auto_ip("127.0.0.1", 7777, None)]);
+        assert!(
+            encode_staged_invite_v2_with_policy(
+                &loopback_invite,
+                DirectAddressPolicy::ALLOWING_LOOPBACK
+            )
+            .is_ok()
+        );
+        // Link-local record alongside a valid configured hostname skips only the link-local entry on preview.
+        let mut raw_ll = raw_header("workstation");
+        raw_ll.push(WAY_TYPE_MANUAL_IPV6);
+        raw_ll.push(18);
+        raw_ll.extend_from_slice(&"fe80::1".parse::<Ipv6Addr>().unwrap().octets());
+        raw_ll.extend_from_slice(&7777_u16.to_be_bytes());
+        raw_ll.push(WAY_TYPE_CONFIGURED_HOSTNAME);
+        raw_ll.push(13);
+        raw_ll.extend_from_slice(b"box.example");
+        raw_ll.extend_from_slice(&7777_u16.to_be_bytes());
+        let decoded_ll = decode_staged_invite_v2_binary(&raw_ll).unwrap();
+        let preview = decoded_ll.preview();
+        assert_eq!(preview.ways.len(), 1);
+        assert_eq!(preview.ways[0].address, "box.example:7777");
+        assert_eq!(preview.dial_ways().len(), 1);
+    }
+
+    #[test]
+    fn staged_duplicates_within_origin_case_idna_and_cross_origin_overlaps() {
+        // Same-origin duplicates must fail on BOTH encode and decode.
+        let duplicate_sets: Vec<(&str, Vec<StagedWay>)> = vec![
+            (
+                "auto ipv4 dup",
+                vec![
+                    auto_ip("192.0.2.10", 7777, None),
+                    auto_ip("192.0.2.10", 7777, None),
+                ],
+            ),
+            (
+                "manual ipv4 dup",
+                vec![
+                    manual_ip("192.0.2.10", 7777, None),
+                    manual_ip("192.0.2.10", 7777, None),
+                ],
+            ),
+            (
+                "auto mapped ipv4 dup",
+                vec![
+                    auto_ip("192.0.2.10", 7777, None),
+                    auto_ip("::ffff:192.0.2.10", 7777, None),
+                ],
+            ),
+            (
+                "manual mapped ipv4 dual dup",
+                vec![
+                    manual_ip("192.0.2.10", 7777, Some(7777)),
+                    manual_ip("::ffff:192.0.2.10", 7777, Some(7777)),
+                ],
+            ),
+            (
+                "auto tcp + dual same ip/tcp violates one record per offered way",
+                vec![
+                    auto_ip("192.0.2.10", 7777, None),
+                    auto_ip("192.0.2.10", 7777, Some(7777)),
+                ],
+            ),
+            (
+                "manual tcp + dual same ip/tcp",
+                vec![
+                    manual_ip("192.0.2.10", 7777, None),
+                    manual_ip("192.0.2.10", 7777, Some(8443)),
+                ],
+            ),
+            (
+                "persistent hostname case-insensitive dup",
+                vec![
+                    host_way("Box.Example", 7777, None, HostnameProvenance::Persistent),
+                    host_way("box.example", 7777, None, HostnameProvenance::Persistent),
+                ],
+            ),
+            (
+                "invite-only hostname IDNA/punycode dup",
+                vec![
+                    host_way("Büro.Example", 7777, None, HostnameProvenance::InviteOnly),
+                    host_way(
+                        "xn--bro-hoa.example",
+                        7777,
+                        None,
+                        HostnameProvenance::InviteOnly,
+                    ),
+                ],
+            ),
+            (
+                "persistent hostname Unicode case dup",
+                vec![
+                    host_way(
+                        "Büro.Example",
+                        7777,
+                        Some(7777),
+                        HostnameProvenance::Persistent,
+                    ),
+                    host_way(
+                        "BÜRO.EXAMPLE",
+                        7777,
+                        Some(7777),
+                        HostnameProvenance::Persistent,
+                    ),
+                ],
+            ),
+            (
+                "persistent hostname tcp + dual same host/tcp",
+                vec![
+                    host_way("Box.Example", 7777, None, HostnameProvenance::Persistent),
+                    host_way(
+                        "box.example",
+                        7777,
+                        Some(7777),
+                        HostnameProvenance::Persistent,
+                    ),
+                ],
+            ),
+            (
+                "relay dup",
+                vec![
+                    StagedWay::Relay("https://relay.example.com".to_owned()),
+                    StagedWay::Relay("https://relay.example.com".to_owned()),
+                ],
+            ),
+            (
+                "wsl dup",
+                vec![StagedWay::Wsl { port: 4096 }, StagedWay::Wsl { port: 4096 }],
+            ),
+        ];
+
+        for (label, ways) in duplicate_sets {
+            assert_eq!(
+                encode_staged_invite_v2(&sample_staged(ways)),
+                Err(InviteEncodeError::DuplicateWay),
+                "encode must reject {label}"
+            );
+        }
+
+        // Decode-side duplicate checks (including case/IDNA, mapped IPv4, and
+        // TCP + dual within the same origin).
+        let decode_dup_records: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "decode persistent case dup",
+                [
+                    &[WAY_TYPE_CONFIGURED_HOSTNAME, 13][..],
+                    b"Box.Example",
+                    &7777_u16.to_be_bytes(),
+                    &[WAY_TYPE_CONFIGURED_HOSTNAME, 13],
+                    b"box.example",
+                    &7777_u16.to_be_bytes(),
+                ]
+                .concat(),
+            ),
+            (
+                "decode invite-only IDNA dup",
+                [
+                    &[WAY_TYPE_INVITE_ONLY_HOSTNAME, 15][..],
+                    "Büro.Example".as_bytes(),
+                    &7777_u16.to_be_bytes(),
+                    &[WAY_TYPE_INVITE_ONLY_HOSTNAME, 21],
+                    b"xn--bro-hoa.example",
+                    &7777_u16.to_be_bytes(),
+                ]
+                .concat(),
+            ),
+            (
+                "decode auto tcp + dual same ip/tcp",
+                [
+                    &[WAY_TYPE_IPV4, 6, 192, 0, 2, 10][..],
+                    &7777_u16.to_be_bytes(),
+                    &[WAY_TYPE_DUAL_IPV4, 8, 192, 0, 2, 10],
+                    &7777_u16.to_be_bytes(),
+                    &7777_u16.to_be_bytes(),
+                ]
+                .concat(),
+            ),
+            (
+                "decode manual mapped ipv4 + ipv4",
+                [
+                    &[WAY_TYPE_MANUAL_IPV6, 18][..],
+                    &"::ffff:192.0.2.10".parse::<Ipv6Addr>().unwrap().octets(),
+                    &7777_u16.to_be_bytes(),
+                    &[WAY_TYPE_MANUAL_IPV4, 6, 192, 0, 2, 10],
+                    &7777_u16.to_be_bytes(),
+                ]
+                .concat(),
+            ),
+        ];
+        for (label, recs) in decode_dup_records {
+            let mut raw = raw_header("workstation");
+            raw.extend_from_slice(&recs);
+            assert_eq!(
+                decode_staged_invite_v2_binary(&raw).unwrap_err().kind(),
+                InviteErrorKind::Malformed,
+                "{label}"
+            );
+        }
+
+        // Cross-origin overlaps + relative vs absolute hostnames + equal dual
+        // ports all survive independently and deduplicate for dialling!
+        let rich = sample_staged(vec![
+            auto_ip("192.168.1.20", 7777, None),
+            manual_ip("192.168.1.20", 7777, None),
+            auto_ip("2001:db8::1", 7777, Some(7777)),
+            manual_ip("2001:db8::1", 7777, Some(7777)),
+            auto_ip("198.51.100.20", 7777, Some(7777)),
+            manual_ip("198.51.100.20", 7777, None),
+            host_way("Büro.Example", 7777, None, HostnameProvenance::Persistent),
+            host_way(
+                "xn--bro-hoa.example",
+                7777,
+                None,
+                HostnameProvenance::InviteOnly,
+            ),
+            host_way("Büro.Example.", 7777, None, HostnameProvenance::Persistent),
+            StagedWay::Wsl { port: 4096 },
+            StagedWay::Relay("https://relay.example.com".to_owned()),
+        ]);
+
+        let encoded = encode_staged_invite_v2(&rich).unwrap();
+        let decoded = parse_staged_invite_v2(&encoded).unwrap();
+        assert_eq!(decoded, rich);
+
+        // Dial plan puts WSL first, dials each matching endpoint ONCE, keeps
+        // relative and absolute hostnames distinct, and keeps dual vs TCP-only
+        // distinct.
+        let dial_plan = decoded.dial_plan(DirectAddressPolicy::STANDARD);
+        assert_eq!(dial_plan.len(), 8);
+        assert_eq!(dial_plan[0], StagedWay::Wsl { port: 4096 });
+        assert_eq!(dial_plan[1], auto_ip("192.168.1.20", 7777, None));
+        assert_eq!(dial_plan[2], auto_ip("2001:db8::1", 7777, Some(7777)));
+        assert_eq!(dial_plan[3], auto_ip("198.51.100.20", 7777, Some(7777)));
+        assert_eq!(dial_plan[4], manual_ip("198.51.100.20", 7777, None));
+        assert_eq!(
+            dial_plan[5],
+            host_way("Büro.Example", 7777, None, HostnameProvenance::Persistent)
+        );
+        assert_eq!(
+            dial_plan[6],
+            host_way("Büro.Example.", 7777, None, HostnameProvenance::Persistent)
+        );
+        assert_eq!(
+            dial_plan[7],
+            StagedWay::Relay("https://relay.example.com".to_owned())
+        );
+    }
+
+    #[test]
+    fn staged_category_limits_and_32_kib_ceiling_reject_overflow_without_truncating() {
+        // Exactly 64 IPs (32 automatic + 32 manual) + 16 hostnames (8 persistent
+        // + 8 invite-only) + 16 relays + 1 WSL = 97 ways succeeds cleanly.
+        let mut full_ways = Vec::new();
+        for i in 0..32u16 {
+            full_ways.push(auto_ip(&format!("198.51.100.{}", i + 1), 7000 + i, None));
+            full_ways.push(manual_ip(
+                &format!("2001:db8::{:x}", i + 1),
+                8000 + i,
+                Some(8000 + i),
+            ));
+        }
+        for i in 0..8u16 {
+            full_ways.push(host_way(
+                &format!("auto-{i}.example"),
+                7777,
+                None,
+                HostnameProvenance::Persistent,
+            ));
+            full_ways.push(host_way(
+                &format!("manual-{i}.example"),
+                8443,
+                Some(8443),
+                HostnameProvenance::InviteOnly,
+            ));
+        }
+        for i in 0..MAX_RELAYS {
+            full_ways.push(StagedWay::Relay(format!("https://relay-{i}.example.com")));
+        }
+        full_ways.push(StagedWay::Wsl { port: 4096 });
+        assert_eq!(
+            full_ways.len(),
+            MAX_DIRECT_ADDRESSES + MAX_DIRECT_HOSTNAMES + MAX_RELAYS + MAX_WSL_WAYS
+        );
+
+        let full_invite = sample_staged(full_ways.clone());
+        let encoded = encode_staged_invite_v2(&full_invite).unwrap();
+        assert!(encoded.len() <= MAX_INVITE_ENCODED_BYTES);
+        let decoded = parse_staged_invite_v2(&encoded).unwrap();
+        assert_eq!(decoded, full_invite);
+
+        // Overflow each category by 1 on BOTH encode and raw binary decode.
+        // 1. 65 IPs (64 + 1 manual)
+        let mut over_ips = full_ways.clone();
+        over_ips.push(manual_ip("203.0.113.99", 9999, None));
+        assert_eq!(
+            encode_staged_invite_v2(&sample_staged(over_ips)),
+            Err(InviteEncodeError::TooManyWays(WayLimitOverflow {
+                kind: WayLimitKind::DirectAddresses,
+                count: MAX_DIRECT_ADDRESSES + 1,
+                limit: MAX_DIRECT_ADDRESSES,
+            }))
+        );
+        let mut raw_over_ips = encode_staged_invite_v2_binary(&full_invite).unwrap();
+        raw_over_ips.extend_from_slice(&[WAY_TYPE_MANUAL_IPV4, 6, 203, 0, 113, 99, 0x27, 0x0f]);
+        let dec_err = decode_staged_invite_v2_binary(&raw_over_ips).unwrap_err();
+        assert_eq!(dec_err.kind(), InviteErrorKind::Malformed);
+        assert_eq!(
+            dec_err.way_limit_exceeded(),
+            Some(WayLimitOverflow {
+                kind: WayLimitKind::DirectAddresses,
+                count: MAX_DIRECT_ADDRESSES + 1,
+                limit: MAX_DIRECT_ADDRESSES,
+            })
+        );
+
+        // 2. 17 hostnames
+        let mut over_hosts = full_ways.clone();
+        over_hosts.push(host_way(
+            "extra.example",
+            7777,
+            None,
+            HostnameProvenance::InviteOnly,
+        ));
+        assert_eq!(
+            encode_staged_invite_v2(&sample_staged(over_hosts)),
+            Err(InviteEncodeError::TooManyWays(WayLimitOverflow {
+                kind: WayLimitKind::Hostnames,
+                count: MAX_DIRECT_HOSTNAMES + 1,
+                limit: MAX_DIRECT_HOSTNAMES,
+            }))
+        );
+        let mut raw_over_hosts = encode_staged_invite_v2_binary(&full_invite).unwrap();
+        raw_over_hosts.push(WAY_TYPE_INVITE_ONLY_HOSTNAME);
+        raw_over_hosts.push(15);
+        raw_over_hosts.extend_from_slice(b"extra.example");
+        raw_over_hosts.extend_from_slice(&7777_u16.to_be_bytes());
+        assert_eq!(
+            decode_staged_invite_v2_binary(&raw_over_hosts)
+                .unwrap_err()
+                .way_limit_exceeded(),
+            Some(WayLimitOverflow {
+                kind: WayLimitKind::Hostnames,
+                count: MAX_DIRECT_HOSTNAMES + 1,
+                limit: MAX_DIRECT_HOSTNAMES,
+            })
+        );
+
+        // 3. 17 relays
+        let mut over_relays = full_ways.clone();
+        over_relays.push(StagedWay::Relay(
+            "https://relay-extra.example.com".to_owned(),
+        ));
+        assert_eq!(
+            encode_staged_invite_v2(&sample_staged(over_relays)),
+            Err(InviteEncodeError::TooManyWays(WayLimitOverflow {
+                kind: WayLimitKind::Relays,
+                count: MAX_RELAYS + 1,
+                limit: MAX_RELAYS,
+            }))
+        );
+        let mut raw_over_relays = encode_staged_invite_v2_binary(&full_invite).unwrap();
+        let extra_relay = b"relay-extra.example.com";
+        raw_over_relays.push(WAY_TYPE_HTTPS_RELAY);
+        raw_over_relays.push(u8::try_from(extra_relay.len()).unwrap());
+        raw_over_relays.extend_from_slice(extra_relay);
+        assert_eq!(
+            decode_staged_invite_v2_binary(&raw_over_relays)
+                .unwrap_err()
+                .way_limit_exceeded(),
+            Some(WayLimitOverflow {
+                kind: WayLimitKind::Relays,
+                count: MAX_RELAYS + 1,
+                limit: MAX_RELAYS,
+            })
+        );
+
+        // 4. 2 WSL ways (distinct ports)
+        let mut over_wsl = full_ways.clone();
+        over_wsl.push(StagedWay::Wsl { port: 4097 });
+        assert_eq!(
+            encode_staged_invite_v2(&sample_staged(over_wsl)),
+            Err(InviteEncodeError::TooManyWays(WayLimitOverflow {
+                kind: WayLimitKind::Wsl,
+                count: MAX_WSL_WAYS + 1,
+                limit: MAX_WSL_WAYS,
+            }))
+        );
+        let mut raw_over_wsl = encode_staged_invite_v2_binary(&full_invite).unwrap();
+        raw_over_wsl.push(WAY_TYPE_WSL);
+        raw_over_wsl.push(4);
+        raw_over_wsl.extend_from_slice(&4097_u32.to_be_bytes());
+        assert_eq!(
+            decode_staged_invite_v2_binary(&raw_over_wsl)
+                .unwrap_err()
+                .way_limit_exceeded(),
+            Some(WayLimitOverflow {
+                kind: WayLimitKind::Wsl,
+                count: MAX_WSL_WAYS + 1,
+                limit: MAX_WSL_WAYS,
+            })
+        );
+
+        // 5. Full 97 ways + well-framed unknown record still succeeds (unknowns skipped).
+        let mut with_unknown = encode_staged_invite_v2_binary(&full_invite).unwrap();
+        with_unknown.extend_from_slice(&[16, 4, 0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(
+            decode_staged_invite_v2_binary(&with_unknown).unwrap(),
+            full_invite
+        );
+
+        // 6. Within category counts (16 relays) but exceeding 32 KiB encoded -> TooLarge.
+        let huge_relays: Vec<StagedWay> = (0..MAX_RELAYS)
+            .map(|i| {
+                StagedWay::Relay(format!(
+                    "https://relay-{i}.example.com/{}",
+                    "p".repeat(1_400)
+                ))
+            })
+            .collect();
+        assert!(matches!(
+            encode_staged_invite_v2(&sample_staged(huge_relays)),
+            Err(InviteEncodeError::TooLarge {
+                encoded_bytes,
+                max_bytes: MAX_INVITE_ENCODED_BYTES,
+            }) if encoded_bytes > MAX_INVITE_ENCODED_BYTES
+        ));
+
+        // 7. Binary decode rejects MAX_INVITE_BINARY_BYTES + 1.
+        let over_bin = vec![0u8; MAX_INVITE_BINARY_BYTES + 1];
+        assert_eq!(
+            decode_staged_invite_v2_binary(&over_bin)
+                .unwrap_err()
+                .kind(),
+            InviteErrorKind::Malformed
+        );
+
+        // 8. Secret token is redacted in StagedInviteV2 Debug output.
+        let token_hex = encode_hex(full_invite.token.as_bytes());
+        let token_b32 = test_base32_encode(full_invite.token.as_bytes());
+        let debug_str = format!("{full_invite:?}");
+        assert!(!debug_str.contains(&token_hex));
+        assert!(!debug_str.contains(&token_b32[..16]));
+        assert!(!debug_str.contains(&encoded.0));
+        let _ = (
+            INVITE_V2_PREFIX,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1),
+        );
+    }
+}

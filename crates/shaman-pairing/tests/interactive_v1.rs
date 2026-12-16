@@ -746,3 +746,216 @@ fn debug_formatting_redacts_all_codes_bindings_shares_and_invite_tokens() {
         );
     }
 }
+
+#[tokio::test]
+async fn staged_v2_invite_delivers_identical_bytes_across_copy_paste_and_interactive_v1() {
+    use std::num::NonZeroU16;
+
+    use shaman_pairing::{
+        DirectHostname, DirectHostnameEndpoint, DirectIpEndpoint, DirectPorts, HostnameProvenance,
+        IpProvenance, StagedDirectWay, StagedWay,
+        invite_v2::{
+            StagedInviteV2, encode_staged_invite_v2, parse_staged_invite_v2,
+            parse_staged_user_invite_v2, preview_staged_invite_v2,
+        },
+    };
+
+    let d_signer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [0x71; 32]);
+    let l_signer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [0x72; 32]);
+    let relay_addr = relay("https://relay.example.com");
+
+    let token = InviteToken::from_bytes([0x5A; 32]);
+    let invite = StagedInviteV2 {
+        serving_pin: d_signer.fingerprint(),
+        token: token.clone(),
+        hostname: "office-workstation".to_owned(),
+        ways: vec![
+            // TCP forms 1, 2, 6, 7, 8, 9
+            StagedWay::Direct(StagedDirectWay::Ip(DirectIpEndpoint {
+                ip: "192.0.2.10".parse().unwrap(),
+                ports: DirectPorts::tcp_only(NonZeroU16::new(7777).unwrap()),
+                provenance: IpProvenance::Automatic,
+            })),
+            StagedWay::Direct(StagedDirectWay::Ip(DirectIpEndpoint {
+                ip: "2001:db8::42".parse().unwrap(),
+                ports: DirectPorts::tcp_only(NonZeroU16::new(7777).unwrap()),
+                provenance: IpProvenance::Automatic,
+            })),
+            StagedWay::Direct(StagedDirectWay::Hostname(DirectHostnameEndpoint {
+                host: DirectHostname::parse_exact("Büro.Example").unwrap(),
+                ports: DirectPorts::tcp_only(NonZeroU16::new(7777).unwrap()),
+                provenance: HostnameProvenance::Persistent,
+                follows_listener: false,
+            })),
+            StagedWay::Direct(StagedDirectWay::Ip(DirectIpEndpoint {
+                ip: "192.0.2.10".parse().unwrap(),
+                ports: DirectPorts::tcp_only(NonZeroU16::new(7777).unwrap()),
+                provenance: IpProvenance::Manual,
+            })),
+            StagedWay::Direct(StagedDirectWay::Ip(DirectIpEndpoint {
+                ip: "fd7a:115c::1".parse().unwrap(),
+                ports: DirectPorts::tcp_only(NonZeroU16::new(8443).unwrap()),
+                provenance: IpProvenance::Manual,
+            })),
+            StagedWay::Direct(StagedDirectWay::Hostname(DirectHostnameEndpoint {
+                host: DirectHostname::parse_exact("Workstation.Local.").unwrap(),
+                ports: DirectPorts::tcp_only(NonZeroU16::new(8443).unwrap()),
+                provenance: HostnameProvenance::InviteOnly,
+                follows_listener: false,
+            })),
+            // Dual-port forms 10..=15
+            StagedWay::Direct(StagedDirectWay::Ip(DirectIpEndpoint {
+                ip: "198.51.100.10".parse().unwrap(),
+                ports: DirectPorts::dual(
+                    NonZeroU16::new(7777).unwrap(),
+                    NonZeroU16::new(7777).unwrap(),
+                ),
+                provenance: IpProvenance::Automatic,
+            })),
+            StagedWay::Direct(StagedDirectWay::Ip(DirectIpEndpoint {
+                ip: "2001:db8::99".parse().unwrap(),
+                ports: DirectPorts::dual(
+                    NonZeroU16::new(7777).unwrap(),
+                    NonZeroU16::new(8443).unwrap(),
+                ),
+                provenance: IpProvenance::Automatic,
+            })),
+            StagedWay::Direct(StagedDirectWay::Hostname(DirectHostnameEndpoint {
+                host: DirectHostname::parse_exact("Dual.Example").unwrap(),
+                ports: DirectPorts::dual(
+                    NonZeroU16::new(443).unwrap(),
+                    NonZeroU16::new(443).unwrap(),
+                ),
+                provenance: HostnameProvenance::Persistent,
+                follows_listener: false,
+            })),
+            StagedWay::Direct(StagedDirectWay::Ip(DirectIpEndpoint {
+                ip: "198.51.100.20".parse().unwrap(),
+                ports: DirectPorts::dual(
+                    NonZeroU16::new(443).unwrap(),
+                    NonZeroU16::new(8443).unwrap(),
+                ),
+                provenance: IpProvenance::Manual,
+            })),
+            StagedWay::Direct(StagedDirectWay::Ip(DirectIpEndpoint {
+                ip: "fd7a:115c::2".parse().unwrap(),
+                ports: DirectPorts::dual(
+                    NonZeroU16::new(9443).unwrap(),
+                    NonZeroU16::new(9443).unwrap(),
+                ),
+                provenance: IpProvenance::Manual,
+            })),
+            StagedWay::Direct(StagedDirectWay::Hostname(DirectHostnameEndpoint {
+                host: DirectHostname::parse_exact("日本語.example.").unwrap(),
+                ports: DirectPorts::dual(
+                    NonZeroU16::new(443).unwrap(),
+                    NonZeroU16::new(4433).unwrap(),
+                ),
+                provenance: HostnameProvenance::InviteOnly,
+                follows_listener: false,
+            })),
+            // Retained relay & WSL
+            StagedWay::Relay(relay_addr.as_str().to_owned()),
+            StagedWay::Wsl { port: 4096 },
+        ],
+    };
+
+    // Copy path: single canonical shaman-v2- string.
+    let copied = encode_staged_invite_v2(&invite).expect("encode staged v2 invite");
+
+    // Paste & preview path: whitespace-tolerant parse decodes the exact invite
+    // and re-encodes to byte-for-byte identical bytes.
+    let pasted_input = format!("  {}\r\n", copied.0);
+    let pasted = parse_staged_user_invite_v2(&pasted_input).expect("paste decode");
+    assert_eq!(pasted, invite);
+    assert_eq!(encode_staged_invite_v2(&pasted).unwrap().0, copied.0);
+    let preview = preview_staged_invite_v2(&pasted_input).expect("preview staged invite");
+    assert_eq!(preview.server_pin, d_signer.fingerprint());
+    assert_eq!(preview.suggested_name, "office-workstation");
+    assert_eq!(preview.ways.len(), invite.ways.len());
+
+    // Isolated shaman-interactive/1 delivery over fresh PQ mTLS 1.3 carries the
+    // EXACT byte-for-byte identical string in Frame 4.
+    let (_d_gate_tx, d_gate_rx) = watch::channel(true);
+    let (_l_gate_tx, l_gate_rx) = watch::channel(true);
+    let liveness = FakeLiveness::live(token, Instant::now() + Duration::from_secs(60));
+    let coordinator = Arc::new(DesktopInteractiveCoordinator::new(
+        d_signer.fingerprint(),
+        d_gate_rx,
+        liveness,
+    ));
+    let d_handle = coordinator
+        .open_attempt(DesktopAttemptSpec {
+            owner: UiOwnerId::fresh(),
+            invite_text: WipedString::new(copied.0.clone()),
+            offered_relays: BTreeSet::from([relay_addr.clone()]),
+        })
+        .expect("open desktop attempt with staged v2 invite");
+    let (l_handle, l_runner) = prepare_laptop_attempt(
+        l_signer.fingerprint(),
+        LaptopInteractiveSpec {
+            owner: UiOwnerId::fresh(),
+            expected_serving_pin: d_signer.fingerprint(),
+            selected_relay: relay_addr.clone(),
+            gate: l_gate_rx,
+            timings: InteractiveTimings::default(),
+            rng: Arc::new(OsInteractiveRng::default()),
+            reaches_here: false,
+        },
+    )
+    .expect("prepare laptop attempt");
+
+    let mut d_state = d_handle.subscribe_state();
+    let mut l_state = l_handle.subscribe_state();
+    let (s_io, c_io) = tokio::io::duplex(64 * 1024);
+    let d_task = tokio::spawn({
+        let coordinator = coordinator.clone();
+        let d_signer = d_signer.clone();
+        let relay_addr = relay_addr.clone();
+        async move {
+            coordinator
+                .accept_tls_stream(&d_signer, relay_addr, s_io)
+                .await
+        }
+    });
+    let l_task = tokio::spawn(async move { l_runner.run_over_stream(&l_signer, c_io).await });
+
+    let d_to_l = match &*d_state
+        .wait_for(|s| matches!(s, DesktopUiState::ShowingFirstCode { .. }))
+        .await
+        .unwrap()
+    {
+        DesktopUiState::ShowingFirstCode { d_to_l_code, .. } => d_to_l_code.as_str().to_owned(),
+        _ => unreachable!(),
+    };
+    l_state
+        .wait_for(|s| matches!(s, LaptopUiState::AwaitingFirstCode { .. }))
+        .await
+        .unwrap();
+    l_handle.submit_code(&d_to_l).await.unwrap();
+    let l_to_d = match &*l_state
+        .wait_for(|s| matches!(s, LaptopUiState::ShowingSecondCode { .. }))
+        .await
+        .unwrap()
+    {
+        LaptopUiState::ShowingSecondCode { l_to_d_code, .. } => l_to_d_code.as_str().to_owned(),
+        _ => unreachable!(),
+    };
+    d_handle.submit_code(&l_to_d).await.unwrap();
+
+    assert_eq!(
+        d_task.await.unwrap(),
+        DesktopConnectionOutcome::AttemptConcluded(DesktopCloseReason::Delivered)
+    );
+    let delivered = l_task.await.unwrap().expect("laptop received invite");
+    assert_eq!(
+        delivered.raw_text.as_str(),
+        copied.0.as_str(),
+        "isolated interactive delivery must transmit exact identical shaman-v2- bytes"
+    );
+    assert_eq!(
+        parse_staged_invite_v2(delivered.raw_text.as_str()).unwrap(),
+        invite,
+        "staged decoder must recover every record from interactive delivery verbatim"
+    );
+}

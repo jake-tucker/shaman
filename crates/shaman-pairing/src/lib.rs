@@ -82,9 +82,9 @@ pub use direct_address::{
 pub use direct_hostname::{
     DirectEndpointKey, DirectHostname, DirectHostnameEndpoint, DirectIpEndpoint, DirectPorts,
     EndpointParseError, HostnameKey, HostnamePortMode, HostnameProvenance, HostnameSpec,
-    IpEndpointKey, IpProvenance, MAX_DIRECT_HOSTNAMES, ManualEndpoint, ManualIpEndpoint,
-    StagedDirectWay, StagedInvitePreview, StagedOffer, StagedOfferError, StagedOfferInput,
-    StagedWay, StagedWayDisplay, deduplicate_for_dialling,
+    IpEndpointKey, IpProvenance, MAX_DIRECT_HOSTNAMES, MAX_RELAYS, MAX_WSL_WAYS, ManualEndpoint,
+    ManualIpEndpoint, StagedDirectWay, StagedInvitePreview, StagedOffer, StagedOfferError,
+    StagedOfferInput, StagedWay, StagedWayDisplay, deduplicate_for_dialling,
 };
 pub use direct_resolver::{
     DEFAULT_ADDRESS_ATTEMPT_STAGGER, DEFAULT_DIRECT_ATTEMPT_TIMEOUT, DEFAULT_DNS_LOOKUP_TIMEOUT,

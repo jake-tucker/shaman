@@ -628,6 +628,73 @@ mod tests {
         }
     }
 
+    /// A staged Phase 1 v2 Invite carrying automatic, manual, configured/invite-only
+    /// UTF-8 hostnames, dual-port records, Relay, and WSL scans back from the
+    /// rendered QR code to byte-for-byte identical text as copy and paste (#1172).
+    #[test]
+    fn staged_v2_invite_qr_scan_matches_copied_and_pasted_bytes_identically() {
+        use std::num::NonZeroU16;
+
+        use shaman_pairing::{
+            DirectHostname, DirectHostnameEndpoint, DirectIpEndpoint, DirectPorts,
+            HostnameProvenance, IpProvenance, StagedDirectWay, StagedWay,
+            invite_v2::{StagedInviteV2, encode_staged_invite_v2, parse_staged_user_invite_v2},
+        };
+
+        let invite = StagedInviteV2 {
+            serving_pin: IdentityPin::from_bytes([0x3A; 32]),
+            token: InviteToken::from_bytes([0xC5; 32]),
+            hostname: "office-workstation".to_owned(),
+            ways: vec![
+                StagedWay::Direct(StagedDirectWay::Ip(DirectIpEndpoint {
+                    ip: "192.0.2.10".parse().unwrap(),
+                    ports: DirectPorts::tcp_only(NonZeroU16::new(7777).unwrap()),
+                    provenance: IpProvenance::Automatic,
+                })),
+                StagedWay::Direct(StagedDirectWay::Hostname(DirectHostnameEndpoint {
+                    host: DirectHostname::parse_exact("Büro.Example").unwrap(),
+                    ports: DirectPorts::tcp_only(NonZeroU16::new(7777).unwrap()),
+                    provenance: HostnameProvenance::Persistent,
+                    follows_listener: false,
+                })),
+                StagedWay::Direct(StagedDirectWay::Ip(DirectIpEndpoint {
+                    ip: "192.0.2.10".parse().unwrap(),
+                    ports: DirectPorts::tcp_only(NonZeroU16::new(7777).unwrap()),
+                    provenance: IpProvenance::Manual,
+                })),
+                StagedWay::Direct(StagedDirectWay::Hostname(DirectHostnameEndpoint {
+                    host: DirectHostname::parse_exact("Workstation.Local.").unwrap(),
+                    ports: DirectPorts::dual(
+                        NonZeroU16::new(443).unwrap(),
+                        NonZeroU16::new(443).unwrap(),
+                    ),
+                    provenance: HostnameProvenance::InviteOnly,
+                    follows_listener: false,
+                })),
+                StagedWay::Relay("https://relay.example.com".to_owned()),
+                StagedWay::Wsl { port: 4096 },
+            ],
+        };
+
+        let copied = encode_staged_invite_v2(&invite).unwrap();
+        let code = InviteQrCode::of(&copied.0).unwrap();
+        let tuples: Vec<Vec<(u8, u8, char)>> = code
+            .compact_rows()
+            .iter()
+            .map(|row| row.iter().map(|c| (c.fg, c.bg, c.glyph)).collect())
+            .collect();
+        let scanned = read_back_compact(&tuples).expect("QR scanner reads staged v2 invite");
+        assert_eq!(
+            scanned, copied.0,
+            "QR scan must recover exact identical bytes as copied string"
+        );
+        assert_eq!(
+            parse_staged_user_invite_v2(&format!(" {scanned}\n")).unwrap(),
+            invite,
+            "pasted and scanned bytes decode identically"
+        );
+    }
+
     /// The sizes "How a phone pairs" (#638) estimated hold for Invites shaped as
     /// a Server issues them, and each reads back.
     #[test]
