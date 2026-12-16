@@ -1275,6 +1275,22 @@ fn block_index_in_markdown_path(path: &str, text_root_key: &str) -> Option<usize
     None
 }
 
+/// Parses the visual-segment index (`{unit_key}-s0`, `{unit_key}-s1`, ...) immediately after
+/// `"{unit_key}-text/"` in a segmented Agent Message's Rune element path.
+fn segment_index_in_markdown_path(
+    path: &str,
+    text_root_key: &str,
+    unit_key: &str,
+) -> Option<usize> {
+    let mut segments = path.split('/');
+    let _ = segments.find(|seg| *seg == text_root_key)?;
+    let next = segments.next()?;
+    let digits = next.strip_prefix(unit_key)?.strip_prefix("-s")?;
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| digits.parse::<usize>().ok())
+        .flatten()
+}
+
 impl Window {
     /// Whether `textSelection.plainText` is configured to copy Markdown source rather than visible
     /// rendered text.
@@ -1297,7 +1313,6 @@ impl Window {
     fn markdown_selection_slice(&self, selection: &rune::TextSelection) -> Option<String> {
         let snapshot = self.model.open().snapshot()?;
         let mut unit_text_root: Option<&str> = None;
-        let mut touched: Option<(usize, usize)> = None;
 
         for item in selection.texts().iter().filter(|t| t.is_selected()) {
             let root = item.path().split('/').find(|seg| seg.ends_with("-text"))?;
@@ -1306,16 +1321,29 @@ impl Window {
                 Some(prev) if prev != root => return None,
                 Some(_) => {}
             }
+        }
+
+        let root = unit_text_root?;
+        let unit_key = root.strip_suffix("-text")?;
+
+        // Segmented Agent Messages (containing inline placed/unresolved visuals) key segments as
+        // `"{row_key}-text/s{i}"` and slice the untouched original `message.content` across the
+        // touched segments so Markdown references (`[Label](shaman-visual://...)`) stay intact.
+        if let Some(sliced) =
+            self.segmented_visual_selection_slice(snapshot, selection, root, unit_key)
+        {
+            return sliced;
+        }
+
+        let mut touched: Option<(usize, usize)> = None;
+        for item in selection.texts().iter().filter(|t| t.is_selected()) {
             let block = block_index_in_markdown_path(item.path(), root)?;
             touched = Some(match touched {
                 None => (block, block),
                 Some((first, last)) => (first.min(block), last.max(block)),
             });
         }
-
-        let root = unit_text_root?;
         let (first, last) = touched?;
-        let unit_key = root.strip_suffix("-text")?;
 
         // Single-block partial selection copies visible drawn text, matching `Markdown::copy_source`.
         if first == last
@@ -1339,6 +1367,84 @@ impl Window {
         rendered_markdown
             .get(start..end)
             .map(|slice| slice.trim_end().to_owned())
+    }
+
+    /// Resolves a Markdown selection inside a visual-segmented Agent Message (`"{row}-text/s{n}"`).
+    /// Returns `None` when the selection is not inside a segmented message, `Some(None)` for a
+    /// partial single-block selection that should copy visible text, and `Some(Some(md))` when
+    /// slicing the original Markdown preserves `[Label](shaman-visual://...)` references intact.
+    fn segmented_visual_selection_slice(
+        &self,
+        snapshot: &shaman_protocol::SessionSnapshot,
+        selection: &rune::TextSelection,
+        root: &str,
+        unit_key: &str,
+    ) -> Option<Option<String>> {
+        let mut touched: Option<(usize, usize)> = None;
+        for item in selection.texts().iter().filter(|t| t.is_selected()) {
+            let seg = segment_index_in_markdown_path(item.path(), root, unit_key)?;
+            touched = Some(match touched {
+                None => (seg, seg),
+                Some((first, last)) => (first.min(seg), last.max(seg)),
+            });
+        }
+        let (first_seg, last_seg) = touched?;
+        let message = snapshot.messages.iter().find(|message| {
+            message.role != shaman_protocol::MessageRole::User
+                && shaman_client_model::transcript::UnitKey::Message(message.id).to_string()
+                    == unit_key
+        })?;
+        let visuals = shaman_client_model::visuals::SessionVisuals::of(snapshot);
+        let segments =
+            shaman_client_model::visuals::segment_agent_message_visuals(&message.content, &visuals);
+        if last_seg >= segments.len() {
+            return Some(None);
+        }
+        if first_seg == last_seg {
+            let segment = &segments[first_seg];
+            if matches!(
+                segment.kind,
+                shaman_client_model::visuals::MessageVisualSegmentKind::Markdown(_)
+            ) {
+                let seg_root = format!("{unit_key}-s{first_seg}");
+                let mut touched_blocks: Option<(usize, usize)> = None;
+                for item in selection.texts().iter().filter(|t| t.is_selected()) {
+                    if let Some(block) = block_index_in_markdown_path(item.path(), &seg_root) {
+                        touched_blocks = Some(match touched_blocks {
+                            None => (block, block),
+                            Some((a, b)) => (a.min(block), b.max(block)),
+                        });
+                    }
+                }
+                if let Some((first_b, last_b)) = touched_blocks
+                    && first_b == last_b
+                    && !selection
+                        .texts()
+                        .iter()
+                        .filter(|t| {
+                            block_index_in_markdown_path(t.path(), &seg_root) == Some(first_b)
+                        })
+                        .all(|t| t.is_whole() || t.is_empty())
+                {
+                    return Some(None);
+                }
+            }
+            return Some(
+                message
+                    .content
+                    .get(segment.source_range.clone())
+                    .map(|slice| slice.trim_end().to_owned()),
+            );
+        }
+        let slice = &segments[first_seg..=last_seg];
+        let start = slice.iter().map(|s| s.source_range.start).min()?;
+        let end = slice.iter().map(|s| s.source_range.end).max()?;
+        Some(
+            message
+                .content
+                .get(start..end)
+                .map(|raw| raw.trim_end().to_owned()),
+        )
     }
 
     /// Returns the exact Markdown string handed to `rune_kit::Markdown::new` for `unit_key`

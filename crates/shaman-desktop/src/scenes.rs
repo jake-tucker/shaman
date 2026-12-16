@@ -407,6 +407,88 @@ pub(crate) const SCENES: &[Scene] = &[
         w.visuals.seed_ready(session_ref.clone(), visual_id, png);
         w.open_visual(session_ref, published, None);
     }),
+    ("visual-placed", |w| {
+        attached(w, Platform::current());
+        let open = listed(w);
+        let mut snapshot = fixtures::snapshot(&open, "Placed and unplaced visuals");
+        let turn = fixtures::turn(shaman_protocol::TurnStatus::Completed);
+        let turn_id = turn.id;
+        snapshot.turns.push(turn);
+        let placed_id =
+            shaman_protocol::VisualId::parse("vis_placed0123456789abcdef0123456789").unwrap();
+        let unplaced_id =
+            shaman_protocol::VisualId::parse("vis_unplaced0123456789abcdef01234567").unwrap();
+        fixtures::say(
+            &mut snapshot,
+            turn_id,
+            shaman_protocol::MessageRole::User,
+            shaman_protocol::MessageStatus::Completed,
+            "Compare build latency and cache hit rate",
+        );
+        for (visual_id, title, description) in [
+            (
+                &placed_id,
+                "Build latency comparison",
+                "Bar chart comparing p50 and p95 build times before and after caching.",
+            ),
+            (
+                &unplaced_id,
+                "Cache hit rate trend",
+                "Line chart showing cache hit rate rising from 42% to 91% across builds.",
+            ),
+        ] {
+            let output = format!(
+                concat!(
+                    "{{\"visual_id\":\"{id}\",\"title\":\"{title}\",",
+                    "\"description\":\"{description}\",",
+                    "\"markdown_reference\":\"[{title}](shaman-visual://{id})\",",
+                    "\"measurements\":{{\"viewport_width\":760,\"content_width\":760,",
+                    "\"content_height\":320,\"captured_height\":320}},",
+                    "\"document_bytes\":2048,\"still_bytes\":24576}}"
+                ),
+                id = visual_id,
+                title = title,
+                description = description,
+            );
+            let activity = shaman_protocol::Activity::ToolCall {
+                id: shaman_protocol::ActivityId::new(),
+                turn_id,
+                status: shaman_protocol::ActivityStatus::Completed,
+                name: shaman_protocol::PUBLISH_VISUAL_TOOL.to_owned(),
+                server: Some(shaman_protocol::BROKER_SERVER_NAME.to_owned()),
+                input: format!("{{\"title\":\"{title}\"}}"),
+                input_truncated: false,
+                output,
+                output_truncated: false,
+                omitted_parts: 0,
+                read: None,
+                pictures: Vec::new(),
+            };
+            fixtures::act(&mut snapshot, activity);
+        }
+        fixtures::say(
+            &mut snapshot,
+            turn_id,
+            shaman_protocol::MessageRole::Agent,
+            shaman_protocol::MessageStatus::Completed,
+            &format!(
+                "Caching cut median build time nearly in half:\n\n{}\n\nTail latency dropped even further on warm builds.",
+                placed_id.markdown_reference("Build latency comparison")
+            ),
+        );
+        let session_ref = shaman_protocol::SessionReference::new(Default::default(), open.id);
+        fixtures::open(w, snapshot);
+        w.visuals.seed_ready(
+            session_ref.clone(),
+            placed_id,
+            crate::pictures::assets::solid_png(760, 320, [0x24, 0x5c, 0x99]),
+        );
+        w.visuals.seed_ready(
+            session_ref,
+            unplaced_id,
+            crate::pictures::assets::solid_png(760, 320, [0x2e, 0x7d, 0x5b]),
+        );
+    }),
     // A settled Turn's work behind its fold, between its Prompt and its answer.
     ("fold-shut", |w| {
         worked(w);

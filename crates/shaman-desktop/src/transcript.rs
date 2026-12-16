@@ -459,6 +459,9 @@ fn transcript(
                     let pictures_rev = window
                         .row_has_pictures(at)
                         .then(|| window.pictures.revision());
+                    let visuals_rev = window
+                        .row_has_visuals(at)
+                        .then(|| window.visuals.revision());
                     let mermaid_digest = window.row_mermaid_digest(at, &drawing.session);
                     let catalog_revision = window.model.model_picker().catalog_revision();
                     memo(
@@ -468,6 +471,7 @@ fn transcript(
                             version,
                             subagent_interventions,
                             pictures_rev,
+                            visuals_rev,
                             mermaid_digest,
                             catalog_revision,
                             row_selected.clone(),
@@ -1076,6 +1080,30 @@ fn drawn_unit(
         }
         // A Turn Fold heads its own row, never one inside another's.
         TranscriptUnit::TurnFold(marker) => turn_fold(key, *marker, &[], drawing, window, selected),
+        TranscriptUnit::UnplacedVisual { visual, .. } => {
+            let card_key = crate::visuals::inline_card_key(key, 0);
+            let expand_key = crate::visuals::inline_expand_key(key, 0);
+            let spoken = format!("Visual, {}, {}", visual.title, visual.description);
+            focusable_row(
+                unit_el
+                    .role("listitem")
+                    .label(spoken)
+                    .radius(k.radius.lg)
+                    .child(crate::visuals::inline_card(
+                        &card_key,
+                        &expand_key,
+                        &drawing.session,
+                        visual,
+                        &visual.title,
+                        k,
+                        window,
+                    )),
+                key,
+                &drawing.session,
+                is_selected,
+                k,
+            )
+        }
     }
 }
 
@@ -1391,7 +1419,9 @@ fn reasoning_row(
             .copy_source(window.copies_markdown_selection())
             .streaming(streaming)
             .on_link_tx(|window: &mut Window, url: &str, tx: &mut Tx| {
-                window.services.links.open(tx, url);
+                if !shaman_client_model::visuals::is_shaman_visual_uri(url) {
+                    window.services.links.open(tx, url);
+                }
             })
             .on_link_secondary(|window: &mut Window, url: &str, press, tx: &mut Tx| {
                 window.offer_copy(press, Some(url.to_owned()), tx);

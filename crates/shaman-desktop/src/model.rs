@@ -179,6 +179,7 @@ impl Window {
         }
         self.reread_issues();
         self.collect_visible_picture_asks(&mut asks);
+        self.collect_visible_visual_asks(&mut asks);
         self.reply(asks);
     }
 
@@ -276,6 +277,7 @@ impl Window {
         self.sync_notices();
         self.sync_composer_skills_and_completion();
         self.collect_visible_picture_asks(&mut asks);
+        self.collect_visible_visual_asks(&mut asks);
         asks.extend(self.update_asks());
         asks.extend(self.wsl_asks());
         asks.extend(self.forge_asks());
@@ -1565,6 +1567,7 @@ impl Window {
         self.sync_diffs();
         let mut asks = owed::owed(applied);
         self.collect_visible_picture_asks(&mut asks);
+        self.collect_visible_visual_asks(&mut asks);
         self.reply(asks);
     }
 

@@ -22,9 +22,12 @@ use shaman_client_model::keys::{FocusedSurface, KeySurface};
 use shaman_client_model::pictures::{PictureSource, message_tiles, readable_dimensions};
 use shaman_client_model::transcript::{Opening, RowKey, TranscriptUnit};
 use shaman_client_model::view::FoldDisclosure;
+use shaman_client_model::visuals::{
+    MessageVisualSegmentKind, SessionVisuals, may_mention_visual_uri, segment_agent_message_visuals,
+};
 use shaman_protocol::{
     Activity, ActivityId, ActivityStatus, ApprovalId, Message, MessageRole, MessageStatus,
-    PictureNaming, QuestionnaireId, SessionReference, TurnId,
+    PictureNaming, PublishVisualResult, QuestionnaireId, SessionReference, TurnId,
 };
 
 use crate::chords::{ListStep, list_step};
@@ -124,6 +127,11 @@ enum TranscriptRowAction {
     OpenQuestionnaire(QuestionnaireId),
     OpenSession(SessionReference),
     OpenPicture(PictureSource),
+    OpenVisual {
+        session: SessionReference,
+        visual: PublishVisualResult,
+        returns_to: Option<String>,
+    },
     OpenSubagentPicker,
     ToggleMermaidSource(crate::mermaid::DiagramId),
     CopyMermaidSource(String),
@@ -191,7 +199,8 @@ pub(crate) fn row_contains_stop(
     if !fold_run
         && (target_key == row_key
             || target_key == message_focus_key(row_key)
-            || crate::mermaid::is_control_key_for(row_key, target_key))
+            || crate::mermaid::is_control_key_for(row_key, target_key)
+            || crate::visuals::is_inline_control_key_for(row_key, target_key))
     {
         return true;
     }
@@ -204,6 +213,7 @@ pub(crate) fn row_contains_stop(
                     let ukey = inner.key().to_string();
                     unit_focus_key(inner, &ukey) == target_key
                         || crate::mermaid::is_control_key_for(&ukey, target_key)
+                        || crate::visuals::is_inline_control_key_for(&ukey, target_key)
                 })
             } else {
                 match units {
@@ -214,6 +224,7 @@ pub(crate) fn row_contains_stop(
                                 let ukey = inner.key().to_string();
                                 unit_focus_key(inner, &ukey) == target_key
                                     || crate::mermaid::is_control_key_for(&ukey, target_key)
+                                    || crate::visuals::is_inline_control_key_for(&ukey, target_key)
                             })
                     }
                     _ => false,
@@ -260,6 +271,7 @@ fn transcript_stops(window: &Window) -> Vec<TranscriptStop> {
                         toolbar: None,
                     });
                     push_mermaid_stops(window, &session, &row_key, inner, &unit_key, &mut stops);
+                    push_visual_stops(window, &session, &row_key, inner, &unit_key, &mut stops);
                 }
             } else {
                 match units {
@@ -286,6 +298,9 @@ fn transcript_stops(window: &Window) -> Vec<TranscriptStop> {
                             push_mermaid_stops(
                                 window, &session, &row_key, inner, &unit_key, &mut stops,
                             );
+                            push_visual_stops(
+                                window, &session, &row_key, inner, &unit_key, &mut stops,
+                            );
                         }
                     }
                     [unit, ..] => {
@@ -296,6 +311,7 @@ fn transcript_stops(window: &Window) -> Vec<TranscriptStop> {
                             toolbar: None,
                         });
                         push_mermaid_stops(window, &session, &row_key, unit, &row_key, &mut stops);
+                        push_visual_stops(window, &session, &row_key, unit, &row_key, &mut stops);
                     }
                     [] => {}
                 }
@@ -368,6 +384,46 @@ fn push_mermaid_stops(
     }
 }
 
+fn push_visual_stops(
+    window: &Window,
+    session: &SessionReference,
+    row_key: &str,
+    unit: &TranscriptUnit<'_>,
+    unit_key: &str,
+    stops: &mut Vec<TranscriptStop>,
+) {
+    let TranscriptUnit::Message(message, _) = unwrap_turn_member(unit) else {
+        return;
+    };
+    if message.role != MessageRole::Agent || !may_mention_visual_uri(&message.content) {
+        return;
+    }
+    let Some(snapshot) = window.model.open().snapshot() else {
+        return;
+    };
+    let visuals = SessionVisuals::of(snapshot);
+    if visuals.is_empty() {
+        return;
+    }
+    let mut index = 0usize;
+    for segment in segment_agent_message_visuals(&message.content, &visuals) {
+        if let MessageVisualSegmentKind::Visual(placed) = segment.kind {
+            let expand = crate::visuals::inline_expand_key(unit_key, index);
+            index += 1;
+            stops.push(TranscriptStop {
+                scroll_selector: format!("{row_key}/{expand}"),
+                focus_key: expand.clone(),
+                action: TranscriptRowAction::OpenVisual {
+                    session: session.clone(),
+                    visual: placed.visual,
+                    returns_to: Some(expand),
+                },
+                toolbar: None,
+            });
+        }
+    }
+}
+
 fn action_for_unit(window: &Window, unit: &TranscriptUnit<'_>, key: &str) -> TranscriptRowAction {
     match unit {
         TranscriptUnit::Message(message, _) if message.role == MessageRole::User => {
@@ -397,6 +453,18 @@ fn action_for_unit(window: &Window, unit: &TranscriptUnit<'_>, key: &str) -> Tra
             turn_id: marker.turn_id,
             marker_key: marker_key(key),
         },
+        TranscriptUnit::UnplacedVisual { visual, .. } => window
+            .model
+            .open()
+            .reference()
+            .cloned()
+            .map_or(TranscriptRowAction::None, |session| {
+                TranscriptRowAction::OpenVisual {
+                    session,
+                    visual: visual.clone(),
+                    returns_to: Some(key.to_owned()),
+                }
+            }),
     }
 }
 
@@ -620,6 +688,13 @@ fn activate_stop(window: &mut Window, stop: TranscriptStop, tx: &mut Tx) {
         }
         TranscriptRowAction::OpenPicture(source) => {
             window.open_viewer(source, tx);
+        }
+        TranscriptRowAction::OpenVisual {
+            session,
+            visual,
+            returns_to,
+        } => {
+            window.dispatch_visual_open(session, visual, returns_to, tx);
         }
         TranscriptRowAction::OpenSubagentPicker => {
             if window.open_subagent_picker() {

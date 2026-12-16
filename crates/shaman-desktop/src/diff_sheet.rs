@@ -1571,6 +1571,7 @@ impl Window {
         self.sync_diffs();
         let mut asks = shaman_client_runtime::owed::owed(applied);
         self.collect_visible_picture_asks(&mut asks);
+        self.collect_visible_visual_asks(&mut asks);
         self.reply(asks);
         self.focus_main_foot(tx);
         if let (Some(open), Some(revealed)) = (self.model.open().reference(), revealed) {

@@ -15,6 +15,10 @@ use shaman_client_model::pictures::{
     PictureSource, accessible_name, descriptor_oversize, message_tiles, not_kept_words,
     readable_dimensions,
 };
+use shaman_client_model::visuals::{
+    MessageVisualSegmentKind, SessionVisuals, may_mention_visual_uri,
+    segment_agent_message_visuals, segments_have_visual_changes,
+};
 use shaman_protocol::{
     AttachmentDescriptor, AttachmentId, Message, MessagePicture, Outlook, PictureNaming,
     SessionReference,
@@ -243,29 +247,34 @@ pub(crate) fn framed_images(
         })
 }
 
-/// Builds an Agent Message's Markdown and any deduplicated link/code-span
-/// picture tiles standing beneath it.
+/// Builds one Markdown chunk of an Agent Message (the whole message on the
+/// fast path, or one prose segment around inline `shaman-visual` placements),
+/// wiring Mermaid rendering, inline picture framing, and safe link handling.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn agent_message_view(
+fn build_agent_markdown_chunk(
+    chunk_markdown: &str,
     row_key: &str,
+    mermaid_key_prefix: &str,
+    element_key: String,
     message: &Message,
     session: &SessionReference,
     selected: Option<&str>,
-    origin: Outlook,
+    origin: &Outlook,
     markdown_style: &MarkdownStyle,
     syntax: &SyntaxTheme,
     kit: &Kit,
     window: &Window,
+    picture_occurrence_offset: usize,
 ) -> El {
     let streaming = message.status == shaman_protocol::MessageStatus::Streaming;
-    let rewritten = rewrite_unmatched_images(&message.content, &message.pictures);
+    let rewritten = rewrite_unmatched_images(chunk_markdown, &message.pictures);
     let mut md = Markdown::new(rewritten.as_ref())
         .style(markdown_style.clone())
         .selectable(true)
         .copy_source(window.copies_markdown_selection())
         .streaming(streaming)
         .on_link_tx(|window: &mut Window, url: &str, tx: &mut Tx| {
-            window.services.links.open(tx, url);
+            window.open_markdown_link(url, tx);
         })
         .on_link_secondary(|window: &mut Window, url: &str, press, tx: &mut Tx| {
             window.offer_copy(press, Some(url.to_owned()), tx);
@@ -275,8 +284,8 @@ pub(crate) fn agent_message_view(
         md,
         rewritten.as_ref(),
         crate::mermaid::MermaidContext {
-            scope: crate::mermaid::transcript_scope(session, row_key),
-            key_prefix: row_key,
+            scope: crate::mermaid::transcript_scope(session, mermaid_key_prefix),
+            key_prefix: mermaid_key_prefix,
             streaming,
             transcript_focus: Some(crate::mermaid::TranscriptFocusContext { session, selected }),
             markdown_style,
@@ -335,7 +344,8 @@ pub(crate) fn agent_message_view(
                         .map(|(_, image)| image.clone()),
                 )
             },
-            move |image_el, index, frame| {
+            move |image_el, local_index, frame| {
+                let index = picture_occurrence_offset + local_index;
                 let key = inline_image_key(&frame_row, index);
                 let label = accessible_name(Some(frame.alt), frame.src);
                 let Some(entry) = frame_entries.iter().find(|entry| {
@@ -393,18 +403,141 @@ pub(crate) fn agent_message_view(
         );
     }
 
-    let body = md
-        .build(kit)
+    md.build(kit)
         // As built, a Markdown is a selection group of its own and a drag would stop at its end.
         .selection_group(false)
-        .key(crate::transcript::text_key(row_key))
+        .key(element_key)
         .w_full()
-        .min_w(0.0);
+        .min_w(0.0)
+}
+
+/// Builds an Agent Message's Markdown, any inline `shaman-visual` placements or
+/// unresolved visual labels between paragraphs, and any deduplicated
+/// link/code-span picture tiles standing beneath it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn agent_message_view(
+    row_key: &str,
+    message: &Message,
+    session: &SessionReference,
+    selected: Option<&str>,
+    origin: Outlook,
+    markdown_style: &MarkdownStyle,
+    syntax: &SyntaxTheme,
+    kit: &Kit,
+    window: &Window,
+) -> El {
+    let body = if may_mention_visual_uri(&message.content) {
+        let session_visuals = window
+            .model
+            .open()
+            .snapshot()
+            .map(SessionVisuals::of)
+            .unwrap_or_default();
+        let segments = segment_agent_message_visuals(&message.content, &session_visuals);
+        if segments_have_visual_changes(&message.content, &segments) {
+            let mut container = col()
+                .key(crate::transcript::text_key(row_key))
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0);
+            let mut visual_index = 0usize;
+            let mut unresolved_index = 0usize;
+            let mut picture_offset = 0usize;
+            for (seg_idx, segment) in segments.into_iter().enumerate() {
+                let seg_key = format!("{row_key}-s{seg_idx}");
+                match segment.kind {
+                    MessageVisualSegmentKind::Markdown(chunk) => {
+                        let chunk_images = if message.pictures.is_empty() {
+                            0
+                        } else {
+                            let rewritten = rewrite_unmatched_images(&chunk, &message.pictures);
+                            drawn_images(rewritten.as_ref()).len()
+                        };
+                        let chunk_el = build_agent_markdown_chunk(
+                            &chunk,
+                            row_key,
+                            &seg_key,
+                            seg_key.clone(),
+                            message,
+                            session,
+                            selected,
+                            &origin,
+                            markdown_style,
+                            syntax,
+                            kit,
+                            window,
+                            picture_offset,
+                        );
+                        picture_offset += chunk_images;
+                        container = container.child(chunk_el);
+                    }
+                    MessageVisualSegmentKind::Visual(placed) => {
+                        let card_key = crate::visuals::inline_card_key(row_key, visual_index);
+                        let expand_key = crate::visuals::inline_expand_key(row_key, visual_index);
+                        visual_index += 1;
+                        let card = crate::visuals::inline_card(
+                            &card_key,
+                            &expand_key,
+                            session,
+                            &placed.visual,
+                            &placed.label,
+                            kit,
+                            window,
+                        );
+                        container =
+                            container.child(el().key(seg_key).w_full().min_w(0.0).child(card));
+                    }
+                    MessageVisualSegmentKind::Unresolved(unresolved) => {
+                        let card_key =
+                            crate::visuals::unresolved_card_key(row_key, unresolved_index);
+                        unresolved_index += 1;
+                        let card = crate::visuals::unresolved_card(&card_key, &unresolved, kit);
+                        container =
+                            container.child(el().key(seg_key).w_full().min_w(0.0).child(card));
+                    }
+                }
+            }
+            container
+        } else {
+            build_agent_markdown_chunk(
+                &message.content,
+                row_key,
+                row_key,
+                crate::transcript::text_key(row_key),
+                message,
+                session,
+                selected,
+                &origin,
+                markdown_style,
+                syntax,
+                kit,
+                window,
+                0,
+            )
+        }
+    } else {
+        build_agent_markdown_chunk(
+            &message.content,
+            row_key,
+            row_key,
+            crate::transcript::text_key(row_key),
+            message,
+            session,
+            selected,
+            &origin,
+            markdown_style,
+            syntax,
+            kit,
+            window,
+            0,
+        )
+    };
 
     if message.pictures.is_empty() {
         return body;
     }
 
+    let rewritten = rewrite_unmatched_images(&message.content, &message.pictures);
     let drawn = drawn_images(rewritten.as_ref());
     let drawn_names: HashSet<&str> = drawn.iter().map(|(src, _)| src.as_str()).collect();
     let tiles = message_tiles(&message.pictures, &drawn_names);

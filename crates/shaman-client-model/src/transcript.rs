@@ -27,9 +27,12 @@ use std::{
 
 use shaman_protocol::{
     Activity, ActivityId, Author, FoldPosture, GroupPosture, InitialPrompt, Message, MessageId,
-    MessageRole, PromptId, ReasoningVisibility, SessionId, SessionRevision, SessionSnapshot,
-    ToolCallVisibility, TranscriptItem, TranscriptSettings, Turn, TurnId, TurnStatus,
+    MessageRole, PromptId, PublishVisualResult, ReasoningVisibility, SessionId, SessionRevision,
+    SessionSnapshot, ToolCallVisibility, TranscriptItem, TranscriptSettings, Turn, TurnId,
+    TurnStatus,
 };
+
+use crate::visuals::{UnplacedTurnVisual, unplaced_turn_visuals};
 
 /// Which way a disclosure axis leans before any per-entry override.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -591,6 +594,14 @@ pub enum TranscriptUnit<'a> {
     /// to start — presenting its Attachments, and whoever sent it on the
     /// user's behalf, as its Message will.
     Provisional(&'a PendingPrompt),
+    /// A visual published during a settled Turn that was not placed in that
+    /// Turn's visible final Agent Message, preserved outside the Turn Fold and
+    /// when Tool Calls are hidden, in publication order.
+    UnplacedVisual {
+        turn_id: TurnId,
+        activity: &'a Activity,
+        visual: PublishVisualResult,
+    },
 }
 
 impl TranscriptUnit<'_> {
@@ -622,6 +633,7 @@ impl TranscriptUnit<'_> {
                 Some(Author::PeerSidekick { .. }) | None => UnitKey::Provisional(pending.prompt.id),
                 Some(Author::Unknown) => UnitKey::Provisional(pending.prompt.id),
             },
+            Self::UnplacedVisual { activity, .. } => UnitKey::UnplacedVisual(activity.id()),
         }
     }
 
@@ -653,7 +665,8 @@ impl TranscriptUnit<'_> {
             | Self::Group { .. }
             | Self::GroupMember(_)
             | Self::TurnFold(_)
-            | Self::Provisional(..) => None,
+            | Self::Provisional(..)
+            | Self::UnplacedVisual { .. } => None,
         }
     }
 }
@@ -1299,6 +1312,11 @@ enum PlannedUnit {
     GroupMember(usize),
     TurnMember(Box<PlannedUnit>),
     TurnFold(TurnMarker),
+    UnplacedVisual {
+        turn_id: TurnId,
+        activity_index: usize,
+        visual: PublishVisualResult,
+    },
 }
 
 impl PlannedUnit {
@@ -1324,6 +1342,15 @@ impl PlannedUnit {
             Self::GroupMember(index) => TranscriptUnit::GroupMember(activity(index)?),
             Self::TurnMember(unit) => TranscriptUnit::TurnMember(Box::new(unit.resolve(snapshot)?)),
             Self::TurnFold(marker) => TranscriptUnit::TurnFold(*marker),
+            Self::UnplacedVisual {
+                turn_id,
+                activity_index,
+                visual,
+            } => TranscriptUnit::UnplacedVisual {
+                turn_id: *turn_id,
+                activity: activity(activity_index)?,
+                visual: visual.clone(),
+            },
         })
     }
 
@@ -1353,6 +1380,14 @@ fn plan_units(
     let groups = disclosure.groups;
     let content = TranscriptContent::of(snapshot, disclosure.visibility);
     let folding = TurnFolding::plan(snapshot, &content, disclosure.turns);
+    let unplaced = unplaced_turn_visuals(snapshot);
+    let mut unplaced_after: HashMap<usize, Vec<UnplacedTurnVisual>> = HashMap::new();
+    for entry in unplaced {
+        unplaced_after
+            .entry(entry.after_transcript_position)
+            .or_default()
+            .push(entry);
+    }
     let mut units = Vec::with_capacity(snapshot.transcript.len());
     let mut fold_runs = Vec::new();
     let mut run: Option<GroupRun> = None;
@@ -1374,45 +1409,57 @@ fn plan_units(
                 at: units.len(),
             });
         }
-        if folding.hides(position) {
-            continue;
-        }
-        let Some(entry) = content.entry(item) else {
-            continue;
-        };
-        let disclosed = folding.discloses(position);
-        // A run never crosses a fold boundary: an Activity inside the
-        // disclosure and one outside it sit in different gutters, so they
-        // never share a Group row.
-        if run.as_ref().is_some_and(|open| open.disclosed != disclosed) {
-            close_run(&mut units, &mut run, groups);
-        }
-        match entry {
-            TranscriptEntry::Message(index, _) => {
+        if !folding.hides(position)
+            && let Some(entry) = content.entry(item)
+        {
+            let disclosed = folding.discloses(position);
+            // A run never crosses a fold boundary: an Activity inside the
+            // disclosure and one outside it sit in different gutters, so they
+            // never share a Group row.
+            if run.as_ref().is_some_and(|open| open.disclosed != disclosed) {
                 close_run(&mut units, &mut run, groups);
-                units.push(in_turn_gutter(PlannedUnit::Message(index), disclosed));
             }
-            TranscriptEntry::Activity(index, activity) => match GroupableKind::joined_by(activity)
-                .filter(|_| disclosure.grouping == Grouping::Formed)
-            {
-                Some(kind) => {
-                    if run.as_ref().is_some_and(|open| open.kind != kind) {
-                        close_run(&mut units, &mut run, groups);
-                    }
-                    run.get_or_insert(GroupRun {
-                        kind,
-                        disclosed,
-                        leader: activity.id(),
-                        members: Vec::new(),
-                    })
-                    .members
-                    .push(index);
-                }
-                None => {
+            match entry {
+                TranscriptEntry::Message(index, _) => {
                     close_run(&mut units, &mut run, groups);
-                    units.push(in_turn_gutter(PlannedUnit::Activity(index), disclosed));
+                    units.push(in_turn_gutter(PlannedUnit::Message(index), disclosed));
                 }
-            },
+                TranscriptEntry::Activity(index, activity) => {
+                    match GroupableKind::joined_by(activity)
+                        .filter(|_| disclosure.grouping == Grouping::Formed)
+                    {
+                        Some(kind) => {
+                            if run.as_ref().is_some_and(|open| open.kind != kind) {
+                                close_run(&mut units, &mut run, groups);
+                            }
+                            run.get_or_insert(GroupRun {
+                                kind,
+                                disclosed,
+                                leader: activity.id(),
+                                members: Vec::new(),
+                            })
+                            .members
+                            .push(index);
+                        }
+                        None => {
+                            close_run(&mut units, &mut run, groups);
+                            units.push(in_turn_gutter(PlannedUnit::Activity(index), disclosed));
+                        }
+                    }
+                }
+            }
+        }
+        // Unplaced visuals from settled Turns always stand outside the Turn
+        // Fold and remain visible even when Tool Calls are hidden.
+        if let Some(visuals_here) = unplaced_after.remove(&position) {
+            close_run(&mut units, &mut run, groups);
+            for visual in visuals_here {
+                units.push(PlannedUnit::UnplacedVisual {
+                    turn_id: visual.turn_id,
+                    activity_index: visual.activity_index,
+                    visual: visual.visual,
+                });
+            }
         }
     }
     close_run(&mut units, &mut run, groups);
@@ -1669,6 +1716,11 @@ pub enum UnitKey {
     /// key as the Turn's hidden work grows behind it.
     TurnFold(TurnId),
     Provisional(PromptId),
+    /// A visual published during a settled Turn that was not placed in that
+    /// Turn's visible final Agent Message, identified by the publication
+    /// Activity that created it so its key stays distinct from the compact
+    /// Activity row itself.
+    UnplacedVisual(ActivityId),
 }
 
 /// The step an Activity's Fold rests at before the reader touches it. A

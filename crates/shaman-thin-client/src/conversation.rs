@@ -15,9 +15,11 @@
 //! colour or a symbol.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::Path,
 };
+
+use shaman_client_model::visuals::{UnplacedTurnVisual, unplaced_turn_visuals};
 
 use shaman_protocol::{
     Activity, ActivityStatus, ApprovalOutcome, CompactionTrigger, FileChange, Message, MessageId,
@@ -191,8 +193,12 @@ pub(crate) fn loading() -> Vec<ConversationItem> {
 /// read from it, so the two never disagree over what stands behind a card.
 pub(crate) struct Read<'a> {
     entries: Vec<Entry<'a>>,
+    entry_positions: Vec<usize>,
     roles: Vec<Role>,
     turns: &'a [Turn],
+    /// Unplaced published visuals from settled Turns, keyed by the snapshot
+    /// transcript position immediately after which they stand.
+    unplaced_after: BTreeMap<usize, Vec<UnplacedTurnVisual>>,
     /// The directory the Session works in, which paths are read against.
     directory: &'a Path,
 }
@@ -214,10 +220,10 @@ impl<'a> Read<'a> {
             .iter()
             .map(|turn| (turn.id, turn))
             .collect::<HashMap<_, _>>();
-        let entries = snapshot
-            .transcript_in_reading_order()
-            .into_iter()
-            .filter_map(|(_, item)| match item {
+        let mut entries = Vec::new();
+        let mut entry_positions = Vec::new();
+        for (position, item) in snapshot.transcript_in_reading_order() {
+            let entry = match item {
                 TranscriptItem::Message { message_id } => {
                     messages.get(message_id).copied().map(Entry::Message)
                 }
@@ -228,17 +234,30 @@ impl<'a> Read<'a> {
                     .map(Entry::Activity),
                 // A kind of entry this build does not know holds no item.
                 TranscriptItem::Unknown => None,
-            })
-            .collect::<Vec<_>>();
+            };
+            if let Some(entry) = entry {
+                entries.push(entry);
+                entry_positions.push(position);
+            }
+        }
         let closing = Closing::of(&entries, &turns);
         let roles = entries
             .iter()
             .map(|entry| entry.role(&closing))
             .collect::<Vec<_>>();
+        let mut unplaced_after: BTreeMap<usize, Vec<UnplacedTurnVisual>> = BTreeMap::new();
+        for entry in unplaced_turn_visuals(snapshot) {
+            unplaced_after
+                .entry(entry.after_transcript_position)
+                .or_default()
+                .push(entry);
+        }
         Self {
             entries,
+            entry_positions,
             roles,
             turns: &snapshot.turns,
+            unplaced_after,
             directory: snapshot.session.execution_directory.path.as_path(),
         }
     }
@@ -297,7 +316,17 @@ impl<'a> Read<'a> {
         let cards = card_positions(entries, roles, self.turns);
         let mut items = Vec::with_capacity(entries.len());
         let mut carded = HashSet::new();
+        let mut unplaced = self.unplaced_after.iter().peekable();
         for (position, (entry, role)) in entries.iter().zip(roles).enumerate() {
+            let snap_pos = self.entry_positions[position];
+            while let Some(&(&anchor, _)) = unplaced.peek() {
+                if anchor < snap_pos {
+                    let (_, list) = unplaced.next().expect("peeked");
+                    items.extend(list.iter().map(unplaced_visual_item));
+                } else {
+                    break;
+                }
+            }
             for turn in cards.get(&position).into_iter().flatten() {
                 if carded.insert(turn.id) {
                     items.push(self.card_item(turn));
@@ -306,6 +335,14 @@ impl<'a> Read<'a> {
             if let Role::Outside(_) = role {
                 items.extend(entry.items(cuts));
             }
+            while let Some(&(&anchor, _)) = unplaced.peek() {
+                if anchor == snap_pos {
+                    let (_, list) = unplaced.next().expect("peeked");
+                    items.extend(list.iter().map(unplaced_visual_item));
+                } else {
+                    break;
+                }
+            }
         }
         // A live Turn with nothing of its own in the Transcript yet stands as
         // its card alone, at the foot.
@@ -313,6 +350,9 @@ impl<'a> Read<'a> {
             if needs_card(turn, entries, roles) && carded.insert(turn.id) {
                 items.push(self.card_item(turn));
             }
+        }
+        for (_, list) in unplaced {
+            items.extend(list.iter().map(unplaced_visual_item));
         }
         items
     }
@@ -768,6 +808,21 @@ pub(crate) fn carried(attachments: usize, skills: &[SkillInvocation]) -> Option<
     let skills = skills.iter().map(|skill| skill.name.clone());
     let parts = attachments.into_iter().chain(skills).collect::<Vec<_>>();
     (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+fn unplaced_visual_item(entry: &UnplacedTurnVisual) -> ConversationItem {
+    let id = format!("visual:{}", entry.activity_id);
+    let markdown = format!("**{}**\n\n{}", entry.visual.title, entry.visual.description);
+    ConversationItem {
+        id: id.clone(),
+        kind: ItemKind::AgentBlock {
+            message: id,
+            kind: AgentBlockKind::Paragraph,
+            holds: Vec::new(),
+            markdown,
+            model: None,
+        },
+    }
 }
 
 fn activity_item(activity: &Activity) -> Option<ConversationItem> {

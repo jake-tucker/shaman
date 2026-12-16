@@ -1449,6 +1449,19 @@ impl UnitRendering for TranscriptUnit<'_> {
                 pending.author.hash(&mut hasher);
                 hasher.finish()
             }
+            Self::UnplacedVisual {
+                turn_id,
+                activity,
+                visual,
+            } => {
+                let mut hasher = std::hash::DefaultHasher::new();
+                turn_id.hash(&mut hasher);
+                activity.id().hash(&mut hasher);
+                visual.visual_id.hash(&mut hasher);
+                visual.title.hash(&mut hasher);
+                visual.description.hash(&mut hasher);
+                hasher.finish()
+            }
         }
     }
 
@@ -1465,14 +1478,19 @@ impl UnitRendering for TranscriptUnit<'_> {
                 .into_iter()
                 .collect(),
             Self::TurnMember(unit) => unit.spinner_lines(folds),
-            Self::Message(..) | Self::TurnFold(_) | Self::Provisional(..) => Vec::new(),
+            Self::Message(..)
+            | Self::TurnFold(_)
+            | Self::Provisional(..)
+            | Self::UnplacedVisual { .. } => Vec::new(),
         }
     }
 
     fn spacing_kind(&self) -> SpacingKind {
         match self {
             Self::TurnMember(unit) => unit.spacing_kind(),
-            Self::Message(..) | Self::Provisional(..) => SpacingKind::Message,
+            Self::Message(..) | Self::Provisional(..) | Self::UnplacedVisual { .. } => {
+                SpacingKind::Message
+            }
             Self::Activity(activity) | Self::GroupMember(activity) => match activity {
                 Activity::Error { .. } => SpacingKind::Error,
                 _ => SpacingKind::Activity,
@@ -1635,6 +1653,22 @@ impl UnitRendering for TranscriptUnit<'_> {
                     Some(UnitAnchor::binary(1, false))
                 }
             },
+            Self::UnplacedVisual { visual, .. } => {
+                let title = sanitize_content(&visual.title);
+                projection.lines.push(StyledLine::from(vec![
+                    StyledSpan::chrome("Visual · ", theme.text.subdued),
+                    StyledSpan::text(title, theme.text.primary.add_modifier(Modifier::BOLD)),
+                ]));
+                for line in sanitize_content(&visual.description).lines() {
+                    projection
+                        .lines
+                        .push(StyledLine::from(vec![StyledSpan::text(
+                            line.to_owned(),
+                            theme.text.subdued,
+                        )]));
+                }
+                None
+            }
         }
     }
 }

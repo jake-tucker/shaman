@@ -3516,7 +3516,7 @@ impl TuiState {
                         .map(|session| SemanticCommandId::SidekickOpen.on_session(session));
                 }
             }
-            UnitKey::Message(_) | UnitKey::Provisional(_) => {}
+            UnitKey::Message(_) | UnitKey::Provisional(_) | UnitKey::UnplacedVisual(_) => {}
         }
         None
     }

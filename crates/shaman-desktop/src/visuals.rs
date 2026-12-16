@@ -8,17 +8,24 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rune::{El, Icon, ImageCache, KeyEvent, Tx, col, el, row, text};
+use rune::{Cursor, El, Icon, ImageCache, KeyEvent, Tx, col, el, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, ImageZoom, Kit, Preview,
+    Spinner,
 };
 use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::forge_media::MediaRetry;
 use shaman_client_model::pictures::DEFAULT_PICTURE_CACHE_BYTES;
 use shaman_client_model::remotes::RemoteRenames;
-use shaman_client_model::visuals::{VisualStillBytes, VisualStillFailure, VisualStillRequest};
+use shaman_client_model::transcript::TranscriptUnit;
+use shaman_client_model::visuals::{
+    SessionVisuals, UnresolvedVisualReference, VisualStillBytes, VisualStillFailure,
+    VisualStillRequest, is_shaman_visual_uri, may_mention_visual_uri, placed_visual_ids_in_message,
+};
 use shaman_client_runtime::RuntimeRequest;
-use shaman_protocol::{PublishVisualResult, SessionReference, SessionTimestamp, VisualId};
+use shaman_protocol::{
+    MessageRole, PublishVisualResult, SessionReference, SessionTimestamp, VisualId,
+};
 
 use crate::chords::is_mac_quit_or_close;
 use crate::pictures::viewer;
@@ -43,6 +50,59 @@ static ZOOM_IN_ICON: Icon = Icon {
 /// Key of the `"Open visual"` button beside a completed `publish_visual` row.
 pub(crate) fn open_button_key(unit: &str) -> String {
     format!("{unit}-open-visual")
+}
+
+/// Element key for the `index`th placed (or unplaced) visual preview card in
+/// Transcript row `row_key`.
+pub(crate) fn inline_card_key(row_key: &str, index: usize) -> String {
+    format!("{row_key}-visual-{index}")
+}
+
+/// Element key for the `"Expand"` button on the `index`th visual card in
+/// Transcript row `row_key`.
+pub(crate) fn inline_expand_key(row_key: &str, index: usize) -> String {
+    format!("{row_key}-visual-{index}-expand")
+}
+
+/// Element key for the still preview (or loading/error frame) inside visual
+/// card `card_key`.
+pub(crate) fn inline_preview_key(card_key: &str) -> String {
+    format!("{card_key}-preview")
+}
+
+/// Element key for the `"Try again"` button inside a failed inline visual card
+/// keyed `card_key`.
+pub(crate) fn inline_retry_key(card_key: &str) -> String {
+    format!("{card_key}-retry")
+}
+
+/// Element key for the title text inside visual card `card_key`.
+pub(crate) fn inline_title_key(card_key: &str) -> String {
+    format!("{card_key}-title")
+}
+
+/// Element key for the description text inside visual card `card_key`.
+pub(crate) fn inline_description_key(card_key: &str) -> String {
+    format!("{card_key}-description")
+}
+
+/// Element key for the `index`th standalone unresolved `shaman-visual` label
+/// card in Transcript row `row_key`.
+pub(crate) fn unresolved_card_key(row_key: &str, index: usize) -> String {
+    format!("{row_key}-unresolved-visual-{index}")
+}
+
+/// Whether `target_key` is a placed visual's `"Expand"` button belonging to
+/// Transcript row/unit `row_key`.
+pub(crate) fn is_inline_control_key_for(row_key: &str, target_key: &str) -> bool {
+    let Some(rest) = target_key
+        .strip_prefix(row_key)
+        .and_then(|rest| rest.strip_prefix("-visual-"))
+        .and_then(|rest| rest.strip_suffix("-expand"))
+    else {
+        return false;
+    };
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Element keys for the full-window visual still viewer.
@@ -107,6 +167,10 @@ impl VisualStore {
     /// a debug scene).
     pub(crate) fn attach_image_cache(&mut self, cache: ImageCache) {
         self.held.attach_cache(cache);
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.held.revision()
     }
 
     pub(crate) fn viewer_open(&self) -> bool {
@@ -341,6 +405,339 @@ impl Window {
         }
         changed
     }
+
+    /// Handles a Markdown link press inside an Agent Message: resolves
+    /// `shaman-visual:` URIs strictly against the currently open Session's
+    /// published visuals and never hands `shaman-visual:` URIs to the OS
+    /// browser.
+    pub(crate) fn open_markdown_link(&mut self, url: &str, tx: &mut Tx) {
+        if is_shaman_visual_uri(url) {
+            let Some(session) = self.model.open().reference().cloned() else {
+                return;
+            };
+            let Some(snapshot) = self.model.open().snapshot() else {
+                return;
+            };
+            if let Some(entry) = SessionVisuals::of(snapshot).get_by_uri(url) {
+                self.dispatch_visual_open(session, entry.visual.clone(), None, tx);
+            }
+            return;
+        }
+        self.services.links.open(tx, url);
+    }
+
+    /// Whether Transcript row `at` displays any inline placed visual or
+    /// unplaced fallback visual (so its `memo` key tracks `visuals.revision()`).
+    pub(crate) fn row_has_visuals(&self, at: usize) -> bool {
+        let Some(snapshot) = self.model.open().snapshot() else {
+            return false;
+        };
+        let visuals = SessionVisuals::of(snapshot);
+        if visuals.is_empty() {
+            return false;
+        }
+        self.model
+            .read_transcript_row(at, |units| {
+                units.iter().any(|unit| unit_has_visuals(unit, &visuals))
+            })
+            .unwrap_or(false)
+    }
+
+    /// Collects lazy [`RuntimeRequest::FetchVisualStill`] asks for every
+    /// resolved placed visual or unplaced fallback visual in or near the
+    /// Transcript's visible rows. Compact `publish_visual` Activity rows alone
+    /// stay strictly on-demand until pressed.
+    pub(crate) fn collect_visible_visual_asks(&mut self, asks: &mut Vec<Ask>) {
+        if self.replier.is_none() {
+            return;
+        }
+        let Some(session) = self.model.open().reference().cloned() else {
+            return;
+        };
+        let Some(snapshot) = self.model.open().snapshot() else {
+            return;
+        };
+        let visuals = SessionVisuals::of(snapshot);
+        if visuals.is_empty() {
+            return;
+        }
+        let row_count = self.model.transcript_rows().map_or(0, |rows| rows.len());
+        let Some(range) = self.pictures.visible_row_range(&session, row_count) else {
+            return;
+        };
+        let mut needed: Vec<VisualId> = Vec::new();
+        for at in range {
+            self.model.read_transcript_row(at, |units| {
+                for unit in units {
+                    collect_unit_visible_visuals(unit, &visuals, &mut needed);
+                }
+            });
+        }
+        for visual_id in needed {
+            let key = VisualKey {
+                session: session.clone(),
+                visual_id,
+            };
+            if let Some(ask) = self.visuals.ensure_fetched(key) {
+                asks.push(ask);
+            }
+        }
+    }
+}
+
+fn unit_has_visuals(unit: &TranscriptUnit<'_>, visuals: &SessionVisuals) -> bool {
+    match unit {
+        TranscriptUnit::UnplacedVisual { .. } => true,
+        TranscriptUnit::Message(message, _)
+            if message.role == MessageRole::Agent && may_mention_visual_uri(&message.content) =>
+        {
+            !placed_visual_ids_in_message(&message.content, visuals).is_empty()
+        }
+        TranscriptUnit::TurnMember(inner) => unit_has_visuals(inner, visuals),
+        _ => false,
+    }
+}
+
+fn collect_unit_visible_visuals(
+    unit: &TranscriptUnit<'_>,
+    visuals: &SessionVisuals,
+    out: &mut Vec<VisualId>,
+) {
+    match unit {
+        TranscriptUnit::UnplacedVisual { visual, .. } => {
+            out.push(visual.visual_id.clone());
+        }
+        TranscriptUnit::Message(message, _)
+            if message.role == MessageRole::Agent && may_mention_visual_uri(&message.content) =>
+        {
+            for id in placed_visual_ids_in_message(&message.content, visuals) {
+                out.push(id);
+            }
+        }
+        TranscriptUnit::TurnMember(inner) => {
+            collect_unit_visible_visuals(inner, visuals, out);
+        }
+        _ => {}
+    }
+}
+
+/// Renders one inline placed visual (between Agent Message paragraphs) or one
+/// unplaced settled-Turn visual card with reserved measured dimensions, still
+/// preview, meaningful text alternative, and accessible `"Expand"` control.
+pub(crate) fn inline_card(
+    card_key: &str,
+    expand_key: &str,
+    session: &SessionReference,
+    visual: &PublishVisualResult,
+    display_title: &str,
+    kit: &Kit,
+    window: &Window,
+) -> El {
+    let key = VisualKey {
+        session: session.clone(),
+        visual_id: visual.visual_id.clone(),
+    };
+    let natural_w = visual.measurements.viewport_width.max(240) as f32;
+    let natural_h = visual.measurements.captured_height.max(120) as f32;
+    let max_w = natural_w.min(crate::transcript::COLUMN - 24.0);
+    let preview_h = (natural_h * (max_w / natural_w)).clamp(120.0, 480.0);
+    let accessible_image_label = format!("{display_title} — {}", visual.description);
+
+    let open_session = session.clone();
+    let open_visual = visual.clone();
+    let open_return = expand_key.to_owned();
+    let expand = Button::new("Expand")
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .on_press(move |window: &mut Window, tx: &mut Tx| {
+            window.dispatch_visual_open(
+                open_session.clone(),
+                open_visual.clone(),
+                Some(open_return.clone()),
+                tx,
+            );
+        })
+        .build(kit)
+        .key(expand_key.to_owned())
+        .label(format!("Expand visual: {display_title}"))
+        .tab_index(-1)
+        .preserve_focus_on_press(true);
+
+    let dimensions = format!(
+        "{}×{} px",
+        visual.measurements.viewport_width, visual.measurements.captured_height
+    );
+    let header = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(display_title.to_owned())
+                .key(inline_title_key(card_key))
+                .font(kit.ty.small_medium)
+                .color(kit.c.text_base)
+                .selectable(true)
+                .wrap()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(text(dimensions).font(kit.ty.small).color(kit.c.text_faint))
+        .child(expand);
+
+    let preview_key = inline_preview_key(card_key);
+    let preview = match window.visuals.state_of(&key) {
+        PictureState::Ready(image) => {
+            let press_session = session.clone();
+            let press_visual = visual.clone();
+            let press_return = expand_key.to_owned();
+            el().key(preview_key)
+                .w_full()
+                .max_w(max_w)
+                .h(preview_h)
+                .radius(kit.radius.md)
+                .fill(kit.c.layer_02)
+                .pixels(image.pixels())
+                .role("image")
+                .label(accessible_image_label)
+                .cursor(Cursor::ZoomIn)
+                .preserve_focus_on_press(true)
+                .on_press(move |window: &mut Window, tx: &mut Tx| {
+                    window.dispatch_visual_open(
+                        press_session.clone(),
+                        press_visual.clone(),
+                        Some(press_return.clone()),
+                        tx,
+                    );
+                })
+        }
+        PictureState::Failed => {
+            let reason = window
+                .visuals
+                .failure_message(&key)
+                .unwrap_or("Could not load visual preview.")
+                .to_owned();
+            let retry_session = session.clone();
+            let retry_id = visual.visual_id.clone();
+            let retry = Button::new(crate::transcript::TRY_AGAIN)
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(move |window: &mut Window| {
+                    window.retry_visual(retry_session.clone(), retry_id.clone());
+                })
+                .build(kit)
+                .key(inline_retry_key(card_key))
+                .tab_index(-1)
+                .preserve_focus_on_press(true);
+            col()
+                .key(preview_key)
+                .w_full()
+                .max_w(max_w)
+                .h(preview_h)
+                .center()
+                .gap(8.0)
+                .padding(12.0)
+                .radius(kit.radius.md)
+                .fill(kit.c.layer_02)
+                .role("group")
+                .label(accessible_image_label)
+                .child(
+                    text(reason)
+                        .font(kit.ty.small_medium)
+                        .color(kit.c.text_base)
+                        .wrap(),
+                )
+                .child(retry)
+        }
+        PictureState::Loading => {
+            let press_session = session.clone();
+            let press_visual = visual.clone();
+            let press_return = expand_key.to_owned();
+            col()
+                .key(preview_key)
+                .w_full()
+                .max_w(max_w)
+                .h(preview_h)
+                .center()
+                .radius(kit.radius.md)
+                .fill(kit.c.layer_02)
+                .role("image")
+                .label(accessible_image_label)
+                .busy(true)
+                .cursor(Cursor::ZoomIn)
+                .preserve_focus_on_press(true)
+                .on_press(move |window: &mut Window, tx: &mut Tx| {
+                    window.dispatch_visual_open(
+                        press_session.clone(),
+                        press_visual.clone(),
+                        Some(press_return.clone()),
+                        tx,
+                    );
+                })
+                .child(Spinner::new().size(16.0).color(kit.c.icon_muted).build(kit))
+        }
+    };
+
+    col()
+        .key(card_key.to_owned())
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .padding(12.0)
+        .radius(kit.radius.lg)
+        .fill(kit.c.layer_01)
+        .border(1.0, kit.c.border_base)
+        .role("region")
+        .label(display_title.to_owned())
+        .child(header)
+        .child(preview)
+        .child(
+            text(visual.description.clone())
+                .key(inline_description_key(card_key))
+                .font(kit.ty.small)
+                .color(kit.c.text_muted)
+                .selectable(true)
+                .wrap()
+                .min_w(0.0),
+        )
+}
+
+/// Renders a standalone unresolved `shaman-visual` reference (foreign Session,
+/// unknown ID, or malformed URI) as a quiet readable label without ever
+/// fetching bytes or opening an external link.
+pub(crate) fn unresolved_card(
+    card_key: &str,
+    unresolved: &UnresolvedVisualReference,
+    kit: &Kit,
+) -> El {
+    row()
+        .key(card_key.to_owned())
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .py(8.0)
+        .gap(8.0)
+        .center_y()
+        .radius(kit.radius.md)
+        .fill(kit.c.layer_01)
+        .border(1.0, kit.c.border_muted)
+        .role("group")
+        .label(format!("{}: visual unavailable", unresolved.label))
+        .child(
+            text(unresolved.label.clone())
+                .key(inline_title_key(card_key))
+                .font(kit.ty.small_medium)
+                .color(kit.c.text_muted)
+                .selectable(true)
+                .wrap()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(
+            text("Visual unavailable")
+                .font(kit.ty.small)
+                .color(kit.c.text_faint),
+        )
 }
 
 /// Pushes the full-window published visual still viewer into `layer` when open.
