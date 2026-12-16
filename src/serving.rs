@@ -4959,7 +4959,7 @@ mod tests {
             (PeerCapability::SessionsRead, 23),
             (PeerCapability::FilesystemRead, 2),
             (PeerCapability::UsageRead, 2),
-            (PeerCapability::ForgeRead, 22),
+            (PeerCapability::ForgeRead, 23),
             (PeerCapability::ForgeWrite, 8),
             (PeerCapability::SessionsOperate, 41),
             (PeerCapability::AgentsRemote, 6),
