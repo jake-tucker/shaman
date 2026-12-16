@@ -24,6 +24,22 @@ const MAX_PREVIEWS_PER_SESSION: usize = 16;
 /// Maximum total unpublished previews kept across the entire Server at once.
 const MAX_PREVIEWS_TOTAL: usize = 128;
 
+/// Distinguishes authored embedded assets from server-bundled library assets so
+/// bundled libraries stay outside the 25 MiB authored document allowance and
+/// licence notices stay out of the untrusted preview page while still being
+/// bound on publication for offline export.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum CapturedAssetKind {
+    /// Local PNG, JPEG, GIF, or WebP image embedded from the caller's scope.
+    EmbeddedImage,
+    /// Verified runtime file (script, module, stylesheet, font, etc.) from a
+    /// server-bundled library requested by the document.
+    BundledLibraryRuntime,
+    /// Pinned licence notice for a requested bundled library, persisted on
+    /// publication for standalone export and not served to the preview page.
+    BundledLibraryLicense,
+}
+
 /// One captured asset held beside an unpublished preview (for example, an
 /// embedded local image or a pinned bundled library asset) so publication
 /// persists the exact previewed bytes without rereading the filesystem.
@@ -33,6 +49,23 @@ pub struct CapturedVisualAsset {
     pub content_hash: String,
     pub mime_type: String,
     pub bytes: Arc<[u8]>,
+    pub kind: CapturedAssetKind,
+}
+
+impl CapturedVisualAsset {
+    /// Whether this asset counts toward the 25 MiB authored document allowance.
+    /// Bundled libraries and their licence notices stay outside that allowance.
+    pub const fn counts_toward_authored_limit(&self) -> bool {
+        matches!(self.kind, CapturedAssetKind::EmbeddedImage)
+    }
+
+    /// Whether this asset is served to the isolated preview page over CDP.
+    pub const fn served_in_preview(&self) -> bool {
+        matches!(
+            self.kind,
+            CapturedAssetKind::EmbeddedImage | CapturedAssetKind::BundledLibraryRuntime
+        )
+    }
 }
 
 /// One unpublished preview stored privately on the owning Server until either

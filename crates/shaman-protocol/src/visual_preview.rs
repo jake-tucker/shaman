@@ -66,9 +66,10 @@ pub const SESSION_VISUAL_ASSET_PATH: &str =
 pub const VISUAL_DOCUMENT_CONTENT_TYPES: [&str; 1] = ["text/html; charset=utf-8"];
 
 /// Content types a published visual's captured asset route may return.
-pub const VISUAL_ASSET_CONTENT_TYPES: [&str; 11] = [
+pub const VISUAL_ASSET_CONTENT_TYPES: [&str; 12] = [
     "application/javascript",
     "text/css",
+    "text/plain; charset=utf-8",
     "image/png",
     "image/jpeg",
     "image/gif",

@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "libraries": [
+    {
+      "id": "chart.js",
+      "name": "Chart.js",
+      "version": "4.6.3",
+      "homepage": "https://www.chartjs.org",
+      "upstream": {
+        "package": "chart.js",
+        "tarball_url": "https://registry.npmjs.org/chart.js/-/chart.js-4.6.3.tgz",
+        "tarball_bytes": 1689859,
+        "tarball_sha256": "669713ee97fa3712f2d7442a69e2c5f63216bbd246e45ad7009c71f0364e6db9"
+      },
+      "license": {
+        "spdx": "MIT",
+        "attribution": "Copyright (c) 2014-2024 Chart.js Contributors",
+        "tarball_path": "package/LICENSE.md",
+        "file": "chart.js/LICENSE.md",
+        "bytes": 1093,
+        "sha256": "41a84aa2caba645f966a18d9c2056b73e6d3a81d80bc0046bc0011a2634d4cce"
+      },
+      "entrypoint": "libs/chart.js/chart.umd.min.js",
+      "assets": [
+        {
+          "key": "libs/chart.js/chart.umd.min.js",
+          "file": "chart.js/chart.umd.min.js",
+          "tarball_path": "package/dist/chart.umd.min.js",
+          "mime_type": "application/javascript",
+          "kind": "script",
+          "bytes": 222343,
+          "sha256": "aa7281a46b2bee72d57d87f710ff7d4e085b6c44681b0eb79556dd2513c96ea8",
+          "required_assets": []
+        }
+      ]
+    }
+  ]
+}

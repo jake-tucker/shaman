@@ -3,27 +3,31 @@
 //! reader boundary (#1223).
 
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
 };
 
 use async_trait::async_trait;
+use diesel::prelude::*;
 use serde_json::{Value, json};
 use shaman::{
     protocol::{
         Activity, ApprovalPosture, ClaudePermissionMode, CodexApprovalPolicy, CodexSandboxMode,
         MoveDestination, MoveSessionRequest, PREVIEW_VISUAL_TOOL, PUBLISH_VISUAL_TOOL, PreviewId,
         PreviewReadiness, PublishVisualResult, PublishedVisualSummary, SessionErrorCode,
-        session_visual_document_path, session_visual_path, session_visual_still_path,
+        session_visual_asset_path, session_visual_document_path, session_visual_path,
+        session_visual_still_path,
     },
     provider::{
         ProviderActivityId, ProviderEvent, ProviderSubagentId, ProviderSubagentStatus,
         ProviderToolCallStatus, ToolCallInput, ToolCallPictures,
     },
-    server::{ServerClock, ServerTimings, SharedVisualPreviewRunner},
+    server::{ServerClock, ServerConfig, ServerTimings, SharedVisualPreviewRunner},
     visual_preview::{
+        BUNDLED_LICENSE_MIME_TYPE, BundledLibraryCatalog, CapturedAssetKind, CapturedVisualAsset,
         DEFAULT_VIEWPORT_WIDTH_PX, PNG_SIGNATURE, PreviewError, PreviewRenderOutput,
         PreviewRequest, PreviewViewportRenderOutput, VisualPreviewConfig, VisualPreviewRunner,
+        sha256_hex,
     },
 };
 use shaman_client_model::transcript::{FoldStep, MemberSummary, Opening};
@@ -1091,4 +1095,563 @@ async fn published_visual_survives_interruption_failure_move_restart_and_deletes
         .shutdown()
         .await
         .expect("shut down restarted server");
+}
+
+/// Preview runner recording the exact assets and HTML passed into each preview
+/// call so integration tests verify only requested bundled libraries are loaded.
+struct RecordingPreviewRunner {
+    calls: Arc<AtomicUsize>,
+    requests: Arc<Mutex<Vec<PreviewRequest>>>,
+}
+
+impl RecordingPreviewRunner {
+    fn new() -> (Arc<Self>, Arc<AtomicUsize>, Arc<Mutex<Vec<PreviewRequest>>>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        (
+            Arc::new(Self {
+                calls: Arc::clone(&calls),
+                requests: Arc::clone(&requests),
+            }),
+            calls,
+            requests,
+        )
+    }
+}
+
+#[async_trait]
+impl VisualPreviewRunner for RecordingPreviewRunner {
+    async fn render(
+        &self,
+        request: &PreviewRequest,
+        _timeout: Duration,
+    ) -> Result<PreviewRenderOutput, PreviewError> {
+        let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+        self.requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(request.clone());
+        let png = solid_png([0x14, 0x90, 0xc8 + ((idx * 13) % 40) as u8, 0xff]);
+        let has_chart = request
+            .assets
+            .iter()
+            .any(|asset| asset.key == "libs/chart.js/chart.umd.min.js");
+        let viewports = request
+            .viewports
+            .iter()
+            .map(|spec| PreviewViewportRenderOutput {
+                label: spec.label.clone(),
+                viewport_width: spec.width,
+                appearance: spec.appearance,
+                png: png.clone(),
+                content_width: spec.width,
+                content_height: 360,
+                captured_height: 360,
+                readiness: PreviewReadiness {
+                    chart_animation_suppressed: has_chart,
+                    ..PreviewReadiness::default()
+                },
+                console: vec![],
+                console_truncated: false,
+                exceptions: vec![],
+                exceptions_truncated: false,
+                blocked_resources: vec![],
+                blocked_resources_truncated: false,
+                missing_resources: vec![],
+                missing_resources_truncated: false,
+            })
+            .collect();
+        Ok(PreviewRenderOutput { viewports })
+    }
+}
+
+fn visual_asset_blob_hashes(state_dir: &std::path::Path, channel: &str) -> Vec<String> {
+    #[derive(QueryableByName)]
+    struct HashRow {
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        content_hash: String,
+    }
+    let db_path = ServerConfig::new(state_dir, channel)
+        .expect("server config")
+        .data_dir()
+        .join("shaman.db");
+    let mut conn =
+        SqliteConnection::establish(db_path.to_str().expect("UTF-8 db path")).expect("open db");
+    diesel::sql_query("SELECT content_hash FROM visual_asset_blobs ORDER BY content_hash")
+        .load::<HashRow>(&mut conn)
+        .expect("query visual_asset_blobs")
+        .into_iter()
+        .map(|row| row.content_hash)
+        .collect()
+}
+
+#[tokio::test]
+async fn bundled_chartjs_preview_publish_upgrade_move_dedup_and_final_deletion_lifecycle() {
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let move_dest = tempfile::tempdir().expect("move destination");
+    let channel = "broker-chartjs-lifecycle";
+
+    // Server v1 ships Shaman's real pinned Chart.js bundle.
+    let v1_catalog = BundledLibraryCatalog::bundled().clone();
+    let v1_resolved = v1_catalog
+        .resolve(
+            "libs/chart.js/chart.umd.min.js",
+            shaman::visual_preview::BundledAssetUsage::Script,
+        )
+        .expect("bundled Chart.js resolves");
+    let v1_js_bytes = v1_resolved.assets[0].bytes.to_vec();
+    let v1_js_hash = v1_resolved.assets[0].content_hash.clone();
+    let v1_lic_bytes = v1_resolved.assets[1].bytes.to_vec();
+    let v1_lic_hash = v1_resolved.assets[1].content_hash.clone();
+
+    let (clock1, _hand1) = ServerClock::manual();
+    let (runner1, runner1_calls, runner1_requests) = RecordingPreviewRunner::new();
+    let mut timings1 = timings_with_runner(runner1, clock1, VisualPreviewConfig::default());
+    timings1.visual_libraries = Some(v1_catalog);
+    let mut hosted1 = host_providers_with_timings(state_dir.path(), channel, None, timings1).await;
+    let desc1 = hosted1.server.descriptor().clone();
+    let workspace = hosted1.workspace.path().to_owned();
+
+    let (session_a, handoff_a, _prov_a) = start_session(
+        &desc1,
+        &mut hosted1.claude,
+        &workspace,
+        default_selection(&claude_models()),
+    )
+    .await;
+    let (session_b, handoff_b, _prov_b) = start_session(
+        &desc1,
+        &mut hosted1.claude,
+        &workspace,
+        default_selection(&claude_models()),
+    )
+    .await;
+
+    let mut client_a = McpClient::handed(&handoff_a);
+    client_a.initialize().await;
+    let mut client_b = McpClient::handed(&handoff_b);
+    client_b.initialize().await;
+
+    // 1. Plain HTML without library references loads ZERO bundled libraries.
+    let _plain_pv = preview_id_of(
+        &client_a
+            .call_tool(
+                PREVIEW_VISUAL_TOOL,
+                json!({ "html": "<!doctype html><p>Plain text card</p>" }),
+            )
+            .await,
+    );
+    {
+        let reqs = runner1_requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert!(
+            reqs[0].assets.is_empty(),
+            "unrequested bundled libraries must not be attached to previews"
+        );
+    }
+
+    // 2. Unknown bundled library and external CDN are rejected before calling the runner.
+    let unknown_refusal = client_a
+        .call_tool(
+            PREVIEW_VISUAL_TOOL,
+            json!({ "html": "<!doctype html><script src=\"shaman-lib://not-bundled\"></script>" }),
+        )
+        .await;
+    assert!(refusal_text(&unknown_refusal).contains("No network fallback"));
+    let cdn_refusal = client_a
+        .call_tool(
+            PREVIEW_VISUAL_TOOL,
+            json!({ "html": "<!doctype html><script src=\"https://cdn.jsdelivr.net/npm/chart.js\"></script>" }),
+        )
+        .await;
+    assert!(refusal_text(&cdn_refusal).contains("external script references are not allowed"));
+    assert_eq!(
+        runner1_calls.load(Ordering::SeqCst),
+        1,
+        "rejected library requests must never launch the preview runner"
+    );
+
+    // 3. Session A previews and publishes an offline Chart.js chart using `shaman-lib://chart.js`.
+    let chart_html_a = r#"<!doctype html>
+<html>
+<body>
+  <canvas id="bench" width="480" height="240"></canvas>
+  <script src="shaman-lib://chart.js"></script>
+  <script>new Chart(document.getElementById('bench'), { type: 'bar', data: { labels: ['A'], datasets: [{ data: [42] }] } });</script>
+</body>
+</html>"#;
+    let pv_a = preview_id_of(
+        &client_a
+            .call_tool(PREVIEW_VISUAL_TOOL, json!({ "html": chart_html_a }))
+            .await,
+    );
+    {
+        let reqs = runner1_requests.lock().unwrap();
+        let last = reqs.last().expect("chart preview recorded");
+        assert!(
+            last.html
+                .contains(r#"src="libs/chart.js/chart.umd.min.js""#),
+            "shorthand scheme must be rewritten to canonical bundled asset key"
+        );
+        assert_eq!(last.assets.len(), 2);
+        assert_eq!(last.assets[0].key, "libs/chart.js/chart.umd.min.js");
+        assert_eq!(last.assets[0].content_hash, v1_js_hash);
+        assert_eq!(
+            last.assets[0].kind,
+            CapturedAssetKind::BundledLibraryRuntime
+        );
+        assert_eq!(last.assets[1].key, "libs/chart.js/LICENSE.md");
+        assert_eq!(last.assets[1].content_hash, v1_lic_hash);
+        assert_eq!(
+            last.assets[1].kind,
+            CapturedAssetKind::BundledLibraryLicense
+        );
+    }
+
+    let pub_a = parse_publish_result(
+        &client_a
+            .call_tool(
+                PUBLISH_VISUAL_TOOL,
+                json!({
+                    "preview_id": pv_a.as_str(),
+                    "title": "Latency Chart A",
+                    "description": "Bar chart comparing latency metrics using pinned Chart.js v1.",
+                }),
+            )
+            .await,
+    );
+    assert_eq!(pub_a.assets.len(), 2);
+    assert!(
+        pub_a
+            .assets
+            .iter()
+            .any(|a| a.key == "libs/chart.js/chart.umd.min.js" && a.content_hash == v1_js_hash)
+    );
+    assert!(
+        pub_a
+            .assets
+            .iter()
+            .any(|a| a.key == "libs/chart.js/LICENSE.md" && a.content_hash == v1_lic_hash)
+    );
+
+    // 4. Session B ALSO publishes a Chart.js chart on Server v1, sharing the exact same content hash.
+    let chart_html_b = r#"<!doctype html><script src="libs/chart.js/chart.umd.min.js"></script><canvas id="b"></canvas>"#;
+    let pv_b = preview_id_of(
+        &client_b
+            .call_tool(PREVIEW_VISUAL_TOOL, json!({ "html": chart_html_b }))
+            .await,
+    );
+    let pub_b = parse_publish_result(
+        &client_b
+            .call_tool(
+                PUBLISH_VISUAL_TOOL,
+                json!({
+                    "preview_id": pv_b.as_str(),
+                    "title": "Throughput Chart B",
+                    "description": "Second session chart sharing the exact pinned Chart.js asset hash.",
+                }),
+            )
+            .await,
+    );
+    assert!(
+        pub_b
+            .assets
+            .iter()
+            .any(|a| a.key == "libs/chart.js/chart.umd.min.js" && a.content_hash == v1_js_hash)
+    );
+
+    // Verify SQLite deduplicates shared Chart.js & licence blobs across Session A and Session B.
+    let mut expected_v1_blobs = vec![v1_js_hash.clone(), v1_lic_hash.clone()];
+    expected_v1_blobs.sort();
+    assert_eq!(
+        visual_asset_blob_hashes(state_dir.path(), channel),
+        expected_v1_blobs,
+        "two sessions publishing with the same Chart.js version must share one blob row per hash"
+    );
+
+    // 5. Move Session A to a different directory.
+    let http = support::loopback_client();
+    let move_resp = http
+        .post(format!("{}/v1/sessions/{session_a}/move", desc1.base_url))
+        .bearer_auth(&desc1.token)
+        .json(&MoveSessionRequest {
+            destination: MoveDestination::Directory {
+                path: move_dest.path().to_owned(),
+            },
+        })
+        .send()
+        .await
+        .expect("move session A");
+    assert!(move_resp.status().is_success());
+
+    // 6. Upgrade! Shut down Server v1 and start Server v2 with a NEW Chart.js v2 bundle.
+    hosted1
+        .server
+        .shutdown()
+        .await
+        .expect("shut down server v1");
+
+    let v2_js_bytes =
+        b"/* Chart.js v4.99.0 upgraded */\nglobalThis.Chart = { version: '4.99.0' };\n".to_vec();
+    let v2_lic_bytes = b"MIT License (Chart.js 4.99.0 upgraded)\n".to_vec();
+    let v2_js_hash = sha256_hex(&v2_js_bytes);
+    let v2_lic_hash = sha256_hex(&v2_lic_bytes);
+    assert_ne!(v1_js_hash, v2_js_hash);
+    let v2_catalog = BundledLibraryCatalog::single_script_library(
+        "chart.js",
+        "Chart.js",
+        "4.99.0",
+        "chart.umd.min.js",
+        v2_js_bytes.clone(),
+        v2_lic_bytes.clone(),
+    )
+    .expect("build upgraded v2 Chart.js catalog");
+
+    let (clock2, _hand2) = ServerClock::manual();
+    let (runner2, _, _) = RecordingPreviewRunner::new();
+    let mut timings2 = timings_with_runner(runner2, clock2, VisualPreviewConfig::default());
+    timings2.visual_libraries = Some(v2_catalog);
+    let mut hosted2 = host_providers_with_timings(state_dir.path(), channel, None, timings2).await;
+    let desc2 = hosted2.server.descriptor().clone();
+
+    // 7. Reopen Session A's visual after Move + Upgrade: exact v1 bindings and bytes survive!
+    let client_config = shaman_managed_client::ManagedClientConfig::new(state_dir.path(), channel)
+        .expect("managed client config");
+    let shaman_managed_client::Attachment::Attached(attached_client, _) =
+        shaman_managed_client::ManagedClient::attach_if_running(client_config)
+            .await
+            .expect("attach to upgraded server")
+    else {
+        panic!("expected upgraded server to attach");
+    };
+    let commands = attached_client.session_commands();
+
+    let summary_a = commands
+        .fetch_visual_summary(session_a, &pub_a.visual_id)
+        .await
+        .expect("fetch moved session A visual summary after upgrade");
+    let a_js_binding = summary_a
+        .assets
+        .iter()
+        .find(|a| a.key == "libs/chart.js/chart.umd.min.js")
+        .expect("Chart.js binding preserved");
+    assert_eq!(a_js_binding.content_hash, v1_js_hash);
+
+    let (fetched_js_mime, fetched_js_bytes) = commands
+        .fetch_visual_asset(session_a, &pub_a.visual_id, &v1_js_hash)
+        .await
+        .expect("fetch exact v1 Chart.js asset bytes for session A");
+    assert_eq!(fetched_js_mime, "application/javascript");
+    assert_eq!(fetched_js_bytes, v1_js_bytes);
+
+    let (fetched_lic_mime, fetched_lic_bytes) = commands
+        .fetch_visual_asset(session_a, &pub_a.visual_id, &v1_lic_hash)
+        .await
+        .expect("fetch exact v1 licence notice for session A");
+    assert_eq!(fetched_lic_mime, BUNDLED_LICENSE_MIME_TYPE);
+    assert_eq!(fetched_lic_bytes, v1_lic_bytes);
+
+    let (_doc_mime, fetched_doc_a) = commands
+        .fetch_visual_document(session_a, &pub_a.visual_id)
+        .await
+        .expect("fetch published document A after upgrade");
+    let fetched_doc_a_str = String::from_utf8(fetched_doc_a).expect("UTF-8 HTML");
+    assert!(
+        fetched_doc_a_str.contains(r#"src="libs/chart.js/chart.umd.min.js""#),
+        "reopened document references exact bound asset key"
+    );
+
+    // Offline replay of Session A's visual from its persisted document + bound assets
+    // reconstructs the exact v1 Chart.js bytes with zero dependency on Server v2's catalog.
+    let replayed_assets: Vec<CapturedVisualAsset> = vec![CapturedVisualAsset {
+        key: a_js_binding.key.clone(),
+        content_hash: a_js_binding.content_hash.clone(),
+        mime_type: fetched_js_mime,
+        bytes: Arc::from(fetched_js_bytes),
+        kind: CapturedAssetKind::BundledLibraryRuntime,
+    }];
+    assert_eq!(replayed_assets[0].bytes.as_ref(), v1_js_bytes.as_slice());
+
+    // 8. A new session on upgraded Server v2 gets Chart.js v2, leaving older visuals untouched!
+    let (session_c, handoff_c, _prov_c) = start_session(
+        &desc2,
+        &mut hosted2.claude,
+        &workspace,
+        default_selection(&claude_models()),
+    )
+    .await;
+    let mut client_c = McpClient::handed(&handoff_c);
+    client_c.initialize().await;
+    let pv_c = preview_id_of(
+        &client_c
+            .call_tool(
+                PREVIEW_VISUAL_TOOL,
+                json!({ "html": "<!doctype html><script src=\"shaman-lib://chart.js\"></script><canvas></canvas>" }),
+            )
+            .await,
+    );
+    let pub_c = parse_publish_result(
+        &client_c
+            .call_tool(
+                PUBLISH_VISUAL_TOOL,
+                json!({
+                    "preview_id": pv_c.as_str(),
+                    "title": "Upgraded Chart C",
+                    "description": "New chart published after upgrading Chart.js to version 4.99.0.",
+                }),
+            )
+            .await,
+    );
+    assert!(
+        pub_c
+            .assets
+            .iter()
+            .any(|a| a.key == "libs/chart.js/chart.umd.min.js" && a.content_hash == v2_js_hash),
+        "new visual after upgrade must bind upgraded v2 Chart.js"
+    );
+    let (_, fetched_c_js) = commands
+        .fetch_visual_asset(session_c, &pub_c.visual_id, &v2_js_hash)
+        .await
+        .expect("fetch v2 Chart.js for session C");
+    assert_eq!(fetched_c_js, v2_js_bytes);
+
+    // Authorised-only asset serving:
+    // - Unauthenticated fetch -> 401
+    // - Session A asking for v2's hash (unbound to vis_a) -> 404
+    // - Session C asking for Session A's visual / v1 hash -> 404
+    let unauth = http
+        .get(format!(
+            "{}{}",
+            desc2.base_url,
+            session_visual_asset_path(session_a, &pub_a.visual_id, &v1_js_hash)
+        ))
+        .send()
+        .await
+        .expect("unauth asset fetch");
+    assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    for denied_path in [
+        session_visual_asset_path(session_a, &pub_a.visual_id, &v2_js_hash),
+        session_visual_asset_path(session_c, &pub_a.visual_id, &v1_js_hash),
+        session_visual_asset_path(session_c, &pub_c.visual_id, &v1_js_hash),
+    ] {
+        let resp = http
+            .get(format!("{}{}", desc2.base_url, denied_path))
+            .bearer_auth(&desc2.token)
+            .send()
+            .await
+            .expect("denied asset fetch");
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::NOT_FOUND,
+            "expected 404 for unauthorised asset path `{denied_path}`"
+        );
+    }
+
+    // 9. Delete Session A (1 of 2 sessions referencing v1): Session B STILL works and v1 blob remains!
+    let del_a = http
+        .delete(format!("{}/v1/sessions/{session_a}", desc2.base_url))
+        .bearer_auth(&desc2.token)
+        .send()
+        .await
+        .expect("delete session A");
+    assert!(del_a.status().is_success());
+
+    let (_, still_b_js) = commands
+        .fetch_visual_asset(session_b, &pub_b.visual_id, &v1_js_hash)
+        .await
+        .expect("session B must still read shared v1 Chart.js after deleting session A");
+    assert_eq!(still_b_js, v1_js_bytes);
+
+    let hashes_after_del_a = visual_asset_blob_hashes(state_dir.path(), channel);
+    assert!(
+        hashes_after_del_a.contains(&v1_js_hash) && hashes_after_del_a.contains(&v1_lic_hash),
+        "v1 blobs must remain while session B still references them"
+    );
+
+    // 10. Delete Session B (final session referencing v1): v1 blobs are released while v2 stays!
+    let del_b = http
+        .delete(format!("{}/v1/sessions/{session_b}", desc2.base_url))
+        .bearer_auth(&desc2.token)
+        .send()
+        .await
+        .expect("delete session B");
+    assert!(del_b.status().is_success());
+
+    let hashes_after_del_b = visual_asset_blob_hashes(state_dir.path(), channel);
+    assert!(
+        !hashes_after_del_b.contains(&v1_js_hash) && !hashes_after_del_b.contains(&v1_lic_hash),
+        "unused v1 asset blobs must be released once the final referencing session is deleted; remaining: {hashes_after_del_b:?}"
+    );
+    let mut expected_v2_blobs = vec![v2_js_hash.clone(), v2_lic_hash.clone()];
+    expected_v2_blobs.sort();
+    assert_eq!(
+        hashes_after_del_b, expected_v2_blobs,
+        "surviving session C's v2 blobs must remain intact"
+    );
+
+    let (_, still_c_js) = commands
+        .fetch_visual_asset(session_c, &pub_c.visual_id, &v2_js_hash)
+        .await
+        .expect("session C still reads its v2 Chart.js asset");
+    assert_eq!(still_c_js, v2_js_bytes);
+
+    hosted2
+        .server
+        .shutdown()
+        .await
+        .expect("shut down server v2");
+}
+
+#[tokio::test]
+async fn unverified_bundled_dependency_is_rejected_without_launching_runner_or_network() {
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let tampered = BundledLibraryCatalog::bundled()
+        .with_tampered_asset_for_tests(
+            "libs/chart.js/chart.umd.min.js",
+            b"/* tampered bytes */".to_vec(),
+        )
+        .expect("tamper chart.js");
+
+    let (clock, _hand) = ServerClock::manual();
+    let (runner, runner_calls, _) = RecordingPreviewRunner::new();
+    let mut timings = timings_with_runner(runner, clock, VisualPreviewConfig::default());
+    timings.visual_libraries = Some(tampered);
+
+    let mut hosted =
+        host_providers_with_timings(state_dir.path(), "broker-chartjs-tampered", None, timings)
+            .await;
+    let desc = hosted.server.descriptor().clone();
+    let workspace = hosted.workspace.path().to_owned();
+
+    let (_session_id, handoff, _prov) = start_session(
+        &desc,
+        &mut hosted.claude,
+        &workspace,
+        default_selection(&claude_models()),
+    )
+    .await;
+    let mut client = McpClient::handed(&handoff);
+    client.initialize().await;
+
+    let refusal = client
+        .call_tool(
+            PREVIEW_VISUAL_TOOL,
+            json!({
+                "html": "<!doctype html><script src=\"libs/chart.js/chart.umd.min.js\"></script><canvas></canvas>"
+            }),
+        )
+        .await;
+    let text = refusal_text(&refusal);
+    assert!(
+        text.contains("Rejected unverified dependency") && text.contains("No network fallback"),
+        "expected unverified dependency refusal without network fallback, got: {text}"
+    );
+    assert_eq!(
+        runner_calls.load(Ordering::SeqCst),
+        0,
+        "preview runner must not launch when bundled library verification fails"
+    );
+
+    hosted.server.shutdown().await.expect("shut down server");
 }

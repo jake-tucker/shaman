@@ -41,10 +41,10 @@ use tokio::{
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use super::{
-    CapturedVisualAsset, MAX_CAPTURE_HEIGHT_PX, MAX_CONSOLE_ENTRIES, MAX_EXCEPTION_ENTRIES,
-    MAX_RESOURCE_ISSUES, MAX_RESOURCE_URL_CHARS, PreviewError, PreviewRenderOutput, PreviewRequest,
-    PreviewViewportRenderOutput, PreviewViewportSpec, VisualPreviewRunner,
-    document_references_shaman_ready, is_valid_png, truncate_chars,
+    CapturedAssetKind, CapturedVisualAsset, MAX_CAPTURE_HEIGHT_PX, MAX_CONSOLE_ENTRIES,
+    MAX_EXCEPTION_ENTRIES, MAX_RESOURCE_ISSUES, MAX_RESOURCE_URL_CHARS, PreviewError,
+    PreviewRenderOutput, PreviewRequest, PreviewViewportRenderOutput, PreviewViewportSpec,
+    VisualPreviewRunner, document_references_shaman_ready, is_valid_png, truncate_chars,
 };
 use crate::{
     preview_browser::{
@@ -72,13 +72,15 @@ const PREVIEW_ORIGIN_URL: &str = "https://preview.shaman.invalid/index.html";
 /// denies storage, cookies, popups, forms, and top-level navigation while
 /// still allowing local JS, DOM, SVG, Canvas, and CSS animations. Captured
 /// local images are served strictly from memory under
-/// `https://preview.shaman.invalid/assets/`.
+/// `https://preview.shaman.invalid/assets/`, and only explicitly requested
+/// verified bundled libraries are served from memory under
+/// `https://preview.shaman.invalid/libs/`.
 pub const PREVIEW_CSP_HEADER: &str = "sandbox allow-scripts; \
     default-src 'none'; \
-    script-src 'unsafe-inline'; \
-    style-src 'unsafe-inline'; \
-    img-src https://preview.shaman.invalid/assets/ data: blob:; \
-    font-src data: blob:; \
+    script-src 'unsafe-inline' https://preview.shaman.invalid/libs/; \
+    style-src 'unsafe-inline' https://preview.shaman.invalid/libs/; \
+    img-src https://preview.shaman.invalid/assets/ https://preview.shaman.invalid/libs/ data: blob:; \
+    font-src https://preview.shaman.invalid/libs/ data: blob:; \
     media-src data: blob:; \
     connect-src 'none'; \
     frame-src 'none'; \
@@ -467,12 +469,50 @@ fn parse_loopback_ws_addr(ws_url: &str) -> Result<std::net::SocketAddr, PreviewE
     Ok(addr)
 }
 
+#[derive(Clone, Debug)]
+struct PreviewMemoryAsset {
+    kind: CapturedAssetKind,
+    mime_type: String,
+    body_b64: String,
+}
+
+impl PreviewMemoryAsset {
+    fn allows_resource_type(&self, resource_type: &str) -> bool {
+        match self.kind {
+            CapturedAssetKind::EmbeddedImage => {
+                matches!(resource_type, "Image" | "Media" | "Other")
+            }
+            CapturedAssetKind::BundledLibraryRuntime => {
+                let mime = self
+                    .mime_type
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                match mime.as_str() {
+                    "application/javascript" | "text/javascript" => {
+                        matches!(resource_type, "Script" | "Other")
+                    }
+                    "text/css" => matches!(resource_type, "Stylesheet" | "Other"),
+                    m if m.starts_with("font/") => matches!(resource_type, "Font" | "Other"),
+                    m if m.starts_with("image/") => {
+                        matches!(resource_type, "Image" | "Media" | "Other")
+                    }
+                    _ => resource_type == "Other",
+                }
+            }
+            CapturedAssetKind::BundledLibraryLicense => false,
+        }
+    }
+}
+
 struct CdpClient {
     ws: WsStream,
     next_id: u64,
     page_session_id: Option<String>,
     html_base64: String,
-    captured_assets: HashMap<String, (String, String)>,
+    captured_assets: HashMap<String, PreviewMemoryAsset>,
     initial_document_served: bool,
     load_fired: bool,
     ready_signaled: bool,
@@ -763,8 +803,8 @@ impl CdpClient {
                             }),
                         )
                         .await?;
-                } else if matches!(resource_type.as_str(), "Image" | "Media" | "Other")
-                    && let Some((mime_type, body_b64)) = self.captured_assets.get(&url).cloned()
+                } else if let Some(asset) = self.captured_assets.get(&url).cloned()
+                    && asset.allows_resource_type(&resource_type)
                 {
                     let _ = self
                         .send_raw(
@@ -774,12 +814,12 @@ impl CdpClient {
                                 "requestId": request_id,
                                 "responseCode": 200,
                                 "responseHeaders": [
-                                    { "name": "Content-Type", "value": mime_type },
+                                    { "name": "Content-Type", "value": asset.mime_type },
                                     { "name": "X-Content-Type-Options", "value": "nosniff" },
                                     { "name": "Cache-Control", "value": "no-store" },
                                     { "name": "Access-Control-Allow-Origin", "value": "*" },
                                 ],
-                                "body": body_b64,
+                                "body": asset.body_b64,
                             }),
                         )
                         .await?;
@@ -1542,13 +1582,21 @@ async fn measure_in_isolated_world(
     })
 }
 
-fn build_captured_asset_map(assets: &[CapturedVisualAsset]) -> HashMap<String, (String, String)> {
+fn build_captured_asset_map(assets: &[CapturedVisualAsset]) -> HashMap<String, PreviewMemoryAsset> {
     assets
         .iter()
+        .filter(|asset| asset.served_in_preview())
         .map(|asset| {
             let url = format!("{PREVIEW_ORIGIN_BASE}{}", asset.key.trim_start_matches('/'));
-            let body = base64::engine::general_purpose::STANDARD.encode(&asset.bytes);
-            (url, (asset.mime_type.clone(), body))
+            let body_b64 = base64::engine::general_purpose::STANDARD.encode(&asset.bytes);
+            (
+                url,
+                PreviewMemoryAsset {
+                    kind: asset.kind,
+                    mime_type: asset.mime_type.clone(),
+                    body_b64,
+                },
+            )
         })
         .collect()
 }
@@ -2023,7 +2071,18 @@ mod tests {
         assert!(PREVIEW_CSP_HEADER.contains("default-src 'none'"));
         assert!(
             PREVIEW_CSP_HEADER
-                .contains("img-src https://preview.shaman.invalid/assets/ data: blob:")
+                .contains("script-src 'unsafe-inline' https://preview.shaman.invalid/libs/")
+        );
+        assert!(
+            PREVIEW_CSP_HEADER
+                .contains("style-src 'unsafe-inline' https://preview.shaman.invalid/libs/")
+        );
+        assert!(PREVIEW_CSP_HEADER.contains(
+            "img-src https://preview.shaman.invalid/assets/ https://preview.shaman.invalid/libs/ data: blob:"
+        ));
+        assert!(
+            PREVIEW_CSP_HEADER
+                .contains("font-src https://preview.shaman.invalid/libs/ data: blob:")
         );
         assert!(PREVIEW_CSP_HEADER.contains("connect-src 'none'"));
         assert!(PREVIEW_CSP_HEADER.contains("frame-src 'none'"));
@@ -2031,21 +2090,52 @@ mod tests {
 
     #[test]
     fn captured_asset_map_keys_synthetic_origin_urls_from_memory() {
-        let map = build_captured_asset_map(&[CapturedVisualAsset {
-            key: "assets/deadbeef.png".to_owned(),
-            content_hash: "deadbeef".to_owned(),
-            mime_type: "image/png".to_owned(),
-            bytes: Arc::from(&b"png-bytes"[..]),
-        }]);
-        let (mime, body) = map
+        let map = build_captured_asset_map(&[
+            CapturedVisualAsset {
+                key: "assets/deadbeef.png".to_owned(),
+                content_hash: "deadbeef".to_owned(),
+                mime_type: "image/png".to_owned(),
+                bytes: Arc::from(&b"png-bytes"[..]),
+                kind: CapturedAssetKind::EmbeddedImage,
+            },
+            CapturedVisualAsset {
+                key: "libs/chart.js/chart.umd.min.js".to_owned(),
+                content_hash: "cafebabe".to_owned(),
+                mime_type: "application/javascript".to_owned(),
+                bytes: Arc::from(&b"window.Chart = {};"[..]),
+                kind: CapturedAssetKind::BundledLibraryRuntime,
+            },
+            CapturedVisualAsset {
+                key: "libs/chart.js/LICENSE.md".to_owned(),
+                content_hash: "01234567".to_owned(),
+                mime_type: "text/plain; charset=utf-8".to_owned(),
+                bytes: Arc::from(&b"MIT"[..]),
+                kind: CapturedAssetKind::BundledLibraryLicense,
+            },
+        ]);
+        let img = map
             .get("https://preview.shaman.invalid/assets/deadbeef.png")
-            .expect("synthetic origin URL registered");
-        assert_eq!(mime, "image/png");
+            .expect("synthetic origin image URL registered");
+        assert_eq!(img.mime_type, "image/png");
+        assert!(img.allows_resource_type("Image"));
+        assert!(!img.allows_resource_type("Script"));
         assert_eq!(
             base64::engine::general_purpose::STANDARD
-                .decode(body)
+                .decode(&img.body_b64)
                 .unwrap(),
             b"png-bytes"
+        );
+
+        let js = map
+            .get("https://preview.shaman.invalid/libs/chart.js/chart.umd.min.js")
+            .expect("synthetic origin bundled script URL registered");
+        assert_eq!(js.mime_type, "application/javascript");
+        assert!(js.allows_resource_type("Script"));
+        assert!(!js.allows_resource_type("Image"));
+
+        assert!(
+            !map.contains_key("https://preview.shaman.invalid/libs/chart.js/LICENSE.md"),
+            "licence notices are persisted for publication/export and not exposed to preview pages"
         );
     }
 

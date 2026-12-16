@@ -47,9 +47,13 @@ objects with \"width\" 240-1600, optional \"appearance\" \"light\"/\"dark\", and
 viewport supplies the still preview if you publish the returned preview_id with publish_visual. \
 Permitted local PNG, JPEG, GIF, and WebP images within the session's scope (up to 10 MiB each; \
 25 MiB complete document excluding bundled libraries) are captured at preview time so the visual \
-remains independent of later file edits or deletions. Arbitrary local references and unapproved \
-external scripts or styles are rejected; when scope cannot be established, pass inline HTML with \
-inline assets. Readiness is detected automatically within a bounded deadline; pages may inspect \
+remains independent of later file edits or deletions. Bundled server libraries may be referenced \
+offline without network access (Chart.js via `<script src=\"libs/chart.js/chart.umd.min.js\">` or \
+`shaman-lib://chart.js`); only requested library resources are resolved locally and they stay \
+outside the 25 MiB authored document allowance. Arbitrary local references, unknown or unverified \
+dependencies, and unapproved external scripts or styles are rejected without network fallback; when \
+scope cannot be established, pass inline HTML with inline assets or bundled libraries. Readiness is \
+detected automatically within a bounded deadline; pages may inspect \
 `window.shaman.isPreview` (`true`) and `window.shaman.appearance` (`\"light\"` or `\"dark\"`) and \
 optionally call `window.shaman.ready()` once a meaningful frame is drawn. Continuously animated \
 pages settle cleanly into a useful still, and Chart.js entrance animations are suppressed \
@@ -70,9 +74,11 @@ pub(super) fn input_schema() -> Value {
                 "type": "string",
                 "description": format!(
                     "Self-contained inline HTML document to render in isolation (UTF-8, up to {} KiB). \
-                     Provide either `html` or `file_path`, never both. Must not depend on external \
-                     scripts/styles, arbitrary local files, or viewport-height sizing units \
-                     ({VIEWPORT_HEIGHT_UNITS_DISPLAY}).",
+                     Provide either `html` or `file_path`, never both. May reference bundled server \
+                     libraries offline (such as `libs/chart.js/chart.umd.min.js` or \
+                     `shaman-lib://chart.js`). Must not depend on unapproved external scripts/styles, \
+                     unknown or unverified dependencies, arbitrary local files, or viewport-height \
+                     sizing units ({VIEWPORT_HEIGHT_UNITS_DISPLAY}).",
                     MAX_INLINE_HTML_BYTES / 1024
                 ),
             },

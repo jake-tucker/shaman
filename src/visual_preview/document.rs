@@ -20,7 +20,7 @@
 //!    (`<script src>`, `<link href>`, CSS `@import`).
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::File,
     io::{self, Read},
     path::{Component, Path, PathBuf},
@@ -28,7 +28,8 @@ use std::{
 };
 
 use super::{
-    CapturedVisualAsset, PreviewError,
+    CapturedAssetKind, CapturedVisualAsset, PreviewError,
+    libraries::{BundledAssetUsage, BundledLibraryCatalog, LibraryResolveError},
     validation::{
         self, advance_past_html_comment, advance_past_tag_end, find_closing_tag, find_subslice,
         is_css_ident_char,
@@ -153,12 +154,31 @@ pub struct PreparedPreviewDocument {
 
 /// Validates input parameters, loads file-backed HTML within `scope` when
 /// requested, rejects viewport-height loops, arbitrary local references, and
-/// unapproved external scripts/styles, and captures every permitted local
-/// PNG/JPEG/GIF/WebP image into [`PreparedPreviewDocument`].
+/// unapproved external scripts/styles, resolves any requested bundled library
+/// assets against the server's verified [`BundledLibraryCatalog`], and captures
+/// every permitted local PNG/JPEG/GIF/WebP image into
+/// [`PreparedPreviewDocument`].
 pub fn prepare_preview_document(
     input: &PreviewInput,
     viewport_width: u32,
     scope: Result<&PreviewFileScope, &str>,
+) -> Result<PreparedPreviewDocument, PreviewError> {
+    prepare_preview_document_with_catalog(
+        input,
+        viewport_width,
+        scope,
+        BundledLibraryCatalog::bundled(),
+    )
+}
+
+/// Like [`prepare_preview_document`], resolving bundled library references
+/// against an explicit [`BundledLibraryCatalog`] (injectable for testing
+/// library upgrades and unverified dependency rejection).
+pub fn prepare_preview_document_with_catalog(
+    input: &PreviewInput,
+    viewport_width: u32,
+    scope: Result<&PreviewFileScope, &str>,
+    libraries: &BundledLibraryCatalog,
 ) -> Result<PreparedPreviewDocument, PreviewError> {
     let (raw_html, base_dir) = match input {
         PreviewInput::InlineHtml(html) => {
@@ -214,7 +234,7 @@ pub fn prepare_preview_document(
         }
     };
 
-    let mut capturer = AssetCapturer::new(scope, base_dir.as_deref(), raw_html.len());
+    let mut capturer = AssetCapturer::new(scope, base_dir.as_deref(), raw_html.len(), libraries);
     let rewritten_html = rewrite_html_document(&raw_html, &mut capturer)?;
 
     let total_bytes = rewritten_html
@@ -524,16 +544,20 @@ fn open_nonblocking_nofollow(path: &Path) -> io::Result<File> {
 }
 
 /// Stateful capturer deduplicating local image blobs by canonical path (before
-/// reading/hashing) and by content hash, while enforcing the 10 MiB per-image,
-/// 25 MiB complete-document, and [`MAX_LOCAL_IMAGE_REFERENCES`] budgets.
+/// reading/hashing) and by content hash, resolving requested bundled library
+/// assets from the verified catalog without charging them against the 25 MiB
+/// authored document allowance, and enforcing the 10 MiB per-image, 25 MiB
+/// complete-authored-document, and [`MAX_LOCAL_IMAGE_REFERENCES`] budgets.
 struct AssetCapturer<'a> {
     scope: Result<&'a PreviewFileScope, &'a str>,
     base_dir: Option<&'a Path>,
+    libraries: &'a BundledLibraryCatalog,
     html_bytes: usize,
     captured_bytes_total: usize,
     references_processed: usize,
     by_canonical_path: HashMap<PathBuf, String>,
     by_hash: HashMap<String, String>,
+    bundled_keys: HashSet<String>,
     assets: Vec<CapturedVisualAsset>,
     #[cfg(test)]
     files_read: usize,
@@ -544,19 +568,51 @@ impl<'a> AssetCapturer<'a> {
         scope: Result<&'a PreviewFileScope, &'a str>,
         base_dir: Option<&'a Path>,
         html_bytes: usize,
+        libraries: &'a BundledLibraryCatalog,
     ) -> Self {
         Self {
             scope,
             base_dir,
+            libraries,
             html_bytes,
             captured_bytes_total: 0,
             references_processed: 0,
             by_canonical_path: HashMap::new(),
             by_hash: HashMap::new(),
+            bundled_keys: HashSet::new(),
             assets: Vec::new(),
             #[cfg(test)]
             files_read: 0,
         }
+    }
+
+    /// Resolves a bundled library reference against the verified catalog,
+    /// binds only the requested asset (plus declared companion assets and the
+    /// library's licence notice), and returns its canonical relative key
+    /// (`libs/<library>/<asset>`). Bundled library bytes stay outside the
+    /// 25 MiB authored document allowance.
+    fn capture_bundled_library(
+        &mut self,
+        reference: &str,
+        usage: BundledAssetUsage,
+    ) -> Result<String, PreviewError> {
+        let resolved = self
+            .libraries
+            .resolve(reference, usage)
+            .map_err(|err| match err {
+                LibraryResolveError::Unknown { reference, detail } => {
+                    PreviewError::UnknownBundledLibrary { reference, detail }
+                }
+                LibraryResolveError::Unverified { reference, detail } => {
+                    PreviewError::UnverifiedDependency { reference, detail }
+                }
+            })?;
+        for asset in resolved.assets {
+            if self.bundled_keys.insert(asset.key.clone()) {
+                self.assets.push(asset);
+            }
+        }
+        Ok(resolved.canonical_key)
     }
 
     /// Captures a local image reference (PNG, JPEG, GIF, or WebP) within the
@@ -642,6 +698,7 @@ impl<'a> AssetCapturer<'a> {
             content_hash,
             mime_type: descriptor.mime_type,
             bytes: Arc::from(bytes),
+            kind: CapturedAssetKind::EmbeddedImage,
         });
         Ok(key)
     }
@@ -1110,10 +1167,48 @@ fn rewrite_tag_attributes(
 
         match (lower_tag.as_str(), lower_attr.as_str()) {
             ("script", "src" | "href" | "xlink:href") if !trimmed.is_empty() => {
-                return Err(reject_script_reference(trimmed));
+                if BundledLibraryCatalog::looks_like_bundled_reference(trimmed) {
+                    let canonical =
+                        capturer.capture_bundled_library(trimmed, BundledAssetUsage::Script)?;
+                    if canonical != trimmed {
+                        replacements.push((
+                            attr.full_value_span.clone(),
+                            format_quoted_attr(&canonical, attr.quote),
+                        ));
+                    }
+                } else {
+                    return Err(reject_script_reference(trimmed));
+                }
             }
             ("link", "href") if !trimmed.is_empty() => {
-                check_link_reference(trimmed, link_rel.as_deref())?;
+                if BundledLibraryCatalog::looks_like_bundled_reference(trimmed) {
+                    let rel_tokens: Vec<&str> = link_rel
+                        .as_deref()
+                        .unwrap_or_default()
+                        .split_whitespace()
+                        .collect();
+                    let usage = if rel_tokens.contains(&"stylesheet") {
+                        BundledAssetUsage::Style
+                    } else if rel_tokens.contains(&"modulepreload") {
+                        BundledAssetUsage::Script
+                    } else {
+                        return Err(PreviewError::DisallowedReference {
+                            reference: trimmed.to_owned(),
+                            detail: "bundled library `<link>` references must use \
+                                     `rel=\"stylesheet\"` or `rel=\"modulepreload\"`"
+                                .to_owned(),
+                        });
+                    };
+                    let canonical = capturer.capture_bundled_library(trimmed, usage)?;
+                    if canonical != trimmed {
+                        replacements.push((
+                            attr.full_value_span.clone(),
+                            format_quoted_attr(&canonical, attr.quote),
+                        ));
+                    }
+                } else {
+                    check_link_reference(trimmed, link_rel.as_deref())?;
+                }
             }
             ("base", "href") if !trimmed.is_empty() => {
                 return Err(PreviewError::DisallowedReference {
@@ -1221,13 +1316,15 @@ fn reject_script_reference(reference: &str) -> PreviewError {
         UrlKind::External => PreviewError::DisallowedReference {
             reference: reference.to_owned(),
             detail: "unapproved external script references are not allowed; inline your script \
-                     inside `<script>...</script>` instead"
+                     inside `<script>...</script>` or use a bundled server library such as \
+                     `libs/chart.js/chart.umd.min.js`"
                 .to_owned(),
         },
         _ => PreviewError::DisallowedReference {
             reference: reference.to_owned(),
             detail: "arbitrary local or external script references are not allowed; inline your \
-                     script inside `<script>...</script>` instead"
+                     script inside `<script>...</script>` or use a bundled server library such as \
+                     `libs/chart.js/chart.umd.min.js`"
                 .to_owned(),
         },
     }
@@ -1458,7 +1555,20 @@ fn rewrite_css(css: &str, capturer: &mut AssetCapturer<'_>) -> Result<String, Pr
             }
             let rule_name = &css[rule_start..rule_end];
             if rule_name.eq_ignore_ascii_case("import") {
-                let target = extract_css_import_target(css, rule_end);
+                if let Some((target, target_start, target_end)) =
+                    extract_css_import_target_span(css, rule_end)
+                    && BundledLibraryCatalog::looks_like_bundled_reference(&target)
+                {
+                    let canonical =
+                        capturer.capture_bundled_library(&target, BundledAssetUsage::Style)?;
+                    out.push_str(&css[i..target_start]);
+                    out.push_str("url(");
+                    out.push_str(&canonical);
+                    out.push(')');
+                    i = target_end;
+                    continue;
+                }
+                let target = extract_css_import_target_span(css, rule_end).map(|(t, _, _)| t);
                 let reference = target.unwrap_or_else(|| "@import".to_owned());
                 return Err(match classify_url(&reference) {
                     UrlKind::External => PreviewError::DisallowedReference {
@@ -1491,6 +1601,20 @@ fn rewrite_css(css: &str, capturer: &mut AssetCapturer<'_>) -> Result<String, Pr
             let (raw_url, end_after_paren) = parse_css_url(css, i);
             let trimmed = raw_url.trim();
             let in_font_face = font_face_brace_depth.is_some();
+
+            if BundledLibraryCatalog::looks_like_bundled_reference(trimmed) {
+                let usage = if in_font_face {
+                    BundledAssetUsage::Font
+                } else {
+                    BundledAssetUsage::Asset
+                };
+                let canonical = capturer.capture_bundled_library(trimmed, usage)?;
+                out.push_str("url(");
+                out.push_str(&canonical);
+                out.push(')');
+                i = end_after_paren;
+                continue;
+            }
 
             match classify_url(trimmed) {
                 UrlKind::Local(kind) => {
@@ -1533,7 +1657,7 @@ fn rewrite_css(css: &str, capturer: &mut AssetCapturer<'_>) -> Result<String, Pr
     Ok(out)
 }
 
-fn extract_css_import_target(css: &str, mut i: usize) -> Option<String> {
+fn extract_css_import_target_span(css: &str, mut i: usize) -> Option<(String, usize, usize)> {
     let bytes = css.as_bytes();
     loop {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
@@ -1555,11 +1679,11 @@ fn extract_css_import_target(css: &str, mut i: usize) -> Option<String> {
         } else {
             &css[i + 1..end]
         };
-        return Some(unescape_css_string(inner));
+        return Some((unescape_css_string(inner), i, end));
     }
     if i + 4 <= bytes.len() && bytes[i..i + 4].eq_ignore_ascii_case(b"url(") {
-        let (url, _) = parse_css_url(css, i);
-        return Some(url);
+        let (url, end) = parse_css_url(css, i);
+        return Some((url, i, end));
     }
     None
 }
@@ -2438,6 +2562,7 @@ mod tests {
             Ok(&scope),
             Some(scope.execution_directory()),
             repeated_html.len(),
+            BundledLibraryCatalog::bundled(),
         );
         let rewritten =
             rewrite_html_document(&repeated_html, &mut capturer).expect("repeated refs succeed");
@@ -2455,6 +2580,140 @@ mod tests {
             prepare_preview_document(&PreviewInput::InlineHtml(too_many_html), 760, Ok(&scope))
                 .expect_err("too many local image references must be rejected");
         assert!(matches!(err, PreviewError::InvalidInput(_)), "{err:?}");
+    }
+
+    #[test]
+    fn resolves_only_requested_bundled_chartjs_without_scope_and_rejects_unknown_or_unverified() {
+        // 1. Document without any bundled library request attaches zero bundled assets.
+        let plain = prepare_preview_document(
+            &PreviewInput::InlineHtml("<p>no libraries</p>".to_owned()),
+            760,
+            Err("no scope"),
+        )
+        .expect("plain HTML succeeds without scope");
+        assert!(plain.assets.is_empty());
+
+        // 2. Inline HTML requesting Chart.js via shorthand or canonical path works
+        //    even without filesystem scope, rewrites to canonical `libs/chart.js/chart.umd.min.js`,
+        //    and deduplicates repeated `<script>` tags.
+        let html = r#"<!doctype html>
+            <script src="shaman-lib://chart.js"></script>
+            <script src="./libs/chart.js/chart.umd.min.js"></script>
+            <canvas id="c"></canvas>"#;
+        let prepared = prepare_preview_document(
+            &PreviewInput::InlineHtml(html.to_owned()),
+            760,
+            Err("no scope"),
+        )
+        .expect("bundled Chart.js resolves offline without filesystem scope");
+        assert_eq!(
+            prepared
+                .html
+                .matches(r#"src="libs/chart.js/chart.umd.min.js""#)
+                .count(),
+            2
+        );
+        assert!(!prepared.html.contains("shaman-lib://"));
+        assert_eq!(prepared.assets.len(), 2);
+        assert_eq!(prepared.assets[0].key, "libs/chart.js/chart.umd.min.js");
+        assert_eq!(
+            prepared.assets[0].kind,
+            CapturedAssetKind::BundledLibraryRuntime
+        );
+        assert!(!prepared.assets[0].counts_toward_authored_limit());
+        assert!(prepared.assets[0].served_in_preview());
+        assert_eq!(prepared.assets[1].key, "libs/chart.js/LICENSE.md");
+        assert_eq!(
+            prepared.assets[1].kind,
+            CapturedAssetKind::BundledLibraryLicense
+        );
+        assert!(!prepared.assets[1].counts_toward_authored_limit());
+        assert!(!prepared.assets[1].served_in_preview());
+
+        // 3. Unknown bundled library or path traversal is rejected without fallback.
+        for bad in [
+            r#"<script src="libs/unknown/foo.js"></script>"#,
+            r#"<script src="shaman-lib://jquery"></script>"#,
+            r#"<script src="libs/chart.js/nonexistent.js"></script>"#,
+            r#"<script src="libs/chart.js/../secret.js"></script>"#,
+            r#"<link rel="stylesheet" href="libs/chart.js/chart.umd.min.js">"#,
+            r#"<style>@import "libs/unknown/style.css";</style>"#,
+        ] {
+            let err = prepare_preview_document(
+                &PreviewInput::InlineHtml(bad.to_owned()),
+                760,
+                Err("no scope"),
+            )
+            .expect_err(&format!("expected rejection for `{bad}`"));
+            assert!(
+                matches!(err, PreviewError::UnknownBundledLibrary { .. }),
+                "expected UnknownBundledLibrary for `{bad}`, got {err:?}"
+            );
+        }
+
+        // 4. External CDN script is still rejected without network fallback.
+        let cdn_err = prepare_preview_document(
+            &PreviewInput::InlineHtml(
+                r#"<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>"#.to_owned(),
+            ),
+            760,
+            Err("no scope"),
+        )
+        .expect_err("external CDN script must be rejected");
+        assert!(
+            matches!(cdn_err, PreviewError::DisallowedReference { .. }),
+            "{cdn_err:?}"
+        );
+
+        // 5. Tampered/unverified bundled asset fails integrity verification without fallback.
+        let tampered = BundledLibraryCatalog::bundled()
+            .with_tampered_asset_for_tests(
+                "libs/chart.js/chart.umd.min.js",
+                b"window.Chart = 'corrupted';".to_vec(),
+            )
+            .expect("tamper chart.js");
+        let unverified = prepare_preview_document_with_catalog(
+            &PreviewInput::InlineHtml(
+                r#"<script src="libs/chart.js/chart.umd.min.js"></script>"#.to_owned(),
+            ),
+            760,
+            Err("no scope"),
+            &tampered,
+        )
+        .expect_err("tampered library asset must be rejected");
+        assert!(
+            matches!(unverified, PreviewError::UnverifiedDependency { .. }),
+            "{unverified:?}"
+        );
+    }
+
+    #[test]
+    fn bundled_libraries_stay_outside_the_25_mib_authored_document_allowance() {
+        // Construct a valid bundled library larger than MAX_PUBLISHED_VISUAL_BYTES (25 MiB + 1 KiB)
+        // to prove bundled library bytes are never charged against the authored 25 MiB limit.
+        let huge_lib_bytes = vec![b' '; MAX_PUBLISHED_VISUAL_BYTES + 1024];
+        let catalog = BundledLibraryCatalog::single_script_library(
+            "huge-lib",
+            "HugeLib",
+            "1.0.0",
+            "huge.min.js",
+            huge_lib_bytes,
+            b"MIT License".to_vec(),
+        )
+        .expect("build huge synthetic catalog");
+
+        let prepared = prepare_preview_document_with_catalog(
+            &PreviewInput::InlineHtml(
+                r#"<!doctype html><script src="libs/huge-lib/huge.min.js"></script><p>ok</p>"#
+                    .to_owned(),
+            ),
+            760,
+            Err("no scope"),
+            &catalog,
+        )
+        .expect("bundled library larger than 25 MiB must stay outside authored document budget");
+        assert_eq!(prepared.assets.len(), 2);
+        assert!(prepared.assets[0].bytes.len() > MAX_PUBLISHED_VISUAL_BYTES);
     }
 
     #[test]

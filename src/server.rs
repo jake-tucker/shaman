@@ -556,6 +556,9 @@ pub struct ServerTimings {
     /// Injectable headless browser runner for `preview_visual` (`None` uses the
     /// real sandboxed Chrome Headless Shell managed beneath `data_dir`).
     pub visual_preview_runner: Option<SharedVisualPreviewRunner>,
+    /// Injectable bundled visual library catalog (`None` uses the verified
+    /// catalog compiled into this server).
+    pub visual_libraries: Option<crate::visual_preview::BundledLibraryCatalog>,
     /// Injectable managed preview browser manager for exercising controlled
     /// downloads, verification, coalescing, and policy transitions without
     /// fetching from the public internet.
@@ -667,6 +670,7 @@ impl Default for ServerTimings {
             wsl_env_binary: None,
             identity_test_override: None,
             visual_preview_runner: None,
+            visual_libraries: None,
             preview_browser: None,
             preview_network_policy: None,
             visual_preview_progress_interval:
@@ -2893,6 +2897,9 @@ async fn started(
     )
     .with_storage(repository.clone())
     .with_settings(settings.subscribe());
+    if let Some(libraries) = timings.visual_libraries.clone() {
+        visual_previews = visual_previews.with_library_catalog(libraries);
+    }
     if let Some(browser_manager) = preview_browser_manager {
         visual_previews = visual_previews.with_browser_preparer(
             crate::visual_preview::PreviewBrowserPreparer::new(

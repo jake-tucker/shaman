@@ -403,7 +403,8 @@
           "image/png",
           "image/svg+xml",
           "image/webp",
-          "text/css"
+          "text/css",
+          "text/plain; charset=utf-8"
         ]
       }
     },

@@ -383,6 +383,7 @@ async fn real_browser_captures_useful_screenshots_diagnostics_and_enforces_stric
         content_hash: "0123456789abcdef".to_owned(),
         mime_type: "image/png".to_owned(),
         bytes: Arc::from(swatch_png.as_slice()),
+        kind: shaman::visual_preview::CapturedAssetKind::EmbeddedImage,
     };
     let with_asset_html = r#"<!doctype html>
 <html>
@@ -810,6 +811,7 @@ async fn real_browser_captures_useful_screenshots_diagnostics_and_enforces_stric
         content_hash: "fedcba9876543210".to_owned(),
         mime_type: "image/png".to_owned(),
         bytes: Arc::from(swatch_png.as_slice()),
+        kind: shaman::visual_preview::CapturedAssetKind::EmbeddedImage,
     };
     let incomplete_load_html = r#"<!doctype html>
 <html>
@@ -924,4 +926,283 @@ async fn real_browser_captures_useful_screenshots_diagnostics_and_enforces_stric
         assert!(vp.readiness.timed_out);
         assert!(vp.png.len() > 100);
     }
+}
+
+#[tokio::test]
+#[ignore = "uses real sandboxed Chrome Headless Shell to verify offline bundled Chart.js rendering, animation suppression, unrequested-library blocking, and older-version replay; set SHAMAN_PREVIEW_BROWSER_SMOKE=1"]
+async fn real_browser_renders_bundled_chartjs_offline_with_animation_suppressed_and_replays_older_version()
+ {
+    if !gate_enabled() {
+        eprintln!("skipping bundled Chart.js smoke test: set {GATE}=1 to run");
+        return;
+    }
+
+    let (_temp_dir, manager) = ensure_real_browser().await;
+    let runner = RealVisualPreviewRunner::new(manager);
+
+    // Live loopback HTTP trap to guarantee zero outbound network traffic.
+    let trap_hits = Arc::new(AtomicUsize::new(0));
+    let trap_hits_route = Arc::clone(&trap_hits);
+    let trap_app = Router::new().fallback(any(move || {
+        let hits = Arc::clone(&trap_hits_route);
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            "EXFILTRATED"
+        }
+    }));
+    let trap_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind trap listener");
+    let trap_task = tokio::spawn(async move { axum::serve(trap_listener, trap_app).await });
+
+    // 1. Real bundled Chart.js 4.6.3 bar chart with a 2500 ms entrance animation
+    //    renders full bars immediately offline with animation suppressed.
+    let chart_html = r##"<!doctype html>
+<html>
+<head>
+<style>
+  body { margin: 0; padding: 20px; background: #ffffff; font-family: sans-serif; }
+  .wrap { width: 680px; height: 320px; }
+</style>
+</head>
+<body>
+  <div class="wrap"><canvas id="chart" width="680" height="320"></canvas></div>
+  <script src="shaman-lib://chart.js"></script>
+  <script>
+    console.log('chart-version=' + (window.Chart && window.Chart.version));
+    new Chart(document.getElementById('chart').getContext('2d'), {
+      type: 'bar',
+      data: {
+        labels: ['Alpha', 'Beta', 'Gamma'],
+        datasets: [{
+          label: 'Throughput',
+          data: [95, 80, 90],
+          backgroundColor: ['#e11d48', '#2563eb', '#16a34a'],
+          borderWidth: 0
+        }]
+      },
+      options: {
+        responsive: false,
+        animation: { duration: 2500 },
+        scales: { y: { beginAtZero: true, max: 100 } }
+      }
+    });
+  </script>
+</body>
+</html>"##;
+
+    let prepared = shaman::visual_preview::prepare_preview_document(
+        &shaman::visual_preview::PreviewInput::InlineHtml(chart_html.to_owned()),
+        DEFAULT_VIEWPORT_WIDTH_PX,
+        Err("no scope needed for bundled libraries"),
+    )
+    .expect("prepare bundled Chart.js document");
+    assert!(
+        prepared
+            .html
+            .contains(r#"src="libs/chart.js/chart.umd.min.js""#),
+        "shorthand reference should be rewritten to canonical bundled asset key"
+    );
+
+    let rendered = runner
+        .render(
+            &PreviewRequest::single(
+                prepared.html.clone(),
+                DEFAULT_VIEWPORT_WIDTH_PX,
+                PreviewAppearance::Light,
+                prepared.assets.clone(),
+            ),
+            Duration::from_secs(20),
+        )
+        .await
+        .expect("real sandboxed Chrome renders bundled Chart.js offline");
+    let vp = &rendered.viewports[0];
+
+    let expected_version = shaman::visual_preview::BundledLibraryCatalog::bundled()
+        .library("chart.js")
+        .expect("bundled Chart.js")
+        .version
+        .clone();
+    assert!(
+        vp.exceptions.is_empty(),
+        "real bundled Chart.js chart must run without script exceptions: {:?}",
+        vp.exceptions
+    );
+    assert!(
+        vp.blocked_resources.is_empty() && vp.missing_resources.is_empty(),
+        "real bundled Chart.js chart must load cleanly offline with zero blocked/missing resources: {:?}",
+        (&vp.blocked_resources, &vp.missing_resources)
+    );
+    assert!(
+        vp.console.iter().any(|entry| entry
+            .text
+            .contains(&format!("chart-version={expected_version}"))),
+        "expected bundled Chart.js version {expected_version} in console: {:?}",
+        vp.console
+    );
+    assert!(
+        vp.readiness.chart_animation_suppressed,
+        "expected real Chart.js entrance animation suppression to trigger"
+    );
+
+    let decoded = image::load_from_memory(&vp.png)
+        .expect("decode real Chart.js PNG")
+        .to_rgba8();
+    let has_crimson = decoded
+        .pixels()
+        .any(|p| p.0[0] > 190 && p.0[1] < 60 && p.0[2] < 100);
+    let has_blue = decoded
+        .pixels()
+        .any(|p| p.0[2] > 190 && p.0[0] < 80 && p.0[1] < 130);
+    let has_green = decoded
+        .pixels()
+        .any(|p| p.0[1] > 140 && p.0[0] < 60 && p.0[2] < 100);
+    assert!(
+        has_crimson && has_blue && has_green,
+        "expected all three Chart.js bars (crimson={has_crimson}, blue={has_blue}, green={has_green}) rendered immediately with entrance animation suppressed"
+    );
+
+    // 2. Unrequested library isolation: a document that did NOT request Chart.js
+    //    cannot dynamically load `libs/chart.js/chart.umd.min.js`.
+    let unrequested_html = r#"<!doctype html>
+<html>
+<body>
+  <div id="status">pending</div>
+  <script>
+    const s = document.createElement('script');
+    s.src = 'libs/chart.js/chart.umd.min.js';
+    s.onload = () => console.log('UNREQUESTED-LOADED');
+    s.onerror = () => console.log('unrequested-blocked:' + typeof window.Chart);
+    document.body.appendChild(s);
+  </script>
+</body>
+</html>"#;
+    let unrequested_prepared = shaman::visual_preview::prepare_preview_document(
+        &shaman::visual_preview::PreviewInput::InlineHtml(unrequested_html.to_owned()),
+        DEFAULT_VIEWPORT_WIDTH_PX,
+        Err("no scope"),
+    )
+    .expect("prepare unrequested script document");
+    assert!(unrequested_prepared.assets.is_empty());
+
+    let unrequested_res = runner
+        .render(
+            &PreviewRequest::single(
+                unrequested_prepared.html,
+                DEFAULT_VIEWPORT_WIDTH_PX,
+                PreviewAppearance::Light,
+                unrequested_prepared.assets,
+            ),
+            Duration::from_secs(20),
+        )
+        .await
+        .expect("unrequested library probe renders");
+    let unreq_vp = &unrequested_res.viewports[0];
+    assert!(
+        !unreq_vp.blocked_resources.is_empty(),
+        "dynamically loading an unrequested bundled library must be blocked"
+    );
+    assert!(
+        !unreq_vp
+            .console
+            .iter()
+            .any(|e| e.text.contains("UNREQUESTED-LOADED")),
+        "unrequested bundled library must never execute: {:?}",
+        unreq_vp.console
+    );
+
+    // 3. Offline replay with an older pinned library version after a server upgrade:
+    //    bindings captured under an older Chart.js catalog replay offline with that
+    //    exact older version even though the server now ships a newer Chart.js.
+    let older_chart_js = br##"
+(function () {
+  function OlderChart(ctx) {
+    ctx.fillStyle = '#ea580c';
+    ctx.fillRect(20, 20, 240, 80);
+  }
+  OlderChart.version = '4.0.0-pinned-older';
+  OlderChart.defaults = { animation: { duration: 1000 } };
+  OlderChart.register = function () {};
+  window.Chart = OlderChart;
+})();
+"##
+    .to_vec();
+    let older_catalog = shaman::visual_preview::BundledLibraryCatalog::single_script_library(
+        "chart.js",
+        "Chart.js",
+        "4.0.0-pinned-older",
+        "chart.umd.min.js",
+        older_chart_js,
+        b"MIT License (older)".to_vec(),
+    )
+    .expect("build older Chart.js catalog");
+    let older_html = r#"<!doctype html>
+<html>
+<body style="margin:0; padding:16px; background:#ffffff;">
+  <canvas id="old" width="300" height="120"></canvas>
+  <script src="libs/chart.js/chart.umd.min.js"></script>
+  <script>
+    console.log('replayed-version=' + window.Chart.version);
+    new Chart(document.getElementById('old').getContext('2d'), { type: 'bar', data: {} });
+  </script>
+</body>
+</html>"#;
+    let older_prepared = shaman::visual_preview::prepare_preview_document_with_catalog(
+        &shaman::visual_preview::PreviewInput::InlineHtml(older_html.to_owned()),
+        DEFAULT_VIEWPORT_WIDTH_PX,
+        Err("no scope"),
+        &older_catalog,
+    )
+    .expect("prepare older chart document");
+
+    // Replay the captured `(html, assets)` directly offline (completely independent
+    // of the server's newer bundled Chart.js 4.6.3).
+    let replay_res = runner
+        .render(
+            &PreviewRequest::single(
+                older_prepared.html,
+                DEFAULT_VIEWPORT_WIDTH_PX,
+                PreviewAppearance::Light,
+                older_prepared.assets,
+            ),
+            Duration::from_secs(20),
+        )
+        .await
+        .expect("offline replay of older Chart.js version renders");
+    let replay_vp = &replay_res.viewports[0];
+    assert!(
+        replay_vp.exceptions.is_empty()
+            && replay_vp.blocked_resources.is_empty()
+            && replay_vp.missing_resources.is_empty(),
+        "offline replay must succeed cleanly: {:?}",
+        (
+            &replay_vp.exceptions,
+            &replay_vp.blocked_resources,
+            &replay_vp.missing_resources
+        )
+    );
+    assert!(
+        replay_vp
+            .console
+            .iter()
+            .any(|e| e.text.contains("replayed-version=4.0.0-pinned-older")),
+        "expected older pinned version during offline replay: {:?}",
+        replay_vp.console
+    );
+    let replay_img = image::load_from_memory(&replay_vp.png)
+        .expect("decode replayed PNG")
+        .to_rgba8();
+    assert!(
+        replay_img
+            .pixels()
+            .any(|p| p.0[0] > 200 && p.0[1] > 60 && p.0[1] < 130 && p.0[2] < 40),
+        "expected orange pixels drawn by older pinned Chart.js version"
+    );
+
+    trap_task.abort();
+    assert_eq!(
+        trap_hits.load(Ordering::SeqCst),
+        0,
+        "bundled Chart.js preview and offline replay must make zero network requests"
+    );
 }

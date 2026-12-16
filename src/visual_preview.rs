@@ -20,6 +20,7 @@
 
 pub mod cdp;
 mod document;
+pub mod libraries;
 mod store;
 mod validation;
 
@@ -37,9 +38,15 @@ pub(crate) use document::compact_file_basename;
 pub use document::{
     CAPTURED_ASSET_PREFIX, MAX_EMBEDDED_IMAGE_BYTES, MAX_HTML_FILE_BYTES,
     MAX_LOCAL_IMAGE_REFERENCES, PreparedPreviewDocument, PreviewFileScope, PreviewInput,
-    prepare_preview_document,
+    prepare_preview_document, prepare_preview_document_with_catalog,
 };
-pub use store::{CapturedVisualAsset, StoredPreview};
+pub use libraries::{
+    BUNDLED_LIB_PREFIX, BUNDLED_LICENSE_MIME_TYPE, BundledAssetKind, BundledAssetSpec,
+    BundledAssetUsage, BundledLibraryCatalog, BundledLibraryLicense, BundledLibraryManifest,
+    BundledLibrarySpec, BundledLibraryUpstream, CatalogError, LibraryResolveError,
+    ResolvedBundledLibrary, SHAMAN_LIB_SCHEME, sha256_hex,
+};
+pub use store::{CapturedAssetKind, CapturedVisualAsset, StoredPreview};
 pub(crate) use validation::{VIEWPORT_HEIGHT_UNITS_DISPLAY, document_references_shaman_ready};
 
 use crate::{
@@ -282,6 +289,14 @@ pub enum PreviewError {
         reference: String,
         detail: String,
     },
+    UnknownBundledLibrary {
+        reference: String,
+        detail: String,
+    },
+    UnverifiedDependency {
+        reference: String,
+        detail: String,
+    },
     UnsupportedLocalAsset {
         reference: String,
         detail: String,
@@ -360,6 +375,16 @@ impl fmt::Display for PreviewError {
             Self::DisallowedReference { reference, detail } => {
                 write!(f, "Blocked reference `{reference}`: {detail}.")
             }
+            Self::UnknownBundledLibrary { reference, detail } => write!(
+                f,
+                "Rejected unknown bundled library `{reference}`: {detail}. No network fallback is \
+                 performed."
+            ),
+            Self::UnverifiedDependency { reference, detail } => write!(
+                f,
+                "Rejected unverified dependency `{reference}`: {detail}. No network fallback is \
+                 performed."
+            ),
             Self::UnsupportedLocalAsset { reference, detail } => write!(
                 f,
                 "Rejected local asset `{reference}`: {detail}. Only PNG, JPEG, GIF, and WebP \
@@ -864,6 +889,7 @@ pub struct VisualPreviewService {
     runner: Arc<dyn VisualPreviewRunner>,
     preparer: Option<PreviewBrowserPreparer>,
     settings: Option<watch::Receiver<SettingsSnapshot>>,
+    libraries: BundledLibraryCatalog,
     semaphore: Arc<Semaphore>,
     store: store::PreviewStore,
     storage: Option<StorageRepository>,
@@ -882,6 +908,7 @@ impl VisualPreviewService {
             runner,
             preparer: None,
             settings: None,
+            libraries: BundledLibraryCatalog::bundled().clone(),
             semaphore: Arc::new(Semaphore::new(max_concurrent)),
             store: store::PreviewStore::new(clock.clone(), config.ttl),
             storage: None,
@@ -891,6 +918,19 @@ impl VisualPreviewService {
                 ..config
             },
         }
+    }
+
+    /// Replaces the bundled library catalog used to resolve offline library
+    /// references (used by tests to simulate library upgrades across restarts
+    /// and unverified dependency rejection).
+    pub fn with_library_catalog(mut self, libraries: BundledLibraryCatalog) -> Self {
+        self.libraries = libraries;
+        self
+    }
+
+    /// Returns the active bundled library catalog.
+    pub fn library_catalog(&self) -> &BundledLibraryCatalog {
+        &self.libraries
     }
 
     /// Attaches durable Session storage so `publish_visual` can commit
@@ -1027,9 +1067,10 @@ impl VisualPreviewService {
         } = params;
         let resolved_viewports = validation::resolve_viewports(viewports, default_appearance)?;
         let primary_width = resolved_viewports[0].width;
+        let libraries = self.libraries.clone();
         let prepared = tokio::task::spawn_blocking(move || {
             let scope_ref = scope.as_ref().map_err(String::as_str);
-            prepare_preview_document(&input, primary_width, scope_ref)
+            prepare_preview_document_with_catalog(&input, primary_width, scope_ref, &libraries)
         })
         .await
         .map_err(|error| {
@@ -1238,13 +1279,14 @@ impl VisualPreviewService {
 
         let document_bytes = preview.html.len();
         let still_bytes = preview.png.len();
-        let assets_bytes: usize = preview
+        let authored_assets_bytes: usize = preview
             .assets
             .iter()
+            .filter(|asset| asset.counts_toward_authored_limit())
             .fold(0usize, |acc, asset| acc.saturating_add(asset.bytes.len()));
         let total_bytes = document_bytes
             .saturating_add(still_bytes)
-            .saturating_add(assets_bytes);
+            .saturating_add(authored_assets_bytes);
         if total_bytes > MAX_PUBLISHED_VISUAL_BYTES {
             return Err(PublishError::TooLarge {
                 bytes: total_bytes,
@@ -2165,6 +2207,7 @@ mod tests {
                 content_hash: "deadbeef".to_owned(),
                 mime_type: "application/octet-stream".to_owned(),
                 bytes: Arc::from(vec![0u8; MAX_PUBLISHED_VISUAL_BYTES + 1]),
+                kind: CapturedAssetKind::EmbeddedImage,
             }],
             viewport_width: 760,
             content_width: 760,
@@ -2349,5 +2392,90 @@ mod tests {
             matches!(err, PreviewError::PayloadTooLarge { .. }),
             "{err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn publish_preview_excludes_bundled_library_bytes_from_25_mib_authored_limit() {
+        use crate::{
+            protocol::{CreateSessionRequest, ExecutionDirectory, InitialPrompt, PromptId},
+            storage::{StorageRepository, StorageWriter},
+        };
+
+        let data_dir = tempfile::tempdir().expect("temp data dir");
+        let work_dir = tempfile::tempdir().expect("temp workspace dir");
+        let storage = StorageRepository::open(data_dir.path())
+            .await
+            .expect("open repo");
+        let (_writer, sink) = StorageWriter::spawn(storage.clone());
+        let sessions = SessionStore::new(Default::default(), sink, Vec::new(), Default::default());
+        let created = sessions
+            .create(CreateSessionRequest {
+                linked_issues: Vec::new(),
+                linked_pull_requests: Vec::new(),
+                session_id: None,
+                preparation_id: None,
+                agent_selection: None,
+                execution_directory: ExecutionDirectory {
+                    path: work_dir.path().to_owned(),
+                },
+                prompt: InitialPrompt {
+                    id: PromptId::new(),
+                    text: "Draw chart with bundled library".to_owned(),
+                    skill_invocations: Vec::new(),
+                    attachments: Vec::new(),
+                },
+                approval_posture: None,
+            })
+            .expect("create session");
+        let crate::sessions::StoreOutcome::Created(snapshot) = created else {
+            panic!("expected created session");
+        };
+        let session_id = snapshot.session.id;
+
+        let (clock, _hand) = ServerClock::manual();
+        let runner = Arc::new(StubRunner {
+            template: clean_viewport_output(minimal_png()),
+        });
+        let service = VisualPreviewService::new(runner, clock, VisualPreviewConfig::default())
+            .with_storage(storage);
+
+        let preview_id = PreviewId::fresh();
+        let lib_bytes = vec![b'x'; MAX_PUBLISHED_VISUAL_BYTES + 1024];
+        let lib_hash = sha256_hex(&lib_bytes);
+        service.store.insert(StoredPreview {
+            id: preview_id.clone(),
+            session_id,
+            turn_id: None,
+            html: Arc::from("<!doctype html><script src=\"libs/huge/huge.js\"></script>"),
+            png: Arc::from(minimal_png()),
+            assets: vec![CapturedVisualAsset {
+                key: "libs/huge/huge.js".to_owned(),
+                content_hash: lib_hash.clone(),
+                mime_type: "application/javascript".to_owned(),
+                bytes: Arc::from(lib_bytes),
+                kind: CapturedAssetKind::BundledLibraryRuntime,
+            }],
+            viewport_width: 760,
+            content_width: 760,
+            content_height: 320,
+            captured_height: 320,
+            truncated: false,
+            horizontal_overflow: false,
+            created_at: service.clock.now(),
+        });
+
+        let published = service
+            .publish_preview(
+                session_id,
+                &preview_id,
+                "Large bundled library chart",
+                "Chart relying on a large bundled library stays outside the 25 MiB authored allowance.",
+                &sessions,
+            )
+            .await
+            .expect("bundled library assets must not count toward 25 MiB authored publish limit");
+        assert_eq!(published.assets.len(), 1);
+        assert_eq!(published.assets[0].key, "libs/huge/huge.js");
+        assert_eq!(published.assets[0].content_hash, lib_hash);
     }
 }
