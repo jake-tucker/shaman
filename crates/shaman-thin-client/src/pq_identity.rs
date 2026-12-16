@@ -2554,4 +2554,41 @@ mod tests {
         assert!(loaded.is_invalidated());
         assert_eq!(bridge.live_key_count(), 0);
     }
+
+    #[test]
+    fn phone_identity_replacement_clears_remote_discovery_secrets_and_keeps_device_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = Arc::new(SpyPhoneBridge::default());
+        let store = Arc::new(MemoryPhoneStore::default());
+        let custody =
+            PhoneIdentityCustody::new(dir.path().to_string_lossy().into_owned(), bridge, store);
+
+        let initial = custody.load_or_create().unwrap();
+        let records = Records::open(dir.path().to_path_buf()).unwrap();
+        records
+            .write(&DeviceRecord::named("Jake's Phone".to_owned()))
+            .unwrap();
+
+        let discovery_path = dir
+            .path()
+            .join(shaman_pairing::REMOTE_DISCOVERY_SECRETS_FILE);
+        fs::write(
+            &discovery_path,
+            format!(
+                r#"{{"version":1,"local_identity_pin":"{}","entries":[]}}"#,
+                initial.fingerprint()
+            ),
+        )
+        .unwrap();
+        assert!(discovery_path.exists());
+
+        let prepared = custody.prepare_replacement().unwrap();
+        let replaced = custody.commit_replacement(prepared).unwrap();
+        assert_ne!(replaced.fingerprint(), initial.fingerprint());
+        assert!(
+            !discovery_path.exists(),
+            "phone identity replacement must delete remote-discovery-secrets.json"
+        );
+        assert_eq!(records.read().unwrap().name, "Jake's Phone");
+    }
 }

@@ -103,6 +103,7 @@ const LOWERED_CEILINGS_HELD: usize = 64;
 #[cfg(test)]
 mod client_command_routes;
 pub(crate) mod direct_addresses;
+pub(crate) mod discovery_secret;
 mod hardware;
 mod identity;
 pub(crate) mod identity_custody;
@@ -131,6 +132,11 @@ pub use direct_addresses::{
 pub(crate) use direct_addresses::{
     DirectAddressMonitor, DirectAddressSnapshot, DirectScanFailure, OpenTcpListener,
     OsInterfaceScanner,
+};
+#[cfg_attr(not(test), allow(unused_imports))]
+pub(crate) use discovery_secret::{
+    InvalidationReason, SERVING_DISCOVERY_SECRET_FILE, ServingDiscoveryPublication,
+    ServingDiscoveryStore, ServingSecretGenerator, invalidate_serving_discovery_file,
 };
 use pair_back::{OFFER_PATH, PairBack, StoredHeldOffer, take_offer_word};
 use peer_access::{PeerAccess, PeerRouteClass, lacking, peer_route_class, takes_an_author};
@@ -240,6 +246,9 @@ pub(crate) struct ServingController {
     protocol: PairingProtocol,
     identity: IdentityKey,
     peers: PeerRecords,
+    /// Private per-identity LAN discovery secret store, rotated on single/bulk
+    /// removal, accepted withdrawal, and identity replacement (ADR-0120, #1173).
+    discovery_secret: ServingDiscoveryStore,
     /// The redeeming side, beside which this Serves: the Remotes this Server
     /// is paired with.
     redeemer: Redeemer,
@@ -503,6 +512,68 @@ impl PeerRecords {
             });
         self.tell();
         Ok((answer, true))
+    }
+
+    /// Like [`Self::change`], but when the mutation removes at least one
+    /// enrolled Peer, stops LAN discovery publication and durably invalidates
+    /// the old serving discovery secret BEFORE persisting `peers.json`, then
+    /// mints and persists a replacement secret for remaining Peers afterward
+    /// (ADR-0120, #1173). Discovery persistence failure suppresses discovery
+    /// and never prevents Peer removal.
+    fn change_with_discovery_rotation<T>(
+        &self,
+        discovery: &ServingDiscoveryStore,
+        serving_pin: Option<Fingerprint>,
+        reason: InvalidationReason,
+        change: impl FnOnce(&mut Vec<StoredPeer>) -> std::result::Result<T, PairingFailure>,
+    ) -> std::result::Result<(T, bool), PairingFailure> {
+        let _changing = self
+            .changing
+            .lock()
+            .expect("Peer change lock is not poisoned");
+        let before = self.read().clone();
+        let mut changed = before.clone();
+        let answer = change(&mut changed)?;
+        let moved = changed != before;
+        let removed_any = before
+            .iter()
+            .any(|peer| !changed.iter().any(|kept| kept.pin == peer.pin));
+        self.take_last_seen(&mut changed);
+        if changed == before {
+            return Ok((answer, false));
+        }
+
+        let guard = removed_any.then(|| discovery.begin_membership_removal(serving_pin, reason));
+
+        if let Err(error) = write_private_json(&self.file, &changed) {
+            self.last_seen_not_stored();
+            if let Some(guard) = guard {
+                let before_pins: Vec<Fingerprint> = before.iter().map(|peer| peer.pin).collect();
+                discovery.finish_membership_removal(guard, serving_pin, &before_pins, false);
+            }
+            return Err(internal_pairing_failure(error));
+        }
+        let remaining_pins: Vec<Fingerprint> = changed.iter().map(|peer| peer.pin).collect();
+        let mut held = self.write();
+        *held = changed;
+        if moved {
+            self.ceilings.take_up(&held);
+            self.behind
+                .lock()
+                .expect("behind Peer lock is not poisoned")
+                .retain(|id| {
+                    before.iter().any(|peer| &peer.id == id)
+                        && held.iter().any(|peer| &peer.id == id)
+                });
+            self.tell();
+        }
+        drop(held);
+
+        if let Some(guard) = guard {
+            discovery.finish_membership_removal(guard, serving_pin, &remaining_pins, true);
+        }
+
+        Ok((answer, moved))
     }
 }
 
@@ -1009,6 +1080,15 @@ impl IdentityPause {
             .lock()
             .expect("awaiting revocation lock is not poisoned")
             .clear();
+        // Stop publication and durably invalidate the serving discovery secret
+        // BEFORE clearing peer records or changing the identity marker.
+        if let Err(error) = controller
+            .discovery_secret
+            .invalidate_for_identity_replacement(controller.current_serving_pin())
+        {
+            controller.restore_revocations(&tombstones);
+            return Err(error.context("invalidate the serving discovery secret"));
+        }
         let peers = match controller.change_peers(|peers| Ok(std::mem::take(peers))) {
             Ok(peers) => peers,
             Err(failure) => {
@@ -1044,6 +1124,7 @@ impl IdentityPause {
     /// Lets Serving go on, starting it under `settings` where they ask for
     /// it and it is not running, proving the identity as it now stands.
     pub(crate) async fn resume(mut self, settings: Option<ServingSettings>) -> Result<()> {
+        self.controller.reconcile_discovery_identity();
         match settings {
             Some(settings) if settings.enabled && self.active.is_none() => {
                 self.controller.adopt_held(&mut self.active, settings).await
@@ -1165,6 +1246,14 @@ impl ServingController {
         let offered_relays = Arc::new(watch::channel(Vec::new()).0);
         let ceilings = HeldCeilings::default();
         ceilings.take_up(&peers);
+        let initial_serving_pin = identity
+            .fingerprint()
+            .ok()
+            .flatten()
+            .and_then(|hex| Fingerprint::from_hex(&hex).ok());
+        let initial_peer_pins: Vec<Fingerprint> = peers.iter().map(|peer| peer.pin).collect();
+        let discovery_secret =
+            ServingDiscoveryStore::load_or_init(&data_dir, initial_serving_pin, &initial_peer_pins);
         let peers = PeerRecords {
             file: data_dir.join(PEERS_FILE),
             records: Arc::new(RwLock::new(peers)),
@@ -1220,6 +1309,7 @@ impl ServingController {
             protocol: redeemer.protocol(),
             identity,
             peers,
+            discovery_secret,
             relays,
             redeemer,
             revocations: Arc::new(RwLock::new(revocations)),
@@ -1868,7 +1958,7 @@ impl ServingController {
     }
 
     pub(crate) fn remove_peer(&self, id: &str) -> std::result::Result<(), PairingFailure> {
-        self.change_peers(|peers| {
+        self.change_peers_removing(InvalidationReason::PeerRemoved, |peers| {
             let Some(index) = peers.iter().position(|peer| peer.id == id) else {
                 return Err(PairingFailure::new(
                     SessionErrorCode::PeerNotFound,
@@ -1893,7 +1983,9 @@ impl ServingController {
             .invites
             .lock()
             .expect("Invite ledger lock is not poisoned");
-        let removed = self.change_peers(|peers| Ok(std::mem::take(peers)))?;
+        let removed = self.change_peers_removing(InvalidationReason::BulkRemoval, |peers| {
+            Ok(std::mem::take(peers))
+        })?;
         let invite_discarded = self.discard_invites_of(&mut invites);
         let ids = removed.into_iter().map(|peer| peer.id).collect::<Vec<_>>();
         self.revoke_peers(&ids);
@@ -2011,7 +2103,7 @@ impl ServingController {
     /// Peer leaves no tombstone, so its user may pair again with a new Invite.
     fn withdraw_peer(&self, pin: Fingerprint) -> std::result::Result<(), PairingFailure> {
         let id = pin.to_hex();
-        self.change_peers(|peers| {
+        self.change_peers_removing(InvalidationReason::PeerWithdrawn, |peers| {
             let Some(index) = peers.iter().position(|peer| peer.id == id) else {
                 return Err(PairingFailure::new(
                     SessionErrorCode::PeerNotFound,
@@ -2037,6 +2129,150 @@ impl ServingController {
             self.pair_back.offers_changed(&self.redeemer);
         }
         Ok(answer)
+    }
+
+    /// Like [`Self::change_peers`], coordinating LAN discovery secret stop +
+    /// durable invalidation + replacement for membership removals and accepted
+    /// withdrawals (ADR-0120, #1173).
+    fn change_peers_removing<T>(
+        &self,
+        reason: InvalidationReason,
+        change: impl FnOnce(&mut Vec<StoredPeer>) -> std::result::Result<T, PairingFailure>,
+    ) -> std::result::Result<T, PairingFailure> {
+        let serving_pin = self.current_serving_pin();
+        let (answer, changed) = self.peers.change_with_discovery_rotation(
+            &self.discovery_secret,
+            serving_pin,
+            reason,
+            change,
+        )?;
+        if changed {
+            self.pair_back.offers_changed(&self.redeemer);
+        }
+        Ok(answer)
+    }
+
+    fn current_serving_pin(&self) -> Option<Fingerprint> {
+        self.identity
+            .fingerprint()
+            .ok()
+            .flatten()
+            .and_then(|hex| Fingerprint::from_hex(&hex).ok())
+    }
+
+    fn enrolled_peer_pins(&self) -> Vec<Fingerprint> {
+        self.peers.read().iter().map(|peer| peer.pin).collect()
+    }
+
+    fn reconcile_discovery_identity(&self) {
+        let serving_pin = self.current_serving_pin();
+        let peer_pins = self.enrolled_peer_pins();
+        self.discovery_secret
+            .reconcile_after_identity_change(serving_pin, &peer_pins);
+    }
+
+    /// Current serving LAN discovery publication state (`Ready` or `Suppressed`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn discovery_publication(&self) -> ServingDiscoveryPublication {
+        self.discovery_secret.publication()
+    }
+
+    /// Subscribes to serving LAN discovery publication transitions.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn subscribe_discovery_publication(
+        &self,
+    ) -> watch::Receiver<ServingDiscoveryPublication> {
+        self.discovery_secret.subscribe_publication()
+    }
+
+    /// Subscribes to serving LAN discovery secret changes for staged updates.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn subscribe_discovery_updates(&self) -> watch::Receiver<u64> {
+        self.discovery_secret.subscribe_updates()
+    }
+
+    /// Whether an advertiser holding `generation` may publish right now:
+    /// requires at least one enrolled Peer and an active matching generation.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn can_publish_discovery(&self, generation: u64) -> bool {
+        self.discovery_secret
+            .can_publish(generation, self.peer_count() > 0)
+    }
+
+    /// Builds the staged Phase 1 enrolment response (kept internal until #1177).
+    ///
+    /// Includes the serving discovery secret ONLY on successful `Commit` for an
+    /// enrolled Peer (including paused grants) when discovery state is active;
+    /// ALWAYS omits it on `Prepare` or when discovery is suppressed.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn staged_enrollment_response(
+        &self,
+        phase: EnrollmentPhase,
+        peer_pin: Fingerprint,
+        hostname: String,
+        grant: PeerGrant,
+    ) -> shaman_pairing::discovery::StagedEnrollmentResponse {
+        match phase {
+            EnrollmentPhase::Prepare => {
+                shaman_pairing::discovery::StagedEnrollmentResponse::prepare(
+                    hostname,
+                    self.protocol.version,
+                    grant.into(),
+                )
+            }
+            EnrollmentPhase::Commit => {
+                let secret = self
+                    .is_enrolled_peer(peer_pin)
+                    .then(|| {
+                        let serving_pin = self.current_serving_pin()?;
+                        self.discovery_secret
+                            .secret_for_enrolled_peer(peer_pin, serving_pin)
+                            .map(|(_, secret)| secret)
+                    })
+                    .flatten();
+                shaman_pairing::discovery::StagedEnrollmentResponse::commit(
+                    hostname,
+                    self.protocol.version,
+                    grant.into(),
+                    secret,
+                )
+            }
+        }
+    }
+
+    /// Builds the staged Phase 1 authenticated update snapshot for `peer_pin`
+    /// (kept internal until #1177).
+    ///
+    /// Returns `None` if `peer_pin` is not enrolled. Enrolled Peers — including
+    /// paused ones — receive the current serving discovery secret when active,
+    /// or `None` when discovery is suppressed.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn staged_pairing_update(
+        &self,
+        peer_pin: Fingerprint,
+    ) -> Option<shaman_pairing::discovery::StagedPairingUpdate> {
+        let grant = self.peers.find(peer_pin, StoredPeer::grant)?;
+        let secret = self.current_serving_pin().and_then(|serving_pin| {
+            self.discovery_secret
+                .secret_for_enrolled_peer(peer_pin, serving_pin)
+                .map(|(_, secret)| secret)
+        });
+        Some(shaman_pairing::discovery::StagedPairingUpdate {
+            relays: self.offered_relays.borrow().clone(),
+            offer: self.pair_back.told_offer(peer_pin),
+            grant: grant.into(),
+            discovery_secret: secret,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_discovery_secret_hooks(
+        &self,
+        write_file: shaman_pairing::DiscoveryFileWriter,
+        secret_generator: Option<ServingSecretGenerator>,
+    ) {
+        self.discovery_secret
+            .set_hooks(write_file, secret_generator);
     }
 
     /// How many Peers are enrolled.
@@ -2137,6 +2373,10 @@ impl ServingController {
     async fn start_serving(&self, settings: ServingSettings) -> Result<ActiveServing> {
         let identity = self.identity().await?;
         let signer = identity.signer.clone();
+        self.discovery_secret.reconcile_after_identity_change(
+            Some(identity.fingerprint()),
+            &self.enrolled_peer_pins(),
+        );
         let tls = self.serving_tls(&identity)?;
         let connections = Arc::new(RevocableConnections::default());
         let (dialled, dialled_arrivals) = mpsc::channel(DIALLED_ARRIVALS_QUEUED);
@@ -2741,6 +2981,11 @@ impl ServingController {
         drop(revocations);
         if let Err(error) = self.persist_revoked_peer_ids() {
             tracing::warn!("could not persist revoked Peer tombstones: {error:#}");
+        }
+        if let Some(serving_pin) = self.current_serving_pin() {
+            let _ = self
+                .discovery_secret
+                .secret_for_enrolled_peer(pin, serving_pin);
         }
         issued.state = TokenState::Spent { by: pin };
         if issued.bound_to.is_none() {
@@ -7807,5 +8052,742 @@ mod tests {
             out.push(ALPHABET[usize::from((buffer << (5 - bits)) & 0x1f)] as char);
         }
         out
+    }
+
+    async fn enroll_test_peer(
+        serving: &ServingController,
+        peer_pin: Fingerprint,
+        peer_name: &str,
+        grant: PeerGrant,
+    ) -> shaman_pairing::discovery::StagedEnrollmentResponse {
+        let issued = serving
+            .issue_invite(IssueInviteRequest {
+                ways: vec![Way::Direct("192.0.2.1:7777".parse().unwrap())],
+                grant: grant.into(),
+            })
+            .await
+            .unwrap_or_else(|e| panic!("issue invite failed: {}", e.message));
+        let parsed = parse_invite(&issued.invite)
+            .unwrap_or_else(|e| panic!("parse invite failed: {}", e.message));
+
+        // Prepare MUST NEVER carry a discovery secret.
+        let prepare_grant = serving
+            .enroll(
+                EnrollmentRequest {
+                    protocol_version: PairingProtocol::CURRENT.version,
+                    phase: EnrollmentPhase::Prepare,
+                    hostname: None,
+                    offer: None,
+                },
+                peer_pin,
+                None,
+                Some(parsed.token.clone()),
+                false,
+            )
+            .unwrap_or_else(|e| panic!("prepare failed: {}", e.message));
+        let prepare_staged = serving.staged_enrollment_response(
+            EnrollmentPhase::Prepare,
+            peer_pin,
+            "server".to_owned(),
+            prepare_grant,
+        );
+        assert!(
+            prepare_staged.discovery_secret.is_none(),
+            "Prepare response must never carry a discovery secret"
+        );
+        assert!(
+            !serde_json::to_string(&prepare_staged)
+                .unwrap()
+                .contains("discovery_secret"),
+            "Prepare JSON must exclude discovery_secret"
+        );
+
+        let commit_grant = serving
+            .enroll(
+                EnrollmentRequest {
+                    protocol_version: PairingProtocol::CURRENT.version,
+                    phase: EnrollmentPhase::Commit,
+                    hostname: Some(peer_name.to_owned()),
+                    offer: None,
+                },
+                peer_pin,
+                None,
+                Some(parsed.token),
+                false,
+            )
+            .unwrap_or_else(|e| panic!("commit failed: {}", e.message));
+        serving.staged_enrollment_response(
+            EnrollmentPhase::Commit,
+            peer_pin,
+            "server".to_owned(),
+            commit_grant,
+        )
+    }
+
+    #[tokio::test]
+    async fn discovery_secret_lifecycle_single_bulk_withdrawal_grants_pause_and_shutdown() {
+        use std::net::Ipv4Addr;
+
+        let dir = tempfile::tempdir().unwrap();
+        let serving = ServingController::for_tests(
+            dir.path(),
+            IdentityKey::new(dir.path()),
+            "http://127.0.0.1:9",
+        );
+        serving
+            .adopt(ServingSettings {
+                enabled: true,
+                listener: true,
+                port: 0,
+                bind_address: Ipv4Addr::LOCALHOST.into(),
+                relays: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let server_pin = serving.identity().await.unwrap().fingerprint();
+
+        // Enroll active Peer A and PAUSED Peer B (empty capabilities).
+        let peer_a = test_pin(b"peer-a-discovery");
+        let peer_b = test_pin(b"peer-b-paused-discovery");
+        let active_grant = PeerGrant::new(
+            vec![
+                PeerCapability::SessionsRead,
+                PeerCapability::SessionsOperate,
+            ],
+            PostureCeiling::Ask,
+        );
+        let paused_grant = PeerGrant::new(Vec::<PeerCapability>::new(), PostureCeiling::Ask);
+
+        let commit_a = enroll_test_peer(&serving, peer_a, "peer-a", active_grant.clone()).await;
+        let s1 = commit_a
+            .discovery_secret
+            .clone()
+            .expect("Commit includes discovery secret");
+        let gen1 = serving.discovery_publication().generation();
+        assert!(serving.can_publish_discovery(gen1));
+        let mut pub_rx = serving.subscribe_discovery_publication();
+        let mut upd_rx = serving.subscribe_discovery_updates();
+        assert_eq!(pub_rx.borrow_and_update().secret(), Some(&s1));
+        let _ = *upd_rx.borrow_and_update();
+
+        let commit_b = enroll_test_peer(&serving, peer_b, "peer-b", paused_grant.clone()).await;
+        assert_eq!(
+            commit_b.discovery_secret,
+            Some(s1.clone()),
+            "paused enrolled peer receives the exact same serving discovery secret on Commit"
+        );
+        assert_eq!(
+            serving
+                .staged_pairing_update(peer_b)
+                .unwrap()
+                .discovery_secret,
+            Some(s1.clone()),
+            "paused enrolled peer receives the serving discovery secret in updates"
+        );
+
+        // UI / peer listings NEVER expose the discovery secret.
+        let listed_json = serde_json::to_string(&serving.list_peers()).unwrap();
+        assert!(!listed_json.contains(&s1.to_base64url()));
+
+        // Grant edit and pause preserve the exact secret and generation!
+        serving
+            .update_peer(
+                &peer_a.to_hex(),
+                &UpdatePeerRequest {
+                    grant: paused_grant.clone().into(),
+                    add_capabilities: Vec::new(),
+                    remove_capabilities: Vec::new(),
+                },
+            )
+            .unwrap_or_else(|e| panic!("pause peer A failed: {}", e.message));
+        assert_eq!(
+            serving.discovery_publication(),
+            ServingDiscoveryPublication::Ready {
+                serving_pin: server_pin,
+                generation: gen1,
+                secret: s1.clone(),
+            }
+        );
+
+        // Serving shutdown + controller restart preserve the exact secret and generation!
+        serving.shutdown().await;
+        let restarted = ServingController::for_tests(
+            dir.path(),
+            IdentityKey::new(dir.path()),
+            "http://127.0.0.1:9",
+        );
+        assert_eq!(
+            restarted.discovery_publication(),
+            ServingDiscoveryPublication::Ready {
+                serving_pin: server_pin,
+                generation: gen1,
+                secret: s1.clone(),
+            }
+        );
+
+        // Single removal of Peer A: stops old publication, durably invalidates, rotates to S2.
+        let mut restarted_pub_rx = restarted.subscribe_discovery_publication();
+        let restarted_upd_rx = restarted.subscribe_discovery_updates();
+        restarted
+            .remove_peer(&peer_a.to_hex())
+            .unwrap_or_else(|e| panic!("remove peer A failed: {}", e.message));
+        assert!(restarted_pub_rx.has_changed().unwrap());
+        assert!(restarted_upd_rx.has_changed().unwrap());
+        let s2 = restarted_pub_rx
+            .borrow_and_update()
+            .secret()
+            .expect("rotated active secret")
+            .clone();
+        let gen2 = restarted.discovery_publication().generation();
+        assert_ne!(s2, s1);
+        assert!(gen2 > gen1);
+        assert!(!restarted.can_publish_discovery(gen1));
+        assert!(restarted.can_publish_discovery(gen2));
+        // Removed Peer A gets None from staged updates; paused remaining Peer B gets S2!
+        assert!(restarted.staged_pairing_update(peer_a).is_none());
+        assert_eq!(
+            restarted
+                .staged_pairing_update(peer_b)
+                .unwrap()
+                .discovery_secret,
+            Some(s2.clone())
+        );
+
+        // Accepted withdrawal of Peer B: stops publication, durably invalidates, rotates to S3.
+        restarted
+            .withdraw_peer(peer_b)
+            .unwrap_or_else(|e| panic!("withdraw peer B failed: {}", e.message));
+        let s3 = restarted
+            .discovery_publication()
+            .secret()
+            .expect("rotated active secret after withdrawal")
+            .clone();
+        let gen3 = restarted.discovery_publication().generation();
+        assert_ne!(s3, s2);
+        assert!(gen3 > gen2);
+        assert!(restarted.staged_pairing_update(peer_b).is_none());
+        // Zero enrolled peers remain -> advertiser must NOT publish.
+        assert!(!restarted.can_publish_discovery(gen3));
+
+        // Re-enroll Peer C and Peer D, then bulk-remove: rotates to S4 and suppresses advertising.
+        restarted
+            .adopt(ServingSettings {
+                enabled: true,
+                listener: true,
+                port: 0,
+                bind_address: Ipv4Addr::LOCALHOST.into(),
+                relays: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let peer_c = test_pin(b"peer-c-bulk");
+        let peer_d = test_pin(b"peer-d-bulk");
+        let commit_c = enroll_test_peer(&restarted, peer_c, "peer-c", active_grant.clone()).await;
+        let commit_d = enroll_test_peer(&restarted, peer_d, "peer-d", active_grant).await;
+        assert_eq!(commit_c.discovery_secret, Some(s3.clone()));
+        assert_eq!(commit_d.discovery_secret, Some(s3.clone()));
+        assert!(restarted.can_publish_discovery(gen3));
+
+        let removed = restarted
+            .remove_every_peer()
+            .unwrap_or_else(|e| panic!("remove_every_peer failed: {}", e.message));
+        assert_eq!(removed.removed, 2);
+        let s4 = restarted
+            .discovery_publication()
+            .secret()
+            .expect("rotated secret after bulk removal")
+            .clone();
+        let gen4 = restarted.discovery_publication().generation();
+        assert_ne!(s4, s3);
+        assert!(gen4 > gen3);
+        assert!(!restarted.can_publish_discovery(gen3));
+        assert!(!restarted.can_publish_discovery(gen4));
+    }
+
+    #[tokio::test]
+    async fn discovery_secret_interrupted_writes_suppress_discovery_never_removal_and_fail_closed_on_restart()
+     {
+        use std::{
+            net::Ipv4Addr,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+
+        // Case 1: Invalidation write (Step A) fails during remove_peer.
+        let dir1 = tempfile::tempdir().unwrap();
+        let serving1 = ServingController::for_tests(
+            dir1.path(),
+            IdentityKey::new(dir1.path()),
+            "http://127.0.0.1:9",
+        );
+        serving1
+            .adopt(ServingSettings {
+                enabled: true,
+                listener: true,
+                port: 0,
+                bind_address: Ipv4Addr::LOCALHOST.into(),
+                relays: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let peer_a = test_pin(b"interrupted-a");
+        let peer_b = test_pin(b"interrupted-b");
+        let grant = PeerGrant::new(vec![PeerCapability::SessionsRead], PostureCeiling::Ask);
+        let _ = enroll_test_peer(&serving1, peer_a, "peer-a", grant.clone()).await;
+        let _ = enroll_test_peer(&serving1, peer_b, "peer-b", grant.clone()).await;
+
+        serving1.set_discovery_secret_hooks(
+            Arc::new(|_, _| anyhow::bail!("simulated disk full on invalidation")),
+            None,
+        );
+        serving1
+            .remove_peer(&peer_a.to_hex())
+            .unwrap_or_else(|e| panic!("unsafe discovery must never block removal: {}", e.message));
+        assert_eq!(serving1.peer_count(), 1);
+        assert!(serving1.discovery_publication().is_suppressed());
+        assert!(
+            serving1
+                .staged_pairing_update(peer_b)
+                .unwrap()
+                .discovery_secret
+                .is_none()
+        );
+        serving1.shutdown().await;
+
+        // Restarting MUST detect peer_a disappeared from peers.json while old file still
+        // authorized peer_a, and stay fail-closed!
+        let restarted1 = ServingController::for_tests(
+            dir1.path(),
+            IdentityKey::new(dir1.path()),
+            "http://127.0.0.1:9",
+        );
+        assert!(restarted1.discovery_publication().is_suppressed());
+        // Removal from fail-closed unsafe state still works!
+        restarted1
+            .remove_peer(&peer_b.to_hex())
+            .unwrap_or_else(|e| panic!("removal from unsafe state must succeed: {}", e.message));
+        assert_eq!(restarted1.peer_count(), 0);
+
+        // Case 2: Step A (invalidation) succeeds, Step C (new secret write) fails during withdrawal.
+        let dir2 = tempfile::tempdir().unwrap();
+        let serving2 = ServingController::for_tests(
+            dir2.path(),
+            IdentityKey::new(dir2.path()),
+            "http://127.0.0.1:9",
+        );
+        serving2
+            .adopt(ServingSettings {
+                enabled: true,
+                listener: true,
+                port: 0,
+                bind_address: Ipv4Addr::LOCALHOST.into(),
+                relays: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let _ = enroll_test_peer(&serving2, peer_a, "peer-a", grant.clone()).await;
+        let _ = enroll_test_peer(&serving2, peer_b, "peer-b", grant).await;
+
+        let writes = Arc::new(AtomicUsize::new(0));
+        let writes_hook = Arc::clone(&writes);
+        serving2.set_discovery_secret_hooks(
+            Arc::new(move |path, bytes| {
+                if writes_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                    shaman_private_files::replace_private_file(path, bytes)
+                } else {
+                    anyhow::bail!("simulated crash before writing replacement secret")
+                }
+            }),
+            None,
+        );
+        serving2.withdraw_peer(peer_a).unwrap_or_else(|e| {
+            panic!(
+                "withdrawal must succeed despite rekey failure: {}",
+                e.message
+            )
+        });
+        assert_eq!(serving2.peer_count(), 1);
+        assert!(serving2.discovery_publication().is_suppressed());
+        serving2.shutdown().await;
+
+        let restarted2 = ServingController::for_tests(
+            dir2.path(),
+            IdentityKey::new(dir2.path()),
+            "http://127.0.0.1:9",
+        );
+        assert!(
+            restarted2.discovery_publication().is_suppressed(),
+            "restart after interrupted rekey must fail closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn discovery_secret_mutual_directions_independent_and_offline_catchup_without_fingerprint_fallback()
+     {
+        use std::net::Ipv4Addr;
+
+        use shaman_pairing::{
+            DiscoveryApplyOutcome, REMOTES_FILE, StoredRemote,
+            discovery::{DiscoveryInstance, DiscoveryNonce},
+        };
+
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let dir_c = tempfile::tempdir().unwrap();
+
+        let server_a = ServingController::for_tests(
+            dir_a.path(),
+            IdentityKey::new(dir_a.path()),
+            "http://127.0.0.1:9",
+        );
+        let server_b = ServingController::for_tests(
+            dir_b.path(),
+            IdentityKey::new(dir_b.path()),
+            "http://127.0.0.1:9",
+        );
+        let server_c = ServingController::for_tests(
+            dir_c.path(),
+            IdentityKey::new(dir_c.path()),
+            "http://127.0.0.1:9",
+        );
+        for server in [&server_a, &server_b, &server_c] {
+            server
+                .adopt(ServingSettings {
+                    enabled: true,
+                    listener: true,
+                    port: 0,
+                    bind_address: Ipv4Addr::LOCALHOST.into(),
+                    relays: Vec::new(),
+                })
+                .await
+                .unwrap();
+        }
+        let pin_a = server_a.identity().await.unwrap().fingerprint();
+        let pin_b = server_b.identity().await.unwrap().fingerprint();
+        let pin_c = server_c.identity().await.unwrap().fingerprint();
+
+        let grant = PeerGrant::new(vec![PeerCapability::SessionsRead], PostureCeiling::Ask);
+        // Mutual pairing: A serves B & C; B serves A.
+        let commit_b_on_a = enroll_test_peer(&server_a, pin_b, "server-b", grant.clone()).await;
+        let _commit_c_on_a = enroll_test_peer(&server_a, pin_c, "server-c", grant.clone()).await;
+        let commit_a_on_b = enroll_test_peer(&server_b, pin_a, "server-a", grant).await;
+
+        let s_a1 = commit_b_on_a.discovery_secret.clone().unwrap();
+        let s_b1 = commit_a_on_b.discovery_secret.clone().unwrap();
+        assert_ne!(s_a1, s_b1);
+
+        // Seed committed remote records in A's, B's, and C's redeemers.
+        let make_stored = |name: &str, pin: Fingerprint| StoredRemote {
+            remote: crate::protocol::Remote {
+                name: name.to_owned(),
+                fingerprint: pin.to_hex(),
+                ways: vec![Way::Relay("https://relay.example.com".to_owned())],
+                status: crate::protocol::RemoteStatus::Available,
+                icon: None,
+                capabilities: None,
+                posture_ceiling: None,
+                identity: None,
+            },
+            server_pin: pin,
+            answered: Vec::new(),
+            generation: 0,
+            offer: None,
+            uncommitted: false,
+        };
+        let remote_b_on_a = make_stored("server-b", pin_b);
+        let remote_a_on_b = make_stored("server-a", pin_a);
+        let remote_a_on_c = make_stored("server-a", pin_a);
+        write_private_json(
+            &dir_a.path().join(REMOTES_FILE),
+            &vec![remote_b_on_a.clone()],
+        )
+        .unwrap();
+        write_private_json(
+            &dir_b.path().join(REMOTES_FILE),
+            &vec![remote_a_on_b.clone()],
+        )
+        .unwrap();
+        write_private_json(
+            &dir_c.path().join(REMOTES_FILE),
+            &vec![remote_a_on_c.clone()],
+        )
+        .unwrap();
+
+        // Reload controllers so their redeemers load the seeded remotes cleanly.
+        server_a.shutdown().await;
+        server_b.shutdown().await;
+        server_c.shutdown().await;
+        let server_a = ServingController::for_tests(
+            dir_a.path(),
+            IdentityKey::new(dir_a.path()),
+            "http://127.0.0.1:9",
+        );
+        let server_b = ServingController::for_tests(
+            dir_b.path(),
+            IdentityKey::new(dir_b.path()),
+            "http://127.0.0.1:9",
+        );
+        let server_c = ServingController::for_tests(
+            dir_c.path(),
+            IdentityKey::new(dir_c.path()),
+            "http://127.0.0.1:9",
+        );
+
+        // A learns B's secret (direction B -> A); B learns A's secret (direction A -> B).
+        // C has NOT learned A's secret yet (legacy/bootstrap peer).
+        assert_eq!(
+            server_a.redeemer().apply_staged_commit_discovery(
+                &remote_b_on_a,
+                server_a.redeemer().identity_epoch(),
+                server_a.redeemer().next_discovery_update_seq(),
+                &commit_a_on_b,
+            ),
+            DiscoveryApplyOutcome::Applied
+        );
+        assert_eq!(
+            server_b.redeemer().apply_staged_commit_discovery(
+                &remote_a_on_b,
+                server_b.redeemer().identity_epoch(),
+                server_b.redeemer().next_discovery_update_seq(),
+                &commit_b_on_a,
+            ),
+            DiscoveryApplyOutcome::Applied
+        );
+
+        let nonce1 = DiscoveryNonce::from_bytes([0x11; 16]);
+        let beacon_a1 = DiscoveryInstance::for_announcement(&s_a1, &pin_a, nonce1).encode();
+        assert_eq!(
+            server_b
+                .redeemer()
+                .match_discovery_instance(&beacon_a1)
+                .len(),
+            1
+        );
+        // C has no secret yet: NO fingerprint fallback!
+        assert!(
+            server_c
+                .redeemer()
+                .match_discovery_instance(&beacon_a1)
+                .is_empty()
+        );
+
+        // C catches up over an authenticated update and now matches A's beacon!
+        let update_for_c = server_a.staged_pairing_update(pin_c).unwrap();
+        assert_eq!(
+            server_c.redeemer().apply_staged_update_discovery(
+                &remote_a_on_c,
+                server_c.redeemer().identity_epoch(),
+                server_c.redeemer().next_discovery_update_seq(),
+                &update_for_c,
+            ),
+            DiscoveryApplyOutcome::Applied
+        );
+        assert_eq!(
+            server_c
+                .redeemer()
+                .match_discovery_instance(&beacon_a1)
+                .len(),
+            1
+        );
+
+        // Direction independence: remove Peer C on Server A -> rotates A's serving secret
+        // (S_A1 -> S_A2) while leaving A's redeemed secret for Remote B (S_B1) UNTOUCHED!
+        server_a
+            .remove_peer(&pin_c.to_hex())
+            .unwrap_or_else(|e| panic!("remove C failed: {}", e.message));
+        let s_a2 = server_a.discovery_publication().secret().unwrap().clone();
+        assert_ne!(s_a2, s_a1);
+        assert_eq!(
+            server_a.redeemer().discovery_secret_for("server-b"),
+            Some(s_b1.clone()),
+            "rotating A's serving secret must not alter A's redeemed secret for B"
+        );
+
+        // Offline catch-up for B: B was offline during rotation, so its stale S_A1 rejects
+        // A's new announcement under S_A2 (no fingerprint fallback!).
+        let nonce2 = DiscoveryNonce::from_bytes([0x22; 16]);
+        let beacon_a2 = DiscoveryInstance::for_announcement(&s_a2, &pin_a, nonce2).encode();
+        assert!(
+            server_b
+                .redeemer()
+                .match_discovery_instance(&beacon_a2)
+                .is_empty(),
+            "stale discovery secret must not match rotated announcement"
+        );
+
+        // B reconnects over a working authenticated way and receives the rotated secret S_A2.
+        let catchup_for_b = server_a.staged_pairing_update(pin_b).unwrap();
+        assert_eq!(catchup_for_b.discovery_secret, Some(s_a2.clone()));
+        assert_eq!(
+            server_b.redeemer().apply_staged_update_discovery(
+                &remote_a_on_b,
+                server_b.redeemer().identity_epoch(),
+                server_b.redeemer().next_discovery_update_seq(),
+                &catchup_for_b,
+            ),
+            DiscoveryApplyOutcome::Applied
+        );
+        assert_eq!(
+            server_b
+                .redeemer()
+                .match_discovery_instance(&beacon_a2)
+                .len(),
+            1
+        );
+        assert!(
+            server_b
+                .redeemer()
+                .match_discovery_instance(&beacon_a1)
+                .is_empty()
+        );
+
+        // Local removal of Remote B on Server A (unreachable/without contacting B):
+        // clears A's local secret for B while leaving BOTH A's serving secret (S_A2) and
+        // B's serving secret (S_B1) untouched!
+        server_a
+            .redeemer()
+            .delete_remote("server-b")
+            .unwrap_or_else(|e| panic!("delete remote B failed: {}", e.message));
+        assert!(
+            server_a
+                .redeemer()
+                .discovery_secret_for("server-b")
+                .is_none()
+        );
+        assert_eq!(server_a.discovery_publication().secret(), Some(&s_a2));
+        assert_eq!(server_b.discovery_publication().secret(), Some(&s_b1));
+    }
+
+    #[tokio::test]
+    async fn discovery_secret_identity_replacement_clears_both_directions_and_fails_closed_if_interrupted()
+     {
+        use std::net::Ipv4Addr;
+
+        use shaman_pairing::{
+            DiscoveryApplyOutcome, REMOTES_FILE, StoredRemote, discovery::DiscoverySecret,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let serving = ServingController::for_tests(
+            dir.path(),
+            IdentityKey::new(dir.path()),
+            "http://127.0.0.1:9",
+        );
+        serving
+            .adopt(ServingSettings {
+                enabled: true,
+                listener: true,
+                port: 0,
+                bind_address: Ipv4Addr::LOCALHOST.into(),
+                relays: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let old_pin = serving.identity().await.unwrap().fingerprint();
+
+        // Populate both directions: an enrolled Peer and a committed Remote with secret.
+        let peer_pin = test_pin(b"peer-before-replace");
+        let remote_pin = test_pin(b"remote-before-replace");
+        let grant = PeerGrant::new(vec![PeerCapability::SessionsRead], PostureCeiling::Ask);
+        let commit = enroll_test_peer(&serving, peer_pin, "peer-x", grant.clone()).await;
+        let old_serving_secret = commit.discovery_secret.clone().unwrap();
+
+        let stored_remote = StoredRemote {
+            remote: crate::protocol::Remote {
+                name: "remote-y".to_owned(),
+                fingerprint: remote_pin.to_hex(),
+                ways: vec![Way::Relay("https://relay.example.com".to_owned())],
+                status: crate::protocol::RemoteStatus::Available,
+                icon: None,
+                capabilities: None,
+                posture_ceiling: None,
+                identity: None,
+            },
+            server_pin: remote_pin,
+            answered: Vec::new(),
+            generation: 0,
+            offer: None,
+            uncommitted: false,
+        };
+        write_private_json(&dir.path().join(REMOTES_FILE), &vec![stored_remote.clone()]).unwrap();
+        serving.shutdown().await;
+
+        let serving = ServingController::for_tests(
+            dir.path(),
+            IdentityKey::new(dir.path()),
+            "http://127.0.0.1:9",
+        );
+        let old_epoch = serving.redeemer().identity_epoch();
+        let remote_secret = DiscoverySecret::from_bytes([0xDD; 32]);
+        assert_eq!(
+            serving.redeemer().apply_staged_update_discovery(
+                &stored_remote,
+                old_epoch,
+                serving.redeemer().next_discovery_update_seq(),
+                &shaman_pairing::discovery::StagedPairingUpdate {
+                    relays: vec![],
+                    offer: None,
+                    grant: grant.clone().into(),
+                    discovery_secret: Some(remote_secret.clone()),
+                },
+            ),
+            DiscoveryApplyOutcome::Applied
+        );
+        assert_eq!(
+            serving.redeemer().discovery_secret_for("remote-y"),
+            Some(remote_secret.clone())
+        );
+
+        // Begin identity replacement: end_every_pairing stops publication, durably invalidates
+        // serving-discovery-secret.json, and clears remote-discovery-secrets.json.
+        let mut pause = serving.pause_for_identity().await;
+        let ended = pause.end_every_pairing().await.unwrap();
+        assert_eq!(ended.peers, 1);
+        assert_eq!(ended.remotes, 1);
+        assert!(serving.discovery_publication().is_suppressed());
+        assert!(
+            serving
+                .redeemer()
+                .discovery_secret_for("remote-y")
+                .is_none()
+        );
+
+        // Late remote discovery update under old_epoch is rejected!
+        assert_eq!(
+            serving.redeemer().apply_staged_update_discovery(
+                &stored_remote,
+                old_epoch,
+                serving.redeemer().next_discovery_update_seq(),
+                &shaman_pairing::discovery::StagedPairingUpdate {
+                    relays: vec![],
+                    offer: None,
+                    grant: grant.into(),
+                    discovery_secret: Some(remote_secret),
+                },
+            ),
+            DiscoveryApplyOutcome::RejectedStaleIdentity
+        );
+
+        // Simulate failed marker replacement: resuming under the SAME old identity stays
+        // fail-closed (Suppressed)!
+        pause.resume(None).await.unwrap();
+        assert!(
+            serving.discovery_publication().is_suppressed(),
+            "resuming under the old identity after invalidation must stay fail-closed"
+        );
+
+        // Now complete replacement with a genuinely NEW identity marker and restart:
+        // gets a brand-new 32-byte serving discovery secret distinct from the old one!
+        let new_dir_identity = tempfile::tempdir().unwrap();
+        let new_identity = IdentityKey::new(new_dir_identity.path());
+        let new_pin = new_identity.material().await.unwrap().fingerprint();
+        assert_ne!(new_pin, old_pin);
+        let restarted_new =
+            ServingController::for_tests(dir.path(), new_identity, "http://127.0.0.1:9");
+        let new_secret = restarted_new
+            .discovery_publication()
+            .secret()
+            .expect("new identity starts cleanly with fresh serving discovery secret")
+            .clone();
+        assert_ne!(new_secret, old_serving_secret);
     }
 }

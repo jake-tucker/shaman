@@ -47,6 +47,10 @@ use super::{
         dial_enrollment, first_answer, next_observation,
     },
     compression::{self, Gunzipped},
+    discovery::{
+        DiscoveryInstance, DiscoverySecret, StagedEnrollmentResponse, StagedPairingUpdate,
+    },
+    discovery_store::{DiscoveryApplyOutcome, MatchedRemoteDiscovery, RemoteDiscoveryStore},
     internal_pairing_failure, machine_hostname, parse_invite, passed_on, platform_wsl_transport,
     pq::AuthenticatedServerConnection,
     read_records, remove_hop_by_hop_headers, small_answer, stated_version, undelivered_or_lost,
@@ -374,6 +378,11 @@ pub struct Redeemer {
     wsl_transport: Arc<dyn WslTransport>,
     /// How what Remotes tell of the Relays they Serve through is stored.
     told: Arc<ToldStore>,
+    /// Monotonic sequence counter for fencing staged discovery secret updates.
+    discovery_update_seq: Arc<AtomicU64>,
+    /// Private per-remote LAN discovery secrets persisted separately from
+    /// `remotes.json` and independently from any serving discovery secret.
+    discovery: Arc<StdMutex<RemoteDiscoveryStore>>,
     /// What the offer to pair back attaches by, where anything does.
     hooks: Arc<RwLock<Option<Arc<dyn RedeemerHooks>>>>,
 }
@@ -391,6 +400,24 @@ impl Redeemer {
         for stored in &mut remotes {
             stored.sanitize_ways(timings.direct_address_policy);
         }
+        let local_identity_pin = identity
+            .fingerprint()
+            .ok()
+            .flatten()
+            .and_then(|hex| Fingerprint::from_hex(&hex).ok());
+        let committed_remotes: Vec<(String, Fingerprint, u64)> = remotes
+            .iter()
+            .filter(|stored| !stored.uncommitted)
+            .map(|stored| {
+                (
+                    stored.remote.name.clone(),
+                    stored.server_pin,
+                    stored.generation,
+                )
+            })
+            .collect();
+        let discovery =
+            RemoteDiscoveryStore::load(data_dir, local_identity_pin, &committed_remotes);
         Ok(Self {
             data_dir: data_dir.to_path_buf(),
             protocol,
@@ -418,6 +445,8 @@ impl Redeemer {
             relays: GivenRelays::default(),
             wsl_transport: platform_wsl_transport(),
             told: Arc::new(ToldStore::every(timings.told_relays_store_interval)),
+            discovery_update_seq: Arc::new(AtomicU64::new(0)),
+            discovery: Arc::new(StdMutex::new(discovery)),
             hooks: Arc::default(),
         })
     }
@@ -460,6 +489,192 @@ impl Redeemer {
     pub fn asking_plain(mut self) -> Self {
         self.asks_gzip = false;
         self
+    }
+
+    /// Overrides the atomic file writer used for `remote-discovery-secrets.json`
+    /// so tests can deterministically inject interrupted writes and disk errors.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_discovery_file_writer(&self, writer: crate::DiscoveryFileWriter) {
+        self.discovery
+            .lock()
+            .expect("Remote discovery store lock is not poisoned")
+            .set_file_writer(writer);
+    }
+
+    /// Current local identity epoch, incremented whenever every Remote is
+    /// forgotten on identity replacement/reset.
+    pub fn identity_epoch(&self) -> u64 {
+        self.identity_epoch.load(Ordering::Acquire)
+    }
+
+    /// Allocates the next monotonic sequence number for fencing staged
+    /// discovery secret updates (starts at `1`).
+    pub fn next_discovery_update_seq(&self) -> u64 {
+        self.discovery_update_seq.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Notifies whenever any Remote's private LAN discovery secret is added,
+    /// rotated, cleared, or evicted.
+    pub fn discovery_changes(&self) -> watch::Receiver<u64> {
+        self.discovery
+            .lock()
+            .expect("Remote discovery store lock is not poisoned")
+            .subscribe()
+    }
+
+    /// Returns the private LAN discovery secret currently held for the
+    /// committed Remote named `remote_name`, if any.
+    pub fn discovery_secret_for(&self, remote_name: &str) -> Option<DiscoverySecret> {
+        let remote = self
+            .remotes
+            .read()
+            .expect("Remote record lock is not poisoned")
+            .iter()
+            .find(|stored| !stored.uncommitted && stored.remote.name == remote_name)
+            .cloned()?;
+        self.discovery
+            .lock()
+            .expect("Remote discovery store lock is not poisoned")
+            .get(remote.server_pin, remote.generation)
+    }
+
+    /// Applies the optional [`DiscoverySecret`] carried by a staged
+    /// authenticated `Commit` response, fenced by `identity_epoch`,
+    /// `(remote.server_pin, remote.generation)`, active withdrawal state, and
+    /// monotonic `update_seq`.
+    pub fn apply_staged_commit_discovery(
+        &self,
+        remote: &StoredRemote,
+        identity_epoch: u64,
+        update_seq: u64,
+        response: &StagedEnrollmentResponse,
+    ) -> DiscoveryApplyOutcome {
+        self.apply_discovery_secret(
+            remote,
+            identity_epoch,
+            update_seq,
+            response.discovery_secret.as_ref(),
+        )
+    }
+
+    /// Applies the optional [`DiscoverySecret`] carried by a staged
+    /// authenticated `PairingUpdate`, fenced by `identity_epoch`,
+    /// `(remote.server_pin, remote.generation)`, active withdrawal state, and
+    /// monotonic `update_seq`.
+    pub fn apply_staged_update_discovery(
+        &self,
+        remote: &StoredRemote,
+        identity_epoch: u64,
+        update_seq: u64,
+        update: &StagedPairingUpdate,
+    ) -> DiscoveryApplyOutcome {
+        self.apply_discovery_secret(
+            remote,
+            identity_epoch,
+            update_seq,
+            update.discovery_secret.as_ref(),
+        )
+    }
+
+    fn apply_discovery_secret(
+        &self,
+        remote: &StoredRemote,
+        identity_epoch: u64,
+        update_seq: u64,
+        secret: Option<&DiscoverySecret>,
+    ) -> DiscoveryApplyOutcome {
+        let _changing = self.changing();
+        if self.identity_epoch.load(Ordering::Acquire) != identity_epoch {
+            return DiscoveryApplyOutcome::RejectedStaleIdentity;
+        }
+        if self
+            .withdrawing
+            .lock()
+            .expect("withdrawing Remote lock is not poisoned")
+            .contains_key(&PairingKey::of(remote))
+        {
+            return DiscoveryApplyOutcome::RejectedWithdrawing;
+        }
+        let current_name = {
+            let remotes = self
+                .remotes
+                .read()
+                .expect("Remote record lock is not poisoned");
+            remotes
+                .iter()
+                .find(|stored| !stored.uncommitted && same_pairing(stored, remote))
+                .map(|stored| stored.remote.name.clone())
+        };
+        let Some(current_name) = current_name else {
+            return DiscoveryApplyOutcome::RejectedStalePairing;
+        };
+        let local_identity_pin = self
+            .identity
+            .fingerprint()
+            .ok()
+            .flatten()
+            .and_then(|hex| Fingerprint::from_hex(&hex).ok());
+        self.discovery
+            .lock()
+            .expect("Remote discovery store lock is not poisoned")
+            .apply(
+                &current_name,
+                remote.server_pin,
+                remote.generation,
+                local_identity_pin,
+                update_seq,
+                secret,
+            )
+    }
+
+    /// Matches an observed 53-byte DNS-SD instance label against all committed,
+    /// non-withdrawing Remotes that hold a private [`DiscoverySecret`].
+    ///
+    /// Matching is case-insensitive, constant-time on the 16-byte keyed BLAKE3
+    /// tag, and NEVER falls back to matching by serving fingerprint alone.
+    pub fn match_discovery_instance(&self, instance_name: &str) -> Vec<MatchedRemoteDiscovery> {
+        let Ok(parsed) = DiscoveryInstance::parse(instance_name) else {
+            return Vec::new();
+        };
+        let candidates: Vec<(String, Fingerprint, u64)> = {
+            let withdrawing = self
+                .withdrawing
+                .lock()
+                .expect("withdrawing Remote lock is not poisoned");
+            self.remotes
+                .read()
+                .expect("Remote record lock is not poisoned")
+                .iter()
+                .filter(|stored| {
+                    !stored.uncommitted && !withdrawing.contains_key(&PairingKey::of(stored))
+                })
+                .map(|stored| {
+                    (
+                        stored.remote.name.clone(),
+                        stored.server_pin,
+                        stored.generation,
+                    )
+                })
+                .collect()
+        };
+        let discovery = self
+            .discovery
+            .lock()
+            .expect("Remote discovery store lock is not poisoned");
+        let mut matched = Vec::new();
+        for (remote_name, server_pin, generation) in candidates {
+            let secret = discovery.get(server_pin, generation);
+            if parsed.matches_option(&server_pin, secret.as_ref()) {
+                matched.push(MatchedRemoteDiscovery {
+                    remote_name,
+                    server_pin,
+                    generation,
+                    nonce: parsed.nonce(),
+                    ephemeral_srv_target: parsed.ephemeral_srv_target(),
+                });
+            }
+        }
+        matched
     }
 
     /// Attaches the offer to pair back, in place of whatever was attached.
@@ -1080,6 +1295,11 @@ impl Redeemer {
             self.forget_client(&stored.remote.name);
             self.forget_pairing_epochs(stored);
         }
+        self.discovery
+            .lock()
+            .expect("Remote discovery store lock is not poisoned")
+            .clear_all()
+            .map_err(internal_pairing_failure)?;
         if !removed.is_empty() {
             self.note_pairing_change();
         }
@@ -1185,6 +1405,10 @@ impl Redeemer {
         rekey(&self.remote_clients, name, new_name);
         rekey(&self.remote_tls, name, new_name);
         rekey(&self.awaiting, name, new_name);
+        self.discovery
+            .lock()
+            .expect("Remote discovery store lock is not poisoned")
+            .rename_best_effort(name, new_name);
         before_notify();
         if changed {
             self.note_listing_change();
@@ -1237,6 +1461,10 @@ impl Redeemer {
             .lock()
             .expect("Remote status sequence lock is not poisoned")
             .remove(&key);
+        self.discovery
+            .lock()
+            .expect("Remote discovery store lock is not poisoned")
+            .remove_pairing_best_effort(remote.server_pin, remote.generation);
     }
 
     fn grant_told_epoch(&self, remote: &StoredRemote) -> u64 {
@@ -1500,7 +1728,14 @@ impl Redeemer {
         if server.fingerprint() != remote.server_pin {
             return false;
         }
-        self.record_remote_state(remote, RemoteStatus::Revoked, way, observation)
+        let revoked = self.record_remote_state(remote, RemoteStatus::Revoked, way, observation);
+        if revoked {
+            self.discovery
+                .lock()
+                .expect("Remote discovery store lock is not poisoned")
+                .remove_pairing_best_effort(remote.server_pin, remote.generation);
+        }
+        revoked
     }
 
     /// Notes that `remote` answered what was asked of it through `client` by
@@ -2591,6 +2826,10 @@ impl Redeemer {
         remotes.retain(|stored| stored.server_pin != pin || stored.remote.name != name);
         if remotes.len() != before {
             write_private_json(&self.data_dir.join(REMOTES_FILE), &*remotes)?;
+            self.discovery
+                .lock()
+                .expect("Remote discovery store lock is not poisoned")
+                .remove_by_pin_and_name(pin, name);
         }
         Ok(())
     }

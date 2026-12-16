@@ -53,6 +53,8 @@ use crate::protocol::{
 mod client;
 pub mod compression;
 pub mod direct_address;
+pub mod discovery;
+pub mod discovery_store;
 pub mod invite_v2;
 mod peer_name;
 pub mod pq;
@@ -73,6 +75,11 @@ pub use client::{
 };
 pub use direct_address::{
     DirectAddressPolicy, DirectAddressRejection, MAX_DIRECT_ADDRESSES, is_local_network_direct_ip,
+};
+pub use discovery_store::{
+    DiscoveryApplyOutcome, DiscoveryFileWriter, MatchedRemoteDiscovery,
+    REMOTE_DISCOVERY_SECRETS_FILE, clear_remote_discovery_secrets_file,
+    default_discovery_file_writer,
 };
 pub use peer_name::{MAX_PEER_NAME_CHARS, PeerNameRefusal, shown_peer_name};
 pub use reconnect::{

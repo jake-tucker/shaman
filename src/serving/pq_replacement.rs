@@ -695,9 +695,13 @@ impl PqIdentityCoordinator {
             self.teardown.clear_live_and_pending()
         })?;
 
-        // 2. Clear `peers.json` and delete peer-owned subagent trees (preserving ordinary
-        //    sessions, historical attribution, and ADR-0107 heard-peer restrictions).
+        // 2. Durably invalidate `serving-discovery-secret.json` BEFORE clearing `peers.json`
+        //    and deleting peer-owned subagent trees (preserving ordinary sessions, historical
+        //    attribution, and ADR-0107 heard-peer restrictions).
         self.run_clear_step(TrustClearStep::ClearPeers, || {
+            let _ = super::invalidate_serving_discovery_file(data_dir, None, &|p, bytes| {
+                (self.write_file)(p, bytes)
+            })?;
             let peer_ids = read_peer_ids_from_disk(data_dir)?;
             summary.peers_cleared = clear_peers_file(data_dir, &self.write_file)?;
             summary.peer_owned_trees_deleted = self.teardown.remove_peer_owned_trees(&peer_ids)?;
@@ -710,10 +714,14 @@ impl PqIdentityCoordinator {
             Ok(())
         })?;
 
-        // 4. Clear `remotes.json` and fail all outstanding remote delegations.
+        // 4. Clear `remotes.json`, `remote-discovery-secrets.json`, and fail all outstanding
+        //    remote delegations.
         self.run_clear_step(TrustClearStep::ClearRemotes, || {
             let remote_fps = read_remote_fingerprints_from_disk(data_dir)?;
             summary.remotes_cleared = clear_remotes_file(data_dir, &self.write_file)?;
+            let _ = shaman_pairing::clear_remote_discovery_secrets_file(data_dir, &|p, bytes| {
+                (self.write_file)(p, bytes)
+            })?;
             summary.remote_delegations_failed =
                 self.teardown.fail_remote_delegations(&remote_fps)?;
             Ok(())
@@ -2358,5 +2366,108 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn identity_replacement_and_reset_invalidate_serving_secret_and_clear_remote_secrets_before_marker_change()
+     {
+        use shaman_pairing::{REMOTE_DISCOVERY_SECRETS_FILE, discovery::DiscoverySecret};
+
+        use crate::serving::{SERVING_DISCOVERY_SECRET_FILE, ServingDiscoveryStore};
+
+        // 1. Interrupted replacement at CommitMarkerChange (after trust clear):
+        //    both discovery files were durably invalidated/cleared BEFORE marker change,
+        //    and restarting under the old identity fails closed!
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(TestBackend::default());
+        let custody = make_custody(dir.path(), backend);
+        let old = install_initial_identity(&custody);
+        seed_pq_trust(dir.path(), old.fingerprint());
+
+        let old_store =
+            ServingDiscoveryStore::load_or_init(dir.path(), Some(old.fingerprint()), &[]);
+        let old_secret = old_store.publication().secret().unwrap().clone();
+        let remote_secret = DiscoverySecret::from_bytes([0xCC; 32]);
+        let remote_file = json!({
+            "version": 1,
+            "local_identity_pin": old.fingerprint().to_hex(),
+            "entries": [{
+                "remote_name": "desk",
+                "server_pin": Fingerprint::from_bytes([0x55; 32]).to_hex(),
+                "secret": remote_secret.to_base64url(),
+            }]
+        });
+        fs::write(
+            dir.path().join(REMOTE_DISCOVERY_SECRETS_FILE),
+            serde_json::to_vec_pretty(&remote_file).unwrap(),
+        )
+        .unwrap();
+
+        let coord_fail = PqIdentityCoordinator::new(
+            custody.clone(),
+            Arc::new(NoopServingControl),
+            Arc::new(OfflineTrustTeardown),
+            Arc::new(NoopCleanupTransport),
+        )
+        .with_step_hook(Arc::new(FailAtClearStep(
+            TrustClearStep::CommitMarkerChange,
+        )));
+
+        let err = coord_fail
+            .upgrade_or_rotate(
+                CoordinationMode::Offline,
+                PrepareRequest {
+                    target: SelectedTarget::Software(SoftwareFallbackTier::System),
+                    grants_consent: None,
+                },
+            )
+            .await
+            .err()
+            .expect("expected marker commit failure");
+        assert!(matches!(
+            err,
+            CoordinationError::MarkerChangeFailedAfterClear { .. }
+        ));
+
+        // Old serving discovery secret is durably Invalidated and fails closed under old pin!
+        let serving_raw =
+            fs::read_to_string(dir.path().join(SERVING_DISCOVERY_SECRET_FILE)).unwrap();
+        assert!(!serving_raw.contains(&old_secret.to_base64url()));
+        assert!(serving_raw.contains("\"invalidated\""));
+        let reloaded_old =
+            ServingDiscoveryStore::load_or_init(dir.path(), Some(old.fingerprint()), &[]);
+        assert!(reloaded_old.publication().is_suppressed());
+
+        // Remote discovery secrets file was cleared before marker change!
+        let remote_raw =
+            fs::read_to_string(dir.path().join(REMOTE_DISCOVERY_SECRETS_FILE)).unwrap();
+        assert!(!remote_raw.contains(&remote_secret.to_base64url()));
+
+        // 2. Completing replacement installs a new identity, which cleanly mints a fresh secret!
+        let coord_ok = PqIdentityCoordinator::new(
+            custody,
+            Arc::new(NoopServingControl),
+            Arc::new(OfflineTrustTeardown),
+            Arc::new(NoopCleanupTransport),
+        );
+        let outcome = coord_ok
+            .upgrade_or_rotate(
+                CoordinationMode::Offline,
+                PrepareRequest {
+                    target: SelectedTarget::Software(SoftwareFallbackTier::System),
+                    grants_consent: None,
+                },
+            )
+            .await
+            .unwrap();
+        let new_fp = outcome.new_identity.fingerprint();
+        assert_ne!(new_fp, old.fingerprint());
+        let reloaded_new = ServingDiscoveryStore::load_or_init(dir.path(), Some(new_fp), &[]);
+        let new_secret = reloaded_new
+            .publication()
+            .secret()
+            .expect("new identity starts cleanly with fresh secret")
+            .clone();
+        assert_ne!(new_secret, old_secret);
     }
 }

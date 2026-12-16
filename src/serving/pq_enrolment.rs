@@ -49,7 +49,10 @@ use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 use tokio_rustls::TlsAcceptor;
 use uuid::Uuid;
 
-use super::{ConnectionRevocation, RevocableConnections, failure_response, peer_name};
+use super::{
+    ConnectionRevocation, InvalidationReason, RevocableConnections, ServingDiscoveryStore,
+    failure_response, peer_name,
+};
 use crate::protocol::{
     InvitePreview, InviteText, PeerGrant, SessionErrorCode, SessionTimestamp, Way,
 };
@@ -394,6 +397,7 @@ pub(crate) struct PqServingCore {
     grant_replacements: Arc<StdMutex<Vec<GrantReplacement>>>,
     commit_writes: Arc<AtomicU64>,
     invite_changes: watch::Sender<u64>,
+    discovery_secret: Option<ServingDiscoveryStore>,
     now: ClockFn,
 }
 
@@ -430,8 +434,20 @@ impl PqServingCore {
             grant_replacements: Arc::default(),
             commit_writes: Arc::new(AtomicU64::new(0)),
             invite_changes: watch::channel(0).0,
+            discovery_secret: None,
             now,
         }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn with_discovery_store(mut self, store: ServingDiscoveryStore) -> Self {
+        self.discovery_secret = Some(store);
+        self
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn discovery_store(&self) -> Option<&ServingDiscoveryStore> {
+        self.discovery_secret.as_ref()
     }
 
     pub(crate) fn identity(&self) -> &CanonicalIdentity {
@@ -574,6 +590,9 @@ impl PqServingCore {
             .awaiting_revocation
             .lock()
             .expect("PQ awaiting revocation lock is not poisoned");
+        if let Some(store) = &self.discovery_secret {
+            let _ = store.invalidate_for_identity_replacement(Some(self.fingerprint()));
+        }
         invites.discard_all();
         peers.clear();
         for revocation in revocations.values() {
@@ -660,9 +679,21 @@ impl PqServingCore {
             .lock()
             .expect("PQ invite ledger lock is not poisoned");
         let mut peers = self.peers.write().expect("PQ peers lock is not poisoned");
+        let will_remove = peers.iter().any(|peer| peer.fingerprint == *pin);
+        let guard = will_remove
+            .then(|| {
+                self.discovery_secret.as_ref().map(|store| {
+                    store.begin_membership_removal(
+                        Some(self.fingerprint()),
+                        InvalidationReason::PeerRemoved,
+                    )
+                })
+            })
+            .flatten();
         let before = peers.len();
         peers.retain(|peer| peer.fingerprint != *pin);
         let removed = peers.len() != before;
+        let remaining_pins: Vec<Fingerprint> = peers.iter().map(|peer| peer.fingerprint).collect();
         if removed {
             let mut revocations = self
                 .revocations
@@ -681,6 +712,15 @@ impl PqServingCore {
             drop(revocations);
             invites.retire_bound_to(pin);
         }
+        drop(peers);
+        if let (Some(store), Some(guard)) = (&self.discovery_secret, guard) {
+            store.finish_membership_removal(
+                guard,
+                Some(self.fingerprint()),
+                &remaining_pins,
+                removed,
+            );
+        }
         removed
     }
 
@@ -698,16 +738,26 @@ impl PqServingCore {
             .lock()
             .expect("PQ invite ledger lock is not poisoned");
         let mut peers = self.peers.write().expect("PQ peers lock is not poisoned");
-        let before = peers.len();
-        peers.retain(|peer| peer.fingerprint != pin);
-        let removed = peers.len() != before;
-        if !removed {
+        let will_remove = peers.iter().any(|peer| peer.fingerprint == pin);
+        if !will_remove {
             return Err(PairingFailure::new(
                 SessionErrorCode::PairingAuthenticationFailed,
                 "Peer is not enrolled",
             ));
         }
+        let guard = self.discovery_secret.as_ref().map(|store| {
+            store.begin_membership_removal(
+                Some(self.fingerprint()),
+                InvalidationReason::PeerWithdrawn,
+            )
+        });
+        peers.retain(|peer| peer.fingerprint != pin);
+        let remaining_pins: Vec<Fingerprint> = peers.iter().map(|peer| peer.fingerprint).collect();
         invites.retire_bound_to(&pin);
+        drop(peers);
+        if let (Some(store), Some(guard)) = (&self.discovery_secret, guard) {
+            store.finish_membership_removal(guard, Some(self.fingerprint()), &remaining_pins, true);
+        }
         Ok(())
     }
 
@@ -862,8 +912,77 @@ impl PqServingCore {
 
         issued.state = TokenStateV2::Spent { by: peer_pin };
         drop(invites);
+        if let Some(store) = &self.discovery_secret {
+            let _ = store.secret_for_enrolled_peer(peer_pin, self.fingerprint());
+        }
         self.notify_invite_changed();
         Ok(grant)
+    }
+
+    /// Staged Phase 1 enrolment handler returning [`shaman_pairing::discovery::StagedEnrollmentResponse`]:
+    /// omits `discovery_secret` on `Prepare` and includes it only on successful
+    /// `Commit` when discovery state is active (including paused grants).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn enroll_staged(
+        &self,
+        conn: &AuthenticatedPeerConnection,
+        request: EnrollmentRequestV2,
+    ) -> std::result::Result<shaman_pairing::discovery::StagedEnrollmentResponse, PairingFailure>
+    {
+        let phase = request.phase;
+        let grant = self.enroll(conn, request)?;
+        match phase {
+            EnrollmentPhase::Prepare => Ok(
+                shaman_pairing::discovery::StagedEnrollmentResponse::prepare(
+                    self.hostname.clone(),
+                    self.protocol.version,
+                    grant.into(),
+                ),
+            ),
+            EnrollmentPhase::Commit => {
+                let secret = self.discovery_secret.as_ref().and_then(|store| {
+                    store
+                        .secret_for_enrolled_peer(conn.fingerprint(), self.fingerprint())
+                        .map(|(_, secret)| secret)
+                });
+                Ok(shaman_pairing::discovery::StagedEnrollmentResponse::commit(
+                    self.hostname.clone(),
+                    self.protocol.version,
+                    grant.into(),
+                    secret,
+                ))
+            }
+        }
+    }
+
+    /// Builds a staged Phase 1 authenticated update snapshot for an enrolled
+    /// Peer (including paused Peers), returning `None` if the caller is not
+    /// currently enrolled.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn staged_pairing_update(
+        &self,
+        conn: &AuthenticatedPeerConnection,
+    ) -> Option<shaman_pairing::discovery::StagedPairingUpdate> {
+        self.staged_pairing_update_for_pin(&conn.fingerprint())
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn staged_pairing_update_for_pin(
+        &self,
+        pin: &Fingerprint,
+    ) -> Option<shaman_pairing::discovery::StagedPairingUpdate> {
+        let peer = self.peer_by_pin(pin)?;
+        let secret = self.discovery_secret.as_ref().and_then(|store| {
+            store
+                .secret_for_enrolled_peer(peer.fingerprint, self.fingerprint())
+                .map(|(_, secret)| secret)
+        });
+        Some(shaman_pairing::discovery::StagedPairingUpdate {
+            relays: Vec::new(),
+            offer: None,
+            grant: peer.grant.into(),
+            discovery_secret: secret,
+        })
     }
 
     fn bind_connection_revocation(
@@ -2826,6 +2945,128 @@ mod tests {
         assert_eq!(health_status, StatusCode::OK);
 
         h2_driver.abort();
+        server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn staged_discovery_secret_included_only_on_commit_and_updates_and_rotates_on_revoke_withdraw_clear()
+     {
+        use crate::protocol::PeerCapability;
+        use crate::serving::ServingDiscoveryStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let server_signer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [0x41; 32]);
+        let peer_a = deterministic_signer(IdentityKind::SoftwareMlDsa87, [0x42; 32]);
+        let peer_b = deterministic_signer(IdentityKind::SoftwareMlDsa87, [0x43; 32]);
+        let store =
+            ServingDiscoveryStore::load_or_init(dir.path(), Some(server_signer.fingerprint()), &[]);
+        let core = PqServingCore::new(server_signer.clone(), "pq-srv", PairingProtocol::CURRENT)
+            .with_discovery_store(store.clone());
+        let server = PqDirectServer::start_with_core(core.clone()).await.unwrap();
+
+        let active_grant = PeerGrant::new(vec![PeerCapability::SessionsRead], PostureCeiling::Ask);
+        let paused_grant = PeerGrant::new(Vec::<PeerCapability>::new(), PostureCeiling::Ask);
+
+        // Redeem Peer A over real PQ mTLS 1.3 Prepare + Commit.
+        let (inv_a, _) = ok_or_panic(core.issue_invite(
+            vec![Way::Direct(server.addr())],
+            active_grant,
+            DEFAULT_INVITE_TTL,
+        ));
+        let _ = ok_or_panic(
+            redeem_invite_v2_direct(
+                server.addr(),
+                &inv_a,
+                &peer_a,
+                PairingProtocol::CURRENT,
+                Some("peer-a".to_owned()),
+                None,
+            )
+            .await,
+        );
+
+        let s1 = store.publication().secret().unwrap().clone();
+        assert_eq!(
+            core.staged_pairing_update_for_pin(&peer_a.fingerprint())
+                .unwrap()
+                .discovery_secret,
+            Some(s1.clone())
+        );
+
+        // Health response over real PQ mTLS NEVER exposes the discovery secret!
+        let (health_status, health_body, _) = dial_health_direct(
+            server.addr(),
+            server_signer.fingerprint(),
+            &peer_a,
+            PairingProtocol::CURRENT,
+        )
+        .await
+        .expect("health succeeds");
+        assert_eq!(health_status, StatusCode::OK);
+        let health_json = serde_json::to_string(&health_body).unwrap();
+        assert!(!health_json.contains("discovery_secret"));
+        assert!(!health_json.contains(&s1.to_base64url()));
+
+        // Redeem PAUSED Peer B (empty capabilities) over real PQ mTLS -> receives same S1.
+        let (inv_b, _) = ok_or_panic(core.issue_invite(
+            vec![Way::Direct(server.addr())],
+            paused_grant,
+            DEFAULT_INVITE_TTL,
+        ));
+        let _ = ok_or_panic(
+            redeem_invite_v2_direct(
+                server.addr(),
+                &inv_b,
+                &peer_b,
+                PairingProtocol::CURRENT,
+                Some("peer-b".to_owned()),
+                None,
+            )
+            .await,
+        );
+        assert_eq!(
+            core.staged_pairing_update_for_pin(&peer_b.fingerprint())
+                .unwrap()
+                .discovery_secret,
+            Some(s1.clone())
+        );
+
+        // Revoke Peer A -> rotates to distinct S2; A gets None, paused B gets S2.
+        assert!(core.revoke_peer(&peer_a.fingerprint()));
+        let s2 = store.publication().secret().unwrap().clone();
+        assert_ne!(s2, s1);
+        assert!(
+            core.staged_pairing_update_for_pin(&peer_a.fingerprint())
+                .is_none()
+        );
+        assert_eq!(
+            core.staged_pairing_update_for_pin(&peer_b.fingerprint())
+                .unwrap()
+                .discovery_secret,
+            Some(s2.clone())
+        );
+
+        // Accepted withdrawal by Peer B over real PQ mTLS -> rotates to distinct S3; B gets None.
+        let (withdraw_status, _) = dial_withdrawal_direct(
+            server.addr(),
+            server_signer.fingerprint(),
+            &peer_b,
+            PairingProtocol::CURRENT,
+        )
+        .await
+        .expect("Peer B withdraws over real direct PQ mTLS");
+        assert_eq!(withdraw_status, StatusCode::NO_CONTENT);
+        let s3 = store.publication().secret().unwrap().clone();
+        assert_ne!(s3, s2);
+        assert!(
+            core.staged_pairing_update_for_pin(&peer_b.fingerprint())
+                .is_none()
+        );
+
+        // Clear all trust (identity replacement) -> suppresses discovery.
+        core.clear_all_trust();
+        assert!(store.publication().is_suppressed());
+
         server.shutdown();
     }
 }
