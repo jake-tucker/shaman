@@ -69,8 +69,6 @@ const _: () = {
 pub enum DiscoverySecretError {
     /// OS cryptographic random source failed.
     RandomSourceFailed,
-    /// Raw byte length was not 32 bytes.
-    InvalidLength { expected: usize, actual: usize },
     /// Base64url encoding was wrong length, padded, malformed, or had
     /// non-canonical trailing bits.
     InvalidEncoding,
@@ -80,12 +78,6 @@ impl fmt::Display for DiscoverySecretError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::RandomSourceFailed => f.write_str("could not generate random discovery material"),
-            Self::InvalidLength { expected, actual } => {
-                write!(
-                    f,
-                    "invalid discovery secret length: expected {expected} bytes, got {actual}"
-                )
-            }
             Self::InvalidEncoding => f.write_str("invalid discovery secret encoding"),
         }
     }
@@ -164,18 +156,6 @@ impl DiscoverySecret {
     /// Wraps 32 raw secret bytes.
     pub const fn from_bytes(bytes: [u8; Self::LEN]) -> Self {
         Self(bytes)
-    }
-
-    /// Parses 32 raw secret bytes from a slice.
-    pub fn from_slice(bytes: &[u8]) -> Result<Self, DiscoverySecretError> {
-        let array: [u8; Self::LEN] =
-            bytes
-                .try_into()
-                .map_err(|_| DiscoverySecretError::InvalidLength {
-                    expected: Self::LEN,
-                    actual: bytes.len(),
-                })?;
-        Ok(Self(array))
     }
 
     /// The raw 32 bytes of this discovery secret.
@@ -461,16 +441,6 @@ impl DiscoveryInstance {
     ) -> Self {
         let tag = DiscoveryTag::compute(secret, serving_pin, &nonce);
         Self { nonce, tag }
-    }
-
-    /// Generates a fresh random-nonce announcement instance for `secret` and
-    /// `serving_pin`.
-    pub fn generate(
-        secret: &DiscoverySecret,
-        serving_pin: &Fingerprint,
-    ) -> Result<Self, DiscoverySecretError> {
-        let nonce = DiscoveryNonce::generate()?;
-        Ok(Self::for_announcement(secret, serving_pin, nonce))
     }
 
     /// The 16-byte announcement nonce.

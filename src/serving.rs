@@ -478,40 +478,7 @@ impl PeerRecords {
         &self,
         change: impl FnOnce(&mut Vec<StoredPeer>) -> std::result::Result<T, PairingFailure>,
     ) -> std::result::Result<(T, bool), PairingFailure> {
-        let _changing = self
-            .changing
-            .lock()
-            .expect("Peer change lock is not poisoned");
-        let before = self.read().clone();
-        let mut changed = before.clone();
-        let answer = change(&mut changed)?;
-        let moved = changed != before;
-        self.take_last_seen(&mut changed);
-        if changed == before {
-            return Ok((answer, false));
-        }
-        if let Err(error) = write_private_json(&self.file, &changed) {
-            self.last_seen_not_stored();
-            return Err(internal_pairing_failure(error));
-        }
-        let mut held = self.write();
-        *held = changed;
-        if !moved {
-            return Ok((answer, false));
-        }
-        // Ahead of anyone being told, so whoever acts on the telling finds
-        // each Peer judged by what it holds now.
-        self.ceilings.take_up(&held);
-        // A Peer removed, withdrawn or enrolled anew is behind no longer:
-        // what it is told next of is what it next asks as.
-        self.behind
-            .lock()
-            .expect("behind Peer lock is not poisoned")
-            .retain(|id| {
-                before.iter().any(|peer| &peer.id == id) && held.iter().any(|peer| &peer.id == id)
-            });
-        self.tell();
-        Ok((answer, true))
+        self.change_coordinated(None, |_| {}, change)
     }
 
     /// Like [`Self::change`], but when the mutation removes at least one
@@ -525,6 +492,24 @@ impl PeerRecords {
         discovery: &ServingDiscoveryStore,
         serving_pin: Option<Fingerprint>,
         reason: InvalidationReason,
+        change: impl FnOnce(&mut Vec<StoredPeer>) -> std::result::Result<T, PairingFailure>,
+    ) -> std::result::Result<(T, bool), PairingFailure> {
+        self.change_coordinated(Some((discovery, serving_pin, reason)), |_| {}, change)
+    }
+
+    /// Single synchronized mutation path holding `self.changing` across
+    /// optional discovery invalidation/rotation, `peers.json` persistence,
+    /// in-memory `records`/`ceilings`/`behind` updates, and optional
+    /// post-commit hook (such as authorizing a newly committed Peer's
+    /// discovery secret before releasing the membership lock).
+    fn change_coordinated<T>(
+        &self,
+        rotation: Option<(
+            &ServingDiscoveryStore,
+            Option<Fingerprint>,
+            InvalidationReason,
+        )>,
+        after_commit: impl FnOnce(&[StoredPeer]),
         change: impl FnOnce(&mut Vec<StoredPeer>) -> std::result::Result<T, PairingFailure>,
     ) -> std::result::Result<(T, bool), PairingFailure> {
         let _changing = self
@@ -543,11 +528,19 @@ impl PeerRecords {
             return Ok((answer, false));
         }
 
-        let guard = removed_any.then(|| discovery.begin_membership_removal(serving_pin, reason));
+        let guard = rotation
+            .filter(|_| removed_any)
+            .map(|(discovery, serving_pin, reason)| {
+                (
+                    discovery,
+                    serving_pin,
+                    discovery.begin_membership_removal(serving_pin, reason),
+                )
+            });
 
         if let Err(error) = write_private_json(&self.file, &changed) {
             self.last_seen_not_stored();
-            if let Some(guard) = guard {
+            if let Some((discovery, serving_pin, guard)) = guard {
                 let before_pins: Vec<Fingerprint> = before.iter().map(|peer| peer.pin).collect();
                 discovery.finish_membership_removal(guard, serving_pin, &before_pins, false);
             }
@@ -557,7 +550,11 @@ impl PeerRecords {
         let mut held = self.write();
         *held = changed;
         if moved {
+            // Ahead of anyone being told, so whoever acts on the telling finds
+            // each Peer judged by what it holds now.
             self.ceilings.take_up(&held);
+            // A Peer removed, withdrawn or enrolled anew is behind no longer:
+            // what it is told next of is what it next asks as.
             self.behind
                 .lock()
                 .expect("behind Peer lock is not poisoned")
@@ -567,11 +564,13 @@ impl PeerRecords {
                 });
             self.tell();
         }
+        let committed_snapshot = held.clone();
         drop(held);
 
-        if let Some(guard) = guard {
+        if let Some((discovery, serving_pin, guard)) = guard {
             discovery.finish_membership_removal(guard, serving_pin, &remaining_pins, true);
         }
+        after_commit(&committed_snapshot);
 
         Ok((answer, moved))
     }
@@ -1080,26 +1079,18 @@ impl IdentityPause {
             .lock()
             .expect("awaiting revocation lock is not poisoned")
             .clear();
-        // Stop publication and durably invalidate the serving discovery secret
-        // BEFORE clearing peer records or changing the identity marker.
-        if let Err(error) = controller
-            .discovery_secret
-            .invalidate_for_identity_replacement(controller.current_serving_pin())
-        {
-            controller.restore_revocations(&tombstones);
-            return Err(error.context("invalidate the serving discovery secret"));
-        }
-        let peers = match controller.change_peers(|peers| Ok(std::mem::take(peers))) {
+        // Stop publication, durably invalidate the serving discovery secret,
+        // and clear peer records atomically under `peers.changing` BEFORE
+        // changing the identity marker so no concurrent update/commit can
+        // observe the old membership after invalidation.
+        let peers = match controller.clear_peers_for_identity_replacement() {
             Ok(peers) => peers,
-            Err(failure) => {
+            Err(error) => {
                 // The records stand, so their revocations stand again: each
                 // Peer still enrolled may connect afresh, and each tombstone
                 // stays one.
                 controller.restore_revocations(&tombstones);
-                return Err(anyhow::anyhow!(
-                    "clear the peers' records: {}",
-                    failure.message
-                ));
+                return Err(error);
             }
         };
         // A Pairing that ends takes with it the remote brokered Subagents its
@@ -2171,6 +2162,67 @@ impl ServingController {
             .reconcile_after_identity_change(serving_pin, &peer_pins);
     }
 
+    /// Atomically invalidates the serving discovery secret and clears
+    /// `peers.json` under `peers.changing` so no concurrent secret read or
+    /// authorization can race with identity replacement.
+    fn clear_peers_for_identity_replacement(&self) -> Result<Vec<StoredPeer>> {
+        let serving_pin = self.current_serving_pin();
+        let (cleared, changed) = {
+            let _changing = self
+                .peers
+                .changing
+                .lock()
+                .expect("Peer change lock is not poisoned");
+            self.discovery_secret
+                .invalidate_for_identity_replacement(serving_pin)
+                .context("invalidate the serving discovery secret")?;
+            let before = self.peers.read().clone();
+            let empty: Vec<StoredPeer> = Vec::new();
+            let moved = !before.is_empty();
+            if moved {
+                write_private_json(&self.peers.file, &empty).context("clear the peers' records")?;
+                let mut held = self.peers.write();
+                *held = empty;
+                self.peers.ceilings.take_up(&held);
+                self.peers
+                    .behind
+                    .lock()
+                    .expect("behind Peer lock is not poisoned")
+                    .clear();
+                self.peers.tell();
+            }
+            (before, moved)
+        };
+        if changed {
+            self.pair_back.offers_changed(&self.redeemer);
+        }
+        Ok(cleared)
+    }
+
+    /// Synchronizes peer membership lookup with serving discovery secret
+    /// authorization/read under `peers.changing`, closing any TOCTOU window
+    /// against concurrent removal, withdrawal, or identity replacement.
+    fn enrolled_peer_grant_and_discovery_secret(
+        &self,
+        peer_pin: Fingerprint,
+    ) -> Option<(
+        PeerGrant,
+        Option<shaman_pairing::discovery::DiscoverySecret>,
+    )> {
+        let _changing = self
+            .peers
+            .changing
+            .lock()
+            .expect("Peer change lock is not poisoned");
+        let grant = self.peers.find(peer_pin, StoredPeer::grant)?;
+        let secret = self.current_serving_pin().and_then(|serving_pin| {
+            self.discovery_secret
+                .secret_for_enrolled_peer(peer_pin, serving_pin)
+                .map(|(_, secret)| secret)
+        });
+        Some((grant, secret))
+    }
+
     /// Current serving LAN discovery publication state (`Ready` or `Suppressed`).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn discovery_publication(&self) -> ServingDiscoveryPublication {
@@ -2222,14 +2274,8 @@ impl ServingController {
             }
             EnrollmentPhase::Commit => {
                 let secret = self
-                    .is_enrolled_peer(peer_pin)
-                    .then(|| {
-                        let serving_pin = self.current_serving_pin()?;
-                        self.discovery_secret
-                            .secret_for_enrolled_peer(peer_pin, serving_pin)
-                            .map(|(_, secret)| secret)
-                    })
-                    .flatten();
+                    .enrolled_peer_grant_and_discovery_secret(peer_pin)
+                    .and_then(|(_, secret)| secret);
                 shaman_pairing::discovery::StagedEnrollmentResponse::commit(
                     hostname,
                     self.protocol.version,
@@ -2251,12 +2297,7 @@ impl ServingController {
         &self,
         peer_pin: Fingerprint,
     ) -> Option<shaman_pairing::discovery::StagedPairingUpdate> {
-        let grant = self.peers.find(peer_pin, StoredPeer::grant)?;
-        let secret = self.current_serving_pin().and_then(|serving_pin| {
-            self.discovery_secret
-                .secret_for_enrolled_peer(peer_pin, serving_pin)
-                .map(|(_, secret)| secret)
-        });
+        let (grant, secret) = self.enrolled_peer_grant_and_discovery_secret(peer_pin)?;
         Some(shaman_pairing::discovery::StagedPairingUpdate {
             relays: self.offered_relays.borrow().clone(),
             offer: self.pair_back.told_offer(peer_pin),
@@ -2908,42 +2949,56 @@ impl ServingController {
         let id = pin.to_hex();
         let identity_details = peer_identity.as_ref().map(saved_identity_details);
         let now = SessionTimestamp::now();
-        let (paired, held_before) = self.change_peers(|peers| {
-            let others = peers
-                .iter()
-                .filter(|peer| peer.id != id)
-                .map(StoredPeer::name)
-                .collect::<Vec<_>>();
-            let name = peer_name(
-                request.hostname.as_deref(),
-                &id,
-                others.iter().map(String::as_str),
-            );
-            // Enrolling again is another ceremony, and another Pairing: whatever
-            // offer the last made gives way to what this one makes, if anything.
-            // What it held before goes with the rest of what the last made:
-            // it holds what this Invite grants, and is told so.
-            let held_before = peers.iter().find(|peer| peer.id == id).cloned();
-            let enrolled = StoredPeer {
-                id: id.clone(),
-                pin,
-                name,
-                offer,
-                arrived_via_wsl,
-                capabilities: grant.capabilities().to_vec(),
-                posture_ceiling: grant.posture_ceiling(),
-                paired_at: Some(now),
-                last_seen_at: Some(now),
-                identity: identity_details,
-                grant_edits: held_before.as_ref().map_or(0, |peer| peer.grant_edits + 1),
-            };
-            let paired = enrolled.listed(false, self.peers.is_connected(&id));
-            match peers.iter_mut().find(|peer| peer.id == id) {
-                Some(existing) => *existing = enrolled,
-                None => peers.push(enrolled),
-            }
-            Ok((paired, held_before.map(|peer| peer.grant())))
-        })?;
+        let serving_pin = self.current_serving_pin();
+        let ((paired, held_before), changed) = self.peers.change_coordinated(
+            None,
+            |_| {
+                if let Some(serving_pin) = serving_pin {
+                    let _ = self
+                        .discovery_secret
+                        .secret_for_enrolled_peer(pin, serving_pin);
+                }
+            },
+            |peers| {
+                let others = peers
+                    .iter()
+                    .filter(|peer| peer.id != id)
+                    .map(StoredPeer::name)
+                    .collect::<Vec<_>>();
+                let name = peer_name(
+                    request.hostname.as_deref(),
+                    &id,
+                    others.iter().map(String::as_str),
+                );
+                // Enrolling again is another ceremony, and another Pairing: whatever
+                // offer the last made gives way to what this one makes, if anything.
+                // What it held before goes with the rest of what the last made:
+                // it holds what this Invite grants, and is told so.
+                let held_before = peers.iter().find(|peer| peer.id == id).cloned();
+                let enrolled = StoredPeer {
+                    id: id.clone(),
+                    pin,
+                    name,
+                    offer,
+                    arrived_via_wsl,
+                    capabilities: grant.capabilities().to_vec(),
+                    posture_ceiling: grant.posture_ceiling(),
+                    paired_at: Some(now),
+                    last_seen_at: Some(now),
+                    identity: identity_details,
+                    grant_edits: held_before.as_ref().map_or(0, |peer| peer.grant_edits + 1),
+                };
+                let paired = enrolled.listed(false, self.peers.is_connected(&id));
+                match peers.iter_mut().find(|peer| peer.id == id) {
+                    Some(existing) => *existing = enrolled,
+                    None => peers.push(enrolled),
+                }
+                Ok((paired, held_before.map(|peer| peer.grant())))
+            },
+        )?;
+        if changed {
+            self.pair_back.offers_changed(&self.redeemer);
+        }
         if arrived_via_wsl {
             self.wsl_peers
                 .lock()
@@ -2981,11 +3036,6 @@ impl ServingController {
         drop(revocations);
         if let Err(error) = self.persist_revoked_peer_ids() {
             tracing::warn!("could not persist revoked Peer tombstones: {error:#}");
-        }
-        if let Some(serving_pin) = self.current_serving_pin() {
-            let _ = self
-                .discovery_secret
-                .secret_for_enrolled_peer(pin, serving_pin);
         }
         issued.state = TokenState::Spent { by: pin };
         if issued.bound_to.is_none() {
@@ -8384,7 +8434,8 @@ mod tests {
             })
             .await
             .unwrap();
-        let _ = enroll_test_peer(&serving2, peer_a, "peer-a", grant.clone()).await;
+        let commit_a2 = enroll_test_peer(&serving2, peer_a, "peer-a", grant.clone()).await;
+        let old_secret2 = commit_a2.discovery_secret.clone().unwrap();
         let _ = enroll_test_peer(&serving2, peer_b, "peer-b", grant).await;
 
         let writes = Arc::new(AtomicUsize::new(0));
@@ -8409,15 +8460,129 @@ mod tests {
         assert!(serving2.discovery_publication().is_suppressed());
         serving2.shutdown().await;
 
+        // Restarting from durable `Invalidated` safely mints a fresh secret (distinct
+        // from `old_secret2`) authorized ONLY for surviving `peer_b`!
         let restarted2 = ServingController::for_tests(
             dir2.path(),
             IdentityKey::new(dir2.path()),
             "http://127.0.0.1:9",
         );
-        assert!(
-            restarted2.discovery_publication().is_suppressed(),
-            "restart after interrupted rekey must fail closed"
+        let recovered_secret = restarted2
+            .discovery_publication()
+            .secret()
+            .expect("restart from durable Invalidated recovers cleanly with a fresh secret")
+            .clone();
+        assert_ne!(recovered_secret, old_secret2);
+        assert!(restarted2.staged_pairing_update(peer_a).is_none());
+        assert_eq!(
+            restarted2
+                .staged_pairing_update(peer_b)
+                .unwrap()
+                .discovery_secret,
+            Some(recovered_secret)
         );
+    }
+
+    #[tokio::test]
+    async fn discovery_secret_concurrent_removal_never_leaks_replacement_secret_or_stray_pin() {
+        use std::{net::Ipv4Addr, sync::mpsc};
+
+        let dir = tempfile::tempdir().unwrap();
+        let serving = ServingController::for_tests(
+            dir.path(),
+            IdentityKey::new(dir.path()),
+            "http://127.0.0.1:9",
+        );
+        serving
+            .adopt(ServingSettings {
+                enabled: true,
+                listener: true,
+                port: 0,
+                bind_address: Ipv4Addr::LOCALHOST.into(),
+                relays: Vec::new(),
+            })
+            .await
+            .unwrap();
+
+        let peer_a = test_pin(b"toctou-peer-a");
+        let peer_b = test_pin(b"toctou-peer-b");
+        let grant = PeerGrant::new(vec![PeerCapability::SessionsRead], PostureCeiling::Ask);
+        let commit_a = enroll_test_peer(&serving, peer_a, "peer-a", grant.clone()).await;
+        let s1 = commit_a.discovery_secret.unwrap();
+        let _ = enroll_test_peer(&serving, peer_b, "peer-b", grant.clone()).await;
+
+        // Pause `remove_peer(peer_a)` midway through writing `Invalidated` while it holds
+        // `peers.changing`, and concurrently invoke `staged_pairing_update(peer_a)` and
+        // `staged_enrollment_response(Commit, peer_a, ...)`.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(StdMutex::new(release_rx));
+        let entered_tx = Arc::new(StdMutex::new(Some(entered_tx)));
+        serving.set_discovery_secret_hooks(
+            Arc::new(move |path, bytes| {
+                let raw = std::str::from_utf8(bytes).unwrap_or("");
+                if raw.contains("\"invalidated\"")
+                    && let Some(tx) = entered_tx.lock().unwrap().take()
+                {
+                    let _ = tx.send(());
+                    let _ = release_rx.lock().unwrap().recv();
+                }
+                shaman_private_files::replace_private_file(path, bytes)
+            }),
+            None,
+        );
+
+        let serving_remove = serving.clone();
+        let peer_a_id = peer_a.to_hex();
+        let remove_thread = std::thread::spawn(move || serving_remove.remove_peer(&peer_a_id));
+
+        // Wait until `remove_peer` is inside Step A invalidation under `peers.changing`.
+        entered_rx.recv().unwrap();
+
+        let serving_reader = serving.clone();
+        let grant_reader = grant.clone();
+        let reader_thread = std::thread::spawn(move || {
+            let upd = serving_reader.staged_pairing_update(peer_a);
+            let resp = serving_reader.staged_enrollment_response(
+                EnrollmentPhase::Commit,
+                peer_a,
+                "server".to_owned(),
+                grant_reader,
+            );
+            (upd, resp)
+        });
+
+        // Release removal so it completes rotation to S2, then unblocks the reader.
+        release_tx.send(()).unwrap();
+        remove_thread
+            .join()
+            .unwrap()
+            .unwrap_or_else(|e| panic!("remove_peer failed: {}", e.message));
+        let (late_update, late_commit_resp) = reader_thread.join().unwrap();
+
+        // Removed peer MUST NEVER observe the replacement secret or be re-added to authorized_pins!
+        assert!(late_update.is_none());
+        assert!(late_commit_resp.discovery_secret.is_none());
+        let s2 = serving
+            .discovery_publication()
+            .secret()
+            .expect("active S2")
+            .clone();
+        assert_ne!(s2, s1);
+
+        let persisted =
+            std::fs::read_to_string(dir.path().join(SERVING_DISCOVERY_SECRET_FILE)).unwrap();
+        assert!(!persisted.contains(&peer_a.to_hex()));
+        assert!(persisted.contains(&peer_b.to_hex()));
+
+        // Restarting MUST stay Ready with S2 (no stray removed pin causing UnsafeState)!
+        serving.shutdown().await;
+        let restarted = ServingController::for_tests(
+            dir.path(),
+            IdentityKey::new(dir.path()),
+            "http://127.0.0.1:9",
+        );
+        assert_eq!(restarted.discovery_publication().secret(), Some(&s2));
     }
 
     #[tokio::test]

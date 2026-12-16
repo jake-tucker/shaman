@@ -445,11 +445,6 @@ impl PqServingCore {
         self
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn discovery_store(&self) -> Option<&ServingDiscoveryStore> {
-        self.discovery_secret.as_ref()
-    }
-
     pub(crate) fn identity(&self) -> &CanonicalIdentity {
         self.signer.identity()
     }
@@ -712,7 +707,9 @@ impl PqServingCore {
             drop(revocations);
             invites.retire_bound_to(pin);
         }
-        drop(peers);
+        // Keep `peers` write lock held through `finish_membership_removal` so
+        // no concurrent update or staged commit can read or authorize the
+        // replacement secret for the removed peer.
         if let (Some(store), Some(guard)) = (&self.discovery_secret, guard) {
             store.finish_membership_removal(
                 guard,
@@ -721,6 +718,7 @@ impl PqServingCore {
                 removed,
             );
         }
+        drop(peers);
         removed
     }
 
@@ -754,10 +752,13 @@ impl PqServingCore {
         peers.retain(|peer| peer.fingerprint != pin);
         let remaining_pins: Vec<Fingerprint> = peers.iter().map(|peer| peer.fingerprint).collect();
         invites.retire_bound_to(&pin);
-        drop(peers);
+        // Keep `peers` write lock held through `finish_membership_removal` so
+        // no concurrent update or staged commit can read or authorize the
+        // replacement secret for the withdrawn peer.
         if let (Some(store), Some(guard)) = (&self.discovery_secret, guard) {
             store.finish_membership_removal(guard, Some(self.fingerprint()), &remaining_pins, true);
         }
+        drop(peers);
         Ok(())
     }
 
@@ -774,6 +775,20 @@ impl PqServingCore {
         conn: &AuthenticatedPeerConnection,
         request: EnrollmentRequestV2,
     ) -> std::result::Result<PeerGrant, PairingFailure> {
+        self.enroll_inner(conn, request).map(|(grant, _)| grant)
+    }
+
+    fn enroll_inner(
+        &self,
+        conn: &AuthenticatedPeerConnection,
+        request: EnrollmentRequestV2,
+    ) -> std::result::Result<
+        (
+            PeerGrant,
+            Option<shaman_pairing::discovery::DiscoverySecret>,
+        ),
+        PairingFailure,
+    > {
         if !self.protocol.speaks_with(request.protocol_version) {
             return Err(Behind::Peer.pairing_refused());
         }
@@ -822,7 +837,7 @@ impl PqServingCore {
         }
 
         if matches!(request.phase, EnrollmentPhase::Prepare) {
-            return Ok(issued.grant.clone());
+            return Ok((issued.grant.clone(), None));
         }
 
         // Atomic Commit: write/replace peer record and spend token under the ledger lock.
@@ -895,9 +910,18 @@ impl PqServingCore {
                 revocation.revokes_with_it(&connection);
             }
             drop(revocations);
+            // Authorize and capture the serving discovery secret while holding
+            // the `peers` write lock so no concurrent removal/withdrawal can
+            // interleave before `authorized_pins` is updated.
+            let discovery_secret = self.discovery_secret.as_ref().and_then(|store| {
+                store
+                    .secret_for_enrolled_peer(peer_pin, self.fingerprint())
+                    .map(|(_, secret)| secret)
+            });
 
-            existing.map(|peer| peer.grant)
+            (existing.map(|peer| peer.grant), discovery_secret)
         };
+        let (held_before, discovery_secret) = held_before;
 
         if let Some(previous) = held_before {
             self.grant_replacements
@@ -912,11 +936,8 @@ impl PqServingCore {
 
         issued.state = TokenStateV2::Spent { by: peer_pin };
         drop(invites);
-        if let Some(store) = &self.discovery_secret {
-            let _ = store.secret_for_enrolled_peer(peer_pin, self.fingerprint());
-        }
         self.notify_invite_changed();
-        Ok(grant)
+        Ok((grant, discovery_secret))
     }
 
     /// Staged Phase 1 enrolment handler returning [`shaman_pairing::discovery::StagedEnrollmentResponse`]:
@@ -930,7 +951,7 @@ impl PqServingCore {
     ) -> std::result::Result<shaman_pairing::discovery::StagedEnrollmentResponse, PairingFailure>
     {
         let phase = request.phase;
-        let grant = self.enroll(conn, request)?;
+        let (grant, secret) = self.enroll_inner(conn, request)?;
         match phase {
             EnrollmentPhase::Prepare => Ok(
                 shaman_pairing::discovery::StagedEnrollmentResponse::prepare(
@@ -940,11 +961,6 @@ impl PqServingCore {
                 ),
             ),
             EnrollmentPhase::Commit => {
-                let secret = self.discovery_secret.as_ref().and_then(|store| {
-                    store
-                        .secret_for_enrolled_peer(conn.fingerprint(), self.fingerprint())
-                        .map(|(_, secret)| secret)
-                });
                 Ok(shaman_pairing::discovery::StagedEnrollmentResponse::commit(
                     self.hostname.clone(),
                     self.protocol.version,
@@ -971,7 +987,12 @@ impl PqServingCore {
         &self,
         pin: &Fingerprint,
     ) -> Option<shaman_pairing::discovery::StagedPairingUpdate> {
-        let peer = self.peer_by_pin(pin)?;
+        // Hold `peers` read lock across membership check and secret
+        // authorization/read so a concurrent `revoke_peer` / `withdraw_peer` /
+        // `clear_all_trust` (which holds `peers` write lock across rotation)
+        // can never race and leak a replacement secret or stray pin.
+        let peers = self.peers.read().expect("PQ peers lock is not poisoned");
+        let peer = peers.iter().find(|peer| peer.fingerprint == *pin)?;
         let secret = self.discovery_secret.as_ref().and_then(|store| {
             store
                 .secret_for_enrolled_peer(peer.fingerprint, self.fingerprint())
@@ -980,7 +1001,7 @@ impl PqServingCore {
         Some(shaman_pairing::discovery::StagedPairingUpdate {
             relays: Vec::new(),
             offer: None,
-            grant: peer.grant.into(),
+            grant: peer.grant.clone().into(),
             discovery_secret: secret,
         })
     }
@@ -1149,8 +1170,12 @@ impl PqDirectServer {
         let router = Router::new()
             .route(ENROLL_PATH, post(pq_enroll_handler))
             .route("/health", get(pq_health_handler))
-            .route(PAIRING_WITHDRAWAL_PATH, post(pq_withdraw_handler))
-            .with_state(core.clone());
+            .route(PAIRING_WITHDRAWAL_PATH, post(pq_withdraw_handler));
+        #[cfg(test)]
+        let router = router
+            .route("/_test/staged-enroll", post(pq_staged_enroll_handler))
+            .route("/_test/staged-update", get(pq_staged_update_handler));
+        let router = router.with_state(core.clone());
 
         let serve_core = core.clone();
         let task = tokio::spawn(async move {
@@ -1269,6 +1294,29 @@ async fn pq_withdraw_handler(
     match core.withdraw_peer(&conn) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(failure) => failure_response(failure),
+    }
+}
+
+#[cfg(test)]
+async fn pq_staged_enroll_handler(
+    State(core): State<PqServingCore>,
+    axum::Extension(ConnectInfo(conn)): axum::Extension<ConnectInfo<AuthenticatedPeerConnection>>,
+    Json(request): Json<EnrollmentRequestV2>,
+) -> Response {
+    match core.enroll_staged(&conn, request) {
+        Ok(staged) => Json(staged).into_response(),
+        Err(failure) => failure_response(failure),
+    }
+}
+
+#[cfg(test)]
+async fn pq_staged_update_handler(
+    State(core): State<PqServingCore>,
+    axum::Extension(ConnectInfo(conn)): axum::Extension<ConnectInfo<AuthenticatedPeerConnection>>,
+) -> Response {
+    match core.staged_pairing_update(&conn) {
+        Some(update) => Json(update).into_response(),
+        None => StatusCode::UNAUTHORIZED.into_response(),
     }
 }
 
@@ -2951,8 +2999,10 @@ mod tests {
     #[tokio::test]
     async fn staged_discovery_secret_included_only_on_commit_and_updates_and_rotates_on_revoke_withdraw_clear()
      {
+        use shaman_pairing::discovery::{StagedEnrollmentResponse, StagedPairingUpdate};
+
         use crate::protocol::PeerCapability;
-        use crate::serving::ServingDiscoveryStore;
+        use crate::serving::{SERVING_DISCOVERY_SECRET_FILE, ServingDiscoveryStore};
 
         let dir = tempfile::tempdir().unwrap();
         let server_signer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [0x41; 32]);
@@ -2967,31 +3017,94 @@ mod tests {
         let active_grant = PeerGrant::new(vec![PeerCapability::SessionsRead], PostureCeiling::Ask);
         let paused_grant = PeerGrant::new(Vec::<PeerCapability>::new(), PostureCeiling::Ask);
 
-        // Redeem Peer A over real PQ mTLS 1.3 Prepare + Commit.
+        // Exercise `PqServingCore::enroll_staged` directly over real PQ mTLS 1.3:
+        // 1. Prepare MUST omit `discovery_secret`.
+        // 2. Commit MUST include `discovery_secret` for enrolled active and paused peers.
         let (inv_a, _) = ok_or_panic(core.issue_invite(
             vec![Way::Direct(server.addr())],
             active_grant,
             DEFAULT_INVITE_TTL,
         ));
-        let _ = ok_or_panic(
-            redeem_invite_v2_direct(
-                server.addr(),
-                &inv_a,
-                &peer_a,
-                PairingProtocol::CURRENT,
-                Some("peer-a".to_owned()),
-                None,
-            )
-            .await,
+        let prepare_body = Bytes::from(
+            serde_json::to_vec(&EnrollmentRequestV2 {
+                protocol_version: PairingProtocol::CURRENT.version,
+                phase: EnrollmentPhase::Prepare,
+                hostname: None,
+                offer: None,
+            })
+            .unwrap(),
         );
+        let prep_a_resp = send_fresh_direct_request(
+            PqDirectTarget {
+                addr: server.addr(),
+                expected_pin: server_signer.fingerprint(),
+                signer: &peer_a,
+                enrollment_token: Some(&inv_a.token),
+            },
+            PairingProtocol::CURRENT,
+            Method::POST,
+            "/_test/staged-enroll",
+            prepare_body.clone(),
+        )
+        .await
+        .expect("staged Prepare succeeds over real direct PQ mTLS");
+        assert_eq!(prep_a_resp.status, StatusCode::OK);
+        let prep_a_raw = std::str::from_utf8(&prep_a_resp.body).unwrap();
+        assert!(
+            !prep_a_raw.contains("discovery_secret"),
+            "staged Prepare JSON must omit discovery_secret"
+        );
+        let prep_a: StagedEnrollmentResponse = prep_a_resp.json().unwrap();
+        assert!(prep_a.discovery_secret.is_none());
 
-        let s1 = store.publication().secret().unwrap().clone();
-        assert_eq!(
-            core.staged_pairing_update_for_pin(&peer_a.fingerprint())
-                .unwrap()
-                .discovery_secret,
-            Some(s1.clone())
+        let commit_a_body = Bytes::from(
+            serde_json::to_vec(&EnrollmentRequestV2 {
+                protocol_version: PairingProtocol::CURRENT.version,
+                phase: EnrollmentPhase::Commit,
+                hostname: Some("peer-a".to_owned()),
+                offer: None,
+            })
+            .unwrap(),
         );
+        let commit_a_resp = send_fresh_direct_request(
+            PqDirectTarget {
+                addr: server.addr(),
+                expected_pin: server_signer.fingerprint(),
+                signer: &peer_a,
+                enrollment_token: Some(&inv_a.token),
+            },
+            PairingProtocol::CURRENT,
+            Method::POST,
+            "/_test/staged-enroll",
+            commit_a_body,
+        )
+        .await
+        .expect("staged Commit succeeds over real direct PQ mTLS");
+        assert_eq!(commit_a_resp.status, StatusCode::OK);
+        let commit_a: StagedEnrollmentResponse = commit_a_resp.json().unwrap();
+        let s1 = commit_a
+            .discovery_secret
+            .expect("staged Commit includes serving discovery secret");
+        assert_eq!(store.publication().secret(), Some(&s1));
+
+        // Authenticated staged update returns S1 for Peer A.
+        let upd_a_resp = send_fresh_direct_request(
+            PqDirectTarget {
+                addr: server.addr(),
+                expected_pin: server_signer.fingerprint(),
+                signer: &peer_a,
+                enrollment_token: None,
+            },
+            PairingProtocol::CURRENT,
+            Method::GET,
+            "/_test/staged-update",
+            Bytes::new(),
+        )
+        .await
+        .expect("staged update succeeds for Peer A");
+        assert_eq!(upd_a_resp.status, StatusCode::OK);
+        let upd_a: StagedPairingUpdate = upd_a_resp.json().unwrap();
+        assert_eq!(upd_a.discovery_secret, Some(s1.clone()));
 
         // Health response over real PQ mTLS NEVER exposes the discovery secret!
         let (health_status, health_body, _) = dial_health_direct(
@@ -3007,40 +3120,142 @@ mod tests {
         assert!(!health_json.contains("discovery_secret"));
         assert!(!health_json.contains(&s1.to_base64url()));
 
-        // Redeem PAUSED Peer B (empty capabilities) over real PQ mTLS -> receives same S1.
+        // Redeem PAUSED Peer B (empty capabilities) via staged Prepare + Commit -> receives S1.
         let (inv_b, _) = ok_or_panic(core.issue_invite(
             vec![Way::Direct(server.addr())],
             paused_grant,
             DEFAULT_INVITE_TTL,
         ));
-        let _ = ok_or_panic(
-            redeem_invite_v2_direct(
-                server.addr(),
-                &inv_b,
-                &peer_b,
-                PairingProtocol::CURRENT,
-                Some("peer-b".to_owned()),
-                None,
-            )
-            .await,
+        let prep_b_resp = send_fresh_direct_request(
+            PqDirectTarget {
+                addr: server.addr(),
+                expected_pin: server_signer.fingerprint(),
+                signer: &peer_b,
+                enrollment_token: Some(&inv_b.token),
+            },
+            PairingProtocol::CURRENT,
+            Method::POST,
+            "/_test/staged-enroll",
+            prepare_body,
+        )
+        .await
+        .expect("staged Prepare succeeds for paused Peer B");
+        assert_eq!(prep_b_resp.status, StatusCode::OK);
+        assert!(
+            prep_b_resp
+                .json::<StagedEnrollmentResponse>()
+                .unwrap()
+                .discovery_secret
+                .is_none()
         );
+        let commit_b_resp = send_fresh_direct_request(
+            PqDirectTarget {
+                addr: server.addr(),
+                expected_pin: server_signer.fingerprint(),
+                signer: &peer_b,
+                enrollment_token: Some(&inv_b.token),
+            },
+            PairingProtocol::CURRENT,
+            Method::POST,
+            "/_test/staged-enroll",
+            Bytes::from(
+                serde_json::to_vec(&EnrollmentRequestV2 {
+                    protocol_version: PairingProtocol::CURRENT.version,
+                    phase: EnrollmentPhase::Commit,
+                    hostname: Some("peer-b".to_owned()),
+                    offer: None,
+                })
+                .unwrap(),
+            ),
+        )
+        .await
+        .expect("staged Commit succeeds for paused Peer B");
+        assert_eq!(commit_b_resp.status, StatusCode::OK);
         assert_eq!(
-            core.staged_pairing_update_for_pin(&peer_b.fingerprint())
+            commit_b_resp
+                .json::<StagedEnrollmentResponse>()
                 .unwrap()
                 .discovery_secret,
             Some(s1.clone())
         );
 
-        // Revoke Peer A -> rotates to distinct S2; A gets None, paused B gets S2.
-        assert!(core.revoke_peer(&peer_a.fingerprint()));
+        // Concurrent/interleaved `revoke_peer(A)` vs `staged_pairing_update_for_pin(A)`:
+        // pause `revoke_peer` midway through Step A invalidation while holding `peers` write
+        // lock so a concurrent update reader for Peer A must wait and observe Peer A removed.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let entered_tx = Arc::new(StdMutex::new(Some(entered_tx)));
+        let release_rx = Arc::new(StdMutex::new(release_rx));
+        store.set_hooks(
+            Arc::new(move |path, bytes| {
+                let raw = std::str::from_utf8(bytes).unwrap_or("");
+                if raw.contains("\"invalidated\"")
+                    && let Some(tx) = entered_tx.lock().unwrap().take()
+                {
+                    let _ = tx.send(());
+                    let _ = release_rx.lock().unwrap().recv();
+                }
+                shaman_private_files::replace_private_file(path, bytes)
+            }),
+            None,
+        );
+        let core_revoke = core.clone();
+        let peer_a_fp = peer_a.fingerprint();
+        let revoke_thread = std::thread::spawn(move || core_revoke.revoke_peer(&peer_a_fp));
+        entered_rx.recv().unwrap();
+        let core_reader = core.clone();
+        let reader_thread =
+            std::thread::spawn(move || core_reader.staged_pairing_update_for_pin(&peer_a_fp));
+        release_tx.send(()).unwrap();
+        assert!(revoke_thread.join().unwrap());
+        assert!(
+            reader_thread.join().unwrap().is_none(),
+            "concurrent update for revoked peer must return None and never leak replacement secret"
+        );
+
+        // Verify replacement secret S2 is active, persisted ONLY for paused Peer B (never A!),
+        // and delivered to paused Peer B over `/_test/staged-update` while Peer A gets 401.
         let s2 = store.publication().secret().unwrap().clone();
         assert_ne!(s2, s1);
-        assert!(
-            core.staged_pairing_update_for_pin(&peer_a.fingerprint())
-                .is_none()
-        );
+        let persisted =
+            std::fs::read_to_string(dir.path().join(SERVING_DISCOVERY_SECRET_FILE)).unwrap();
+        assert!(!persisted.contains(&peer_a.fingerprint().to_hex()));
+        assert!(persisted.contains(&peer_b.fingerprint().to_hex()));
+
+        let revoked_upd_a = send_fresh_direct_request(
+            PqDirectTarget {
+                addr: server.addr(),
+                expected_pin: server_signer.fingerprint(),
+                signer: &peer_a,
+                enrollment_token: None,
+            },
+            PairingProtocol::CURRENT,
+            Method::GET,
+            "/_test/staged-update",
+            Bytes::new(),
+        )
+        .await
+        .expect("revoked peer still reaches HTTP 401 tombstone");
+        assert_eq!(revoked_upd_a.status, StatusCode::UNAUTHORIZED);
+
+        let upd_b_resp = send_fresh_direct_request(
+            PqDirectTarget {
+                addr: server.addr(),
+                expected_pin: server_signer.fingerprint(),
+                signer: &peer_b,
+                enrollment_token: None,
+            },
+            PairingProtocol::CURRENT,
+            Method::GET,
+            "/_test/staged-update",
+            Bytes::new(),
+        )
+        .await
+        .expect("paused Peer B receives rotated secret S2");
+        assert_eq!(upd_b_resp.status, StatusCode::OK);
         assert_eq!(
-            core.staged_pairing_update_for_pin(&peer_b.fingerprint())
+            upd_b_resp
+                .json::<StagedPairingUpdate>()
                 .unwrap()
                 .discovery_secret,
             Some(s2.clone())

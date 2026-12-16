@@ -89,10 +89,10 @@ fn saved_identity_details(identity: &CanonicalIdentity) -> SavedIdentityDetails 
 /// Identifies one Pairing instance across maps keyed by pairing lifetime:
 /// its pinned full 32-byte Serving fingerprint and its local generation.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-struct PairingKey(Fingerprint, u64);
+pub(crate) struct PairingKey(pub(crate) Fingerprint, pub(crate) u64);
 
 impl PairingKey {
-    fn of(remote: &StoredRemote) -> Self {
+    pub(crate) fn of(remote: &StoredRemote) -> Self {
         Self(remote.server_pin, remote.generation)
     }
 }
@@ -405,16 +405,10 @@ impl Redeemer {
             .ok()
             .flatten()
             .and_then(|hex| Fingerprint::from_hex(&hex).ok());
-        let committed_remotes: Vec<(String, Fingerprint, u64)> = remotes
+        let committed_remotes: Vec<(String, PairingKey)> = remotes
             .iter()
-            .filter(|stored| !stored.uncommitted)
-            .map(|stored| {
-                (
-                    stored.remote.name.clone(),
-                    stored.server_pin,
-                    stored.generation,
-                )
-            })
+            .filter(|stored| !stored.uncommitted && stored.remote.status != RemoteStatus::Revoked)
+            .map(|stored| (stored.remote.name.clone(), PairingKey::of(stored)))
             .collect();
         let discovery =
             RemoteDiscoveryStore::load(data_dir, local_identity_pin, &committed_remotes);
@@ -513,29 +507,24 @@ impl Redeemer {
         self.discovery_update_seq.fetch_add(1, Ordering::AcqRel) + 1
     }
 
-    /// Notifies whenever any Remote's private LAN discovery secret is added,
-    /// rotated, cleared, or evicted.
-    pub fn discovery_changes(&self) -> watch::Receiver<u64> {
-        self.discovery
-            .lock()
-            .expect("Remote discovery store lock is not poisoned")
-            .subscribe()
-    }
-
     /// Returns the private LAN discovery secret currently held for the
-    /// committed Remote named `remote_name`, if any.
+    /// committed, non-revoked Remote named `remote_name`, if any.
     pub fn discovery_secret_for(&self, remote_name: &str) -> Option<DiscoverySecret> {
         let remote = self
             .remotes
             .read()
             .expect("Remote record lock is not poisoned")
             .iter()
-            .find(|stored| !stored.uncommitted && stored.remote.name == remote_name)
+            .find(|stored| {
+                !stored.uncommitted
+                    && stored.remote.status != RemoteStatus::Revoked
+                    && stored.remote.name == remote_name
+            })
             .cloned()?;
         self.discovery
             .lock()
             .expect("Remote discovery store lock is not poisoned")
-            .get(remote.server_pin, remote.generation)
+            .get(PairingKey::of(&remote))
     }
 
     /// Applies the optional [`DiscoverySecret`] carried by a staged
@@ -595,7 +584,7 @@ impl Redeemer {
         {
             return DiscoveryApplyOutcome::RejectedWithdrawing;
         }
-        let current_name = {
+        let current = {
             let remotes = self
                 .remotes
                 .read()
@@ -603,11 +592,14 @@ impl Redeemer {
             remotes
                 .iter()
                 .find(|stored| !stored.uncommitted && same_pairing(stored, remote))
-                .map(|stored| stored.remote.name.clone())
+                .map(|stored| (stored.remote.name.clone(), stored.remote.status))
         };
-        let Some(current_name) = current_name else {
+        let Some((current_name, status)) = current else {
             return DiscoveryApplyOutcome::RejectedStalePairing;
         };
+        if status == RemoteStatus::Revoked {
+            return DiscoveryApplyOutcome::RejectedRevoked;
+        }
         let local_identity_pin = self
             .identity
             .fingerprint()
@@ -619,8 +611,7 @@ impl Redeemer {
             .expect("Remote discovery store lock is not poisoned")
             .apply(
                 &current_name,
-                remote.server_pin,
-                remote.generation,
+                PairingKey::of(remote),
                 local_identity_pin,
                 update_seq,
                 secret,
@@ -628,7 +619,7 @@ impl Redeemer {
     }
 
     /// Matches an observed 53-byte DNS-SD instance label against all committed,
-    /// non-withdrawing Remotes that hold a private [`DiscoverySecret`].
+    /// non-revoked, non-withdrawing Remotes that hold a private [`DiscoverySecret`].
     ///
     /// Matching is case-insensitive, constant-time on the 16-byte keyed BLAKE3
     /// tag, and NEVER falls back to matching by serving fingerprint alone.
@@ -636,7 +627,7 @@ impl Redeemer {
         let Ok(parsed) = DiscoveryInstance::parse(instance_name) else {
             return Vec::new();
         };
-        let candidates: Vec<(String, Fingerprint, u64)> = {
+        let candidates: Vec<(String, PairingKey)> = {
             let withdrawing = self
                 .withdrawing
                 .lock()
@@ -646,15 +637,11 @@ impl Redeemer {
                 .expect("Remote record lock is not poisoned")
                 .iter()
                 .filter(|stored| {
-                    !stored.uncommitted && !withdrawing.contains_key(&PairingKey::of(stored))
+                    !stored.uncommitted
+                        && stored.remote.status != RemoteStatus::Revoked
+                        && !withdrawing.contains_key(&PairingKey::of(stored))
                 })
-                .map(|stored| {
-                    (
-                        stored.remote.name.clone(),
-                        stored.server_pin,
-                        stored.generation,
-                    )
-                })
+                .map(|stored| (stored.remote.name.clone(), PairingKey::of(stored)))
                 .collect()
         };
         let discovery = self
@@ -662,13 +649,13 @@ impl Redeemer {
             .lock()
             .expect("Remote discovery store lock is not poisoned");
         let mut matched = Vec::new();
-        for (remote_name, server_pin, generation) in candidates {
-            let secret = discovery.get(server_pin, generation);
-            if parsed.matches_option(&server_pin, secret.as_ref()) {
+        for (remote_name, key) in candidates {
+            let secret = discovery.get(key);
+            if parsed.matches_option(&key.0, secret.as_ref()) {
                 matched.push(MatchedRemoteDiscovery {
                     remote_name,
-                    server_pin,
-                    generation,
+                    server_pin: key.0,
+                    generation: key.1,
                     nonce: parsed.nonce(),
                     ephemeral_srv_target: parsed.ephemeral_srv_target(),
                 });
@@ -1295,11 +1282,17 @@ impl Redeemer {
             self.forget_client(&stored.remote.name);
             self.forget_pairing_epochs(stored);
         }
-        self.discovery
+        if let Err(error) = self
+            .discovery
             .lock()
             .expect("Remote discovery store lock is not poisoned")
             .clear_all()
-            .map_err(internal_pairing_failure)?;
+        {
+            tracing::warn!(
+                "could not clear remote discovery store after forgetting remotes; \
+                 in-memory discovery state cleared and restart fails closed: {error:#}"
+            );
+        }
         if !removed.is_empty() {
             self.note_pairing_change();
         }
@@ -1464,7 +1457,7 @@ impl Redeemer {
         self.discovery
             .lock()
             .expect("Remote discovery store lock is not poisoned")
-            .remove_pairing_best_effort(remote.server_pin, remote.generation);
+            .remove_pairing_best_effort(key);
     }
 
     fn grant_told_epoch(&self, remote: &StoredRemote) -> u64 {
@@ -1733,7 +1726,7 @@ impl Redeemer {
             self.discovery
                 .lock()
                 .expect("Remote discovery store lock is not poisoned")
-                .remove_pairing_best_effort(remote.server_pin, remote.generation);
+                .revoke_pairing_best_effort(PairingKey::of(remote));
         }
         revoked
     }
@@ -6895,5 +6888,102 @@ mod tests {
             });
         assert_eq!(remote.ways, vec![Way::Wsl { port: wsl_port }]);
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn late_discovery_update_after_authenticated_revocation_is_rejected_and_does_not_match() {
+        use crate::{
+            discovery::{DiscoveryInstance, DiscoveryNonce, DiscoverySecret, StagedPairingUpdate},
+            protocol::PostureCeiling,
+        };
+
+        let data = tempfile::tempdir().unwrap();
+        let serving = IdentityMaterial::fresh();
+        let server_pin = serving.fingerprint();
+
+        // Pinned Serving Server that returns authenticated 401 Unauthorized on `/health`.
+        let way = answering_at(&serving, |_request| async move {
+            http::Response::builder()
+                .status(StatusCode::UNAUTHORIZED)
+                .header(
+                    PAIRING_PROTOCOL_HEADER,
+                    PairingProtocol::CURRENT.header_value(),
+                )
+                .body(Full::<Bytes>::default())
+                .unwrap()
+        })
+        .await;
+
+        let redeemer = holding(redeemer(&data), &serving, way);
+        let stored = redeemer
+            .stored_remote("workstation")
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        let epoch = redeemer.identity_epoch();
+        let s1 = DiscoverySecret::from_bytes([0x61; 32]);
+        let s2 = DiscoverySecret::from_bytes([0x62; 32]);
+        let nonce = DiscoveryNonce::from_bytes([0x63; 16]);
+        let beacon_s1 = DiscoveryInstance::for_announcement(&s1, &server_pin, nonce).encode();
+        let beacon_s2 = DiscoveryInstance::for_announcement(&s2, &server_pin, nonce).encode();
+
+        let upd = |secret| StagedPairingUpdate {
+            relays: vec![],
+            offer: None,
+            grant: PeerGrant::new(Vec::<PeerCapability>::new(), PostureCeiling::Ask).into(),
+            discovery_secret: secret,
+        };
+
+        let seq1 = redeemer.next_discovery_update_seq();
+        assert_eq!(
+            redeemer.apply_staged_update_discovery(&stored, epoch, seq1, &upd(Some(s1.clone()))),
+            DiscoveryApplyOutcome::Applied
+        );
+        assert_eq!(redeemer.match_discovery_instance(&beacon_s1).len(), 1);
+
+        // Capture a late update sequence before the authenticated 401 lands.
+        let late_seq = redeemer.next_discovery_update_seq();
+
+        // Probe hits pinned server and receives authenticated 401 -> marks Remote Revoked
+        // and clears local discovery material immediately.
+        let health = redeemer
+            .probe_remote("workstation")
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        assert_eq!(health.status, RemoteStatus::Revoked);
+        assert!(redeemer.discovery_secret_for("workstation").is_none());
+        assert!(redeemer.match_discovery_instance(&beacon_s1).is_empty());
+
+        // Late/in-flight update arriving after authenticated revocation MUST be rejected
+        // and MUST NOT restore discovery material or allow matching!
+        assert_eq!(
+            redeemer.apply_staged_update_discovery(
+                &stored,
+                epoch,
+                late_seq,
+                &upd(Some(s2.clone()))
+            ),
+            DiscoveryApplyOutcome::RejectedRevoked
+        );
+        let newer_seq = redeemer.next_discovery_update_seq();
+        assert_eq!(
+            redeemer.apply_staged_update_discovery(&stored, epoch, newer_seq, &upd(Some(s2))),
+            DiscoveryApplyOutcome::RejectedRevoked
+        );
+        assert!(redeemer.discovery_secret_for("workstation").is_none());
+        assert!(redeemer.match_discovery_instance(&beacon_s1).is_empty());
+        assert!(redeemer.match_discovery_instance(&beacon_s2).is_empty());
+
+        // Restarting Redeemer also loads no discovery secret for the revoked remote.
+        let restarted = Redeemer::new(
+            data.path(),
+            PairingProtocol::CURRENT,
+            Arc::clone(&redeemer.identity),
+            RedeemerTimings {
+                direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
+                ..RedeemerTimings::default()
+            },
+        )
+        .unwrap();
+        assert!(restarted.discovery_secret_for("workstation").is_none());
+        assert!(restarted.match_discovery_instance(&beacon_s1).is_empty());
     }
 }

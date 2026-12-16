@@ -2566,7 +2566,7 @@ mod tests {
         let initial = custody.load_or_create().unwrap();
         let records = Records::open(dir.path().to_path_buf()).unwrap();
         records
-            .write(&DeviceRecord::named("Jake's Phone".to_owned()))
+            .write(&DeviceRecord::named("Synthetic Phone".to_owned()))
             .unwrap();
 
         let discovery_path = dir
@@ -2589,6 +2589,6 @@ mod tests {
             !discovery_path.exists(),
             "phone identity replacement must delete remote-discovery-secrets.json"
         );
-        assert_eq!(records.read().unwrap().name, "Jake's Phone");
+        assert_eq!(records.read().unwrap().name, "Synthetic Phone");
     }
 }

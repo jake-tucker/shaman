@@ -172,39 +172,12 @@ enum PersistedServingDiscoveryState {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            with = "opt_fingerprint_hex"
+            with = "shaman_relay_protocol::v2::fingerprint_hex_opt"
         )]
         serving_pin: Option<Fingerprint>,
         generation: u64,
         reason: InvalidationReason,
     },
-}
-
-mod opt_fingerprint_hex {
-    use serde::{Deserializer, Serializer, de};
-    use shaman_identity::Fingerprint;
-
-    pub fn serialize<S: Serializer>(
-        pin: &Option<Fingerprint>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        match pin {
-            Some(pin) => serializer.serialize_some(&pin.to_hex()),
-            None => serializer.serialize_none(),
-        }
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Option<Fingerprint>, D::Error> {
-        let raw = <Option<String> as serde::Deserialize>::deserialize(deserializer)?;
-        match raw {
-            Some(hex) => Fingerprint::from_hex(&hex)
-                .map(Some)
-                .map_err(|err| de::Error::custom(format!("invalid serving pin: {err}"))),
-            None => Ok(None),
-        }
-    }
 }
 
 /// Durably invalidates `data_dir/serving-discovery-secret.json` for identity
@@ -460,50 +433,25 @@ impl ServingDiscoveryStore {
             let next_gen = inner.state.generation().saturating_add(1);
             let mut authorized_pins = BTreeSet::new();
             authorized_pins.insert(peer_pin);
-            match (inner.secret_generator)() {
-                Ok(secret) => {
-                    if let Err(err) = persist_active(
-                        &inner.path,
-                        &inner.write_file,
-                        current_serving_pin,
-                        next_gen,
-                        &secret,
-                        &authorized_pins,
-                    ) {
-                        tracing::warn!(
-                            "could not persist initial serving discovery secret; suppressing discovery: {err:#}"
-                        );
-                        inner.state = InnerState::Suppressed {
-                            serving_pin: Some(current_serving_pin),
-                            generation: next_gen,
-                            reason: SuppressionReason::UnsafeState,
-                        };
-                        self.publish_state(&inner.state);
-                        return None;
-                    }
-                    inner.state = InnerState::Active {
-                        serving_pin: current_serving_pin,
-                        generation: next_gen,
-                        secret: secret.clone(),
-                        authorized_pins,
-                    };
-                    self.publish_state(&inner.state);
-                    self.notify_updates();
-                    return Some((next_gen, secret));
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        "could not generate serving discovery secret; suppressing discovery: {err:#}"
-                    );
-                    inner.state = InnerState::Suppressed {
-                        serving_pin: Some(current_serving_pin),
-                        generation: next_gen,
-                        reason: SuppressionReason::UnsafeState,
-                    };
-                    self.publish_state(&inner.state);
-                    return None;
-                }
+            inner.state = mint_active(
+                &inner.path,
+                &inner.write_file,
+                &inner.secret_generator,
+                current_serving_pin,
+                next_gen,
+                authorized_pins,
+                SuppressionReason::UnsafeState,
+                "initial",
+            );
+            self.publish_state(&inner.state);
+            if let InnerState::Active {
+                generation, secret, ..
+            } = &inner.state
+            {
+                self.notify_updates();
+                return Some((*generation, secret.clone()));
             }
+            return None;
         }
 
         let (serving_pin, generation, secret, needs_persist) = match &mut inner.state {
@@ -678,50 +626,31 @@ impl ServingDiscoveryStore {
 
         let next_gen = guard.generation.saturating_add(1);
         let authorized_pins: BTreeSet<Fingerprint> = remaining_peers.iter().copied().collect();
-        let new_secret = match (inner.secret_generator)() {
-            Ok(secret) => secret,
-            Err(err) => {
-                tracing::warn!(
-                    "could not generate replacement serving discovery secret; suppressing discovery: {err:#}"
-                );
-                inner.state = InnerState::Suppressed {
-                    serving_pin: Some(pin),
-                    generation: guard.generation,
-                    reason: SuppressionReason::Invalidated(guard.reason),
-                };
-                self.publish_state(&inner.state);
-                self.notify_updates();
-                return;
-            }
-        };
-
-        if let Err(err) = persist_active(
+        // On failure, disk still holds `Invalidated` from Phase 1; stay fail-closed
+        // at `guard.generation` until recovery or restart.
+        inner.state = match mint_active(
             &inner.path,
             &inner.write_file,
+            &inner.secret_generator,
             pin,
             next_gen,
-            &new_secret,
-            &authorized_pins,
-        ) {
-            tracing::warn!(
-                "could not persist replacement serving discovery secret; keeping discovery suppressed: {err:#}"
-            );
-            // Disk still holds `Invalidated` from Phase 1; stay fail-closed.
-            inner.state = InnerState::Suppressed {
-                serving_pin: Some(pin),
-                generation: guard.generation,
-                reason: SuppressionReason::Invalidated(guard.reason),
-            };
-            self.publish_state(&inner.state);
-            self.notify_updates();
-            return;
-        }
-
-        inner.state = InnerState::Active {
-            serving_pin: pin,
-            generation: next_gen,
-            secret: new_secret,
             authorized_pins,
+            SuppressionReason::Invalidated(guard.reason),
+            "replacement",
+        ) {
+            active @ InnerState::Active { .. } => active,
+            InnerState::Suppressed {
+                serving_pin,
+                reason,
+                ..
+            } => InnerState::Suppressed {
+                serving_pin,
+                generation: guard.generation,
+                reason,
+            },
+            InnerState::Uninitialized { .. } => {
+                unreachable!("mint_active never returns Uninitialized")
+            }
         };
         self.publish_state(&inner.state);
         self.notify_updates();
@@ -830,44 +759,16 @@ impl ServingDiscoveryStore {
         let next_gen = inner.state.generation().saturating_add(1);
         let authorized_pins: BTreeSet<Fingerprint> =
             current_enrolled_pins.iter().copied().collect();
-        match (inner.secret_generator)() {
-            Ok(secret) => {
-                if let Err(err) = persist_active(
-                    &inner.path,
-                    &inner.write_file,
-                    new_pin,
-                    next_gen,
-                    &secret,
-                    &authorized_pins,
-                ) {
-                    tracing::warn!(
-                        "could not persist fresh serving discovery secret for new identity; suppressing discovery: {err:#}"
-                    );
-                    inner.state = InnerState::Suppressed {
-                        serving_pin: Some(new_pin),
-                        generation: next_gen,
-                        reason: SuppressionReason::UnsafeState,
-                    };
-                } else {
-                    inner.state = InnerState::Active {
-                        serving_pin: new_pin,
-                        generation: next_gen,
-                        secret,
-                        authorized_pins,
-                    };
-                }
-            }
-            Err(err) => {
-                tracing::warn!(
-                    "could not generate fresh serving discovery secret for new identity; suppressing discovery: {err:#}"
-                );
-                inner.state = InnerState::Suppressed {
-                    serving_pin: Some(new_pin),
-                    generation: next_gen,
-                    reason: SuppressionReason::UnsafeState,
-                };
-            }
-        }
+        inner.state = mint_active(
+            &inner.path,
+            &inner.write_file,
+            &inner.secret_generator,
+            new_pin,
+            next_gen,
+            authorized_pins,
+            SuppressionReason::UnsafeState,
+            "new-identity",
+        );
         self.publish_state(&inner.state);
         self.notify_updates();
     }
@@ -921,37 +822,16 @@ fn load_initial_state(
             };
             let authorized_pins: BTreeSet<Fingerprint> =
                 current_enrolled_pins.iter().copied().collect();
-            let secret = match secret_generator() {
-                Ok(secret) => secret,
-                Err(err) => {
-                    tracing::warn!(
-                        "could not generate initial serving discovery secret; failing closed: {err:#}"
-                    );
-                    return InnerState::Suppressed {
-                        serving_pin: Some(serving_pin),
-                        generation: 1,
-                        reason: SuppressionReason::UnsafeState,
-                    };
-                }
-            };
-            if let Err(err) =
-                persist_active(path, write_file, serving_pin, 1, &secret, &authorized_pins)
-            {
-                tracing::warn!(
-                    "could not persist initial serving discovery secret; failing closed: {err:#}"
-                );
-                return InnerState::Suppressed {
-                    serving_pin: Some(serving_pin),
-                    generation: 1,
-                    reason: SuppressionReason::UnsafeState,
-                };
-            }
-            InnerState::Active {
+            mint_active(
+                path,
+                write_file,
+                secret_generator,
                 serving_pin,
-                generation: 1,
-                secret,
+                1,
                 authorized_pins,
-            }
+                SuppressionReason::UnsafeState,
+                "initial",
+            )
         }
         Some(bytes) => {
             let parsed: PersistedServingDiscoveryFile = match serde_json::from_slice(&bytes) {
@@ -982,43 +862,70 @@ fn load_initial_state(
                     generation,
                     reason,
                 } => {
-                    // Clean start under a genuinely NEW identity after completed
-                    // identity replacement with zero enrolled peers.
-                    if reason == InvalidationReason::IdentityReplacement
-                        && current_enrolled_pins.is_empty()
-                        && let Some(new_pin) = current_serving_pin
-                        && old_pin != Some(new_pin)
-                    {
-                        let next_gen = generation.saturating_add(1);
-                        let authorized_pins = BTreeSet::new();
-                        if let Ok(secret) = secret_generator()
-                            && persist_active(
+                    match reason {
+                        InvalidationReason::IdentityReplacement => {
+                            // Clean start under a genuinely NEW identity after completed
+                            // identity replacement with zero enrolled peers. If we restarted
+                            // under the SAME old identity (interrupted before marker install),
+                            // stay fail-closed!
+                            if current_enrolled_pins.is_empty()
+                                && let Some(new_pin) = current_serving_pin
+                                && old_pin != Some(new_pin)
+                            {
+                                return mint_active(
+                                    path,
+                                    write_file,
+                                    secret_generator,
+                                    new_pin,
+                                    generation.saturating_add(1),
+                                    BTreeSet::new(),
+                                    SuppressionReason::UnsafeState,
+                                    "post-identity-replacement",
+                                );
+                            }
+                            InnerState::Suppressed {
+                                serving_pin: current_serving_pin.or(old_pin),
+                                generation,
+                                reason: SuppressionReason::Invalidated(reason),
+                            }
+                        }
+                        InvalidationReason::PeerRemoved
+                        | InvalidationReason::BulkRemoval
+                        | InvalidationReason::PeerWithdrawn => {
+                            // Durable `Invalidated` proves the prior secret was already wiped
+                            // and publication stopped before the crash. For the matching
+                            // serving identity, safely mint a fresh secret authorized ONLY
+                            // for the surviving peers in `peers.json`.
+                            let Some(current_pin) = current_serving_pin else {
+                                return InnerState::Suppressed {
+                                    serving_pin: None,
+                                    generation,
+                                    reason: SuppressionReason::Invalidated(reason),
+                                };
+                            };
+                            if old_pin.is_some() && old_pin != Some(current_pin) {
+                                tracing::warn!(
+                                    "invalidated serving discovery store pin mismatch; failing closed"
+                                );
+                                return InnerState::Suppressed {
+                                    serving_pin: Some(current_pin),
+                                    generation: generation.saturating_add(1),
+                                    reason: SuppressionReason::UnsafeState,
+                                };
+                            }
+                            let authorized_pins: BTreeSet<Fingerprint> =
+                                current_enrolled_pins.iter().copied().collect();
+                            mint_active(
                                 path,
                                 write_file,
-                                new_pin,
-                                next_gen,
-                                &secret,
-                                &authorized_pins,
-                            )
-                            .is_ok()
-                        {
-                            return InnerState::Active {
-                                serving_pin: new_pin,
-                                generation: next_gen,
-                                secret,
+                                secret_generator,
+                                current_pin,
+                                generation.saturating_add(1),
                                 authorized_pins,
-                            };
+                                SuppressionReason::UnsafeState,
+                                "post-invalidation-recovery",
+                            )
                         }
-                        return InnerState::Suppressed {
-                            serving_pin: Some(new_pin),
-                            generation: next_gen,
-                            reason: SuppressionReason::UnsafeState,
-                        };
-                    }
-                    InnerState::Suppressed {
-                        serving_pin: current_serving_pin.or(old_pin),
-                        generation,
-                        reason: SuppressionReason::Invalidated(reason),
                     }
                 }
                 PersistedServingDiscoveryState::Active {
@@ -1107,6 +1014,55 @@ fn load_initial_state(
                 }
             }
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mint_active(
+    path: &Path,
+    write_file: &DiscoveryFileWriter,
+    secret_generator: &ServingSecretGenerator,
+    serving_pin: Fingerprint,
+    generation: u64,
+    authorized_pins: BTreeSet<Fingerprint>,
+    failure_reason: SuppressionReason,
+    context: &str,
+) -> InnerState {
+    let secret = match secret_generator() {
+        Ok(secret) => secret,
+        Err(err) => {
+            tracing::warn!(
+                "could not generate {context} serving discovery secret; suppressing discovery: {err:#}"
+            );
+            return InnerState::Suppressed {
+                serving_pin: Some(serving_pin),
+                generation,
+                reason: failure_reason,
+            };
+        }
+    };
+    if let Err(err) = persist_active(
+        path,
+        write_file,
+        serving_pin,
+        generation,
+        &secret,
+        &authorized_pins,
+    ) {
+        tracing::warn!(
+            "could not persist {context} serving discovery secret; suppressing discovery: {err:#}"
+        );
+        return InnerState::Suppressed {
+            serving_pin: Some(serving_pin),
+            generation,
+            reason: failure_reason,
+        };
+    }
+    InnerState::Active {
+        serving_pin,
+        generation,
+        secret,
+        authorized_pins,
     }
 }
 
@@ -1346,6 +1302,7 @@ mod tests {
             default_discovery_file_writer(),
             sequential_generator(0x70),
         );
+        let old_secret2 = store2.publication().secret().unwrap().clone();
         let write_count = Arc::new(AtomicUsize::new(0));
         let wc = Arc::clone(&write_count);
         store2.set_hooks(
@@ -1361,18 +1318,52 @@ mod tests {
         let guard2 =
             store2.begin_membership_removal(Some(server_pin), InvalidationReason::PeerWithdrawn);
         store2.finish_membership_removal(guard2, Some(server_pin), &[peer_b], true);
-        assert!(store2.publication().is_suppressed());
-
-        // Restart sees durable Invalidated on disk -> MUST FAIL CLOSED!
-        let restarted2 =
-            ServingDiscoveryStore::load_or_init(dir2.path(), Some(server_pin), &[peer_b]);
+        // In-process: discovery MUST stay suppressed after the failed rekey write.
         assert!(matches!(
-            restarted2.publication(),
+            store2.publication(),
             ServingDiscoveryPublication::Suppressed {
                 reason: SuppressionReason::Invalidated(InvalidationReason::PeerWithdrawn),
                 ..
             }
         ));
+
+        // On restart: durable `Invalidated` for the matching `server_pin` proves the old
+        // secret was already wiped before the crash, so restart cleanly mints a fresh secret
+        // (distinct from `old_secret2`) authorized ONLY for surviving `[peer_b]`.
+        let restarted2 = ServingDiscoveryStore::load_or_init_with_hooks(
+            dir2.path(),
+            Some(server_pin),
+            &[peer_b],
+            default_discovery_file_writer(),
+            sequential_generator(0x75),
+        );
+        let recovered_secret = restarted2
+            .publication()
+            .secret()
+            .expect("restart from durable Invalidated cleanly mints a fresh secret")
+            .clone();
+        assert_ne!(recovered_secret, old_secret2);
+        let persisted_raw =
+            fs::read_to_string(dir2.path().join(SERVING_DISCOVERY_SECRET_FILE)).unwrap();
+        assert!(persisted_raw.contains(&peer_b.to_hex()));
+        assert!(!persisted_raw.contains(&peer_a.to_hex()));
+        assert!(!persisted_raw.contains(&old_secret2.to_base64url()));
+
+        // Case 3: Corrupt/truncated file on disk MUST fail closed on restart.
+        let dir3 = tempfile::tempdir().unwrap();
+        fs::write(
+            dir3.path().join(SERVING_DISCOVERY_SECRET_FILE),
+            b"{truncated corrupt json",
+        )
+        .unwrap();
+        let corrupt = ServingDiscoveryStore::load_or_init(dir3.path(), Some(server_pin), &[peer_b]);
+        assert_eq!(
+            corrupt.publication(),
+            ServingDiscoveryPublication::Suppressed {
+                generation: 1,
+                reason: SuppressionReason::UnsafeState,
+            }
+        );
     }
 
     #[test]
