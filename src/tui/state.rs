@@ -66,7 +66,7 @@ use super::{
     },
     clipboard::{ClipboardRead, PasteId},
     clipboard_paste::ClipboardPastes,
-    commands::{SemanticCommandId, SemanticInvocation, SemanticSubject},
+    commands::{DiagramTarget, SemanticCommandId, SemanticInvocation, SemanticSubject},
     completion::{CompletionConfirmation, CompletionMode, ComposerCompletion},
     composer::{ComposerCarets, Composers, ComposersMut, DraftKey, SelectionMotion},
     composer_menu::{ComposerMenu, ComposerMenuItem},
@@ -455,21 +455,20 @@ impl TranscriptViewport {
         let row = self.transcript_row(position)?;
         self.diagram_toggles
             .iter()
-            .find(|toggle| toggle.contains(row))
+            .find(|toggle| toggle.contains_header(row))
             .map(|toggle| toggle.id)
     }
 
     /// The toggleable Mermaid diagram a keyboard toggle acts on: the last
-    /// toggleable diagram currently visible in the viewport, or the last one in
-    /// the Transcript when scrolled past all diagram headers.
+    /// toggleable diagram whose header or body intersects the viewport, or
+    /// `None` when no toggleable diagram is in view.
     fn active_diagram_toggle(&self) -> Option<TranscriptDiagramId> {
         let top = self.scroll_position;
         let bottom = top.saturating_add(self.height);
         self.diagram_toggles
             .iter()
             .rev()
-            .find(|toggle| toggle.row < bottom && toggle.row + toggle.row_count > top)
-            .or_else(|| self.diagram_toggles.last())
+            .find(|toggle| toggle.intersects_viewport(top, bottom))
             .map(|toggle| toggle.id)
     }
     /// The transcript row drawn at `screen_row`, or `None` when that terminal
@@ -8143,29 +8142,43 @@ impl Application {
 
     fn toggle_diagram_source(&mut self, subject: SemanticSubject) {
         self.state.close_composer_mode();
-        if self.state.model.issues().is_open() {
-            self.state.issues.toggle_active_diagram();
-            return;
-        }
-        let Some(session) = self.state.model.open().reference().cloned() else {
-            return;
-        };
-        let target = match subject {
-            SemanticSubject::Diagram(id) => Some(id),
-            _ => self
-                .state
-                .session_interactions
-                .get(&session)
-                .and_then(|interaction| {
-                    interaction
-                        .viewport
-                        .borrow()
-                        .as_ref()
-                        .and_then(TranscriptViewport::active_diagram_toggle)
-                }),
-        };
-        if let Some(id) = target {
-            self.state.ensure_interaction(session).diagrams.toggle(id);
+        match subject {
+            SemanticSubject::Diagram(DiagramTarget::Issue(id)) => {
+                self.state.issues.toggle_diagram_source(id);
+            }
+            SemanticSubject::Diagram(DiagramTarget::Transcript(id)) => {
+                if let Some(session) = self.state.model.open().reference().cloned() {
+                    self.state
+                        .ensure_interaction(session)
+                        .diagrams
+                        .toggle_source(id);
+                }
+            }
+            _ if self.state.model.issues().is_open() => {
+                self.state.issues.toggle_active_diagram();
+            }
+            _ => {
+                let Some(session) = self.state.model.open().reference().cloned() else {
+                    return;
+                };
+                let target =
+                    self.state
+                        .session_interactions
+                        .get(&session)
+                        .and_then(|interaction| {
+                            interaction
+                                .viewport
+                                .borrow()
+                                .as_ref()
+                                .and_then(TranscriptViewport::active_diagram_toggle)
+                        });
+                if let Some(id) = target {
+                    self.state
+                        .ensure_interaction(session)
+                        .diagrams
+                        .toggle_source(id);
+                }
+            }
         }
     }
 

@@ -84,6 +84,7 @@ pub mod keys;
 pub mod landing;
 pub mod listing;
 pub mod matching;
+pub mod mermaid;
 pub mod metrics;
 pub mod model_picker;
 pub mod moves;

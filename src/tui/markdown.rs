@@ -20,12 +20,16 @@ mod syntax;
 
 pub(super) use crate::message_markdown::options;
 
-/// One rendered or source-toggled Mermaid diagram header line that a reader
-/// can press to switch that diagram between Unicode drawing and source.
+/// One rendered or source-toggled Mermaid diagram header and vertical extent
+/// emitted for a Markdown render: `line` is the clickable header line, and
+/// `line..end_line` covers the diagram's full height (header through last body
+/// line) for viewport-scoped keyboard toggling.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct DiagramToggleLine {
-    /// Line index in the returned `RenderedMarkdown::lines`.
+    /// Line index of the interactive header line in `RenderedMarkdown::lines`.
     pub(super) line: usize,
+    /// Exclusive line index just past the diagram's last body line.
+    pub(super) end_line: usize,
     /// 0-based Mermaid fence ordinal within the Markdown document.
     pub(super) index: usize,
 }
@@ -891,25 +895,23 @@ impl<'a> Renderer<'a> {
         match mermaid::render_unicode(&block.content, self.content_width()) {
             mermaid::DiagramOutcome::Rendered { meta, .. } if showing_source => {
                 let header_line = self.output_lines().len();
-                self.record_diagram_toggle(DiagramToggleLine {
-                    line: header_line,
-                    index: diagram_index,
-                });
                 self.emit_line(StyledLine::from(vec![
-                    StyledSpan::chrome(format!("mermaid · {}", meta.label()), subdued),
+                    StyledSpan::chrome(format!("mermaid · {}", meta.accessible_name()), subdued),
                     StyledSpan::chrome(" · ", subdued),
                     StyledSpan::chrome("Show diagram", action),
                 ]));
                 self.emit_code_block(block, true);
+                let end_line = self.output_lines().len();
+                self.record_diagram_toggle(DiagramToggleLine {
+                    line: header_line,
+                    end_line,
+                    index: diagram_index,
+                });
             }
             mermaid::DiagramOutcome::Rendered { meta, lines } => {
                 let header_line = self.output_lines().len();
-                self.record_diagram_toggle(DiagramToggleLine {
-                    line: header_line,
-                    index: diagram_index,
-                });
                 self.emit_line(StyledLine::from(vec![
-                    StyledSpan::chrome(meta.label(), subdued),
+                    StyledSpan::chrome(meta.accessible_name(), subdued),
                     StyledSpan::chrome(" · ", subdued),
                     StyledSpan::chrome("Show source", action),
                 ]));
@@ -920,6 +922,12 @@ impl<'a> Renderer<'a> {
                     span.source = whole_source.clone();
                     self.emit_line(StyledLine::from(vec![span]));
                 }
+                let end_line = self.output_lines().len();
+                self.record_diagram_toggle(DiagramToggleLine {
+                    line: header_line,
+                    end_line,
+                    index: diagram_index,
+                });
             }
             mermaid::DiagramOutcome::Fallback { reason } => {
                 self.emit_line(StyledLine::chrome(format!("mermaid · {reason}"), subdued));
@@ -1205,6 +1213,7 @@ impl<'a> Renderer<'a> {
                 .extend(self.footnote_diagram_toggles.into_iter().map(|toggle| {
                     DiagramToggleLine {
                         line: toggle.line + offset,
+                        end_line: toggle.end_line + offset,
                         index: toggle.index,
                     }
                 }));
@@ -3483,5 +3492,42 @@ pub(super) mod tests {
         assert!(text.contains("A[One] --> B[Two]"), "{text}");
         assert!(text.contains("State diagram · Show source"), "{text}");
         assert!(!text.contains("[*] --> Ready"), "{text}");
+    }
+
+    #[test]
+    fn nested_mermaid_fences_in_blockquotes_and_lists_detect_closure_accurately() {
+        let theme = Theme::system();
+
+        // Blockquote-nested Mermaid fence: unclosed stays source, closed renders Unicode.
+        let streaming_quote = "> ```mermaid\n> flowchart TD\n>   A[Quoted] --> B[End]";
+        let rendered = super::render_with_diagrams(streaming_quote, &theme, 80, false, None);
+        let text = line_texts(&rendered.lines).join("\n");
+        assert!(rendered.diagram_toggles.is_empty(), "{text}");
+        assert!(text.contains("A[Quoted] --> B[End]"), "{text}");
+        assert!(!text.contains("Show source"), "{text}");
+
+        let complete_quote = format!("{streaming_quote}\n> ```");
+        let rendered = super::render_with_diagrams(&complete_quote, &theme, 80, false, None);
+        let text = line_texts(&rendered.lines).join("\n");
+        assert_eq!(rendered.diagram_toggles.len(), 1, "{text}");
+        assert!(text.contains("Flowchart · Show source"), "{text}");
+        assert!(text.contains("Quoted") && text.contains("End"), "{text}");
+        assert!(!text.contains("A[Quoted] --> B[End]"), "{text}");
+
+        // List-nested Mermaid fence: unclosed stays source, closed renders Unicode.
+        let streaming_list = "- Item:\n\n  ```mermaid\n  flowchart TD\n    A[Listed] --> B[Done]";
+        let rendered = super::render_with_diagrams(streaming_list, &theme, 80, false, None);
+        let text = line_texts(&rendered.lines).join("\n");
+        assert!(rendered.diagram_toggles.is_empty(), "{text}");
+        assert!(text.contains("A[Listed] --> B[Done]"), "{text}");
+        assert!(!text.contains("Show source"), "{text}");
+
+        let complete_list = format!("{streaming_list}\n  ```");
+        let rendered = super::render_with_diagrams(&complete_list, &theme, 80, false, None);
+        let text = line_texts(&rendered.lines).join("\n");
+        assert_eq!(rendered.diagram_toggles.len(), 1, "{text}");
+        assert!(text.contains("Flowchart · Show source"), "{text}");
+        assert!(text.contains("Listed") && text.contains("Done"), "{text}");
+        assert!(!text.contains("A[Listed] --> B[Done]"), "{text}");
     }
 }

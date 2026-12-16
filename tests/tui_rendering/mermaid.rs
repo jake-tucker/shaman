@@ -622,7 +622,8 @@ fn copying_rendered_mermaid_preserves_fenced_markdown_and_respects_plain_text_se
         other => panic!("expected CopyToClipboard for diagram selection, got {other:?}"),
     }
 
-    // 3. Visible copy mode (default) copies readable prose + source without fences or chrome.
+    // 3. Visible copy mode (default) copies painted Unicode diagram text alongside prose,
+    // without injecting fences, raw Mermaid source, or diagram controls.
     let (mut app_vis, _) = app_with_agent_markdown(
         workspace.path(),
         TerminalFacts::unprobed(true),
@@ -648,6 +649,19 @@ fn copying_rendered_mermaid_preserves_fenced_markdown_and_respects_plain_text_se
                 content.text
             );
             assert!(
+                has_unicode_box_drawing(&content.text)
+                    && content.text.contains("Collect")
+                    && content.text.contains("Render"),
+                "Visible mode should copy painted Unicode diagram text: {:?}",
+                content.text
+            );
+            assert!(
+                !content.text.contains("flowchart TD")
+                    && !content.text.contains("A[Collect] --> B[Render]"),
+                "Visible mode must not dump raw Mermaid source for a rendered diagram: {:?}",
+                content.text
+            );
+            assert!(
                 !content.text.contains("```mermaid"),
                 "Visible mode must not inject fences: {:?}",
                 content.text
@@ -660,4 +674,106 @@ fn copying_rendered_mermaid_preserves_fenced_markdown_and_respects_plain_text_se
         }
         other => panic!("expected CopyToClipboard, got {other:?}"),
     }
+
+    // 4. Dragging over part of a rendered Unicode drawing in Visible mode copies only the
+    // selected painted text, never the whole raw Mermaid source or fences.
+    let collect = text_position(&buf_vis, "Collect");
+    let partial_vis = drag(
+        &mut app_vis,
+        collect,
+        (collect.0 + "Collect".len() as u16 - 1, collect.1),
+    );
+    match partial_vis {
+        ApplicationTransition::CopyToClipboard(content) => {
+            assert_eq!(content.text, "Collect");
+            assert!(
+                content.html.is_none(),
+                "partial Visible drag inside a rendered diagram should stay plain text: {:?}",
+                content.html
+            );
+        }
+        other => panic!("expected CopyToClipboard for partial visible drag, got {other:?}"),
+    }
+}
+
+#[test]
+fn keyboard_diagram_toggle_uses_full_extent_and_ignores_offscreen_diagrams() {
+    let tall_flow = concat!(
+        "flowchart TD\n",
+        "  A[Alpha] --> B[Bravo]\n",
+        "  B --> C[Charlie]\n",
+        "  C --> D[Delta]\n",
+        "  D --> E[Echo]"
+    );
+    let tail = (0..30)
+        .map(|i| format!("Trailing paragraph {i}."))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let markdown = format!("```mermaid\n{tall_flow}\n```\n\n{tail}");
+    let workspace = workspace_dir();
+    let (mut application, _) = app_with_agent_markdown(
+        workspace.path(),
+        TerminalFacts::unprobed(true),
+        &markdown,
+        |_| {},
+    );
+    let short_height: u16 = 18;
+
+    // 1. At the bottom of the transcript, no diagram intersects the viewport: Ctrl+X D is a no-op.
+    let at_bottom = rendered_application_rows_at(&application, WIDE_WIDTH, short_height).join("\n");
+    assert!(
+        at_bottom.contains("Trailing paragraph 29.")
+            && !at_bottom.contains("Show source")
+            && !at_bottom.contains("Echo"),
+        "expected viewport scrolled completely past the diagram:\n{at_bottom}"
+    );
+    send_leader_key(&mut application, 'd');
+
+    // Scroll up until the diagram's body ("Echo") is in view, while its header stays off the top.
+    let scroll_up = |app: &mut Application| {
+        app.handle_terminal_event(InputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 10,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        }))
+        .expect("scroll up");
+    };
+    let mut body_only_screen = String::new();
+    for _ in 0..80 {
+        scroll_up(&mut application);
+        let screen =
+            rendered_application_rows_at(&application, WIDE_WIDTH, short_height).join("\n");
+        if screen.contains("Echo") && !screen.contains("Show source") {
+            body_only_screen = screen;
+            break;
+        }
+    }
+    assert!(
+        body_only_screen.contains("Echo")
+            && has_unicode_box_drawing(&body_only_screen)
+            && !body_only_screen.contains("Show source")
+            && !body_only_screen.contains("A[Alpha] --> B[Bravo]"),
+        "earlier off-screen Ctrl+X D must have been a no-op, leaving the diagram rendered as Unicode with header scrolled off-screen:\n{body_only_screen}"
+    );
+
+    // 2. With header scrolled off-screen and body visible, Ctrl+X D toggles the diagram to source.
+    send_leader_key(&mut application, 'd');
+    for _ in 0..20 {
+        scroll_up(&mut application);
+    }
+    let toggled = rendered_application_rows_at(&application, WIDE_WIDTH, short_height).join("\n");
+    assert!(
+        toggled.contains("mermaid · Flowchart · Show diagram")
+            && toggled.contains("A[Alpha] --> B[Bravo]"),
+        "Ctrl+X D should toggle a diagram whose header scrolled off-screen while its body stayed visible:\n{toggled}"
+    );
+
+    // Pressing Ctrl+X D again restores Unicode rendering.
+    send_leader_key(&mut application, 'd');
+    let restored = rendered_application_rows_at(&application, WIDE_WIDTH, short_height).join("\n");
+    assert!(
+        restored.contains("Flowchart · Show source") && has_unicode_box_drawing(&restored),
+        "second Ctrl+X D should restore Unicode rendering:\n{restored}"
+    );
 }

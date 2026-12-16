@@ -31,7 +31,7 @@ use shaman_client_model::{
 pub use shaman_client_model::issues::{IssuesAnswer, IssuesAsk};
 
 use super::{
-    commands::{SemanticCommandId, is_leader},
+    commands::{InvokeOn as _, SemanticCommandId, is_leader},
     field_caret::{FieldCaret, TextEdit, text_edit},
     pointer_targets::PointerTargets,
     side_column::{FrameColumns, Side, SideColumn, lay_out},
@@ -241,9 +241,10 @@ pub(super) struct IssuesSurface {
     caret: FieldCaret<TextField>,
     /// Bodies already laid out as Markdown, kept while they are drawn.
     pub(super) rendered: std::cell::RefCell<super::render::issues::RenderedBodies>,
-    /// Per-diagram Mermaid source toggles in issue descriptions and comments.
-    pub(super) diagram_sources: HashMap<(IssueAt, IssueDiagramScope), HashSet<usize>>,
-    /// Toggleable Mermaid diagrams visible in the last rendered issue reader.
+    /// Issue Mermaid diagrams currently switched to highlighted source view.
+    pub(super) source_toggled_diagrams: HashMap<(IssueAt, IssueDiagramScope), HashSet<usize>>,
+    /// Toggleable Mermaid diagrams whose header or body intersected the last
+    /// rendered issue reader viewport, in top-to-bottom order.
     pub(super) visible_diagrams: std::cell::RefCell<Vec<IssueDiagramId>>,
 }
 
@@ -272,39 +273,42 @@ impl Default for IssuesSurface {
             field_width: Cell::new(u16::MAX),
             caret: FieldCaret::default(),
             rendered: std::cell::RefCell::default(),
-            diagram_sources: HashMap::new(),
+            source_toggled_diagrams: HashMap::new(),
             visible_diagrams: std::cell::RefCell::default(),
         }
     }
 }
 
 impl IssuesSurface {
-    pub(super) fn toggle_diagram(&mut self, id: IssueDiagramId) {
+    pub(super) fn toggle_diagram_source(&mut self, id: IssueDiagramId) {
         let key = (id.at, id.scope);
-        let entry = self.diagram_sources.entry(key.clone()).or_default();
+        let entry = self.source_toggled_diagrams.entry(key.clone()).or_default();
         if entry.remove(&id.index) {
             if entry.is_empty() {
-                self.diagram_sources.remove(&key);
+                self.source_toggled_diagrams.remove(&key);
             }
         } else {
             entry.insert(id.index);
         }
     }
 
-    pub(super) fn shown_diagrams(
+    pub(super) fn showing_source_for(
         &self,
         at: &IssueAt,
         scope: &IssueDiagramScope,
     ) -> Option<&HashSet<usize>> {
-        self.diagram_sources
+        self.source_toggled_diagrams
             .get(&(at.clone(), scope.clone()))
             .filter(|set| !set.is_empty())
     }
 
+    /// Toggles the bottom-most toggleable diagram intersecting the issue reader
+    /// viewport (matching Transcript keyboard toggle), or does nothing when no
+    /// diagram is in view.
     pub(super) fn toggle_active_diagram(&mut self) {
-        let target = self.visible_diagrams.borrow().first().cloned();
+        let target = self.visible_diagrams.borrow().last().cloned();
         if let Some(id) = target {
-            self.toggle_diagram(id);
+            self.toggle_diagram_source(id);
         }
     }
 }
@@ -1013,8 +1017,9 @@ impl Application {
             IssuesTarget::Guidance(action) => browser.act_on(action),
             IssuesTarget::Link(url) => IssuesOutcome::OpenLink(url),
             IssuesTarget::DiagramToggle(id) => {
-                self.state.issues.toggle_diagram(id);
-                IssuesOutcome::Nothing
+                return self
+                    .invoke_semantic(SemanticCommandId::DiagramSourceToggle.on_diagram(id))
+                    .unwrap_or(ApplicationTransition::Continue);
             }
             IssuesTarget::SheetRow(place) => {
                 browser.sheet_point(place);

@@ -134,8 +134,17 @@ impl RenderedBodies {
     }
 }
 
+/// Vertical row span `[start_row, end_row)` occupied by one toggleable Mermaid
+/// diagram (header through last body row) inside an issue reader layout.
+struct IssueDiagramExtent {
+    start_row: usize,
+    end_row: usize,
+    id: IssueDiagramId,
+}
+
 /// `lines` of Markdown wrapped over rows of `width`, behind `lead`, tagging
-/// toggleable Mermaid diagram headers with `IssuesTarget::DiagramToggle`.
+/// toggleable Mermaid diagram headers with `IssuesTarget::DiagramToggle` and
+/// returning the full vertical row extent of each toggleable diagram.
 fn prose(
     lines: &[StyledLine],
     toggles: &[markdown::DiagramToggleLine],
@@ -144,10 +153,12 @@ fn prose(
     lead: &str,
     lead_style: Style,
     width: usize,
-) -> Vec<Row> {
+) -> (Vec<Row>, Vec<IssueDiagramExtent>) {
     let room = u16::try_from(width.saturating_sub(lead.width())).unwrap_or(u16::MAX);
     let mut rows = Vec::new();
+    let mut first_row_of_line = Vec::with_capacity(lines.len());
     for (line_index, line) in lines.iter().enumerate() {
+        first_row_of_line.push(rows.len());
         let toggle_target = toggles
             .iter()
             .find(|toggle| toggle.line == line_index)
@@ -179,7 +190,27 @@ fn prose(
             });
         }
     }
-    rows
+    let extents = toggles
+        .iter()
+        .filter_map(|toggle| {
+            let start_row = *first_row_of_line.get(toggle.line)?;
+            let end_row = first_row_of_line
+                .get(toggle.end_line)
+                .copied()
+                .unwrap_or(rows.len())
+                .max(start_row + 1);
+            Some(IssueDiagramExtent {
+                start_row,
+                end_row,
+                id: IssueDiagramId {
+                    at: at.clone(),
+                    scope: scope.clone(),
+                    index: toggle.index,
+                },
+            })
+        })
+        .collect();
+    (rows, extents)
 }
 
 /// Draws `rows` from the top of `area`, as [`rows::draw`] does, the web pages
@@ -664,6 +695,7 @@ fn render_main(
         &[foot],
     );
     let Some(reading) = browser.reading() else {
+        state.issues.visible_diagrams.borrow_mut().clear();
         let rows = if blocked {
             browser
                 .banners()
@@ -681,7 +713,7 @@ fn render_main(
         draw(frame, state, body, &rows);
         return;
     };
-    let rows = reader_rows(
+    let (rows, diagram_extents) = reader_rows(
         state,
         browser,
         &reading,
@@ -701,15 +733,12 @@ fn render_main(
     let first = surface.scroll.get().min(furthest);
     surface.scroll.set(first);
     {
+        let bottom = first.saturating_add(room);
         let mut visible = surface.visible_diagrams.borrow_mut();
         visible.clear();
-        for row in rows.iter().skip(first).take(room) {
-            for (_, _, target) in &row.targets {
-                if let IssuesTarget::DiagramToggle(id) = target
-                    && !visible.contains(id)
-                {
-                    visible.push(id.clone());
-                }
+        for extent in &diagram_extents {
+            if extent.start_row < bottom && extent.end_row > first {
+                visible.push(extent.id.clone());
             }
         }
     }
@@ -764,15 +793,16 @@ fn reader_rows(
     without_inspector: bool,
     width: usize,
     theme: &Theme,
-) -> Vec<Row> {
+) -> (Vec<Row>, Vec<IssueDiagramExtent>) {
     let now = browser.now();
     let mut rows = Vec::new();
+    let mut diagram_extents = Vec::new();
     let Some(summary) = reading.summary else {
         match &reading.problem {
             Some(problem) => rows.extend(guidance_rows(state, problem, width, theme)),
             None => rows.push(Row::styled(READING_ISSUE, theme.text.subdued)),
         }
-        return rows;
+        return (rows, diagram_extents);
     };
     rows.extend(wrapped(
         &summary.title,
@@ -827,19 +857,24 @@ fn reader_rows(
         if reading.standing == IssueStanding::Reading {
             rows.push(Row::styled(READING_ISSUE, theme.text.subdued));
         }
-        return rows;
+        return (rows, diagram_extents);
     };
     let mut bodies = state.issues.rendered.borrow_mut();
-    let mut body = |body: &str, scope: IssueDiagramScope, lead: &str, rows: &mut Vec<Row>| {
+    let mut body = |body: &str,
+                    scope: IssueDiagramScope,
+                    lead: &str,
+                    rows: &mut Vec<Row>,
+                    diagram_extents: &mut Vec<IssueDiagramExtent>| {
         let room = width.saturating_sub(lead.width());
-        let show_source = state.issues.shown_diagrams(&reading.at, &scope);
+        let show_source = state.issues.showing_source_for(&reading.at, &scope);
         let rendered = bodies.body(
             body,
             theme,
             u16::try_from(room).unwrap_or(u16::MAX),
             show_source,
         );
-        rows.extend(prose(
+        let row_offset = rows.len();
+        let (body_rows, body_extents) = prose(
             &rendered.0,
             &rendered.1,
             &reading.at,
@@ -847,12 +882,24 @@ fn reader_rows(
             lead,
             theme.border.subdued,
             width,
-        ));
+        );
+        rows.extend(body_rows);
+        diagram_extents.extend(body_extents.into_iter().map(|extent| IssueDiagramExtent {
+            start_row: extent.start_row + row_offset,
+            end_row: extent.end_row + row_offset,
+            id: extent.id,
+        }));
     };
     if detail.body.trim().is_empty() {
         rows.push(Row::styled("No description", theme.text.subdued));
     } else {
-        body(&detail.body, IssueDiagramScope::Description, "", &mut rows);
+        body(
+            &detail.body,
+            IssueDiagramScope::Description,
+            "",
+            &mut rows,
+            &mut diagram_extents,
+        );
     }
     let mut reactions = reaction_chips(&detail.reactions, theme);
     if offered(&IssueChange::Reaction(None)) {
@@ -966,6 +1013,7 @@ fn reader_rows(
                     IssueDiagramScope::Comment(comment.id.clone()),
                     "▎ ",
                     &mut rows,
+                    &mut diagram_extents,
                 );
                 let reactions = reaction_chips(&comment.reactions, theme);
                 if !reactions.is_empty() {
@@ -1004,7 +1052,7 @@ fn reader_rows(
         }
         Some(why) => rows.extend(wrapped(&why, theme.text.subdued, width, None)),
     }
-    rows
+    (rows, diagram_extents)
 }
 
 /// What the inspector offers, where the frame has no room for it.

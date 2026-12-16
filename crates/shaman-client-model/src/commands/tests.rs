@@ -7,7 +7,7 @@ use crate::chord::Platform;
 /// answered to them (plus `QueuedPromptsOpen`, promoted from a bare leader
 /// binding): the command, whether its key follows the Leader, the key, and how
 /// a reader is told it.
-const TERMINAL_BINDINGS: [(SemanticCommandId, bool, Chord, &str); 24] = [
+const TERMINAL_BINDINGS: [(SemanticCommandId, bool, Chord, &str); 25] = [
     (
         SemanticCommandId::ApprovalPostureCycle,
         false,
@@ -151,6 +151,12 @@ const TERMINAL_BINDINGS: [(SemanticCommandId, bool, Chord, &str); 24] = [
         true,
         Chord::plain('c'),
         "Ctrl+X C",
+    ),
+    (
+        SemanticCommandId::DiagramSourceToggle,
+        true,
+        Chord::plain('d'),
+        "Ctrl+X D",
     ),
 ];
 

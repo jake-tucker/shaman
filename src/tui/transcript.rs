@@ -209,19 +209,24 @@ pub(super) struct TranscriptDiagramId {
     pub(super) index: usize,
 }
 
-/// Where a toggleable Mermaid diagram header stands in the laid-out Transcript
-/// rows, so a click on any row of that header toggles that diagram and a
-/// keyboard shortcut can target the visible diagram.
+/// Where a toggleable Mermaid diagram stands in the laid-out Transcript rows:
+/// clicking its header toggles that diagram, and a keyboard shortcut acts on
+/// whichever toggleable diagram's full extent intersects the viewport.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct DiagramToggleRow {
     pub(super) id: TranscriptDiagramId,
     pub(super) row: usize,
-    pub(super) row_count: usize,
+    pub(super) header_row_count: usize,
+    pub(super) extent_row_count: usize,
 }
 
 impl DiagramToggleRow {
-    pub(super) const fn contains(&self, row: usize) -> bool {
-        row >= self.row && row < self.row + self.row_count
+    pub(super) const fn contains_header(&self, row: usize) -> bool {
+        row >= self.row && row < self.row + self.header_row_count
+    }
+
+    pub(super) const fn intersects_viewport(&self, top: usize, bottom: usize) -> bool {
+        self.row < bottom && self.row + self.extent_row_count > top
     }
 }
 
@@ -229,16 +234,16 @@ impl DiagramToggleRow {
 /// highlighted source view.
 #[derive(Clone, Debug, Default)]
 pub(super) struct TranscriptDiagrams {
-    show_source: HashMap<UnitKey, HashSet<usize>>,
+    source_toggled: HashMap<UnitKey, HashSet<usize>>,
     generation: u64,
 }
 
 impl TranscriptDiagrams {
-    pub(super) fn toggle(&mut self, id: TranscriptDiagramId) -> bool {
-        let entry = self.show_source.entry(id.unit).or_default();
-        let showing = if entry.remove(&id.index) {
+    pub(super) fn toggle_source(&mut self, id: TranscriptDiagramId) -> bool {
+        let entry = self.source_toggled.entry(id.unit).or_default();
+        let showing_source = if entry.remove(&id.index) {
             if entry.is_empty() {
-                self.show_source.remove(&id.unit);
+                self.source_toggled.remove(&id.unit);
             }
             false
         } else {
@@ -246,11 +251,11 @@ impl TranscriptDiagrams {
             true
         };
         self.generation = self.generation.wrapping_add(1);
-        showing
+        showing_source
     }
 
-    pub(super) fn shown_for(&self, unit: UnitKey) -> Option<&HashSet<usize>> {
-        self.show_source.get(&unit).filter(|set| !set.is_empty())
+    pub(super) fn showing_source_for(&self, unit: UnitKey) -> Option<&HashSet<usize>> {
+        self.source_toggled.get(&unit).filter(|set| !set.is_empty())
     }
 
     pub(super) fn fingerprint(&self) -> u64 {
@@ -258,7 +263,7 @@ impl TranscriptDiagrams {
     }
 
     fn unit_digest(&self, unit: UnitKey) -> u64 {
-        let Some(indices) = self.shown_for(unit) else {
+        let Some(indices) = self.showing_source_for(unit) else {
             return 0;
         };
         let mut sorted: Vec<usize> = indices.iter().copied().collect();
@@ -691,6 +696,7 @@ impl TranscriptView {
             Markdown(
                 std::sync::Arc<markdown::copy::Document>,
                 Vec<markdown::copy::SourceRange>,
+                HashMap<usize, String>,
             ),
         }
         let mut parts = Vec::new();
@@ -698,6 +704,8 @@ impl TranscriptView {
         let mut has_source_line = false;
         let mut markdown: Option<std::sync::Arc<markdown::copy::Document>> = None;
         let mut ranges = Vec::new();
+        let mut painted: HashMap<usize, String> = HashMap::new();
+        let mut painted_last_line: HashMap<usize, usize> = HashMap::new();
         for index in start.line..=end.line {
             let line = self.projected_line(index)?;
             if !line.spans.is_empty()
@@ -716,7 +724,12 @@ impl TranscriptView {
             if !same_document {
                 if let Some(document) = markdown.take() {
                     parts.push(Part::Plain(std::mem::take(&mut copied)));
-                    parts.push(Part::Markdown(document, std::mem::take(&mut ranges)));
+                    parts.push(Part::Markdown(
+                        document,
+                        std::mem::take(&mut ranges),
+                        std::mem::take(&mut painted),
+                    ));
+                    painted_last_line.clear();
                 }
                 if has_source_line && line.markdown.is_some() {
                     copied.push('\n');
@@ -745,6 +758,23 @@ impl TranscriptView {
                 if markdown.is_some() {
                     if let Some(source) = &span.source {
                         ranges.push(source.clone());
+                        if source.is_whole() {
+                            let node = source.node();
+                            let entry = painted.entry(node).or_default();
+                            if let Some(&last_line) = painted_last_line.get(&node)
+                                && index > last_line
+                            {
+                                if line.continuation && index == last_line + 1 {
+                                    entry.push_str(&line.omitted_prefix);
+                                } else {
+                                    for _ in last_line..index {
+                                        entry.push('\n');
+                                    }
+                                }
+                            }
+                            entry.push_str(&span.content);
+                            painted_last_line.insert(node, index);
+                        }
                     }
                 } else {
                     copied.push_str(&span.content);
@@ -753,14 +783,14 @@ impl TranscriptView {
         }
         if let Some(document) = markdown {
             parts.push(Part::Plain(std::mem::take(&mut copied)));
-            parts.push(Part::Markdown(document, ranges));
+            parts.push(Part::Markdown(document, ranges, painted));
         }
         parts.push(Part::Plain(copied));
         let single_content = parts
             .iter()
             .filter(|part| match part {
                 Part::Plain(text) => !text.trim().is_empty(),
-                Part::Markdown(_, ranges) => !ranges.is_empty(),
+                Part::Markdown(_, ranges, _) => !ranges.is_empty(),
             })
             .count()
             == 1;
@@ -768,8 +798,8 @@ impl TranscriptView {
             .into_iter()
             .map(|part| match part {
                 Part::Plain(text) => super::ClipboardContent::from(text),
-                Part::Markdown(document, ranges) => {
-                    document.copy(&ranges, single_content, plain_text)
+                Part::Markdown(document, ranges, painted) => {
+                    document.copy_with_painted(&ranges, &painted, single_content, plain_text)
                 }
             })
             .collect::<Vec<_>>();
@@ -1482,7 +1512,7 @@ impl UnitRendering for TranscriptUnit<'_> {
             places,
             ..
         } = context;
-        let show_source = diagrams.shown_for(self.key());
+        let show_source = diagrams.showing_source_for(self.key());
         match self {
             Self::Message(message, parent) => {
                 let attachments = &message_attachments(message, context);
@@ -1768,7 +1798,8 @@ struct UnitView {
 struct UnitDiagramToggle {
     index: usize,
     row: usize,
-    row_count: usize,
+    header_row_count: usize,
+    extent_row_count: usize,
 }
 
 /// Optional collector for toggleable Mermaid diagram headers emitted while
@@ -1785,6 +1816,7 @@ impl DiagramProjection<'_> {
                 .into_iter()
                 .map(|toggle| markdown::DiagramToggleLine {
                     line: toggle.line + line_offset,
+                    end_line: toggle.end_line + line_offset,
                     index: toggle.index,
                 }),
         );
@@ -1891,7 +1923,8 @@ fn rebuild(
                     index: toggle.index,
                 },
                 row: unit_start_row + toggle.row,
-                row_count: toggle.row_count,
+                header_row_count: toggle.header_row_count,
+                extent_row_count: toggle.extent_row_count,
             });
         }
         row_count += unit.rows.len();
@@ -2023,15 +2056,21 @@ fn reuse_or_render(
         .into_iter()
         .filter_map(|toggle| {
             let start = *first_row_of_source_line.get(toggle.line)?;
-            let end = first_row_of_source_line
+            let header_end = first_row_of_source_line
                 .get(toggle.line + 1)
                 .copied()
                 .unwrap_or(rows.len());
-            let row_count = end.saturating_sub(start).max(1);
+            let extent_end = first_row_of_source_line
+                .get(toggle.end_line)
+                .copied()
+                .unwrap_or(rows.len());
+            let header_row_count = header_end.saturating_sub(start).max(1);
+            let extent_row_count = extent_end.saturating_sub(start).max(header_row_count);
             Some(UnitDiagramToggle {
                 index: toggle.index,
                 row: start,
-                row_count,
+                header_row_count,
+                extent_row_count,
             })
         })
         .collect();
@@ -4166,6 +4205,7 @@ fn compaction_fold_lines(
                 .into_iter()
                 .map(|toggle| markdown::DiagramToggleLine {
                     line: toggle.line + offset,
+                    end_line: toggle.end_line + offset,
                     index: toggle.index,
                 }),
         );

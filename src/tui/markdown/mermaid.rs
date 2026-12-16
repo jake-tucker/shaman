@@ -1,5 +1,5 @@
-//! Local Unicode rendering, metadata extraction, and syntax highlighting for
-//! Mermaid fenced code blocks in TUI Markdown surfaces (issue #1213).
+//! Local Unicode rendering and Theme-mapped syntax highlighting for Mermaid
+//! fenced code blocks in TUI Markdown surfaces (issue #1213).
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -11,9 +11,14 @@ use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
 };
+use shaman_client_model::mermaid::{
+    self as shared, DiagramMeta, TokenKind, first_header_token, metadata,
+};
 use unicode_width::UnicodeWidthStr;
 
 use crate::theme::Theme;
+
+pub(super) use shared::is_mermaid_info;
 
 /// Upper bound on Mermaid source bytes passed to `mmdflux` so pathological or
 /// giant code fences never stall rendering.
@@ -25,32 +30,6 @@ const MAX_HIGHLIGHT_BYTES: usize = 32 * 1024;
 
 /// Maximum distinct Mermaid sources retained in the process-wide render cache.
 const MAX_CACHE_ENTRIES: usize = 128;
-
-/// Whether a fenced code block's info string names Mermaid (case-insensitive
-/// first token, matching Markdown fence conventions).
-pub(super) fn is_mermaid_info(info: &str) -> bool {
-    info.split_whitespace()
-        .next()
-        .is_some_and(|token| token.eq_ignore_ascii_case("mermaid"))
-}
-
-/// Human-readable diagram type and optional title extracted from Mermaid source.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct DiagramMeta {
-    pub(super) kind: &'static str,
-    pub(super) title: Option<String>,
-}
-
-impl DiagramMeta {
-    /// Reader-facing label combining diagram type and title when present
-    /// (e.g. `"Flowchart: Request flow"`), or type alone (`"Flowchart"`).
-    pub(super) fn label(&self) -> String {
-        match &self.title {
-            Some(title) if !title.is_empty() => format!("{}: {title}", self.kind),
-            _ => self.kind.to_owned(),
-        }
-    }
-}
 
 /// Outcome of attempting to render a complete Mermaid fence into Unicode lines
 /// within an available terminal content width.
@@ -228,263 +207,9 @@ fn short_error_reason(message: &str) -> String {
     }
 }
 
-fn first_header_token(source: &str) -> Option<String> {
-    let cleaned = cleaned_non_comment_lines(source);
-    let idx = skip_frontmatter(&cleaned);
-    let header_line = cleaned.get(idx).copied()?;
-    let (word, _) = header_line
-        .split_once(|c: char| c.is_whitespace() || c == ';')
-        .unwrap_or((header_line, ""));
-    let word = word.trim_end_matches(':');
-    let safe: String = word
-        .chars()
-        .filter(|ch| !ch.is_control() && *ch != '\u{7f}')
-        .take(32)
-        .collect();
-    (!safe.is_empty()).then_some(safe)
-}
-
-fn cleaned_non_comment_lines(source: &str) -> Vec<&str> {
-    let mut in_directive = false;
-    let mut cleaned_lines = Vec::new();
-    for raw in source.lines() {
-        let line = raw.trim();
-        let text = if in_directive || line.starts_with("%%{") {
-            let Some((_, rest)) = line.split_once("}%%") else {
-                in_directive = true;
-                continue;
-            };
-            in_directive = false;
-            rest.trim()
-        } else {
-            line
-        };
-        if text.is_empty() || text.starts_with("%%") {
-            continue;
-        }
-        cleaned_lines.push(text);
-    }
-    cleaned_lines
-}
-
-fn skip_frontmatter(cleaned_lines: &[&str]) -> usize {
-    if cleaned_lines.first().copied() != Some("---") {
-        return 0;
-    }
-    let mut idx = 1;
-    while idx < cleaned_lines.len() {
-        let line = cleaned_lines[idx];
-        idx += 1;
-        if line == "---" {
-            break;
-        }
-    }
-    idx
-}
-
-/// Extracts diagram type and title from Mermaid source, handling YAML front
-/// matter, comments/directives, body `title` lines, inline `pie title`,
-/// `accTitle`, and C4 `Title(...)`.
-pub(super) fn metadata(source: &str) -> DiagramMeta {
-    let cleaned_lines = cleaned_non_comment_lines(source);
-    let mut fm_title = None;
-    let mut idx = 0;
-    if cleaned_lines.first().copied() == Some("---") {
-        idx += 1;
-        while idx < cleaned_lines.len() {
-            let line = cleaned_lines[idx];
-            idx += 1;
-            if line == "---" {
-                break;
-            }
-            if let Some(rest) = line.strip_prefix("title:") {
-                let cleaned = clean_title(rest);
-                if !cleaned.is_empty() {
-                    fm_title = Some(cleaned);
-                }
-            }
-        }
-    }
-
-    let Some(header_line) = cleaned_lines.get(idx).copied() else {
-        return DiagramMeta {
-            kind: "Mermaid diagram",
-            title: fm_title,
-        };
-    };
-
-    let (header_word, header_rest) = header_line
-        .split_once(|c: char| c.is_whitespace() || c == ';')
-        .unwrap_or((header_line, ""));
-    let kind = known_diagram_kind(header_word).unwrap_or("Mermaid diagram");
-
-    let mut body_title = None;
-    let mut acc_title = None;
-
-    if header_word == "pie" {
-        let rest = header_rest.trim();
-        let after_show = rest
-            .strip_prefix("showData")
-            .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
-            .map_or(rest, str::trim);
-        if let Some(after_title) = strip_title_statement(after_show, false) {
-            let cleaned = clean_title(after_title);
-            if !cleaned.is_empty() {
-                body_title = Some(cleaned);
-            }
-        }
-    }
-
-    let allows_body_title = supports_body_title(header_word);
-    let mut brace_depth = 0usize;
-
-    for &line in &cleaned_lines[idx + 1..] {
-        if let Some(rest) = line
-            .strip_prefix("accTitle")
-            .and_then(|r| r.trim_start().strip_prefix(':'))
-        {
-            let cleaned = clean_title(rest);
-            if !cleaned.is_empty() {
-                acc_title = Some(cleaned);
-            }
-            continue;
-        }
-        if brace_depth == 0 {
-            if allows_body_title
-                && let Some(rest) = strip_title_statement(line, header_word == "sequenceDiagram")
-            {
-                let cleaned = clean_title(rest);
-                if !cleaned.is_empty() {
-                    body_title = Some(cleaned);
-                }
-            } else if header_word.starts_with("C4")
-                && let Some(inner) = line
-                    .strip_prefix("Title(")
-                    .and_then(|r| r.strip_suffix(')'))
-            {
-                let cleaned = clean_title(inner);
-                if !cleaned.is_empty() {
-                    body_title = Some(cleaned);
-                }
-            }
-        }
-        for byte in line.bytes() {
-            match byte {
-                b'{' => brace_depth += 1,
-                b'}' => brace_depth = brace_depth.saturating_sub(1),
-                _ => {}
-            }
-        }
-    }
-
-    DiagramMeta {
-        kind,
-        title: acc_title.or(body_title).or(fm_title),
-    }
-}
-
-fn known_diagram_kind(header: &str) -> Option<&'static str> {
-    let trimmed = header.trim_end_matches(':');
-    match trimmed {
-        "graph" | "flowchart" => Some("Flowchart"),
-        "sequenceDiagram" => Some("Sequence diagram"),
-        "stateDiagram" | "stateDiagram-v2" => Some("State diagram"),
-        "classDiagram" => Some("Class diagram"),
-        "erDiagram" => Some("Entity relationship diagram"),
-        "gantt" => Some("Gantt chart"),
-        "pie" => Some("Pie chart"),
-        "mindmap" => Some("Mind map"),
-        "timeline" => Some("Timeline"),
-        "journey" => Some("User journey"),
-        "gitGraph" => Some("Git graph"),
-        "quadrantChart" => Some("Quadrant chart"),
-        "xychart-beta" | "xychart" => Some("XY chart"),
-        "sankey-beta" | "sankey" => Some("Sankey diagram"),
-        "block-beta" | "block" => Some("Block diagram"),
-        "requirementDiagram" => Some("Requirement diagram"),
-        "C4Context" | "C4Container" | "C4Component" | "C4Dynamic" | "C4Deployment" => {
-            Some("C4 diagram")
-        }
-        _ => None,
-    }
-}
-
-fn supports_body_title(header: &str) -> bool {
-    matches!(
-        header,
-        "graph"
-            | "flowchart"
-            | "sequenceDiagram"
-            | "stateDiagram"
-            | "stateDiagram-v2"
-            | "classDiagram"
-            | "erDiagram"
-            | "gantt"
-            | "pie"
-            | "timeline"
-            | "journey"
-            | "quadrantChart"
-            | "xychart-beta"
-            | "xychart"
-            | "C4Context"
-            | "C4Container"
-            | "C4Component"
-            | "C4Dynamic"
-            | "C4Deployment"
-    )
-}
-
-fn strip_title_statement(line: &str, allow_colon: bool) -> Option<&str> {
-    let rest = line.strip_prefix("title")?;
-    if allow_colon {
-        let trimmed = rest.trim_start();
-        if let Some(after_colon) = trimmed.strip_prefix(':') {
-            let text = after_colon.trim();
-            return (!text.is_empty()).then_some(text);
-        }
-    }
-    if !rest.starts_with(char::is_whitespace) {
-        return None;
-    }
-    let trimmed = rest.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with(':')
-        || arrow_len(trimmed).is_some()
-        || trimmed.starts_with("--")
-        || trimmed.starts_with("-.")
-        || trimmed.starts_with("==")
-        || trimmed.starts_with("~~")
-    {
-        return None;
-    }
-    Some(trimmed)
-}
-
-fn clean_title(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let unquoted = if let Some(inner) = trimmed.strip_prefix('"').and_then(|r| r.strip_suffix('"'))
-    {
-        inner.replace("\\\"", "\"")
-    } else if let Some(inner) = trimmed
-        .strip_prefix('\'')
-        .and_then(|r| r.strip_suffix('\''))
-    {
-        inner.to_owned()
-    } else {
-        trimmed.to_owned()
-    };
-    unquoted
-        .replace("<br/>", " ")
-        .replace("<br />", " ")
-        .replace("<br>", " ")
-        .replace("\\n", " ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Linear-time syntax highlighter for Mermaid source blocks using the active
-/// Theme's syntax roles, preserving exact per-line byte contents for copy ranges.
+/// Linear-time syntax highlighter for Mermaid source blocks using the shared
+/// tokenizer and the active Theme's syntax roles, preserving exact per-line
+/// byte contents for copy ranges.
 pub(super) fn highlight(content: &str, theme: &Theme, flat_style: Style) -> Vec<Line<'static>> {
     if content.len() > MAX_HIGHLIGHT_BYTES {
         return super::syntax::flat_lines(content, flat_style);
@@ -501,223 +226,34 @@ pub(super) fn highlight(content: &str, theme: &Theme, flat_style: Style) -> Vec<
 }
 
 fn highlight_line(line: &str, theme: &Theme, flat_style: Style) -> Line<'static> {
-    let bytes = line.as_bytes();
     let mut spans = Vec::new();
-    let mut plain_start = 0usize;
-    let mut i = 0usize;
-
-    let flush_plain = |spans: &mut Vec<Span<'static>>, from: usize, to: usize| {
-        if from < to {
-            spans.push(Span::styled(line[from..to].to_owned(), flat_style));
-        }
-    };
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        // Line comments (`%% ...`) and directives (`%%{...}%%`)
-        if b == b'%' && bytes.get(i + 1) == Some(&b'%') {
-            flush_plain(&mut spans, plain_start, i);
-            let start = i;
-            if bytes.get(i + 2) == Some(&b'{') {
-                if let Some(rel) = line[i + 3..].find("}%%") {
-                    i = i + 3 + rel + 3;
-                } else {
-                    i = bytes.len();
-                }
-            } else {
-                i = bytes.len();
-            }
+    let mut cursor = 0usize;
+    for token in shared::tokenize(line, line.len()) {
+        if cursor < token.range.start {
             spans.push(Span::styled(
-                line[start..i].to_owned(),
-                flat_style.patch(theme.syntax.comment.add_modifier(Modifier::ITALIC)),
+                line[cursor..token.range.start].to_owned(),
+                flat_style,
             ));
-            plain_start = i;
-            continue;
         }
-        // Double-quoted strings
-        if b == b'"' {
-            flush_plain(&mut spans, plain_start, i);
-            let start = i;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            spans.push(Span::styled(
-                line[start..i].to_owned(),
-                flat_style.patch(theme.syntax.string),
-            ));
-            plain_start = i;
-            continue;
-        }
-        // Backtick strings
-        if b == b'`' {
-            flush_plain(&mut spans, plain_start, i);
-            let start = i;
-            i += 1;
-            while i < bytes.len() && bytes[i] != b'`' {
-                i += 1;
-            }
-            if i < bytes.len() && bytes[i] == b'`' {
-                i += 1;
-            }
-            spans.push(Span::styled(
-                line[start..i].to_owned(),
-                flat_style.patch(theme.syntax.string),
-            ));
-            plain_start = i;
-            continue;
-        }
-        // Front matter delimiter `---` alone on its line
-        if i == 0 && line == "---" {
-            spans.push(Span::styled(
-                line.to_owned(),
-                flat_style.patch(theme.syntax.punctuation),
-            ));
-            return Line::from(spans);
-        }
-        // Arrows and connectors
-        if let Some(len) = arrow_len(&line[i..]) {
-            flush_plain(&mut spans, plain_start, i);
-            spans.push(Span::styled(
-                line[i..i + len].to_owned(),
-                flat_style.patch(theme.syntax.operator),
-            ));
-            i += len;
-            plain_start = i;
-            continue;
-        }
-        // Numbers
-        if b.is_ascii_digit()
-            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
-        {
-            flush_plain(&mut spans, plain_start, i);
-            let start = i;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_digit()
-                    || matches!(bytes[i], b'.' | b'%' | b'-' if bytes.get(i + 1).is_some_and(u8::is_ascii_digit)))
-            {
-                i += 1;
-            }
-            spans.push(Span::styled(
-                line[start..i].to_owned(),
-                flat_style.patch(theme.syntax.number),
-            ));
-            plain_start = i;
-            continue;
-        }
-        // Identifiers / keywords
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let start = i;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_alphanumeric()
-                    || bytes[i] == b'_'
-                    || (bytes[i] == b'-'
-                        && bytes.get(i + 1).is_some_and(u8::is_ascii_alphanumeric)))
-            {
-                i += 1;
-            }
-            let word = &line[start..i];
-            let style = if known_diagram_kind(word).is_some() {
-                Some(flat_style.patch(theme.syntax.r#type.add_modifier(Modifier::BOLD)))
-            } else if is_mermaid_keyword(word) {
-                Some(flat_style.patch(theme.syntax.keyword.add_modifier(Modifier::ITALIC)))
-            } else {
-                None
-            };
-            if let Some(style) = style {
-                flush_plain(&mut spans, plain_start, start);
-                spans.push(Span::styled(word.to_owned(), style));
-                plain_start = i;
-            }
-            continue;
-        }
-        // Brackets and delimiters
-        if matches!(
-            b,
-            b'[' | b']' | b'(' | b')' | b'{' | b'}' | b'|' | b':' | b';'
-        ) {
-            flush_plain(&mut spans, plain_start, i);
-            spans.push(Span::styled(
-                line[i..i + 1].to_owned(),
-                flat_style.patch(theme.syntax.punctuation),
-            ));
-            i += 1;
-            plain_start = i;
-            continue;
-        }
-        i += line[i..].chars().next().map_or(1, char::len_utf8);
+        let role = match token.kind {
+            TokenKind::Comment => theme.syntax.comment.add_modifier(Modifier::ITALIC),
+            TokenKind::String => theme.syntax.string,
+            TokenKind::Operator => theme.syntax.operator,
+            TokenKind::Number => theme.syntax.number,
+            TokenKind::Type => theme.syntax.r#type.add_modifier(Modifier::BOLD),
+            TokenKind::Keyword => theme.syntax.keyword.add_modifier(Modifier::ITALIC),
+            TokenKind::Punctuation => theme.syntax.punctuation,
+        };
+        spans.push(Span::styled(
+            line[token.range.clone()].to_owned(),
+            flat_style.patch(role),
+        ));
+        cursor = token.range.end;
     }
-    flush_plain(&mut spans, plain_start, bytes.len());
+    if cursor < line.len() {
+        spans.push(Span::styled(line[cursor..].to_owned(), flat_style));
+    }
     Line::from(spans)
-}
-
-fn arrow_len(rest: &str) -> Option<usize> {
-    const OPS: &[&str] = &[
-        "<<-->>", "<<->>", "-.->", "<-->", "-->>", "..|>", "<|--", "||--o{", "}|..|{", "||--|{",
-        "}o--||", "--x", "--o", "->>", "-->", "---", "-.-", "==>", "===", "~~~", "..>", "*--",
-        "o--", ":::", "->", "-x", "-)", "--)",
-    ];
-    OPS.iter()
-        .find(|op| rest.starts_with(**op))
-        .map(|op| op.len())
-}
-
-fn is_mermaid_keyword(word: &str) -> bool {
-    matches!(
-        word,
-        "TD" | "TB"
-            | "BT"
-            | "LR"
-            | "RL"
-            | "subgraph"
-            | "end"
-            | "direction"
-            | "participant"
-            | "actor"
-            | "activate"
-            | "deactivate"
-            | "Note"
-            | "note"
-            | "over"
-            | "left"
-            | "right"
-            | "of"
-            | "loop"
-            | "alt"
-            | "else"
-            | "opt"
-            | "par"
-            | "and"
-            | "critical"
-            | "option"
-            | "break"
-            | "rect"
-            | "box"
-            | "autonumber"
-            | "create"
-            | "destroy"
-            | "as"
-            | "state"
-            | "class"
-            | "namespace"
-            | "section"
-            | "title"
-            | "accTitle"
-            | "accDescr"
-            | "showData"
-            | "style"
-            | "classDef"
-            | "linkStyle"
-            | "click"
-    )
 }
 
 #[cfg(test)]
