@@ -1639,4 +1639,57 @@ mod tests {
             .expect("the Broker is on");
         assert_eq!(memories(&ordinary), MemoryIndex::default());
     }
+
+    #[test]
+    fn uncertain_attribution_refuses_session_scoped_tools_for_unplaced_and_codex_threads() {
+        let session_id = SessionId::new();
+        let base = BrokerCaller {
+            session_id,
+            role: BrokerRole::Agent,
+            delegates_as: session_id,
+            unplaced: None,
+            uncertain_thread: None,
+        };
+        assert!(
+            base.uncertain_attribution_refusal("preview_visual")
+                .is_none()
+        );
+
+        static CLAUDE_HARNESS: crate::broker::calls::Harness = crate::broker::calls::Harness {
+            name: "Claude Code",
+            remedy: "update Claude Code",
+        };
+        for named in [false, true] {
+            let unplaced = base.unplaced_by(&CLAUDE_HARNESS, named);
+            let refusal = unplaced
+                .uncertain_attribution_refusal("preview_visual")
+                .expect("unplaced caller must be refused");
+            assert!(
+                refusal.contains("could not confirm which session made this call"),
+                "{refusal}"
+            );
+            assert!(
+                !refusal.contains("not for your own subagents"),
+                "preview_visual IS for subagents: {refusal}"
+            );
+        }
+
+        for reason in [
+            UncertainThread::UnknownThread,
+            UncertainThread::MalformedThread,
+            UncertainThread::MissingWhileSubagentActive,
+        ] {
+            let uncertain = BrokerCaller {
+                uncertain_thread: Some(reason),
+                ..base
+            };
+            let refusal = uncertain
+                .uncertain_attribution_refusal("preview_visual")
+                .expect("uncertain thread must be refused");
+            assert!(
+                refusal.contains("could not confirm which session made this call"),
+                "{refusal}"
+            );
+        }
+    }
 }

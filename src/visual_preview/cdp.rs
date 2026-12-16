@@ -10,7 +10,9 @@
 //!    Chromium helper/renderer process terminates on completion, timeout, or
 //!    cancellation.
 //! 4. Network-denying launch flags (`--host-resolver-rules=MAP * ~NOTFOUND`,
-//!    invalid proxy + `--proxy-bypass-list=<-loopback>`) plus an incognito
+//!    invalid proxy + `--proxy-bypass-list=<-loopback>`, and
+//!    `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` to deny
+//!    WebRTC non-proxied UDP ICE even to IP literals) plus an incognito
 //!    browser context.
 //! 5. CDP `Fetch.enable` fails every request except the single initial
 //!    synthetic document (`https://preview.shaman.invalid/index.html`) and
@@ -40,8 +42,8 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use super::{
     MAX_CAPTURE_HEIGHT_PX, MAX_CONSOLE_ENTRIES, MAX_EXCEPTION_ENTRIES, MAX_RESOURCE_ISSUES,
-    PreviewError, PreviewRenderOutput, PreviewRequest, VisualPreviewRunner, is_valid_png,
-    truncate_chars,
+    MAX_RESOURCE_URL_CHARS, PreviewError, PreviewRenderOutput, PreviewRequest, VisualPreviewRunner,
+    is_valid_png, truncate_chars,
 };
 use crate::{
     preview_browser::{
@@ -122,6 +124,7 @@ pub fn isolated_preview_args(user_data_dir: &Path, viewport_width: u32) -> Vec<O
         OsString::from("--host-resolver-rules=MAP * ~NOTFOUND"),
         OsString::from("--proxy-server=http://127.0.0.1:0"),
         OsString::from("--proxy-bypass-list=<-loopback>"),
+        OsString::from("--force-webrtc-ip-handling-policy=disable_non_proxied_udp"),
         OsString::from(format!(
             "--window-size={viewport_width},{INITIAL_MEASURE_HEIGHT_PX}"
         )),
@@ -448,6 +451,7 @@ struct CdpClient {
     html_base64: String,
     initial_document_served: bool,
     load_fired: bool,
+    stopped_frames: HashSet<String>,
     console: Vec<PreviewConsoleEntry>,
     console_truncated: bool,
     exceptions: Vec<PreviewScriptException>,
@@ -485,6 +489,7 @@ impl CdpClient {
             html_base64: base64::engine::general_purpose::STANDARD.encode(html.as_bytes()),
             initial_document_served: false,
             load_fired: false,
+            stopped_frames: HashSet::new(),
             console: Vec::new(),
             console_truncated: false,
             exceptions: Vec::new(),
@@ -551,8 +556,8 @@ impl CdpClient {
         }
     }
 
-    async fn wait_for_load(&mut self) -> Result<(), PreviewError> {
-        while !self.load_fired {
+    async fn wait_for_load(&mut self, frame_id: &str) -> Result<(), PreviewError> {
+        while !self.load_fired && !self.stopped_frames.contains(frame_id) {
             let msg = self.read_next_json().await?;
             if msg.get("method").is_some() {
                 self.handle_event(&msg).await?;
@@ -649,10 +654,13 @@ impl CdpClient {
                         )
                         .await?;
                 } else {
-                    let reason = if resource_type == "Document" {
-                        "navigation outside preview isolation is blocked"
+                    let (reason, error_reason) = if resource_type == "Document" {
+                        ("navigation outside preview isolation is blocked", "Aborted")
                     } else {
-                        "external or host resource blocked by preview isolation"
+                        (
+                            "external or host resource blocked by preview isolation",
+                            "BlockedByClient",
+                        )
                     };
                     self.record_blocked(&url, &resource_type.to_ascii_lowercase(), reason);
                     let _ = self
@@ -661,7 +669,7 @@ impl CdpClient {
                             "Fetch.failRequest",
                             json!({
                                 "requestId": request_id,
-                                "errorReason": "BlockedByClient",
+                                "errorReason": error_reason,
                             }),
                         )
                         .await?;
@@ -669,6 +677,13 @@ impl CdpClient {
             }
             "Page.loadEventFired" => {
                 self.load_fired = true;
+            }
+            "Page.frameStoppedLoading" => {
+                if self.initial_document_served
+                    && let Some(frame_id) = params["frameId"].as_str()
+                {
+                    self.stopped_frames.insert(frame_id.to_owned());
+                }
             }
             "Page.frameRequestedNavigation" => {
                 let url = params["url"].as_str().unwrap_or_default();
@@ -789,7 +804,7 @@ impl CdpClient {
             self.blocked_resources_truncated = true;
             return;
         }
-        let (url, _) = truncate_chars(url, 300);
+        let (url, _) = truncate_chars(url, MAX_RESOURCE_URL_CHARS);
         self.blocked_resources.push(PreviewResourceIssue {
             url,
             resource_type: resource_type.to_owned(),
@@ -812,7 +827,7 @@ impl CdpClient {
             self.missing_resources_truncated = true;
             return;
         }
-        let (url, _) = truncate_chars(url, 300);
+        let (url, _) = truncate_chars(url, MAX_RESOURCE_URL_CHARS);
         self.missing_resources.push(PreviewResourceIssue {
             url,
             resource_type: resource_type.to_owned(),
@@ -922,7 +937,7 @@ async fn drive_cdp_session(
         })?
         .to_owned();
 
-    cdp.wait_for_load().await?;
+    cdp.wait_for_load(&frame_id).await?;
 
     let isolated_context_id = cdp
         .send_command(
@@ -1345,6 +1360,11 @@ mod tests {
             joined
                 .iter()
                 .any(|a| a == "--proxy-bypass-list=<-loopback>")
+        );
+        assert!(
+            joined
+                .iter()
+                .any(|a| a == "--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
         );
         assert!(joined.iter().any(|a| a == "--window-size=760,600"));
     }

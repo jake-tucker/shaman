@@ -175,8 +175,6 @@ pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(10);
 /// wait for its lock — has storage that does not answer.
 pub const SHUTDOWN_OVERRUN: Duration = Duration::from_secs(5);
 
-/// Wall-clock intervals the server schedules against; injectable so tests can
-/// observe periodic behavior without waiting out production-scale delays.
 /// Shared injectable visual preview browser runner for [`ServerTimings`].
 #[derive(Clone)]
 pub struct SharedVisualPreviewRunner(pub Arc<dyn crate::visual_preview::VisualPreviewRunner>);
@@ -187,6 +185,8 @@ impl std::fmt::Debug for SharedVisualPreviewRunner {
     }
 }
 
+/// Wall-clock intervals the server schedules against; injectable so tests can
+/// observe periodic behavior without waiting out production-scale delays.
 #[derive(Clone, Debug)]
 pub struct ServerTimings {
     pub sse_keepalive_interval: Duration,

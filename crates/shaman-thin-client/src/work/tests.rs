@@ -1617,3 +1617,48 @@ fn a_subagent_on_a_server_the_phone_is_not_paired_with_keeps_its_origin_at_the_r
     assert_eq!(row.trailing.as_deref(), Some("attic"));
     assert!(!row.needs_you, "nothing of it is acted on from here");
 }
+
+#[test]
+fn a_preview_visual_tool_call_uses_the_compact_label_and_formatted_diagnostics() {
+    let mut built = Built::new();
+    let turn = built.turn(TurnStatus::Completed, Some(1_000));
+    let id = ActivityId::new();
+    let diag = r#"{"preview_id":"pv_0123456789abcdef0123456789abcdef","viewport_width":760,"content_width":820,"content_height":420,"captured_height":420,"truncated":false,"horizontal_overflow":true}"#;
+    built.activity(Activity::ToolCall {
+        id,
+        turn_id: turn,
+        status: ActivityStatus::Completed,
+        name: shaman_protocol::PREVIEW_VISUAL_TOOL.to_owned(),
+        server: Some("shaman".to_owned()),
+        input: "html=inline HTML (1.2 KiB)".to_owned(),
+        input_truncated: false,
+        read: None,
+        output: diag.to_owned(),
+        output_truncated: false,
+        omitted_parts: 0,
+        pictures: Vec::new(),
+    });
+
+    let work = built.work(turn);
+    let row = row_of(&work, 0);
+    assert!(
+        row.title.starts_with("Preview visual · 760×420 px"),
+        "expected compact preview label, got: {}",
+        row.title
+    );
+    assert!(
+        row.title.contains("horizontal overflow (820 px)"),
+        "{}",
+        row.title
+    );
+
+    let detail = built.detail(id);
+    assert_eq!(detail.title, "Preview visual");
+    assert!(
+        sections(&detail)
+            .iter()
+            .any(|(_, body, _)| body.contains("Viewport: 760 px wide")),
+        "{:?}",
+        sections(&detail)
+    );
+}

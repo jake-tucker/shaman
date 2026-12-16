@@ -43,9 +43,18 @@ pub struct StoredPreview {
     pub created_at: SessionTimestamp,
 }
 
+struct StoreInner {
+    entries: HashMap<PreviewId, StoredPreview>,
+    /// Monotonic discard generation per Session, incremented whenever
+    /// `discard_for_session` runs (Turn settlement or Session deletion).
+    /// Renders that started under an older generation are discarded on
+    /// completion instead of lingering until TTL expiry.
+    generations: HashMap<SessionId, (u64, SessionTimestamp)>,
+}
+
 #[derive(Clone)]
 pub(crate) struct PreviewStore {
-    inner: Arc<Mutex<HashMap<PreviewId, StoredPreview>>>,
+    inner: Arc<Mutex<StoreInner>>,
     clock: ServerClock,
     ttl: Duration,
 }
@@ -53,30 +62,69 @@ pub(crate) struct PreviewStore {
 impl PreviewStore {
     pub(crate) fn new(clock: ServerClock, ttl: Duration) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(HashMap::new())),
+            inner: Arc::new(Mutex::new(StoreInner {
+                entries: HashMap::new(),
+                generations: HashMap::new(),
+            })),
             clock,
             ttl,
         }
     }
 
-    /// Inserts a newly captured preview, pruning expired previews first and
-    /// bounding both per-Session and Server-wide counts.
-    pub(crate) fn insert(&self, preview: StoredPreview) {
+    /// Current discard generation for `session_id`, captured before launching a
+    /// preview render so late completions after settlement or deletion can be
+    /// detected and discarded.
+    pub(crate) fn session_generation(&self, session_id: SessionId) -> u64 {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .generations
+            .get(&session_id)
+            .map_or(0, |(generation, _)| *generation)
+    }
+
+    /// Inserts a newly captured preview only if `session_id` has not been
+    /// discarded since `expected_generation` was sampled. Returns `true` if
+    /// stored, or `false` if discarded as stale.
+    pub(crate) fn insert_if_generation(
+        &self,
+        preview: StoredPreview,
+        expected_generation: u64,
+    ) -> bool {
         let now = self.clock.now();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         prune_expired_locked(&mut guard, now, self.ttl);
 
-        // Enforce per-session bound by evicting the oldest entries for this session.
         let session_id = preview.session_id;
+        let current_generation = guard
+            .generations
+            .get(&session_id)
+            .map_or(0, |(generation, _)| *generation);
+        if current_generation != expected_generation {
+            return false;
+        }
+
+        // Enforce per-session bound by evicting the oldest entries for this session.
         evict_oldest_matching(
-            &mut guard,
+            &mut guard.entries,
             |entry| entry.session_id == session_id,
             MAX_PREVIEWS_PER_SESSION.saturating_sub(1),
         );
         // Enforce global bound across all sessions.
-        evict_oldest_matching(&mut guard, |_| true, MAX_PREVIEWS_TOTAL.saturating_sub(1));
+        evict_oldest_matching(
+            &mut guard.entries,
+            |_| true,
+            MAX_PREVIEWS_TOTAL.saturating_sub(1),
+        );
 
-        guard.insert(preview.id.clone(), preview);
+        guard.entries.insert(preview.id.clone(), preview);
+        true
+    }
+
+    /// Inserts a newly captured preview unconditionally (for unit tests).
+    #[cfg(test)]
+    pub(crate) fn insert(&self, preview: StoredPreview) {
+        let generation = self.session_generation(preview.session_id);
+        let _ = self.insert_if_generation(preview, generation);
     }
 
     /// Returns a stored preview if and only if it belongs to `session_id` and
@@ -90,6 +138,7 @@ impl PreviewStore {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         prune_expired_locked(&mut guard, now, self.ttl);
         guard
+            .entries
             .get(preview_id)
             .filter(|entry| entry.session_id == session_id)
             .cloned()
@@ -106,22 +155,30 @@ impl PreviewStore {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         prune_expired_locked(&mut guard, now, self.ttl);
         let owned = guard
+            .entries
             .get(preview_id)
             .is_some_and(|entry| entry.session_id == session_id);
         if owned {
-            guard.remove(preview_id)
+            guard.entries.remove(preview_id)
         } else {
             None
         }
     }
 
     /// Discards every unpublished preview belonging to `session_id` (called on
-    /// Turn settlement and Session deletion). Returns the number discarded.
+    /// Turn settlement and Session deletion) and advances its discard
+    /// generation so in-flight renders cannot store stale previews afterwards.
     pub(crate) fn discard_for_session(&self, session_id: SessionId) -> usize {
+        let now = self.clock.now();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let before = guard.len();
-        guard.retain(|_, entry| entry.session_id != session_id);
-        before.saturating_sub(guard.len())
+        let entry = guard.generations.entry(session_id).or_insert((0, now));
+        entry.0 = entry.0.wrapping_add(1);
+        entry.1 = now;
+        let before = guard.entries.len();
+        guard
+            .entries
+            .retain(|_, preview| preview.session_id != session_id);
+        before.saturating_sub(guard.entries.len())
     }
 
     /// Expires abandoned unpublished previews older than `self.ttl` against the
@@ -139,21 +196,27 @@ impl PreviewStore {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         prune_expired_locked(&mut guard, now, self.ttl);
         guard
+            .entries
             .values()
             .filter(|entry| entry.session_id == session_id)
             .count()
     }
 }
 
-fn prune_expired_locked(
-    entries: &mut HashMap<PreviewId, StoredPreview>,
-    now: SessionTimestamp,
-    ttl: Duration,
-) -> usize {
+fn prune_expired_locked(inner: &mut StoreInner, now: SessionTimestamp, ttl: Duration) -> usize {
     let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
-    let before = entries.len();
-    entries.retain(|_, entry| now.0.saturating_sub(entry.created_at.0) < ttl_ms);
-    before.saturating_sub(entries.len())
+    let before = inner.entries.len();
+    inner
+        .entries
+        .retain(|_, entry| now.0.saturating_sub(entry.created_at.0) < ttl_ms);
+    inner.generations.retain(|session_id, (_, updated_at)| {
+        now.0.saturating_sub(updated_at.0) < ttl_ms
+            || inner
+                .entries
+                .values()
+                .any(|entry| entry.session_id == *session_id)
+    });
+    before.saturating_sub(inner.entries.len())
 }
 
 fn evict_oldest_matching(

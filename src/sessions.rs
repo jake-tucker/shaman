@@ -852,6 +852,29 @@ impl SessionStore {
         projection::active_turn_id(&record.snapshot).ok().flatten()
     }
 
+    /// Returns whether an unpublished preview started for `(session_id, turn_id)`
+    /// is still eligible to be retained: the Session still exists, and if the
+    /// preview began during an active Turn, that same Turn is still open.
+    pub(crate) fn preview_still_live(
+        &self,
+        session_id: SessionId,
+        started_turn: Option<TurnId>,
+    ) -> bool {
+        let state = self
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned");
+        let Some(record) = state.sessions.get(&session_id) else {
+            return false;
+        };
+        match started_turn {
+            Some(expected) => {
+                projection::active_turn_id(&record.snapshot).ok().flatten() == Some(expected)
+            }
+            None => true,
+        }
+    }
+
     /// Follows the live Server Settings rather than the built-in defaults a
     /// store starts with, so every history hydrated from here on reconciles
     /// against what the server is actually running under. The server always

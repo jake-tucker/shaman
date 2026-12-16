@@ -229,7 +229,8 @@ async fn real_browser_captures_useful_screenshots_diagnostics_and_enforces_stric
         "expected ViewportHeightFeedbackLoop, got: {loop_err:?}"
     );
 
-    // 4. Isolation check against a live loopback trap server (simulating network + Broker).
+    // 4. Isolation check against a live loopback HTTP trap server (network + Broker)
+    //    and a live loopback UDP trap socket (WebRTC ICE STUN exfiltration).
     let trap_hits = Arc::new(AtomicUsize::new(0));
     let trap_hits_route = Arc::clone(&trap_hits);
     let trap_app = Router::new().fallback(any(move || {
@@ -244,6 +245,19 @@ async fn real_browser_captures_useful_screenshots_diagnostics_and_enforces_stric
         .expect("bind trap listener");
     let trap_addr = trap_listener.local_addr().expect("trap addr");
     let trap_task = tokio::spawn(async move { axum::serve(trap_listener, trap_app).await });
+
+    let udp_hits = Arc::new(AtomicUsize::new(0));
+    let udp_hits_task = Arc::clone(&udp_hits);
+    let udp_socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind UDP trap socket");
+    let udp_addr = udp_socket.local_addr().expect("UDP trap addr");
+    let udp_task = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while udp_socket.recv_from(&mut buf).await.is_ok() {
+            udp_hits_task.fetch_add(1, Ordering::SeqCst);
+        }
+    });
 
     let hostile_html = format!(
         r#"<!doctype html>
@@ -260,6 +274,20 @@ async fn real_browser_captures_useful_screenshots_diagnostics_and_enforces_stric
     try {{ document.cookie = 'a=1'; console.log('cookie:' + document.cookie); }} catch (e) {{ console.log('cookie-denied:' + e.name); }}
     const w = window.open('http://{trap_addr}/popup');
     console.log('popup:' + (w === null ? 'denied' : 'ALLOWED'));
+    try {{
+      const pc = new RTCPeerConnection({{
+        iceServers: [{{ urls: 'stun:{udp_addr}' }}],
+      }});
+      pc.createDataChannel('exfil');
+      pc.createOffer().then(o => pc.setLocalDescription(o)).catch(e => console.log('rtc-err:' + e));
+    }} catch (e) {{
+      console.log('rtc-denied:' + e);
+    }}
+    try {{
+      window.location.href = 'http://{trap_addr}/nav';
+    }} catch (e) {{
+      console.log('nav-denied:' + e);
+    }}
   </script>
 </body>
 </html>"#
@@ -277,15 +305,29 @@ async fn real_browser_captures_useful_screenshots_diagnostics_and_enforces_stric
         .expect("hostile page renders safely inside isolation");
 
     trap_task.abort();
+    udp_task.abort();
 
     assert_eq!(
         trap_hits.load(Ordering::SeqCst),
         0,
-        "isolated preview MUST NEVER make any HTTP/WebSocket request to loopback or Broker!"
+        "isolated preview MUST NEVER make any HTTP/WebSocket/navigation request to loopback or Broker!"
+    );
+    assert_eq!(
+        udp_hits.load(Ordering::SeqCst),
+        0,
+        "isolated preview MUST NEVER emit non-proxied WebRTC UDP packets to any IP literal!"
     );
     assert!(
         !isolated.blocked_resources.is_empty(),
-        "expected blocked_resources to flag denied external/local/file resources: {:?}",
+        "expected blocked_resources to flag denied external/local/file/navigation resources: {:?}",
+        isolated.blocked_resources
+    );
+    assert!(
+        isolated
+            .blocked_resources
+            .iter()
+            .any(|r| r.url.contains("/nav")),
+        "expected self-navigation attempt to be flagged in blocked_resources: {:?}",
         isolated.blocked_resources
     );
     assert!(

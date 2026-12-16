@@ -5,9 +5,14 @@ use super::{MAX_INLINE_HTML_BYTES, MAX_VIEWPORT_WIDTH_PX, MIN_VIEWPORT_WIDTH_PX,
 
 /// Viewport-height-dependent CSS units that create resizing feedback loops when
 /// a visual's container sizes to its rendered content height.
-const VIEWPORT_HEIGHT_UNITS: [&str; 10] = [
+pub(crate) const VIEWPORT_HEIGHT_UNITS: [&str; 10] = [
     "dvh", "svh", "lvh", "vh", "dvb", "svb", "lvb", "vb", "vmin", "vmax",
 ];
+
+/// Human-readable list of rejected viewport-height CSS units, shared between
+/// Broker tool schemas/descriptions and validation errors.
+pub(crate) const VIEWPORT_HEIGHT_UNITS_DISPLAY: &str =
+    "vh, dvh, svh, lvh, vb, dvb, svb, lvb, vmin, vmax";
 
 /// Validates inline HTML content and viewport width before launching any
 /// browser work.
@@ -33,8 +38,9 @@ pub(crate) fn validate_inline_request(html: &str, viewport_width: u32) -> Result
     if let Some(offending) = find_viewport_height_unit_in_html(html) {
         return Err(PreviewError::ViewportHeightFeedbackLoop {
             detail: format!(
-                "CSS uses viewport-height unit `{offending}`, which causes resizing feedback loops \
-                 when visuals auto-size to their content height"
+                "CSS uses viewport-height unit `{offending}` (rejected units: \
+                 {VIEWPORT_HEIGHT_UNITS_DISPLAY}), which causes resizing feedback loops when \
+                 visuals auto-size to their content height"
             ),
         });
     }
@@ -82,7 +88,12 @@ pub(crate) fn find_viewport_height_unit_in_html(html: &str) -> Option<String> {
         }
         let tag_name = &html[tag_start..name_end];
         let tag_close = advance_past_tag_end(bytes, name_end);
-        let tag_attrs = &html[name_end..tag_close.saturating_sub(1).max(name_end)];
+        let attrs_end = if tag_close > name_end && bytes[tag_close - 1] == b'>' {
+            tag_close - 1
+        } else {
+            tag_close
+        };
+        let tag_attrs = &html[name_end..attrs_end];
 
         // Inspect inline `style="..."` / `style='...'` attributes on any element.
         if let Some(found) = scan_style_attributes(tag_attrs) {
@@ -219,7 +230,7 @@ pub(crate) fn find_viewport_height_unit_in_css(css: &str) -> Option<String> {
 
         // Skip url(...) arguments
         if i + 4 <= bytes.len()
-            && css[i..i + 4].eq_ignore_ascii_case("url(")
+            && bytes[i..i + 4].eq_ignore_ascii_case(b"url(")
             && (i == 0 || !is_css_ident_char(bytes[i - 1]))
         {
             i += 4;
@@ -264,10 +275,10 @@ pub(crate) fn find_viewport_height_unit_in_css(css: &str) -> Option<String> {
             if unit_start < j {
                 let followed_by_ident = j < bytes.len() && is_css_ident_char(bytes[j]);
                 if !followed_by_ident {
-                    let unit = &css[unit_start..j];
+                    let unit = &bytes[unit_start..j];
                     if VIEWPORT_HEIGHT_UNITS
                         .iter()
-                        .any(|candidate| unit.eq_ignore_ascii_case(candidate))
+                        .any(|candidate| unit.eq_ignore_ascii_case(candidate.as_bytes()))
                     {
                         return Some(css[num_start..j].to_owned());
                     }
@@ -310,7 +321,7 @@ fn find_closing_tag(html: &str, start: usize, tag_name: &str) -> Option<usize> {
     while i + 2 + tag_len <= bytes.len() {
         if bytes[i] == b'<'
             && bytes[i + 1] == b'/'
-            && html[i + 2..i + 2 + tag_len].eq_ignore_ascii_case(tag_name)
+            && bytes[i + 2..i + 2 + tag_len].eq_ignore_ascii_case(tag_name.as_bytes())
         {
             let after = i + 2 + tag_len;
             if after == bytes.len() || bytes[after].is_ascii_whitespace() || bytes[after] == b'>' {
@@ -391,6 +402,36 @@ mod tests {
         ] {
             validate_inline_request(html, 760)
                 .unwrap_or_else(|err| panic!("unexpected rejection for {html}: {err}"));
+        }
+    }
+
+    #[test]
+    fn handles_non_ascii_utf8_in_style_blocks_inline_styles_and_unclosed_tags_without_panicking() {
+        for valid_html in [
+            "<style>.x::before{content:\"→\"} .y{background:url('data:image/svg+xml,→🚀')}</style>",
+            "<style>/* 日本語 🚀 → */ .arrow::after { content: '→'; height: 24px; }</style>",
+            "<style>.x { font-family: \"日本語\", sans-serif; } /* </→→→ */</style>",
+            "<div title=\"日本語→🚀\" style=\"content:'→'; height: 120px\">→</div>",
+            "<div title=\"unclosed→\"",
+            "<style>.a::before{content:\"→\"}</style><div data-emoji=\"🚀\"",
+        ] {
+            validate_inline_request(valid_html, 760)
+                .unwrap_or_else(|err| panic!("unexpected rejection for {valid_html}: {err}"));
+        }
+
+        for rejected_html in [
+            "<style>.x::before{content:\"→\"} body{height:100vh}</style>",
+            "<div title=\"日本語→🚀\" style=\"content:'→'; block-size: 80dvb\">→</div>",
+            "<style>/* 🚀 */ section { min-block-size: 50svb; }</style>",
+            "<style>.card { max-block-size: 90lvb; }</style>",
+        ] {
+            let err = validate_inline_request(rejected_html, 760).expect_err(&format!(
+                "expected viewport-height rejection for: {rejected_html}"
+            ));
+            assert!(
+                matches!(err, PreviewError::ViewportHeightFeedbackLoop { .. }),
+                "unexpected error for {rejected_html}: {err:?}"
+            );
         }
     }
 }

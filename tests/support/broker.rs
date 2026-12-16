@@ -416,7 +416,10 @@ pub async fn tells_a_native_subagent_by_its_tool_use(
     let refused = nobody
         .refusal("preview_visual", json!({ "html": "<p>Ambiguous</p>" }))
         .await;
-    assert!(refused.contains("could not tell whether you"), "{refused}");
+    assert!(
+        refused.contains("could not confirm which session made this call"),
+        "{refused}"
+    );
     // Nor is one that names a tool use called already, as whoever saw it might.
     let refused = by(own, 1)
         .await

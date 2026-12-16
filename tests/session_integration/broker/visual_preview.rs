@@ -1320,3 +1320,107 @@ async fn preview_activity_is_compact_with_expandable_diagnostics_and_keeps_paylo
 
     hosted.server.shutdown().await.expect("shut down server");
 }
+
+#[tokio::test]
+async fn late_preview_completing_after_turn_settlement_is_discarded_not_stored() {
+    struct PausingRunner {
+        entered: Arc<Barrier>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl VisualPreviewRunner for PausingRunner {
+        async fn render(
+            &self,
+            request: &PreviewRequest,
+            _timeout: Duration,
+        ) -> Result<PreviewRenderOutput, PreviewError> {
+            self.entered.wait().await;
+            self.release.notified().await;
+            Ok(PreviewRenderOutput {
+                png: minimal_png(),
+                viewport_width: request.viewport_width,
+                content_width: request.viewport_width,
+                content_height: 240,
+                captured_height: 240,
+                console: vec![],
+                console_truncated: false,
+                exceptions: vec![],
+                exceptions_truncated: false,
+                blocked_resources: vec![],
+                blocked_resources_truncated: false,
+                missing_resources: vec![],
+                missing_resources_truncated: false,
+            })
+        }
+    }
+
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let (clock, _hand) = ServerClock::manual();
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Notify::new());
+    let runner = Arc::new(PausingRunner {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    });
+    let mut hosted = host_providers_with_timings(
+        state_dir.path(),
+        "broker-preview-late-settlement",
+        None,
+        timings_with_runner(runner, clock, VisualPreviewConfig::default()),
+    )
+    .await;
+    let descriptor = hosted.server.descriptor().clone();
+    let workspace = hosted.workspace.path().to_owned();
+
+    let (session_id, handoff, provider) = start_session(
+        &descriptor,
+        &mut hosted.claude,
+        &workspace,
+        default_selection(&claude_models()),
+    )
+    .await;
+    let mut client = McpClient::handed(&handoff);
+    client.initialize().await;
+
+    let call_task = tokio::spawn(async move {
+        client
+            .call_tool(PREVIEW_VISUAL_TOOL, json!({ "html": "<p>Late</p>" }))
+            .await
+    });
+
+    // Wait until the preview render is actively in flight, then settle the turn.
+    entered.wait().await;
+    provider
+        .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
+        .await;
+    read_until(
+        &descriptor,
+        session_id,
+        "turn settles while render in flight",
+        |snap| snap.turns[0].status == TurnStatus::Completed,
+    )
+    .await;
+
+    // Now let the in-flight render finish; it must NOT linger in the store.
+    release.notify_one();
+    let result = call_task.await.expect("preview task joins");
+    let preview_id = preview_id_of(&result);
+    assert!(
+        hosted
+            .server
+            .visual_previews()
+            .get_preview(session_id, &preview_id)
+            .is_none(),
+        "preview completing after turn settlement must be discarded, not stored"
+    );
+    assert_eq!(
+        hosted
+            .server
+            .visual_previews()
+            .count_for_session(session_id),
+        0
+    );
+
+    hosted.server.shutdown().await.expect("shut down server");
+}

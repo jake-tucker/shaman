@@ -33,6 +33,7 @@ use tokio::sync::Semaphore;
 
 pub use cdp::{RealVisualPreviewRunner, isolated_preview_args};
 pub use store::StoredPreview;
+pub(crate) use validation::VIEWPORT_HEIGHT_UNITS_DISPLAY;
 
 use crate::{
     clock::ServerClock,
@@ -247,9 +248,26 @@ impl VisualPreviewService {
         html: String,
         viewport_width: Option<u32>,
     ) -> Result<PreviewSuccess, PreviewError> {
+        self.preview_inline_checked(session_id, turn_id, html, viewport_width, || true)
+            .await
+    }
+
+    /// Like [`Self::preview_inline`], discarding the rendered preview instead
+    /// of storing it if `session_id` was discarded while rendering or if
+    /// `still_live()` returns `false` (for example, the Turn already settled or
+    /// the Session was deleted).
+    pub async fn preview_inline_checked(
+        &self,
+        session_id: SessionId,
+        turn_id: Option<TurnId>,
+        html: String,
+        viewport_width: Option<u32>,
+        still_live: impl FnOnce() -> bool,
+    ) -> Result<PreviewSuccess, PreviewError> {
         let viewport_width = viewport_width.unwrap_or(DEFAULT_VIEWPORT_WIDTH_PX);
         validation::validate_inline_request(&html, viewport_width)?;
 
+        let start_generation = self.store.session_generation(session_id);
         let started = Instant::now();
         let _permit =
             tokio::time::timeout(self.config.timeout, self.semaphore.clone().acquire_owned())
@@ -356,7 +374,9 @@ impl VisualPreviewService {
             horizontal_overflow,
             created_at: self.clock.now(),
         };
-        self.store.insert(stored);
+        if still_live() {
+            let _ = self.store.insert_if_generation(stored, start_generation);
+        }
 
         let diagnostics = PreviewVisualDiagnostics {
             preview_id,
@@ -741,5 +761,74 @@ mod tests {
 
         release.notify_waiters();
         let _ = (t1.await, t2.await);
+    }
+
+    #[tokio::test]
+    async fn late_preview_completing_after_discard_is_not_stored() {
+        struct PausingRunner {
+            entered: Arc<Barrier>,
+            release: Arc<Notify>,
+        }
+
+        #[async_trait]
+        impl VisualPreviewRunner for PausingRunner {
+            async fn render(
+                &self,
+                request: &PreviewRequest,
+                _timeout: Duration,
+            ) -> Result<PreviewRenderOutput, PreviewError> {
+                self.entered.wait().await;
+                self.release.notified().await;
+                Ok(PreviewRenderOutput {
+                    png: minimal_png(),
+                    viewport_width: request.viewport_width,
+                    content_width: request.viewport_width,
+                    content_height: 300,
+                    captured_height: 300,
+                    console: vec![],
+                    console_truncated: false,
+                    exceptions: vec![],
+                    exceptions_truncated: false,
+                    blocked_resources: vec![],
+                    blocked_resources_truncated: false,
+                    missing_resources: vec![],
+                    missing_resources_truncated: false,
+                })
+            }
+        }
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Notify::new());
+        let runner = Arc::new(PausingRunner {
+            entered: entered.clone(),
+            release: release.clone(),
+        });
+        let (clock, _hand) = ServerClock::manual();
+        let service = VisualPreviewService::new(runner, clock, VisualPreviewConfig::default());
+        let session_id = SessionId::new();
+
+        let service_task = service.clone();
+        let render_task = tokio::spawn(async move {
+            service_task
+                .preview_inline(session_id, None, "<p>late</p>".to_owned(), None)
+                .await
+        });
+
+        // Wait until the render is in flight, then discard the session (as Turn settlement does).
+        entered.wait().await;
+        service.discard_for_session(session_id);
+        release.notify_one();
+
+        let outcome = render_task
+            .await
+            .expect("task joins")
+            .expect("render returns");
+        assert!(
+            service
+                .get_preview(session_id, &outcome.diagnostics.preview_id)
+                .is_none(),
+            "late preview completing after discard must not be stored"
+        );
+        assert_eq!(service.count_for_session(session_id), 0);
     }
 }

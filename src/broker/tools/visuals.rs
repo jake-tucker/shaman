@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use super::{BrokerTool, BrokerTools, ToolAnswer, ToolCall, ToolImage, ToolRefusal, takes_only};
 use crate::visual_preview::{
     DEFAULT_VIEWPORT_WIDTH_PX, MAX_CAPTURE_HEIGHT_PX, MAX_INLINE_HTML_BYTES, MAX_VIEWPORT_WIDTH_PX,
-    MIN_VIEWPORT_WIDTH_PX, format_compact_bytes,
+    MIN_VIEWPORT_WIDTH_PX, VIEWPORT_HEIGHT_UNITS_DISPLAY, format_compact_bytes,
 };
 
 pub(super) const DESCRIPTION: &str = "\
@@ -18,11 +18,11 @@ sandboxed headless browser and return a session-scoped preview_id, a PNG screens
 measured dimensions, and bounded diagnostics. Takes \"html\" (required string, up to 512 KiB) and \
 optional \"viewport_width\" (integer 240-1600 CSS pixels, default 760, the desktop transcript \
 width). The preview runs offline with network, filesystem, host APIs, credentials, navigation, and \
-Broker access denied; viewport-height sizing units (vh, dvh, svh, lvh, vb, vmin, vmax) are \
-rejected to prevent resize feedback loops. Screenshots are capped at 4,000 px high (setting \
-\"truncated\": true when content is taller). Unpublished previews remain private to your session \
-and are discarded when your turn settles. If the preview browser is unavailable, use Mermaid \
-diagrams or ordinary Markdown instead.";
+Broker access denied; viewport-height sizing units (vh, dvh, svh, lvh, vb, dvb, svb, lvb, vmin, \
+vmax) are rejected to prevent resize feedback loops. Screenshots are capped at 4,000 px high \
+(setting \"truncated\": true when content is taller). Unpublished previews remain private to your \
+session and are discarded when your turn settles. If the preview browser is unavailable, use \
+Mermaid diagrams or ordinary Markdown instead.";
 
 pub(super) fn input_schema() -> Value {
     json!({
@@ -33,7 +33,7 @@ pub(super) fn input_schema() -> Value {
                 "description": format!(
                     "Self-contained inline HTML document to render in isolation (UTF-8, up to {} KiB). \
                      Must not depend on external network/CDN/file URLs or viewport-height sizing \
-                     units (vh, dvh, svh, lvh, vb, vmin, vmax).",
+                     units ({VIEWPORT_HEIGHT_UNITS_DISPLAY}).",
                     MAX_INLINE_HTML_BYTES / 1024
                 ),
             },
@@ -140,8 +140,11 @@ impl BrokerTools {
 
         let session_id = call.caller.session_id();
         let turn_id = self.sessions.active_turn_id(session_id);
+        let sessions = self.sessions.clone();
         let outcome = service
-            .preview_inline(session_id, turn_id, html, viewport_width)
+            .preview_inline_checked(session_id, turn_id, html, viewport_width, move || {
+                sessions.preview_still_live(session_id, turn_id)
+            })
             .await
             .map_err(|error| ToolRefusal::new(error.to_string()))?;
 

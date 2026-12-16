@@ -481,13 +481,21 @@ pub(crate) fn row(
             name,
             server,
             input,
+            output,
             ..
-        } => row(
-            glyphs::TOOL_CALL,
-            first_line(&tool_call_label(server.as_deref(), name, input)),
-            (*status).into(),
-            detail.clone(),
-        ),
+        } => {
+            let label = if activity.is_visual_preview() {
+                shaman_protocol::format_preview_visual_label(input, output)
+            } else {
+                tool_call_label(server.as_deref(), name, input)
+            };
+            row(
+                glyphs::TOOL_CALL,
+                first_line(&label),
+                (*status).into(),
+                detail.clone(),
+            )
+        }
         Activity::FileChange {
             status, changes, ..
         } => {
