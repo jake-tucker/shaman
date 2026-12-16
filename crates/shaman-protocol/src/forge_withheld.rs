@@ -5,7 +5,7 @@
 
 use crate::{
     SessionCatalogChange, SessionChange, SessionIssueLink, SessionPullRequestLink, SessionSnapshot,
-    SessionSummary, SessionUpdate,
+    SessionSummary, SessionUpdate, SessionWatches, WatchKind, WatchSummary,
 };
 
 impl SessionPullRequestLink {
@@ -56,11 +56,37 @@ impl SessionSummary {
     }
 }
 
+/// A reader can still distinguish registrations by ID and start time and
+/// stop one. A search may have learned even the run URL from GitHub.
+impl SessionWatches {
+    #[must_use]
+    pub fn without_forge(mut self) -> Self {
+        self.detail = None;
+        for watch in &mut self.watches {
+            if watch.kind != WatchKind::PullRequest {
+                watch.description = "Workflow run".into();
+                watch.status = "Watching".into();
+                watch.url = None;
+            }
+        }
+        self
+    }
+}
+
+fn watches_without_forge(watches: &mut [WatchSummary]) {
+    for watch in watches {
+        if matches!(watch.kind, WatchKind::WorkflowRun | WatchKind::Unknown) {
+            watch.description = "Watching workflow run".into();
+        }
+    }
+}
+
 impl SessionSnapshot {
     /// The Session as such a reader is told of it.
     #[must_use]
     pub fn without_forge(mut self) -> Self {
         links_without_forge(&mut self.linked_issues, &mut self.linked_pull_requests);
+        watches_without_forge(&mut self.watches);
         self
     }
 }
@@ -83,6 +109,10 @@ impl SessionChange {
     #[must_use]
     pub fn without_forge(self) -> Self {
         match self {
+            Self::SessionWatchesChanged { mut watches } => {
+                watches_without_forge(&mut watches);
+                Self::SessionWatchesChanged { watches }
+            }
             Self::LinkedIssuesChanged { linked_issues } => Self::LinkedIssuesChanged {
                 linked_issues: linked_issues
                     .into_iter()
@@ -190,6 +220,38 @@ mod tests {
         BranchPullRequestStatus, IssueLinkSource, IssueRef, IssueTrackerKind, RepositoryId,
         SessionCatalogChange, SessionId, SessionIssueLink, SessionTimestamp,
     };
+
+    #[test]
+    fn a_peer_can_stop_a_workflow_watch_without_learning_what_github_said() {
+        use crate::{ServerWatchSummary, SessionChange, SessionWatches, WatchKind, WatchSummary};
+        let started_at = SessionTimestamp(2);
+        let kind = WatchKind::WorkflowRun;
+        let description = "Deploy private branch".to_owned();
+        let list = SessionWatches {
+            watches: vec![ServerWatchSummary {
+                id: "run-2".into(),
+                description: description.clone(),
+                status: "Approval required for private environment".into(),
+                url: Some("https://github.com/private/repo/actions/runs/4".into()),
+                started_at,
+                kind,
+            }],
+            detail: Some("private result".into()),
+        }
+        .without_forge();
+        assert_eq!(list.watches[0].id, "run-2");
+        assert_eq!(list.watches[0].started_at, started_at);
+        let change = SessionChange::SessionWatchesChanged {
+            watches: vec![WatchSummary {
+                description,
+                started_at,
+                kind,
+            }],
+        }
+        .without_forge();
+        let told = serde_json::to_string(&(list, change)).unwrap();
+        assert!(!told.contains("private"), "{told}");
+    }
 
     /// Which pull request a branch has is passed over, keeping the catalog's
     /// revisions in step, and an issue is told by its key alone.

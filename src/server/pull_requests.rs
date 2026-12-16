@@ -1671,9 +1671,22 @@ fn watch_refusal(error: PullRequestLinkError) -> Response {
     )
 }
 
-fn list_watches(state: &AppState, session_id: SessionId, detail: Option<String>) -> Response {
+fn list_watches(
+    state: &AppState,
+    session_id: SessionId,
+    reads: bool,
+    detail: Option<String>,
+) -> Response {
     match state.sessions.server_watches(session_id) {
-        Ok(watches) => Json(SessionWatches { watches, detail }).into_response(),
+        Ok(watches) => {
+            let answer = SessionWatches { watches, detail };
+            Json(if reads {
+                answer
+            } else {
+                answer.without_forge()
+            })
+            .into_response()
+        }
         Err(error) => watch_refusal(error),
     }
 }
@@ -1681,15 +1694,25 @@ fn list_watches(state: &AppState, session_id: SessionId, detail: Option<String>)
 async fn server_watches(
     State(state): State<AppState>,
     AxumPath(session_id): AxumPath<SessionId>,
+    headers: axum::http::HeaderMap,
 ) -> Response {
-    list_watches(&state, session_id, None)
+    let reads = match super::reads_forge(&state, &headers) {
+        Ok(reads) => reads,
+        Err(response) => return response,
+    };
+    list_watches(&state, session_id, reads, None)
 }
 
 async fn stop_server_watch(
     State(state): State<AppState>,
     AxumPath(session_id): AxumPath<SessionId>,
+    headers: axum::http::HeaderMap,
     request: Request,
 ) -> Response {
+    let reads = match super::reads_forge(&state, &headers) {
+        Ok(reads) => reads,
+        Err(response) => return response,
+    };
     let request =
         match decode_session_command::<StopServerWatchRequest>(&state, request, "stop watch").await
         {
@@ -1697,7 +1720,7 @@ async fn stop_server_watch(
             Err(response) => return response,
         };
     match state.sessions.stop_server_watch(session_id, &request.id) {
-        Ok(()) => list_watches(&state, session_id, None),
+        Ok(()) => list_watches(&state, session_id, reads, None),
         Err(error) => watch_refusal(error),
     }
 }
@@ -1743,6 +1766,7 @@ async fn watch_workflow(
         Ok(answer) => list_watches(
             &state,
             session_id,
+            true,
             answer.completed.map(|d| {
                 format!(
                     "{} · attempt {} finished ({})",
