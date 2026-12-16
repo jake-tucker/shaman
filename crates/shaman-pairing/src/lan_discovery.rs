@@ -42,9 +42,22 @@ use crate::{
 /// optionally and ignore malformed or unknown TXT attributes cleanly.
 pub const DISCOVERY_QUIC_TXT_KEY: &str = "q";
 
-/// Maximum TTL honoured for a cached LAN discovery candidate (matches RFC 6762
-/// default host record TTL of 120 s; injectable in tests).
-pub const DEFAULT_DISCOVERY_CANDIDATE_MAX_TTL: Duration = Duration::from_secs(120);
+/// Maximum TTL honoured for a cached LAN discovery candidate (35 minutes,
+/// covering Shaman's 30-minute per-interface announcement rotation window plus
+/// grace; injectable in tests).
+///
+/// Freshness contract:
+/// - Desktop `mdns-sd` refreshes unchanged live records internally per RFC 6762
+///   without re-emitting `ServiceResolved`, and emits `ServiceRemoved` on real
+///   DNS TTL expiry or goodbye. Passing a 35-minute upper TTL ensures live
+///   `mdns-sd` candidates do not vanish prematurely at 120 s between 30-minute
+///   rotations while still bounding lifetime if a removal event is ever missed.
+/// - Callers with shorter explicit record TTLs (e.g. iOS `#1175` or tests)
+///   still expire strictly at `observed_at + observed.ttl.clamp(min_ttl, max_ttl)`.
+/// - All candidates are evicted immediately on `ServiceRemoved`/goodbye, wake,
+///   network/interface/policy change, remote removal/revocation/re-pair/secret
+///   rotation, or local identity replacement regardless of remaining TTL.
+pub const DEFAULT_DISCOVERY_CANDIDATE_MAX_TTL: Duration = Duration::from_secs(35 * 60);
 
 /// Minimum non-zero TTL floor for a cached LAN discovery candidate (injectable
 /// in tests).
@@ -1169,6 +1182,15 @@ mod tests {
         assert_eq!(cache.total_cached(now + Duration::from_millis(49)), 1);
         assert_eq!(cache.total_cached(now + Duration::from_millis(50)), 0);
 
+        assert_eq!(
+            cache.evict_expired(now + Duration::from_millis(50)),
+            0,
+            "already lazily evicted at expiry"
+        );
+        assert_eq!(ingest_at(gen1, now, Duration::from_millis(50)).admitted, 1);
+        assert_eq!(cache.evict_expired(now + Duration::from_millis(50)), 1);
+        assert_eq!(cache.total_cached(now + Duration::from_millis(50)), 0);
+
         // 2. Wake bumps generation, evicts immediately, and fences stale gen1 callbacks.
         assert_eq!(ingest_at(gen1, now, Duration::from_millis(200)).admitted, 1);
         let (gen2, evicted) = cache.on_wake();
@@ -1212,5 +1234,108 @@ mod tests {
         let goodbye = ingest_at(gen5, now, Duration::ZERO);
         assert_eq!(goodbye.admitted, 0);
         assert_eq!(cache.total_cached(now), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_mdns_sd_candidate_survives_past_120s_while_evicting_on_removal_wake_or_max_ttl() {
+        let cache = LanDiscoveryCache::new();
+        let browse_gen = cache.browse_generation();
+        let no_proxy = DirectProxies::given("", "*");
+        let en0 = test_interface(4, "en0", ("192.168.1.10", 24));
+        let remote = matched_remote("studio", 0x44, 1);
+
+        let now = tokio::time::Instant::now();
+        let outcome = cache.ingest_matched(
+            &ObservedLanService {
+                instance_name: "inst-live".to_owned(),
+                tcp_port: 7443,
+                udp_port: None,
+                addresses: vec!["192.168.1.42".parse().unwrap()],
+                interface: en0.clone(),
+                ttl: DEFAULT_DISCOVERY_CANDIDATE_MAX_TTL,
+                browse_generation: browse_gen,
+            },
+            std::slice::from_ref(&remote),
+            DirectAddressPolicy::STANDARD,
+            &no_proxy,
+            now,
+        );
+        assert_eq!(outcome.admitted, 1);
+
+        // Past 120 s (RFC 6762 host TTL) and 15 min (mid-rotation window): MUST stay fresh!
+        tokio::time::advance(Duration::from_secs(121)).await;
+        assert_eq!(
+            cache
+                .candidates_for(
+                    remote.server_pin,
+                    remote.generation,
+                    &no_proxy,
+                    tokio::time::Instant::now()
+                )
+                .len(),
+            1,
+            "live mdns-sd candidate must not vanish after 120 s without ServiceRemoved"
+        );
+        tokio::time::advance(Duration::from_secs(15 * 60)).await;
+        assert_eq!(
+            cache
+                .candidates_for(
+                    remote.server_pin,
+                    remote.generation,
+                    &no_proxy,
+                    tokio::time::Instant::now()
+                )
+                .len(),
+            1,
+            "live mdns-sd candidate must remain fresh across 30-min rotation window"
+        );
+
+        // Explicit `ServiceRemoved` evicts immediately even while TTL remains.
+        assert_eq!(cache.remove_instance("inst-live", 4), 1);
+        assert!(
+            cache
+                .candidates_for(
+                    remote.server_pin,
+                    remote.generation,
+                    &no_proxy,
+                    tokio::time::Instant::now()
+                )
+                .is_empty()
+        );
+
+        // Re-ingest and verify upper safety bound still expires after 35 min if removal is missed.
+        let t2 = tokio::time::Instant::now();
+        assert_eq!(
+            cache
+                .ingest_matched(
+                    &ObservedLanService {
+                        instance_name: "inst-live-2".to_owned(),
+                        tcp_port: 7443,
+                        udp_port: None,
+                        addresses: vec!["192.168.1.42".parse().unwrap()],
+                        interface: en0,
+                        ttl: DEFAULT_DISCOVERY_CANDIDATE_MAX_TTL,
+                        browse_generation: browse_gen,
+                    },
+                    std::slice::from_ref(&remote),
+                    DirectAddressPolicy::STANDARD,
+                    &no_proxy,
+                    t2,
+                )
+                .admitted,
+            1
+        );
+        tokio::time::advance(DEFAULT_DISCOVERY_CANDIDATE_MAX_TTL).await;
+        assert!(
+            cache
+                .candidates_for(
+                    remote.server_pin,
+                    remote.generation,
+                    &no_proxy,
+                    tokio::time::Instant::now()
+                )
+                .is_empty(),
+            "upper safety TTL bound still evicts stale candidates if ServiceRemoved is missed"
+        );
     }
 }

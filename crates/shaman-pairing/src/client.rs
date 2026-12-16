@@ -60,8 +60,8 @@ use super::{
 };
 use crate::{
     DirectAddressPolicy, DirectDialLimits, DirectEndpointKey, DirectHostname,
-    DiscoveryCandidateKey, HostResolver, HostnameKey, LanDiscoveryCandidate, StagedDialInput,
-    StagedDirectWay, StagedWay, canonical_relay, dial_staged_input,
+    DiscoveryCandidateKey, HostResolver, HostnameKey, MAX_CONCURRENT_DIRECT_ATTEMPTS,
+    StagedDialInput, StagedDirectWay, StagedWay, canonical_relay, dial_staged_input_with_permits,
     protocol::{SessionError, SessionErrorCode, Way},
 };
 
@@ -620,6 +620,9 @@ pub struct PairingHttpClient {
     /// Coalesced in-flight guard preventing duplicate concurrent bounded LAN
     /// recovery probes while a Remote's listener is suspended (`Closed`).
     pub suspended_lan_probe_active: Arc<tokio::sync::Mutex<()>>,
+    /// Single per-remote direct-attempt concurrency budget shared across
+    /// active-relay upgrades and suspended-listener LAN probes (default 4).
+    pub direct_attempt_permits: StdMutex<(usize, Arc<tokio::sync::Semaphore>)>,
     /// In-flight way-race dials coalesced across concurrent callers sharing the
     /// same ways snapshot for this remote, preserving the direct/WSL head start
     /// racing relay ways without aborting concurrent single-way probes.
@@ -758,10 +761,9 @@ pub struct DirectRetry {
 /// surviving success history.
 pub type DirectRetrySuccessHook = Arc<dyn Fn(DirectEndpointKey) + Send + Sync>;
 
-/// Parameters for one coalesced changed-offer direct retry pass.
+/// Parameters for one coalesced changed-offer / LAN direct retry pass.
 pub struct ChangedOfferRetryRequest {
-    pub direct: Vec<StagedWay>,
-    pub lan_candidates: Vec<LanDiscoveryCandidate>,
+    pub dial_input: StagedDialInput,
     pub relayed: Vec<Way>,
     pub protocol: PairingProtocol,
     pub resolver: Arc<dyn HostResolver>,
@@ -1121,6 +1123,20 @@ impl PairingHttpClient {
             .expect("standing LAN direct lock is not poisoned") = None;
     }
 
+    /// Returns the single shared per-remote direct-attempt semaphore for this
+    /// client (bounded to `max_concurrent`, default 4).
+    pub fn direct_attempt_permits(&self, max_concurrent: usize) -> Arc<tokio::sync::Semaphore> {
+        let cap = max_concurrent.max(1);
+        let mut guard = self
+            .direct_attempt_permits
+            .lock()
+            .expect("direct attempt permits lock is not poisoned");
+        if guard.0 != cap {
+            *guard = (cap, Arc::new(tokio::sync::Semaphore::new(cap)));
+        }
+        Arc::clone(&guard.1)
+    }
+
     /// Clears the ephemeral standing LAN discovery carrier if it belonged to
     /// `interface_index`.
     pub fn clear_standing_lan_for_interface(&self, interface_index: u32) {
@@ -1266,6 +1282,46 @@ impl PairingHttpClient {
         })
     }
 
+    /// Whether any direct candidate in `input` (WSL, recent/unproven saved
+    /// direct ways, or ephemeral LAN) currently has a live standing HTTP/2
+    /// connection.
+    pub fn has_standing_direct_for_input(&self, input: &StagedDialInput) -> bool {
+        if self.standing_lan_direct().is_some() {
+            return true;
+        }
+        let standing_host = {
+            let mut slot = self
+                .standing_direct_hostname
+                .lock()
+                .expect("standing hostname direct lock is not poisoned");
+            match slot.as_ref() {
+                Some((key, _, carrier)) if !carrier.sender.is_closed() => Some(key.clone()),
+                Some(_) => {
+                    *slot = None;
+                    None
+                }
+                None => None,
+            }
+        };
+        if input.wsl_ports.iter().any(|port| {
+            let w = Way::Wsl { port: *port };
+            self.dialer.dials(&w) && self.over(&w).standing().is_some()
+        }) {
+            return true;
+        }
+        input
+            .recent_direct
+            .iter()
+            .chain(input.unproven_direct.iter())
+            .any(|way| match way {
+                StagedDirectWay::Ip(ip) => {
+                    let w = Way::Direct(ip.tcp_socket_addr());
+                    self.dialer.dials(&w) && self.over(&w).standing().is_some()
+                }
+                StagedDirectWay::Hostname(host) => standing_host.as_ref() == Some(&host.key()),
+            })
+    }
+
     /// Whether any Relay way in `relayed` currently has a live standing HTTP/2
     /// connection.
     pub fn has_standing_relay(&self, relayed: &[Way]) -> bool {
@@ -1301,68 +1357,67 @@ impl PairingHttpClient {
         limits: DirectDialLimits,
         on_success: Option<DirectRetrySuccessHook>,
     ) -> bool {
-        self.retry_direct_on_changed_offer_with_lan(
-            direct,
-            &[],
-            relayed,
+        self.retry_direct_on_changed_offer_with_lan(ChangedOfferRetryRequest {
+            dial_input: StagedDialInput::from_staged_ways_and_lan(direct, Vec::new()),
+            relayed: relayed.to_vec(),
             protocol,
             resolver,
             limits,
             on_success,
-        )
+        })
     }
 
-    /// Like [`Self::retry_direct_on_changed_offer`], also racing fresh matched
-    /// interface-confined `lan_candidates` within the same coalesced bounded
-    /// direct upgrade pass during active Relay use.
+    /// Like [`Self::retry_direct_on_changed_offer`], taking a prioritized
+    /// [`ChangedOfferRetryRequest`] (recent successes, fresh interface-confined
+    /// LAN candidates, unproven saved direct ways, and WSL) sharing this
+    /// client's per-remote 4-attempt direct concurrency budget.
     ///
     /// A winning LAN candidate is installed strictly as an ephemeral
     /// `standing_direct_lan` carrier (never passed to `on_success` and never
     /// persisted to `remotes.json`).
-    #[allow(clippy::too_many_arguments)]
     pub fn retry_direct_on_changed_offer_with_lan(
         self: &Arc<Self>,
-        direct: &[StagedWay],
-        lan_candidates: &[LanDiscoveryCandidate],
-        relayed: &[Way],
-        protocol: PairingProtocol,
-        resolver: Arc<dyn HostResolver>,
-        limits: DirectDialLimits,
-        on_success: Option<DirectRetrySuccessHook>,
+        mut request: ChangedOfferRetryRequest,
     ) -> bool {
-        let direct: Vec<StagedWay> = direct
-            .iter()
-            .filter(|way| match way {
-                StagedWay::Direct(StagedDirectWay::Ip(ip)) => {
-                    self.dialer.dials(&Way::Direct(ip.tcp_socket_addr()))
-                }
-                StagedWay::Direct(StagedDirectWay::Hostname(_)) => true,
-                StagedWay::Wsl { port } => self.dialer.dials(&Way::Wsl { port: *port }),
-                StagedWay::Relay(_) => false,
-            })
-            .cloned()
-            .collect();
-        let lan_candidates: Vec<LanDiscoveryCandidate> = lan_candidates
-            .iter()
-            .filter(|cand| {
-                cand.interface_index != 0
-                    && !cand.interface_name.is_empty()
-                    && self
-                        .dialer
-                        .direct_address_policy
-                        .is_eligible_socket_addr(cand.tcp_socket_addr())
-                    && self
-                        .dialer
-                        .proxies
-                        .for_address(cand.tcp_socket_addr())
-                        .is_none()
-            })
-            .cloned()
-            .collect();
-        if (direct.is_empty() && lan_candidates.is_empty())
-            || self.has_standing_direct_staged(&direct)
-            || self.standing_lan_direct().is_some()
-            || !self.has_standing_relay(relayed)
+        let filter_direct = |ways: Vec<StagedDirectWay>| -> Vec<StagedDirectWay> {
+            ways.into_iter()
+                .filter(|way| match way {
+                    StagedDirectWay::Ip(ip) => {
+                        self.dialer.dials(&Way::Direct(ip.tcp_socket_addr()))
+                    }
+                    StagedDirectWay::Hostname(_) => true,
+                })
+                .collect()
+        };
+        request
+            .dial_input
+            .wsl_ports
+            .retain(|port| self.dialer.dials(&Way::Wsl { port: *port }));
+        request.dial_input.recent_direct = filter_direct(request.dial_input.recent_direct);
+        request.dial_input.unproven_direct = filter_direct(request.dial_input.unproven_direct);
+        request.dial_input.lan_candidates.retain(|cand| {
+            cand.interface_index != 0
+                && !cand.interface_name.is_empty()
+                && self
+                    .dialer
+                    .direct_address_policy
+                    .is_eligible_socket_addr(cand.tcp_socket_addr())
+                && self
+                    .dialer
+                    .proxies
+                    .for_address(cand.tcp_socket_addr())
+                    .is_none()
+        });
+        // Direct upgrade pass dials direct/WSL/LAN only — never relays.
+        request.dial_input.relays.clear();
+
+        let has_any_direct = !request.dial_input.wsl_ports.is_empty()
+            || !request.dial_input.recent_direct.is_empty()
+            || !request.dial_input.lan_candidates.is_empty()
+            || !request.dial_input.unproven_direct.is_empty();
+        if !has_any_direct
+            || self.has_standing_direct_for_input(&request.dial_input)
+            || !self.has_standing_relay(&request.relayed)
         {
             // Supersede and cancel any older in-flight retry pass (and clear
             // any queued offer) BEFORE returning so a previously mid-dial way
@@ -1371,15 +1426,7 @@ impl PairingHttpClient {
             self.cancel_direct_retry(false);
             return false;
         }
-        let req = ChangedOfferRetryRequest {
-            direct,
-            lan_candidates,
-            relayed: relayed.to_vec(),
-            protocol,
-            resolver,
-            limits,
-            on_success,
-        };
+        let req = request;
         let (pass_gen, pass_cancel_rx) = {
             let mut retry = self
                 .changed_offer_retry
@@ -1421,27 +1468,25 @@ impl PairingHttpClient {
                 // cancel immediately on client drop, supersession, or Closed.
                 let attempt = async {
                     let client = weak_client.upgrade()?;
-                    if client.has_standing_direct_staged(&current_req.direct)
-                        || client.standing_lan_direct().is_some()
+                    if client.has_standing_direct_for_input(&current_req.dial_input)
                         || !client.has_standing_relay(&current_req.relayed)
                     {
                         return None;
                     }
                     let tls = client.tls.clone();
                     let dialer = client.dialer.clone();
+                    let permits = client
+                        .direct_attempt_permits(current_req.limits.max_concurrent_direct_attempts);
                     drop(client);
 
-                    let dial_input = StagedDialInput::from_staged_ways_and_lan(
-                        &current_req.direct,
-                        current_req.lan_candidates.clone(),
-                    );
-                    let Ok(winner) = dial_staged_input(
-                        dial_input,
+                    let Ok(winner) = dial_staged_input_with_permits(
+                        current_req.dial_input.clone(),
                         tls,
                         dialer,
                         Arc::clone(&current_req.resolver),
                         current_req.limits,
                         Wanted(pass_wanted_rx),
+                        Some(permits),
                     )
                     .await
                     else {
@@ -1470,9 +1515,7 @@ impl PairingHttpClient {
                     if healthy {
                         Some(winner)
                     } else {
-                        if let Some(liveness) = &winner.carrier.liveness {
-                            liveness.give_up();
-                        }
+                        winner.carrier.give_up();
                         None
                     }
                 };
@@ -1704,6 +1747,14 @@ pub struct Carrier {
 }
 
 impl Carrier {
+    /// Signals the underlying connection liveness watcher, if any, to close
+    /// this carrier gracefully.
+    pub fn give_up(&self) {
+        if let Some(liveness) = &self.liveness {
+            liveness.give_up();
+        }
+    }
+
     /// Asks `request`, whose target is a path on the Serving Server.
     pub async fn send(
         self,
@@ -2795,6 +2846,10 @@ impl PairingHttpClient {
             standing_direct_hostname: StdMutex::default(),
             standing_direct_lan: StdMutex::default(),
             suspended_lan_probe_active: Arc::new(tokio::sync::Mutex::new(())),
+            direct_attempt_permits: StdMutex::new((
+                MAX_CONCURRENT_DIRECT_ATTEMPTS,
+                Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DIRECT_ATTEMPTS)),
+            )),
             in_flight_dial: Arc::default(),
             remote_dials_started: AtomicU64::default(),
             remote_dials_coalesced: AtomicU64::default(),

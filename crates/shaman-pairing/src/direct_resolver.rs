@@ -519,6 +519,22 @@ pub async fn dial_staged_input(
     limits: DirectDialLimits,
     wanted: Wanted,
 ) -> Result<StagedDialWinner, StagedDialFailed> {
+    dial_staged_input_with_permits(input, tls, dialer, resolver, limits, wanted, None).await
+}
+
+/// Like [`dial_staged_input`], enforcing an optional shared per-remote
+/// direct-attempt [`Semaphore`] so concurrent upgrades, probes, and dials for
+/// the same Remote share one 4-attempt direct concurrency budget (Spec #1168,
+/// #1174).
+pub async fn dial_staged_input_with_permits(
+    input: StagedDialInput,
+    tls: PinnedTls,
+    dialer: WayDialer,
+    resolver: Arc<dyn HostResolver>,
+    limits: DirectDialLimits,
+    wanted: Wanted,
+    shared_permits: Option<Arc<Semaphore>>,
+) -> Result<StagedDialWinner, StagedDialFailed> {
     if !wanted.still() {
         return Err(StagedDialFailed {
             failures: AttemptFailures::default(),
@@ -633,6 +649,7 @@ pub async fn dial_staged_input(
         &ctx,
         resolver,
         limits,
+        shared_permits,
     );
     let relay_future = dial_relay_side(relay_ways, &ctx);
 
@@ -708,6 +725,7 @@ async fn dial_direct_side(
     ctx: &DialContext,
     resolver: Arc<dyn HostResolver>,
     limits: DirectDialLimits,
+    shared_permits: Option<Arc<Semaphore>>,
 ) -> Option<StagedDialWinner> {
     // Keep WSL preference ahead of network direct ways (Spec #1168).
     for port in wsl_ports {
@@ -754,6 +772,7 @@ async fn dial_direct_side(
     }
 
     let max_conc = limits.max_concurrent_direct_attempts.max(1);
+    let permits = shared_permits.unwrap_or_else(|| Arc::new(Semaphore::new(max_conc)));
     let mut ready_targets: VecDeque<ReadyDirectTarget> = VecDeque::new();
     let mut seen_targets: HashSet<SeenDirectTarget> = HashSet::new();
     // Recent hostnames resolve before unproven hostnames; boolean tracks
@@ -895,18 +914,27 @@ async fn dial_direct_side(
             });
         }
 
-        // 2. Launch next direct attempt when a concurrency slot is free and
-        //    either nothing is in flight or the stagger timer has elapsed.
+        // 2. Launch next direct attempt when a shared per-remote concurrency
+        //    permit is available and either nothing is in flight or the
+        //    stagger timer has elapsed.
         while attempts.len() < max_conc
             && (attempts.is_empty() || next_stagger.is_none())
-            && let Some(target) = ready_targets.pop_front()
+            && !ready_targets.is_empty()
         {
+            let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+                break;
+            };
+            let Some(target) = ready_targets.pop_front() else {
+                drop(permit);
+                break;
+            };
             let tls = ctx.tls.clone();
             let dialer = ctx.dialer.clone();
             let interest = direct_cancel_tx.subscribe();
             let attempt_timeout = limits.direct_attempt_timeout;
             let lan_key = target.lan_confinement.as_ref().map(|(key, _)| *key);
             attempts.spawn(async move {
+                let _permit = permit;
                 let result =
                     dial_one_direct_target(&target, &tls, &dialer, attempt_timeout, interest).await;
                 (target.way, target.address, lan_key, result)
@@ -926,9 +954,12 @@ async fn dial_direct_side(
         }
 
         // 4. Wait for parent cancellation, lookup completion, attempt
-        //    completion, or stagger timer.
+        //    completion, shared permit availability, or stagger timer.
         let stagger_active =
             next_stagger.is_some() && !ready_targets.is_empty() && attempts.len() < max_conc;
+        let waiting_for_shared_permit = !ready_targets.is_empty()
+            && attempts.len() < max_conc
+            && (attempts.is_empty() || next_stagger.is_none());
         tokio::select! {
             biased;
             () = async { while parent_interest.changed().await.is_ok() {} } => {
@@ -990,6 +1021,31 @@ async fn dial_direct_side(
                                 &mut ready_targets,
                             );
                         }
+                    }
+                }
+            }
+            permit = Arc::clone(&permits).acquire_owned(), if waiting_for_shared_permit => {
+                if let Ok(permit) = permit
+                    && let Some(target) = ready_targets.pop_front()
+                {
+                    let tls = ctx.tls.clone();
+                    let dialer = ctx.dialer.clone();
+                    let interest = direct_cancel_tx.subscribe();
+                    let attempt_timeout = limits.direct_attempt_timeout;
+                    let lan_key = target.lan_confinement.as_ref().map(|(key, _)| *key);
+                    attempts.spawn(async move {
+                        let _permit = permit;
+                        let result =
+                            dial_one_direct_target(&target, &tls, &dialer, attempt_timeout, interest)
+                                .await;
+                        (target.way, target.address, lan_key, result)
+                    });
+                    if !ready_targets.is_empty()
+                        || !lookups.is_empty()
+                        || !pending_hostnames.is_empty()
+                    {
+                        next_stagger =
+                            Some(Box::pin(tokio::time::sleep(limits.address_attempt_stagger)));
                     }
                 }
             }

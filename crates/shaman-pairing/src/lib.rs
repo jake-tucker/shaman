@@ -74,9 +74,10 @@ pub use client::SOCKET_USER_TIMEOUT;
 #[cfg(any(test, feature = "test-support"))]
 pub use client::test_enrollment_stand_in::EnrollmentStandIn;
 pub use client::{
-    AttemptFailure, AttemptFailures, Carrier, DeliveryDecision, DeliveryPolicy,
-    DirectRetrySuccessHook, PairingHttpClient, PinnedTls, PrimaryUnreached, SOCKET_KEEPALIVE,
-    SOCKET_KEEPALIVE_PROBES, StrongClient, WayAttempt, WayDialer, enrollment_outcome_unknown,
+    AttemptFailure, AttemptFailures, Carrier, ChangedOfferRetryRequest, DeliveryDecision,
+    DeliveryPolicy, DirectRetrySuccessHook, PairingHttpClient, PinnedTls, PrimaryUnreached,
+    SOCKET_KEEPALIVE, SOCKET_KEEPALIVE_PROBES, StrongClient, WayAttempt, WayDialer,
+    enrollment_outcome_unknown,
 };
 pub use direct_address::{
     DirectAddressPolicy, DirectAddressRejection, MAX_DIRECT_ADDRESSES, is_local_network_direct_ip,
@@ -92,8 +93,8 @@ pub use direct_resolver::{
     DEFAULT_ADDRESS_ATTEMPT_STAGGER, DEFAULT_DIRECT_ATTEMPT_TIMEOUT, DEFAULT_DNS_LOOKUP_TIMEOUT,
     DirectDialLimits, HostResolver, MAX_CONCURRENT_DIRECT_ATTEMPTS, MAX_CONCURRENT_OS_DNS_LOOKUPS,
     MAX_RESOLVED_ADDRESSES_PER_NAME, OsHostResolver, ResolveOutcome, StagedDialFailed,
-    StagedDialInput, StagedDialWinner, dial_staged_input, dial_staged_ways,
-    filter_dedup_interleave_resolved, resolve_hostname_for_dial,
+    StagedDialInput, StagedDialWinner, dial_staged_input, dial_staged_input_with_permits,
+    dial_staged_ways, filter_dedup_interleave_resolved, resolve_hostname_for_dial,
 };
 pub use discovery_store::{
     DiscoveryApplyOutcome, DiscoveryFileWriter, MatchedRemoteDiscovery,

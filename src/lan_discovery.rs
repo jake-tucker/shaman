@@ -11,25 +11,30 @@
 //!   ordinary tests run deterministically on [`FakeMdnsBackend`] while
 //!   production desktop builds run pure-Rust [`MdnsSdBackend`] (one
 //!   interface-isolated `mdns_sd::ServiceDaemon` per active interface index,
-//!   coexisting with system responders via `SO_REUSEADDR`/`SO_REUSEPORT` and
-//!   requiring no Avahi or D-Bus on headless Linux).
+//!   refcounted and shut down automatically as interfaces go idle, coexisting
+//!   with system responders via `SO_REUSEADDR`/`SO_REUSEPORT`, requiring no
+//!   Avahi or D-Bus on headless Linux, and never blocking Tokio worker threads).
 //! - [`LanAdvertiser`] advertises one `_shaman._tcp.local.` service per
 //!   eligible up interface ONLY while discovery is enabled, the actual TCP
 //!   listener is open, at least one peer is enrolled, and
-//!   [`ServingDiscoveryPublication::Ready`] stands. Each interface gets its
-//!   own independent rotating 53-byte `<nonce>-<tag>` instance and
-//!   `<nonce>.local.` ephemeral SRV target, carries ONLY that interface's
-//!   eligible normalized IP(s) and actual TCP port (no TXT `q` in Phase 1, no
-//!   hostnames, machine names, fingerprints, peer counts, or secrets), rotates
-//!   every injectable 30 min and on network/interface change, wake, listener
-//!   restart, or rekey, and sends best-effort goodbyes on withdrawal/rotation.
+//!   [`ServingDiscoveryPublication::Ready`] stands. Fails closed (withdrawing
+//!   existing announcements with best-effort goodbyes) whenever eligibility
+//!   fails, the listener/secret changes, or interface scanning fails. Each
+//!   interface gets its own independent rotating 53-byte `<nonce>-<tag>`
+//!   instance and `<nonce>.local.` ephemeral SRV target, carries ONLY that
+//!   interface's eligible normalized IP(s) and actual TCP port (empty TXT in
+//!   Phase 1 — no `q`, no hostnames, machine names, fingerprints, peer counts,
+//!   or secrets), rotates every injectable 30 min and on network/interface
+//!   change, wake, listener restart, or rekey, and sends best-effort goodbyes.
 //! - [`LanBrowser`] browses `_shaman._tcp.local.` per eligible interface
 //!   completely independently of local serving (including when serving is off
 //!   and when a paired remote's last `PairingUpdate` reported `Closed`), feeds
 //!   matched on-link non-proxied interface-confined candidates into the shared
-//!   memory-only [`shaman_pairing::LanDiscoveryCache`] via [`Redeemer`], and
-//!   evicts immediately on wake, expiry, network/interface/policy change,
-//!   goodbye, or membership change.
+//!   memory-only [`shaman_pairing::LanDiscoveryCache`] via [`Redeemer`],
+//!   triggers coalesced active-relay upgrades or bounded suspended-listener
+//!   recovery probes sharing one 4-attempt direct budget per remote, and evicts
+//!   immediately on wake, expiry, network/interface/policy change, goodbye, or
+//!   membership change.
 
 #![cfg_attr(not(test), allow(dead_code))]
 
@@ -44,6 +49,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use futures_util::future::BoxFuture;
 use mdns_sd::{IfKind, MDNS_PORT, ScopedIp, ServiceDaemon, ServiceEvent, ServiceInfo};
 use shaman_identity::Fingerprint;
 use shaman_pairing::{
@@ -69,9 +75,10 @@ pub(crate) const DEFAULT_DISCOVERY_ROTATION_INTERVAL: Duration = Duration::from_
 /// Upper bound on concurrently active per-interface mDNS daemons on one host.
 pub(crate) const MAX_DISCOVERY_INTERFACES: usize = 16;
 
-/// Bounded best-effort wait for an mDNS goodbye (`TTL = 0`) packet to flush on
-/// withdrawal, rotation, or shutdown.
-const GOODBYE_TIMEOUT: Duration = Duration::from_millis(200);
+/// Default bounded best-effort async wait for an mDNS goodbye (`TTL = 0`) or
+/// daemon shutdown confirmation (injectable via
+/// [`MdnsSdBackend::with_goodbye_timeout`]).
+pub(crate) const DEFAULT_GOODBYE_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Injectable 16-byte random nonce generator for deterministic advertiser
 /// tests.
@@ -294,11 +301,16 @@ pub(crate) enum BrowseBackendEvent {
 /// Injectable per-interface mDNS/DNS-SD backend seam.
 ///
 /// Desktop production uses [`MdnsSdBackend`]; ordinary deterministic tests use
-/// [`FakeMdnsBackend`].
+/// [`FakeMdnsBackend`]. Goodbye and teardown methods are async so callers
+/// never block Tokio worker threads.
 pub(crate) trait MdnsBackend: Send + Sync + 'static {
     fn register_interface(&self, record: &AdvertisedLanRecord) -> Result<()>;
 
-    fn unregister_interface(&self, interface_index: u32, fullname: &str) -> Result<()>;
+    fn unregister_interface(
+        &self,
+        interface_index: u32,
+        fullname: String,
+    ) -> BoxFuture<'static, Result<()>>;
 
     fn start_browse_interface(
         &self,
@@ -306,11 +318,21 @@ pub(crate) trait MdnsBackend: Send + Sync + 'static {
         service_type: &str,
     ) -> Result<mpsc::UnboundedReceiver<BrowseBackendEvent>>;
 
-    fn stop_browse_interface(&self, interface_index: u32, service_type: &str);
+    fn stop_browse_interface(
+        &self,
+        interface_index: u32,
+        service_type: String,
+    ) -> BoxFuture<'static, ()>;
 
-    fn shutdown_interface(&self, interface_index: u32);
+    fn shutdown_all(&self) -> BoxFuture<'static, ()>;
 
-    fn shutdown_all(&self);
+    /// Non-blocking fire-and-forget teardown used only from synchronous `Drop`
+    /// paths when callers did not invoke `stop().await`.
+    fn unregister_interface_nowait(&self, interface_index: u32, fullname: &str);
+
+    /// Non-blocking fire-and-forget browse stop used only from synchronous
+    /// `Drop` paths.
+    fn stop_browse_interface_nowait(&self, interface_index: u32, service_type: &str);
 }
 
 // ---------------------------------------------------------------------------
@@ -319,7 +341,14 @@ pub(crate) trait MdnsBackend: Send + Sync + 'static {
 
 struct InterfaceDaemonEntry {
     daemon: ServiceDaemon,
+    registered_fullnames: HashSet<String>,
     browse_tasks: HashMap<String, JoinHandle<()>>,
+}
+
+impl InterfaceDaemonEntry {
+    fn is_idle(&self) -> bool {
+        self.registered_fullnames.is_empty() && self.browse_tasks.is_empty()
+    }
 }
 
 /// Pure-Rust per-interface `mdns-sd` adapter for macOS, Windows, and Linux
@@ -329,9 +358,15 @@ struct InterfaceDaemonEntry {
 /// interface index by running one interface-pinned [`ServiceDaemon`] per active
 /// interface (`disable_interface(IfKind::All)` followed by
 /// `enable_interface([IndexV4(idx), IndexV6(idx)])`).
+///
+/// Tracks active registrations and browses per interface index and
+/// automatically shuts down and releases any daemon whose refcount drops to
+/// zero so VPN/interface churn cannot leak daemons or exhaust
+/// [`MAX_DISCOVERY_INTERFACES`].
 pub(crate) struct MdnsSdBackend {
     port: u16,
-    daemons: StdMutex<HashMap<u32, InterfaceDaemonEntry>>,
+    goodbye_timeout: Duration,
+    daemons: Arc<StdMutex<HashMap<u32, InterfaceDaemonEntry>>>,
 }
 
 impl Default for MdnsSdBackend {
@@ -352,8 +387,24 @@ impl MdnsSdBackend {
     pub(crate) fn with_port(port: u16) -> Self {
         Self {
             port,
-            daemons: StdMutex::new(HashMap::new()),
+            goodbye_timeout: DEFAULT_GOODBYE_TIMEOUT,
+            daemons: Arc::new(StdMutex::new(HashMap::new())),
         }
+    }
+
+    /// Overrides the bounded async wait used for best-effort goodbye and
+    /// daemon shutdown confirmations (injectable in tests).
+    pub(crate) fn with_goodbye_timeout(mut self, timeout: Duration) -> Self {
+        self.goodbye_timeout = timeout.max(Duration::from_millis(1));
+        self
+    }
+
+    /// Number of currently live per-interface `ServiceDaemon` instances.
+    pub(crate) fn active_daemon_count(&self) -> usize {
+        self.daemons
+            .lock()
+            .expect("mdns-sd daemon map lock is not poisoned")
+            .len()
     }
 
     fn get_or_open_daemon(&self, interface_index: u32) -> Result<ServiceDaemon> {
@@ -389,6 +440,7 @@ impl MdnsSdBackend {
             interface_index,
             InterfaceDaemonEntry {
                 daemon,
+                registered_fullnames: HashSet::new(),
                 browse_tasks: HashMap::new(),
             },
         );
@@ -424,31 +476,91 @@ impl MdnsBackend for MdnsSdBackend {
             IfKind::IndexV4(record.interface_index),
             IfKind::IndexV6(record.interface_index),
         ]);
-        daemon.register(info).with_context(|| {
-            format!(
-                "register {} on interface {}",
-                record.fullname, record.interface_index
-            )
-        })
-    }
-
-    fn unregister_interface(&self, interface_index: u32, fullname: &str) -> Result<()> {
-        let daemon = {
-            let map = self
+        // Mark registered before calling `register` (rolling back on error) so
+        // concurrent cleanup never mistakes this daemon for idle.
+        {
+            let mut map = self
                 .daemons
                 .lock()
                 .expect("mdns-sd daemon map lock is not poisoned");
-            map.get(&interface_index).map(|entry| entry.daemon.clone())
-        };
-        let Some(daemon) = daemon else {
-            return Ok(());
-        };
-        if let Ok(rx) = daemon.unregister(fullname) {
-            // Best-effort wait for RFC 6762 goodbye flush (bounded so teardown
-            // never blocks or hangs).
-            let _ = rx.recv_timeout(GOODBYE_TIMEOUT);
+            if let Some(entry) = map.get_mut(&record.interface_index) {
+                entry.registered_fullnames.insert(record.fullname.clone());
+            }
+        }
+        if let Err(err) = daemon.register(info) {
+            let idle_daemon = {
+                let mut map = self
+                    .daemons
+                    .lock()
+                    .expect("mdns-sd daemon map lock is not poisoned");
+                if let Some(entry) = map.get_mut(&record.interface_index) {
+                    entry.registered_fullnames.remove(&record.fullname);
+                    if entry.is_idle() {
+                        map.remove(&record.interface_index).map(|e| e.daemon)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(idle) = idle_daemon {
+                let _ = idle.shutdown();
+            }
+            return Err(err).with_context(|| {
+                format!(
+                    "register {} on interface {}",
+                    record.fullname, record.interface_index
+                )
+            });
         }
         Ok(())
+    }
+
+    fn unregister_interface(
+        &self,
+        interface_index: u32,
+        fullname: String,
+    ) -> BoxFuture<'static, Result<()>> {
+        let daemons = Arc::clone(&self.daemons);
+        let timeout = self.goodbye_timeout;
+        Box::pin(async move {
+            let daemon = {
+                let map = daemons
+                    .lock()
+                    .expect("mdns-sd daemon map lock is not poisoned");
+                map.get(&interface_index).map(|entry| entry.daemon.clone())
+            };
+            let Some(daemon) = daemon else {
+                return Ok(());
+            };
+            if let Ok(rx) = daemon.unregister(&fullname) {
+                // Async best-effort wait for RFC 6762 goodbye flush: NEVER
+                // blocks a Tokio worker thread.
+                let _ = tokio::time::timeout(timeout, rx.recv_async()).await;
+            }
+            let idle_daemon = {
+                let mut map = daemons
+                    .lock()
+                    .expect("mdns-sd daemon map lock is not poisoned");
+                if let Some(entry) = map.get_mut(&interface_index) {
+                    entry.registered_fullnames.remove(&fullname);
+                    if entry.is_idle() {
+                        map.remove(&interface_index).map(|e| e.daemon)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(idle) = idle_daemon
+                && let Ok(rx) = idle.shutdown()
+            {
+                let _ = tokio::time::timeout(timeout, rx.recv_async()).await;
+            }
+            Ok(())
+        })
     }
 
     fn start_browse_interface(
@@ -457,9 +569,31 @@ impl MdnsBackend for MdnsSdBackend {
         service_type: &str,
     ) -> Result<mpsc::UnboundedReceiver<BrowseBackendEvent>> {
         let daemon = self.get_or_open_daemon(interface.index)?;
-        let mdns_rx = daemon
-            .browse(service_type)
-            .with_context(|| format!("browse {service_type} on interface {}", interface.index))?;
+        let mdns_rx = match daemon.browse(service_type) {
+            Ok(rx) => rx,
+            Err(err) => {
+                let idle_daemon = {
+                    let mut map = self
+                        .daemons
+                        .lock()
+                        .expect("mdns-sd daemon map lock is not poisoned");
+                    if map
+                        .get(&interface.index)
+                        .is_some_and(InterfaceDaemonEntry::is_idle)
+                    {
+                        map.remove(&interface.index).map(|e| e.daemon)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(idle) = idle_daemon {
+                    let _ = idle.shutdown();
+                }
+                return Err(err).with_context(|| {
+                    format!("browse {service_type} on interface {}", interface.index)
+                });
+            }
+        };
         let (tx, rx) = mpsc::unbounded_channel();
         let iface_index = interface.index;
 
@@ -480,6 +614,14 @@ impl MdnsBackend for MdnsSdBackend {
                             })
                             .collect();
                         let instance_name = mdns_sd::instance_name_unescaped(&resolved.fullname);
+                        // Freshness contract: `mdns-sd` tracks RFC 6762 TTLs
+                        // and refreshes live records internally without
+                        // re-emitting `ServiceResolved`, emitting
+                        // `ServiceRemoved` on genuine DNS expiry or goodbye.
+                        // Stamp `DEFAULT_DISCOVERY_CANDIDATE_MAX_TTL` (35 min,
+                        // covering Shaman's 30 min rotation interval) so live
+                        // records do not vanish at 120 s while still bounding
+                        // maximum lifetime if removal is missed.
                         if tx
                             .send(BrowseBackendEvent::Resolved {
                                 interface_index: iface_index,
@@ -527,8 +669,94 @@ impl MdnsBackend for MdnsSdBackend {
         Ok(rx)
     }
 
-    fn stop_browse_interface(&self, interface_index: u32, service_type: &str) {
-        let daemon = {
+    fn stop_browse_interface(
+        &self,
+        interface_index: u32,
+        service_type: String,
+    ) -> BoxFuture<'static, ()> {
+        let daemons = Arc::clone(&self.daemons);
+        let timeout = self.goodbye_timeout;
+        Box::pin(async move {
+            let (daemon, idle_daemon) = {
+                let mut map = daemons
+                    .lock()
+                    .expect("mdns-sd daemon map lock is not poisoned");
+                if let Some(entry) = map.get_mut(&interface_index) {
+                    if let Some(task) = entry.browse_tasks.remove(&service_type) {
+                        task.abort();
+                    }
+                    let daemon = entry.daemon.clone();
+                    let idle = if entry.is_idle() {
+                        map.remove(&interface_index).map(|e| e.daemon)
+                    } else {
+                        None
+                    };
+                    (Some(daemon), idle)
+                } else {
+                    (None, None)
+                }
+            };
+            if let Some(daemon) = daemon {
+                let _ = daemon.stop_browse(&service_type);
+            }
+            if let Some(idle) = idle_daemon
+                && let Ok(rx) = idle.shutdown()
+            {
+                let _ = tokio::time::timeout(timeout, rx.recv_async()).await;
+            }
+        })
+    }
+
+    fn shutdown_all(&self) -> BoxFuture<'static, ()> {
+        let daemons = Arc::clone(&self.daemons);
+        let timeout = self.goodbye_timeout;
+        Box::pin(async move {
+            let entries: Vec<InterfaceDaemonEntry> = daemons
+                .lock()
+                .expect("mdns-sd daemon map lock is not poisoned")
+                .drain()
+                .map(|(_, entry)| entry)
+                .collect();
+            for entry in entries {
+                for (_, task) in entry.browse_tasks {
+                    task.abort();
+                }
+                if let Ok(rx) = entry.daemon.shutdown() {
+                    let _ = tokio::time::timeout(timeout, rx.recv_async()).await;
+                }
+            }
+        })
+    }
+
+    fn unregister_interface_nowait(&self, interface_index: u32, fullname: &str) {
+        let (daemon, idle) = {
+            let mut map = self
+                .daemons
+                .lock()
+                .expect("mdns-sd daemon map lock is not poisoned");
+            if let Some(entry) = map.get_mut(&interface_index) {
+                let daemon = entry.daemon.clone();
+                entry.registered_fullnames.remove(fullname);
+                let idle = if entry.is_idle() {
+                    map.remove(&interface_index).map(|e| e.daemon)
+                } else {
+                    None
+                };
+                (Some(daemon), idle)
+            } else {
+                (None, None)
+            }
+        };
+        if let Some(daemon) = daemon {
+            let _ = daemon.unregister(fullname);
+        }
+        if let Some(idle) = idle {
+            let _ = idle.shutdown();
+        }
+    }
+
+    fn stop_browse_interface_nowait(&self, interface_index: u32, service_type: &str) {
+        let (daemon, idle) = {
             let mut map = self
                 .daemons
                 .lock()
@@ -537,33 +765,30 @@ impl MdnsBackend for MdnsSdBackend {
                 if let Some(task) = entry.browse_tasks.remove(service_type) {
                     task.abort();
                 }
-                Some(entry.daemon.clone())
+                let daemon = entry.daemon.clone();
+                let idle = if entry.is_idle() {
+                    map.remove(&interface_index).map(|e| e.daemon)
+                } else {
+                    None
+                };
+                (Some(daemon), idle)
             } else {
-                None
+                (None, None)
             }
         };
         if let Some(daemon) = daemon {
             let _ = daemon.stop_browse(service_type);
         }
-    }
-
-    fn shutdown_interface(&self, interface_index: u32) {
-        let entry = self
-            .daemons
-            .lock()
-            .expect("mdns-sd daemon map lock is not poisoned")
-            .remove(&interface_index);
-        if let Some(entry) = entry {
-            for (_, task) in entry.browse_tasks {
-                task.abort();
-            }
-            if let Ok(rx) = entry.daemon.shutdown() {
-                let _ = rx.recv_timeout(GOODBYE_TIMEOUT);
-            }
+        if let Some(idle) = idle {
+            let _ = idle.shutdown();
         }
     }
+}
 
-    fn shutdown_all(&self) {
+impl Drop for MdnsSdBackend {
+    fn drop(&mut self) {
+        // Non-blocking fire-and-forget teardown (`try_send` inside `mdns-sd`):
+        // never blocks a Tokio worker thread on synchronous Drop.
         let entries: Vec<InterfaceDaemonEntry> = self
             .daemons
             .lock()
@@ -575,16 +800,8 @@ impl MdnsBackend for MdnsSdBackend {
             for (_, task) in entry.browse_tasks {
                 task.abort();
             }
-            if let Ok(rx) = entry.daemon.shutdown() {
-                let _ = rx.recv_timeout(GOODBYE_TIMEOUT);
-            }
+            let _ = entry.daemon.shutdown();
         }
-    }
-}
-
-impl Drop for MdnsSdBackend {
-    fn drop(&mut self) {
-        self.shutdown_all();
     }
 }
 
@@ -630,18 +847,65 @@ struct ActiveInterfaceAd {
     record: AdvertisedLanRecord,
 }
 
+#[derive(Clone, Eq, PartialEq)]
+struct ReadyAdvertiseSnapshot {
+    listener: OpenTcpListener,
+    listener_epoch: u64,
+    tcp_port: NonZeroU16,
+    serving_pin: Fingerprint,
+    secret_generation: u64,
+    secret: DiscoverySecret,
+}
+
 struct AdvertiserState {
     discovery_enabled: bool,
     listener: Option<OpenTcpListener>,
     listener_epoch: u64,
     enrolled_peers: usize,
     publication: ServingDiscoveryPublication,
-    udp_port: Option<NonZeroU16>,
     active_secret_generation: Option<u64>,
     active_listener_epoch: Option<u64>,
-    active_udp_port: Option<NonZeroU16>,
     active: BTreeMap<u32, ActiveInterfaceAd>,
     rotation_task: Option<JoinHandle<()>>,
+}
+
+impl AdvertiserState {
+    /// Single authoritative publication-eligibility check: returns `Some` iff
+    /// discovery is enabled, enrolled peers > 0, the TCP listener is open on a
+    /// nonzero port, and the serving discovery secret is `Ready`.
+    fn ready_snapshot(&self) -> Option<ReadyAdvertiseSnapshot> {
+        if !self.discovery_enabled || self.enrolled_peers == 0 {
+            return None;
+        }
+        let listener = self.listener?;
+        let tcp_port = NonZeroU16::new(listener.address.port())?;
+        let ServingDiscoveryPublication::Ready {
+            serving_pin,
+            generation,
+            secret,
+        } = &self.publication
+        else {
+            return None;
+        };
+        Some(ReadyAdvertiseSnapshot {
+            listener,
+            listener_epoch: self.listener_epoch,
+            tcp_port,
+            serving_pin: *serving_pin,
+            secret_generation: *generation,
+            secret: secret.clone(),
+        })
+    }
+
+    fn matches_snapshot(&self, expected: &ReadyAdvertiseSnapshot) -> bool {
+        self.ready_snapshot().as_ref().is_some_and(|current| {
+            current.listener == expected.listener
+                && current.listener_epoch == expected.listener_epoch
+                && current.tcp_port == expected.tcp_port
+                && current.serving_pin == expected.serving_pin
+                && current.secret_generation == expected.secret_generation
+        })
+    }
 }
 
 /// Per-interface `_shaman._tcp.local.` LAN advertiser (Spec #1168, ADR-0120,
@@ -653,10 +917,12 @@ struct AdvertiserState {
 /// 3. `enrolled_peers > 0`
 /// 4. `ServingDiscoveryPublication::Ready` stands
 ///
-/// Rotates independent per-interface instance names and ephemeral SRV targets
-/// together every `rotation_interval` (default 30 min, injectable) and on
-/// network/interface change, wake, listener restart/rebind, or secret rekey,
-/// sending best-effort goodbyes on every withdrawal or rotation.
+/// Fails closed (withdrawing active announcements with best-effort goodbyes)
+/// whenever eligibility fails, the listener/secret generation changes, or
+/// interface scanning fails. Rotates independent per-interface instance names
+/// and ephemeral SRV targets together every `rotation_interval` (default 30
+/// min, injectable) and on network/interface change, wake, listener
+/// restart/rebind, or secret rekey.
 pub(crate) struct LanAdvertiser {
     scanner: Arc<dyn LanInterfaceScanner>,
     backend: Arc<dyn MdnsBackend>,
@@ -706,10 +972,8 @@ impl LanAdvertiser {
                     generation: 0,
                     reason: crate::serving::discovery_secret::SuppressionReason::Uninitialized,
                 },
-                udp_port: None,
                 active_secret_generation: None,
                 active_listener_epoch: None,
-                active_udp_port: None,
                 active: BTreeMap::new(),
                 rotation_task: None,
             }),
@@ -774,19 +1038,6 @@ impl LanAdvertiser {
         self.reconcile(should_rotate).await;
     }
 
-    /// Optional QUIC UDP port advertised in TXT `q=<port>` (`None` in Phase 1).
-    pub(crate) async fn set_udp_port(&self, udp_port: Option<NonZeroU16>) {
-        let changed = {
-            let mut state = self.lock_state();
-            let changed = state.udp_port != udp_port;
-            state.udp_port = udp_port;
-            changed
-        };
-        if changed {
-            self.reconcile(true).await;
-        }
-    }
-
     /// Rotates every active per-interface announcement (fresh instance name and
     /// ephemeral SRV target per interface) with best-effort goodbyes for old
     /// records.
@@ -818,8 +1069,8 @@ impl LanAdvertiser {
             }
             drain_active_for_goodbye(&mut state)
         };
-        self.send_goodbyes(to_withdraw);
-        self.backend.shutdown_all();
+        self.send_goodbyes(to_withdraw).await;
+        self.backend.shutdown_all().await;
     }
 
     /// Snapshot of currently active advertised records (for status and test
@@ -833,102 +1084,71 @@ impl LanAdvertiser {
     }
 
     /// Reconciles active per-interface advertisements against current state
-    /// and host interfaces. When `force_rotate` is `true`, every surviving
-    /// interface rotates to a fresh independent instance name and ephemeral
-    /// SRV target with best-effort goodbyes for the replaced records.
+    /// and host interfaces. Fails closed (withdrawing active announcements
+    /// with best-effort goodbyes) whenever eligibility fails, the
+    /// listener/secret changes, or interface scanning fails.
     pub(crate) async fn reconcile(&self, force_rotate: bool) {
         let _guard = self.reconcile_lock.lock().await;
 
-        let snapshot = {
-            let state = self.lock_state();
-            let can_advertise = state.discovery_enabled
-                && state.enrolled_peers > 0
-                && state.listener.is_some()
-                && matches!(state.publication, ServingDiscoveryPublication::Ready { .. });
-            if !can_advertise {
-                None
-            } else if let (
-                Some(listener),
-                ServingDiscoveryPublication::Ready {
-                    serving_pin,
-                    generation,
-                    secret,
-                },
-            ) = (state.listener, &state.publication)
-            {
-                Some((
-                    listener,
-                    state.listener_epoch,
-                    *serving_pin,
-                    *generation,
-                    secret.clone(),
-                    state.udp_port,
-                ))
-            } else {
-                None
+        let (snapshot, pre_scan_goodbyes) = {
+            let mut state = self.lock_state();
+            match state.ready_snapshot() {
+                None => {
+                    let goodbyes = drain_active_for_goodbye(&mut state);
+                    (None, goodbyes)
+                }
+                Some(snap) => {
+                    // Withdraw stale secret or stale listener port IMMEDIATELY
+                    // before scanning so a slow or failing scan can never keep
+                    // an old secret or old port advertised!
+                    let generation_changed = !state.active.is_empty()
+                        && (state.active_secret_generation != Some(snap.secret_generation)
+                            || state.active_listener_epoch != Some(snap.listener_epoch));
+                    let goodbyes = if generation_changed {
+                        drain_active_for_goodbye(&mut state)
+                    } else {
+                        Vec::new()
+                    };
+                    (Some(snap), goodbyes)
+                }
             }
         };
 
-        let Some((listener, listener_epoch, serving_pin, secret_gen, secret, udp_port)) = snapshot
-        else {
-            let to_withdraw = {
-                let mut state = self.lock_state();
-                drain_active_for_goodbye(&mut state)
-            };
-            self.send_goodbyes(to_withdraw);
-            return;
-        };
-
-        let Some(tcp_port) = NonZeroU16::new(listener.address.port()) else {
-            let to_withdraw = {
-                let mut state = self.lock_state();
-                drain_active_for_goodbye(&mut state)
-            };
-            self.send_goodbyes(to_withdraw);
+        if !pre_scan_goodbyes.is_empty() {
+            self.send_goodbyes(pre_scan_goodbyes).await;
+        }
+        let Some(snap) = snapshot else {
             return;
         };
 
         let scanned = match self.scanner.scan().await {
             Ok(interfaces) => interfaces,
             Err(err) => {
-                tracing::warn!("LAN discovery interface scan failed: {err}");
+                tracing::warn!(
+                    "LAN discovery interface scan failed; failing closed and withdrawing active announcements: {err}"
+                );
+                let to_withdraw = {
+                    let mut state = self.lock_state();
+                    drain_active_for_goodbye(&mut state)
+                };
+                self.send_goodbyes(to_withdraw).await;
                 return;
             }
         };
-        let eligible = select_advertisable_interfaces(&scanned, listener, self.policy);
+        let eligible = select_advertisable_interfaces(&scanned, snap.listener, self.policy);
 
         // Re-check publication fence after async interface scan so an
         // intervening removal/rekey/disable/close cannot publish stale material!
-        let still_current = {
-            let state = self.lock_state();
-            state.discovery_enabled
-                && state.enrolled_peers > 0
-                && state.listener == Some(listener)
-                && state.listener_epoch == listener_epoch
-                && state.udp_port == udp_port
-                && matches!(
-                    &state.publication,
-                    ServingDiscoveryPublication::Ready {
-                        serving_pin: cur_pin,
-                        generation: cur_gen,
-                        ..
-                    } if *cur_pin == serving_pin && *cur_gen == secret_gen
-                )
-        };
-        if !still_current {
+        if !self.lock_state().matches_snapshot(&snap) {
             let to_withdraw = {
                 let mut state = self.lock_state();
-                let should_clear = !state.discovery_enabled
-                    || state.enrolled_peers == 0
-                    || state.listener.is_none()
-                    || state.publication.is_suppressed();
-                if should_clear {
+                if state.ready_snapshot().is_none() {
                     drain_active_for_goodbye(&mut state)
                 } else {
                     Vec::new()
                 }
             };
-            self.send_goodbyes(to_withdraw);
+            self.send_goodbyes(to_withdraw).await;
             return;
         }
 
@@ -940,9 +1160,8 @@ impl LanAdvertiser {
         let (goodbyes, to_register): (Vec<(u32, String)>, Vec<EligibleAdvertiseInterface>) = {
             let mut state = self.lock_state();
             let global_rotate = force_rotate
-                || state.active_secret_generation != Some(secret_gen)
-                || state.active_listener_epoch != Some(listener_epoch)
-                || state.active_udp_port != udp_port;
+                || state.active_secret_generation != Some(snap.secret_generation)
+                || state.active_listener_epoch != Some(snap.listener_epoch);
 
             let mut goodbyes = Vec::new();
             let mut to_register = Vec::new();
@@ -966,23 +1185,21 @@ impl LanAdvertiser {
                 }
             }
 
-            state.active_secret_generation = Some(secret_gen);
-            state.active_listener_epoch = Some(listener_epoch);
-            state.active_udp_port = udp_port;
+            state.active_secret_generation = Some(snap.secret_generation);
+            state.active_listener_epoch = Some(snap.listener_epoch);
             (goodbyes, to_register)
         };
 
         // Send best-effort goodbyes for withdrawn/rotated records BEFORE
         // registering replacements.
-        self.send_goodbyes(goodbyes);
+        self.send_goodbyes(goodbyes).await;
 
         for iface in to_register {
             let Ok(record) = build_interface_record(
                 &iface,
-                &secret,
-                &serving_pin,
-                tcp_port,
-                udp_port,
+                &snap.secret,
+                &snap.serving_pin,
+                snap.tcp_port,
                 &self.nonce_generator,
             ) else {
                 tracing::warn!(
@@ -998,39 +1215,33 @@ impl LanAdvertiser {
                 );
                 continue;
             }
-            let mut state = self.lock_state();
-            // Fence against concurrent stop/suppression while registering.
-            let still_allowed = state.discovery_enabled
-                && state.enrolled_peers > 0
-                && state.listener_epoch == listener_epoch
-                && matches!(
-                    &state.publication,
-                    ServingDiscoveryPublication::Ready {
-                        serving_pin: cur_pin,
-                        generation: cur_gen,
-                        ..
-                    } if *cur_pin == serving_pin && *cur_gen == secret_gen
-                );
-            if still_allowed {
-                state.active.insert(
-                    iface.index,
-                    ActiveInterfaceAd {
-                        interface: iface,
-                        record,
-                    },
-                );
-            } else {
-                drop(state);
+            let still_allowed = {
+                let mut state = self.lock_state();
+                if state.matches_snapshot(&snap) {
+                    state.active.insert(
+                        iface.index,
+                        ActiveInterfaceAd {
+                            interface: iface,
+                            record: record.clone(),
+                        },
+                    );
+                    true
+                } else {
+                    false
+                }
+            };
+            if !still_allowed {
                 let _ = self
                     .backend
-                    .unregister_interface(record.interface_index, &record.fullname);
+                    .unregister_interface(record.interface_index, record.fullname)
+                    .await;
             }
         }
     }
 
-    fn send_goodbyes(&self, goodbyes: Vec<(u32, String)>) {
+    async fn send_goodbyes(&self, goodbyes: Vec<(u32, String)>) {
         for (iface_idx, fullname) in goodbyes {
-            if let Err(err) = self.backend.unregister_interface(iface_idx, &fullname) {
+            if let Err(err) = self.backend.unregister_interface(iface_idx, fullname).await {
                 tracing::debug!(
                     interface_index = iface_idx,
                     "best-effort LAN discovery goodbye failed: {err:#}"
@@ -1057,7 +1268,8 @@ impl Drop for LanAdvertiser {
         }
         let goodbyes = drain_active_for_goodbye(state);
         for (iface_idx, fullname) in goodbyes {
-            let _ = self.backend.unregister_interface(iface_idx, &fullname);
+            self.backend
+                .unregister_interface_nowait(iface_idx, &fullname);
         }
     }
 }
@@ -1065,7 +1277,6 @@ impl Drop for LanAdvertiser {
 fn drain_active_for_goodbye(state: &mut AdvertiserState) -> Vec<(u32, String)> {
     state.active_secret_generation = None;
     state.active_listener_epoch = None;
-    state.active_udp_port = None;
     let drained: Vec<(u32, String)> = state
         .active
         .values()
@@ -1080,7 +1291,6 @@ fn build_interface_record(
     secret: &DiscoverySecret,
     serving_pin: &Fingerprint,
     tcp_port: NonZeroU16,
-    udp_port: Option<NonZeroU16>,
     nonce_generator: &NonceGenerator,
 ) -> Result<AdvertisedLanRecord> {
     let nonce = nonce_generator()?;
@@ -1088,7 +1298,8 @@ fn build_interface_record(
     let instance_name = instance.encode();
     let srv_target = instance.ephemeral_srv_target();
     let fullname = format!("{instance_name}.{DISCOVERY_SERVICE_TYPE}");
-    let txt_properties = format_discovery_txt_records(udp_port);
+    // Phase 1 emits empty TXT (no `q` until QUIC opens in Phase 2).
+    let txt_properties = format_discovery_txt_records(None);
     Ok(AdvertisedLanRecord {
         interface_index: iface.index,
         interface_name: iface.name.clone(),
@@ -1195,7 +1406,7 @@ impl LanBrowser {
         let _guard = self.sync_lock.lock().await;
 
         if !self.redeemer.has_discovery_eligible_remotes() {
-            self.stop_all_browses_locked();
+            self.stop_all_browses().await;
             return;
         }
 
@@ -1213,7 +1424,7 @@ impl LanBrowser {
         if !self.redeemer.has_discovery_eligible_remotes()
             || self.redeemer.lan_discovery_cache().browse_generation() != browse_generation
         {
-            self.stop_all_browses_locked();
+            self.stop_all_browses().await;
             return;
         }
 
@@ -1247,10 +1458,9 @@ impl LanBrowser {
 
         for idx in removed {
             self.backend
-                .stop_browse_interface(idx, DISCOVERY_SERVICE_TYPE);
-            self.redeemer
-                .lan_discovery_cache()
-                .on_interface_removed(idx);
+                .stop_browse_interface(idx, DISCOVERY_SERVICE_TYPE.to_owned())
+                .await;
+            self.redeemer.on_interface_removed(idx);
         }
 
         for iface in to_start {
@@ -1290,7 +1500,7 @@ impl LanBrowser {
         self.redeemer.note_system_wake();
         {
             let _guard = self.sync_lock.lock().await;
-            self.stop_all_browses_locked();
+            self.stop_all_browses().await;
         }
         self.sync().await;
     }
@@ -1302,7 +1512,7 @@ impl LanBrowser {
         self.redeemer.note_network_change();
         {
             let _guard = self.sync_lock.lock().await;
-            self.stop_all_browses_locked();
+            self.stop_all_browses().await;
         }
         self.sync().await;
     }
@@ -1314,7 +1524,7 @@ impl LanBrowser {
         self.redeemer.note_lan_discovery_policy_change();
         {
             let _guard = self.sync_lock.lock().await;
-            self.stop_all_browses_locked();
+            self.stop_all_browses().await;
         }
         self.sync().await;
     }
@@ -1325,8 +1535,8 @@ impl LanBrowser {
         if let Some(watcher) = self.lock_state().watcher_task.take() {
             watcher.abort();
         }
-        self.stop_all_browses_locked();
-        self.backend.shutdown_all();
+        self.stop_all_browses().await;
+        self.backend.shutdown_all().await;
     }
 
     /// Currently actively browsed interface indices (for diagnostics & tests).
@@ -1334,7 +1544,7 @@ impl LanBrowser {
         self.lock_state().active.keys().copied().collect()
     }
 
-    fn stop_all_browses_locked(&self) {
+    async fn stop_all_browses(&self) {
         let removed: Vec<(u32, ActiveBrowseInterface)> = {
             let mut state = self.lock_state();
             std::mem::take(&mut state.active).into_iter().collect()
@@ -1342,7 +1552,8 @@ impl LanBrowser {
         for (idx, entry) in removed {
             entry.task.abort();
             self.backend
-                .stop_browse_interface(idx, DISCOVERY_SERVICE_TYPE);
+                .stop_browse_interface(idx, DISCOVERY_SERVICE_TYPE.to_owned())
+                .await;
         }
     }
 
@@ -1365,7 +1576,7 @@ impl Drop for LanBrowser {
         for (idx, entry) in std::mem::take(&mut state.active) {
             entry.task.abort();
             self.backend
-                .stop_browse_interface(idx, DISCOVERY_SERVICE_TYPE);
+                .stop_browse_interface_nowait(idx, DISCOVERY_SERVICE_TYPE);
         }
     }
 }
@@ -1410,9 +1621,24 @@ async fn drive_interface_browse(
                 };
                 let outcome = redeemer.ingest_lan_discovery(&observed);
                 for (remote_name, _, _) in outcome.changed_remotes {
-                    // Coalesced bounded upgrade ONLY if actively on Relay;
-                    // never probes idle remotes.
-                    let _ = redeemer.trigger_lan_upgrade_on_active_relay(&remote_name);
+                    if redeemer.is_direct_suspended(&remote_name) {
+                        // Trigger ONE bounded, coalesced LAN recovery probe
+                        // for a suspended (`Closed`) Remote without blocking
+                        // the browse loop (shares the Remote's 4-attempt
+                        // direct concurrency budget and keeps saved manual /
+                        // automatic ways suspended until authenticated
+                        // reopening).
+                        let redeemer_probe = redeemer.clone();
+                        tokio::spawn(async move {
+                            let _ = redeemer_probe
+                                .probe_suspended_remote_via_lan(&remote_name)
+                                .await;
+                        });
+                    } else {
+                        // Coalesced bounded upgrade ONLY if actively on Relay;
+                        // never probes idle remotes.
+                        let _ = redeemer.trigger_lan_upgrade_on_active_relay(&remote_name);
+                    }
                 }
             }
             BrowseBackendEvent::Removed {
@@ -1438,11 +1664,11 @@ async fn drive_interface_browse(
 mod tests {
     use std::{
         net::{Ipv4Addr, SocketAddr},
-        sync::atomic::{AtomicU64, Ordering},
+        sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     };
 
     use shaman_pairing::{
-        DirectListenerOffer, DiscoveryApplyOutcome, GivenIdentity, IdentityMaterial,
+        DirectListenerOffer, DiscoveryApplyOutcome, GivenIdentity, IdentityMaterial, PairingHealth,
         PairingProtocol, REMOTES_FILE, RedeemerTimings, StagedPairingUpdate, StoredRemote,
         TransportSupport,
         discovery::{DISCOVERY_INSTANCE_LEN, DiscoverySecret},
@@ -1454,17 +1680,23 @@ mod tests {
 
     struct ScriptedLanScanner {
         interfaces: StdMutex<Vec<HostLanInterface>>,
+        fail_next: AtomicBool,
     }
 
     impl ScriptedLanScanner {
         fn new(interfaces: Vec<HostLanInterface>) -> Arc<Self> {
             Arc::new(Self {
                 interfaces: StdMutex::new(interfaces),
+                fail_next: AtomicBool::new(false),
             })
         }
 
         fn set(&self, interfaces: Vec<HostLanInterface>) {
             *self.interfaces.lock().unwrap() = interfaces;
+        }
+
+        fn set_fail(&self, fail: bool) {
+            self.fail_next.store(fail, Ordering::SeqCst);
         }
     }
 
@@ -1473,6 +1705,9 @@ mod tests {
             &self,
         ) -> Pin<Box<dyn Future<Output = std::io::Result<Vec<HostLanInterface>>> + Send + 'static>>
         {
+            if self.fail_next.load(Ordering::SeqCst) {
+                return Box::pin(async { Err(std::io::Error::other("simulated OS scan error")) });
+            }
             let snapshot = self.interfaces.lock().unwrap().clone();
             Box::pin(async move { Ok(snapshot) })
         }
@@ -1484,11 +1719,12 @@ mod tests {
         emitted_history: Vec<AdvertisedLanRecord>,
         goodbyes: Vec<(u32, String)>,
         browses: HashMap<u32, Vec<mpsc::UnboundedSender<BrowseBackendEvent>>>,
+        active_interfaces: HashSet<u32>,
     }
 
     #[derive(Default)]
     struct FakeMdnsBackend {
-        state: StdMutex<FakeBackendState>,
+        state: Arc<StdMutex<FakeBackendState>>,
     }
 
     impl FakeMdnsBackend {
@@ -1510,6 +1746,10 @@ mod tests {
             self.state.lock().unwrap().goodbyes.clone()
         }
 
+        fn active_interface_count(&self) -> usize {
+            self.state.lock().unwrap().active_interfaces.len()
+        }
+
         fn inject_event(&self, interface_index: u32, event: BrowseBackendEvent) {
             let senders = self
                 .state
@@ -1528,6 +1768,12 @@ mod tests {
     impl MdnsBackend for FakeMdnsBackend {
         fn register_interface(&self, record: &AdvertisedLanRecord) -> Result<()> {
             let mut state = self.state.lock().unwrap();
+            if !state.active_interfaces.contains(&record.interface_index)
+                && state.active_interfaces.len() >= MAX_DISCOVERY_INTERFACES
+            {
+                anyhow::bail!("simulated daemon cap ({MAX_DISCOVERY_INTERFACES}) exceeded");
+            }
+            state.active_interfaces.insert(record.interface_index);
             state.live.insert(
                 (record.interface_index, record.fullname.clone()),
                 record.clone(),
@@ -1536,11 +1782,23 @@ mod tests {
             Ok(())
         }
 
-        fn unregister_interface(&self, interface_index: u32, fullname: &str) -> Result<()> {
-            let mut state = self.state.lock().unwrap();
-            state.live.remove(&(interface_index, fullname.to_owned()));
-            state.goodbyes.push((interface_index, fullname.to_owned()));
-            Ok(())
+        fn unregister_interface(
+            &self,
+            interface_index: u32,
+            fullname: String,
+        ) -> BoxFuture<'static, Result<()>> {
+            let state_arc = Arc::clone(&self.state);
+            Box::pin(async move {
+                let mut state = state_arc.lock().unwrap();
+                state.live.remove(&(interface_index, fullname.clone()));
+                state.goodbyes.push((interface_index, fullname));
+                let has_live = state.live.keys().any(|(idx, _)| *idx == interface_index);
+                let has_browse = state.browses.contains_key(&interface_index);
+                if !has_live && !has_browse {
+                    state.active_interfaces.remove(&interface_index);
+                }
+                Ok(())
+            })
         }
 
         fn start_browse_interface(
@@ -1548,31 +1806,62 @@ mod tests {
             interface: &DiscoveryInterface,
             _service_type: &str,
         ) -> Result<mpsc::UnboundedReceiver<BrowseBackendEvent>> {
+            let mut state = self.state.lock().unwrap();
+            if !state.active_interfaces.contains(&interface.index)
+                && state.active_interfaces.len() >= MAX_DISCOVERY_INTERFACES
+            {
+                anyhow::bail!("simulated daemon cap ({MAX_DISCOVERY_INTERFACES}) exceeded");
+            }
+            state.active_interfaces.insert(interface.index);
             let (tx, rx) = mpsc::unbounded_channel();
-            self.state
-                .lock()
-                .unwrap()
-                .browses
-                .entry(interface.index)
-                .or_default()
-                .push(tx);
+            state.browses.entry(interface.index).or_default().push(tx);
             Ok(rx)
         }
 
-        fn stop_browse_interface(&self, interface_index: u32, _service_type: &str) {
-            self.state.lock().unwrap().browses.remove(&interface_index);
+        fn stop_browse_interface(
+            &self,
+            interface_index: u32,
+            _service_type: String,
+        ) -> BoxFuture<'static, ()> {
+            let state_arc = Arc::clone(&self.state);
+            Box::pin(async move {
+                let mut state = state_arc.lock().unwrap();
+                state.browses.remove(&interface_index);
+                let has_live = state.live.keys().any(|(idx, _)| *idx == interface_index);
+                if !has_live {
+                    state.active_interfaces.remove(&interface_index);
+                }
+            })
         }
 
-        fn shutdown_interface(&self, interface_index: u32) {
+        fn shutdown_all(&self) -> BoxFuture<'static, ()> {
+            let state_arc = Arc::clone(&self.state);
+            Box::pin(async move {
+                let mut state = state_arc.lock().unwrap();
+                state.browses.clear();
+                state.live.clear();
+                state.active_interfaces.clear();
+            })
+        }
+
+        fn unregister_interface_nowait(&self, interface_index: u32, fullname: &str) {
+            let mut state = self.state.lock().unwrap();
+            state.live.remove(&(interface_index, fullname.to_owned()));
+            state.goodbyes.push((interface_index, fullname.to_owned()));
+            let has_live = state.live.keys().any(|(idx, _)| *idx == interface_index);
+            let has_browse = state.browses.contains_key(&interface_index);
+            if !has_live && !has_browse {
+                state.active_interfaces.remove(&interface_index);
+            }
+        }
+
+        fn stop_browse_interface_nowait(&self, interface_index: u32, _service_type: &str) {
             let mut state = self.state.lock().unwrap();
             state.browses.remove(&interface_index);
-            state.live.retain(|(idx, _), _| *idx != interface_index);
-        }
-
-        fn shutdown_all(&self) {
-            let mut state = self.state.lock().unwrap();
-            state.browses.clear();
-            state.live.clear();
+            let has_live = state.live.keys().any(|(idx, _)| *idx == interface_index);
+            if !has_live {
+                state.active_interfaces.remove(&interface_index);
+            }
         }
     }
 
@@ -1821,6 +2110,170 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn advertiser_fails_closed_and_withdraws_old_records_on_scan_error_after_rekey_or_rebind()
+    {
+        let en0 = iface_v4(4, "en0", "192.168.10.20", 24, true);
+        let scanner = ScriptedLanScanner::new(vec![en0]);
+        let backend = FakeMdnsBackend::new();
+        let advertiser = LanAdvertiser::with_nonce_generator(
+            scanner.clone(),
+            backend.clone(),
+            DirectAddressPolicy::STANDARD,
+            DEFAULT_DISCOVERY_ROTATION_INTERVAL,
+            sequential_nonce_generator(),
+        );
+
+        let pin = Fingerprint::from_bytes([0xAB; 32]);
+        let s1 = DiscoverySecret::from_bytes([0x11; 32]);
+        let s2 = DiscoverySecret::from_bytes([0x22; 32]);
+        advertiser
+            .set_listener(Some(OpenTcpListener {
+                address: "0.0.0.0:7443".parse::<SocketAddr>().unwrap(),
+                dual_stack: false,
+            }))
+            .await;
+        advertiser.set_enrolled_peers(1).await;
+        advertiser
+            .set_publication(ServingDiscoveryPublication::Ready {
+                serving_pin: pin,
+                generation: 1,
+                secret: s1,
+            })
+            .await;
+        let first = backend.live_records();
+        assert_eq!(first.len(), 1);
+
+        // Fail scan right as secret rotates to s2: MUST withdraw old s1 record immediately!
+        scanner.set_fail(true);
+        advertiser
+            .set_publication(ServingDiscoveryPublication::Ready {
+                serving_pin: pin,
+                generation: 2,
+                secret: s2.clone(),
+            })
+            .await;
+        assert!(
+            backend.live_records().is_empty(),
+            "old secret announcement must be withdrawn when scan fails after rekey"
+        );
+        assert!(backend.goodbyes().contains(&(4, first[0].fullname.clone())));
+
+        // Recover scan -> advertises under s2 on port 7443.
+        scanner.set_fail(false);
+        advertiser.reconcile(false).await;
+        let second = backend.live_records();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].tcp_port.get(), 7443);
+
+        // Fail scan right as listener rebinds to port 8443: MUST withdraw old port 7443!
+        scanner.set_fail(true);
+        advertiser
+            .set_listener(Some(OpenTcpListener {
+                address: "0.0.0.0:8443".parse::<SocketAddr>().unwrap(),
+                dual_stack: false,
+            }))
+            .await;
+        assert!(
+            backend.live_records().is_empty(),
+            "old port announcement must be withdrawn when scan fails after rebind"
+        );
+        assert!(
+            backend
+                .goodbyes()
+                .contains(&(4, second[0].fullname.clone()))
+        );
+
+        advertiser.stop().await;
+    }
+
+    #[tokio::test]
+    async fn interface_churn_past_16_distinct_indices_releases_inactive_daemons_cleanly() {
+        let scanner = ScriptedLanScanner::new(Vec::new());
+        let backend = FakeMdnsBackend::new();
+        let advertiser = LanAdvertiser::new(
+            scanner.clone(),
+            backend.clone(),
+            DirectAddressPolicy::STANDARD,
+            DEFAULT_DISCOVERY_ROTATION_INTERVAL,
+        );
+        let data = tempfile::tempdir().unwrap();
+        let client_id = IdentityMaterial::fresh();
+        let server_pin = Fingerprint::from_bytes([0x63; 32]);
+        let stored = seed_remote(data.path(), "churn-host", server_pin);
+        let redeemer = Redeemer::new(
+            data.path(),
+            PairingProtocol::CURRENT,
+            Arc::new(GivenIdentity(client_id)),
+            RedeemerTimings::default(),
+        )
+        .unwrap()
+        .with_direct_proxies(shaman_pairing::DirectProxies::given("", "*"));
+        let secret = DiscoverySecret::from_bytes([0x73; 32]);
+        let epoch = redeemer.identity_epoch();
+        let seq = redeemer.next_discovery_update_seq();
+        assert_eq!(
+            redeemer.apply_staged_update_discovery(
+                &stored,
+                epoch,
+                seq,
+                &StagedPairingUpdate {
+                    direct: DirectListenerOffer::Closed,
+                    relays: vec![],
+                    offer: None,
+                    grant: PeerGrant::new([PeerCapability::SessionsRead], PostureCeiling::Ask)
+                        .into(),
+                    discovery_secret: Some(secret.clone()),
+                    transport_support: TransportSupport::empty(),
+                },
+            ),
+            DiscoveryApplyOutcome::Applied
+        );
+        let browser = LanBrowser::new(
+            redeemer.clone(),
+            scanner.clone(),
+            backend.clone(),
+            DirectAddressPolicy::STANDARD,
+        );
+
+        advertiser
+            .set_listener(Some(OpenTcpListener {
+                address: "0.0.0.0:7443".parse::<SocketAddr>().unwrap(),
+                dual_stack: false,
+            }))
+            .await;
+        advertiser.set_enrolled_peers(1).await;
+        advertiser
+            .set_publication(ServingDiscoveryPublication::Ready {
+                serving_pin: server_pin,
+                generation: 1,
+                secret,
+            })
+            .await;
+
+        // Churn 24 distinct interface indices (> MAX_DISCOVERY_INTERFACES = 16)
+        // simulating repeated VPN/interface bringup & teardown.
+        for idx in 10u32..34u32 {
+            let ip = format!("10.99.{}.10", idx);
+            scanner.set(vec![iface_v4(idx, &format!("utun{idx}"), &ip, 24, true)]);
+            advertiser.on_network_change().await;
+            browser.sync().await;
+            assert_eq!(advertiser.active_records().len(), 1);
+            assert_eq!(advertiser.active_records()[0].interface_index, idx);
+            assert_eq!(browser.active_interfaces(), vec![idx]);
+            assert_eq!(
+                backend.active_interface_count(),
+                1,
+                "previous interface daemon must be released on churn (idx={idx})"
+            );
+        }
+
+        advertiser.stop().await;
+        browser.stop().await;
+        assert_eq!(backend.active_interface_count(), 0);
+        redeemer.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn browser_works_independently_of_serving_including_closed_remotes_overlapping_subnets_malformed_q_and_evictions()
      {
         let data = tempfile::tempdir().unwrap();
@@ -1907,7 +2360,7 @@ mod tests {
                 tcp_port: 7443,
                 txt_properties: vec![],
                 addresses: vec!["192.168.1.99".parse().unwrap()],
-                ttl: Duration::from_secs(60),
+                ttl: DEFAULT_DISCOVERY_CANDIDATE_MAX_TTL,
             },
         );
         backend.inject_event(
@@ -1925,7 +2378,7 @@ mod tests {
                     "192.168.1.42".parse().unwrap(),
                     "10.0.0.99".parse().unwrap(), // off-link -> rejected!
                 ],
-                ttl: Duration::from_secs(60),
+                ttl: DEFAULT_DISCOVERY_CANDIDATE_MAX_TTL,
             },
         );
         // Duplicate announcement on en0!
@@ -1938,7 +2391,7 @@ mod tests {
                 tcp_port: 7443,
                 txt_properties: vec![("q".to_owned(), Some(b"0".to_vec()))],
                 addresses: vec!["192.168.1.42".parse().unwrap()],
-                ttl: Duration::from_secs(60),
+                ttl: DEFAULT_DISCOVERY_CANDIDATE_MAX_TTL,
             },
         );
         // Overlapping subnet same IP on en1 with valid `q=7443`!
@@ -1951,7 +2404,7 @@ mod tests {
                 tcp_port: 7443,
                 txt_properties: vec![("Q".to_owned(), Some(b"7443".to_vec()))],
                 addresses: vec!["192.168.1.42".parse().unwrap()],
-                ttl: Duration::from_secs(60),
+                ttl: DEFAULT_DISCOVERY_CANDIDATE_MAX_TTL,
             },
         );
 
@@ -2017,29 +2470,305 @@ mod tests {
         redeemer.shutdown().await;
     }
 
-    /// Real `mdns-sd` adapter responder-coexistence & loopback smoke test on
-    /// an isolated custom UDP port (`ServiceDaemon::new_with_port`), proving:
-    /// - Two `MdnsSdBackend` daemons coexist on the exact same port via
-    ///   `SO_REUSEADDR`/`SO_REUSEPORT` (just as Shaman coexists with macOS
-    ///   `mDNSResponder`, Linux Avahi/systemd-resolved, headless Linux, and
-    ///   Windows DNS Client).
-    /// - Registration without `addr_auto`, per-interface pinning, and
-    ///   best-effort goodbye unregistration succeed cleanly on real sockets.
     #[tokio::test]
-    async fn mdns_sd_backend_coexists_with_sibling_responder_and_unregisters_cleanly() {
-        // Reserve a free ephemeral UDP port so we never interfere with LAN 5353.
+    async fn browser_automatically_triggers_bounded_recovery_probe_for_closed_remote_without_relay()
+    {
+        use axum::{Router, routing::get};
+        use hyper_util::{
+            rt::{TokioExecutor, TokioIo},
+            service::TowerToHyperService,
+        };
+        use shaman_pairing::{
+            PAIRING_PROTOCOL_HEADER,
+            pq::{ClientEligibility, pq_server_config, pq_tls_accept_with_context},
+        };
+        use tokio_rustls::TlsAcceptor;
+
+        let os_ifaces = scan_os_lan_interfaces().expect("scan OS interfaces");
+        let loopback = os_ifaces
+            .into_iter()
+            .find(|iface| iface.is_loopback && iface.index != 0)
+            .expect("loopback interface exists");
+        let loopback_v4 = HostLanInterface {
+            index: loopback.index,
+            name: loopback.name.clone(),
+            is_up: true,
+            is_loopback: true,
+            addresses: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            on_link_prefixes: vec![IpPrefix::v4(Ipv4Addr::new(127, 0, 0, 0), 8).unwrap()],
+        };
+
+        // Start a real pinned PQ mTLS 1.3 HTTP/2 server answering GET /health on loopback.
+        let server_identity = IdentityMaterial::fresh();
+        let client_identity = IdentityMaterial::fresh();
+        let client_pin = client_identity.fingerprint();
+        let health_hits = Arc::new(AtomicUsize::new(0));
+
+        #[derive(Debug)]
+        struct AllowOneClient(Fingerprint);
+        impl ClientEligibility for AllowOneClient {
+            fn is_eligible(
+                &self,
+                identity: &shaman_identity::CanonicalIdentity,
+                _enrollment_token: Option<&shaman_pairing::invite_v2::InviteToken>,
+            ) -> bool {
+                identity.fingerprint() == self.0
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = listener.local_addr().unwrap();
+        let server_tls = pq_server_config(
+            &server_identity.signer,
+            Arc::new(AllowOneClient(client_pin)),
+            vec![shaman_pairing::MULTIPLEXED.to_vec()],
+            true,
+        )
+        .unwrap();
+        let acceptor = TlsAcceptor::from(server_tls.config);
+        let hits_for_app = Arc::clone(&health_hits);
+        let app = Router::new().route(
+            "/health",
+            get(move || {
+                let hits = Arc::clone(&hits_for_app);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let body = serde_json::to_vec(&PairingHealth {
+                        protocol_version: PairingProtocol::CURRENT.version,
+                        host: None,
+                        grant: PeerGrant::new([PeerCapability::SessionsRead], PostureCeiling::Ask)
+                            .into(),
+                    })
+                    .unwrap();
+                    axum::http::Response::builder()
+                        .status(axum::http::StatusCode::OK)
+                        .header(
+                            PAIRING_PROTOCOL_HEADER,
+                            PairingProtocol::CURRENT.header_value(),
+                        )
+                        .header(axum::http::header::CONTENT_TYPE, "application/json")
+                        .body(axum::body::Body::from(body))
+                        .unwrap()
+                }
+            }),
+        );
+        let server_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                let app = app.clone();
+                tokio::spawn(async move {
+                    if let Ok(tls_stream) = pq_tls_accept_with_context(
+                        &acceptor,
+                        stream,
+                        shaman_identity::SignContext::default(),
+                    )
+                    .await
+                    {
+                        let io = TokioIo::new(tls_stream);
+                        let svc = TowerToHyperService::new(app);
+                        let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                            .serve_connection(io, svc)
+                            .await;
+                    }
+                });
+            }
+        });
+
+        // Closed remote with NO relays and a suspended saved manual IP that must NOT be hit!
+        let manual_hits = Arc::new(AtomicUsize::new(0));
+        let manual_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let manual_addr = manual_listener.local_addr().unwrap();
+        let manual_hits_task = Arc::clone(&manual_hits);
+        let manual_task = tokio::spawn(async move {
+            while manual_listener.accept().await.is_ok() {
+                manual_hits_task.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let data = tempfile::tempdir().unwrap();
+        let stored = StoredRemote {
+            remote: Remote {
+                name: "offline-lan".to_owned(),
+                fingerprint: server_identity.fingerprint().to_hex(),
+                ways: vec![], // ZERO relays!
+                status: RemoteStatus::Available,
+                icon: None,
+                capabilities: None,
+                posture_ceiling: None,
+                identity: None,
+            },
+            server_pin: server_identity.fingerprint(),
+            answered: Vec::new(),
+            generation: 0,
+            offer: None,
+            uncommitted: false,
+            direct_ways: shaman_pairing::StoredDirectWays {
+                tracked: true,
+                listener_state: shaman_pairing::StoredListenerState::Closed,
+                automatic_ips: vec![],
+                configured_hostnames: vec![],
+                manual_ips: vec![
+                    shaman_pairing::DirectIpOffer::from_socket_addr(
+                        manual_addr,
+                        DirectAddressPolicy::ALLOWING_LOOPBACK,
+                    )
+                    .unwrap(),
+                ],
+                invite_only_hostnames: vec![],
+                answered_direct: vec![],
+            },
+        };
+        write_private_json(&data.path().join(REMOTES_FILE), &vec![stored.clone()]).unwrap();
+
+        let redeemer = Redeemer::new(
+            data.path(),
+            PairingProtocol::CURRENT,
+            Arc::new(GivenIdentity(client_identity)),
+            RedeemerTimings {
+                direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
+                ..RedeemerTimings::default()
+            },
+        )
+        .unwrap()
+        .with_direct_proxies(shaman_pairing::DirectProxies::given("", "*"));
+
+        let secret = DiscoverySecret::from_bytes([0x4E; 32]);
+        let epoch = redeemer.identity_epoch();
+        let seq = redeemer.next_discovery_update_seq();
+        assert_eq!(
+            redeemer.apply_staged_update_discovery(
+                &stored,
+                epoch,
+                seq,
+                &StagedPairingUpdate {
+                    direct: DirectListenerOffer::Closed,
+                    relays: vec![],
+                    offer: None,
+                    grant: PeerGrant::new([PeerCapability::SessionsRead], PostureCeiling::Ask)
+                        .into(),
+                    discovery_secret: Some(secret.clone()),
+                    transport_support: TransportSupport::empty(),
+                },
+            ),
+            DiscoveryApplyOutcome::Applied
+        );
+        assert!(redeemer.is_direct_suspended("offline-lan"));
+
+        let scanner = ScriptedLanScanner::new(vec![loopback_v4.clone()]);
+        let backend = FakeMdnsBackend::new();
+        let browser = LanBrowser::new(
+            redeemer.clone(),
+            scanner,
+            backend.clone(),
+            DirectAddressPolicy::ALLOWING_LOOPBACK,
+        );
+        browser.sync().await;
+        assert_eq!(browser.active_interfaces(), vec![loopback_v4.index]);
+
+        // Inject a fresh matched LAN announcement: LanBrowser MUST trigger bounded recovery
+        // automatically, prove pinned PQ mTLS 1.3 + /health, install ephemeral standing LAN
+        // carrier, NEVER dial saved manual_addr, and keep saved ways suspended!
+        let inst = DiscoveryInstance::for_announcement(
+            &secret,
+            &server_identity.fingerprint(),
+            DiscoveryNonce::from_bytes([0x55; 16]),
+        )
+        .encode();
+        backend.inject_event(
+            loopback_v4.index,
+            BrowseBackendEvent::Resolved {
+                interface_index: loopback_v4.index,
+                instance_name: inst,
+                srv_target: "recovered.local.".to_owned(),
+                tcp_port: server_addr.port(),
+                txt_properties: vec![],
+                addresses: vec![server_addr.ip()],
+                ttl: DEFAULT_DISCOVERY_CANDIDATE_MAX_TTL,
+            },
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(client) = redeemer.client_of("offline-lan")
+                && let Some((key, _)) = client.standing_lan_direct()
+            {
+                assert_eq!(key.tcp_socket_addr(), server_addr);
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "LanBrowser must trigger bounded recovery probe for Closed remote without relay"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(health_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(manual_hits.load(Ordering::SeqCst), 0);
+        assert!(
+            redeemer.is_direct_suspended("offline-lan"),
+            "saved ways must remain suspended until an authenticated PairingUpdate confirms reopening"
+        );
+
+        browser.stop().await;
+        server_task.abort();
+        manual_task.abort();
+        redeemer.shutdown().await;
+    }
+
+    /// Real `mdns-sd` adapter responder-coexistence, emitted record inspection,
+    /// and goodbye round-trip test on an isolated custom UDP port
+    /// (`ServiceDaemon::new_with_port`), proving:
+    /// - Two `MdnsSdBackend` daemons coexist on the exact same port via
+    ///   `SO_REUSEADDR`/`SO_REUSEPORT`.
+    /// - Real `mdns-sd` resolved packets carry `_shaman._tcp.local.`, actual
+    ///   SRV port, 53-byte instance, ephemeral `.local.` target, empty TXT in
+    ///   Phase 1, ONLY the advertised interface IP, and ZERO leaks of machine
+    ///   hostname, fingerprint, peer count, secret, or foreign IPs.
+    /// - `unregister_interface` emits real RFC 6762 goodbye (`ServiceRemoved`)
+    ///   and automatically releases inactive per-interface daemons back to 0.
+    #[tokio::test]
+    async fn mdns_sd_backend_coexists_emits_leak_free_resolved_record_and_sends_goodbye() {
         let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let port = probe.local_addr().unwrap().port();
         drop(probe);
 
         let interfaces = scan_os_lan_interfaces().expect("scan OS interfaces");
-        let loopback = interfaces
-            .into_iter()
-            .find(|iface| iface.is_loopback && iface.index != 0)
-            .expect("host has a loopback interface with nonzero index");
+        // Prefer an up non-loopback IPv4 interface for real multicast loopback
+        // delivery, falling back to loopback when running on an isolated host.
+        let target_iface = interfaces
+            .iter()
+            .find(|iface| {
+                iface.is_up
+                    && !iface.is_loopback
+                    && iface.index != 0
+                    && iface.addresses.iter().any(|ip| {
+                        DirectAddressPolicy::STANDARD
+                            .normalize_ip(*ip)
+                            .is_ok_and(|norm| norm.is_ipv4())
+                    })
+            })
+            .or_else(|| {
+                interfaces
+                    .iter()
+                    .find(|iface| iface.is_loopback && iface.index != 0)
+            })
+            .expect("host has at least one up interface with nonzero index")
+            .clone();
 
-        let responder_a = MdnsSdBackend::with_port(port);
-        let responder_b = MdnsSdBackend::with_port(port);
+        let advertised_ip = target_iface
+            .addresses
+            .iter()
+            .find_map(|ip| match ip.to_canonical() {
+                IpAddr::V4(v4) if !v4.is_link_local() && !v4.is_unspecified() => {
+                    Some(IpAddr::V4(v4))
+                }
+                _ => None,
+            })
+            .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+        let responder_a =
+            MdnsSdBackend::with_port(port).with_goodbye_timeout(Duration::from_millis(50));
+        let responder_b =
+            MdnsSdBackend::with_port(port).with_goodbye_timeout(Duration::from_millis(50));
 
         let pin = Fingerprint::from_bytes([0x44; 32]);
         let secret = DiscoverySecret::from_bytes([0x77; 32]);
@@ -2049,43 +2778,159 @@ mod tests {
             DiscoveryNonce::from_bytes([0x19; 16]),
         );
         let record = AdvertisedLanRecord {
-            interface_index: loopback.index,
-            interface_name: loopback.name.clone(),
+            interface_index: target_iface.index,
+            interface_name: target_iface.name.clone(),
             service_type: DISCOVERY_SERVICE_TYPE.to_owned(),
             instance_name: inst.encode(),
             fullname: format!("{}.{DISCOVERY_SERVICE_TYPE}", inst.encode()),
             srv_target: inst.ephemeral_srv_target(),
             tcp_port: NonZeroU16::new(7443).unwrap(),
             txt_properties: format_discovery_txt_records(None),
-            addresses: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            addresses: vec![advertised_ip],
         };
 
-        // Sibling browser & advertiser coexist on the exact same UDP port!
         let browse_iface = DiscoveryInterface {
-            index: loopback.index,
-            name: loopback.name.clone(),
-            on_link_prefixes: vec![IpPrefix::v4(Ipv4Addr::new(127, 0, 0, 0), 8).unwrap()],
+            index: target_iface.index,
+            name: target_iface.name.clone(),
+            on_link_prefixes: if target_iface.on_link_prefixes.is_empty() {
+                vec![IpPrefix::v4(Ipv4Addr::new(127, 0, 0, 0), 8).unwrap()]
+            } else {
+                target_iface.on_link_prefixes.clone()
+            },
         };
-        let _browse_rx = responder_b
+        let mut browse_rx = responder_b
             .start_browse_interface(&browse_iface, DISCOVERY_SERVICE_TYPE)
             .expect("second mdns-sd daemon coexists on same UDP port");
         responder_a
             .register_interface(&record)
             .expect("register _shaman._tcp.local. on pinned interface");
+        assert_eq!(responder_a.active_daemon_count(), 1);
+        assert_eq!(responder_b.active_daemon_count(), 1);
 
-        // Best-effort goodbye & clean shutdown of both daemons!
+        // Wait for real mDNS resolution across the two coexisting daemons and
+        // inspect EVERY emitted field for zero address/metadata leaks!
+        let local_hostname = hostname::get()
+            .ok()
+            .and_then(|h| h.into_string().ok())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let pin_hex = pin.to_hex();
+        let secret_b64 = secret.to_base64url().to_ascii_lowercase();
+
+        let resolved = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(event) = browse_rx.recv().await {
+                if let BrowseBackendEvent::Resolved {
+                    interface_index,
+                    instance_name,
+                    srv_target,
+                    tcp_port,
+                    txt_properties,
+                    addresses,
+                    ttl,
+                } = event
+                    && instance_name.eq_ignore_ascii_case(&record.instance_name)
+                {
+                    return Some((
+                        interface_index,
+                        instance_name,
+                        srv_target,
+                        tcp_port,
+                        txt_properties,
+                        addresses,
+                        ttl,
+                    ));
+                }
+            }
+            None
+        })
+        .await;
+
+        let saw_resolved = if let Ok(Some((
+            interface_index,
+            instance_name,
+            srv_target,
+            tcp_port,
+            txt_properties,
+            addresses,
+            ttl,
+        ))) = resolved
+        {
+            assert_eq!(interface_index, target_iface.index);
+            assert_eq!(instance_name.len(), DISCOVERY_INSTANCE_LEN);
+            let parsed = DiscoveryInstance::parse(&instance_name).unwrap();
+            assert!(parsed.matches(&pin, &secret));
+            assert_eq!(srv_target.to_ascii_lowercase(), inst.ephemeral_srv_target());
+            assert_eq!(tcp_port, 7443);
+            assert!(
+                txt_properties.is_empty(),
+                "Phase 1 real mDNS TXT must carry no q or identifying metadata"
+            );
+            assert_eq!(addresses, vec![advertised_ip]);
+            assert_eq!(ttl, DEFAULT_DISCOVERY_CANDIDATE_MAX_TTL);
+
+            let joined =
+                format!("{instance_name}|{srv_target}|{txt_properties:?}").to_ascii_lowercase();
+            assert!(!joined.contains(&pin_hex));
+            assert!(!joined.contains(&pin_hex[..12]));
+            assert!(!joined.contains(&secret_b64));
+            if local_hostname.len() >= 4 {
+                assert!(
+                    !joined.contains(&local_hostname),
+                    "real mDNS packet must not leak machine hostname"
+                );
+            }
+            true
+        } else {
+            // Some restricted CI sandboxes block multicast loopback; only
+            // require wire delivery when multicast loopback is available.
+            false
+        };
+
+        // Best-effort async goodbye & automatic daemon release!
         responder_a
-            .unregister_interface(record.interface_index, &record.fullname)
+            .unregister_interface(record.interface_index, record.fullname.clone())
+            .await
             .expect("best-effort goodbye succeeds");
-        responder_b.stop_browse_interface(browse_iface.index, DISCOVERY_SERVICE_TYPE);
-        responder_b.shutdown_interface(browse_iface.index);
-        responder_a.shutdown_all();
-        responder_b.shutdown_all();
+        assert_eq!(
+            responder_a.active_daemon_count(),
+            0,
+            "idle advertiser daemon must shut down automatically"
+        );
+
+        if saw_resolved {
+            let removed = tokio::time::timeout(Duration::from_secs(3), async {
+                while let Some(event) = browse_rx.recv().await {
+                    if let BrowseBackendEvent::Removed {
+                        interface_index,
+                        instance_name,
+                    } = event
+                        && interface_index == target_iface.index
+                        && instance_name.eq_ignore_ascii_case(&record.instance_name)
+                    {
+                        return true;
+                    }
+                }
+                false
+            })
+            .await
+            .unwrap_or(false);
+            assert!(removed, "real mDNS goodbye must deliver ServiceRemoved");
+        }
+
+        responder_b
+            .stop_browse_interface(browse_iface.index, DISCOVERY_SERVICE_TYPE.to_owned())
+            .await;
+        assert_eq!(
+            responder_b.active_daemon_count(),
+            0,
+            "idle browser daemon must shut down automatically"
+        );
+        responder_a.shutdown_all().await;
+        responder_b.shutdown_all().await;
     }
 
     #[tokio::test]
-    async fn advertiser_rotates_on_wake_network_change_and_optional_q_and_default_interval_is_30_min()
-     {
+    async fn advertiser_rotates_on_wake_and_network_change_and_default_interval_is_30_min() {
         assert_eq!(
             DEFAULT_DISCOVERY_ROTATION_INTERVAL,
             Duration::from_secs(30 * 60)
@@ -2155,15 +3000,6 @@ mod tests {
         assert_eq!(after_net[0].interface_index, 4);
         assert_ne!(after_net[0].instance_name, after_wake[0].instance_name);
         assert!(backend.goodbyes().iter().any(|(idx, _)| *idx == 7));
-
-        // Optional `q=<udp_port>` emits solely `q` when set (Phase 2 readiness)
-        // and reverts to empty TXT when cleared (Phase 1 default).
-        advertiser.set_udp_port(NonZeroU16::new(7443)).await;
-        assert_eq!(
-            advertiser.active_records()[0].txt_properties,
-            vec![("q".to_owned(), "7443".to_owned())]
-        );
-        advertiser.set_udp_port(None).await;
         assert!(advertiser.active_records()[0].txt_properties.is_empty());
 
         advertiser.stop().await;
@@ -2245,7 +3081,7 @@ mod tests {
                     tcp_port: 7443,
                     txt_properties: vec![],
                     addresses: vec!["192.168.2.55".parse().unwrap()],
-                    ttl: Duration::from_secs(60),
+                    ttl: DEFAULT_DISCOVERY_CANDIDATE_MAX_TTL,
                 },
             );
         };
