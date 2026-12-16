@@ -1264,9 +1264,11 @@ impl<H: RelayHooks> RelayClient<H> {
     /// restart too, until it takes the proof with a Login that stands again.
     pub fn observe(&self, address: &str, observed: Observed) {
         let mut relays = self.lock();
+        // An aborted connection may already be waiting for this lock when
+        // rotation or reset forgets the login. Only a fresh login can put it back.
         let Some(index) = relays
             .iter()
-            .position(|held| held.stored.address == address)
+            .position(|held| held.stored.address == address && held.stored.logged_in)
         else {
             return;
         };
@@ -1885,6 +1887,31 @@ mod tests {
             .expect("the client opened a connection to the stand-in")
             .expect("the stand-in is still listening");
         assert_eq!(named, Some(fingerprint));
+    }
+
+    /// A connection being stopped can already be waiting for the relay lock
+    /// when identity rotation clears its login.
+    #[tokio::test]
+    async fn a_late_observation_cannot_change_a_forgotten_login() {
+        let directory = tempfile::tempdir().unwrap();
+        let relays = client(directory.path());
+        let address = "https://relay.example.com";
+        let account = RelayAccount {
+            provider: "scripted".to_owned(),
+            username: "octocat".to_owned(),
+        };
+        relays.add(address, |_| ()).unwrap();
+        let logged_out = stored(directory.path());
+        relays.logged_in(address, account.clone()).unwrap();
+        assert_eq!(relays.forget_every_login().await.unwrap(), 1);
+
+        for late in [Observed::LoginNeeded, Observed::LoggedIn(account)] {
+            relays.observe(address, late);
+            assert_eq!(stored(directory.path()), logged_out);
+            let held = relays.lock();
+            assert_eq!(held[0].state(), RelayState::LoginNeeded);
+            assert!(held[0].account().is_none());
+        }
     }
 
     /// What a Server's Serving layer stores on an entry survives every write
