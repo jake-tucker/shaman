@@ -121,7 +121,8 @@ impl HostedServer {
         let timings = ServerTimings {
             shutdown_grace: Duration::from_millis(5),
             ..timings
-        };
+        }
+        .with_loopback_direct_ways();
         let (server, provider, runtime) =
             Self::spawn(&config, &timings, &hosted, git_configuration.as_deref()).await;
         Self {

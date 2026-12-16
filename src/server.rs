@@ -348,6 +348,16 @@ pub struct ServerTimings {
     /// another machine. It never does, but for tests whose Servers are all on
     /// one machine.
     pub pair_back_offers_loopback: bool,
+    /// Whether direct ways pointing to loopback (`127.0.0.0/8`, `::1`) are
+    /// accepted in manual invites, stored records, and dialling. Always `false`
+    /// in production; enabled only by single-machine test harnesses.
+    pub allow_loopback_direct_ways: bool,
+    /// Periodic refresh interval for enumerating direct addresses while a
+    /// wildcard Serving TCP listener is open (defaults to 5 seconds).
+    pub direct_address_refresh_interval: Duration,
+    /// Injectable OS interface scanner for the Serving TCP listener's live
+    /// direct addresses (`None` uses the production `if_addrs` scanner).
+    pub direct_address_scanner: Option<SharedInterfaceScanner>,
     /// The protocol the Server speaks across its Pairings, as a Peer and as
     /// a Serving Server: its version and its floor, injectable so a test can
     /// stand a Server at any release.
@@ -574,6 +584,10 @@ impl Default for ServerTimings {
             pair_back_invite_ttl: Duration::from_secs(2 * 60),
             pair_back_retry_interval: Duration::from_secs(60),
             pair_back_offers_loopback: false,
+            allow_loopback_direct_ways: false,
+            direct_address_refresh_interval:
+                crate::serving::DEFAULT_DIRECT_ADDRESS_REFRESH_INTERVAL,
+            direct_address_scanner: None,
             pairing_protocol: PairingProtocol::CURRENT,
             direct_proxies: DirectProxies::from_environment(),
             identity_store_timeout: crate::serving::IDENTITY_STORE_TIMEOUT,
@@ -623,6 +637,23 @@ impl Default for ServerTimings {
             identity_test_override: None,
             interactive_pairing_hook: None,
         }
+    }
+}
+
+pub use crate::serving::{
+    DEFAULT_DIRECT_ADDRESS_REFRESH_INTERVAL, InterfaceAddress, InterfaceScanner,
+};
+
+/// Wrapper around `Arc<dyn InterfaceScanner>` implementing `Debug` so
+/// [`ServerTimings`] retains `#[derive(Clone, Debug)]`.
+#[derive(Clone)]
+pub struct SharedInterfaceScanner(pub Arc<dyn crate::serving::InterfaceScanner>);
+
+impl std::fmt::Debug for SharedInterfaceScanner {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SharedInterfaceScanner")
+            .finish_non_exhaustive()
     }
 }
 
@@ -850,6 +881,32 @@ impl ServerTimings {
     /// tests whose Servers are all on one machine.
     pub fn with_pair_back_offering_loopback(mut self) -> Self {
         self.pair_back_offers_loopback = true;
+        self.allow_loopback_direct_ways = true;
+        self
+    }
+
+    /// Permits loopback direct ways (`127.0.0.0/8`, `::1`) in manual invites,
+    /// stored records, and dialling for single-machine integration test
+    /// harnesses without offering loopback automatically from the listener.
+    pub fn with_loopback_direct_ways(mut self) -> Self {
+        self.allow_loopback_direct_ways = true;
+        self
+    }
+
+    /// Injects the periodic refresh interval used while a wildcard Serving TCP
+    /// listener is open (defaults to 5 seconds).
+    pub fn with_direct_address_refresh_interval(mut self, interval: Duration) -> Self {
+        self.direct_address_refresh_interval = interval;
+        self
+    }
+
+    /// Injects the interface scanner used by the Serving TCP listener's live
+    /// direct-address source.
+    pub fn with_direct_address_scanner(
+        mut self,
+        scanner: Arc<dyn crate::serving::InterfaceScanner>,
+    ) -> Self {
+        self.direct_address_scanner = Some(SharedInterfaceScanner(scanner));
         self
     }
 
@@ -2265,7 +2322,13 @@ async fn started(
         .as_ref()
         .map(|shared| shared.0.clone())
         .unwrap_or_else(crate::pairing::platform_wsl_transport);
-    let serving = ServingController::new(
+    let direct_address_policy =
+        if timings.allow_loopback_direct_ways || timings.pair_back_offers_loopback {
+            crate::pairing::DirectAddressPolicy::ALLOWING_LOOPBACK
+        } else {
+            crate::pairing::DirectAddressPolicy::STANDARD
+        };
+    let mut serving = ServingController::new(
         identity,
         |identity| {
             let redeemer = crate::pairing::Redeemer::new(
@@ -2279,6 +2342,7 @@ async fn started(
                     keepalive,
                     withdrawal_timeout: timings.remote_withdrawal_timeout,
                     told_relays_store_interval: timings.told_relays_store_interval,
+                    direct_address_policy,
                 },
             )?
             .with_awaited(
@@ -2299,9 +2363,13 @@ async fn started(
         timings.pair_back_invite_ttl,
         timings.pair_back_retry_interval,
     )
+    .with_direct_address_refresh_interval(timings.direct_address_refresh_interval)
     .offering_loopback(timings.pair_back_offers_loopback)
     .with_keepalive(keepalive)
     .with_wsl_transport(wsl_transport);
+    if let Some(scanner) = timings.direct_address_scanner.as_ref() {
+        serving = serving.with_direct_address_scanner(scanner.0.clone());
+    }
     let relays = crate::relays::RelayController::new(
         config.data_dir(),
         crate::paths::workspace_paths_from_home(config.home_dir().as_deref()),

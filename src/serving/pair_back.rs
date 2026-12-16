@@ -37,15 +37,16 @@ use bytes::Bytes;
 use http_body_util::Full;
 use serde::{Deserialize, Serialize};
 use shaman_identity::Fingerprint;
-use shaman_pairing::invite_v2::InviteToken;
+use shaman_pairing::{DirectAddressPolicy, invite_v2::InviteToken};
 use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::{
-    GivenRelays, IdentityKey, InviteLedger, IssuedToken, MAX_PEER_NAME_CHARS, PEERS_FILE,
-    PairingFailure, PeerRecords, ServingConnectionInfo, ServingController, ServingState,
-    ServingStretch, StoredPeer, TokenState, Way, WslListenerState, failure_response, invite_text,
-    new_token, parse_invite,
+    DirectAddressMonitor, GivenRelays, IdentityKey, InviteLedger, IssuedToken, MAX_PEER_NAME_CHARS,
+    PEERS_FILE, PairingFailure, PeerRecords, ServingConnectionInfo, ServingController,
+    ServingState, ServingStretch, StoredPeer, TokenState, Way, WslListenerState,
+    direct_addresses::PRE_CUTOVER_DIRECT_WAY_LIMIT, failure_response, invite_text, new_token,
+    parse_invite,
 };
 use crate::{
     pairing::{
@@ -64,13 +65,12 @@ use crate::{
 /// Where a Peer speaks of its own offer to pair back.
 pub(super) const OFFER_PATH: &str = "/v1/pairing/offer";
 
-/// The most of a machine's own addresses an offer's Invite carries.
-const MOST_DIRECT_WAYS: usize = 16;
-
 /// The most ways an Invite sent for an offer may offer, and be dialled: as many
-/// as a Server sends. Past it the Invite is refused undialled, since each way
-/// is one more address another machine could have this one dial in turn.
-const MOST_WAYS_DIALLED: usize = MOST_DIRECT_WAYS + 1 + crate::protocol::MAX_TOLD_RELAYS;
+/// as a Server sends before the Phase 1 cutover (#1177) removes the 33-way bound.
+/// Past it the Invite is refused undialled, since each way is one more address
+/// another machine could have this one dial in turn.
+const MOST_WAYS_DIALLED: usize =
+    PRE_CUTOVER_DIRECT_WAY_LIMIT + 1 + crate::protocol::MAX_TOLD_RELAYS;
 
 /// An offer as the Server it was made to holds it, on the Peer that made it.
 /// Nothing in it came from that Peer but its id: a reader knows it by the name
@@ -165,14 +165,13 @@ pub(super) struct Offering {
     pub(super) peers: PeerRecords,
     pub(super) identity: IdentityKey,
     pub(super) listening: watch::Sender<ListenerState>,
+    pub(super) direct_addresses: Arc<DirectAddressMonitor>,
+    pub(super) direct_address_policy: DirectAddressPolicy,
     pub(super) wsl_listening: watch::Sender<WslListenerState>,
     pub(super) wsl_peers: Arc<StdMutex<HashSet<Fingerprint>>>,
     pub(super) serving: watch::Sender<ServingStretch>,
     pub(super) offered_relays: Arc<watch::Sender<Vec<String>>>,
     pub(super) relays: GivenRelays,
-    /// Whether a listener bound to a loopback address counts as a way to
-    /// offer.
-    pub(super) loopback: bool,
     pub(super) protocol: PairingProtocol,
 }
 
@@ -565,12 +564,10 @@ impl PairBack {
         if !offering.serving.borrow().serving {
             return Err(CannotOffer::ServingOff);
         }
-        let mut ways = match &*offering.listening.borrow() {
-            ListenerState::Open { address } => {
-                listened_ways(*address, offering.loopback).unwrap_or_default()
-            }
-            ListenerState::Off | ListenerState::Failed { .. } => Vec::new(),
-        };
+        let mut ways = offering
+            .direct_addresses
+            .active_offered_ways()
+            .unwrap_or_default();
         let relays: Vec<Way> = offering
             .relays
             .get()
@@ -690,12 +687,17 @@ impl PairBack {
     ) {
         let mut owed = None;
         let mut listening = self.offering.listening.subscribe();
+        let mut direct_addresses = self.offering.direct_addresses.subscribe();
         let mut wsl_listening = self.offering.wsl_listening.subscribe();
         let mut relays = self.offering.offered_relays.subscribe();
         let mut serving = self.offering.serving.subscribe();
         loop {
             let telling = told.borrow_and_update().clone();
             listening.borrow_and_update();
+            let prev_addresses = direct_addresses
+                .borrow_and_update()
+                .addresses()
+                .map(<[std::net::SocketAddr]>::to_vec);
             wsl_listening.borrow_and_update();
             relays.borrow_and_update();
             serving.borrow_and_update();
@@ -725,6 +727,13 @@ impl PairBack {
             let ways_changed = tokio::select! {
                 _ = told.changed() => false,
                 _ = listening.changed() => true,
+                _ = direct_addresses.changed() => {
+                    direct_addresses
+                        .borrow_and_update()
+                        .addresses()
+                        .map(<[std::net::SocketAddr]>::to_vec)
+                        != prev_addresses
+                }
                 _ = wsl_listening.changed() => true,
                 _ = relays.changed() => true,
                 _ = serving.changed() => true,
@@ -807,6 +816,7 @@ impl PairBack {
         if let Some(at) = self.next_try(id) {
             return Settled::NotYet(at);
         }
+        let _ = self.offering.direct_addresses.refresh().await;
         let for_wsl_peer = self.is_wsl_peer(pin, &told.remote.remote.ways);
         let ways = match self.offerable_ways(for_wsl_peer) {
             Ok(ways) => ways,
@@ -874,7 +884,7 @@ impl PairBack {
             .await
             .map_err(super::identity_failure)?;
         let token = new_token();
-        let invite = invite_text(ways, &identity, &token)?;
+        let invite = invite_text(ways, &identity, &token, self.offering.direct_address_policy)?;
         let standing = || {
             redeemer
                 .offers_made_to(pin)
@@ -1306,24 +1316,6 @@ impl ServingController {
         self.pair_back.offers()
     }
 
-    /// This machine's own addresses another machine could reach its listener at,
-    /// wherever it listens or else wherever `settings` would have it, as `/serve`
-    /// lists them and an Invite asked for by kind offers them.
-    pub(crate) fn own_addresses(
-        &self,
-        settings: &crate::protocol::ServingSettings,
-    ) -> std::io::Result<Vec<Way>> {
-        let listening = match &*self.listening.borrow() {
-            ListenerState::Open { address } => Some(*address),
-            ListenerState::Off | ListenerState::Failed { .. } => None,
-        };
-        listened_ways(
-            listening
-                .unwrap_or_else(|| std::net::SocketAddr::new(settings.bind_address, settings.port)),
-            self.offers_loopback,
-        )
-    }
-
     /// This Server's user withdraws its offer `id`, as
     /// [`PairBack::withdraw_offer`] says.
     pub(crate) fn withdraw_offer(&self, id: Uuid) -> std::result::Result<(), PairingFailure> {
@@ -1437,31 +1429,6 @@ pub(super) fn take_back_redemptions_caught_midway(
     Ok(())
 }
 
-/// The ways of reaching a listener at `address` from another machine: that
-/// address where it is bound to one that could, and at any address, those of the
-/// machine at its port of the kinds it listens for. A loopback address is none,
-/// but for tests whose machines are all one (`loopback`).
-fn listened_ways(address: std::net::SocketAddr, loopback: bool) -> std::io::Result<Vec<Way>> {
-    let ip = address.ip().to_canonical();
-    if ip.is_unspecified() {
-        let mut ways = super::machine_addresses(address.port())?;
-        // Bound to the unspecified address of IPv6 it answers on both; to that
-        // of IPv4, on IPv4 alone.
-        if ip.is_ipv4() {
-            ways.retain(std::net::SocketAddr::is_ipv4);
-        }
-        ways.truncate(MOST_DIRECT_WAYS);
-        return Ok(ways.into_iter().map(Way::Direct).collect());
-    }
-    Ok(
-        if super::offerable_ip(ip) || (loopback && ip.is_loopback()) {
-            vec![Way::Direct(address)]
-        } else {
-            Vec::new()
-        },
-    )
-}
-
 /// The name a Remote is offered under for the Peer named `peer`, fingerprinted
 /// `id`: what can be shown of it, where that could name a Remote and none does,
 /// told apart by its fingerprint where one does.
@@ -1531,6 +1498,7 @@ mod tests {
                     identity,
                     crate::pairing::RedeemerTimings {
                         handshake_timeout: tokio::time::Duration::from_millis(500),
+                        direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
                         ..crate::pairing::RedeemerTimings::default()
                     },
                 )
@@ -1984,37 +1952,83 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_listener_is_a_way_to_offer_only_where_another_machine_could_reach_it() {
-        let direct = |address: &str| {
-            let address = address.parse().unwrap();
-            listened_ways(address, false).unwrap() == vec![Way::Direct(address)]
-        };
-        assert!(direct("192.0.2.1:7000"));
-        assert!(direct("[2001:db8::1]:7000"));
-        assert!(!direct("127.0.0.1:7000"));
-        assert!(!direct("[::1]:7000"));
-        assert!(
-            !direct("[::ffff:127.0.0.1]:7000"),
-            "loopback however written"
-        );
-        assert!(
-            listened_ways("127.0.0.1:7000".parse().unwrap(), true)
-                .unwrap()
-                .len()
-                == 1,
-            "but for a test's machines, all of them one"
-        );
-    }
+    #[tokio::test]
+    async fn pair_back_offerable_ways_uses_shared_live_listener_direct_addresses() {
+        use std::sync::Arc;
 
-    #[test]
-    fn a_listener_at_ipv4s_unspecified_address_is_offered_at_ipv4_addresses_alone() {
-        let ways = listened_ways("0.0.0.0:7000".parse().unwrap(), false).unwrap();
-        assert!(
-            ways.iter()
-                .all(|way| matches!(way, Way::Direct(address) if address.is_ipv4())),
-            "{ways:?}"
+        struct StaticScanner(Vec<super::super::InterfaceAddress>);
+        impl super::super::InterfaceScanner for StaticScanner {
+            fn scan(
+                &self,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = std::io::Result<Vec<super::super::InterfaceAddress>>,
+                        > + Send
+                        + 'static,
+                >,
+            > {
+                let list = self.0.clone();
+                Box::pin(async move { Ok(list) })
+            }
+        }
+
+        let data = tempfile::tempdir().unwrap();
+        let scanner = Arc::new(StaticScanner(vec![
+            super::super::InterfaceAddress {
+                name: "en0".to_owned(),
+                ip: "192.168.1.20".parse().unwrap(),
+                is_up: true,
+                scope_id: Some(1),
+            },
+            super::super::InterfaceAddress {
+                name: "en0".to_owned(),
+                ip: "fe80::1".parse().unwrap(),
+                is_up: true,
+                scope_id: Some(1),
+            },
+            super::super::InterfaceAddress {
+                name: "en0".to_owned(),
+                ip: "169.254.1.2".parse().unwrap(),
+                is_up: true,
+                scope_id: Some(1),
+            },
+            super::super::InterfaceAddress {
+                name: "en0".to_owned(),
+                ip: "2001:db8::1".parse().unwrap(),
+                is_up: true,
+                scope_id: Some(1),
+            },
+        ]));
+        let controller = server(&data).with_direct_address_scanner(scanner);
+        controller
+            .adopt(crate::protocol::ServingSettings {
+                enabled: true,
+                listener: true,
+                port: 0,
+                bind_address: std::net::Ipv4Addr::UNSPECIFIED.into(),
+                relays: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let bound_port = controller.address().unwrap().port();
+        assert_ne!(bound_port, 0);
+
+        let expected = vec![Way::Direct(std::net::SocketAddr::new(
+            "192.168.1.20".parse().unwrap(),
+            bound_port,
+        ))];
+        assert_eq!(
+            controller.offered_direct_ways().unwrap(),
+            expected,
+            "IPv4 wildcard offers only eligible IPv4 at actual bound port"
         );
+        assert_eq!(
+            controller.pair_back.offerable_ways(false).unwrap(),
+            expected,
+            "pair-back uses the exact same live direct addresses as picker and CLI"
+        );
+        controller.shutdown().await;
     }
 
     #[test]

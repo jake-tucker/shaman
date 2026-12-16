@@ -3709,8 +3709,11 @@ fn pairing_error_message(error: &anyhow::Error) -> &str {
 fn with_edited_v2_ways(invite: &str, edit: impl FnOnce(&mut Vec<u8>, usize)) -> String {
     let parsed =
         shaman_pairing::invite_v2::parse_invite_v2(invite).expect("an Invite of this version");
-    let mut binary =
-        shaman_pairing::invite_v2::encode_invite_v2_binary(&parsed).expect("encode v2 binary");
+    let mut binary = shaman_pairing::invite_v2::encode_invite_v2_binary_with_policy(
+        &parsed,
+        shaman_pairing::DirectAddressPolicy::ALLOWING_LOOPBACK,
+    )
+    .expect("encode v2 binary");
     let ways_offset = 32 + 32 + 1 + usize::from(binary[64]);
     edit(&mut binary, ways_offset);
     const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
@@ -4910,12 +4913,15 @@ impl Tls12OnlyServer {
 /// An Invite, as a Serving Server holding `pin` would issue one,
 /// offering `way` alone.
 fn handmade_invite(way: Way, pin: shaman_identity::Fingerprint) -> String {
-    shaman_pairing::invite_v2::encode_invite_v2(&shaman_pairing::invite_v2::InviteV2 {
-        serving_pin: pin,
-        token: shaman_pairing::invite_v2::InviteToken::from_bytes([7_u8; 32]),
-        hostname: "workstation".to_owned(),
-        ways: vec![way],
-    })
+    shaman_pairing::invite_v2::encode_invite_v2_with_policy(
+        &shaman_pairing::invite_v2::InviteV2 {
+            serving_pin: pin,
+            token: shaman_pairing::invite_v2::InviteToken::from_bytes([7_u8; 32]),
+            hostname: "workstation".to_owned(),
+            ways: vec![way],
+        },
+        shaman_pairing::DirectAddressPolicy::ALLOWING_LOOPBACK,
+    )
     .expect("encode handmade v2 invite")
     .to_string()
 }

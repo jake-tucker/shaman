@@ -36,7 +36,7 @@ use shaman_protocol::{InvitePreview, InviteText, RelayAddressError, Way};
 use shaman_text::shown_text::shown;
 use subtle::ConstantTimeEq;
 
-use crate::MAX_PEER_NAME_CHARS;
+use crate::{DirectAddressPolicy, MAX_PEER_NAME_CHARS};
 
 /// How every version 2 Invite string opens: lowercase, followed immediately by
 /// uppercase unpadded RFC 4648 Base32 of the compact payload.
@@ -358,13 +358,24 @@ pub struct InviteV2 {
 
 impl InviteV2 {
     /// Builds the non-secret preview shown to a reader before trusting or
-    /// dialling this Invite, sanitising the untrusted hostname and falling back
-    /// to the pin's short prefix if nothing visible remains.
+    /// dialling this Invite, sanitising the untrusted hostname (falling back
+    /// to the pin's short prefix if nothing visible remains) and skipping
+    /// ineligible direct ways under [`DirectAddressPolicy::STANDARD`].
     pub fn preview(&self, reaches_here: bool) -> InvitePreview {
+        self.preview_with_policy(reaches_here, DirectAddressPolicy::STANDARD)
+    }
+
+    /// Like [`Self::preview`], applying `policy` when filtering and normalizing
+    /// direct ways.
+    pub fn preview_with_policy(
+        &self,
+        reaches_here: bool,
+        policy: DirectAddressPolicy,
+    ) -> InvitePreview {
         InvitePreview {
             hostname: shown_invite_hostname(&self.hostname, &self.serving_pin),
             fingerprint: self.serving_pin.to_hex(),
-            ways: self.ways.clone(),
+            ways: policy.sanitize_ways(&self.ways),
             reaches_here,
         }
     }
@@ -487,13 +498,25 @@ impl fmt::Display for InviteEncodeError {
 
 impl std::error::Error for InviteEncodeError {}
 
-/// Encodes `invite` into its canonical `shaman-v2-` Base32 string.
+/// Encodes `invite` into its canonical `shaman-v2-` Base32 string under
+/// [`DirectAddressPolicy::STANDARD`].
 ///
-/// Validates the hostname, all offered ways, uniqueness and the 32 KiB total
-/// size ceiling before allocating the output payload. Never drops or truncates
-/// ways to fit.
+/// Validates the hostname, all offered ways (normalizing mapped IPv4 and
+/// excluding link-local, loopback, unspecified, multicast, broadcast, scoped,
+/// and port-zero direct addresses), uniqueness and the 32 KiB total size
+/// ceiling before allocating the output payload. Never drops or truncates ways
+/// to fit.
 pub fn encode_invite_v2(invite: &InviteV2) -> Result<InviteText, InviteEncodeError> {
-    let binary = WipedBytes(encode_invite_v2_binary(invite)?);
+    encode_invite_v2_with_policy(invite, DirectAddressPolicy::STANDARD)
+}
+
+/// Like [`encode_invite_v2`], enforcing direct-address eligibility with
+/// `policy`.
+pub fn encode_invite_v2_with_policy(
+    invite: &InviteV2,
+    policy: DirectAddressPolicy,
+) -> Result<InviteText, InviteEncodeError> {
+    let binary = WipedBytes(encode_invite_v2_binary_with_policy(invite, policy)?);
     let base32_len = base32_encoded_len(binary.0.len());
     let mut text = String::with_capacity(INVITE_V2_PREFIX.len() + base32_len);
     text.push_str(INVITE_V2_PREFIX);
@@ -513,11 +536,21 @@ const fn total_encoded_bytes(binary_len: usize) -> usize {
         .saturating_add(base32_encoded_len(binary_len))
 }
 
-/// Encodes `invite` into its compact binary v2 payload.
+/// Encodes `invite` into its compact binary v2 payload under
+/// [`DirectAddressPolicy::STANDARD`].
 ///
 /// Enforces the exact same validation and [`MAX_INVITE_ENCODED_BYTES`] ceiling
 /// as [`encode_invite_v2`].
 pub fn encode_invite_v2_binary(invite: &InviteV2) -> Result<Vec<u8>, InviteEncodeError> {
+    encode_invite_v2_binary_with_policy(invite, DirectAddressPolicy::STANDARD)
+}
+
+/// Like [`encode_invite_v2_binary`], enforcing direct-address eligibility with
+/// `policy`.
+pub fn encode_invite_v2_binary_with_policy(
+    invite: &InviteV2,
+    policy: DirectAddressPolicy,
+) -> Result<Vec<u8>, InviteEncodeError> {
     if !valid_hostname(&invite.hostname) {
         return Err(InviteEncodeError::InvalidHostname);
     }
@@ -541,7 +574,7 @@ pub fn encode_invite_v2_binary(invite: &InviteV2) -> Result<Vec<u8>, InviteEncod
     let mut total_binary_len = base_len;
 
     for way in &invite.ways {
-        let (canonical, record) = prepare_way(way)?;
+        let (canonical, record) = prepare_way(way, policy)?;
         if !seen.insert(canonical) {
             return Err(InviteEncodeError::DuplicateWay);
         }
@@ -886,32 +919,32 @@ enum CanonicalWay<'a> {
     Wsl(u32),
 }
 
-fn prepare_way(way: &Way) -> Result<(CanonicalWay<'_>, PreparedWay<'_>), InviteEncodeError> {
+fn prepare_way(
+    way: &Way,
+    policy: DirectAddressPolicy,
+) -> Result<(CanonicalWay<'_>, PreparedWay<'_>), InviteEncodeError> {
     match way {
-        Way::Direct(SocketAddr::V4(v4)) => {
-            if v4.port() == 0 {
-                return Err(InviteEncodeError::InvalidWay(
-                    "Invite direct address port must be nonzero".to_owned(),
-                ));
+        Way::Direct(address) => {
+            let normalized = policy
+                .normalize_socket_addr(*address)
+                .map_err(|reason| InviteEncodeError::InvalidWay(reason.to_string()))?;
+            match normalized {
+                SocketAddr::V4(v4) => {
+                    let mut value = [0_u8; 6];
+                    value[..4].copy_from_slice(&v4.ip().octets());
+                    value[4..].copy_from_slice(&v4.port().to_be_bytes());
+                    Ok((CanonicalWay::Ipv4(v4), PreparedWay::Ipv4(value)))
+                }
+                SocketAddr::V6(v6) => {
+                    let mut value = [0_u8; 18];
+                    value[..16].copy_from_slice(&v6.ip().octets());
+                    value[16..].copy_from_slice(&v6.port().to_be_bytes());
+                    Ok((
+                        CanonicalWay::Ipv6(*v6.ip(), v6.port()),
+                        PreparedWay::Ipv6(value),
+                    ))
+                }
             }
-            let mut value = [0_u8; 6];
-            value[..4].copy_from_slice(&v4.ip().octets());
-            value[4..].copy_from_slice(&v4.port().to_be_bytes());
-            Ok((CanonicalWay::Ipv4(*v4), PreparedWay::Ipv4(value)))
-        }
-        Way::Direct(SocketAddr::V6(v6)) => {
-            if v6.port() == 0 {
-                return Err(InviteEncodeError::InvalidWay(
-                    "Invite direct address port must be nonzero".to_owned(),
-                ));
-            }
-            let mut value = [0_u8; 18];
-            value[..16].copy_from_slice(&v6.ip().octets());
-            value[16..].copy_from_slice(&v6.port().to_be_bytes());
-            Ok((
-                CanonicalWay::Ipv6(*v6.ip(), v6.port()),
-                PreparedWay::Ipv6(value),
-            ))
         }
         Way::Relay(relay) => {
             let record = prepare_relay_way(relay)?;
@@ -1015,9 +1048,11 @@ fn decode_way(way_type: u8, value: &[u8]) -> Result<Option<Way>, InviteDecodeErr
                     "Invite addresses are malformed",
                 ));
             }
-            Ok(Some(Way::Direct(SocketAddr::V6(SocketAddrV6::new(
-                ip, port, 0, 0,
-            )))))
+            let socket = match ip.to_ipv4_mapped() {
+                Some(v4) => SocketAddr::V4(SocketAddrV4::new(v4, port)),
+                None => SocketAddr::V6(SocketAddrV6::new(ip, port, 0, 0)),
+            };
+            Ok(Some(Way::Direct(socket)))
         }
         WAY_TYPE_HTTPS_RELAY => decode_relay_way("https://", value).map(Some),
         WAY_TYPE_LOOPBACK_HTTP_RELAY => decode_relay_way("http://", value).map(Some),

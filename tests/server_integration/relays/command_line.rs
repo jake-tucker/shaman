@@ -2041,3 +2041,254 @@ async fn commands_needing_a_key_refused_for_good_say_how_to_start_again() {
         "{told}"
     );
 }
+
+/// Picker (`prepare_serving`) and CLI (`offer_invite`) share the single
+/// injectable live direct-address source: zero polling while the listener is
+/// closed, port-zero binds use the actual bound port, mapped IPv4 normalizes,
+/// link-local / loopback / down interfaces are excluded, interface changes
+/// refresh consistently, link-local-only yields `NoAddress`, overflow rejects
+/// with a remedy without truncating, and loopback HTTP Relays remain usable.
+#[tokio::test]
+async fn picker_and_cli_share_live_direct_addresses_without_polling_when_closed() {
+    use std::{
+        future::Future,
+        net::{IpAddr, Ipv4Addr, SocketAddr},
+        pin::Pin,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    use shaman::server::{InterfaceAddress, InterfaceScanner};
+
+    struct ControllableScanner {
+        calls: AtomicUsize,
+        current: Mutex<std::io::Result<Vec<InterfaceAddress>>>,
+    }
+
+    impl ControllableScanner {
+        fn new(initial: Vec<InterfaceAddress>) -> Arc<Self> {
+            Arc::new(Self {
+                calls: AtomicUsize::new(0),
+                current: Mutex::new(Ok(initial)),
+            })
+        }
+
+        fn set(&self, next: std::io::Result<Vec<InterfaceAddress>>) {
+            *self.current.lock().unwrap() = next;
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::Acquire)
+        }
+    }
+
+    impl InterfaceScanner for ControllableScanner {
+        fn scan(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = std::io::Result<Vec<InterfaceAddress>>> + Send + 'static>>
+        {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            let snapshot = match &*self.current.lock().unwrap() {
+                Ok(list) => Ok(list.clone()),
+                Err(err) => Err(std::io::Error::new(err.kind(), err.to_string())),
+            };
+            Box::pin(async move { snapshot })
+        }
+    }
+
+    let iface = |name: &str, ip: &str, is_up: bool| InterfaceAddress {
+        name: name.to_owned(),
+        ip: ip.parse().unwrap(),
+        is_up,
+        scope_id: Some(2),
+    };
+
+    let scanner = ControllableScanner::new(vec![
+        iface("en0", "192.168.1.20", true),
+        iface("en0", "::ffff:192.168.1.20", true),
+        iface("utun4", "100.64.0.7", true),
+        iface("en0", "fe80::1", true),
+        iface("en0", "169.254.4.5", true),
+        iface("en1", "10.0.0.8", false),
+        iface("lo0", "127.0.0.1", true),
+    ]);
+
+    let relay = TestRelay::start().await;
+    let relay_addr = relay.address();
+    let timings = ServerTimings {
+        shutdown_grace: Duration::from_millis(5),
+        ..ServerTimings::default()
+    }
+    .with_relay_retry_backoff(Duration::from_millis(5), Duration::from_millis(25))
+    .with_direct_address_refresh_interval(Duration::from_millis(25))
+    .with_direct_address_scanner(scanner.clone());
+    let server = TestServer::with_timings("live-direct-consistency", timings).await;
+
+    // Configure IPv4 wildcard + port 0, keeping listener off first.
+    for mutation in [
+        SettingMutation::ServingPort { value: Some(0) },
+        SettingMutation::ServingBindAddress {
+            value: Some(Ipv4Addr::UNSPECIFIED.into()),
+        },
+        SettingMutation::ServingListener { value: Some(false) },
+    ] {
+        server.client.mutate_setting(mutation).await.unwrap();
+    }
+    server.client.add_relay(relay_addr.clone()).await.unwrap();
+    server.log_in(&relay, "1", "octocat").await;
+    server
+        .client
+        .set_relay_serve_through(&relay_addr, true)
+        .await
+        .unwrap();
+
+    // While listener is closed: zero OS interface scans, even across prepare_serving,
+    // offer_invite (loopback HTTP relay exception still works!), and multiple refresh intervals.
+    let prep_closed = server.client.prepare_serving().await.unwrap();
+    assert!(prep_closed.addresses.is_empty());
+    let relay_only = server
+        .client
+        .offer_invite(OfferInviteRequest {
+            addresses: true,
+            relays: InviteRelays::Every,
+            wsl: Some(false),
+            grant: Default::default(),
+        })
+        .await
+        .unwrap();
+    let InviteOfferAnswer::Issued(relay_only) = relay_only else {
+        panic!("expected loopback HTTP relay invite while listener off: {relay_only:?}");
+    };
+    assert_eq!(relay_only.issued.ways, vec![Way::Relay(relay_addr.clone())]);
+    assert_eq!(relay_only.left_out, vec![WayLeftOut::ListenerOff]);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        scanner.calls(),
+        0,
+        "zero network polling while the listener is closed"
+    );
+
+    // Turn listener on: binds wildcard on OS-assigned port != 0 and scans immediately.
+    server
+        .client
+        .mutate_setting(SettingMutation::ServingListener { value: Some(true) })
+        .await
+        .unwrap();
+    let bound_port = server.listening_at().expect("listener is open").port();
+    assert_ne!(bound_port, 0);
+    assert!(scanner.calls() >= 1);
+
+    let expected_initial = vec![
+        Way::Direct(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(100, 64, 0, 7)),
+            bound_port,
+        )),
+        Way::Direct(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)),
+            bound_port,
+        )),
+    ];
+    let prep = server.client.prepare_serving().await.unwrap();
+    assert_eq!(prep.addresses, expected_initial);
+
+    let cli = server
+        .client
+        .offer_invite(OfferInviteRequest {
+            addresses: true,
+            relays: InviteRelays::None,
+            wsl: Some(false),
+            grant: Default::default(),
+        })
+        .await
+        .unwrap();
+    let InviteOfferAnswer::Issued(cli) = cli else {
+        panic!("expected issued invite: {cli:?}");
+    };
+    assert_eq!(
+        cli.issued.ways, expected_initial,
+        "picker and CLI offer the exact same live direct addresses"
+    );
+
+    // Link-local-only interfaces -> authoritative empty list withdraws automatic IPs!
+    scanner.set(Ok(vec![
+        iface("en0", "fe80::1", true),
+        iface("en0", "169.254.9.9", true),
+    ]));
+    let prep_ll = server.client.prepare_serving().await.unwrap();
+    assert!(prep_ll.addresses.is_empty());
+    let cli_ll = server
+        .client
+        .offer_invite(OfferInviteRequest {
+            addresses: true,
+            relays: InviteRelays::None,
+            wsl: Some(false),
+            grant: Default::default(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        cli_ll,
+        InviteOfferAnswer::NothingToOffer {
+            serving: None,
+            why: vec![WayLeftOut::NoAddress],
+        }
+    );
+
+    // Closing the listener stops polling again.
+    server
+        .client
+        .mutate_setting(SettingMutation::ServingListener { value: Some(false) })
+        .await
+        .unwrap();
+    let calls_after_close = scanner.calls();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        scanner.calls(),
+        calls_after_close,
+        "closing listener stops periodic polling immediately"
+    );
+
+    // Re-opening into a 65-IP overflow (first scan for the new listener) fails
+    // explicitly with a remedy instead of truncating.
+    let overflow_ifaces: Vec<InterfaceAddress> = (0..65_usize)
+        .map(|i| InterfaceAddress {
+            name: format!("eth{i}"),
+            ip: IpAddr::V4(Ipv4Addr::new(10, 5, 0, u8::try_from(i + 1).unwrap())),
+            is_up: true,
+            scope_id: None,
+        })
+        .collect();
+    scanner.set(Ok(overflow_ifaces));
+    server
+        .client
+        .mutate_setting(SettingMutation::ServingListener { value: Some(true) })
+        .await
+        .unwrap();
+    let cli_overflow = server
+        .client
+        .offer_invite(OfferInviteRequest {
+            addresses: true,
+            relays: InviteRelays::None,
+            wsl: Some(false),
+            grant: Default::default(),
+        })
+        .await
+        .unwrap();
+    match cli_overflow {
+        InviteOfferAnswer::NothingToOffer { why, .. } => {
+            assert!(
+                matches!(
+                    why.as_slice(),
+                    [WayLeftOut::AddressesUnknown { reason }]
+                        if reason.contains("64") && reason.contains("--no-addresses")
+                ),
+                "expected overflow remedy in AddressesUnknown, got {why:?}"
+            );
+        }
+        other => panic!("expected NothingToOffer with overflow remedy, got {other:?}"),
+    }
+
+    server.shutdown().await;
+}

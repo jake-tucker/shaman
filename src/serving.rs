@@ -53,7 +53,8 @@ use shaman_identity::{
     CanonicalIdentity, Fingerprint, IdentityAlgorithm, IdentityStrategy, SignContext,
 };
 use shaman_pairing::{
-    invite_v2::{InviteToken, InviteV2, encode_invite_v2},
+    DirectAddressPolicy, MAX_DIRECT_ADDRESSES,
+    invite_v2::{InviteToken, InviteV2, encode_invite_v2_with_policy},
     pq::{
         AuthenticatedPeerConnection, ClientEligibility,
         interactive::{CanonicalRelayAddress, DesktopInteractiveCoordinator, INTERACTIVE_ALPN},
@@ -101,6 +102,7 @@ const LOWERED_CEILINGS_HELD: usize = 64;
 
 #[cfg(test)]
 mod client_command_routes;
+pub(crate) mod direct_addresses;
 mod hardware;
 mod identity;
 pub(crate) mod identity_custody;
@@ -123,6 +125,13 @@ pub(crate) mod pq_replacement;
 mod session_resumption;
 pub(crate) mod wsl;
 
+pub use direct_addresses::{
+    DEFAULT_DIRECT_ADDRESS_REFRESH_INTERVAL, InterfaceAddress, InterfaceScanner,
+};
+pub(crate) use direct_addresses::{
+    DirectAddressMonitor, DirectAddressSnapshot, DirectScanFailure, OpenTcpListener,
+    OsInterfaceScanner,
+};
 use pair_back::{OFFER_PATH, PairBack, StoredHeldOffer, take_offer_word};
 use peer_access::{PeerAccess, PeerRouteClass, lacking, peer_route_class, takes_an_author};
 use peer_activity::PeerActivity;
@@ -190,6 +199,17 @@ pub(crate) struct ServingController {
     unstarted: Arc<StdMutex<Option<ServingSettings>>>,
     /// How the listener stands, as the Server tells its Clients.
     listening: watch::Sender<ListenerState>,
+    /// Single injectable live source of the Serving TCP listener's direct
+    /// addresses, shared by `/serve`, CLI issuance, pair-back, and staged
+    /// Phase 1 consumers.
+    direct_addresses: Arc<DirectAddressMonitor>,
+    /// Injectable OS interface scanner used when building `direct_addresses`.
+    direct_address_scanner: Arc<dyn InterfaceScanner>,
+    /// Injectable periodic refresh interval for wildcard listeners.
+    direct_address_refresh_interval: tokio::time::Duration,
+    /// Eligibility policy for manual and previewed direct ways (matches the
+    /// redeemer's policy; production always uses [`DirectAddressPolicy::STANDARD`]).
+    direct_address_policy: DirectAddressPolicy,
     /// How the host-only WSL (AF_HYPERV / AF_VSOCK) listener stands.
     wsl_listening: watch::Sender<WslListenerState>,
     /// Channel-local persisted WSL serving enablement and vsock port.
@@ -484,36 +504,6 @@ impl PeerRecords {
     }
 }
 
-/// Whether another machine could be offered this one at `ip`.
-pub(crate) fn offerable_ip(ip: std::net::IpAddr) -> bool {
-    !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast()
-}
-
-/// This machine's own addresses, as an Invite may offer them, at `port`.
-fn machine_addresses(port: u16) -> std::io::Result<Vec<SocketAddr>> {
-    let mut addresses = if_addrs::get_if_addrs()?
-        .into_iter()
-        .filter(if_addrs::Interface::is_oper_up)
-        .filter_map(|interface| machine_address(&interface, port))
-        .collect::<Vec<_>>();
-    addresses.sort_unstable();
-    addresses.dedup();
-    Ok(addresses)
-}
-
-fn machine_address(interface: &if_addrs::Interface, port: u16) -> Option<SocketAddr> {
-    let address = interface.ip();
-    if !offerable_ip(address) {
-        return None;
-    }
-    Some(match address {
-        std::net::IpAddr::V6(address) if address.is_unicast_link_local() => SocketAddr::V6(
-            std::net::SocketAddrV6::new(address, port, 0, interface.index?),
-        ),
-        address => SocketAddr::new(address, port),
-    })
-}
-
 #[derive(Clone)]
 struct LocalApi {
     base_url: String,
@@ -650,6 +640,8 @@ impl ServingListener {
         address: SocketAddr,
         dialled: mpsc::Sender<Dialled>,
         listening: watch::Sender<ListenerState>,
+        direct_addresses: Arc<DirectAddressMonitor>,
+        direct_generation: u64,
     ) -> Self {
         let connections = Arc::new(ConnectionRevocation::default());
         let waiting = Arc::default();
@@ -660,6 +652,7 @@ impl ServingListener {
             // here only by stopping on its own: failing, or finding nothing
             // to hand on to.
             tracing::error!("Serving listener stopped on its own");
+            direct_addresses.listener_closed_if_generation(direct_generation);
             listening.send_if_modified(|state| {
                 let listened_here = *state == ListenerState::Open { address };
                 if listened_here {
@@ -991,6 +984,7 @@ impl IdentityPause {
         stop_active(
             &mut self.active,
             &controller.listening,
+            &controller.direct_addresses,
             &controller.wsl_listening,
         )
         .await;
@@ -1146,6 +1140,14 @@ impl ServingController {
         let defaults = crate::server::ServerTimings::default();
         let invites = Arc::new(StdMutex::new(InviteLedger::default()));
         let listening = watch::Sender::new(ListenerState::Off);
+        let direct_address_scanner: Arc<dyn InterfaceScanner> = Arc::new(OsInterfaceScanner);
+        let direct_address_refresh_interval = DEFAULT_DIRECT_ADDRESS_REFRESH_INTERVAL;
+        let direct_address_policy = redeemer.direct_address_policy();
+        let direct_addresses = DirectAddressMonitor::new(
+            Arc::clone(&direct_address_scanner),
+            direct_address_refresh_interval,
+            false,
+        );
         let wsl_listening = watch::Sender::new(WslListenerState::Off);
         let wsl_state = Arc::new(StdMutex::new(wsl::read_wsl_serving_state(&data_dir)?));
         let wsl_transport = platform_wsl_transport();
@@ -1175,12 +1177,13 @@ impl ServingController {
             peers: peers.clone(),
             identity: identity.clone(),
             listening: listening.clone(),
+            direct_addresses: direct_addresses.clone(),
+            direct_address_policy,
             wsl_listening: wsl_listening.clone(),
             wsl_peers: wsl_peers.clone(),
             serving: serving.clone(),
             offered_relays: offered_relays.clone(),
             relays: relays.clone(),
-            loopback: false,
             protocol: redeemer.protocol(),
         };
         let pair_back = PairBack::new(
@@ -1193,6 +1196,10 @@ impl ServingController {
             active: Arc::new(Mutex::new(None)),
             unstarted: Arc::default(),
             listening,
+            direct_addresses,
+            direct_address_scanner,
+            direct_address_refresh_interval,
+            direct_address_policy,
             wsl_listening,
             wsl_state,
             wsl_transport,
@@ -1255,7 +1262,10 @@ impl ServingController {
                     data_dir,
                     protocol,
                     identity,
-                    crate::pairing::RedeemerTimings::default(),
+                    crate::pairing::RedeemerTimings {
+                        direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
+                        ..crate::pairing::RedeemerTimings::default()
+                    },
                 )
             },
             tokio::time::Duration::from_secs(60),
@@ -1342,8 +1352,74 @@ impl ServingController {
     /// the tests whose machines are one machine.
     pub(crate) fn offering_loopback(mut self, loopback: bool) -> Self {
         self.offers_loopback = loopback;
+        self.rebuild_direct_addresses();
         let (invite_ttl, retry_interval) = self.pair_back.timings();
         self.with_pair_back_timings(invite_ttl, retry_interval)
+    }
+
+    /// Injects the OS interface scanner used by the live direct-address
+    /// monitor.
+    pub(crate) fn with_direct_address_scanner(
+        mut self,
+        scanner: Arc<dyn InterfaceScanner>,
+    ) -> Self {
+        self.direct_address_scanner = scanner;
+        self.rebuild_direct_addresses();
+        let (invite_ttl, retry_interval) = self.pair_back.timings();
+        self.with_pair_back_timings(invite_ttl, retry_interval)
+    }
+
+    /// Injects the periodic refresh interval used while a wildcard Serving TCP
+    /// listener is open (defaults to 5 seconds).
+    pub(crate) fn with_direct_address_refresh_interval(
+        mut self,
+        interval: tokio::time::Duration,
+    ) -> Self {
+        self.direct_address_refresh_interval = interval;
+        self.rebuild_direct_addresses();
+        let (invite_ttl, retry_interval) = self.pair_back.timings();
+        self.with_pair_back_timings(invite_ttl, retry_interval)
+    }
+
+    fn rebuild_direct_addresses(&mut self) {
+        self.direct_addresses = DirectAddressMonitor::new(
+            Arc::clone(&self.direct_address_scanner),
+            self.direct_address_refresh_interval,
+            self.offers_loopback,
+        );
+    }
+
+    /// Whether a listener bound to a loopback address counts as an automatic
+    /// offered way (false in production; test opt-in only).
+    pub(crate) fn offers_loopback(&self) -> bool {
+        self.offers_loopback
+    }
+
+    /// Current live snapshot of the Serving TCP listener's direct addresses
+    /// (staged for Phase 1 live updates #507 and LAN discovery #1174).
+    #[allow(dead_code)]
+    pub(crate) fn direct_addresses_snapshot(&self) -> DirectAddressSnapshot {
+        self.direct_addresses.snapshot()
+    }
+
+    /// Subscribes to live direct-address snapshot changes (staged for Phase 1
+    /// live updates #507 and LAN discovery #1174).
+    #[allow(dead_code)]
+    pub(crate) fn subscribe_direct_addresses(&self) -> watch::Receiver<DirectAddressSnapshot> {
+        self.direct_addresses.subscribe()
+    }
+
+    /// Triggers an immediate direct-address refresh when the TCP listener is
+    /// open (no-op with zero polling while closed).
+    pub(crate) async fn refresh_direct_addresses(&self) -> DirectAddressSnapshot {
+        self.direct_addresses.refresh().await
+    }
+
+    /// Active pre-cutover direct ways from the single live listener source,
+    /// shared consistently across `/serve`, CLI `shaman serve invite`, and
+    /// pair-back.
+    pub(crate) fn offered_direct_ways(&self) -> std::result::Result<Vec<Way>, DirectScanFailure> {
+        self.direct_addresses.active_offered_ways()
     }
 
     /// What the offer to pair back holds of the Serving side.
@@ -1353,12 +1429,13 @@ impl ServingController {
             peers: self.peers.clone(),
             identity: self.identity.clone(),
             listening: self.listening.clone(),
+            direct_addresses: self.direct_addresses.clone(),
+            direct_address_policy: self.direct_address_policy,
             wsl_listening: self.wsl_listening.clone(),
             wsl_peers: self.wsl_peers.clone(),
             serving: self.serving.clone(),
             offered_relays: self.offered_relays.clone(),
             relays: self.relays.clone(),
-            loopback: self.offers_loopback,
             protocol: self.protocol,
         }
     }
@@ -1601,12 +1678,30 @@ impl ServingController {
             }
         }
         let listening = self.listening.borrow().clone();
+        if matches!(listening, ListenerState::Open { .. }) {
+            let _ = self.direct_addresses.refresh().await;
+        }
         let wsl_listening = self.wsl_listening.borrow().clone();
-        let ways = request
-            .ways
+        let mut ways = Vec::with_capacity(request.ways.len());
+        for way in &request.ways {
+            if let Some(offered) = self.offered(way, &listening, &wsl_listening)? {
+                ways.push(offered);
+            }
+        }
+        let direct_count = ways
             .iter()
-            .map(|way| self.offered(way, &listening, &wsl_listening))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+            .filter(|way| matches!(way, Way::Direct(_)))
+            .count();
+        if direct_count > MAX_DIRECT_ADDRESSES {
+            return Err(PairingFailure::new(
+                SessionErrorCode::InvalidInviteWays,
+                format!(
+                    "an Invite may offer at most {MAX_DIRECT_ADDRESSES} direct addresses \
+                     (requested {direct_count}); bind serving.bindAddress to a specific address \
+                     or omit automatic addresses with --no-addresses"
+                ),
+            ));
+        }
         if !ways_are_unique_and_nonempty(&ways) {
             return Err(PairingFailure::new(
                 SessionErrorCode::InvalidInviteWays,
@@ -1616,7 +1711,7 @@ impl ServingController {
 
         let identity = self.identity().await.map_err(identity_failure)?;
         let token = new_token();
-        let invite = invite_text(&ways, &identity, &token)?;
+        let invite = invite_text(&ways, &identity, &token, self.direct_address_policy)?;
         let expires_at = tokio::time::Instant::now() + self.invite_ttl;
         let serial = {
             let mut invites = self
@@ -1665,10 +1760,14 @@ impl ServingController {
         way: &Way,
         listening: &ListenerState,
         wsl_listening: &WslListenerState,
-    ) -> std::result::Result<Way, PairingFailure> {
+    ) -> std::result::Result<Option<Way>, PairingFailure> {
         match way {
             Way::Direct(address) => match listening {
-                ListenerState::Open { .. } => Ok(way.clone()),
+                ListenerState::Open { .. } => Ok(self
+                    .direct_address_policy
+                    .normalize_socket_addr(*address)
+                    .ok()
+                    .map(Way::Direct)),
                 ListenerState::Off => Err(PairingFailure::new(
                     SessionErrorCode::InvalidInviteWays,
                     format!(
@@ -1689,7 +1788,7 @@ impl ServingController {
             Way::Wsl { port } => match wsl_listening {
                 WslListenerState::Open {
                     port: open_port, ..
-                } if *open_port == *port => Ok(Way::Wsl { port: *port }),
+                } if *open_port == *port => Ok(Some(Way::Wsl { port: *port })),
                 WslListenerState::Open {
                     port: open_port, ..
                 } => Err(PairingFailure::new(
@@ -1720,7 +1819,7 @@ impl ServingController {
                 .relays
                 .get()
                 .and_then(|relays| relays.served_through(relay))
-                .map(Way::Relay)
+                .map(|relay| Some(Way::Relay(relay)))
                 .ok_or_else(|| {
                     PairingFailure::new(
                         SessionErrorCode::InvalidInviteWays,
@@ -1743,7 +1842,7 @@ impl ServingController {
     ) -> std::result::Result<InvitePreview, PairingFailure> {
         let invite = parse_invite(invite)?;
         let reaches_here = self.is_enrolled_peer(invite.server_pin);
-        Ok(previewed(invite, reaches_here))
+        Ok(previewed(invite, reaches_here, self.direct_address_policy))
     }
 
     pub(crate) fn list_peers(&self) -> Vec<Peer> {
@@ -1982,7 +2081,13 @@ impl ServingController {
             *self.unstarted() = None;
             self.stop_carrying();
             self.discard_invites();
-            stop_active(active, &self.listening, &self.wsl_listening).await;
+            stop_active(
+                active,
+                &self.listening,
+                &self.direct_addresses,
+                &self.wsl_listening,
+            )
+            .await;
             return Ok(());
         }
         if active.is_none() {
@@ -2077,6 +2182,7 @@ impl ServingController {
         let settings = &running.settings;
         if !settings.listener {
             stop_listening(&mut running.listener).await;
+            self.direct_addresses.listener_closed();
             tell(&self.listening, ListenerState::Off);
             return Ok(());
         }
@@ -2086,6 +2192,7 @@ impl ServingController {
             .as_ref()
             .is_some_and(|listening| listening.listens_as(requested))
         {
+            let _ = self.direct_addresses.refresh().await;
             return Ok(());
         }
         if running
@@ -2096,19 +2203,14 @@ impl ServingController {
             stop_listening(&mut running.listener).await;
         }
         let opened = bind_listener(requested)
-            .with_context(|| format!("bind Serving listener to {requested}"))
-            .and_then(|listener| {
-                let address = listener
-                    .local_addr()
-                    .context("read bound Serving address")?;
-                Ok((listener, address))
-            });
-        let (listener, address) = match opened {
+            .with_context(|| format!("bind Serving listener to {requested}"));
+        let (listener, open) = match opened {
             Ok(opened) => opened,
             Err(error) => {
                 // One already listening goes on where it is; with none, the
                 // listener stands failed, saying why.
                 if running.listener.is_none() {
+                    self.direct_addresses.listener_closed();
                     tell(
                         &self.listening,
                         ListenerState::Failed {
@@ -2119,16 +2221,20 @@ impl ServingController {
                 return Err(error);
             }
         };
+        let address = open.address;
         if running.listener.is_some() {
             self.discard_invites();
         }
         stop_listening(&mut running.listener).await;
+        let direct_generation = self.direct_addresses.listener_opened(open).await;
         running.listener = Some(ServingListener::open(
             listener,
             requested,
             address,
             running.dialled.clone(),
             self.listening.clone(),
+            self.direct_addresses.clone(),
+            direct_generation,
         ));
         tell(&self.listening, ListenerState::Open { address });
         tracing::info!(%address, "Serving listener ready");
@@ -2209,7 +2315,13 @@ impl ServingController {
         let mut active = self.active.lock().await;
         *self.unstarted() = None;
         self.stop_carrying();
-        stop_active(&mut active, &self.listening, &self.wsl_listening).await;
+        stop_active(
+            &mut active,
+            &self.listening,
+            &self.direct_addresses,
+            &self.wsl_listening,
+        )
+        .await;
         self.peers.store_seen_at_stop();
     }
 
@@ -2721,7 +2833,11 @@ fn saved_identity_details(identity: &CanonicalIdentity) -> SavedIdentityDetails 
 /// it. Its hostname is whatever its issuer wrote, and what could only mislead
 /// is taken out of it; where nothing is left it goes by its fingerprint, as a
 /// machine a Relay lists does.
-fn previewed(invite: ParsedInvite, reaches_here: bool) -> InvitePreview {
+fn previewed(
+    invite: ParsedInvite,
+    reaches_here: bool,
+    policy: DirectAddressPolicy,
+) -> InvitePreview {
     let fingerprint = invite.server_pin.to_hex();
     let hostname = shown(&invite.hostname, MAX_PEER_NAME_CHARS);
     InvitePreview {
@@ -2732,7 +2848,7 @@ fn previewed(invite: ParsedInvite, reaches_here: bool) -> InvitePreview {
         },
         fingerprint,
         reaches_here,
-        ways: invite.ways,
+        ways: policy.sanitize_ways(&invite.ways),
     }
 }
 
@@ -2740,17 +2856,19 @@ fn previewed(invite: ParsedInvite, reaches_here: bool) -> InvitePreview {
 /// default `::` accepts IPv4 dialers too: Linux and macOS leave the flag off,
 /// but Windows sets it, which would strand every IPv4 address an Invite
 /// offers.
-fn bind_listener(requested: SocketAddr) -> Result<TcpListener> {
+fn bind_listener(requested: SocketAddr) -> Result<(TcpListener, OpenTcpListener)> {
     let domain = match requested {
         SocketAddr::V4(_) => socket2::Domain::IPV4,
         SocketAddr::V6(_) => socket2::Domain::IPV6,
     };
     let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))
         .context("open Serving socket")?;
+    let mut dual_stack = false;
     if requested.is_ipv6() {
         socket
             .set_only_v6(false)
             .context("open the Serving socket to both stacks")?;
+        dual_stack = !socket.only_v6().unwrap_or(false);
     }
     // Unix rebinds race the previous listener's TIME_WAIT; Windows reuse has
     // different semantics, and its default already allows the rebind.
@@ -2765,7 +2883,18 @@ fn bind_listener(requested: SocketAddr) -> Result<TcpListener> {
     socket
         .set_nonblocking(true)
         .context("prepare Serving socket for the async runtime")?;
-    TcpListener::from_std(socket.into()).context("adopt Serving socket into the async runtime")
+    let listener = TcpListener::from_std(socket.into())
+        .context("adopt Serving socket into the async runtime")?;
+    let address = listener
+        .local_addr()
+        .context("read bound Serving address")?;
+    Ok((
+        listener,
+        OpenTcpListener {
+            address,
+            dual_stack,
+        },
+    ))
 }
 
 /// Stops Serving: the listener, the acceptor, and every connection either
@@ -2774,6 +2903,7 @@ fn bind_listener(requested: SocketAddr) -> Result<TcpListener> {
 async fn stop_active(
     active: &mut Option<ActiveServing>,
     listening: &watch::Sender<ListenerState>,
+    direct_addresses: &DirectAddressMonitor,
     wsl_listening: &watch::Sender<WslListenerState>,
 ) {
     if let Some(mut running) = active.take() {
@@ -2784,6 +2914,7 @@ async fn stop_active(
         running.connections.revoke_all();
         tracing::info!("Serving stopped");
     }
+    direct_addresses.listener_closed();
     tell(listening, ListenerState::Off);
     tell_wsl(wsl_listening, WslListenerState::Off);
 }
@@ -4213,13 +4344,17 @@ fn invite_text(
     ways: &[Way],
     identity: &IdentityMaterial,
     token: &InviteToken,
+    policy: DirectAddressPolicy,
 ) -> std::result::Result<String, PairingFailure> {
-    let encoded = encode_invite_v2(&InviteV2 {
-        serving_pin: identity.fingerprint(),
-        token: token.clone(),
-        hostname: machine_hostname(),
-        ways: ways.to_vec(),
-    })
+    let encoded = encode_invite_v2_with_policy(
+        &InviteV2 {
+            serving_pin: identity.fingerprint(),
+            token: token.clone(),
+            hostname: machine_hostname(),
+            ways: ways.to_vec(),
+        },
+        policy,
+    )
     .map_err(|err| {
         internal_pairing_failure(anyhow::anyhow!("could not encode v2 Invite: {err}"))
     })?;
@@ -6780,7 +6915,10 @@ mod tests {
             redeeming_data.path(),
             crate::pairing::PairingProtocol::CURRENT,
             Arc::new(GivenIdentity(IdentityMaterial::fresh())),
-            RedeemerTimings::default(),
+            RedeemerTimings {
+                direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
+                ..RedeemerTimings::default()
+            },
         )
         .unwrap();
         let redeeming = |pair_back| RedeemInviteRequest {
@@ -6925,7 +7063,10 @@ mod tests {
                 peer_data.path(),
                 old_floor,
                 peer_identity.clone(),
-                RedeemerTimings::default(),
+                RedeemerTimings {
+                    direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
+                    ..RedeemerTimings::default()
+                },
             )
             .unwrap();
             let remote = redeemer_before
@@ -6966,7 +7107,10 @@ mod tests {
                         peer_data.path(),
                         new_floor,
                         peer_identity.clone(),
-                        RedeemerTimings::default(),
+                        RedeemerTimings {
+                            direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
+                            ..RedeemerTimings::default()
+                        },
                     )
                     .unwrap();
                     (
@@ -7046,7 +7190,10 @@ mod tests {
                     peer_data.path(),
                     new_floor,
                     peer_identity.clone(),
-                    RedeemerTimings::default(),
+                    RedeemerTimings {
+                        direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
+                        ..RedeemerTimings::default()
+                    },
                 )
                 .unwrap();
                 (serving_mid, upgraded_peer)
@@ -7478,5 +7625,180 @@ mod tests {
         peer_a.shutdown().await;
         peer_b.shutdown().await;
         serving.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn standard_serving_skips_ineligible_manual_ways_normalizes_mapped_ipv4_and_enforces_limit()
+     {
+        use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
+
+        let data = tempfile::tempdir().unwrap();
+        // Production DirectAddressPolicy::STANDARD (no loopback opt-in).
+        let serving = ServingController::new(
+            IdentityKey::new(data.path()),
+            |identity| {
+                Redeemer::new(
+                    data.path(),
+                    PairingProtocol::CURRENT,
+                    identity,
+                    crate::pairing::RedeemerTimings::default(),
+                )
+            },
+            tokio::time::Duration::from_secs(60),
+            "http://127.0.0.1:9".to_owned(),
+            "token".to_owned(),
+        )
+        .unwrap();
+        serving
+            .adopt(ServingSettings {
+                enabled: true,
+                listener: true,
+                port: 0,
+                bind_address: Ipv4Addr::LOCALHOST.into(),
+                relays: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let port = serving.address().unwrap().port();
+
+        // Mixed manual ways: ineligible direct entries (link-local v4 & v6,
+        // loopback, unspecified, multicast, broadcast, interface-scoped IPv6,
+        // port zero) are skipped without discarding eligible LAN / VPN / ULA /
+        // mapped-IPv4 / global ways.
+        let scoped = SocketAddr::V6(SocketAddrV6::new(
+            "2001:db8::9".parse::<Ipv6Addr>().unwrap(),
+            port,
+            0,
+            2,
+        ));
+        let issued = serving
+            .issue_invite(IssueInviteRequest::offering(vec![
+                Way::Direct(SocketAddr::new("fe80::1".parse().unwrap(), port)),
+                Way::Direct(SocketAddr::new("169.254.1.2".parse().unwrap(), port)),
+                Way::Direct(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port)),
+                Way::Direct(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port)),
+                Way::Direct(SocketAddr::new("224.0.0.1".parse().unwrap(), port)),
+                Way::Direct(SocketAddr::new("255.255.255.255".parse().unwrap(), port)),
+                Way::Direct(scoped),
+                Way::Direct(SocketAddr::new("192.168.1.20".parse().unwrap(), 0)),
+                Way::Direct(SocketAddr::new(
+                    "::ffff:192.168.1.20".parse().unwrap(),
+                    port,
+                )),
+                Way::Direct(SocketAddr::new("100.64.0.7".parse().unwrap(), port)),
+                Way::Direct(SocketAddr::new("fd7a:115c::1".parse().unwrap(), port)),
+            ]))
+            .await
+            .unwrap_or_else(|e| panic!("eligible ways survive: {}", e.message));
+        assert_eq!(
+            issued.ways,
+            vec![
+                Way::Direct(SocketAddr::new("192.168.1.20".parse().unwrap(), port)),
+                Way::Direct(SocketAddr::new("100.64.0.7".parse().unwrap(), port)),
+                Way::Direct(SocketAddr::new("fd7a:115c::1".parse().unwrap(), port)),
+            ]
+        );
+
+        // Ineligible-only manual ways are refused cleanly.
+        let refused = serving
+            .issue_invite(IssueInviteRequest::offering(vec![
+                Way::Direct(SocketAddr::new("fe80::1".parse().unwrap(), port)),
+                Way::Direct(SocketAddr::new("169.254.1.2".parse().unwrap(), port)),
+                Way::Direct(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port)),
+            ]))
+            .await
+            .expect_err("ineligible-only ways must be rejected");
+        assert_eq!(refused.code, SessionErrorCode::InvalidInviteWays);
+
+        // Exceeding 64 direct ways is rejected locally without truncating.
+        let too_many: Vec<Way> = (0..=MAX_DIRECT_ADDRESSES)
+            .map(|i| {
+                let third = u8::try_from(i / 250).unwrap();
+                let fourth = u8::try_from((i % 250) + 1).unwrap();
+                Way::Direct(SocketAddr::V4(SocketAddrV4::new(
+                    Ipv4Addr::new(10, 2, third, fourth),
+                    port,
+                )))
+            })
+            .collect();
+        let overflow = serving
+            .issue_invite(IssueInviteRequest::offering(too_many))
+            .await
+            .expect_err("65 direct ways must be rejected");
+        assert_eq!(overflow.code, SessionErrorCode::InvalidInviteWays);
+        assert!(overflow.message.contains("64"), "{}", overflow.message);
+
+        // Previewing an invite with legacy link-local + loopback + mapped IPv4
+        // skips ineligible entries and normalizes mapped IPv4.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(test_pin(b"legacy").as_bytes());
+        raw.extend_from_slice(&[9_u8; 32]);
+        raw.push(4);
+        raw.extend_from_slice(b"desk");
+        // fe80::1:7777
+        raw.push(shaman_pairing::invite_v2::WAY_TYPE_IPV6);
+        raw.push(18);
+        raw.extend_from_slice(&"fe80::1".parse::<Ipv6Addr>().unwrap().octets());
+        raw.extend_from_slice(&7777_u16.to_be_bytes());
+        // 169.254.1.2:7777
+        raw.extend_from_slice(&[
+            shaman_pairing::invite_v2::WAY_TYPE_IPV4,
+            6,
+            169,
+            254,
+            1,
+            2,
+            0x1e,
+            0x61,
+        ]);
+        // 127.0.0.1:7777
+        raw.extend_from_slice(&[
+            shaman_pairing::invite_v2::WAY_TYPE_IPV4,
+            6,
+            127,
+            0,
+            0,
+            1,
+            0x1e,
+            0x61,
+        ]);
+        // ::ffff:192.168.1.20:7777
+        raw.push(shaman_pairing::invite_v2::WAY_TYPE_IPV6);
+        raw.push(18);
+        raw.extend_from_slice(&"::ffff:192.168.1.20".parse::<Ipv6Addr>().unwrap().octets());
+        raw.extend_from_slice(&7777_u16.to_be_bytes());
+        let encoded = format!(
+            "{}{}",
+            shaman_pairing::invite_v2::INVITE_V2_PREFIX,
+            data_encoding_base32_nopad(&raw)
+        );
+        let preview = serving
+            .preview_invite(&encoded)
+            .unwrap_or_else(|e| panic!("preview should succeed: {}", e.message));
+        assert_eq!(
+            preview.ways,
+            vec![Way::Direct("192.168.1.20:7777".parse().unwrap())]
+        );
+
+        serving.shutdown().await;
+    }
+
+    fn data_encoding_base32_nopad(bytes: &[u8]) -> String {
+        const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+        let mut out = String::new();
+        let mut buffer = 0_u16;
+        let mut bits = 0_u8;
+        for &byte in bytes {
+            buffer = (buffer << 8) | u16::from(byte);
+            bits += 8;
+            while bits >= 5 {
+                bits -= 5;
+                out.push(ALPHABET[usize::from((buffer >> bits) & 0x1f)] as char);
+            }
+        }
+        if bits > 0 {
+            out.push(ALPHABET[usize::from((buffer << (5 - bits)) & 0x1f)] as char);
+        }
+        out
     }
 }

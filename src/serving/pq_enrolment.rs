@@ -35,7 +35,7 @@ use shaman_pairing::{
     Behind, ByteStream, EnrollmentPhase, EnrollmentResponse, MULTIPLEXED, PAIRING_WITHDRAWAL_PATH,
     PairingFailure, PairingHealth, PairingProtocol, WslListener,
     invite_v2::{
-        InviteDecodeError, InviteErrorKind, InviteToken, InviteV2, encode_invite_v2,
+        InviteDecodeError, InviteErrorKind, InviteToken, InviteV2, encode_invite_v2_with_policy,
         parse_user_invite_v2,
     },
     pq::{
@@ -145,9 +145,11 @@ impl PqInviteLedger {
             hostname,
             ways,
         };
-        let encoded = encode_invite_v2(&invite).map_err(|err| {
-            PairingFailure::new(SessionErrorCode::InvalidInviteWays, err.to_string())
-        })?;
+        let encoded = encode_invite_v2_with_policy(
+            &invite,
+            shaman_pairing::DirectAddressPolicy::ALLOWING_LOOPBACK,
+        )
+        .map_err(|err| PairingFailure::new(SessionErrorCode::InvalidInviteWays, err.to_string()))?;
         for existing in &mut self.issued {
             if matches!(existing.state, TokenStateV2::Outstanding) && existing.bound_to.is_none() {
                 existing.state = TokenStateV2::Superseded;
@@ -187,9 +189,11 @@ impl PqInviteLedger {
             hostname,
             ways,
         };
-        let encoded = encode_invite_v2(&invite).map_err(|err| {
-            PairingFailure::new(SessionErrorCode::InvalidInviteWays, err.to_string())
-        })?;
+        let encoded = encode_invite_v2_with_policy(
+            &invite,
+            shaman_pairing::DirectAddressPolicy::ALLOWING_LOOPBACK,
+        )
+        .map_err(|err| PairingFailure::new(SessionErrorCode::InvalidInviteWays, err.to_string()))?;
         self.issued.push(IssuedTokenV2 {
             token,
             expires_at,

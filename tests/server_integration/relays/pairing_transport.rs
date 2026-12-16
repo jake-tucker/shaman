@@ -62,6 +62,7 @@ fn client_timings() -> RedeemerTimings {
         },
         withdrawal_timeout: Duration::from_millis(500),
         told_relays_store_interval: Duration::from_millis(25),
+        direct_address_policy: shaman_pairing::DirectAddressPolicy::ALLOWING_LOOPBACK,
     }
 }
 

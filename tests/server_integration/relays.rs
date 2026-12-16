@@ -313,6 +313,7 @@ fn relay_timings() -> ServerTimings {
         shutdown_grace: Duration::from_millis(5),
         ..ServerTimings::default()
     }
+    .with_loopback_direct_ways()
     .with_relay_retry_backoff(Duration::from_millis(5), Duration::from_millis(25))
 }
 

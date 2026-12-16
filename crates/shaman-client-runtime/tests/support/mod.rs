@@ -255,6 +255,7 @@ async fn spawn(
         shutdown_grace: Duration::from_millis(5),
         ..ServerTimings::default()
     }
+    .with_loopback_direct_ways()
     .without_scheduled_worktree_reclaim()
     .with_forge(forge);
     server::spawn_with_provider_and_timings(config, provider, timings)

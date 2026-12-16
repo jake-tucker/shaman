@@ -2811,11 +2811,32 @@ pub enum ListenerState {
 }
 
 impl ListenerState {
-    /// Whether it listens anywhere another machine could reach it: a loopback
-    /// address reaches this machine alone.
+    /// Whether it listens anywhere another machine could reach it: wildcard
+    /// binds offer the host's eligible interface addresses, while specific
+    /// binds to loopback, link-local, multicast or broadcast reach no remote
+    /// peer.
     pub fn reachable_by_others(&self) -> bool {
         match self {
-            Self::Open { address } => !address.ip().to_canonical().is_loopback(),
+            Self::Open { address } => {
+                if matches!(address, std::net::SocketAddr::V6(v6) if v6.scope_id() != 0) {
+                    return false;
+                }
+                match address.ip().to_canonical() {
+                    std::net::IpAddr::V4(v4) => {
+                        v4.is_unspecified()
+                            || (!v4.is_loopback()
+                                && !v4.is_link_local()
+                                && !v4.is_multicast()
+                                && !v4.is_broadcast())
+                    }
+                    std::net::IpAddr::V6(v6) => {
+                        v6.is_unspecified()
+                            || (!v6.is_loopback()
+                                && !v6.is_unicast_link_local()
+                                && !v6.is_multicast())
+                    }
+                }
+            }
             Self::Off | Self::Failed { .. } => false,
         }
     }

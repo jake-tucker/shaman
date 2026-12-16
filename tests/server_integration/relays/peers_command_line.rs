@@ -5,7 +5,7 @@
 use serde_json::{Value, json};
 use shaman::{
     cli,
-    protocol::{IssueInviteRequest, IssuedInvite, ListenerState, ServingStanding, Way},
+    protocol::{IssueInviteRequest, IssuedInvite, Way},
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -48,23 +48,15 @@ impl Machine {
         answer
     }
 
-    /// An Invite to this machine's listener, turning Serving on: at loopback,
-    /// which no command line offers, so no test here is reached from outside.
-    async fn invite(&self) -> String {
+    /// An Invite to this machine through `relay_address` (a local loopback
+    /// HTTP Relay), turning Serving on if needed without exposing any direct
+    /// loopback address.
+    async fn invite_via(&self, relay_address: &str) -> String {
         self.succeed(&["serve", "peers"]).await;
         let post = reqwest::Method::POST;
         self.ask(post.clone(), "/v1/pairing/serving", &Value::Null)
             .await;
-        let standing = self
-            .ask(reqwest::Method::GET, "/v1/pairing/serving", &Value::Null)
-            .await
-            .json::<ServingStanding>()
-            .await
-            .unwrap();
-        let ListenerState::Open { address } = standing.listener else {
-            panic!("the Server listens: {standing:?}");
-        };
-        let offering = IssueInviteRequest::offering(vec![Way::Direct(address)]);
+        let offering = IssueInviteRequest::offering(vec![Way::Relay(relay_address.to_owned())]);
         let issued = self
             .ask(
                 post,
@@ -75,13 +67,15 @@ impl Machine {
         issued.json::<IssuedInvite>().await.unwrap().invite.0
     }
 
-    /// A Server on another machine, paired with this one.
-    async fn paired(&self, channel: &str) -> TestServer {
+    /// A Server on another machine, paired with this one through `relay`.
+    async fn paired_via(&self, relay: &TestRelay, channel: &str) -> TestServer {
+        let address = relay.address();
         let other = TestServer::start(channel).await;
-        other
-            .redeem_as(self.invite().await, REMOTE)
-            .await
-            .expect("pair");
+        other.client.add_relay(address.clone()).await.unwrap();
+        other.log_in(relay, "1", "octocat").await;
+        let invite = self.invite_via(&address).await;
+        wait_for_a_machine_waiting(&other, &address).await;
+        other.redeem_as(invite, REMOTE).await.expect("pair");
         other
     }
 
@@ -329,9 +323,15 @@ async fn peers_are_listed_meant_by_name_or_fingerprint_and_removed() {
         json!({ "serving": false, "peers": [] })
     );
 
+    let relay = TestRelay::start().await;
+    let relay_address = relay.address();
+    machine.log_in(&relay, &relay_address).await;
+    machine
+        .succeed(&["relay", "serve-through", &relay_address, "on"])
+        .await;
     let mut others = Vec::new();
     for channel in ["peers-removed-a", "peers-removed-b", "peers-removed-c"] {
-        others.push(machine.paired(channel).await);
+        others.push(machine.paired_via(&relay, channel).await);
     }
     let listed = machine.succeed(&["serve", "peers", "--json"]).await;
     let spelled_out = machine.succeed(&["serve", "peers", "list", "--json"]).await;
@@ -415,7 +415,7 @@ async fn peers_are_listed_meant_by_name_or_fingerprint_and_removed() {
     assert_eq!(left.len(), 1);
     assert_eq!(left[0]["fingerprint"], fingerprints[1].as_str());
 
-    let standing = machine.invite().await;
+    let standing = machine.invite_via(&relay_address).await;
     let all = &["serve", "peers", "remove", "--all", "--yes"];
     let told = said(&machine.succeed(all).await.stderr);
     assert!(
@@ -427,6 +427,8 @@ async fn peers_are_listed_meant_by_name_or_fingerprint_and_removed() {
     assert!(told.contains("no peer to remove"), "{told}");
     assert!(!told.contains("redeemed"), "none stood: {told}");
     let fresh = TestServer::start("peers-removed-d").await;
+    fresh.client.add_relay(relay_address.clone()).await.unwrap();
+    fresh.log_in(&relay, "1", "octocat").await;
     fresh
         .redeem_as(standing, REMOTE)
         .await
@@ -444,8 +446,14 @@ async fn peers_are_listed_meant_by_name_or_fingerprint_and_removed() {
 
 #[tokio::test]
 async fn what_a_peer_may_do_is_changed_whole_or_in_part_and_said_in_json() {
+    let relay = TestRelay::start().await;
+    let relay_address = relay.address();
     let machine = Machine::new("peers-updated");
-    let laptop = machine.paired("peers-updated-laptop").await;
+    machine.log_in(&relay, &relay_address).await;
+    machine
+        .succeed(&["relay", "serve-through", &relay_address, "on"])
+        .await;
+    let laptop = machine.paired_via(&relay, "peers-updated-laptop").await;
     machine.name_its_peers(&["laptop"]).await;
 
     const AGENTS: &str = "agents:remote";

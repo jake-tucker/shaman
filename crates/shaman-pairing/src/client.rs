@@ -58,7 +58,7 @@ use super::{
     relay_refusal, small_answer,
 };
 use crate::{
-    canonical_relay,
+    DirectAddressPolicy, canonical_relay,
     protocol::{SessionError, SessionErrorCode, Way},
 };
 
@@ -140,10 +140,19 @@ pub async fn open_connection(
 ) -> std::io::Result<Box<dyn ByteStream>> {
     match way {
         Way::Direct(address) => {
+            let address = dialer
+                .direct_address_policy
+                .normalize_socket_addr(*address)
+                .map_err(|reason| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("direct address {address} is not eligible: {reason}"),
+                    )
+                })?;
             let target = format!("https://{address}")
                 .parse::<Uri>()
                 .map_err(std::io::Error::other)?;
-            let socket = match dialer.proxies.for_address(*address) {
+            let socket = match dialer.proxies.for_address(address) {
                 Some(proxy) => {
                     // TLS to a proxy is never built, so an `https` proxy would
                     // be sent its credentials in the clear, and a SOCKS proxy
@@ -546,8 +555,7 @@ impl PairingHttpClient {
                 .collect::<Vec<_>>()
         };
         let direct = untried(&|way| {
-            matches!(way, Way::Direct(_))
-                || (matches!(way, Way::Wsl { .. }) && self.dialer.dials(way))
+            matches!(way, Way::Direct(_) | Way::Wsl { .. }) && self.dialer.dials(way)
         });
         let relayed = untried(&|way| matches!(way, Way::Relay(_)));
         for way in &direct {
@@ -1493,19 +1501,22 @@ pub struct WayDialer {
     pub direct_retry_interval: tokio::time::Duration,
     /// How a way's connection makes sure the Serving Server still answers.
     pub keepalive: Keepalive,
+    /// Eligibility policy enforced for direct `SocketAddr` ways.
+    pub direct_address_policy: DirectAddressPolicy,
 }
 
 impl WayDialer {
-    /// Whether a Remote's `way` is dialled: a direct way always, a WSL way
-    /// only on Windows or inside WSL2 Linux, and a Relay way only at a Relay
-    /// this Server's user has chosen by adding or pinning it. A Relay way at
-    /// any other — one the Remote told of, say — is listed with the Remote,
-    /// and nothing is asked of that Relay. Nor is it of one at an address no
-    /// Relay is reached at, which a Pairing an earlier Shaman stored may hold
-    /// a way through: the Pairing keeps the way, and its others are dialled.
+    /// Whether a Remote's `way` is dialled: an eligible direct way under
+    /// `direct_address_policy`, a WSL way only on Windows or inside WSL2 Linux,
+    /// and a Relay way only at a Relay this Server's user has chosen by adding
+    /// or pinning it. A Relay way at any other — one the Remote told of, say —
+    /// is listed with the Remote, and nothing is asked of that Relay. Nor is it
+    /// of one at an address no Relay is reached at, which a Pairing an earlier
+    /// Shaman stored may hold a way through: the Pairing keeps the way, and its
+    /// others are dialled.
     pub fn dials(&self, way: &Way) -> bool {
         match way {
-            Way::Direct(_) => true,
+            Way::Direct(address) => self.direct_address_policy.is_eligible_socket_addr(*address),
             Way::Wsl { .. } => self.wsl.can_dial(),
             Way::Relay(relay) => {
                 canonical_relay(relay)
@@ -1935,7 +1946,7 @@ pub mod test_enrollment_stand_in {
     use crate::{
         EnrollmentPhase, EnrollmentRequest, EnrollmentResponse, IdentityMaterial, MULTIPLEXED,
         PairingHealth, PairingProtocol,
-        invite_v2::{InviteToken, InviteV2, encode_invite_v2},
+        invite_v2::{InviteToken, InviteV2},
         pq::{AuthenticatedPeerConnection, ClientEligibility, pq_server_config},
         protocol::{PeerGrantPreset, SessionError, SessionErrorCode, Way},
     };
@@ -2084,7 +2095,12 @@ pub mod test_enrollment_stand_in {
                 hostname: self.state.hostname.clone(),
                 ways: ways.clone(),
             };
-            let encoded = encode_invite_v2(&v2).expect("encode stand-in invite").0;
+            let encoded = crate::invite_v2::encode_invite_v2_with_policy(
+                &v2,
+                crate::DirectAddressPolicy::ALLOWING_LOOPBACK,
+            )
+            .expect("encode stand-in invite")
+            .0;
             let parsed = crate::ParsedInvite {
                 ways,
                 server_pin: self.identity.fingerprint(),
@@ -2402,6 +2418,7 @@ mod tests {
                 interval: tokio::time::Duration::from_secs(15),
                 timeout: tokio::time::Duration::from_secs(30),
             },
+            direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
         };
         let client = paired_http_client(identity.fingerprint(), &identity, None, dialer).unwrap();
         let interest = client.interest.subscribe();
@@ -2512,6 +2529,7 @@ mod tests {
                 interval: tokio::time::Duration::from_secs(15),
                 timeout: tokio::time::Duration::from_secs(30),
             },
+            direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
         }
     }
 
@@ -2963,6 +2981,7 @@ mod tests {
             direct_head_start: tokio::time::Duration::from_millis(250),
             direct_retry_interval: tokio::time::Duration::from_secs(5),
             keepalive: TEST_KEEPALIVE,
+            direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
         };
         Arc::new(paired_http_client(identity.fingerprint(), identity, None, dialer).unwrap())
     }
@@ -3246,6 +3265,7 @@ mod tests {
                     interval: tokio::time::Duration::from_secs(15),
                     timeout: tokio::time::Duration::from_secs(30),
                 },
+                direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
             };
             let interest = watch::Sender::new(());
             let refusal = open_connection(&way, &dialer, Wanted(interest.subscribe()))
@@ -3304,6 +3324,7 @@ mod tests {
             direct_head_start: tokio::time::Duration::from_millis(250),
             direct_retry_interval: tokio::time::Duration::from_secs(5),
             keepalive: TEST_KEEPALIVE,
+            direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
         };
         assert!(dialer.relays.set(Arc::new(EveryRelay)).is_ok());
         for (relay, dialled) in [
@@ -3334,6 +3355,7 @@ mod tests {
             direct_head_start: tokio::time::Duration::from_millis(250),
             direct_retry_interval: tokio::time::Duration::from_secs(5),
             keepalive: TEST_KEEPALIVE,
+            direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
         };
         assert!(!unsupported.dials(&wsl_way));
 
@@ -3380,6 +3402,7 @@ mod tests {
             direct_head_start: tokio::time::Duration::from_secs(5),
             direct_retry_interval: tokio::time::Duration::from_secs(5),
             keepalive: TEST_KEEPALIVE,
+            direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
         };
         let client = paired_http_client(identity.fingerprint(), &identity, None, dialer).unwrap();
         let ways = [
@@ -3455,6 +3478,7 @@ mod tests {
             direct_head_start: tokio::time::Duration::from_secs(5),
             direct_retry_interval: tokio::time::Duration::from_secs(5),
             keepalive: TEST_KEEPALIVE,
+            direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
         };
         let client =
             Arc::new(paired_http_client(identity.fingerprint(), &identity, None, dialer).unwrap());
@@ -3522,6 +3546,7 @@ mod tests {
             direct_head_start: tokio::time::Duration::from_millis(20),
             direct_retry_interval: tokio::time::Duration::from_secs(5),
             keepalive: TEST_KEEPALIVE,
+            direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
         };
         let client =
             Arc::new(paired_http_client(pinned.fingerprint(), &pinned, None, dialer).unwrap());
@@ -3682,6 +3707,7 @@ mod tests {
             direct_head_start: tokio::time::Duration::from_millis(20),
             direct_retry_interval: tokio::time::Duration::from_secs(5),
             keepalive: TEST_KEEPALIVE,
+            direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
         };
         let token = InviteToken::from_bytes([0x42; InviteToken::LEN]);
         let (enrolled, proven_identity) = dial_enrollment(
@@ -3762,6 +3788,7 @@ mod tests {
             direct_head_start: tokio::time::Duration::from_millis(20),
             direct_retry_interval: tokio::time::Duration::from_secs(5),
             keepalive: TEST_KEEPALIVE,
+            direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
         };
         let token = InviteToken::from_bytes([0x55; InviteToken::LEN]);
         let refused = dial_enrollment(
@@ -3823,6 +3850,7 @@ mod tests {
             direct_head_start: tokio::time::Duration::from_millis(20),
             direct_retry_interval: tokio::time::Duration::from_secs(5),
             keepalive: TEST_KEEPALIVE,
+            direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
         };
         let client =
             Arc::new(paired_http_client(pinned.fingerprint(), &pinned, None, dialer).unwrap());
@@ -3952,6 +3980,7 @@ mod tests {
             direct_head_start: tokio::time::Duration::from_millis(250),
             direct_retry_interval: tokio::time::Duration::from_secs(5),
             keepalive: TEST_KEEPALIVE,
+            direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
         };
         let token = InviteToken::from_bytes([0x61; InviteToken::LEN]);
         let commit = EnrollmentRequest {
@@ -4180,6 +4209,7 @@ mod tests {
             direct_head_start: tokio::time::Duration::from_millis(250),
             direct_retry_interval: tokio::time::Duration::from_secs(5),
             keepalive: TEST_KEEPALIVE,
+            direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
         };
         let token = InviteToken::from_bytes([0x62; InviteToken::LEN]);
         let commit = EnrollmentRequest {
@@ -4255,6 +4285,7 @@ mod tests {
             direct_head_start: tokio::time::Duration::from_millis(20),
             direct_retry_interval: tokio::time::Duration::from_secs(5),
             keepalive: TEST_KEEPALIVE,
+            direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
         };
         let token = InviteToken::from_bytes([0x63; InviteToken::LEN]);
         let commit = EnrollmentRequest {
@@ -4402,6 +4433,7 @@ mod tests {
             direct_head_start: tokio::time::Duration::from_millis(250),
             direct_retry_interval: tokio::time::Duration::from_secs(5),
             keepalive: TEST_KEEPALIVE,
+            direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
         };
         let token = InviteToken::from_bytes([0x64; InviteToken::LEN]);
         let commit = EnrollmentRequest {
@@ -4504,6 +4536,7 @@ mod tests {
             direct_head_start: tokio::time::Duration::from_millis(20),
             direct_retry_interval: tokio::time::Duration::from_secs(5),
             keepalive: TEST_KEEPALIVE,
+            direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
         };
         let token = InviteToken::from_bytes([0x65; InviteToken::LEN]);
         let commit = EnrollmentRequest {
@@ -4551,5 +4584,100 @@ mod tests {
             0,
             "backup relay never received a duplicate Commit"
         );
+    }
+
+    #[tokio::test]
+    async fn standard_dialer_rejects_ineligible_direct_candidates_and_skips_to_eligible_ways() {
+        use std::net::SocketAddrV6;
+
+        let pinned = IdentityMaterial::fresh();
+        let peer = IdentityMaterial::fresh();
+        let bus = crate::wsl::testing::VirtualWslBus::new(crate::VmId(uuid::Uuid::new_v4()));
+        let wsl_port = 0x5348_00B7;
+        let wsl_listener = bus.wsl_transport().bind(None, wsl_port).unwrap();
+        let tls = standing_in(&pinned);
+        let server_task = tokio::spawn(async move {
+            let stream = wsl_listener.accept().await.unwrap();
+            let tls_stream = tls.accept(stream).await.unwrap();
+            let service = hyper::service::service_fn(|_req| async {
+                Ok::<_, std::convert::Infallible>(hyper::Response::new(http_body_util::Full::new(
+                    Bytes::from_static(b"ok"),
+                )))
+            });
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(tls_stream), service)
+                .await;
+        });
+
+        let standard_dialer = WayDialer {
+            proxies: DirectProxies::given("", ""),
+            relays: GivenRelays::default(),
+            wsl: bus.windows_transport(),
+            server: pinned.fingerprint(),
+            handshake_timeout: tokio::time::Duration::from_secs(5),
+            direct_head_start: tokio::time::Duration::from_millis(20),
+            direct_retry_interval: tokio::time::Duration::from_secs(5),
+            keepalive: TEST_KEEPALIVE,
+            direct_address_policy: DirectAddressPolicy::STANDARD,
+        };
+
+        // Ineligible direct addresses are refused by both `dials` and `open_connection`.
+        let ineligible = [
+            Way::Direct("169.254.1.2:7777".parse().unwrap()),
+            Way::Direct("[fe80::1]:7777".parse().unwrap()),
+            Way::Direct(SocketAddr::V6(SocketAddrV6::new(
+                "2001:db8::1".parse().unwrap(),
+                7777,
+                0,
+                3,
+            ))),
+            Way::Direct("127.0.0.1:7777".parse().unwrap()),
+            Way::Direct("[::1]:7777".parse().unwrap()),
+            Way::Direct("[::ffff:127.0.0.1]:7777".parse().unwrap()),
+            Way::Direct("0.0.0.0:7777".parse().unwrap()),
+            Way::Direct("224.0.0.1:7777".parse().unwrap()),
+            Way::Direct("255.255.255.255:7777".parse().unwrap()),
+            Way::Direct("192.168.1.20:0".parse().unwrap()),
+        ];
+        let interest = watch::Sender::new(());
+        for way in &ineligible {
+            assert!(
+                !standard_dialer.dials(way),
+                "standard dialer must skip {way}"
+            );
+            let err = open_connection(way, &standard_dialer, Wanted(interest.subscribe()))
+                .await
+                .err()
+                .expect("open_connection must refuse ineligible direct way");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+
+        // Eligible LAN, VPN, ULA, mapped IPv4, global, and WSL ways stay dialled.
+        for eligible in [
+            Way::Direct("192.168.1.20:7777".parse().unwrap()),
+            Way::Direct("100.64.0.7:7777".parse().unwrap()),
+            Way::Direct("[::ffff:192.168.1.20]:7777".parse().unwrap()),
+            Way::Direct("[fd7a:115c::1]:7777".parse().unwrap()),
+            Way::Direct("[2001:db8::1]:7777".parse().unwrap()),
+            Way::Wsl { port: wsl_port },
+        ] {
+            assert!(
+                standard_dialer.dials(&eligible),
+                "standard dialer must allow {eligible}"
+            );
+        }
+
+        // Carrier skips ineligible direct ways without failing the remaining eligible way.
+        let client =
+            paired_http_client(pinned.fingerprint(), &peer, None, standard_dialer).unwrap();
+        let mut ways = ineligible.to_vec();
+        ways.push(Way::Wsl { port: wsl_port });
+        let mut asked = Asked::default();
+        let (winner, _carrier) = client
+            .carrier(&ways, &mut asked)
+            .await
+            .expect("eligible WSL way still succeeds after ineligible direct ways are skipped");
+        assert_eq!(winner, Way::Wsl { port: wsl_port });
+        server_task.abort();
     }
 }

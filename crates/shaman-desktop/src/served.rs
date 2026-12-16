@@ -150,6 +150,7 @@ impl TestServer {
             shutdown_grace: Duration::from_millis(5),
             ..ServerTimings::default()
         }
+        .with_loopback_direct_ways()
         .without_scheduled_worktree_reclaim();
         let data = config.data_dir().to_owned();
         adjust(&data, &mut timings);

@@ -32,7 +32,7 @@ use shaman::{
 };
 use shaman_identity::IdentitySigner;
 use shaman_pairing::{
-    invite_v2::{InviteToken, InviteV2, encode_invite_v2, parse_invite_v2},
+    invite_v2::{InviteToken, InviteV2, parse_invite_v2},
     pq::tls::certified_server_leaf,
 };
 use tokio::{
@@ -218,12 +218,15 @@ async fn nothing_at() -> SocketAddr {
 
 /// An Invite naming `key`, offering `ways`, by the format every Invite has.
 fn invite_offering(key: &IdentitySigner, ways: Vec<Way>) -> String {
-    encode_invite_v2(&InviteV2 {
-        serving_pin: key.fingerprint(),
-        token: InviteToken::from_bytes([9_u8; InviteToken::LEN]),
-        hostname: "stand-in".to_owned(),
-        ways,
-    })
+    shaman_pairing::invite_v2::encode_invite_v2_with_policy(
+        &InviteV2 {
+            serving_pin: key.fingerprint(),
+            token: InviteToken::from_bytes([9_u8; InviteToken::LEN]),
+            hostname: "stand-in".to_owned(),
+            ways,
+        },
+        shaman_pairing::DirectAddressPolicy::ALLOWING_LOOPBACK,
+    )
     .unwrap()
     .to_string()
 }

@@ -79,6 +79,7 @@ pub fn timings() -> CoreTimings {
             },
             withdrawal_timeout: Duration::from_millis(500),
             told_relays_store_interval: Duration::from_millis(25),
+            direct_address_policy: shaman_pairing::DirectAddressPolicy::ALLOWING_LOOPBACK,
         },
         pairing_keeps_dialling: Duration::from_millis(600),
         pairing_redial: Duration::from_millis(25),
@@ -227,6 +228,7 @@ impl ServingServer {
             invite_ttl: invite_ttl.unwrap_or(defaults.invite_ttl),
             ..defaults
         }
+        .with_loopback_direct_ways()
         .without_scheduled_worktree_reclaim()
         .with_relay_retry_backoff(Duration::from_millis(5), Duration::from_millis(25));
         let provider = Arc::new(TestProvider {
@@ -779,6 +781,7 @@ impl ServingServer {
             pairing_protocol: protocol,
             ..ServerTimings::default()
         }
+        .with_loopback_direct_ways()
         .without_scheduled_worktree_reclaim();
         let server =
             server::spawn_with_provider_and_timings(config.clone(), provider.clone(), timings)

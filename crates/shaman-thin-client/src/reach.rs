@@ -16,7 +16,6 @@
 //! Unreachable until a path is back.
 
 use std::{
-    net::IpAddr,
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicU64, Ordering},
@@ -402,29 +401,18 @@ pub(crate) async fn check(
 /// all, as an unreachable host does.
 pub(crate) fn only_local(ways: &[Way], dialled_relay: impl Fn(&str) -> bool) -> bool {
     let mut dialled = ways.iter().filter(|way| match way {
-        Way::Direct(_) => true,
+        Way::Direct(address) => {
+            shaman_pairing::DirectAddressPolicy::STANDARD.is_eligible_socket_addr(*address)
+        }
         Way::Relay(relay) => dialled_relay(relay),
         Way::Wsl { .. } | Way::Unknown => false,
     });
     let mut any = false;
     let all = dialled.all(|way| {
         any = true;
-        matches!(way, Way::Direct(address) if local(address.ip()))
+        matches!(way, Way::Direct(address) if shaman_pairing::is_local_network_direct_ip(address.ip()))
     });
     any && all
-}
-
-/// Whether `address` is on a local network: private or link-local, which a
-/// device's local network permission governs. Loopback is not, nor is a
-/// shared address such as a VPN's.
-fn local(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V4(address) => address.is_private() || address.is_link_local(),
-        IpAddr::V6(address) => match address.to_ipv4_mapped() {
-            Some(address) => local(IpAddr::V4(address)),
-            None => address.is_unique_local() || address.is_unicast_link_local(),
-        },
-    }
 }
 
 #[cfg(test)]
@@ -650,10 +638,24 @@ mod tests {
             &[direct("192.168.1.20:7791"), direct("10.0.0.4:7791")],
             never
         ));
-        assert!(only_local(&[direct("[fe80::1]:7791")], never));
+        assert!(only_local(&[direct("[::ffff:192.168.1.20]:7791")], never));
         assert!(only_local(&[direct("[fd7a:115c::1]:7791")], never));
         assert!(only_local(&[direct("172.16.0.9:7791")], never));
-        assert!(only_local(&[direct("169.254.3.1:7791")], never));
+        assert!(
+            only_local(
+                &[direct("[fe80::1]:7791"), direct("192.168.1.20:7791")],
+                never
+            ),
+            "ineligible link-local entries are skipped without hiding surviving local ways"
+        );
+        assert!(
+            !only_local(&[direct("[fe80::1]:7791")], never),
+            "link-local IPv6 alone is never dialled"
+        );
+        assert!(
+            !only_local(&[direct("169.254.3.1:7791")], never),
+            "link-local IPv4 alone is never dialled"
+        );
         assert!(only_local(
             &[
                 direct("192.168.1.20:7791"),

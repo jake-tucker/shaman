@@ -35,11 +35,11 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::{
-    Behind, BoxError, EnrollmentPhase, EnrollmentRequest, FORWARDED_AUTHOR_PROOF_HEADER,
-    FORWARDED_PEER_HEADER, GivenRelays, Identity, IdentityMaterial, Keepalive, OFFERED_RELAYS_PATH,
-    OfferedRelays, PAIRING_ANSWER_BUDGET, PAIRING_WITHDRAWAL_PATH, PEER_API_PREFIX, PairingFailure,
-    PairingHealth, PairingProtocol, ParsedInvite, RelayWays, STREAMS_AT_ONCE, ToldOffer,
-    WslTransport, author_header, canonical_relay,
+    Behind, BoxError, DirectAddressPolicy, EnrollmentPhase, EnrollmentRequest,
+    FORWARDED_AUTHOR_PROOF_HEADER, FORWARDED_PEER_HEADER, GivenRelays, Identity, IdentityMaterial,
+    Keepalive, OFFERED_RELAYS_PATH, OfferedRelays, PAIRING_ANSWER_BUDGET, PAIRING_WITHDRAWAL_PATH,
+    PEER_API_PREFIX, PairingFailure, PairingHealth, PairingProtocol, ParsedInvite, RelayWays,
+    STREAMS_AT_ONCE, ToldOffer, WslTransport, author_header, canonical_relay,
     client::{
         Answer, AnswerBody, Answered, AttemptFailures, CheckedConnection, DeliveryDecision,
         DeliveryPolicy, DirectProxies, Following, NoAnswer, PairingHttpClient, PinnedTls,
@@ -153,6 +153,9 @@ pub struct RedeemerTimings {
     /// How often, at most, what Remotes tell of the Relays they Serve
     /// through is stored.
     pub told_relays_store_interval: tokio::time::Duration,
+    /// Eligibility policy enforced for direct `SocketAddr` ways. Production
+    /// defaults to [`DirectAddressPolicy::STANDARD`].
+    pub direct_address_policy: DirectAddressPolicy,
 }
 
 impl Default for RedeemerTimings {
@@ -167,6 +170,7 @@ impl Default for RedeemerTimings {
             },
             withdrawal_timeout: tokio::time::Duration::from_secs(5),
             told_relays_store_interval: tokio::time::Duration::from_secs(5),
+            direct_address_policy: DirectAddressPolicy::STANDARD,
         }
     }
 }
@@ -383,7 +387,10 @@ impl Redeemer {
         identity: Arc<dyn Identity>,
         timings: RedeemerTimings,
     ) -> anyhow::Result<Self> {
-        let remotes: Vec<StoredRemote> = read_records(&data_dir.join(REMOTES_FILE))?;
+        let mut remotes: Vec<StoredRemote> = read_records(&data_dir.join(REMOTES_FILE))?;
+        for stored in &mut remotes {
+            stored.sanitize_ways(timings.direct_address_policy);
+        }
         Ok(Self {
             data_dir: data_dir.to_path_buf(),
             protocol,
@@ -428,6 +435,11 @@ impl Redeemer {
     pub fn with_direct_proxies(mut self, proxies: DirectProxies) -> Self {
         self.direct_proxies = proxies;
         self
+    }
+
+    /// Direct-address eligibility policy enforced by this redeemer.
+    pub fn direct_address_policy(&self) -> DirectAddressPolicy {
+        self.timings.direct_address_policy
     }
 
     /// Sets the [`WslTransport`] used to dial `Way::Wsl` connections.
@@ -579,7 +591,27 @@ impl Redeemer {
         request: RedeemInviteRequest,
         redemption: Redemption,
     ) -> std::result::Result<Remote, PairingFailure> {
-        let ways = ordered_ways(&invite.ways, &request.ways)?;
+        let policy = self.timings.direct_address_policy;
+        let offered = policy.sanitize_ways(&invite.ways);
+        if offered.is_empty() {
+            return Err(PairingFailure::new(
+                SessionErrorCode::InvalidInviteWays,
+                "This invite offers no usable direct, WSL, or relay way",
+            ));
+        }
+        let chosen = if request.ways.is_empty() {
+            Vec::new()
+        } else {
+            let chosen = policy.sanitize_ways(&request.ways);
+            if chosen.is_empty() {
+                return Err(PairingFailure::new(
+                    SessionErrorCode::InvalidInviteWays,
+                    "ordered addresses must contain each offered address exactly once",
+                ));
+            }
+            chosen
+        };
+        let ways = ordered_ways(&offered, &chosen)?;
         let replaced = redemption.replacing.then_some(invite.server_pin);
         if let Some(name) = request.name.as_deref() {
             validate_remote_name(name)?;
@@ -1345,6 +1377,7 @@ impl Redeemer {
             direct_head_start: self.timings.direct_head_start,
             direct_retry_interval: self.timings.direct_retry_interval,
             keepalive: self.timings.keepalive,
+            direct_address_policy: self.timings.direct_address_policy,
         }
     }
 
@@ -1668,7 +1701,11 @@ impl Redeemer {
         };
         let stored = &mut remotes[index];
         let before = stored.remote.clone();
-        stored.remote.ways = kept_up(&before.ways, &said.relays);
+        stored.remote.ways = kept_up_with_policy(
+            &before.ways,
+            &said.relays,
+            self.timings.direct_address_policy,
+        );
         stored.remote.hear_grant(said.grant.grant_spoken_at(spoken));
         let StoredRemote {
             remote, answered, ..
@@ -2041,7 +2078,7 @@ impl Redeemer {
             Revoked,
         }
         let ways = remote
-            .dialling_order()
+            .dialling_order(client.dialer.direct_address_policy)
             .into_iter()
             .filter(|way| client.dialer.dials(way))
             .collect::<Vec<_>>();
@@ -2646,20 +2683,33 @@ pub struct StoredRemote {
 }
 
 impl StoredRemote {
+    /// Normalizes mapped IPv4 and drops ineligible direct entries from stored
+    /// ways and recent-success history under `policy` without discarding other
+    /// ways or existing trust.
+    fn sanitize_ways(&mut self, policy: DirectAddressPolicy) {
+        self.remote.ways = policy.sanitize_ways(&self.remote.ways);
+        self.answered = policy
+            .sanitize_ways(&self.answered)
+            .into_iter()
+            .filter(|way| self.remote.ways.contains(way))
+            .collect();
+    }
+
     /// The Remote's ways in the order each kind of way is dialled in: those
     /// that have answered, the latest first, and then the rest as the
-    /// Invite's redeemer ordered them. However recently either kind answered,
-    /// a new dial tries the direct ways first.
-    fn dialling_order(&self) -> Vec<Way> {
-        self.answered
+    /// Invite's redeemer ordered them, filtered and normalized under `policy`.
+    /// However recently either kind answered, a new dial tries the direct ways
+    /// first.
+    fn dialling_order(&self, policy: DirectAddressPolicy) -> Vec<Way> {
+        let ways = policy.sanitize_ways(&self.remote.ways);
+        let answered = policy
+            .sanitize_ways(&self.answered)
+            .into_iter()
+            .filter(|way| ways.contains(way))
+            .collect::<Vec<_>>();
+        answered
             .iter()
-            .filter(|way| self.remote.ways.contains(way))
-            .chain(
-                self.remote
-                    .ways
-                    .iter()
-                    .filter(|way| !self.answered.contains(way)),
-            )
+            .chain(ways.iter().filter(|way| !answered.contains(way)))
             .cloned()
             .collect()
     }
@@ -2762,16 +2812,29 @@ pub fn told_relays(told: &[u8]) -> Option<OfferedRelays> {
 }
 
 /// A Remote's `ways` keeping up with `relays`, the Relays its Serving Server
-/// says it Serves through: its direct ways as they are, each Relay way still
-/// told where it was, and those told newly after them all, as told.
+/// says it Serves through: its eligible direct ways normalized under
+/// [`DirectAddressPolicy::STANDARD`], WSL ways as they are, each Relay way
+/// still told where it was, and those told newly after them all, as told.
+#[cfg(test)]
 pub fn kept_up(ways: &[Way], relays: &[String]) -> Vec<Way> {
+    kept_up_with_policy(ways, relays, DirectAddressPolicy::STANDARD)
+}
+
+/// Like [`kept_up`], applying `policy` when normalizing and filtering direct
+/// ways.
+pub fn kept_up_with_policy(
+    ways: &[Way],
+    relays: &[String],
+    policy: DirectAddressPolicy,
+) -> Vec<Way> {
+    let sanitized = policy.sanitize_ways(ways);
     let told = relays.iter().cloned().map(Way::Relay).collect::<Vec<_>>();
-    let mut kept = ways
+    let mut kept = sanitized
         .iter()
         .filter(|way| matches!(way, Way::Direct(_) | Way::Wsl { .. }) || told.contains(way))
         .cloned()
         .collect::<Vec<_>>();
-    kept.extend(told.into_iter().filter(|way| !ways.contains(way)));
+    kept.extend(told.into_iter().filter(|way| !sanitized.contains(way)));
     kept
 }
 
@@ -2945,7 +3008,7 @@ where
     Fut: Future<Output = WayAttempt<T>>,
 {
     let ways = remote
-        .dialling_order()
+        .dialling_order(client.dialer.direct_address_policy)
         .into_iter()
         .filter(|way| client.dialer.dials(way))
         .collect::<Vec<_>>();
@@ -3546,7 +3609,10 @@ mod tests {
             data.path(),
             PairingProtocol::CURRENT,
             Arc::new(GivenIdentity(IdentityMaterial::fresh())),
-            RedeemerTimings::default(),
+            RedeemerTimings {
+                direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
+                ..RedeemerTimings::default()
+            },
         )
         .expect("read the Remotes' records")
     }
@@ -4524,6 +4590,7 @@ mod tests {
             RedeemerTimings {
                 handshake_timeout: tokio::time::Duration::from_secs(60),
                 withdrawal_timeout: tokio::time::Duration::from_millis(50),
+                direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
                 ..RedeemerTimings::default()
             },
         )
@@ -5342,6 +5409,7 @@ mod tests {
                 Arc::new(GivenIdentity(IdentityMaterial::fresh())),
                 RedeemerTimings {
                     handshake_timeout: Duration::from_millis(120),
+                    direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
                     ..RedeemerTimings::default()
                 },
             )
@@ -6371,5 +6439,222 @@ mod tests {
             before,
             "restart cleans up uncommitted remote and restores original pairings"
         );
+    }
+
+    #[test]
+    fn loading_stored_remotes_skips_ineligible_direct_ways_without_losing_other_ways_or_trust() {
+        use std::net::{SocketAddr, SocketAddrV6};
+
+        let data = tempfile::tempdir().unwrap();
+        let pin_a = IdentityMaterial::fresh().fingerprint();
+        let pin_b = IdentityMaterial::fresh().fingerprint();
+        let scoped = SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 7777, 0, 2));
+        let stored = vec![
+            StoredRemote {
+                remote: Remote {
+                    name: "mixed".to_owned(),
+                    fingerprint: pin_a.to_hex(),
+                    ways: vec![
+                        Way::Direct(scoped),
+                        Way::Direct("169.254.1.2:7777".parse().unwrap()),
+                        Way::Direct("127.0.0.1:7777".parse().unwrap()),
+                        Way::Direct("[::1]:7777".parse().unwrap()),
+                        Way::Direct("0.0.0.0:7777".parse().unwrap()),
+                        Way::Direct("224.0.0.1:7777".parse().unwrap()),
+                        Way::Direct("255.255.255.255:7777".parse().unwrap()),
+                        Way::Direct("[::ffff:192.168.1.20]:7777".parse().unwrap()),
+                        Way::Direct("192.168.1.20:7777".parse().unwrap()),
+                        Way::Direct("100.64.0.7:7777".parse().unwrap()),
+                        Way::Direct("[fd7a:115c::1]:7777".parse().unwrap()),
+                        Way::Wsl { port: 4096 },
+                        Way::Relay("http://127.0.0.1:8080".to_owned()),
+                    ],
+                    status: RemoteStatus::Available,
+                    icon: None,
+                    capabilities: None,
+                    posture_ceiling: None,
+                    identity: None,
+                },
+                server_pin: pin_a,
+                answered: vec![
+                    Way::Direct(scoped),
+                    Way::Direct("[::ffff:192.168.1.20]:7777".parse().unwrap()),
+                ],
+                generation: 1,
+                offer: None,
+                uncommitted: false,
+            },
+            StoredRemote {
+                remote: Remote {
+                    name: "only-ineligible".to_owned(),
+                    fingerprint: pin_b.to_hex(),
+                    ways: vec![
+                        Way::Direct("[fe80::1]:7777".parse().unwrap()),
+                        Way::Direct("169.254.10.20:7777".parse().unwrap()),
+                    ],
+                    status: RemoteStatus::Available,
+                    icon: None,
+                    capabilities: None,
+                    posture_ceiling: None,
+                    identity: None,
+                },
+                server_pin: pin_b,
+                answered: vec![Way::Direct("[fe80::1]:7777".parse().unwrap())],
+                generation: 2,
+                offer: None,
+                uncommitted: false,
+            },
+        ];
+        write_private_json(&data.path().join(REMOTES_FILE), &stored).unwrap();
+
+        // Standard production timings must sanitize on load while preserving both pairings.
+        let redeemer = Redeemer::new(
+            data.path(),
+            PairingProtocol::CURRENT,
+            Arc::new(GivenIdentity(IdentityMaterial::fresh())),
+            RedeemerTimings::default(),
+        )
+        .unwrap();
+
+        let mixed = redeemer
+            .stored_remote("mixed")
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        assert_eq!(
+            mixed.remote.ways,
+            vec![
+                Way::Direct("192.168.1.20:7777".parse().unwrap()),
+                Way::Direct("100.64.0.7:7777".parse().unwrap()),
+                Way::Direct("[fd7a:115c::1]:7777".parse().unwrap()),
+                Way::Wsl { port: 4096 },
+                Way::Relay("http://127.0.0.1:8080".to_owned()),
+            ]
+        );
+        assert_eq!(
+            mixed.answered,
+            vec![Way::Direct("192.168.1.20:7777".parse().unwrap())]
+        );
+
+        // Existing trust is preserved even if every stored way was ineligible.
+        let only_ineligible = redeemer
+            .stored_remote("only-ineligible")
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        assert_eq!(only_ineligible.server_pin, pin_b);
+        assert!(only_ineligible.remote.ways.is_empty());
+        assert!(only_ineligible.answered.is_empty());
+    }
+
+    #[tokio::test]
+    async fn standard_redeem_skips_ineligible_direct_ways_and_fails_cleanly_when_none_remain() {
+        let data = tempfile::tempdir().unwrap();
+        let serving = IdentityMaterial::fresh();
+        let standard = Redeemer::new(
+            data.path(),
+            PairingProtocol::CURRENT,
+            Arc::new(GivenIdentity(IdentityMaterial::fresh())),
+            RedeemerTimings::default(),
+        )
+        .unwrap();
+
+        let ineligible_only = ParsedInvite {
+            hostname: "workstation".to_owned(),
+            server_pin: serving.fingerprint(),
+            token: crate::new_token(),
+            ways: vec![
+                Way::Direct("[fe80::1]:7777".parse().unwrap()),
+                Way::Direct("169.254.1.2:7777".parse().unwrap()),
+                Way::Direct("127.0.0.1:7777".parse().unwrap()),
+                Way::Direct("0.0.0.0:7777".parse().unwrap()),
+                Way::Direct("224.0.0.1:7777".parse().unwrap()),
+                Way::Direct("255.255.255.255:7777".parse().unwrap()),
+            ],
+        };
+        let err = standard
+            .redeem(
+                ineligible_only,
+                RedeemInviteRequest {
+                    invite: String::new().into(),
+                    name: Some("workstation".to_owned()),
+                    ways: Vec::new(),
+                    pair_back: false,
+                },
+            )
+            .await
+            .expect_err("invite with only ineligible direct ways must be refused");
+        assert_eq!(err.code, SessionErrorCode::InvalidInviteWays);
+
+        // With a surviving WSL way alongside ineligible direct ways, redemption succeeds
+        // and stores only the eligible way.
+        let bus = crate::wsl::testing::VirtualWslBus::new(crate::VmId(uuid::Uuid::new_v4()));
+        let wsl_port = 0x5348_00C1;
+        let wsl_listener = bus.wsl_transport().bind(None, wsl_port).unwrap();
+        let pq = crate::pq::pq_server_config(
+            &serving.signer,
+            Arc::new(AllowAnyClient),
+            vec![super::super::MULTIPLEXED.to_vec()],
+            true,
+        )
+        .unwrap();
+        let tls = tokio_rustls::TlsAcceptor::from(pq.config);
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok(stream) = wsl_listener.accept().await else {
+                    break;
+                };
+                let tls = tls.clone();
+                tokio::spawn(async move {
+                    let Ok(accepted) = tls.accept(stream).await else {
+                        return;
+                    };
+                    let service = hyper::service::service_fn(|_req| async {
+                        let body = serde_json::json!({
+                            "hostname": "workstation",
+                            "protocol_version": crate::protocol::PROTOCOL_VERSION,
+                        });
+                        Ok::<_, std::convert::Infallible>(
+                            http::Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
+                                .unwrap(),
+                        )
+                    });
+                    let _ = hyper::server::conn::http2::Builder::new(
+                        hyper_util::rt::TokioExecutor::new(),
+                    )
+                    .serve_connection(hyper_util::rt::TokioIo::new(accepted), service)
+                    .await;
+                });
+            }
+        });
+        let standard = standard.with_wsl_transport(bus.windows_transport());
+        let mixed_invite = ParsedInvite {
+            hostname: "workstation".to_owned(),
+            server_pin: serving.fingerprint(),
+            token: crate::new_token(),
+            ways: vec![
+                Way::Direct("[fe80::1]:7777".parse().unwrap()),
+                Way::Direct("169.254.1.2:7777".parse().unwrap()),
+                Way::Direct("127.0.0.1:7777".parse().unwrap()),
+                Way::Wsl { port: wsl_port },
+            ],
+        };
+        let remote = standard
+            .redeem(
+                mixed_invite,
+                RedeemInviteRequest {
+                    invite: String::new().into(),
+                    name: Some("workstation".to_owned()),
+                    ways: Vec::new(),
+                    pair_back: false,
+                },
+            )
+            .await
+            .unwrap_or_else(|e| {
+                panic!(
+                    "ineligible direct ways are skipped without discarding WSL way: {}",
+                    e.message
+                )
+            });
+        assert_eq!(remote.ways, vec![Way::Wsl { port: wsl_port }]);
+        server_task.abort();
     }
 }

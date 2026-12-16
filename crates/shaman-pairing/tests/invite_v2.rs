@@ -415,28 +415,83 @@ fn duplicate_ways_are_rejected_on_encode_and_decode() {
         );
     }
 
-    // Two IPv6 direct ways differing only in scope_id or flowinfo encode to the
+    // Two eligible IPv6 direct ways differing only in flowinfo encode to the
     // exact same wire record and must be rejected as duplicates on encode.
-    let ll = "fe80::1".parse::<Ipv6Addr>().unwrap();
-    let scoped_a = Way::Direct(SocketAddr::V6(SocketAddrV6::new(ll, 7777, 0, 1)));
-    let scoped_b = Way::Direct(SocketAddr::V6(SocketAddrV6::new(ll, 7777, 0, 2)));
-    let flow_b = Way::Direct(SocketAddr::V6(SocketAddrV6::new(ll, 7777, 9, 1)));
+    let v6 = "2001:db8::1".parse::<Ipv6Addr>().unwrap();
+    let flow_a = Way::Direct(SocketAddr::V6(SocketAddrV6::new(v6, 7777, 0, 0)));
+    let flow_b = Way::Direct(SocketAddr::V6(SocketAddrV6::new(v6, 7777, 9, 0)));
     assert_eq!(
-        encode_invite_v2(&sample_invite(vec![scoped_a.clone(), scoped_b])),
+        encode_invite_v2(&sample_invite(vec![flow_a.clone(), flow_b.clone()])),
         Err(InviteEncodeError::DuplicateWay)
     );
+    // A single eligible IPv6 address with flowinfo encodes cleanly and decodes with flowinfo=0, scope_id=0.
+    let encoded_flow = encode_invite_v2(&sample_invite(vec![flow_b])).unwrap();
+    let decoded_flow = parse_invite_v2(&encoded_flow).unwrap();
+    assert_eq!(decoded_flow.ways, vec![flow_a]);
+
+    // Mapped IPv4 normalizes to IPv4 on encode and collides with its plain IPv4 form.
+    let mapped = Way::Direct("[::ffff:192.168.1.20]:7777".parse().unwrap());
     assert_eq!(
-        encode_invite_v2(&sample_invite(vec![scoped_a.clone(), flow_b])),
+        encode_invite_v2(&sample_invite(vec![ipv4.clone(), mapped.clone()])),
         Err(InviteEncodeError::DuplicateWay)
     );
-    // A single scoped IPv6 address encodes cleanly and decodes with flowinfo=0, scope_id=0.
-    let encoded_scoped = encode_invite_v2(&sample_invite(vec![scoped_a])).unwrap();
-    let decoded_scoped = parse_invite_v2(&encoded_scoped).unwrap();
+    let encoded_mapped = encode_invite_v2(&sample_invite(vec![mapped])).unwrap();
+    assert_eq!(parse_invite_v2(&encoded_mapped).unwrap().ways, vec![ipv4]);
+
+    // Interface-scoped IPv6 and ineligible direct IP classes are rejected on encode.
+    for ineligible in [
+        Way::Direct(SocketAddr::V6(SocketAddrV6::new(v6, 7777, 0, 1))),
+        Way::Direct("[fe80::1]:7777".parse().unwrap()),
+        Way::Direct("169.254.1.2:7777".parse().unwrap()),
+        Way::Direct("127.0.0.1:7777".parse().unwrap()),
+        Way::Direct("[::1]:7777".parse().unwrap()),
+        Way::Direct("[::ffff:127.0.0.1]:7777".parse().unwrap()),
+        Way::Direct("0.0.0.0:7777".parse().unwrap()),
+        Way::Direct("224.0.0.1:7777".parse().unwrap()),
+        Way::Direct("255.255.255.255:7777".parse().unwrap()),
+    ] {
+        assert!(
+            matches!(
+                encode_invite_v2(&sample_invite(vec![ineligible.clone()])),
+                Err(InviteEncodeError::InvalidWay(_))
+            ),
+            "encode must reject ineligible direct way {ineligible}"
+        );
+    }
+
+    // On decode, a mapped IPv4 record in WAY_TYPE_IPV6 normalizes to IPv4 and
+    // collides with WAY_TYPE_IPV4 as a malformed duplicate.
+    let mut raw_mapped = raw_header("workstation");
+    let mapped_ip: Ipv6Addr = "::ffff:192.168.1.20".parse().unwrap();
+    raw_mapped.push(WAY_TYPE_IPV6);
+    raw_mapped.push(18);
+    raw_mapped.extend_from_slice(&mapped_ip.octets());
+    raw_mapped.extend_from_slice(&7777_u16.to_be_bytes());
+    let decoded_mapped = decode_invite_v2_binary(&raw_mapped).unwrap();
     assert_eq!(
-        decoded_scoped.ways,
-        vec![Way::Direct(SocketAddr::V6(SocketAddrV6::new(
-            ll, 7777, 0, 0
-        )))]
+        decoded_mapped.ways,
+        vec![Way::Direct("192.168.1.20:7777".parse().unwrap())]
+    );
+    raw_mapped.extend_from_slice(&[WAY_TYPE_IPV4, 6, 192, 168, 1, 20, 0x1e, 0x61]);
+    assert_eq!(
+        decode_invite_v2_binary(&raw_mapped).unwrap_err().kind(),
+        InviteErrorKind::Malformed
+    );
+
+    // An older invite containing a link-local entry alongside an eligible way
+    // previews cleanly by skipping the link-local entry without discarding the
+    // other way.
+    let mut raw_legacy = raw_header("workstation");
+    let ll: Ipv6Addr = "fe80::1".parse().unwrap();
+    raw_legacy.push(WAY_TYPE_IPV6);
+    raw_legacy.push(18);
+    raw_legacy.extend_from_slice(&ll.octets());
+    raw_legacy.extend_from_slice(&7777_u16.to_be_bytes());
+    raw_legacy.extend_from_slice(&[WAY_TYPE_IPV4, 6, 192, 168, 1, 20, 0x1e, 0x61]);
+    let legacy_decoded = decode_invite_v2_binary(&raw_legacy).unwrap();
+    assert_eq!(
+        legacy_decoded.preview(false).ways,
+        vec![Way::Direct("192.168.1.20:7777".parse().unwrap())]
     );
 
     // Duplicate known ways separated by an unknown way on decode -> Malformed.

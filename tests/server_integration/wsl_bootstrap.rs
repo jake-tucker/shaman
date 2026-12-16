@@ -82,6 +82,7 @@ fn fast_server_timings(
         pair_back_retry_interval: Duration::from_millis(25),
         ..ServerTimings::default()
     }
+    .with_loopback_direct_ways()
     .with_wsl_transport(transport)
     .with_wsl_supervisor_timings(fast_supervisor_timings());
     if let Some(host) = host {

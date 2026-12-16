@@ -115,9 +115,15 @@ async fn prepare_serving(State(state): State<AppState>, headers: HeaderMap) -> R
     if let Some(not_adopted) = prepared.not_adopted {
         return serving_not_adopted_response(&state, not_adopted);
     }
-    let settings = state.settings.borrow().settings.serving.clone();
     let wsl_way = state.serving.wsl_way();
-    match state.serving.own_addresses(&settings) {
+    let listener_open = matches!(
+        *state.serving.listener().borrow(),
+        ListenerState::Open { .. }
+    );
+    if listener_open {
+        let _ = state.serving.refresh_direct_addresses().await;
+    }
+    match state.serving.offered_direct_ways() {
         Ok(addresses) => Json(ServingPreparation {
             change: prepared.change,
             settings: prepared.settings,
@@ -329,20 +335,33 @@ fn answer(answer: InviteOfferAnswer) -> Response {
 
 /// Why this machine's addresses cannot be offered, whatever becomes of Serving,
 /// as its Settings say: the listener off, or bound where no other machine could
-/// reach it, or nothing to offer it at. Where only trying can tell, nothing.
+/// reach it. Never polls OS network interfaces while the listener is closed;
+/// where only opening the listener can tell (wildcard bind), returns `None`.
 fn addresses_cannot_be_offered(state: &AppState, settings: &ServingSettings) -> Option<WayLeftOut> {
     if !settings.listener {
         return Some(WayLeftOut::ListenerOff);
     }
-    match state.serving.own_addresses(settings) {
-        Ok(addresses) if addresses.is_empty() => Some(no_address_at(settings)),
-        Ok(_) | Err(_) => None,
+    let at = settings.bind_address.to_canonical();
+    if at.is_unspecified() {
+        return None;
+    }
+    let policy = if state.serving.offers_loopback() {
+        crate::pairing::DirectAddressPolicy::ALLOWING_LOOPBACK
+    } else {
+        crate::pairing::DirectAddressPolicy::STANDARD
+    };
+    match policy.normalize_ip(at) {
+        Ok(_) => None,
+        Err(crate::pairing::DirectAddressRejection::Loopback) => {
+            Some(WayLeftOut::ListenerLoopback { at })
+        }
+        Err(_) => Some(WayLeftOut::NoAddress),
     }
 }
 
-/// Why no address is offered of a listener `settings` bind, there being none.
-fn no_address_at(settings: &ServingSettings) -> WayLeftOut {
-    let at = settings.bind_address.to_canonical();
+/// Why no address is offered of a listener bound at `bound`, there being none.
+fn no_address_at(bound: std::net::IpAddr) -> WayLeftOut {
+    let at = bound.to_canonical();
     if at.is_loopback() {
         WayLeftOut::ListenerLoopback { at }
     } else {
@@ -351,21 +370,24 @@ fn no_address_at(settings: &ServingSettings) -> WayLeftOut {
 }
 
 /// This machine's addresses an Invite offers now, or why it offers none, the
-/// listener standing as `listener` says.
-fn addresses_offered(
+/// listener standing as `listener` says. Refreshes live direct addresses when
+/// the listener is open and performs zero polling while closed.
+async fn addresses_offered(
     state: &AppState,
-    settings: &ServingSettings,
     listener: &ListenerState,
     not_adopted: Option<&ServingNotAdopted>,
 ) -> Result<Vec<Way>, WayLeftOut> {
     match listener {
-        ListenerState::Open { .. } => match state.serving.own_addresses(settings) {
-            Ok(addresses) if addresses.is_empty() => Err(no_address_at(settings)),
-            Ok(addresses) => Ok(addresses),
-            Err(error) => Err(WayLeftOut::AddressesUnknown {
-                reason: error.to_string(),
-            }),
-        },
+        ListenerState::Open { address } => {
+            let _ = state.serving.refresh_direct_addresses().await;
+            match state.serving.offered_direct_ways() {
+                Ok(addresses) if addresses.is_empty() => Err(no_address_at(address.ip())),
+                Ok(addresses) => Ok(addresses),
+                Err(error) => Err(WayLeftOut::AddressesUnknown {
+                    reason: error.to_string(),
+                }),
+            }
+        }
         ListenerState::Failed { reason } => Err(WayLeftOut::ListenerNotListening {
             reason: reason.clone(),
         }),
@@ -436,7 +458,7 @@ async fn offer_invite(State(state): State<AppState>, request: Request) -> Respon
     let mut left_out = Vec::new();
     let mut ways = Vec::new();
     if request.addresses {
-        match addresses_offered(&state, &settings, &listener, prepared.not_adopted.as_ref()) {
+        match addresses_offered(&state, &listener, prepared.not_adopted.as_ref()).await {
             Ok(addresses) => ways = addresses,
             Err(why) => left_out.push(why),
         }

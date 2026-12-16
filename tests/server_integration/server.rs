@@ -29,7 +29,10 @@ fn onboarded(launch: impl ServerLaunch) -> impl ServerLaunch {
 }
 
 pub fn spawn(config: ServerConfig) -> impl ServerLaunch {
-    onboarded(shaman::server::spawn(config))
+    onboarded(shaman::server::spawn_with_timings(
+        config,
+        ServerTimings::default().with_loopback_direct_ways(),
+    ))
 }
 
 pub fn spawn_with_provider(
@@ -37,7 +40,11 @@ pub fn spawn_with_provider(
     runtime: Arc<dyn ProviderRuntime>,
 ) -> impl ServerLaunch {
     let config = crate::support::seed_enabled_providers(config, std::slice::from_ref(&runtime));
-    onboarded(shaman::server::spawn_with_provider(config, runtime))
+    onboarded(shaman::server::spawn_with_provider_and_timings(
+        config,
+        runtime,
+        ServerTimings::default().with_loopback_direct_ways(),
+    ))
 }
 
 pub fn spawn_with_providers(
@@ -45,11 +52,18 @@ pub fn spawn_with_providers(
     runtimes: Vec<Arc<dyn ProviderRuntime>>,
 ) -> impl ServerLaunch {
     let config = crate::support::seed_enabled_providers(config, &runtimes);
-    onboarded(shaman::server::spawn_with_providers(config, runtimes))
+    onboarded(shaman::server::spawn_with_providers_and_timings(
+        config,
+        runtimes,
+        ServerTimings::default().with_loopback_direct_ways(),
+    ))
 }
 
 pub fn spawn_with_timings(config: ServerConfig, timings: ServerTimings) -> impl ServerLaunch {
-    onboarded(shaman::server::spawn_with_timings(config, timings))
+    onboarded(shaman::server::spawn_with_timings(
+        config,
+        timings.with_loopback_direct_ways(),
+    ))
 }
 
 pub fn spawn_with_provider_and_timings(
@@ -59,7 +73,9 @@ pub fn spawn_with_provider_and_timings(
 ) -> impl ServerLaunch {
     let config = crate::support::seed_enabled_providers(config, std::slice::from_ref(&runtime));
     onboarded(shaman::server::spawn_with_provider_and_timings(
-        config, runtime, timings,
+        config,
+        runtime,
+        timings.with_loopback_direct_ways(),
     ))
 }
 
@@ -70,7 +86,9 @@ pub fn spawn_with_providers_and_timings(
 ) -> impl ServerLaunch {
     let config = crate::support::seed_enabled_providers(config, &runtimes);
     onboarded(shaman::server::spawn_with_providers_and_timings(
-        config, runtimes, timings,
+        config,
+        runtimes,
+        timings.with_loopback_direct_ways(),
     ))
 }
 
@@ -84,7 +102,7 @@ pub fn spawn_with_source_control(
     onboarded(shaman::server::spawn_with_source_control(
         config,
         runtimes,
-        timings,
+        timings.with_loopback_direct_ways(),
         source_control,
     ))
 }

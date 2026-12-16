@@ -5,7 +5,7 @@
 //! phone's.
 
 use std::{
-    net::{Ipv6Addr, SocketAddr, SocketAddrV6},
+    net::{Ipv6Addr, SocketAddr},
     time::Duration,
 };
 
@@ -525,32 +525,92 @@ async fn a_failed_pairing_with_a_server_already_held_keeps_the_pairing_it_had() 
     server.shutdown().await;
 }
 
+fn encode_raw_v2_invite(
+    parsed: &shaman_pairing::invite_v2::InviteV2,
+    raw_way_records: &[Vec<u8>],
+) -> String {
+    const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut payload = Vec::new();
+    payload.extend_from_slice(parsed.serving_pin.as_bytes());
+    payload.extend_from_slice(parsed.token.as_bytes());
+    payload.push(u8::try_from(parsed.hostname.len()).expect("hostname fits u8"));
+    payload.extend_from_slice(parsed.hostname.as_bytes());
+    for record in raw_way_records {
+        payload.extend_from_slice(record);
+    }
+    let mut encoded = String::from(shaman_pairing::invite_v2::INVITE_V2_PREFIX);
+    let mut buffer = 0_u16;
+    let mut bits = 0_u8;
+    for byte in payload {
+        buffer = (buffer << 8) | u16::from(byte);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            encoded.push(ALPHABET[usize::from((buffer >> bits) & 0x1f)] as char);
+        }
+    }
+    if bits > 0 {
+        encoded.push(ALPHABET[usize::from((buffer << (5 - bits)) & 0x1f)] as char);
+    }
+    encoded
+}
+
+fn raw_ipv4_way_record(ip: std::net::Ipv4Addr, port: u16) -> Vec<u8> {
+    let mut record = Vec::with_capacity(8);
+    record.push(shaman_pairing::invite_v2::WAY_TYPE_IPV4);
+    record.push(6);
+    record.extend_from_slice(&ip.octets());
+    record.extend_from_slice(&port.to_be_bytes());
+    record
+}
+
+fn raw_ipv6_way_record(ip: Ipv6Addr, port: u16) -> Vec<u8> {
+    let mut record = Vec::with_capacity(20);
+    record.push(shaman_pairing::invite_v2::WAY_TYPE_IPV6);
+    record.push(18);
+    record.extend_from_slice(&ip.octets());
+    record.extend_from_slice(&port.to_be_bytes());
+    record
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn a_link_local_way_is_shown_and_never_dialled() {
+async fn ineligible_direct_ways_are_skipped_without_discarding_surviving_ways() {
     let server = ServingServer::start("thin-link-local").await;
-    let link_local = Way::Direct(SocketAddr::V6(SocketAddrV6::new(
-        Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
-        server.serving_address().port(),
-        0,
-        1,
-    )));
-    let direct = Way::Direct(server.serving_address());
-    let invite = server
-        .invite(vec![link_local.clone(), direct.clone()])
-        .await;
+    let direct_addr = server.serving_address();
+    let direct = Way::Direct(direct_addr);
+    let port = direct_addr.port();
+    let base_invite = server.invite(vec![direct.clone()]).await;
+    let parsed = shaman_pairing::invite_v2::parse_invite_v2(&base_invite).expect("a v2 Invite");
+
+    // Craft a legacy-style v2 invite carrying both link-local ranges,
+    // unspecified, multicast, broadcast, and a mapped-IPv4 form of the
+    // surviving direct address.
+    let SocketAddr::V4(v4) = direct_addr else {
+        panic!("test server binds IPv4 loopback");
+    };
+    let invite = encode_raw_v2_invite(
+        &parsed,
+        &[
+            raw_ipv6_way_record(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1), port),
+            raw_ipv4_way_record(std::net::Ipv4Addr::new(169, 254, 1, 2), port),
+            raw_ipv4_way_record(std::net::Ipv4Addr::UNSPECIFIED, port),
+            raw_ipv4_way_record(std::net::Ipv4Addr::new(224, 0, 0, 1), port),
+            raw_ipv4_way_record(std::net::Ipv4Addr::BROADCAST, port),
+            raw_ipv6_way_record(v4.ip().to_ipv6_mapped(), port),
+        ],
+    );
     let phone = Phone::new();
 
     let read = readable(phone.core.read_invite(invite.clone()));
-    assert_eq!(read.ways.len(), 2, "every offered way is shown");
     assert_eq!(
-        read.ways[0].address,
-        format!("[fe80::1]:{}", server.serving_address().port())
+        read.ways
+            .iter()
+            .map(|way| way.address.as_str())
+            .collect::<Vec<_>>(),
+        vec![direct.to_string()],
+        "ineligible direct ways are skipped and mapped IPv4 is normalized"
     );
-    assert_eq!(
-        read.ways[0].note.as_deref(),
-        Some("not dialled from a phone")
-    );
-    assert_eq!(read.ways[1].note, None);
+    assert_eq!(read.ways[0].note, None);
 
     assert!(matches!(
         phone
@@ -567,27 +627,34 @@ async fn a_link_local_way_is_shown_and_never_dialled() {
             .map(|way| way.address.clone())
             .collect::<Vec<_>>(),
         [direct.to_string()],
-        "the Remote keeps no way the phone will not dial"
+        "the Remote keeps only normalized eligible ways"
     );
     phone.shutdown();
     server.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_invite_offering_only_a_link_local_way_offers_to_scan_again() {
+async fn an_invite_offering_only_ineligible_link_local_ways_offers_to_scan_again() {
     let server = ServingServer::start("thin-only-link-local").await;
     let invite = server
         .invite(vec![Way::Direct(server.serving_address())])
         .await;
-    // The same Invite, offering a link-local way in place of the one it did.
-    let mut parsed = shaman_pairing::invite_v2::parse_invite_v2(&invite).expect("a v2 Invite");
-    parsed.ways = vec![Way::Direct("[fe80::1%1]:7000".parse().unwrap())];
-    let invite = shaman_pairing::invite_v2::encode_invite_v2(&parsed)
-        .expect("re-encode invite")
-        .0;
+    // Craft a legacy invite offering only IPv6 and IPv4 link-local ways.
+    let parsed = shaman_pairing::invite_v2::parse_invite_v2(&invite).expect("a v2 Invite");
+    let invite = encode_raw_v2_invite(
+        &parsed,
+        &[
+            raw_ipv6_way_record(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1), 7000),
+            raw_ipv4_way_record(std::net::Ipv4Addr::new(169, 254, 4, 5), 7000),
+        ],
+    );
     let phone = Phone::new();
     let read = readable(phone.core.read_invite(invite.clone()));
-    assert_eq!(read.ways.len(), 1, "{:?}", read.ways);
+    assert!(
+        read.ways.is_empty(),
+        "ineligible link-local ways are skipped: {:?}",
+        read.ways
+    );
 
     let failed = phone
         .window

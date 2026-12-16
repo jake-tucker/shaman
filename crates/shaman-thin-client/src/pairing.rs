@@ -9,9 +9,9 @@
 //! followed by success without a tap; nothing is kept from a pairing that
 //! fails.
 
-use std::{net::SocketAddr, sync::Arc};
+use std::sync::Arc;
 
-use shaman_pairing::{PairingFailure, ParsedInvite, Redemption};
+use shaman_pairing::{DirectAddressPolicy, PairingFailure, ParsedInvite, Redemption};
 use shaman_protocol::{RedeemInviteRequest, SessionErrorCode, UnreachableReason, Way};
 
 use crate::{
@@ -160,6 +160,8 @@ fn build_read_invite(
     ways: &[Way],
     held: Option<String>,
 ) -> ReadInvite {
+    let policy = inner.timings.redeemer.direct_address_policy;
+    let ways = policy.sanitize_ways(ways);
     // A login may be asked for at a Relay the Invite offers before its
     // Server is a Remote.
     *inner
@@ -185,7 +187,9 @@ fn build_read_invite(
                         Some(RelayHint::OtherAccount { .. }) => {
                             Some("logged in under another account".to_owned())
                         }
-                        None => (!dialled(way)).then(|| "not dialled from a phone".to_owned()),
+                        None => {
+                            (!dialled(way, policy)).then(|| "not dialled from a phone".to_owned())
+                        }
                     },
                     login: hint.as_ref().map(RelayHint::offer),
                 }
@@ -249,7 +253,12 @@ pub(crate) async fn confirm(
             ),
         };
     }
-    invite.ways.retain(dialled);
+    let policy = inner.timings.redeemer.direct_address_policy;
+    invite.ways = policy
+        .sanitize_ways(&invite.ways)
+        .into_iter()
+        .filter(|way| dialled(way, policy))
+        .collect();
     if invite.ways.is_empty() {
         return PairingOutcome::Failed {
             message: "This invite offers no way a phone can dial.".to_owned(),
@@ -534,13 +543,14 @@ fn held_as(inner: &Inner, invite: &ParsedInvite) -> Option<String> {
         .map(|stored| stored.remote.name)
 }
 
-/// Whether a phone dials `way`: every way but an IPv6 link-local one, which
-/// names no interface a phone can choose, or a WSL vsock / unknown way.
-fn dialled(way: &Way) -> bool {
-    !matches!(
-        way,
-        Way::Direct(SocketAddr::V6(address)) if address.ip().is_unicast_link_local()
-    ) && !matches!(way, Way::Wsl { .. } | Way::Unknown)
+/// Whether a phone dials `way`: every eligible direct way under `policy` and
+/// every Relay way, never WSL vsock, unknown, or ineligible direct ways.
+fn dialled(way: &Way, policy: DirectAddressPolicy) -> bool {
+    match way {
+        Way::Direct(address) => policy.is_eligible_socket_addr(*address),
+        Way::Relay(_) => true,
+        Way::Wsl { .. } | Way::Unknown => false,
+    }
 }
 
 #[cfg(test)]

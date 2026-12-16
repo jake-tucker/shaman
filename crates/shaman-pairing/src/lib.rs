@@ -52,6 +52,7 @@ use crate::protocol::{
 
 mod client;
 pub mod compression;
+pub mod direct_address;
 pub mod invite_v2;
 mod peer_name;
 pub mod pq;
@@ -69,6 +70,10 @@ pub use client::test_enrollment_stand_in::EnrollmentStandIn;
 pub use client::{
     DeliveryDecision, DeliveryPolicy, PairingHttpClient, SOCKET_KEEPALIVE, SOCKET_KEEPALIVE_PROBES,
     StrongClient, WayAttempt, enrollment_outcome_unknown,
+};
+pub use direct_address::{
+    DirectAddressPolicy, DirectAddressRejection, MAX_DIRECT_ADDRESSES, is_local_network_direct_ip,
+    normalize_direct_ip, normalize_direct_socket_addr,
 };
 pub use peer_name::{MAX_PEER_NAME_CHARS, PeerNameRefusal, shown_peer_name};
 pub use reconnect::{
@@ -1073,11 +1078,12 @@ pub fn ways_are_unique_and_nonempty(ways: &[Way]) -> bool {
     !ways.is_empty() && ways.iter().collect::<HashSet<_>>().len() == ways.len()
 }
 
-/// Whether `way` is written as an Invite carries one: a Relay way names its
-/// Relay by the one way a Relay's address is written.
+/// Whether `way` is written as an Invite carries one: a direct way is an
+/// eligible, unscoped, nonzero-port address, a Relay way names its Relay by
+/// the one way a Relay's address is written, and a WSL way has a nonzero port.
 pub fn well_formed(way: &Way) -> bool {
     match way {
-        Way::Direct(_) => true,
+        Way::Direct(address) => DirectAddressPolicy::STANDARD.is_eligible_socket_addr(*address),
         Way::Relay(relay) => canonical_relay(relay),
         Way::Wsl { port } => *port != 0,
         Way::Unknown => false,
