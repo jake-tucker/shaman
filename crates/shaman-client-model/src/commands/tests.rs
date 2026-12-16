@@ -497,7 +497,7 @@ fn every_window_chord_matches_the_specs_table_on_every_platform() {
 #[test]
 fn every_listed_command_declares_its_group_and_matches_the_specs_table_order() {
     let expected = [
-        // Session (16)
+        // Session (17)
         (SemanticCommandId::SessionNew, CommandGroup::Session),
         (SemanticCommandId::SessionSidekick, CommandGroup::Session),
         (SemanticCommandId::SessionList, CommandGroup::Session),
@@ -509,6 +509,7 @@ fn every_listed_command_declares_its_group_and_matches_the_specs_table_order() {
         (SemanticCommandId::SessionContext, CommandGroup::Session),
         (SemanticCommandId::LinksToggle, CommandGroup::Session),
         (SemanticCommandId::LinkAdd, CommandGroup::Session),
+        (SemanticCommandId::WatchesOpen, CommandGroup::Session),
         (SemanticCommandId::PullRequestWatch, CommandGroup::Session),
         (SemanticCommandId::PullRequestUnwatch, CommandGroup::Session),
         (SemanticCommandId::QueuedPromptsOpen, CommandGroup::Session),

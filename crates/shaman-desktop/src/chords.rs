@@ -427,7 +427,11 @@ impl Window {
                 self.open_link_form();
                 true
             }
-            SemanticCommandId::PullRequestWatch => self.watch_pull_request(None),
+            SemanticCommandId::WatchesOpen => {
+                self.open_watches();
+                true
+            }
+            SemanticCommandId::PullRequestWatch => self.watch_from_command(None),
             SemanticCommandId::PullRequestUnwatch => self.unwatch_pull_request(),
             SemanticCommandId::GitActionsToggle
             | SemanticCommandId::GitCommit

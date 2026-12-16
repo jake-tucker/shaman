@@ -82,6 +82,18 @@ pub enum WorkRequest {
         session_id: SessionId,
         request: UnwatchPullRequestRequest,
     },
+    /// `GET /v1/sessions/{session_id}/watches`.
+    SessionWatches { session_id: SessionId },
+    /// `PUT /v1/sessions/{session_id}/watches`.
+    WatchWorkflowRun {
+        session_id: SessionId,
+        request: shaman_protocol::WatchWorkflowRunRequest,
+    },
+    /// `DELETE /v1/sessions/{session_id}/watches`.
+    StopServerWatch {
+        session_id: SessionId,
+        request: shaman_protocol::StopServerWatchRequest,
+    },
     /// `POST /v1/git/generate-commit-message`.
     WriteCommitMessage(GenerateCommitMessageRequest),
     /// `POST /v1/git/generate-pr-draft`.
@@ -114,6 +126,7 @@ pub enum WorkResponse {
     /// What `LinkPullRequest`, `UnlinkPullRequest` and `Unwatch` answer.
     PullRequestLinks(SessionPullRequestLinks),
     Watched(Box<WatchPullRequestAnswer>),
+    SessionWatches(shaman_protocol::SessionWatches),
     CommitMessage(Box<GeneratedCommitMessage>),
     PullRequestDraft(Box<GeneratedPullRequestDraft>),
     ActionBegun(GitActionId),

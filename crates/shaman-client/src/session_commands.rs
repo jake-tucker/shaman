@@ -688,6 +688,44 @@ impl SessionCommands {
         decode_api_response(response, "pull request unwatch").await
     }
 
+    /// The watches this session's server still runs, including quiet ones.
+    pub async fn session_watches(
+        &self,
+        session_id: SessionId,
+    ) -> Result<crate::protocol::SessionWatches> {
+        self.get_json(&session_path(session_id, "/watches"), "session watches")
+            .await
+    }
+
+    /// Watch a specific workflow run without linking a pull request.
+    pub async fn watch_workflow_run(
+        &self,
+        session_id: SessionId,
+        request: &crate::protocol::WatchWorkflowRunRequest,
+    ) -> Result<crate::protocol::SessionWatches> {
+        let path = session_path(session_id, "/watches");
+        let response = self
+            .send(
+                json(Method::PUT, &path, request)?,
+                "workflow run watch command",
+            )
+            .await?;
+        decode_api_response(response, "workflow run watch").await
+    }
+
+    /// Stop an individual watch, leaving the run or pull request alone.
+    pub async fn stop_server_watch(
+        &self,
+        session_id: SessionId,
+        request: &crate::protocol::StopServerWatchRequest,
+    ) -> Result<crate::protocol::SessionWatches> {
+        let path = session_path(session_id, "/watches");
+        let response = self
+            .send(json(Method::DELETE, &path, request)?, "stop watch command")
+            .await?;
+        decode_api_response(response, "stop watch").await
+    }
+
     /// The Saved Views the Server keeps.
     pub async fn saved_views(&self) -> Result<crate::protocol::IssueSavedViews> {
         self.get_json(crate::protocol::ISSUE_SAVED_VIEWS_PATH, "saved views")
@@ -1680,21 +1718,22 @@ mod tests {
             timings(),
         );
 
-        let error = commands
-            .read_session(SessionId::new())
-            .await
-            .expect_err("the Server does not know the route");
-
-        assert_eq!(
-            error.to_string(),
-            "That server is too old for this; update Shaman there"
-        );
-        assert_eq!(
-            error
-                .downcast_ref::<SessionError>()
-                .map(|refusal| refusal.code),
-            Some(SessionErrorCode::ServerTooOld)
-        );
+        let session = SessionId::new();
+        for error in [
+            commands.read_session(session).await.unwrap_err(),
+            commands.session_watches(session).await.unwrap_err(),
+        ] {
+            assert_eq!(
+                error.to_string(),
+                "That server is too old for this; update Shaman there"
+            );
+            assert_eq!(
+                error
+                    .downcast_ref::<SessionError>()
+                    .map(|refusal| refusal.code),
+                Some(SessionErrorCode::ServerTooOld)
+            );
+        }
     }
 
     /// A Server from before File Changes kept diffs answers their route with

@@ -985,3 +985,31 @@ fn a_landing_where_directories_may_not_be_browsed_says_to_choose_a_workspace() {
         Some(workspace.path)
     );
 }
+
+#[test]
+fn a_remote_can_allow_listing_and_stopping_watches_without_starting_one() {
+    let mut model = open_there(&snapshot(), PeerGrantPreset::Observe.grant());
+    assert_eq!(unavailable(&model, SemanticCommandId::WatchesOpen), None);
+    assert_eq!(
+        unavailable(&model, SemanticCommandId::PullRequestUnwatch).as_deref(),
+        Some(READ_ONLY)
+    );
+    grants(
+        &mut model,
+        PeerGrant::new(
+            [
+                PeerCapability::SessionsRead,
+                PeerCapability::SessionsOperate,
+            ],
+            PostureCeiling::Routine,
+        ),
+    );
+    assert_eq!(
+        unavailable(&model, SemanticCommandId::PullRequestUnwatch),
+        None
+    );
+    assert_eq!(
+        unavailable(&model, SemanticCommandId::PullRequestWatch).as_deref(),
+        Some("Reading GitHub is not allowed on studio")
+    );
+}

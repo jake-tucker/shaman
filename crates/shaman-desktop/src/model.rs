@@ -1622,7 +1622,7 @@ impl Window {
             }
             SemanticCommandId::SessionRename => self.open_rename_dialog_for_open_session(text_arg),
             SemanticCommandId::SessionMove => self.invoke_session_move(text_arg),
-            SemanticCommandId::PullRequestWatch => self.watch_pull_request(text_arg.as_deref()),
+            SemanticCommandId::PullRequestWatch => self.watch_from_command(text_arg.as_deref()),
             SemanticCommandId::PullRequestCheckout => {
                 self.open_pull_request_checkout(text_arg);
                 true

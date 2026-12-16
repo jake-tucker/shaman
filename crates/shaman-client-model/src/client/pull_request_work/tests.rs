@@ -347,7 +347,7 @@ fn a_command_watches_the_pull_request_a_session_is_told_by_or_its_branchs() {
     assert!(!model.watch_pull_request(Some("lunch")));
     assert_eq!(
         model.composer_line(),
-        Some("Watch until checks or merged: /watch checks, or /watch merged")
+        Some("Use /watch checks, /watch merged or /watch <run URL>")
     );
     assert!(!model.watch_pull_request(None));
     assert!(
@@ -634,4 +634,61 @@ fn a_session_refused_is_asked_for_again_with_its_pull_request_and_one_made_spend
             .map(|pull_request| pull_request.title),
         Some("Second".to_owned())
     );
+}
+
+#[test]
+fn watching_a_run_needs_no_link_and_keeps_the_url_case() {
+    let session = session();
+    let mut client = open_on(&session);
+    let url = "https://github.com/Acme/Widgets/actions/runs/257";
+    assert!(client.watch_from_command(Some(url)));
+    let requests = client.work_mut().take_asks();
+    assert!(requests.iter().any(|ask| matches!(
+        &ask.request,
+        WorkRequest::WatchWorkflowRun { session_id, request }
+        if *session_id == session.session.id && request.url == url
+    )));
+}
+
+#[test]
+fn the_watches_sheet_opens_a_run_and_stops_only_the_selected_watch() {
+    use shaman_protocol::{ServerWatchSummary, SessionWatches, WatchKind};
+    let mut client = open_on(&session());
+    client.open_watches();
+    let work = client.work_mut();
+    let listing = asked(work, |request| {
+        matches!(request, WorkRequest::SessionWatches { .. })
+    });
+    let run = "https://github.com/acme/widgets/actions/runs/25";
+    let row = |id: &str, kind, url: &str| ServerWatchSummary {
+        id: id.to_owned(),
+        kind,
+        url: Some(url.to_owned()),
+        started_at: NOW,
+        description: "Deploy".to_owned(),
+        status: "Waiting".to_owned(),
+    };
+    answer(
+        work,
+        &listing,
+        WorkResponse::SessionWatches(SessionWatches {
+            watches: vec![
+                row("p", WatchKind::PullRequest, "file:///tmp/foo"),
+                row("w", WatchKind::WorkflowRun, run),
+            ],
+            detail: None,
+        }),
+    );
+    assert_eq!(work.open_selected_watch(), WorkOutcome::Nothing);
+    work.move_watch_focus(1);
+    assert_eq!(
+        work.open_selected_watch(),
+        WorkOutcome::OpenLink(run.to_owned())
+    );
+    work.stop_selected_watch();
+    work.stop_selected_watch();
+    let stop = asked(work, |request| {
+        matches!(request, WorkRequest::StopServerWatch { .. })
+    });
+    assert!(matches!(stop.request, WorkRequest::StopServerWatch{request,..} if request.id == "w"));
 }

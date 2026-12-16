@@ -894,6 +894,7 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
             crate::issues::create::view(window, &styles, &mut layer);
             crate::dialogs::view(window, kit, &mut layer);
             crate::pr::links::view(window, kit, &mut layer);
+            crate::pr::watches::view(window, kit, &mut layer);
             crate::pr::actions::view(window, kit, &mut layer);
             crate::pr::checkout::view(window, kit, &mut layer);
             crate::settings::view(window, kit, &mut layer);

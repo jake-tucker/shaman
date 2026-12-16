@@ -12717,6 +12717,14 @@ impl Application {
                 self.toggle_links();
                 Ok(self.spend_slash_command())
             }
+            SemanticCommandId::WatchesOpen => {
+                if self.refuse_if_unavailable(command) {
+                    return Ok(ApplicationTransition::Continue);
+                }
+                self.begin_work_command();
+                self.state.model.open_watches();
+                Ok(self.spend_slash_command())
+            }
             SemanticCommandId::PullRequestWatch | SemanticCommandId::PullRequestUnwatch => {
                 if self.refuse_if_unavailable(command) {
                     return Ok(ApplicationTransition::Continue);
@@ -12727,7 +12735,7 @@ impl Application {
                         SemanticSubject::Text(text) => Some(text.as_str()),
                         _ => None,
                     };
-                    self.state.model.watch_pull_request(until)
+                    self.state.model.watch_from_command(until)
                 } else {
                     self.state.model.unwatch_pull_request()
                 };

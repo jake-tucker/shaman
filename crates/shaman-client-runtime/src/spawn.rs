@@ -2139,6 +2139,17 @@ async fn carry_out_work(
             session_id,
             request,
         } => Response::PullRequestLinks(commands.unwatch_pull_request(session_id, &request).await?),
+        Request::SessionWatches { session_id } => {
+            Response::SessionWatches(commands.session_watches(session_id).await?)
+        }
+        Request::WatchWorkflowRun {
+            session_id,
+            request,
+        } => Response::SessionWatches(commands.watch_workflow_run(session_id, &request).await?),
+        Request::StopServerWatch {
+            session_id,
+            request,
+        } => Response::SessionWatches(commands.stop_server_watch(session_id, &request).await?),
         Request::WriteCommitMessage(request) => {
             Response::CommitMessage(Box::new(commands.generate_commit_message(&request).await?))
         }

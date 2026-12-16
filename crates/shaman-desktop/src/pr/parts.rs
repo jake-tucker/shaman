@@ -38,7 +38,7 @@ static PR_CLOSED_ICON: Icon = Icon {
 };
 
 /// A pull request is watched.
-static WATCHED_ICON: Icon = Icon {
+pub(crate) static WATCHED_ICON: Icon = Icon {
     name: "shaman-watched",
     view: 16.0,
     body: r#"<path d="M1.75 8s2.25-4 6.25-4 6.25 4 6.25 4-2.25 4-6.25 4-6.25-4-6.25-4Z" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/><circle cx="8" cy="8" r="1.75" fill="none" stroke="currentColor" stroke-width="1.25"/>"#,

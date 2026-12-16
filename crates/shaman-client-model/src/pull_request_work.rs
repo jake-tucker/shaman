@@ -57,6 +57,7 @@ mod checkout;
 mod links;
 #[cfg(test)]
 pub(crate) mod tests;
+mod watches;
 
 pub use actions::{
     ACTIONS, ActionPlan, ActionRun, ActionsReading, ActionsSheet, CONFIRMS_AFTER_MS, ChosenFiles,
@@ -75,6 +76,7 @@ pub use links::{
     LinkKind, LinksSheet, NOTHING_LINKED, PullRequestCard, PullRequestLook, SessionLinks,
     WatchReading, check_words, primary_pull_request, until_word,
 };
+pub use watches::WatchesSheet;
 
 /// What an ask comes to whose answer can no longer come.
 const RUN_ENDED: &str = "the connection to the server was lost";
@@ -83,6 +85,7 @@ const RUN_ENDED: &str = "the connection to the server was lost";
 #[derive(Clone, Debug, PartialEq)]
 pub enum WorkSheet {
     Links(LinksSheet),
+    Watches(WatchesSheet),
     Actions(ActionsSheet),
     CheckOut(Box<CheckoutSheet>),
 }
@@ -145,6 +148,8 @@ enum Pending {
     LinkNamed(SessionReference),
     /// A change of a Session's links.
     Links(SessionReference),
+    WatchWorkflow(SessionReference),
+    Watches,
     Message(WorktreeAt),
     PullRequestDraft(WorktreeAt),
     BeginAction(WorktreeAt),
@@ -248,7 +253,7 @@ impl PullRequestWork {
             Some(WorkSheet::CheckOut(sheet)) => {
                 self.countdown_at(sheet.problem().and_then(|problem| problem.resumes_at))
             }
-            Some(WorkSheet::Actions(_)) | None => None,
+            Some(WorkSheet::Actions(_) | WorkSheet::Watches(_)) | None => None,
         }
     }
 
@@ -335,6 +340,8 @@ impl PullRequestWork {
                 let links = links.filter(|links| links.session == session);
                 self.take_link_named(id, links, result);
             }
+            Pending::Watches => self.take_watches(id, result),
+            Pending::WatchWorkflow(session) => self.take_workflow_watch(session, result),
             Pending::Links(session) => self.take_link_change(id, &session, result),
             Pending::Message(at) => self.take_message(id, &at, result),
             Pending::PullRequestDraft(at) => self.take_pull_request_draft(id, &at, result),
@@ -397,6 +404,7 @@ impl PullRequestWork {
         self.drafts.retain(|at, _| kept(&at.origin));
         self.runs.retain(|at, _| kept(&at.origin));
         let gone = match &self.sheet {
+            Some(WorkSheet::Watches(sheet)) => !kept(&sheet.session.origin),
             Some(WorkSheet::Links(sheet)) => !kept(&sheet.session.origin),
             Some(WorkSheet::Actions(sheet)) => !kept(&sheet.place.at.origin),
             Some(WorkSheet::CheckOut(sheet)) => !kept(&sheet.from.origin),
@@ -447,6 +455,9 @@ impl PullRequestWork {
             renames.apply_origin(&mut place.at.origin);
         }
         match &mut self.sheet {
+            Some(WorkSheet::Watches(sheet)) => {
+                renames.apply_reference(&mut sheet.session);
+            }
             Some(WorkSheet::Links(sheet)) => {
                 renames.apply_reference(&mut sheet.session);
             }
@@ -479,10 +490,12 @@ impl PullRequestWork {
                         renames.apply_reference(session);
                     }
                 }
-                Pending::LinkNamed(session) | Pending::Links(session) => {
+                Pending::LinkNamed(session)
+                | Pending::Links(session)
+                | Pending::WatchWorkflow(session) => {
                     renames.apply_reference(session);
                 }
-                Pending::Worktrees | Pending::CheckoutFound => {}
+                Pending::Worktrees | Pending::CheckoutFound | Pending::Watches => {}
             }
         }
     }
@@ -512,7 +525,7 @@ impl PullRequestWork {
         match &self.sheet {
             Some(WorkSheet::Links(_)) => self.step_back_from_links(),
             Some(WorkSheet::Actions(_)) => self.step_back_from_actions(),
-            Some(WorkSheet::CheckOut(_)) => self.sheet = None,
+            Some(WorkSheet::CheckOut(_) | WorkSheet::Watches(_)) => self.sheet = None,
             None => {}
         }
     }

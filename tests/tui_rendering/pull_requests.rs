@@ -1786,3 +1786,50 @@ fn a_server_naming_a_branch_to_fool_a_terminal_names_no_more_than_words() {
     assert_shows(&frame, &["Git actions · steady]0;owned"]);
     assert_hides(&frame, &["\u{1b}", "\u{7}", "\u{202e}"]);
 }
+
+#[test]
+fn a_run_can_be_watched_and_stopped_without_a_pull_request() {
+    use shaman::protocol::{ServerWatchSummary, SessionWatches};
+    let mut desk = Desk::open();
+    let url = "https://github.com/acme/widget/actions/runs/45";
+    desk.write(&format!("/watch {url}"));
+    desk.press(KeyCode::Esc);
+    desk.press(KeyCode::Enter);
+    let start = desk.expect(
+        "the run",
+        |request| matches!(request, WorkRequest::WatchWorkflowRun{request,..} if request.url==url),
+    );
+    let result = WorkResponse::SessionWatches(SessionWatches {
+        watches: vec![ServerWatchSummary {
+            id: "run".to_owned(),
+            kind: WatchKind::WorkflowRun,
+            description: "Release · main".to_owned(),
+            status: "Waiting for approval".to_owned(),
+            started_at: SessionTimestamp(NOW),
+            url: Some(url.to_owned()),
+        }],
+        detail: None,
+    });
+    desk.answer(&start, result.clone());
+    desk.write("/watches");
+    desk.press(KeyCode::Esc);
+    desk.press(KeyCode::Enter);
+    let list = desk.expect("the watches", |request| {
+        matches!(request, WorkRequest::SessionWatches { .. })
+    });
+    desk.answer(&list, result);
+    assert_shows(
+        &desk.frame(WIDE),
+        &["Release · main", "Waiting for approval", "Stop watching"],
+    );
+    desk.press(KeyCode::Char('x'));
+    let stop = desk.expect(
+        "stop",
+        |request| matches!(request,WorkRequest::StopServerWatch{ request,..} if request.id=="run"),
+    );
+    desk.answer(
+        &stop,
+        WorkResponse::SessionWatches(SessionWatches::default()),
+    );
+    assert_shows(&desk.frame(WIDE), &["No pull requests or workflow runs"]);
+}

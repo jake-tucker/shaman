@@ -215,6 +215,9 @@ impl ClientModel {
     pub fn why_command_not_allowed(&self, id: SemanticCommandId) -> Option<String> {
         let access = self.access_on(self.origin_bound_for(id));
         match needed_by(id)? {
+            PeerCapability::SessionsOperate if id == SemanticCommandId::PullRequestWatch => access
+                .why_not_operated()
+                .or_else(|| access.why_not_allowed(PeerCapability::ForgeRead)),
             PeerCapability::SessionsOperate => access.why_not_operated(),
             capability => access.why_not_allowed(capability),
         }
@@ -624,6 +627,7 @@ const fn needed_by(id: SemanticCommandId) -> Option<PeerCapability> {
         | Id::SettingsIntegrationsOpen
         | Id::LandingPullRequestDetach
         | Id::LinksToggle
+        | Id::WatchesOpen
         | Id::SettingsTextInsert
         | Id::SettingsTextDeleteBackward
         | Id::SettingsTextDeleteForward

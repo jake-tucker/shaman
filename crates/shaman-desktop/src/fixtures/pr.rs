@@ -304,6 +304,30 @@ impl World {
                     linked_pull_requests: self.links.clone(),
                 })
             }
+            WorkRequest::SessionWatches { .. } => {
+                use shaman_protocol::{ServerWatchSummary, SessionWatches, WatchKind};
+                WorkResponse::SessionWatches(SessionWatches {
+                    watches: vec![
+                        ServerWatchSummary {
+                            id: "pr-142".to_owned(),
+                            kind: WatchKind::PullRequest,
+                            description: format!("acme/widgets #{NUMBER}"),
+                            status: "Waiting for checks".to_owned(),
+                            url: Some(named(NUMBER).page()),
+                            started_at: self.now,
+                        },
+                        ServerWatchSummary {
+                            id: "run-42".to_owned(),
+                            kind: WatchKind::WorkflowRun,
+                            description: "Release · main".to_owned(),
+                            status: "Waiting for approval".to_owned(),
+                            url: Some("https://github.com/acme/widgets/actions/runs/42".to_owned()),
+                            started_at: self.now,
+                        },
+                    ],
+                    detail: None,
+                })
+            }
             WorkRequest::Watch { .. } => {
                 WorkResponse::Watched(Box::new(shaman_protocol::WatchPullRequestAnswer {
                     linked_pull_requests: self.links.clone(),

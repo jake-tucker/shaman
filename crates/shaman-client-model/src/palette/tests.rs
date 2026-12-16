@@ -275,7 +275,12 @@ fn selection_passes_over_headers_and_reaches_dimmed_rows() {
     );
 
     // Stepping past the end of Session passes straight over the Workspace header onto WorkspaceList.
-    model.move_palette_selection(&rows, 13);
+    let sessions = rows
+        .iter()
+        .skip(1)
+        .take_while(|row| matches!(row, PaletteRow::Command(_)))
+        .count();
+    model.move_palette_selection(&rows, isize::try_from(sessions).unwrap() - 3);
     assert_eq!(
         model.active_palette_command(&rows),
         Some(SemanticCommandId::WorkspaceList)

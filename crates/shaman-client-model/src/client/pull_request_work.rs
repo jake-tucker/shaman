@@ -264,6 +264,14 @@ impl ClientModel {
         let place = self.workplace();
         self.pull_request_work.stand_in(place);
         match self.pull_request_work.sheet() {
+            Some(WorkSheet::Watches(sheet)) => {
+                if self.open.reference() != Some(&sheet.session) {
+                    self.pull_request_work.close();
+                } else {
+                    let access = self.access.on(&sheet.session.origin);
+                    self.pull_request_work.update_watch_access(access);
+                }
+            }
             Some(WorkSheet::Links(_)) => match self.shown_links() {
                 Some(links) => self.pull_request_work.follow_checks(&links),
                 // Its reader has turned from the Session it is of.
@@ -411,6 +419,30 @@ impl ClientModel {
         }
     }
 
+    pub fn open_watches(&mut self) {
+        match self.open_links() {
+            Some(links) => {
+                let access = self.access.on(&links.session.origin);
+                self.pull_request_work.open_watches(links.session, access);
+            }
+            None => self.say_refusal(Self::links_refusal),
+        }
+    }
+
+    /// A run address always denotes that single run, even on a branch with a pull request.
+    pub fn watch_from_command(&mut self, argument: Option<&str>) -> bool {
+        let Some(url) = argument.and_then(crate::issues::plain::web_url) else {
+            return self.watch_pull_request(argument);
+        };
+        let Some(links) = self.open_links() else {
+            self.say_refusal(Self::links_refusal);
+            return false;
+        };
+        self.pull_request_work
+            .watch_workflow_run(&links.session, url);
+        true
+    }
+
     /// Watches the pull request the open Session is told by until `until`
     /// says, `checks` or `merged`, or else the one its branch has, which is
     /// linked with it. Answers whether anything was asked for.
@@ -419,7 +451,7 @@ impl ClientModel {
             None | Some("" | "checks") => PullRequestWatchUntil::Checks,
             Some("merged") => PullRequestWatchUntil::Merged,
             Some(_) => {
-                self.say("Watch until checks or merged: /watch checks, or /watch merged");
+                self.say("Use /watch checks, /watch merged or /watch <run URL>");
                 return false;
             }
         };

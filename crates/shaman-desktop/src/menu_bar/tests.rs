@@ -257,6 +257,7 @@ fn picker_items_end_in_ellipsis_and_no_item_carries_a_check_mark() {
         SemanticCommandId::SessionContext,
         SemanticCommandId::LinksToggle,
         SemanticCommandId::LinkAdd,
+        SemanticCommandId::WatchesOpen,
         SemanticCommandId::SubagentBrowse,
         SemanticCommandId::WorkspaceList,
         SemanticCommandId::WorkspaceBrowse,

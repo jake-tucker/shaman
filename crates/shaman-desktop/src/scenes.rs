@@ -2137,6 +2137,12 @@ pub(crate) const SCENES: &[Scene] = &[
         );
         world.settle(w);
     }),
+    // Watching a pull request and an independent workflow run in one session.
+    ("session-watches", |w| {
+        let mut world = pose_pull_requests(w, SidebarRowDensity::Detailed);
+        w.open_watches();
+        world.settle(w);
+    }),
     // Linking something more.
     ("session-link-form", |w| {
         let mut world = pose_pull_requests(w, SidebarRowDensity::Detailed);

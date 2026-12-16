@@ -349,7 +349,7 @@ fn empty_query_shows_headers_passed_over_by_list_keys_and_row_layout_with_chords
         );
 
         // Dimmed row with a chord (ApprovalOpen): title, then reason, then chord on the right.
-        // Step down so ApprovalOpen (11th Session command) is mounted in the virtualized list.
+        // Step down so ApprovalOpen is mounted in the virtualized list.
         let approval_row_key = palette_row_key(SemanticCommandId::ApprovalOpen);
         assert!(find(&rt, &approval_row_key).is_some());
         let app_title = rect(&rt, &palette_row_title_key(SemanticCommandId::ApprovalOpen));
@@ -381,8 +381,12 @@ fn empty_query_shows_headers_passed_over_by_list_keys_and_row_layout_with_chords
             }
         );
 
-        // Stepping down 16 times from SessionNew (16 Session commands) crosses the Workspace header onto WorkspaceList.
-        for _ in 0..16 {
+        // One step per session command crosses the Workspace header onto WorkspaceList.
+        for _ in rows
+            .iter()
+            .skip(1)
+            .take_while(|row| matches!(row, PaletteRow::Command(_)))
+        {
             send_key(&mut rt, RuneKey::Down, BARE);
         }
         assert_eq!(

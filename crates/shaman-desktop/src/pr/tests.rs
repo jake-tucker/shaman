@@ -2017,3 +2017,34 @@ fn what_a_title_hides_is_not_drawn() {
         "{title:?} is drawn as it was written"
     );
 }
+
+#[test]
+fn a_run_watch_can_be_inspected_and_stopped_from_the_watches_dialog() {
+    let mut desk = Desk::open();
+    let url = "https://github.com/acme/widgets/actions/runs/42";
+    desk.rt.update(move |window, tx| {
+        window.execute_slash_command(
+            SemanticCommandId::PullRequestWatch,
+            Some(url.to_owned()),
+            tx,
+        );
+    });
+    desk.settle();
+    assert!(desk.work.iter().any(|ask| matches!(
+        &ask.request,
+        WorkRequest::WatchWorkflowRun { request, .. } if request.url == url
+    )));
+    desk.command(SemanticCommandId::WatchesOpen);
+    assert!(desk.said("watches-body").contains("Waiting for checks"));
+    assert!(desk.said("watches-body").contains("Release · main"));
+    desk.press("watch-1-open");
+    assert_eq!(*desk.recorded.opened.borrow(), [url]);
+    desk.press("watch-1-stop");
+    let stopped = desk.last(|request| match request {
+        WorkRequest::StopServerWatch { request, .. } => Some(request.id.clone()),
+        _ => None,
+    });
+    assert_eq!(stopped, "run-42");
+    desk.key(Key::Escape);
+    assert!(!desk.rt.state.work_open());
+}

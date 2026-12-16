@@ -37,6 +37,7 @@ pub(crate) mod links;
 pub(crate) mod parts;
 #[cfg(test)]
 mod tests;
+pub(crate) mod watches;
 
 /// What a reader may do in the sheets.
 #[derive(Clone, Debug)]
@@ -48,6 +49,9 @@ pub(crate) enum WorkAct {
     /// Carries out what the sheet is for.
     Submit,
     Link(LinkKey, LinkAct),
+    OpenWatch(String),
+    StopWatch(String),
+    RefreshWatches,
     /// Watches a pull request until this.
     Until(PullRequestRef, PullRequestWatchUntil),
     AddLink,
@@ -317,10 +321,16 @@ impl Window {
         self.work_opened();
     }
 
-    /// Watches the open Session's pull request until `until` says, answering whether anything was asked for.
-    pub(crate) fn watch_pull_request(&mut self, until: Option<&str>) -> bool {
+    pub(crate) fn open_watches(&mut self) {
+        self.make_way_for_work();
+        self.model.open_watches();
+        self.work_opened();
+    }
+
+    /// Watch the session's pull request or a run named by URL.
+    pub(crate) fn watch_from_command(&mut self, argument: Option<&str>) -> bool {
         self.settle_work();
-        let asked = self.model.watch_pull_request(until);
+        let asked = self.model.watch_from_command(argument);
         self.reply(Vec::new());
         asked
     }
@@ -388,6 +398,17 @@ impl Window {
                 (Some(WorkSheet::CheckOut(_)), _) => work.activate_checkout(),
                 _ => {}
             },
+            WorkAct::OpenWatch(id) => {
+                if work.focus_watch(&id) {
+                    return work.open_selected_watch();
+                }
+            }
+            WorkAct::StopWatch(id) => {
+                if work.focus_watch(&id) {
+                    work.stop_selected_watch();
+                }
+            }
+            WorkAct::RefreshWatches => work.refresh_watches(),
             WorkAct::Link(key, act) => {
                 if let Some(links) = &links {
                     work.focus_link(Some(key));
@@ -531,6 +552,7 @@ impl Window {
         let work = self.model.work();
         let fields = &mut self.pr.fields;
         match work.sheet() {
+            Some(WorkSheet::Watches(_)) => {}
             Some(WorkSheet::Links(sheet)) => {
                 let written = sheet.form.as_ref().map_or("", |form| &form.reference);
                 fields.hold(WorkField::LinkReference, written);

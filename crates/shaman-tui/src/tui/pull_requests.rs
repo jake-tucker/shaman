@@ -40,6 +40,10 @@ pub enum WorkTarget {
     Link(LinkKey),
     /// An act on one link.
     LinkAct(LinkKey, WorkLinkAct),
+    FocusWatch(String),
+    OpenWatch(String),
+    StopWatch(String),
+    RefreshWatches,
     AddLink,
     LinkKind,
     Action(GitStackedAction),
@@ -91,6 +95,7 @@ pub enum WorkInputCommand {
     Link(LinkAct),
     /// Stands the list on a link.
     FocusLink(LinkKey),
+    StopWatch,
     AddLink,
     Reread,
     Action(GitStackedAction),
@@ -262,6 +267,12 @@ pub(super) fn command_for_work_event(
             }
             match work.sheet()? {
                 WorkSheet::Links(sheet) if sheet.form.is_some() => command_for_form_key(key)?,
+                WorkSheet::Watches(_) => match key.code {
+                    KeyCode::Char('o') if is_plain(key) => Command::Activate,
+                    KeyCode::Char('x') if is_plain(key) => Command::StopWatch,
+                    KeyCode::Char('r') if is_plain(key) => Command::Reread,
+                    _ => command_for_walking_key(key)?,
+                },
                 WorkSheet::Links(_) => command_for_links_key(key)?,
                 WorkSheet::CheckOut(_) => command_for_form_key(key)?,
                 WorkSheet::Actions(sheet) => match work.text_field() {
@@ -524,6 +535,7 @@ impl Application {
             _ => false,
         };
         let on_links = matches!(work.sheet(), Some(WorkSheet::Links(_)));
+        let on_watches = matches!(sheet, WorkSheet::Watches(_));
         let on_actions = matches!(work.sheet(), Some(WorkSheet::Actions(_)));
         // Whether the keys walk a list of files to choose among.
         let chooses = on_actions
@@ -535,7 +547,9 @@ impl Application {
         match command {
             Command::Edit(edit) => surface.edit(work, edit),
             Command::Back => work.step_back(),
+            Command::StopWatch => work.stop_selected_watch(),
             Command::Activate => match (work.sheet(), &links) {
+                (Some(WorkSheet::Watches(_)), _) => outcome = work.open_selected_watch(),
                 (Some(WorkSheet::Links(sheet)), Some(links)) if sheet.form.is_some() => {
                     work.submit_link(links);
                 }
@@ -549,6 +563,12 @@ impl Application {
                 (Some(WorkSheet::CheckOut(_)), _) => work.activate_checkout(),
                 _ => {}
             },
+            Command::Move(by) if on_watches => work.move_watch_focus(by),
+            Command::Page(by) if on_watches => work.move_watch_focus(by * 3),
+            Command::Edge(end) if on_watches => {
+                work.move_watch_focus(if end { isize::MAX } else { isize::MIN })
+            }
+            Command::Reread if on_watches => work.refresh_watches(),
             Command::Move(by) if scrolls => surface.scroll_output(by),
             Command::Page(by) if scrolls => {
                 let page = isize::try_from(surface.page.get().max(2) - 1).unwrap_or(1);
@@ -646,7 +666,9 @@ impl Application {
             Command::Point(target) => return self.point_at_work(target),
             Command::Wheel { down } => {
                 let by = if down { 1 } else { -1 };
-                if scrolls {
+                if on_watches {
+                    work.move_watch_focus(by);
+                } else if scrolls {
                     surface.scroll_output(by * WHEEL_ROWS);
                 } else if let Some(links) = &links {
                     work.move_link_focus(links, by);
@@ -663,6 +685,20 @@ impl Application {
     fn point_at_work(&mut self, target: WorkTarget) -> ApplicationTransition {
         use WorkInputCommand as Command;
         let command = match target {
+            WorkTarget::RefreshWatches => Command::Reread,
+            WorkTarget::FocusWatch(id) => {
+                self.state.model.work_mut().focus_watch(&id);
+                return ApplicationTransition::Continue;
+            }
+            WorkTarget::OpenWatch(id) if self.state.model.work_mut().focus_watch(&id) => {
+                Command::Activate
+            }
+            WorkTarget::StopWatch(id) if self.state.model.work_mut().focus_watch(&id) => {
+                Command::StopWatch
+            }
+            WorkTarget::OpenWatch(_) | WorkTarget::StopWatch(_) => {
+                return ApplicationTransition::Continue;
+            }
             WorkTarget::Link(key) => Command::FocusLink(key),
             WorkTarget::LinkAct(key, act) => {
                 self.handle_work_command(Command::FocusLink(key));

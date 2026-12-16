@@ -357,7 +357,7 @@ pub(super) fn render_work(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         return;
     };
     let (wide, tall) = match sheet {
-        WorkSheet::Links(_) => (88, 26),
+        WorkSheet::Links(_) | WorkSheet::Watches(_) => (88, 26),
         WorkSheet::Actions(_) => (96, 32),
         WorkSheet::CheckOut(_) => (80, 22),
     };
@@ -368,6 +368,7 @@ pub(super) fn render_work(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
     );
     let width = usize::from(area.width.saturating_sub(2));
     let drawn = match sheet {
+        WorkSheet::Watches(sheet) => watches_sheet(work, sheet, width, theme),
         WorkSheet::Links(sheet) => {
             let Some(links) = state.model.shown_links() else {
                 return;
@@ -510,6 +511,91 @@ fn key_chip(key: &str, words: &str, style: Style, target: WorkTarget) -> Chip {
 
 fn lead(focused: bool) -> &'static str {
     if focused { "› " } else { "  " }
+}
+
+fn watches_sheet(
+    work: &PullRequestWork,
+    sheet: &shaman_client_model::pull_request_work::WatchesSheet,
+    width: usize,
+    theme: &Theme,
+) -> DrawnSheet {
+    let mut rows = Vec::new();
+    let mut focus = None;
+    if let Some(message) = sheet.empty_message() {
+        rows.extend(wrapped(message, theme.text.subdued, width, None));
+    }
+    for (index, watch) in sheet.rows.iter().enumerate() {
+        let from = rows.len();
+        let selected = sheet.selected == index;
+        let style = if selected {
+            bold(theme.accent.primary)
+        } else {
+            theme.text.primary
+        };
+        let target = WorkTarget::FocusWatch(watch.id.clone());
+        rows.extend(wrapped(
+            &format!("{}{}", lead(selected), watch.description),
+            style,
+            width,
+            Some(&target),
+        ));
+        let mut actions =
+            vec![chip(format!("  {}", watch.status), theme.text.subdued).acting(target)];
+        if watch.url.is_some() {
+            actions.push(key_chip(
+                "o",
+                "Open",
+                theme.accent.primary,
+                WorkTarget::OpenWatch(watch.id.clone()),
+            ));
+        }
+        if sheet.can_stop && !sheet.busy() {
+            actions.push(key_chip(
+                "x",
+                "Stop watching",
+                theme.accent.primary,
+                WorkTarget::StopWatch(watch.id.clone()),
+            ));
+        }
+        rows.extend(chip_rows(actions, "  ", theme.text.subdued, width));
+        if selected {
+            focus = Some((from, rows.len().saturating_sub(1)));
+        }
+        rows.push(Row::default());
+    }
+    let refresh = if sheet.busy() {
+        chip("Updating…", theme.text.subdued)
+    } else {
+        key_chip(
+            "r",
+            "Refresh",
+            theme.accent.primary,
+            WorkTarget::RefreshWatches,
+        )
+    };
+    DrawnSheet {
+        title: "Watches".to_owned(),
+        head: chip_rows(
+            vec![chip(sheet.hint(), theme.text.subdued), refresh],
+            "  ",
+            theme.text.subdued,
+            width,
+        ),
+        rows,
+        focus,
+        field: None,
+        foot: noticed_foot(
+            work,
+            Vec::new(),
+            if sheet.can_stop {
+                "j/k move · o open · x stop watching · r refresh · Esc close"
+            } else {
+                "j/k move · o open · r refresh · Esc close"
+            },
+            width,
+            theme,
+        ),
+    }
 }
 
 fn links_sheet(

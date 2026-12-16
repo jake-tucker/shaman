@@ -119,9 +119,10 @@ pub fn command_matches_for_on(
                 SemanticCommandId::PullRequestWatch,
             ),
             (
-                SemanticCommandId::GitCommit,
+                SemanticCommandId::WatchesOpen,
                 SemanticCommandId::PullRequestUnwatch,
             ),
+            (SemanticCommandId::GitCommit, SemanticCommandId::WatchesOpen),
             (SemanticCommandId::GitPush, SemanticCommandId::GitCommit),
             (
                 SemanticCommandId::GitPullRequest,

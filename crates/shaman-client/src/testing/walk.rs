@@ -438,6 +438,15 @@ pub async fn walk_every_command(judge: impl Fn(&'static str, Vec<(Method, http::
             session,
             &UnwatchPullRequestRequest { pull_request: pull_request.clone() },
         ).await,
+        "session_watches" => commands.session_watches(session).await,
+        "watch_workflow_run" => commands.watch_workflow_run(
+            session,
+            &crate::protocol::WatchWorkflowRunRequest { url: "https://github.com/acme/widget/actions/runs/12".to_owned() },
+        ).await,
+        "stop_server_watch" => commands.stop_server_watch(
+            session,
+            &crate::protocol::StopServerWatchRequest { id: "watch".to_owned() },
+        ).await,
         "saved_views" => commands.saved_views().await,
         "add_saved_view" => commands.add_saved_view(&view).await,
         "replace_saved_view" => commands.replace_saved_view("view", &view).await,
