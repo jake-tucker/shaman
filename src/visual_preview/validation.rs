@@ -71,13 +71,10 @@ pub(crate) fn find_viewport_height_unit_in_html(html: &str) -> Option<String> {
             continue;
         }
 
-        // Skip HTML comments <!-- ... -->
+        // Skip HTML comments <!-- ... --> (including abrupt HTML5 closings
+        // `<!-->`, `<!--->`, and `--!>`).
         if bytes[i..].starts_with(b"<!--") {
-            if let Some(end) = find_subslice(&bytes[i + 4..], b"-->") {
-                i += 4 + end + 3;
-            } else {
-                break;
-            }
+            i = advance_past_html_comment(bytes, i);
             continue;
         }
 
@@ -313,11 +310,35 @@ pub(crate) fn find_viewport_height_unit_in_css(css: &str) -> Option<String> {
     None
 }
 
-fn is_css_ident_char(byte: u8) -> bool {
+pub(super) fn is_css_ident_char(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
 }
 
-fn advance_past_tag_end(bytes: &[u8], mut i: usize) -> usize {
+/// Advances past an HTML comment starting at `comment_start` (which must point
+/// to `b"<!--"`), handling HTML5 abrupt closings (`<!-->` and `<!--->`) as well
+/// as standard `-->` and `--!>` terminators.
+pub(super) fn advance_past_html_comment(bytes: &[u8], comment_start: usize) -> usize {
+    let after_open = comment_start + 4;
+    if after_open >= bytes.len() {
+        return bytes.len();
+    }
+    if bytes[after_open] == b'>' {
+        return after_open + 1;
+    }
+    if bytes[after_open..].starts_with(b"->") {
+        return after_open + 2;
+    }
+    let rest = &bytes[after_open..];
+    let end_standard = find_subslice(rest, b"-->").map(|pos| after_open + pos + 3);
+    let end_bang = find_subslice(rest, b"--!>").map(|pos| after_open + pos + 4);
+    match (end_standard, end_bang) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) | (None, Some(a)) => a,
+        (None, None) => bytes.len(),
+    }
+}
+
+pub(super) fn advance_past_tag_end(bytes: &[u8], mut i: usize) -> usize {
     let mut quote: Option<u8> = None;
     let mut after_eq = false;
     while i < bytes.len() {
@@ -342,7 +363,7 @@ fn advance_past_tag_end(bytes: &[u8], mut i: usize) -> usize {
     bytes.len()
 }
 
-fn find_closing_tag(html: &str, start: usize, tag_name: &str) -> Option<usize> {
+pub(super) fn find_closing_tag(html: &str, start: usize, tag_name: &str) -> Option<usize> {
     let bytes = html.as_bytes();
     let tag_len = tag_name.len();
     let mut i = start;
@@ -361,7 +382,7 @@ fn find_closing_tag(html: &str, start: usize, tag_name: &str) -> Option<usize> {
     None
 }
 
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+pub(super) fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || needle.len() > haystack.len() {
         return None;
     }
@@ -477,11 +498,15 @@ mod tests {
                 .unwrap_or_else(|err| panic!("unexpected rejection for {valid_html}: {err}"));
         }
 
-        // Still detects viewport-height units inside or after malformed/unquoted-quote tags.
+        // Still detects viewport-height units inside or after malformed/unquoted-quote tags
+        // and abrupt HTML5 comments (`<!-->`, `<!--->`, `--!>`).
         for rejected_html in [
             "<p title=don't>text</p><style>body { height: 100vh; }</style>",
             "<td width=5\" style=\"height: 100vh\">cell</td>",
             "<div data-x=\"a>b\" style=\"min-height: 80dvh\">tall</div>",
+            "<!--><style>body { height: 100vh; }</style><!-- -->",
+            "<!---><style>body { height: 100vh; }</style><!-- -->",
+            "<!-- note --!><style>body { height: 100vh; }</style><!-- -->",
         ] {
             let err = validate_inline_request(rejected_html, 760).expect_err(&format!(
                 "expected viewport-height rejection for: {rejected_html}"

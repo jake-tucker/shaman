@@ -27,8 +27,8 @@ use crate::{
     visual_preview::{
         DEFAULT_VIEWPORT_WIDTH_PX, MAX_CAPTURE_HEIGHT_PX, MAX_EMBEDDED_IMAGE_BYTES,
         MAX_HTML_FILE_BYTES, MAX_INLINE_HTML_BYTES, MAX_VIEWPORT_WIDTH_PX, MIN_VIEWPORT_WIDTH_PX,
-        PreviewFileScope, PreviewInput, VIEWPORT_HEIGHT_UNITS_DISPLAY, compact_file_basename,
-        format_compact_bytes, truncate_chars,
+        PreviewFileScope, PreviewInput, PreviewParams, VIEWPORT_HEIGHT_UNITS_DISPLAY,
+        compact_file_basename, format_compact_bytes, truncate_chars,
     },
 };
 
@@ -285,24 +285,12 @@ impl BrokerTools {
         let session_id = call.caller.session_id();
         let turn_id = self.sessions.active_turn_id(session_id);
         let session = self.sessions.session(session_id);
-        let (scope, scope_unavailable_reason) =
-            tokio::task::spawn_blocking(move || match session {
-                Some(session) => match PreviewFileScope::from_session(&session) {
-                    Ok(scope) => (Some(scope), None),
-                    Err(reason) => (None, Some(reason)),
-                },
-                None => (
-                    None,
-                    Some("the calling session could not be found on this server".to_owned()),
-                ),
-            })
-            .await
-            .unwrap_or_else(|error| {
-                (
-                    None,
-                    Some(format!("failed to inspect session scope: {error}")),
-                )
-            });
+        let scope = tokio::task::spawn_blocking(move || match session {
+            Some(session) => PreviewFileScope::from_session(&session),
+            None => Err("the calling session could not be found on this server".to_owned()),
+        })
+        .await
+        .unwrap_or_else(|error| Err(format!("failed to inspect session scope: {error}")));
 
         let sessions = self.sessions.clone();
         let progress_guard = self.sessions.begin_visual_preview_progress(session_id);
@@ -326,10 +314,11 @@ impl BrokerTools {
             .preview_with_progress(
                 session_id,
                 turn_id,
-                input,
-                scope,
-                scope_unavailable_reason,
-                viewport_width,
+                PreviewParams {
+                    input,
+                    scope,
+                    viewport_width,
+                },
                 move || sessions.preview_still_live(session_id, turn_id),
                 |progress| {
                     if !throttle.should_emit(&progress) {

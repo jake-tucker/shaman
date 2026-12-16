@@ -3262,7 +3262,7 @@ async fn file_backed_preview_enforces_scope_restrictions_limits_and_unestablishe
     // None of the rejected calls ever touched the preview runner.
     assert_eq!(recorded_requests.lock().unwrap().len(), 0);
 
-    // 8. When caller scope cannot be established (working directory removed),
+    // 8. When caller scope cannot be established (execution directory removed),
     //    file_path and local image references are refused requiring inline assets,
     //    while inline HTML with inline data URLs still succeeds!
     let doomed_dir = tempfile::tempdir().expect("doomed dir");

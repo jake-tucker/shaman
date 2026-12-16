@@ -23,14 +23,20 @@ use std::{
     collections::HashMap,
     fs::File,
     io::{self, Read},
-    path::{Component, Path, PathBuf, is_separator},
+    path::{Component, Path, PathBuf},
     sync::Arc,
 };
 
-use super::{CapturedVisualAsset, PreviewError, validation};
+use super::{
+    CapturedVisualAsset, PreviewError,
+    validation::{
+        self, advance_past_html_comment, advance_past_tag_end, find_closing_tag, find_subslice,
+        is_css_ident_char,
+    },
+};
 use crate::{
     attachments::describe_picture,
-    paths,
+    paths::{self, is_drive_relative, is_spelt_on_a_host, names_a_device},
     protocol::{MAX_PUBLISHED_VISUAL_BYTES, Session},
 };
 
@@ -40,6 +46,10 @@ pub const MAX_HTML_FILE_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum individual embedded local image size in bytes (10 MiB, per spec
 /// #1211 / #1221).
 pub const MAX_EMBEDDED_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+
+/// Maximum number of local image references processed in a single document so a
+/// pathological file cannot amplify blocking preparation work unboundedly.
+pub const MAX_LOCAL_IMAGE_REFERENCES: usize = 256;
 
 /// Relative path prefix under which captured image assets are rewritten in the
 /// document and served from memory by the preview browser.
@@ -75,9 +85,10 @@ impl PreviewFileScope {
     /// unreadable, not a directory, replaced with a symlink, or a filesystem
     /// root, so callers fall back to inline HTML and inline assets.
     pub fn from_session(session: &Session) -> Result<Self, String> {
-        let canonical_exec = validate_scope_directory(&session.execution_directory.path)?;
+        let canonical_exec =
+            validate_scope_directory(&session.execution_directory.path, "execution directory")?;
         let permitted_root = match session.checkout.as_ref() {
-            Some(checkout) => match validate_scope_directory(&checkout.root) {
+            Some(checkout) => match validate_scope_directory(&checkout.root, "worktree root") {
                 Ok(canonical_checkout) if canonical_exec.starts_with(&canonical_checkout) => {
                     canonical_checkout
                 }
@@ -94,7 +105,7 @@ impl PreviewFileScope {
     /// Builds a scope rooted at a single directory (useful for tests and
     /// standalone callers outside a Git checkout).
     pub fn from_directory(directory: &Path) -> Result<Self, String> {
-        let canonical = validate_scope_directory(directory)?;
+        let canonical = validate_scope_directory(directory, "execution directory")?;
         Ok(Self {
             permitted_root: canonical.clone(),
             execution_directory: canonical,
@@ -107,8 +118,8 @@ impl PreviewFileScope {
         permitted_root: &Path,
         execution_directory: &Path,
     ) -> Result<Self, String> {
-        let canonical_root = validate_scope_directory(permitted_root)?;
-        let canonical_exec = validate_scope_directory(execution_directory)?;
+        let canonical_root = validate_scope_directory(permitted_root, "worktree root")?;
+        let canonical_exec = validate_scope_directory(execution_directory, "execution directory")?;
         if !canonical_exec.starts_with(&canonical_root) {
             return Err(format!(
                 "execution directory `{}` is not beneath worktree root `{}`",
@@ -147,13 +158,12 @@ pub struct PreparedPreviewDocument {
 pub fn prepare_preview_document(
     input: &PreviewInput,
     viewport_width: u32,
-    scope: Option<&PreviewFileScope>,
-    scope_unavailable_reason: Option<&str>,
+    scope: Result<&PreviewFileScope, &str>,
 ) -> Result<PreparedPreviewDocument, PreviewError> {
     let (raw_html, base_dir) = match input {
         PreviewInput::InlineHtml(html) => {
             validation::validate_inline_request(html, viewport_width)?;
-            let base = scope.map(|s| s.execution_directory().to_path_buf());
+            let base = scope.ok().map(|s| s.execution_directory().to_path_buf());
             (html.clone(), base)
         }
         PreviewInput::HtmlFile(path) => {
@@ -166,13 +176,9 @@ pub fn prepare_preview_document(
             })?;
             validate_requested_file_path(raw_str, path)?;
 
-            let Some(scope) = scope else {
-                return Err(PreviewError::ScopeUnavailable {
-                    detail: scope_unavailable_reason
-                        .unwrap_or("the calling session has no established working directory")
-                        .to_owned(),
-                });
-            };
+            let scope = scope.map_err(|reason| PreviewError::ScopeUnavailable {
+                detail: reason.to_owned(),
+            })?;
 
             let canonical_file = resolve_scoped_file(scope, path, raw_str)?;
             if !has_html_extension(path) || !has_html_extension(&canonical_file) {
@@ -208,12 +214,7 @@ pub fn prepare_preview_document(
         }
     };
 
-    let mut capturer = AssetCapturer::new(
-        scope,
-        scope_unavailable_reason,
-        base_dir.as_deref(),
-        raw_html.len(),
-    );
+    let mut capturer = AssetCapturer::new(scope, base_dir.as_deref(), raw_html.len());
     let rewritten_html = rewrite_html_document(&raw_html, &mut capturer)?;
 
     let total_bytes = rewritten_html
@@ -232,54 +233,41 @@ pub fn prepare_preview_document(
     })
 }
 
-fn validate_scope_directory(path: &Path) -> Result<PathBuf, String> {
+fn validate_scope_directory(path: &Path, label: &str) -> Result<PathBuf, String> {
     let Some(raw) = path.to_str() else {
-        return Err("working directory path is not valid UTF-8".to_owned());
+        return Err(format!("{label} path is not valid UTF-8"));
     };
     if raw.trim().is_empty() || raw.contains('\0') {
-        return Err("working directory path is empty".to_owned());
+        return Err(format!("{label} path is empty"));
     }
     if names_a_device(path) || is_drive_relative(path) {
-        return Err(format!(
-            "working directory `{raw}` is not a regular local directory"
-        ));
+        return Err(format!("{label} `{raw}` is not a regular local directory"));
     }
     if !path.is_absolute() {
-        return Err(format!("working directory `{raw}` is not an absolute path"));
+        return Err(format!("{label} `{raw}` is not an absolute path"));
     }
-    let symlink_meta = std::fs::symlink_metadata(path).map_err(|error| {
-        format!(
-            "working directory `{}` cannot be inspected: {error}",
-            path.display()
-        )
-    })?;
+    let symlink_meta = std::fs::symlink_metadata(path)
+        .map_err(|error| format!("{label} `{}` cannot be inspected: {error}", path.display()))?;
     if symlink_meta.file_type().is_symlink() {
         return Err(format!(
-            "working directory `{}` is a symbolic link and cannot establish a trusted scope",
+            "{label} `{}` is a symbolic link and cannot establish a trusted scope",
             path.display()
         ));
     }
     if !symlink_meta.is_dir() {
-        return Err(format!(
-            "working directory `{}` is not a directory",
-            path.display()
-        ));
+        return Err(format!("{label} `{}` is not a directory", path.display()));
     }
-    let canonical = paths::canonical(path).map_err(|error| {
-        format!(
-            "working directory `{}` cannot be resolved: {error}",
-            path.display()
-        )
-    })?;
+    let canonical = paths::canonical(path)
+        .map_err(|error| format!("{label} `{}` cannot be resolved: {error}", path.display()))?;
     if !canonical.is_dir() {
         return Err(format!(
-            "working directory `{}` is not a directory",
+            "{label} `{}` is not a directory",
             canonical.display()
         ));
     }
     if canonical.parent().is_none() {
         return Err(format!(
-            "working directory `{}` is a filesystem root and cannot bound file reads",
+            "{label} `{}` is a filesystem root and cannot bound file reads",
             canonical.display()
         ));
     }
@@ -435,6 +423,13 @@ fn missing_path_stays_within_scope(candidate: &Path, permitted_root: &Path) -> b
 }
 
 fn classify_io_error(reference: &str, error: &io::Error) -> PreviewError {
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::ELOOP) {
+        return PreviewError::PathOutsideScope {
+            reference: reference.to_owned(),
+            detail: "path became a symbolic link while opening".to_owned(),
+        };
+    }
     match error.kind() {
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory | io::ErrorKind::InvalidFilename => {
             PreviewError::MissingFile {
@@ -453,17 +448,36 @@ fn classify_io_error(reference: &str, error: &io::Error) -> PreviewError {
     }
 }
 
+/// Opens a canonicalized path without following a final-component symlink or
+/// blocking on a FIFO, verifies on the opened file handle that it is a regular
+/// non-symlink file, and reads at most `limit` bytes.
+///
+/// OS-level TOCTOU protections enforced here:
+/// - **Unix**: opens with `O_NONBLOCK | O_NOFOLLOW` so a symbolic link swapped
+///   into place after canonicalization fails at `open(2)` with `ELOOP`, and a
+///   FIFO fails the subsequent `fstat` `is_file()` check without blocking.
+/// - **Windows**: opens with `FILE_FLAG_OPEN_REPARSE_POINT` so a symbolic link
+///   swapped at the final component is opened as a reparse point rather than
+///   followed, and is then refused by the handle's `file_type().is_symlink()`
+///   and `is_file()` checks (while a swapped directory/junction fails `open`
+///   without `FILE_FLAG_BACKUP_SEMANTICS`).
 fn read_regular_file_bounded(
     canonical_path: &Path,
     reference: &str,
     limit: usize,
     too_large: impl Fn(usize) -> PreviewError,
 ) -> Result<Vec<u8>, PreviewError> {
-    let file =
-        open_nonblocking(canonical_path).map_err(|error| classify_io_error(reference, &error))?;
+    let file = open_nonblocking_nofollow(canonical_path)
+        .map_err(|error| classify_io_error(reference, &error))?;
     let metadata = file
         .metadata()
         .map_err(|error| classify_io_error(reference, &error))?;
+    if metadata.file_type().is_symlink() {
+        return Err(PreviewError::PathOutsideScope {
+            reference: reference.to_owned(),
+            detail: "path became a symbolic link while opening".to_owned(),
+        });
+    }
     if !metadata.is_file() {
         return Err(PreviewError::InaccessibleFile {
             reference: reference.to_owned(),
@@ -486,46 +500,62 @@ fn read_regular_file_bounded(
 }
 
 #[cfg(unix)]
-fn open_nonblocking(path: &Path) -> io::Result<File> {
+fn open_nonblocking_nofollow(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NONBLOCK)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
         .open(path)
 }
 
-#[cfg(not(unix))]
-fn open_nonblocking(path: &Path) -> io::Result<File> {
+#[cfg(windows)]
+fn open_nonblocking_nofollow(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_nonblocking_nofollow(path: &Path) -> io::Result<File> {
     File::open(path)
 }
 
-/// Stateful capturer deduplicating local image blobs by content hash and
-/// enforcing the 10 MiB per-image and 25 MiB complete-document budgets.
+/// Stateful capturer deduplicating local image blobs by canonical path (before
+/// reading/hashing) and by content hash, while enforcing the 10 MiB per-image,
+/// 25 MiB complete-document, and [`MAX_LOCAL_IMAGE_REFERENCES`] budgets.
 struct AssetCapturer<'a> {
-    scope: Option<&'a PreviewFileScope>,
-    scope_unavailable_reason: Option<&'a str>,
+    scope: Result<&'a PreviewFileScope, &'a str>,
     base_dir: Option<&'a Path>,
     html_bytes: usize,
     captured_bytes_total: usize,
+    references_processed: usize,
+    by_canonical_path: HashMap<PathBuf, String>,
     by_hash: HashMap<String, String>,
     assets: Vec<CapturedVisualAsset>,
+    #[cfg(test)]
+    files_read: usize,
 }
 
 impl<'a> AssetCapturer<'a> {
     fn new(
-        scope: Option<&'a PreviewFileScope>,
-        scope_unavailable_reason: Option<&'a str>,
+        scope: Result<&'a PreviewFileScope, &'a str>,
         base_dir: Option<&'a Path>,
         html_bytes: usize,
     ) -> Self {
         Self {
             scope,
-            scope_unavailable_reason,
             base_dir,
             html_bytes,
             captured_bytes_total: 0,
+            references_processed: 0,
+            by_canonical_path: HashMap::new(),
             by_hash: HashMap::new(),
             assets: Vec::new(),
+            #[cfg(test)]
+            files_read: 0,
         }
     }
 
@@ -537,19 +567,32 @@ impl<'a> AssetCapturer<'a> {
         reference: &str,
         url_kind: LocalUrlKind,
     ) -> Result<String, PreviewError> {
-        let Some(scope) = self.scope else {
-            return Err(PreviewError::ScopeUnavailable {
-                detail: format!(
-                    "cannot read local image `{reference}` because {}",
-                    self.scope_unavailable_reason
-                        .unwrap_or("the calling session has no established working directory")
-                ),
-            });
-        };
+        self.references_processed = self.references_processed.saturating_add(1);
+        if self.references_processed > MAX_LOCAL_IMAGE_REFERENCES {
+            return Err(PreviewError::InvalidInput(format!(
+                "HTML document contains more than {MAX_LOCAL_IMAGE_REFERENCES} local image \
+                 references; reduce embedded image references or inline small icons as SVG."
+            )));
+        }
+
+        let scope = self
+            .scope
+            .map_err(|reason| PreviewError::ScopeUnavailable {
+                detail: format!("cannot read local image `{reference}` because {reason}"),
+            })?;
 
         let candidates = resolve_local_reference_candidates(reference, url_kind, self.base_dir)?;
         let canonical = pick_scoped_image_candidate(scope, &candidates, reference)?;
 
+        // Avoid re-reading or re-hashing the same canonical file on repeated references.
+        if let Some(existing_key) = self.by_canonical_path.get(&canonical) {
+            return Ok(existing_key.clone());
+        }
+
+        #[cfg(test)]
+        {
+            self.files_read += 1;
+        }
         let bytes =
             read_regular_file_bounded(&canonical, reference, MAX_EMBEDDED_IMAGE_BYTES, |actual| {
                 PreviewError::ImageTooLarge {
@@ -568,7 +611,9 @@ impl<'a> AssetCapturer<'a> {
 
         let content_hash = descriptor.id.as_str().to_owned();
         if let Some(existing_key) = self.by_hash.get(&content_hash) {
-            return Ok(existing_key.clone());
+            let key = existing_key.clone();
+            self.by_canonical_path.insert(canonical, key.clone());
+            return Ok(key);
         }
 
         let projected_total = self
@@ -591,6 +636,7 @@ impl<'a> AssetCapturer<'a> {
         let key = format!("{CAPTURED_ASSET_PREFIX}{content_hash}.{ext}");
         self.captured_bytes_total = self.captured_bytes_total.saturating_add(bytes.len());
         self.by_hash.insert(content_hash.clone(), key.clone());
+        self.by_canonical_path.insert(canonical, key.clone());
         self.assets.push(CapturedVisualAsset {
             key: key.clone(),
             content_hash,
@@ -838,10 +884,10 @@ fn rewrite_html_document(
         let lt = i + rel_lt;
         out.push_str(&html[i..lt]);
 
-        // HTML comment <!-- ... -->
+        // HTML comment <!-- ... --> (including abrupt HTML5 closings
+        // `<!-->`, `<!--->`, and `--!>`).
         if bytes[lt..].starts_with(b"<!--") {
-            let end =
-                find_subslice(&bytes[lt + 4..], b"-->").map_or(bytes.len(), |pos| lt + 4 + pos + 3);
+            let end = advance_past_html_comment(bytes, lt);
             out.push_str(&html[lt..end]);
             i = end;
             continue;
@@ -1063,7 +1109,7 @@ fn rewrite_tag_attributes(
         }
 
         match (lower_tag.as_str(), lower_attr.as_str()) {
-            ("script", "src") if !trimmed.is_empty() => {
+            ("script", "src" | "href" | "xlink:href") if !trimmed.is_empty() => {
                 return Err(reject_script_reference(trimmed));
             }
             ("link", "href") if !trimmed.is_empty() => {
@@ -1246,8 +1292,9 @@ fn split_srcset_candidates(srcset: &str) -> Vec<(&str, &str)> {
         }
 
         let url_start = i;
-        let is_data_url = srcset[url_start..].len() >= 5
-            && srcset[url_start..url_start + 5].eq_ignore_ascii_case("data:");
+        let is_data_url = bytes
+            .get(url_start..url_start + 5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"data:"));
 
         let mut url_end = url_start;
         if is_data_url {
@@ -1369,7 +1416,7 @@ fn rewrite_css(css: &str, capturer: &mut AssetCapturer<'_>) -> Result<String, Pr
 
         // Quoted strings "..." and '...'
         if matches!(bytes[i], b'"' | b'\'') {
-            let end = advance_past_css_string(bytes, i);
+            let (end, _) = advance_past_css_string(css, i);
             out.push_str(&css[i..end]);
             i = end;
             continue;
@@ -1502,8 +1549,8 @@ fn extract_css_import_target(css: &str, mut i: usize) -> Option<String> {
         return None;
     }
     if matches!(bytes[i], b'"' | b'\'') {
-        let end = advance_past_css_string(bytes, i);
-        let inner = if end > i + 1 && bytes[end - 1] == bytes[i] {
+        let (end, closed) = advance_past_css_string(css, i);
+        let inner = if closed {
             &css[i + 1..end - 1]
         } else {
             &css[i + 1..end]
@@ -1527,9 +1574,8 @@ fn parse_css_url(css: &str, url_start: usize) -> (String, usize) {
         return (String::new(), bytes.len());
     }
     if matches!(bytes[i], b'"' | b'\'') {
-        let quote = bytes[i];
-        let str_end = advance_past_css_string(bytes, i);
-        let inner = if str_end > i + 1 && bytes[str_end - 1] == quote {
+        let (str_end, closed) = advance_past_css_string(css, i);
+        let inner = if closed {
             &css[i + 1..str_end - 1]
         } else {
             &css[i + 1..str_end]
@@ -1548,9 +1594,11 @@ fn parse_css_url(css: &str, url_start: usize) -> (String, usize) {
         let start = i;
         while i < bytes.len() && bytes[i] != b')' {
             if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                i += 2;
+                let escaped_len = css[i + 1..].chars().next().map_or(0, char::len_utf8);
+                i += 1 + escaped_len;
             } else {
-                i += 1;
+                let ch_len = css[i..].chars().next().map_or(1, char::len_utf8);
+                i += ch_len;
             }
         }
         let raw = css[start..i].trim();
@@ -1559,20 +1607,23 @@ fn parse_css_url(css: &str, url_start: usize) -> (String, usize) {
     }
 }
 
-fn advance_past_css_string(bytes: &[u8], start: usize) -> usize {
+fn advance_past_css_string(css: &str, start: usize) -> (usize, bool) {
+    let bytes = css.as_bytes();
     let quote = bytes[start];
     let mut i = start + 1;
     while i < bytes.len() {
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            i += 2;
+            let escaped_len = css[i + 1..].chars().next().map_or(0, char::len_utf8);
+            i += 1 + escaped_len;
             continue;
         }
         if bytes[i] == quote {
-            return i + 1;
+            return (i + 1, true);
         }
-        i += 1;
+        let ch_len = css[i..].chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
     }
-    bytes.len()
+    (bytes.len(), false)
 }
 
 fn unescape_css_string(raw: &str) -> String {
@@ -1681,128 +1732,8 @@ fn decode_single_entity(entity: &str) -> Option<char> {
     }
 }
 
-fn is_css_ident_char(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
-}
-
-fn advance_past_tag_end(bytes: &[u8], mut i: usize) -> usize {
-    let mut quote: Option<u8> = None;
-    let mut after_eq = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        match quote {
-            Some(q) if b == q => {
-                quote = None;
-                after_eq = false;
-            }
-            Some(_) => {}
-            None if b == b'>' => return i + 1,
-            None if b == b'=' => after_eq = true,
-            None if b.is_ascii_whitespace() => {}
-            None if after_eq && matches!(b, b'"' | b'\'') => {
-                quote = Some(b);
-                after_eq = false;
-            }
-            None => after_eq = false,
-        }
-        i += 1;
-    }
-    bytes.len()
-}
-
-fn find_closing_tag(html: &str, start: usize, tag_name: &str) -> Option<usize> {
-    let bytes = html.as_bytes();
-    let tag_len = tag_name.len();
-    let mut i = start;
-    while i + 2 + tag_len <= bytes.len() {
-        if bytes[i] == b'<'
-            && bytes[i + 1] == b'/'
-            && bytes[i + 2..i + 2 + tag_len].eq_ignore_ascii_case(tag_name.as_bytes())
-        {
-            let after = i + 2 + tag_len;
-            if after == bytes.len() || bytes[after].is_ascii_whitespace() || bytes[after] == b'>' {
-                return Some(i);
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return None;
-    }
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
-}
-
 fn memchr_byte(haystack: &[u8], needle: u8) -> Option<usize> {
     haystack.iter().position(|&b| b == needle)
-}
-
-// ============================================================================
-// Platform path safety helpers (mirroring `src/pictures/places.rs` & `files.rs`)
-// ============================================================================
-
-#[cfg(windows)]
-fn is_spelt_on_a_host(written: &str) -> bool {
-    let mut characters = written.chars();
-    characters.next().is_some_and(is_separator) && characters.next().is_some_and(is_separator)
-}
-
-#[cfg(not(windows))]
-fn is_spelt_on_a_host(_written: &str) -> bool {
-    false
-}
-
-#[cfg(windows)]
-fn is_drive_relative(path: &Path) -> bool {
-    matches!(path.components().next(), Some(Component::Prefix(_))) && !path.has_root()
-}
-
-#[cfg(not(windows))]
-fn is_drive_relative(_path: &Path) -> bool {
-    false
-}
-
-#[cfg(windows)]
-fn names_a_device(path: &Path) -> bool {
-    use std::path::Prefix;
-    let in_device_namespace = matches!(
-        path.components().next(),
-        Some(Component::Prefix(prefix))
-            if matches!(prefix.kind(), Prefix::DeviceNS(_) | Prefix::Verbatim(_))
-    );
-    in_device_namespace
-        || path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.contains(':') || is_a_legacy_device_name(name))
-}
-
-#[cfg(not(windows))]
-fn names_a_device(_path: &Path) -> bool {
-    false
-}
-
-#[cfg(any(windows, test))]
-fn is_a_legacy_device_name(name: &str) -> bool {
-    let stem = name
-        .split(['.', ':'])
-        .next()
-        .unwrap_or_default()
-        .trim_end_matches(' ')
-        .to_ascii_uppercase();
-    if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str()) {
-        return true;
-    }
-    let mut chars = stem.chars();
-    let prefix: String = chars.by_ref().take(3).collect();
-    let suffix: Vec<char> = chars.collect();
-    (prefix == "COM" || prefix == "LPT")
-        && matches!(suffix.as_slice(), [digit] if digit.is_ascii_digit() || "¹²³".contains(*digit))
 }
 
 /// Extracts a compact, cross-platform display basename from a raw `file_path`
@@ -1905,13 +1836,9 @@ mod tests {
         std::fs::write(&html_file, html).unwrap();
 
         let scope = PreviewFileScope::from_directory(workspace.path()).expect("valid scope");
-        let prepared = prepare_preview_document(
-            &PreviewInput::HtmlFile(html_file.clone()),
-            760,
-            Some(&scope),
-            None,
-        )
-        .expect("file-backed preview prepares cleanly");
+        let prepared =
+            prepare_preview_document(&PreviewInput::HtmlFile(html_file.clone()), 760, Ok(&scope))
+                .expect("file-backed preview prepares cleanly");
 
         // All 4 distinct image formats captured once each (duplicate PNG/JPG/GIF/WebP deduplicated).
         assert_eq!(prepared.assets.len(), 4);
@@ -1966,19 +1893,15 @@ mod tests {
         content.push_str("</p>");
         assert_eq!(content.len(), MAX_HTML_FILE_BYTES);
         std::fs::write(&exact_html, &content).unwrap();
-        prepare_preview_document(&PreviewInput::HtmlFile(exact_html), 760, Some(&scope), None)
+        prepare_preview_document(&PreviewInput::HtmlFile(exact_html), 760, Ok(&scope))
             .expect("2 MiB HTML file is allowed");
 
         let oversized_html = workspace.path().join("huge.html");
         content.push('x');
         std::fs::write(&oversized_html, &content).unwrap();
-        let err = prepare_preview_document(
-            &PreviewInput::HtmlFile(oversized_html),
-            760,
-            Some(&scope),
-            None,
-        )
-        .expect_err("over 2 MiB HTML file is rejected");
+        let err =
+            prepare_preview_document(&PreviewInput::HtmlFile(oversized_html), 760, Ok(&scope))
+                .expect_err("over 2 MiB HTML file is rejected");
         assert!(
             matches!(
                 err,
@@ -1994,9 +1917,8 @@ mod tests {
         std::fs::write(workspace.path().join("huge.gif"), &huge_gif).unwrap();
         let img_html = workspace.path().join("with-huge-img.html");
         std::fs::write(&img_html, "<img src=\"huge.gif\">").unwrap();
-        let err =
-            prepare_preview_document(&PreviewInput::HtmlFile(img_html), 760, Some(&scope), None)
-                .expect_err("over 10 MiB embedded image is rejected");
+        let err = prepare_preview_document(&PreviewInput::HtmlFile(img_html), 760, Ok(&scope))
+            .expect_err("over 10 MiB embedded image is rejected");
         assert!(
             matches!(
                 err,
@@ -2018,9 +1940,8 @@ mod tests {
             "<img src=\"big-1.gif\"><img src=\"big-2.gif\"><img src=\"big-3.gif\">",
         )
         .unwrap();
-        let err =
-            prepare_preview_document(&PreviewInput::HtmlFile(doc_html), 760, Some(&scope), None)
-                .expect_err("over 25 MiB complete document is rejected");
+        let err = prepare_preview_document(&PreviewInput::HtmlFile(doc_html), 760, Ok(&scope))
+            .expect_err("over 25 MiB complete document is rejected");
         assert!(
             matches!(
                 err,
@@ -2054,6 +1975,26 @@ mod tests {
                 r#"<script src="&#104;ttps://cdn.example.com/lib.js"></script>"#,
             ),
             ("local script", r#"<script src="./app.js"></script>"#),
+            (
+                "svg external script href",
+                r#"<svg><script href="https://cdn.example.com/lib.js"></script></svg>"#,
+            ),
+            (
+                "svg local script xlink:href",
+                r#"<svg><script xlink:href="./app.js"></script></svg>"#,
+            ),
+            (
+                "abrupt comment <!--> before script",
+                r#"<!--><script src="https://cdn.example.com/lib.js"></script><!-- -->"#,
+            ),
+            (
+                "abrupt comment <!---> before script",
+                r#"<!---><script src="https://cdn.example.com/lib.js"></script><!-- -->"#,
+            ),
+            (
+                "bang comment --!> before script",
+                r#"<!-- comment --!><script src="https://cdn.example.com/lib.js"></script><!-- -->"#,
+            ),
             (
                 "external stylesheet",
                 r#"<link rel="stylesheet" href="https://cdn.example.com/a.css">"#,
@@ -2092,9 +2033,8 @@ mod tests {
         ] {
             let file = workspace.path().join("bad.html");
             std::fs::write(&file, html).unwrap();
-            let err =
-                prepare_preview_document(&PreviewInput::HtmlFile(file), 760, Some(&scope), None)
-                    .expect_err(&format!("expected rejection for {label}: {html}"));
+            let err = prepare_preview_document(&PreviewInput::HtmlFile(file), 760, Ok(&scope))
+                .expect_err(&format!("expected rejection for {label}: {html}"));
             assert!(
                 matches!(
                     err,
@@ -2121,8 +2061,7 @@ mod tests {
         let err = prepare_preview_document(
             &PreviewInput::HtmlFile(outside_html.clone()),
             760,
-            Some(&scope),
-            None,
+            Ok(&scope),
         )
         .expect_err("HTML outside scope must fail");
         assert!(
@@ -2134,8 +2073,7 @@ mod tests {
         let err = prepare_preview_document(
             &PreviewInput::HtmlFile(outside.path().join("does-not-exist.html")),
             760,
-            Some(&scope),
-            None,
+            Ok(&scope),
         )
         .expect_err("missing path outside scope must still be PathOutsideScope");
         assert!(
@@ -2150,13 +2088,8 @@ mod tests {
             outside.path().file_name().unwrap().to_string_lossy()
         );
         std::fs::write(&escape_html, &rel_escape).unwrap();
-        let err = prepare_preview_document(
-            &PreviewInput::HtmlFile(escape_html),
-            760,
-            Some(&scope),
-            None,
-        )
-        .expect_err("parent traversal escaping scope must fail");
+        let err = prepare_preview_document(&PreviewInput::HtmlFile(escape_html), 760, Ok(&scope))
+            .expect_err("parent traversal escaping scope must fail");
         assert!(
             matches!(err, PreviewError::PathOutsideScope { .. }),
             "{err:?}"
@@ -2166,8 +2099,7 @@ mod tests {
         let err = prepare_preview_document(
             &PreviewInput::HtmlFile(PathBuf::from("relative/report.html")),
             760,
-            Some(&scope),
-            None,
+            Ok(&scope),
         )
         .expect_err("relative file_path must fail");
         assert!(matches!(err, PreviewError::InvalidInput(_)), "{err:?}");
@@ -2176,8 +2108,7 @@ mod tests {
         let err = prepare_preview_document(
             &PreviewInput::HtmlFile(workspace.path().join("missing.html")),
             760,
-            Some(&scope),
-            None,
+            Ok(&scope),
         )
         .expect_err("missing HTML inside scope must fail");
         assert!(matches!(err, PreviewError::MissingFile { .. }), "{err:?}");
@@ -2192,8 +2123,7 @@ mod tests {
             prepare_preview_document(
                 &PreviewInput::HtmlFile(inside_html),
                 760,
-                None,
-                Some("execution directory was deleted")
+                Err("execution directory was deleted"),
             ),
             Err(PreviewError::ScopeUnavailable { .. })
         ));
@@ -2201,8 +2131,7 @@ mod tests {
             prepare_preview_document(
                 &PreviewInput::InlineHtml("<img src=\"./shot.png\">".to_owned()),
                 760,
-                None,
-                Some("execution directory was deleted")
+                Err("execution directory was deleted"),
             ),
             Err(PreviewError::ScopeUnavailable { .. })
         ));
@@ -2211,14 +2140,15 @@ mod tests {
                 "<img src=\"data:image/png;base64,iVBORw0KGgo=\"><p>ok</p>".to_owned(),
             ),
             760,
-            None,
-            Some("execution directory was deleted"),
+            Err("execution directory was deleted"),
         )
         .expect("inline HTML with inline assets works even when scope cannot be established");
         assert!(inline_ok.assets.is_empty());
 
         // 7. Filesystem root cannot be used as a permitted scope.
-        assert!(PreviewFileScope::from_directory(&platform_root()).is_err());
+        let root_err = PreviewFileScope::from_directory(&platform_root())
+            .expect_err("filesystem root cannot establish scope");
+        assert!(root_err.contains("execution directory"), "{root_err}");
     }
 
     #[cfg(windows)]
@@ -2238,8 +2168,7 @@ mod tests {
             let err = prepare_preview_document(
                 &PreviewInput::HtmlFile(PathBuf::from(blocked)),
                 760,
-                Some(&scope),
-                None,
+                Ok(&scope),
             )
             .expect_err(&format!("expected Windows path rejection for {blocked}"));
             assert!(
@@ -2251,8 +2180,7 @@ mod tests {
         let err = prepare_preview_document(
             &PreviewInput::HtmlFile(PathBuf::from(r"C:relative\report.html")),
             760,
-            Some(&scope),
-            None,
+            Ok(&scope),
         )
         .expect_err("drive-relative path must fail");
         assert!(matches!(err, PreviewError::InvalidInput(_)), "{err:?}");
@@ -2284,19 +2212,14 @@ mod tests {
         // Symlink inside scope works.
         let ok_html = workspace.path().join("ok.html");
         std::fs::write(&ok_html, "<img src=\"alias.png\">").unwrap();
-        let prepared =
-            prepare_preview_document(&PreviewInput::HtmlFile(ok_html), 760, Some(&scope), None)
-                .expect("in-scope symlink image is allowed");
+        let prepared = prepare_preview_document(&PreviewInput::HtmlFile(ok_html), 760, Ok(&scope))
+            .expect("in-scope symlink image is allowed");
         assert_eq!(prepared.assets.len(), 1);
 
         // Symlinked HTML file escaping scope is blocked.
-        let err = prepare_preview_document(
-            &PreviewInput::HtmlFile(link_escape_html),
-            760,
-            Some(&scope),
-            None,
-        )
-        .expect_err("escaped HTML symlink must be blocked");
+        let err =
+            prepare_preview_document(&PreviewInput::HtmlFile(link_escape_html), 760, Ok(&scope))
+                .expect_err("escaped HTML symlink must be blocked");
         assert!(
             matches!(err, PreviewError::PathOutsideScope { .. }),
             "{err:?}"
@@ -2305,13 +2228,19 @@ mod tests {
         // Symlinked image escaping scope is blocked.
         let bad_img_html = workspace.path().join("bad-img.html");
         std::fs::write(&bad_img_html, "<img src=\"escape.png\">").unwrap();
-        let err = prepare_preview_document(
-            &PreviewInput::HtmlFile(bad_img_html),
-            760,
-            Some(&scope),
-            None,
-        )
-        .expect_err("escaped image symlink must be blocked");
+        let err = prepare_preview_document(&PreviewInput::HtmlFile(bad_img_html), 760, Ok(&scope))
+            .expect_err("escaped image symlink must be blocked");
+        assert!(
+            matches!(err, PreviewError::PathOutsideScope { .. }),
+            "{err:?}"
+        );
+
+        // Direct TOCTOU check: `read_regular_file_bounded` uses `O_NOFOLLOW`, so even a
+        // symlink swapped into place at the final path component is refused.
+        let err = read_regular_file_bounded(&link_escape_png, "escape.png", 1024, |bytes| {
+            PreviewError::HtmlFileTooLarge { bytes, limit: 1024 }
+        })
+        .expect_err("O_NOFOLLOW must refuse symbolic links directly");
         assert!(
             matches!(err, PreviewError::PathOutsideScope { .. }),
             "{err:?}"
@@ -2356,16 +2285,14 @@ mod tests {
 
         let ok_html = workspace.path().join("ok.html");
         std::fs::write(&ok_html, "<img src=\"alias_images/inside.png\">").unwrap();
-        let prepared =
-            prepare_preview_document(&PreviewInput::HtmlFile(ok_html), 760, Some(&scope), None)
-                .expect("in-scope junction image is permitted");
+        let prepared = prepare_preview_document(&PreviewInput::HtmlFile(ok_html), 760, Ok(&scope))
+            .expect("in-scope junction image is permitted");
         assert_eq!(prepared.assets.len(), 1);
 
         let err = prepare_preview_document(
             &PreviewInput::HtmlFile(escape_junction.join("secret.html")),
             760,
-            Some(&scope),
-            None,
+            Ok(&scope),
         )
         .expect_err("HTML through escaping junction must be blocked");
         assert!(
@@ -2375,16 +2302,19 @@ mod tests {
 
         let bad_img_html = workspace.path().join("escape-img.html");
         std::fs::write(&bad_img_html, "<img src=\"escape_dir/secret.png\">").unwrap();
-        let err = prepare_preview_document(
-            &PreviewInput::HtmlFile(bad_img_html),
-            760,
-            Some(&scope),
-            None,
-        )
-        .expect_err("image through escaping junction must be blocked");
+        let err = prepare_preview_document(&PreviewInput::HtmlFile(bad_img_html), 760, Ok(&scope))
+            .expect_err("image through escaping junction must be blocked");
         assert!(
             matches!(err, PreviewError::PathOutsideScope { .. }),
             "{err:?}"
+        );
+
+        // Direct TOCTOU check: opening a junction reparse point directly fails.
+        assert!(
+            read_regular_file_bounded(&escape_junction, "escape_dir", 1024, |bytes| {
+                PreviewError::HtmlFileTooLarge { bytes, limit: 1024 }
+            })
+            .is_err()
         );
     }
 
@@ -2401,9 +2331,8 @@ mod tests {
             return;
         }
         let scope = PreviewFileScope::from_directory(workspace.path()).expect("valid scope");
-        let err =
-            prepare_preview_document(&PreviewInput::HtmlFile(locked), 760, Some(&scope), None)
-                .expect_err("unreadable HTML file must fail");
+        let err = prepare_preview_document(&PreviewInput::HtmlFile(locked), 760, Ok(&scope))
+            .expect_err("unreadable HTML file must fail");
         assert!(
             matches!(err, PreviewError::InaccessibleFile { .. }),
             "{err:?}"
@@ -2420,7 +2349,9 @@ mod tests {
 
         let png = sample_png([0x33, 0x77, 0xee, 0xff]);
         let unicode_img = assets_dir.join("チャート.png");
+        let short_unicode_img = subdir.join("日本.png");
         std::fs::write(&unicode_img, &png).unwrap();
+        std::fs::write(&short_unicode_img, sample_png([0xee, 0x33, 0x77, 0xff])).unwrap();
 
         let file_url = if cfg!(windows) {
             format!(
@@ -2438,8 +2369,12 @@ mod tests {
         };
 
         let html_file = subdir.join("日本語.html");
+        // Includes `<img srcset="日本.png 2x">` (multi-byte UTF-8 across bytes 0..5)
+        // and CSS escaped multi-byte UTF-8 characters to verify char-boundary safety.
         let html = format!(
             r#"<!doctype html>
+            <style>.note::after {{ content: "foo\日"; }}</style>
+            <img srcset="日本.png 2x">
             <img srcset="data:image/png;base64,iVBORw0KGgo=, ../../shared/チャート.png 2x">
             <img src="{file_url}">"#
         );
@@ -2448,23 +2383,24 @@ mod tests {
         let scope =
             PreviewFileScope::with_worktree(worktree.path(), &subdir).expect("worktree scope");
         let prepared =
-            prepare_preview_document(&PreviewInput::HtmlFile(html_file), 760, Some(&scope), None)
-                .expect("worktree subdirectory + file URL + data srcset prepares cleanly");
+            prepare_preview_document(&PreviewInput::HtmlFile(html_file), 760, Ok(&scope)).expect(
+                "worktree subdirectory + file URL + multi-byte UTF-8 srcset prepares cleanly",
+            );
         assert_eq!(
             prepared.assets.len(),
-            1,
-            "deduplicated across relative + file:// URL"
+            2,
+            "two distinct images captured (deduplicated across relative + file:// URL)"
         );
         assert!(prepared.html.contains("data:image/png;base64,iVBORw0KGgo="));
         assert!(!prepared.html.contains("file://"));
         assert!(!prepared.html.contains("チャート.png"));
+        assert!(!prepared.html.contains("日本.png"));
 
         // Passing a directory named `folder.html` fails as InaccessibleFile.
         let dir_html = subdir.join("folder.html");
         std::fs::create_dir_all(&dir_html).unwrap();
-        let err =
-            prepare_preview_document(&PreviewInput::HtmlFile(dir_html), 760, Some(&scope), None)
-                .expect_err("directory as file_path must fail");
+        let err = prepare_preview_document(&PreviewInput::HtmlFile(dir_html), 760, Ok(&scope))
+            .expect_err("directory as file_path must fail");
         assert!(
             matches!(err, PreviewError::InaccessibleFile { .. }),
             "{err:?}"
@@ -2477,17 +2413,48 @@ mod tests {
             r#"<img src="file://evil-host/share/a.png">"#,
         )
         .unwrap();
-        let err = prepare_preview_document(
-            &PreviewInput::HtmlFile(bad_file_url_html),
-            760,
-            Some(&scope),
-            None,
-        )
-        .expect_err("remote file:// host must fail");
+        let err =
+            prepare_preview_document(&PreviewInput::HtmlFile(bad_file_url_html), 760, Ok(&scope))
+                .expect_err("remote file:// host must fail");
         assert!(
             matches!(err, PreviewError::PathOutsideScope { .. }),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn caches_captured_images_by_canonical_path_and_bounds_reference_count() {
+        let workspace = tempfile::tempdir().expect("workspace dir");
+        std::fs::write(
+            workspace.path().join("hero.png"),
+            sample_png([0x11, 0x22, 0x33, 0xff]),
+        )
+        .unwrap();
+        let scope = PreviewFileScope::from_directory(workspace.path()).expect("valid scope");
+
+        // 50 references to the exact same file read & hash it strictly once.
+        let repeated_html = "<img src=\"./hero.png\">".repeat(50);
+        let mut capturer = AssetCapturer::new(
+            Ok(&scope),
+            Some(scope.execution_directory()),
+            repeated_html.len(),
+        );
+        let rewritten =
+            rewrite_html_document(&repeated_html, &mut capturer).expect("repeated refs succeed");
+        assert_eq!(
+            capturer.files_read, 1,
+            "canonical-path cache must read and hash each file at most once"
+        );
+        assert_eq!(capturer.assets.len(), 1);
+        assert!(!rewritten.contains("hero.png"));
+        assert_eq!(rewritten.matches(&capturer.assets[0].key).count(), 50);
+
+        // Exceeding MAX_LOCAL_IMAGE_REFERENCES fails fast.
+        let too_many_html = "<img src=\"./hero.png\">".repeat(MAX_LOCAL_IMAGE_REFERENCES + 1);
+        let err =
+            prepare_preview_document(&PreviewInput::InlineHtml(too_many_html), 760, Ok(&scope))
+                .expect_err("too many local image references must be rejected");
+        assert!(matches!(err, PreviewError::InvalidInput(_)), "{err:?}");
     }
 
     #[test]

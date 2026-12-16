@@ -35,8 +35,9 @@ use tokio::sync::{Semaphore, watch};
 pub use cdp::{RealVisualPreviewRunner, isolated_preview_args};
 pub(crate) use document::compact_file_basename;
 pub use document::{
-    CAPTURED_ASSET_PREFIX, MAX_EMBEDDED_IMAGE_BYTES, MAX_HTML_FILE_BYTES, PreparedPreviewDocument,
-    PreviewFileScope, PreviewInput, prepare_preview_document,
+    CAPTURED_ASSET_PREFIX, MAX_EMBEDDED_IMAGE_BYTES, MAX_HTML_FILE_BYTES,
+    MAX_LOCAL_IMAGE_REFERENCES, PreparedPreviewDocument, PreviewFileScope, PreviewInput,
+    prepare_preview_document,
 };
 pub use store::{CapturedVisualAsset, StoredPreview};
 pub(crate) use validation::VIEWPORT_HEIGHT_UNITS_DISPLAY;
@@ -309,6 +310,14 @@ pub trait VisualPreviewRunner: Send + Sync {
         request: &PreviewRequest,
         timeout: Duration,
     ) -> Result<PreviewRenderOutput, PreviewError>;
+}
+
+/// Call-scoped inputs for [`VisualPreviewService::preview_with_progress`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PreviewParams {
+    pub input: PreviewInput,
+    pub scope: Result<PreviewFileScope, String>,
+    pub viewport_width: Option<u32>,
 }
 
 /// Successful output returned by [`VisualPreviewService::preview_inline`].
@@ -814,10 +823,11 @@ impl VisualPreviewService {
         self.preview_with_progress(
             session_id,
             turn_id,
-            PreviewInput::InlineHtml(html),
-            None,
-            None,
-            viewport_width,
+            PreviewParams {
+                input: PreviewInput::InlineHtml(html),
+                scope: Err("the calling session has no established execution directory".to_owned()),
+                viewport_width,
+            },
             still_live,
             on_progress,
         )
@@ -826,17 +836,14 @@ impl VisualPreviewService {
 
     /// Validates and prepares either inline HTML or a permitted file-backed
     /// HTML document (capturing any embedded local PNG, JPEG, GIF, or WebP
-    /// images inside `scope`), prepares the managed browser as policy permits,
-    /// renders in isolation, and stores the private session-scoped preview.
-    #[allow(clippy::too_many_arguments)]
+    /// images inside `params.scope`), prepares the managed browser as policy
+    /// permits, renders in isolation, and stores the private session-scoped
+    /// preview.
     pub async fn preview_with_progress(
         &self,
         session_id: SessionId,
         turn_id: Option<TurnId>,
-        input: PreviewInput,
-        scope: Option<PreviewFileScope>,
-        scope_unavailable_reason: Option<String>,
-        viewport_width: Option<u32>,
+        params: PreviewParams,
         still_live: impl FnOnce() -> bool,
         on_progress: impl FnMut(InstallProgress),
     ) -> Result<PreviewSuccess, PreviewError> {
@@ -844,14 +851,15 @@ impl VisualPreviewService {
             return Err(PreviewError::AuthoringDisabled);
         }
 
+        let PreviewParams {
+            input,
+            scope,
+            viewport_width,
+        } = params;
         let viewport_width = viewport_width.unwrap_or(DEFAULT_VIEWPORT_WIDTH_PX);
         let prepared = tokio::task::spawn_blocking(move || {
-            prepare_preview_document(
-                &input,
-                viewport_width,
-                scope.as_ref(),
-                scope_unavailable_reason.as_deref(),
-            )
+            let scope_ref = scope.as_ref().map_err(String::as_str);
+            prepare_preview_document(&input, viewport_width, scope_ref)
         })
         .await
         .map_err(|error| {
