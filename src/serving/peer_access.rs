@@ -55,7 +55,7 @@ impl PeerAccess {
 
 /// Every route of the Session API a Peer may ask, as the Server's route table
 /// spells it, and what asking it takes.
-pub(super) const PEER_ROUTES: [(&str, &str, PeerAccess); 98] = {
+pub(super) const PEER_ROUTES: [(&str, &str, PeerAccess); 99] = {
     use PeerAccess::{Enrolled, Requires, RequiresBoth};
     use PeerCapability::{ForgeRead, SessionsOperate, SessionsRead};
     const READ: PeerAccess = Requires(SessionsRead);
@@ -106,6 +106,7 @@ pub(super) const PEER_ROUTES: [(&str, &str, PeerAccess); 98] = {
         ("POST", "/v1/pull-requests/read", FORGE),
         ("POST", "/v1/pull-requests/list", FORGE),
         ("POST", "/v1/pull-requests/ci-logs", FORGE),
+        ("POST", "/v1/workflows/read", FORGE),
         ("POST", "/v1/pull-requests/statuses", FORGE),
         // Which Sessions here link what, and a Worktree as it stands.
         ("POST", "/v1/issues/linked-sessions", READ),

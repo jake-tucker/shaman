@@ -1050,6 +1050,18 @@
         }
       }
     },
+    "POST /v1/workflows/read": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/WorkflowReadRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/WorkflowReading"
+        }
+      }
+    },
     "POST /v1/workspaces/clone": {
       "body": {
         "json": {
@@ -20153,6 +20165,511 @@
         }
       ],
       "x-unknown-kinds": "tolerated"
+    },
+    "Workflow": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "enabled": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "path",
+        "enabled"
+      ]
+    },
+    "WorkflowDetails": {
+      "type": "object",
+      "properties": {
+        "run": {
+          "$ref": "#/$defs/WorkflowRun"
+        },
+        "jobs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WorkflowJob"
+          }
+        },
+        "approvals": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "run",
+        "jobs",
+        "approvals"
+      ]
+    },
+    "WorkflowJob": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "name": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "conclusion": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "status"
+      ],
+      "x-always-written": [
+        "id",
+        "name",
+        "status",
+        "conclusion"
+      ]
+    },
+    "WorkflowJobLog": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "name": {
+          "type": "string"
+        },
+        "log": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "truncated"
+      ],
+      "x-always-written": [
+        "id",
+        "name",
+        "log",
+        "truncated"
+      ]
+    },
+    "WorkflowRead": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "workflows"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "workflow": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "head_sha": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "branch": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "event": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "status": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "page": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "kind": {
+              "type": "string",
+              "const": "runs"
+            }
+          },
+          "required": [
+            "kind",
+            "page"
+          ],
+          "x-always-written": [
+            "kind",
+            "workflow",
+            "head_sha",
+            "branch",
+            "event",
+            "status",
+            "page"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "attempt": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0
+            },
+            "kind": {
+              "type": "string",
+              "const": "run"
+            }
+          },
+          "required": [
+            "kind",
+            "id"
+          ],
+          "x-always-written": [
+            "kind",
+            "id",
+            "attempt"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "attempt": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0
+            },
+            "job_id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "tail_lines": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0
+            },
+            "kind": {
+              "type": "string",
+              "const": "logs"
+            }
+          },
+          "required": [
+            "kind",
+            "id"
+          ],
+          "x-always-written": [
+            "kind",
+            "id",
+            "attempt",
+            "job_id",
+            "tail_lines"
+          ]
+        }
+      ]
+    },
+    "WorkflowReadRequest": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/WorkflowRepository"
+        },
+        "read": {
+          "$ref": "#/$defs/WorkflowRead"
+        }
+      },
+      "required": [
+        "target",
+        "read"
+      ]
+    },
+    "WorkflowReading": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "repository": {
+              "type": "string"
+            },
+            "workflows": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Workflow"
+              }
+            },
+            "kind": {
+              "type": "string",
+              "const": "workflows"
+            }
+          },
+          "required": [
+            "kind",
+            "host",
+            "repository",
+            "workflows"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "repository": {
+              "type": "string"
+            },
+            "runs": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/WorkflowRun"
+              }
+            },
+            "next_page": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0
+            },
+            "kind": {
+              "type": "string",
+              "const": "runs"
+            }
+          },
+          "required": [
+            "kind",
+            "host",
+            "repository",
+            "runs"
+          ],
+          "x-always-written": [
+            "kind",
+            "host",
+            "repository",
+            "runs",
+            "next_page"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "details": {
+              "$ref": "#/$defs/WorkflowDetails"
+            },
+            "kind": {
+              "type": "string",
+              "const": "run"
+            }
+          },
+          "required": [
+            "kind",
+            "details"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "url": {
+              "type": "string"
+            },
+            "attempt": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "jobs": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/WorkflowJobLog"
+              }
+            },
+            "kind": {
+              "type": "string",
+              "const": "logs"
+            }
+          },
+          "required": [
+            "kind",
+            "url",
+            "attempt",
+            "jobs"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "unknown"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "WorkflowRepository": {
+      "type": "object",
+      "properties": {
+        "host": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "repository": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workspace_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "WorkflowRun": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "attempt": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "name": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        },
+        "branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "head_sha": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "conclusion": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "event": {
+          "type": "string"
+        },
+        "created_at": {
+          "$ref": "#/$defs/SessionTimestamp"
+        }
+      },
+      "required": [
+        "id",
+        "attempt",
+        "name",
+        "url",
+        "head_sha",
+        "status",
+        "event",
+        "created_at"
+      ],
+      "x-always-written": [
+        "id",
+        "attempt",
+        "name",
+        "url",
+        "branch",
+        "head_sha",
+        "status",
+        "conclusion",
+        "event",
+        "created_at"
+      ]
     },
     "WorkingModel": {
       "type": "object",

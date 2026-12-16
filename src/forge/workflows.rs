@@ -10,6 +10,9 @@ use super::{
     hygiene::clean_line, is_repository_word, pull_requests::moment,
 };
 use crate::protocol::{ForgeErrorKind, SessionTimestamp};
+pub(crate) use crate::protocol::{
+    Workflow, WorkflowDetails as Details, WorkflowJob as Job, WorkflowRun as Run,
+};
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Repository {
@@ -115,52 +118,6 @@ pub(crate) enum Target {
     },
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(crate) struct Workflow {
-    pub(crate) id: u64,
-    pub(crate) name: String,
-    pub(crate) path: String,
-    pub(crate) enabled: bool,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(crate) struct Run {
-    pub(crate) id: u64,
-    pub(crate) attempt: u32,
-    pub(crate) name: String,
-    pub(crate) url: String,
-    pub(crate) branch: Option<String>,
-    pub(crate) head_sha: String,
-    pub(crate) status: String,
-    pub(crate) conclusion: Option<String>,
-    pub(crate) event: String,
-    pub(crate) created_at: SessionTimestamp,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(crate) struct Job {
-    pub(crate) id: u64,
-    pub(crate) name: String,
-    pub(crate) status: String,
-    pub(crate) conclusion: Option<String>,
-}
-
-impl Job {
-    pub(crate) fn failed(&self) -> bool {
-        matches!(
-            self.conclusion.as_deref(),
-            Some("failure" | "timed_out" | "action_required" | "startup_failure")
-        )
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(crate) struct Details {
-    pub(crate) run: Run,
-    pub(crate) jobs: Vec<Job>,
-    pub(crate) approvals: Vec<String>,
-}
-
 fn line(item: &Value, key: &str) -> Result<String, ForgeError> {
     item[key]
         .as_str()
@@ -261,42 +218,40 @@ impl Forge {
     }
 }
 
-impl Run {
-    fn read(repo: &Repository, item: &Value) -> Result<Self, ForgeError> {
-        let id = id_of(item)?;
-        let attempt = item["run_attempt"]
-            .as_u64()
-            .and_then(|a| u32::try_from(a).ok())
-            .filter(|n| *n > 0)
-            .ok_or_else(unreadable)?;
-        let created_at = item["created_at"]
-            .as_str()
-            .and_then(moment)
-            .ok_or_else(unreadable)?;
-        if let Some(url) = item["html_url"].as_str() {
-            let (named, run_id, _) = parse_run_url(url).map_err(|_| unreadable())?;
-            if named != *repo || run_id != id {
-                return Err(unreadable());
-            }
+fn read_run(repo: &Repository, item: &Value) -> Result<Run, ForgeError> {
+    let id = id_of(item)?;
+    let attempt = item["run_attempt"]
+        .as_u64()
+        .and_then(|a| u32::try_from(a).ok())
+        .filter(|n| *n > 0)
+        .ok_or_else(unreadable)?;
+    let created_at = item["created_at"]
+        .as_str()
+        .and_then(moment)
+        .ok_or_else(unreadable)?;
+    if let Some(url) = item["html_url"].as_str() {
+        let (named, run_id, _) = parse_run_url(url).map_err(|_| unreadable())?;
+        if named != *repo || run_id != id {
+            return Err(unreadable());
         }
-        Ok(Self {
-            id,
-            attempt,
-            created_at,
-            name: optional(item, "name")
-                .or_else(|| optional(item, "path"))
-                .unwrap_or_else(|| format!("Run {id}")),
-            url: repo.run_url(id),
-            branch: optional(item, "head_branch"),
-            head_sha: line(item, "head_sha")?,
-            status: line(item, "status")?,
-            conclusion: optional(item, "conclusion"),
-            event: line(item, "event")?,
-        })
     }
+    Ok(Run {
+        id,
+        attempt,
+        created_at,
+        name: optional(item, "name")
+            .or_else(|| optional(item, "path"))
+            .unwrap_or_else(|| format!("Run {id}")),
+        url: repo.run_url(id),
+        branch: optional(item, "head_branch"),
+        head_sha: line(item, "head_sha")?,
+        status: line(item, "status")?,
+        conclusion: optional(item, "conclusion"),
+        event: line(item, "event")?,
+    })
 }
 
-fn workflow_segment(workflow: &str) -> Result<&str, ForgeError> {
+pub(crate) fn workflow_segment(workflow: &str) -> Result<&str, ForgeError> {
     let workflow = workflow
         .strip_prefix(".github/workflows/")
         .unwrap_or(workflow);
@@ -374,7 +329,7 @@ impl Forge {
                 &filter.path(repo)?,
                 "workflow_runs",
                 priority,
-                |item| Run::read(repo, item),
+                |item| read_run(repo, item),
             )
             .await?;
         runs.retain(|run| filter.matches(run));
@@ -392,7 +347,7 @@ impl Forge {
         let answer = self
             .actions_get(repo, &format!("runs/{id}"), priority)
             .await?;
-        let run = Run::read(repo, &answer.json()?)?;
+        let run = read_run(repo, &answer.json()?)?;
         if run.id != id {
             return Err(unreadable());
         }
@@ -433,7 +388,7 @@ impl Forge {
             let answer = self
                 .actions_get(repo, &format!("runs/{id}/attempts/{attempt}"), priority)
                 .await?;
-            run = Run::read(repo, &answer.json()?)?;
+            run = read_run(repo, &answer.json()?)?;
             if run.id != id || run.attempt != attempt {
                 return Err(unreadable());
             }
@@ -465,7 +420,8 @@ impl Forge {
             )
             .await?;
         let mut approvals = Vec::new();
-        if run.status == "waiting" {
+        // A deployment can wait for approval while sibling jobs keep the run in progress.
+        if run.status == "waiting" || jobs.iter().any(|job| job.status == "waiting") {
             let pending: Vec<Value> = self
                 .actions_get(repo, &format!("runs/{id}/pending_deployments"), priority)
                 .await?
@@ -516,7 +472,7 @@ impl Forge {
             .iter()
             .take(30)
         {
-            let run = Run::read(repo, item)?;
+            let run = read_run(repo, item)?;
             if filter.matches(&run) {
                 runs.push(run)
             }

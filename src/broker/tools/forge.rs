@@ -224,13 +224,13 @@ impl ForgeTool {
     pub(super) const fn while_held(self) -> super::held_sidekicks::WhileHeld {
         use super::held_sidekicks::WhileHeld;
         match self {
-            Self::ListWatches
-            | Self::ListWorkflows
+            Self::ListWatches => WhileHeld::Stays,
+            Self::ListIssues => WhileHeld::ListsHereAlone,
+            Self::ListWorkflows
             | Self::ListWorkflowRuns
             | Self::ReadWorkflowRun
-            | Self::ReadWorkflowLogs => WhileHeld::Stays,
-            Self::ListIssues => WhileHeld::ListsHereAlone,
-            Self::ReadPullRequest
+            | Self::ReadWorkflowLogs
+            | Self::ReadPullRequest
             | Self::ReadCiLogs
             | Self::ReadIssue
             | Self::ListPullRequests
@@ -266,27 +266,12 @@ impl ForgeTool {
         matches!(self.act(), ForgeAct::Read | ForgeAct::List | ForgeAct::Link)
     }
 
-    /// Workflow reads use this server's sign-in. The pairing wire carries
-    /// session watch controls, while raw Actions reads stay on the server.
-    pub(in crate::broker) const fn takes_origin(self) -> bool {
-        self.is_a_sidekicks()
-            && !matches!(
-                self,
-                Self::ListWorkflows
-                    | Self::ListWorkflowRuns
-                    | Self::ReadWorkflowRun
-                    | Self::ReadWorkflowLogs
-            )
-    }
-
     /// Whether a caller offered what `profile` offers may call the Tool.
     pub(in crate::broker) const fn is_offered_to(self, profile: BrokerProfile) -> bool {
         let forge = profile.forge();
         match profile.role() {
             BrokerRole::Sidekick => {
-                forge.peers_read
-                    && ((forge.hosts && self.is_a_sidekicks())
-                        || (forge.remotes && self.takes_origin()))
+                forge.peers_read && (forge.hosts || forge.remotes) && self.is_a_sidekicks()
             }
             BrokerRole::Agent | BrokerRole::PeersSubagent => {
                 let subagent =
@@ -450,10 +435,10 @@ impl BrokerTools {
             ForgeTool::ListSessionPullRequests => self.list_session_pull_requests(&asked).await,
             ForgeTool::WatchPullRequest => self.watch_pull_request(services, &asked).await,
             ForgeTool::UnwatchPullRequest => self.unwatch_pull_request(&asked).await,
-            ForgeTool::ListWorkflows => self.list_workflows(services, &asked).await,
-            ForgeTool::ListWorkflowRuns => self.list_workflow_runs(services, &asked).await,
-            ForgeTool::ReadWorkflowRun => self.read_workflow_run(services, &asked).await,
-            ForgeTool::ReadWorkflowLogs => self.read_workflow_logs(services, &asked).await,
+            ForgeTool::ListWorkflows
+            | ForgeTool::ListWorkflowRuns
+            | ForgeTool::ReadWorkflowRun
+            | ForgeTool::ReadWorkflowLogs => self.read_workflows(services, &asked).await,
             ForgeTool::DispatchWorkflow => self.dispatch_workflow(services, &asked).await,
             ForgeTool::RerunWorkflowRun => self.rerun_workflow_run(services, &asked).await,
             ForgeTool::WatchWorkflowRun => self.watch_workflow_run(services, &asked).await,
@@ -773,16 +758,7 @@ mod tests {
             (
                 "a sidekick that may do everything else",
                 BrokerProfile::new(Sidekick, false).reaching(paired),
-                all(&[
-                    &[
-                        "read_pull_request",
-                        "read_ci_logs",
-                        "read_issue",
-                        "list_pull_requests",
-                        "list_issues",
-                    ],
-                    &LINKS,
-                ]),
+                all(&[&READS, &LISTS, &LINKS]),
             ),
             (
                 "a sidekick with every host off and no remote",
@@ -907,12 +883,7 @@ mod tests {
             let reads = matches!(tool.act(), ForgeAct::Read | ForgeAct::List);
             assert_eq!(takes(agent, "workspace_id"), reads, "{}", tool.name());
             if tool.is_a_sidekicks() {
-                assert_eq!(
-                    takes(sidekick, "origin"),
-                    tool.takes_origin(),
-                    "{}",
-                    tool.name()
-                );
+                assert!(takes(sidekick, "origin"), "{}", tool.name());
                 assert_eq!(
                     takes(sidekick, "session_id"),
                     tool.act() == ForgeAct::Link,

@@ -96,6 +96,7 @@ mod root_discovery;
 mod serve;
 mod signals;
 mod updates;
+mod workflow_tools;
 mod workflow_watches;
 mod wsl;
 

@@ -234,13 +234,8 @@ fn forge_note(profile: BrokerProfile, tool_name: &impl Fn(&str) -> String) -> Op
             .map(named)
             .collect::<Vec<_>>()
             .join(", ");
-        let workflows = if ForgeTool::ReadWorkflowRun.is_offered_to(profile) {
-            "Workflow tools read on this server alone. The other tools"
-        } else {
-            "These tools"
-        };
         return Some(format!(
-            "Your GitHub tools only read, list and link. Use {tools}. {workflows} take an \
+            "Your GitHub tools only read, list and link. Use {tools}. These tools take an \
              `origin` for a remote, and {list_issues} takes `everywhere`. Have an agent in the \
              workspace change anything on GitHub. A workspace session can watch a pull request \
              or workflow run."

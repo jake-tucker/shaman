@@ -2805,7 +2805,7 @@ async fn workflows_are_discovered_without_a_pull_request() {
     shaman.stop().await;
 }
 
-fn workflow_run(id: u64, attempt: u32, status: &str) -> Value {
+pub(super) fn workflow_run(id: u64, attempt: u32, status: &str) -> Value {
     json!({"id":id,"run_attempt":attempt,"name":"Deploy","workflow_id":3,"head_branch":"main","head_sha":HEAD,"status":status,
     "conclusion":(status=="completed").then_some("failure"),"event":"push","created_at":"2026-12-13T18:39:00Z",
     "html_url":format!("https://github.com/acme/widget/actions/runs/{id}")})
@@ -2968,6 +2968,10 @@ async fn the_next_workflow_matches_an_event_and_ends_the_search_on_timeout() {
     let next = json!({"workflow":"release.yml","branch":"main","event":"push"});
     let started = agent.answer("watch_workflow_run", next.clone()).await;
     assert_eq!(started["watching"], true);
+    let mut also = next.clone();
+    also["workflow"] = json!(".github/workflows/release.yml");
+    let duplicate = agent.answer("watch_workflow_run", also).await;
+    assert_eq!(duplicate["watch_id"], started["watch_id"]);
     let run = |id, seconds: i64, event: &str| {
         let mut v = workflow_run(id, 1, "completed");
         let at = time::OffsetDateTime::from_unix_timestamp((clock.now().0 / 1000) as i64 + seconds)

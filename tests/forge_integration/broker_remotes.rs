@@ -18,7 +18,7 @@ use shaman::{
 use tokio::time::timeout;
 
 use super::{
-    broker::{HEAD, Hub, LISTS, MERGE, READS, WRITES},
+    broker::{HEAD, Hub, LISTS, MERGE, READS, WRITES, workflow_run},
     fixture::access_to,
 };
 use crate::support::{
@@ -188,6 +188,68 @@ async fn a_sidekick_reads_and_links_at_a_remote_with_that_servers_own_sign_in() 
     let log = logs["checks"][0]["log"].as_str().unwrap();
     assert!(log.contains("boom [credential withheld]"), "{log}");
     assert!(!logs.to_string().contains("ghp_"));
+    // Actions reads also resolve a workspace on the serving side, even
+    // with every host here turned off. Only the serving token can read it.
+    let run = workflow_run(43, 1, "completed");
+    for (path, body) in [
+        (
+            "workflows",
+            json!({"workflows":[{"id":3, "name":"Deploy",
+            "path":".github/workflows/deploy.yml", "state":"active"}]}),
+        ),
+        ("workflows/deploy.yml/runs", json!({"workflow_runs":[run]})),
+        ("runs/43", run.clone()),
+        (
+            "runs/43/attempts/1/jobs",
+            json!({"jobs":[{"id":93,
+            "name":"Publish","status":"completed","conclusion":"failure"}]}),
+        ),
+    ] {
+        hub.fake.only_on(
+            Method::GET,
+            &format!("/repos/acme/widget/actions/{path}"),
+            FakeResponse::json(body),
+        );
+    }
+    hub.fake.on(
+        Method::GET,
+        "/repos/acme/widget/actions/jobs/93/logs",
+        FakeResponse::bytes("text/plain", format!("failed {SERVING_TOKEN}\n")),
+    );
+    let workflows = answer(
+        &mut sidekick,
+        "list_workflows",
+        json!({"origin": REMOTE, "workspace_id":workspace_id}),
+    )
+    .await;
+    assert_eq!(workflows["workflows"][0]["id"], 3);
+    let runs = answer(
+        &mut sidekick,
+        "list_workflow_runs",
+        json!({"origin": REMOTE, "repository":"acme/widget","workflow":"deploy.yml"}),
+    )
+    .await;
+    assert_eq!(runs["runs"][0]["id"], 43);
+    let details = answer(
+        &mut sidekick,
+        "read_workflow_run",
+        json!({"origin": REMOTE,"url":runs["runs"][0]["url"]}),
+    )
+    .await;
+    assert_eq!(details["jobs"][0]["id"], 93);
+    let logs = answer(
+        &mut sidekick,
+        "read_workflow_logs",
+        json!({"origin": REMOTE, "workspace_id":workspace_id, "run_id":43,"job_id":93}),
+    )
+    .await;
+    assert!(
+        logs["jobs"][0]["log"]
+            .as_str()
+            .unwrap()
+            .contains("failed [credential withheld]")
+    );
+    assert!(!logs.to_string().contains("ghp_"));
     let unknown = sidekick
         .refusal(
             "read_pull_request",
@@ -274,7 +336,14 @@ async fn a_sidekick_reads_and_links_at_a_remote_with_that_servers_own_sign_in() 
     )
     .await;
     assert_eq!(unlinked["unlinked"], true);
-    for tool in ["merge_pull_request", "watch_pull_request", "create_issue"] {
+    for tool in [
+        "merge_pull_request",
+        "watch_pull_request",
+        "create_issue",
+        "watch_workflow_run",
+        "dispatch_workflow",
+        "rerun_workflow_run",
+    ] {
         let refused = sidekick
             .call_tool_raw(tool, json!({ "origin": REMOTE }))
             .await;

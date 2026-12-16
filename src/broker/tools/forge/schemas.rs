@@ -187,7 +187,13 @@ fn workflow_repository(profile: BrokerProfile, reads: bool) -> Properties {
     if reads && profile.reaches_directories() {
         properties.insert(
             "workspace_id".to_owned(),
-            string("A workspace of this server as list_workspaces names it."),
+            string("A workspace on the chosen server as list_workspaces names it."),
+        );
+    }
+    if reads && profile.is_sidekick() {
+        properties.insert(
+            "origin".to_owned(),
+            origins::remote_property("whose GitHub sign-in and workspaces to read through"),
         );
     }
     properties

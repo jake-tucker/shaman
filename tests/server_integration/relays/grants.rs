@@ -54,6 +54,7 @@ const ROUTES: [(&str, &[&str]); 7] = [
             "GET /v1/sessions/{session_id}",
             "GET /v1/sessions/{session_id}/with-summary",
             "GET /v1/sessions/{session_id}/outline",
+            "GET /v1/sessions/{session_id}/watches",
             "GET /v1/sessions/{session_id}/reading",
             "GET /v1/sessions/{session_id}/events",
             "GET /v1/sessions/{session_id}/subagent-tree",
@@ -85,6 +86,7 @@ const ROUTES: [(&str, &[&str]); 7] = [
             "POST /v1/pull-requests/read",
             "POST /v1/pull-requests/list",
             "POST /v1/pull-requests/ci-logs",
+            "POST /v1/workflows/read",
             "POST /v1/pull-requests/statuses",
         ],
     ),
@@ -148,7 +150,9 @@ const ROUTES: [(&str, &[&str]); 7] = [
             "POST /v1/sessions/{session_id}/pull-requests",
             "DELETE /v1/sessions/{session_id}/pull-requests",
             "PUT /v1/sessions/{session_id}/pull-requests/watch",
+            "PUT /v1/sessions/{session_id}/watches",
             "DELETE /v1/sessions/{session_id}/pull-requests/watch",
+            "DELETE /v1/sessions/{session_id}/watches",
             "POST /v1/git/checkout-pr",
             "POST /v1/git/generate-commit-message",
             "POST /v1/git/generate-pr-draft",
@@ -335,7 +339,7 @@ async fn a_paused_peer_is_refused_every_route_naming_what_it_takes_and_its_pairi
         wire.iter().map(String::as_str).collect::<Vec<_>>(),
         "every route on the Pairing wire is swept"
     );
-    assert_eq!(named.len(), 95);
+    assert_eq!(named.len(), 99);
 
     let servers = Granted::holding("grants-paused", &paused()).await;
     let mut peer = hostile(&servers.laptop, &servers.workstation).await;
@@ -496,17 +500,19 @@ async fn an_observing_peer_reads_sessions_and_is_refused_github() {
 async fn a_route_acting_on_a_session_through_github_takes_both_capabilities() {
     use PeerCapability::{ForgeRead, SessionsOperate, SessionsRead};
 
-    const OPERATING: [&str; 4] = [
+    const OPERATING: [&str; 5] = [
         "POST /v1/sessions/{session_id}/issues",
         "POST /v1/sessions/{session_id}/pull-requests",
         "PUT /v1/sessions/{session_id}/pull-requests/watch",
+        "PUT /v1/sessions/{session_id}/watches",
         "POST /v1/git/checkout-pr",
     ];
     const READING: [&str; 2] = ["POST /v1/git/branch-pr-status", "POST /v1/git/resolve-pr"];
-    const TAKING_BACK: [&str; 3] = [
+    const TAKING_BACK: [&str; 4] = [
         "DELETE /v1/sessions/{session_id}/issues",
         "DELETE /v1/sessions/{session_id}/pull-requests",
         "DELETE /v1/sessions/{session_id}/pull-requests/watch",
+        "DELETE /v1/sessions/{session_id}/watches",
     ];
     let servers = Granted::holding("grants-forge-both", &paused()).await;
     let mut peer = hostile(&servers.laptop, &servers.workstation).await;
@@ -617,18 +623,21 @@ async fn what_reaches_github_of_an_act_takes_changing_github() {
 async fn a_peers_agent_changes_links_only_where_its_agents_may_act_and_reads_as_its_user_does() {
     use PeerCapability::{AgentsRemote, ForgeRead, SessionsOperate, SessionsRead};
 
-    const LINKS: [&str; 6] = [
+    const LINKS: [&str; 8] = [
         "POST /v1/sessions/{session_id}/pull-requests",
         "DELETE /v1/sessions/{session_id}/pull-requests",
         "PUT /v1/sessions/{session_id}/pull-requests/watch",
+        "PUT /v1/sessions/{session_id}/watches",
         "DELETE /v1/sessions/{session_id}/pull-requests/watch",
+        "DELETE /v1/sessions/{session_id}/watches",
         "POST /v1/sessions/{session_id}/issues",
         "DELETE /v1/sessions/{session_id}/issues",
     ];
-    const READS: [&str; 4] = [
+    const READS: [&str; 5] = [
         "POST /v1/pull-requests/read",
         "POST /v1/pull-requests/list",
         "POST /v1/pull-requests/ci-logs",
+        "POST /v1/workflows/read",
         "POST /v1/issues/list",
     ];
     let servers = Granted::holding("grants-agent-links", &paused()).await;

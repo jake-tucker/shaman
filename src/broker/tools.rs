@@ -254,7 +254,7 @@ impl BrokerTool {
             | Self::MoveSession
             | Self::SetWorkspaceDescription
             | Self::CloneWorkspace => true,
-            Self::Forge(tool) => tool.takes_origin(),
+            Self::Forge(tool) => tool.is_a_sidekicks(),
             Self::ReadSubagent
             | Self::SendToSubagent
             | Self::WaitSubagents
@@ -292,7 +292,7 @@ impl BrokerTool {
             | Self::MoveSession
             | Self::SetWorkspaceDescription
             | Self::CloneWorkspace => profile.is_sidekick(),
-            Self::Forge(tool) => profile.is_sidekick() && tool.takes_origin(),
+            Self::Forge(tool) => profile.is_sidekick() && tool.is_a_sidekicks(),
             Self::ReadSubagent
             | Self::SendToSubagent
             | Self::WaitSubagents

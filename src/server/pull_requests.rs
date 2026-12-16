@@ -84,6 +84,10 @@ pub(super) fn routes() -> crate::route_table::Routes<AppState> {
             PULL_REQUEST_CI_LOGS_PATH,
             super::pull_request_tools::ci_logs_route,
         )
+        .post(
+            crate::protocol::WORKFLOW_READ_PATH,
+            super::workflow_tools::read_route,
+        )
 }
 
 /// The routes of one Session's Pull Request Links, which join the Session

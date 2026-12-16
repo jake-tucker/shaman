@@ -4997,6 +4997,7 @@ mod tests {
             (Method::POST, PULL_REQUEST_READ_PATH),
             (Method::POST, PULL_REQUEST_LIST_PATH),
             (Method::POST, PULL_REQUEST_CI_LOGS_PATH),
+            (Method::POST, crate::protocol::WORKFLOW_READ_PATH),
             (Method::POST, "/v1/sessions/{session_id}/pull-requests"),
             (Method::DELETE, "/v1/sessions/{session_id}/pull-requests"),
             (

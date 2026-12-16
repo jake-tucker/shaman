@@ -55,7 +55,10 @@ use shaman_protocol::{
     SessionPullRequestLinks, UnlinkPullRequestRequest, UnwatchPullRequestRequest,
     WatchPullRequestAnswer, WatchPullRequestRequest, WorkingTreeStatus, WorkingTreeStatusRequest,
 };
-use shaman_protocol::{SessionWatches, StopServerWatchRequest, WatchWorkflowRunRequest};
+use shaman_protocol::{
+    SessionWatches, StopServerWatchRequest, WORKFLOW_READ_PATH, WatchWorkflowRunRequest,
+    WorkflowReadRequest, WorkflowReading,
+};
 
 use crate::{HeaderEncoding, HeaderSent, WireSchema};
 
@@ -209,6 +212,9 @@ fn workspaces(wire: &mut WireSchema) {
     wire.api(&format!("POST {PULL_REQUEST_LIST_PATH}"))
         .body::<PullRequestListRequest>()
         .answer::<PullRequestListing>();
+    wire.api(&format!("POST {WORKFLOW_READ_PATH}"))
+        .body::<WorkflowReadRequest>()
+        .answer::<WorkflowReading>();
     wire.api(&format!("POST {PULL_REQUEST_CI_LOGS_PATH}"))
         .body::<PullRequestCiLogsRequest>()
         .answer::<PullRequestCiLogs>();

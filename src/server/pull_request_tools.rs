@@ -414,7 +414,10 @@ impl PullRequests {
     }
 
     /// The Workspace of this Server's `id` names.
-    fn workspace_named(&self, id: &WorkspaceId) -> Result<Workspace, PullRequestRefusal> {
+    pub(super) fn workspace_named(
+        &self,
+        id: &WorkspaceId,
+    ) -> Result<Workspace, PullRequestRefusal> {
         self.sessions
             .listed_workspaces()
             .into_iter()
@@ -866,7 +869,7 @@ impl PullRequests {
     }
 }
 
-fn refusal_response(state: &AppState, refusal: PullRequestRefusal) -> Response {
+pub(super) fn refusal_response(state: &AppState, refusal: PullRequestRefusal) -> Response {
     match refusal {
         PullRequestRefusal::Invalid(why) => session_error_response(
             StatusCode::BAD_REQUEST,

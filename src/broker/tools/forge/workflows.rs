@@ -3,102 +3,234 @@
 use serde_json::{Value, json};
 
 use super::{
-    Asked, ForgeServices,
-    reading::AGENT,
+    Asked, ForgeServices, ForgeTool,
+    reading::{AGENT, within},
     telling::{self, CHECK_LOG},
 };
 use crate::{
     broker::tools::{BrokerTools, ToolRefusal},
     forge::{
         ForgeError,
-        ci::{LOG_CHARS, MOST_TAIL_LINES, TAIL_LINES},
+        ci::{LOG_CHARS, MOST_TAIL_LINES},
         workflows::{Details, Repository, Run, RunFilter, Target, parse_run_url},
     },
-    protocol::{ForgeErrorKind, ServerWatchSummary},
+    protocol::{
+        ForgeErrorKind, Outlook, ServerWatchSummary, WORKFLOW_READ_PATH, WorkflowRead,
+        WorkflowReadRequest, WorkflowReading, WorkflowRepository,
+    },
     server::WatchRefusal,
 };
 
+fn repository_target(asked: &Asked<'_>) -> Result<WorkflowRepository, ToolRefusal> {
+    Ok(WorkflowRepository {
+        host: asked.given.line("host", 255)?,
+        repository: asked.given.line("repository", 255)?,
+        workspace_id: asked.given.workspace()?,
+    })
+}
+
 impl BrokerTools {
+    async fn resolve_workflow_repository(
+        &self,
+        services: &ForgeServices,
+        asked: &Asked<'_>,
+        target: WorkflowRepository,
+    ) -> Result<Repository, ToolRefusal> {
+        let stand = self.own_stand(asked)?;
+        services
+            .pull_requests
+            .workflow_repository(&target, within(stand.as_ref()))
+            .await
+            .map_err(telling::pull_request_refusal)
+    }
+
     async fn workflow_repository(
         &self,
         services: &ForgeServices,
         asked: &Asked<'_>,
     ) -> Result<Repository, ToolRefusal> {
-        let host = asked.given.line("host", 255)?;
-        let repository = asked.given.line("repository", 255)?;
-        let workspace_id = asked.given.workspace()?;
-        let workspace = if let Some(id) = workspace_id {
-            Some(
-                self.sessions
-                    .listed_workspaces()
-                    .into_iter()
-                    .find(|w| w.id == id)
-                    .ok_or_else(|| ToolRefusal::new("No workspace has that id."))?,
-            )
-        } else {
-            self.own_stand(asked)?.map(|stand| stand.workspace)
-        };
-        let own = match workspace {
-            Some(workspace) => services.pull_requests.own_repositories(&workspace).await,
-            None => Vec::new(),
-        };
-        let mut selected = own.iter().filter(|own| {
-            host.as_ref()
-                .is_none_or(|host| own.host.as_str().eq_ignore_ascii_case(host))
-        });
-        let preferred = selected
-            .clone()
-            .find(|own| {
-                repository
-                    .as_ref()
-                    .is_some_and(|name| own.repository.eq_ignore_ascii_case(name))
-            })
-            .or_else(|| selected.next());
-        let host = host
-            .as_deref()
-            .or_else(|| preferred.map(|own| own.host.as_str()))
-            .unwrap_or("github.com");
-        let repository = repository
-            .as_deref()
-            .or_else(|| preferred.map(|own| own.repository.as_str()))
-            .ok_or_else(|| {
-                asked
-                    .given
-                    .needs("repository", "a GitHub repository as owner/name")
-            })?;
-        Repository::new(host, repository).map_err(|error| telling::forge_refusal(&error))
+        self.resolve_workflow_repository(services, asked, repository_target(asked)?)
+            .await
     }
 
-    pub(super) async fn list_workflows(
+    async fn named_run(
+        &self,
+        services: &ForgeServices,
+        asked: &Asked<'_>,
+    ) -> Result<(Repository, u64, Option<u32>), ToolRefusal> {
+        let (target, id, attempt) = run_target(asked)?;
+        Ok((
+            self.resolve_workflow_repository(services, asked, target)
+                .await?,
+            id,
+            attempt,
+        ))
+    }
+
+    pub(super) async fn read_workflows(
         &self,
         services: &ForgeServices,
         asked: &Asked<'_>,
     ) -> Result<Value, ToolRefusal> {
-        let repo = self.workflow_repository(services, asked).await?;
-        let workflows = services
-            .pull_requests
-            .forge()
-            .workflows(&repo, AGENT)
-            .await
-            .map_err(|error| telling::forge_refusal(&error))?;
-        let mut told = json!({"host":repo.host,"repository":repo.repository,"note":note()});
-        told["workflows"] = workflows
-            .iter()
-            .take(telling::MOST_LISTED)
-            .map(|workflow| {
+        let (target, read) = match asked.tool {
+            ForgeTool::ListWorkflows => (repository_target(asked)?, WorkflowRead::Workflows),
+            ForgeTool::ListWorkflowRuns => {
+                let filter = filter(asked)?;
+                let page = asked
+                    .given
+                    .whole("page", 1, 1_000_000)?
+                    .and_then(|n| u32::try_from(n).ok())
+                    .unwrap_or(1);
+                (
+                    repository_target(asked)?,
+                    WorkflowRead::Runs {
+                        workflow: filter.workflow,
+                        head_sha: filter.head_sha,
+                        branch: filter.branch,
+                        event: filter.event,
+                        status: filter.status,
+                        page,
+                    },
+                )
+            }
+            ForgeTool::ReadWorkflowRun => {
+                let (target, id, attempt) = run_target(asked)?;
+                (target, WorkflowRead::Run { id, attempt })
+            }
+            ForgeTool::ReadWorkflowLogs => {
+                let (target, id, attempt) = run_target(asked)?;
+                let job_id = asked.given.whole("job_id", 1, u64::MAX)?;
+                let tail_lines = asked
+                    .given
+                    .whole("tail_lines", 1, u64::from(MOST_TAIL_LINES))?
+                    .and_then(|n| u32::try_from(n).ok());
+                (
+                    target,
+                    WorkflowRead::Logs {
+                        id,
+                        attempt,
+                        job_id,
+                        tail_lines,
+                    },
+                )
+            }
+            _ => unreachable!("only the four Actions reads"),
+        };
+        let request = WorkflowReadRequest { target, read };
+        let reading = match asked.origin()? {
+            Outlook::Remote(remote) => self
+                .operations
+                .ask_forge_at(&remote, WORKFLOW_READ_PATH, &request)
+                .await
+                .map_err(telling::remote_refusal)?,
+            Outlook::Local => {
+                let stand = self.own_stand(asked)?;
+                services
+                    .pull_requests
+                    .read_workflow(request, within(stand.as_ref()))
+                    .await
+                    .map_err(telling::pull_request_refusal)?
+            }
+        };
+        told_reading(asked.tool, reading)
+    }
+}
+
+fn told_reading(tool: ForgeTool, reading: WorkflowReading) -> Result<Value, ToolRefusal> {
+    match (tool, reading) {
+        (
+            ForgeTool::ListWorkflows,
+            WorkflowReading::Workflows {
+                host,
+                repository,
+                workflows,
+            },
+        ) => {
+            let mut told = json!({"host":host,"repository":repository,"note":note()});
+            told["workflows"] = workflows.iter().take(telling::MOST_LISTED).map(|workflow| {
                 json!({
                     "id":workflow.id,"name":telling::their_name(CHECK_LOG,&workflow.name),
                     "path":telling::their_name(CHECK_LOG,&workflow.path),"enabled":workflow.enabled,
                 })
-            })
-            .collect();
-        telling::marked(
-            &mut told,
-            "truncated",
-            workflows.len() > telling::MOST_LISTED,
-        );
-        Ok(told)
+            }).collect();
+            telling::marked(
+                &mut told,
+                "truncated",
+                workflows.len() > telling::MOST_LISTED,
+            );
+            Ok(told)
+        }
+        (
+            ForgeTool::ListWorkflowRuns,
+            WorkflowReading::Runs {
+                host,
+                repository,
+                runs,
+                next_page,
+            },
+        ) => {
+            let mut told = json!({"host":host,"repository":repository,"note":note()});
+            told["runs"] = runs.iter().take(30).map(run_summary).collect();
+            telling::with(&mut told, "next_page", next_page);
+            Ok(told)
+        }
+        (ForgeTool::ReadWorkflowRun, WorkflowReading::Run { details }) => Ok(run_details(&details)),
+        (ForgeTool::ReadWorkflowLogs, WorkflowReading::Logs { jobs, url, attempt }) => {
+            let mut listed = Vec::new();
+            for job in jobs.into_iter().take(5) {
+                let mut entry =
+                    json!({"id":job.id,"name":telling::their_name(CHECK_LOG,&job.name)});
+                if let Some(log) = job.log {
+                    let (quoted, longer) = telling::quoted(CHECK_LOG, &log, LOG_CHARS * 4);
+                    entry["log"] = json!(quoted);
+                    telling::marked(&mut entry, "truncated", job.truncated || longer);
+                } else {
+                    entry["detail"] = json!("The log is unavailable or has expired.");
+                }
+                listed.push(entry);
+            }
+            Ok(json!({"jobs":listed,"url":url,"attempt":attempt,"note":note()}))
+        }
+        _ => Err(ToolRefusal::new(
+            "The remote could not answer this workflow request. Check whether this server needs an update.",
+        )),
     }
+}
+
+fn run_target(asked: &Asked<'_>) -> Result<(WorkflowRepository, u64, Option<u32>), ToolRefusal> {
+    let given = asked.given;
+    let attempt = given
+        .whole("attempt", 1, u64::from(u32::MAX))?
+        .and_then(|n| u32::try_from(n).ok());
+    let id = given.whole("run_id", 1, u64::MAX)?;
+    if let Some(url) = given.reference("url")? {
+        if id.is_some()
+            || ["host", "repository", "workspace_id"]
+                .iter()
+                .any(|key| asked.call.arguments.contains_key(*key))
+        {
+            return Err(ToolRefusal::new(
+                "Use either a run URL or a run ID with its repository.",
+            ));
+        }
+        let (repo, id, from_url) = parse_run_url(&url).map_err(|e| telling::forge_refusal(&e))?;
+        if from_url.is_some() && attempt.is_some() && from_url != attempt {
+            return Err(ToolRefusal::new(
+                "The URL and attempt name different attempts.",
+            ));
+        }
+        return Ok((
+            WorkflowRepository {
+                host: Some(repo.host),
+                repository: Some(repo.repository),
+                workspace_id: None,
+            },
+            id,
+            attempt.or(from_url),
+        ));
+    }
+    let id = id.ok_or_else(|| given.needs("run_id", "the workflow run ID or its URL in `url`"))?;
+    Ok((repository_target(asked)?, id, attempt))
 }
 
 fn filter(asked: &Asked<'_>) -> Result<RunFilter, ToolRefusal> {
@@ -123,7 +255,15 @@ fn workflow_name(asked: &Asked<'_>) -> Result<Option<String>, ToolRefusal> {
     {
         return Ok(Some(id.to_string()));
     }
-    asked.given.line("workflow", 255)
+    asked
+        .given
+        .line("workflow", 255)?
+        .map(|name| {
+            crate::forge::workflows::workflow_segment(&name)
+                .map(str::to_owned)
+                .map_err(|error| telling::forge_refusal(&error))
+        })
+        .transpose()
 }
 
 fn note() -> String {
@@ -156,147 +296,6 @@ fn run_details(details: &Details) -> Value {
         .collect::<Vec<_>>();
     json!({"run":run_summary(&details.run),"jobs":jobs,"approvals":approvals,
            "truncated":jobs.len()<details.jobs.len() || approvals.len()<details.approvals.len(),"note":note()})
-}
-
-impl BrokerTools {
-    pub(super) async fn list_workflow_runs(
-        &self,
-        services: &ForgeServices,
-        asked: &Asked<'_>,
-    ) -> Result<Value, ToolRefusal> {
-        let repo = self.workflow_repository(services, asked).await?;
-        let filter = filter(asked)?;
-        let page = asked
-            .given
-            .whole("page", 1, 1_000_000)?
-            .and_then(|n| u32::try_from(n).ok())
-            .unwrap_or(1);
-        let (runs, more) = services
-            .pull_requests
-            .forge()
-            .workflow_runs_page(&repo, &filter, page, AGENT)
-            .await
-            .map_err(|e| telling::forge_refusal(&e))?;
-        let mut told = json!({"host":repo.host,"repository":repo.repository,"note":note()});
-        told["runs"] = runs.iter().map(run_summary).collect();
-        telling::with(&mut told, "next_page", more.then_some(page + 1));
-        Ok(told)
-    }
-
-    async fn named_run(
-        &self,
-        services: &ForgeServices,
-        asked: &Asked<'_>,
-    ) -> Result<(Repository, u64, Option<u32>), ToolRefusal> {
-        let given = asked.given;
-        let attempt = given
-            .whole("attempt", 1, u64::from(u32::MAX))?
-            .and_then(|n| u32::try_from(n).ok());
-        let id = given.whole("run_id", 1, u64::MAX)?;
-        if let Some(url) = given.reference("url")? {
-            if id.is_some()
-                || ["host", "repository", "workspace_id"]
-                    .iter()
-                    .any(|key| asked.call.arguments.contains_key(*key))
-            {
-                return Err(ToolRefusal::new(
-                    "Use either a run URL or a run ID with its repository.",
-                ));
-            }
-            let (repo, id, from_url) =
-                parse_run_url(&url).map_err(|e| telling::forge_refusal(&e))?;
-            if from_url.is_some() && attempt.is_some() && from_url != attempt {
-                return Err(ToolRefusal::new(
-                    "The URL and attempt name different attempts.",
-                ));
-            }
-            return Ok((repo, id, attempt.or(from_url)));
-        }
-        let id =
-            id.ok_or_else(|| given.needs("run_id", "the workflow run ID or its URL in `url`"))?;
-        Ok((
-            self.workflow_repository(services, asked).await?,
-            id,
-            attempt,
-        ))
-    }
-
-    async fn read_attempt(
-        &self,
-        services: &ForgeServices,
-        asked: &Asked<'_>,
-    ) -> Result<(Repository, Details), ToolRefusal> {
-        let (repo, id, attempt) = self.named_run(services, asked).await?;
-        let details = services
-            .pull_requests
-            .forge()
-            .workflow_run(&repo, id, attempt, AGENT)
-            .await
-            .map_err(|e| telling::forge_refusal(&e))?;
-        if attempt.is_some_and(|a| a != details.run.attempt) {
-            return Err(ToolRefusal::new("That attempt has not started yet."));
-        }
-        Ok((repo, details))
-    }
-
-    pub(super) async fn read_workflow_run(
-        &self,
-        services: &ForgeServices,
-        asked: &Asked<'_>,
-    ) -> Result<Value, ToolRefusal> {
-        let (_, details) = self.read_attempt(services, asked).await?;
-        Ok(run_details(&details))
-    }
-
-    pub(super) async fn read_workflow_logs(
-        &self,
-        services: &ForgeServices,
-        asked: &Asked<'_>,
-    ) -> Result<Value, ToolRefusal> {
-        let job_id = asked.given.whole("job_id", 1, u64::MAX)?;
-        let lines = asked
-            .given
-            .whole("tail_lines", 1, u64::from(MOST_TAIL_LINES))?
-            .and_then(|n| usize::try_from(n).ok())
-            .unwrap_or(TAIL_LINES as usize);
-        let (repo, details) = self.read_attempt(services, asked).await?;
-        let host = repo.host().map_err(|e| telling::forge_refusal(&e))?;
-        let mut jobs = Vec::new();
-        for job in details
-            .jobs
-            .iter()
-            .filter(|job| match job_id {
-                Some(id) => job.id == id,
-                None => job.failed(),
-            })
-            .take(5)
-        {
-            let mut entry = json!({"id":job.id,"name":telling::their_name(CHECK_LOG,&job.name)});
-            match services
-                .pull_requests
-                .forge()
-                .workflow_job_log(&host, &repo.repository, job.id, lines, AGENT)
-                .await
-            {
-                Ok((log, cut)) => {
-                    let (quoted, longer) = telling::quoted(CHECK_LOG, &log, LOG_CHARS * 4);
-                    entry["log"] = json!(quoted);
-                    telling::marked(&mut entry, "truncated", cut || longer);
-                }
-                Err(error) if error.kind == ForgeErrorKind::NotFound => {
-                    entry["detail"] = json!("The log is unavailable or has expired.");
-                }
-                Err(error) => return Err(telling::forge_refusal(&error)),
-            }
-            jobs.push(entry);
-        }
-        if job_id.is_some() && jobs.is_empty() {
-            return Err(ToolRefusal::new(
-                "That job does not belong to this attempt.",
-            ));
-        }
-        Ok(json!({"jobs":jobs,"url":details.run.url,"attempt":details.run.attempt,"note":note()}))
-    }
 }
 
 fn write_error(error: ForgeError) -> ToolRefusal {
@@ -419,7 +418,7 @@ impl BrokerTools {
             .current_run(&repo, id, AGENT)
             .await
             .map_err(|e| telling::forge_refusal(&e))?;
-        if run.status != "completed" || attempt.is_some_and(|a| a != run.attempt) {
+        if !run.completed() || attempt.is_some_and(|a| a != run.attempt) {
             return Err(ToolRefusal::new(
                 "Only the latest completed attempt can be run again. Read the run to see where it stands.",
             ));
