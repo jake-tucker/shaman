@@ -258,11 +258,13 @@ pub enum DirectListenerOffer {
         /// Configured persistent hostnames materialized against the open
         /// listener, independent of the automatic IP scan.
         ///
-        /// `Some(list)` is authoritative (even when empty). `None` is emitted
-        /// only when even configured hostnames could not fit within the 64 KiB
-        /// line limit without truncation, signalling peers to keep previously
-        /// learned configured hostnames rather than falsely withdrawing them.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        /// Required on `OpenUnavailable` (omission is rejected): `Some(list)`
+        /// is authoritative (even when empty), while explicit `null` (`None`)
+        /// is emitted only when even configured hostnames could not fit within
+        /// the 64 KiB line limit without truncation, signalling peers to keep
+        /// previously learned configured hostnames rather than falsely
+        /// withdrawing them.
+        #[serde(deserialize_with = "deserialize_required_optional_hostnames")]
         hostnames: Option<Vec<DirectHostnameOffer>>,
     },
     Open {
@@ -272,9 +274,23 @@ pub enum DirectListenerOffer {
         /// withdraws previously learned automatic IPs.
         addresses: Vec<DirectIpOffer>,
         /// Authoritative configured persistent hostnames (0..=16).
-        #[serde(default)]
+        /// Required on `Open` (omission is rejected so a malformed payload
+        /// cannot silently withdraw configured hostnames); an explicit empty
+        /// list withdraws previously learned configured hostnames.
         hostnames: Vec<DirectHostnameOffer>,
     },
+}
+
+/// Deserializes an `Option<Vec<DirectHostnameOffer>>` while requiring the field
+/// key to be explicitly present in JSON (`[...]` or `null`) rather than
+/// accepting a missing field.
+fn deserialize_required_optional_hostnames<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<DirectHostnameOffer>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<Vec<DirectHostnameOffer>>::deserialize(deserializer)
 }
 
 impl DirectListenerOffer {
@@ -1489,8 +1505,32 @@ mod tests {
             Err(PairingUpdateValidationError::MalformedJson)
         );
 
-        // Explicit empty `addresses: []` on `open` IS valid (authoritative empty).
-        let explicit_empty_open = br#"{"direct":{"state":"open","addresses":[]},"relays":[],"capabilities":["sessions:read"],"posture_ceiling":"ask"}"#;
+        // `direct.state = "open"` without `hostnames` must NOT default to empty
+        // (which would withdraw configured hostnames).
+        let missing_open_hostnames = br#"{"direct":{"state":"open","addresses":[]},"relays":[],"capabilities":["sessions:read"],"posture_ceiling":"ask"}"#;
+        assert_eq!(
+            parse_pairing_update_line(missing_open_hostnames),
+            Err(PairingUpdateValidationError::MalformedJson)
+        );
+
+        // `direct.state = "open_unavailable"` without `hostnames` is also rejected.
+        let missing_unavailable_hostnames = br#"{"direct":{"state":"open_unavailable"},"relays":[],"capabilities":["sessions:read"],"posture_ceiling":"ask"}"#;
+        assert_eq!(
+            parse_pairing_update_line(missing_unavailable_hostnames),
+            Err(PairingUpdateValidationError::MalformedJson)
+        );
+
+        // Explicit `hostnames: null` on `open_unavailable` (size-overflow fallback)
+        // and explicit `addresses: [], hostnames: []` on `open` ARE valid.
+        let explicit_null_unavailable = br#"{"direct":{"state":"open_unavailable","hostnames":null},"relays":[],"capabilities":["sessions:read"],"posture_ceiling":"ask"}"#;
+        assert_eq!(
+            parse_pairing_update_line(explicit_null_unavailable)
+                .unwrap()
+                .direct,
+            DirectListenerOffer::OpenUnavailable { hostnames: None }
+        );
+
+        let explicit_empty_open = br#"{"direct":{"state":"open","addresses":[],"hostnames":[]},"relays":[],"capabilities":["sessions:read"],"posture_ceiling":"ask"}"#;
         let parsed = parse_pairing_update_line(explicit_empty_open).unwrap();
         assert_eq!(
             parsed.direct,

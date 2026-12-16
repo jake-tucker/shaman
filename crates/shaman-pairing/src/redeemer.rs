@@ -3212,14 +3212,22 @@ impl Redeemer {
             .cloned()
             .collect::<Vec<_>>();
         let protocol = self.protocol;
-        let checks = connections.iter().map(|connection| {
+        let health_request = || {
             let mut request = Request::get("/health")
                 .body(RequestBody::default())
                 .expect("a health check is well formed");
             request.headers_mut().extend(protocol.stated());
-            connection.check(request, deadline)
-        });
-        let checked = futures_util::future::join_all(checks).await;
+            request
+        };
+        let checks = connections
+            .iter()
+            .map(|connection| connection.check(health_request(), deadline));
+        let (mut checked, hostname_checked) = futures_util::future::join(
+            futures_util::future::join_all(checks),
+            client.check_standing_hostname(health_request(), deadline),
+        )
+        .await;
+        checked.push(hostname_checked);
         let count = |kind| checked.iter().filter(|checked| **checked == kind).count();
         let abandoned = count(CheckedConnection::Abandoned);
         if abandoned > 0 {

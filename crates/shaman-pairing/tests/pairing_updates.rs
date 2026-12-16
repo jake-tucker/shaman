@@ -8,7 +8,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -2586,4 +2586,700 @@ async fn concurrent_scheduled_store_told_and_sync_flush_never_lose_final_update(
     );
     drop(client);
     reloaded.shutdown().await;
+}
+
+/// Minimal static [`HostResolver`] for hostname retry integration tests.
+struct StaticHostResolver {
+    expected_host: String,
+    answers: Vec<SocketAddr>,
+}
+
+impl HostResolver for StaticHostResolver {
+    fn lookup(
+        &self,
+        hostname: &str,
+        port: u16,
+    ) -> BoxFuture<'static, std::io::Result<Vec<SocketAddr>>> {
+        let matched = hostname == self.expected_host;
+        let answers: Vec<SocketAddr> = self
+            .answers
+            .iter()
+            .map(|a| SocketAddr::new(a.ip(), port))
+            .collect();
+        Box::pin(async move { if matched { Ok(answers) } else { Ok(Vec::new()) } })
+    }
+}
+
+/// Regression test: if a standing hostname direct connection returns `503`
+/// (triggering `WayAttempt::TryNext`), `PairingHttpClient::carrier()` must
+/// check `asked.failed` and fall back to the Relay instead of returning the
+/// same standing hostname connection in an infinite loop.
+#[tokio::test]
+async fn standing_hostname_503_falls_back_to_relay_without_looping() {
+    let dir = tempfile::tempdir().unwrap();
+    let server_id = fresh_identity();
+    let client_id = fresh_identity();
+    let server_pin = server_id.fingerprint();
+    let relay_addr = "https://relay-503.example.com".to_owned();
+
+    let direct_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let direct_addr = direct_listener.local_addr().unwrap();
+
+    let pq = pq_server_config(
+        &server_id.signer,
+        Arc::new(AdmitAll),
+        vec![MULTIPLEXED.to_vec()],
+        false,
+    )
+    .unwrap();
+    let acceptor = TlsAcceptor::from(pq.config);
+    let (relay_tx, mut relay_rx) = mpsc::unbounded_channel::<tokio::io::DuplexStream>();
+
+    let direct_return_503 = Arc::new(AtomicBool::new(false));
+    let direct_hits = Arc::new(AtomicUsize::new(0));
+    let relay_hits = Arc::new(AtomicUsize::new(0));
+
+    let serve_conn = {
+        let direct_return_503 = Arc::clone(&direct_return_503);
+        let direct_hits = Arc::clone(&direct_hits);
+        let relay_hits = Arc::clone(&relay_hits);
+        move |tls: tokio_rustls::server::TlsStream<Box<dyn shaman_pairing::ByteStream>>,
+              is_direct: bool| {
+            let direct_return_503 = Arc::clone(&direct_return_503);
+            let direct_hits = Arc::clone(&direct_hits);
+            let relay_hits = Arc::clone(&relay_hits);
+            tokio::spawn(async move {
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(
+                        TokioIo::new(tls),
+                        service_fn(move |_req: Request<Incoming>| {
+                            let direct_return_503 = Arc::clone(&direct_return_503);
+                            let direct_hits = Arc::clone(&direct_hits);
+                            let relay_hits = Arc::clone(&relay_hits);
+                            async move {
+                                let version = PairingProtocol::CURRENT.version.to_string();
+                                if is_direct {
+                                    direct_hits.fetch_add(1, Ordering::AcqRel);
+                                    if direct_return_503.load(Ordering::Acquire) {
+                                        return Ok::<_, Infallible>(
+                                            Response::builder()
+                                                .status(StatusCode::SERVICE_UNAVAILABLE)
+                                                .header(PAIRING_PROTOCOL_HEADER, &version)
+                                                .body(Full::new(Bytes::new()))
+                                                .unwrap(),
+                                        );
+                                    }
+                                } else {
+                                    relay_hits.fetch_add(1, Ordering::AcqRel);
+                                }
+                                let body = serde_json::to_vec(&PairingHealth {
+                                    protocol_version: PairingProtocol::CURRENT.version,
+                                    host: None,
+                                    grant: grant(
+                                        &[PeerCapability::SessionsRead],
+                                        PostureCeiling::Ask,
+                                    )
+                                    .into(),
+                                })
+                                .unwrap();
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(PAIRING_PROTOCOL_HEADER, &version)
+                                        .body(Full::new(Bytes::from(body)))
+                                        .unwrap(),
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    };
+
+    let direct_task = {
+        let acceptor = acceptor.clone();
+        let serve_conn = serve_conn.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = direct_listener.accept().await {
+                let acceptor = acceptor.clone();
+                let serve_conn = serve_conn.clone();
+                tokio::spawn(async move {
+                    if let Ok(tls) = acceptor
+                        .accept(Box::new(stream) as Box<dyn shaman_pairing::ByteStream>)
+                        .await
+                    {
+                        serve_conn(tls, true);
+                    }
+                });
+            }
+        })
+    };
+    let relay_task = {
+        let acceptor = acceptor.clone();
+        let serve_conn = serve_conn.clone();
+        tokio::spawn(async move {
+            while let Some(stream) = relay_rx.recv().await {
+                let acceptor = acceptor.clone();
+                let serve_conn = serve_conn.clone();
+                tokio::spawn(async move {
+                    if let Ok(tls) = acceptor
+                        .accept(Box::new(stream) as Box<dyn shaman_pairing::ByteStream>)
+                        .await
+                    {
+                        serve_conn(tls, false);
+                    }
+                });
+            }
+        })
+    };
+
+    let policy = DirectAddressPolicy::ALLOWING_LOOPBACK;
+    let redeemer = Redeemer::new(
+        dir.path(),
+        PairingProtocol::CURRENT,
+        Arc::new(GivenIdentity(client_id)),
+        fast_timings(policy),
+    )
+    .unwrap()
+    .with_host_resolver(Arc::new(StaticHostResolver {
+        expected_host: "host503.example".to_owned(),
+        answers: vec![direct_addr],
+    }));
+    redeemer.reach_relays_through(Arc::new(DuplexRelay {
+        address: relay_addr.clone(),
+        incoming: relay_tx,
+    }));
+
+    let mut stored = seed_remote(
+        &redeemer,
+        StoredRemote {
+            remote: Remote {
+                name: "laptop".to_owned(),
+                fingerprint: server_pin.to_hex(),
+                ways: vec![Way::Relay(relay_addr.clone())],
+                status: RemoteStatus::Available,
+                icon: None,
+                capabilities: None,
+                posture_ceiling: None,
+                identity: None,
+            },
+            server_pin,
+            answered: Vec::new(),
+            generation: 1,
+            offer: None,
+            uncommitted: false,
+            direct_ways: StoredDirectWays::default(),
+        },
+    );
+
+    let client = unwrap_ok(redeemer.staged_pairing_client(&stored).await);
+    assert_eq!(
+        unwrap_ok(redeemer.probe_remote("laptop").await).status,
+        RemoteStatus::Available
+    );
+    let mut fence = redeemer.begin_update_stream(&stored, &client).unwrap();
+
+    // Upgrade to standing hostname direct connection.
+    redeemer.apply_staged_pairing_update(
+        &mut stored,
+        &mut fence,
+        &StagedPairingUpdate {
+            direct: DirectListenerOffer::Open {
+                addresses: vec![],
+                hostnames: vec![host_offer("host503.example", direct_addr.port())],
+            },
+            relays: vec![relay_addr],
+            offer: None,
+            grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
+            discovery_secret: None,
+            transport_support: TransportSupport::empty(),
+        },
+        PairingProtocol::CURRENT.version,
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while client.standing_hostname_direct().is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("hostname direct connection established");
+
+    // Now have the direct listener return 503 on /health while Relay stays 200 OK.
+    let direct_before = direct_hits.load(Ordering::Acquire);
+    let relay_before = relay_hits.load(Ordering::Acquire);
+    direct_return_503.store(true, Ordering::Release);
+
+    let probed = tokio::time::timeout(Duration::from_secs(2), redeemer.probe_remote("laptop"))
+        .await
+        .expect("503 on standing hostname must NOT loop forever");
+    assert_eq!(unwrap_ok(probed).status, RemoteStatus::Available);
+    assert_eq!(
+        direct_hits.load(Ordering::Acquire) - direct_before,
+        1,
+        "standing hostname should be tried once and skipped after 503"
+    );
+    assert_eq!(
+        relay_hits.load(Ordering::Acquire) - relay_before,
+        1,
+        "probe must fall back to the standing Relay connection"
+    );
+
+    drop(client);
+    direct_task.abort();
+    relay_task.abort();
+    redeemer.shutdown().await;
+}
+
+/// Regression test: if a hostname retry pass is mid-dial when a newer update
+/// withdraws all direct ways (`direct.is_empty()`), `retry_direct_on_changed_offer`
+/// must bump generation and cancel the running pass BEFORE returning early so
+/// the withdrawn hostname can never finish and install itself as standing.
+#[tokio::test]
+async fn withdrawn_empty_offer_cancels_inflight_hostname_retry_and_never_installs_standing() {
+    let dir = tempfile::tempdir().unwrap();
+    let server_id = fresh_identity();
+    let client_id = fresh_identity();
+    let server_pin = server_id.fingerprint();
+    let relay_addr = "https://relay-withdraw.example.com".to_owned();
+
+    let direct_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let direct_addr = direct_listener.local_addr().unwrap();
+
+    let pq = pq_server_config(
+        &server_id.signer,
+        Arc::new(AdmitAll),
+        vec![MULTIPLEXED.to_vec()],
+        false,
+    )
+    .unwrap();
+    let acceptor = TlsAcceptor::from(pq.config);
+    let (relay_tx, mut relay_rx) = mpsc::unbounded_channel::<tokio::io::DuplexStream>();
+
+    let direct_dial_started = Arc::new(Notify::new());
+    let allow_direct_accept = Arc::new(Notify::new());
+    let direct_health_hits = Arc::new(AtomicUsize::new(0));
+    let relay_health_hits = Arc::new(AtomicUsize::new(0));
+
+    let serve_health = |tls: tokio_rustls::server::TlsStream<
+        Box<dyn shaman_pairing::ByteStream>,
+    >,
+                        counter: Arc<AtomicUsize>| {
+        tokio::spawn(async move {
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(
+                    TokioIo::new(tls),
+                    service_fn(move |_req: Request<Incoming>| {
+                        let counter = Arc::clone(&counter);
+                        async move {
+                            counter.fetch_add(1, Ordering::AcqRel);
+                            let version = PairingProtocol::CURRENT.version.to_string();
+                            let body = serde_json::to_vec(&PairingHealth {
+                                protocol_version: PairingProtocol::CURRENT.version,
+                                host: None,
+                                grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask)
+                                    .into(),
+                            })
+                            .unwrap();
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(PAIRING_PROTOCOL_HEADER, &version)
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        }
+                    }),
+                )
+                .await;
+        });
+    };
+
+    let direct_task = {
+        let acceptor = acceptor.clone();
+        let direct_dial_started = Arc::clone(&direct_dial_started);
+        let allow_direct_accept = Arc::clone(&allow_direct_accept);
+        let direct_health_hits = Arc::clone(&direct_health_hits);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = direct_listener.accept().await {
+                direct_dial_started.notify_one();
+                let acceptor = acceptor.clone();
+                let allow_direct_accept = Arc::clone(&allow_direct_accept);
+                let direct_health_hits = Arc::clone(&direct_health_hits);
+                tokio::spawn(async move {
+                    allow_direct_accept.notified().await;
+                    if let Ok(tls) = acceptor
+                        .accept(Box::new(stream) as Box<dyn shaman_pairing::ByteStream>)
+                        .await
+                    {
+                        serve_health(tls, direct_health_hits);
+                    }
+                });
+            }
+        })
+    };
+    let relay_task = {
+        let acceptor = acceptor.clone();
+        let relay_health_hits = Arc::clone(&relay_health_hits);
+        tokio::spawn(async move {
+            while let Some(stream) = relay_rx.recv().await {
+                let acceptor = acceptor.clone();
+                let relay_health_hits = Arc::clone(&relay_health_hits);
+                tokio::spawn(async move {
+                    if let Ok(tls) = acceptor
+                        .accept(Box::new(stream) as Box<dyn shaman_pairing::ByteStream>)
+                        .await
+                    {
+                        serve_health(tls, relay_health_hits);
+                    }
+                });
+            }
+        })
+    };
+
+    let policy = DirectAddressPolicy::ALLOWING_LOOPBACK;
+    let redeemer = Redeemer::new(
+        dir.path(),
+        PairingProtocol::CURRENT,
+        Arc::new(GivenIdentity(client_id)),
+        fast_timings(policy),
+    )
+    .unwrap()
+    .with_host_resolver(Arc::new(StaticHostResolver {
+        expected_host: "withdrawn.example".to_owned(),
+        answers: vec![direct_addr],
+    }));
+    redeemer.reach_relays_through(Arc::new(DuplexRelay {
+        address: relay_addr.clone(),
+        incoming: relay_tx,
+    }));
+
+    let mut stored = seed_remote(
+        &redeemer,
+        StoredRemote {
+            remote: Remote {
+                name: "laptop".to_owned(),
+                fingerprint: server_pin.to_hex(),
+                ways: vec![Way::Relay(relay_addr.clone())],
+                status: RemoteStatus::Available,
+                icon: None,
+                capabilities: None,
+                posture_ceiling: None,
+                identity: None,
+            },
+            server_pin,
+            answered: Vec::new(),
+            generation: 1,
+            offer: None,
+            uncommitted: false,
+            direct_ways: StoredDirectWays::default(),
+        },
+    );
+
+    let client = unwrap_ok(redeemer.staged_pairing_client(&stored).await);
+    assert_eq!(
+        unwrap_ok(redeemer.probe_remote("laptop").await).status,
+        RemoteStatus::Available
+    );
+    let mut fence = redeemer.begin_update_stream(&stored, &client).unwrap();
+
+    // Offer hostname `withdrawn.example`; wait until its TCP dial is mid-flight.
+    redeemer.apply_staged_pairing_update(
+        &mut stored,
+        &mut fence,
+        &StagedPairingUpdate {
+            direct: DirectListenerOffer::Open {
+                addresses: vec![],
+                hostnames: vec![host_offer("withdrawn.example", direct_addr.port())],
+            },
+            relays: vec![relay_addr.clone()],
+            offer: None,
+            grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
+            discovery_secret: None,
+            transport_support: TransportSupport::empty(),
+        },
+        PairingProtocol::CURRENT.version,
+    );
+    tokio::time::timeout(Duration::from_secs(2), direct_dial_started.notified())
+        .await
+        .expect("hostname direct dial started");
+    assert!(client.changed_offer_retry.lock().unwrap().trying);
+
+    // Withdraw all direct ways while the hostname dial is still in flight.
+    redeemer.apply_staged_pairing_update(
+        &mut stored,
+        &mut fence,
+        &StagedPairingUpdate {
+            direct: DirectListenerOffer::Open {
+                addresses: vec![],
+                hostnames: vec![],
+            },
+            relays: vec![relay_addr],
+            offer: None,
+            grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
+            discovery_secret: None,
+            transport_support: TransportSupport::empty(),
+        },
+        PairingProtocol::CURRENT.version,
+    );
+
+    // Release the TLS accept gate: even if the server tries to complete the
+    // handshake, the cancelled pass MUST NOT install `standing_direct_hostname`.
+    allow_direct_accept.notify_waiters();
+
+    tokio::time::timeout(Duration::from_millis(500), async {
+        while client.changed_offer_retry.lock().unwrap().trying {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("empty direct offer cancelled in-flight hostname retry");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    assert!(
+        client.standing_hostname_direct().is_none(),
+        "withdrawn hostname must NEVER be installed as standing"
+    );
+    assert!(
+        unwrap_ok(redeemer.stored_remote("laptop"))
+            .direct_ways
+            .answered_direct
+            .is_empty(),
+        "withdrawn hostname must NEVER record direct success"
+    );
+
+    // Subsequent probe must ride the Relay, never direct.
+    let relay_before = relay_health_hits.load(Ordering::Acquire);
+    let direct_before = direct_health_hits.load(Ordering::Acquire);
+    assert_eq!(
+        unwrap_ok(redeemer.probe_remote("laptop").await).status,
+        RemoteStatus::Available
+    );
+    assert_eq!(relay_health_hits.load(Ordering::Acquire) - relay_before, 1);
+    assert_eq!(
+        direct_health_hits.load(Ordering::Acquire) - direct_before,
+        0
+    );
+
+    drop(client);
+    direct_task.abort();
+    relay_task.abort();
+    redeemer.shutdown().await;
+}
+
+/// Regression test: `Redeemer::check_connections` must check and evict a dead
+/// standing hostname direct connection (for example after a phone wakes on
+/// another network) so subsequent requests do not stall on it.
+#[tokio::test]
+async fn check_connections_evicts_dead_standing_hostname_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let server_id = fresh_identity();
+    let client_id = fresh_identity();
+    let server_pin = server_id.fingerprint();
+    let relay_addr = "https://relay-check.example.com".to_owned();
+
+    let direct_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let direct_addr = direct_listener.local_addr().unwrap();
+
+    let pq = pq_server_config(
+        &server_id.signer,
+        Arc::new(AdmitAll),
+        vec![MULTIPLEXED.to_vec()],
+        false,
+    )
+    .unwrap();
+    let acceptor = TlsAcceptor::from(pq.config);
+    let (relay_tx, mut relay_rx) = mpsc::unbounded_channel::<tokio::io::DuplexStream>();
+
+    let direct_stalled = Arc::new(AtomicBool::new(false));
+    let relay_hits = Arc::new(AtomicUsize::new(0));
+
+    let serve_conn = {
+        let direct_stalled = Arc::clone(&direct_stalled);
+        let relay_hits = Arc::clone(&relay_hits);
+        move |tls: tokio_rustls::server::TlsStream<Box<dyn shaman_pairing::ByteStream>>,
+              is_direct: bool| {
+            let direct_stalled = Arc::clone(&direct_stalled);
+            let relay_hits = Arc::clone(&relay_hits);
+            tokio::spawn(async move {
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(
+                        TokioIo::new(tls),
+                        service_fn(move |_req: Request<Incoming>| {
+                            let direct_stalled = Arc::clone(&direct_stalled);
+                            let relay_hits = Arc::clone(&relay_hits);
+                            async move {
+                                if is_direct && direct_stalled.load(Ordering::Acquire) {
+                                    // Simulate a black-holed connection after waking
+                                    // on another network: never answer.
+                                    std::future::pending::<()>().await;
+                                }
+                                if !is_direct {
+                                    relay_hits.fetch_add(1, Ordering::AcqRel);
+                                }
+                                let version = PairingProtocol::CURRENT.version.to_string();
+                                let body = serde_json::to_vec(&PairingHealth {
+                                    protocol_version: PairingProtocol::CURRENT.version,
+                                    host: None,
+                                    grant: grant(
+                                        &[PeerCapability::SessionsRead],
+                                        PostureCeiling::Ask,
+                                    )
+                                    .into(),
+                                })
+                                .unwrap();
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(PAIRING_PROTOCOL_HEADER, &version)
+                                        .body(Full::new(Bytes::from(body)))
+                                        .unwrap(),
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    };
+
+    let direct_task = {
+        let acceptor = acceptor.clone();
+        let serve_conn = serve_conn.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = direct_listener.accept().await {
+                let acceptor = acceptor.clone();
+                let serve_conn = serve_conn.clone();
+                tokio::spawn(async move {
+                    if let Ok(tls) = acceptor
+                        .accept(Box::new(stream) as Box<dyn shaman_pairing::ByteStream>)
+                        .await
+                    {
+                        serve_conn(tls, true);
+                    }
+                });
+            }
+        })
+    };
+    let relay_task = {
+        let acceptor = acceptor.clone();
+        let serve_conn = serve_conn.clone();
+        tokio::spawn(async move {
+            while let Some(stream) = relay_rx.recv().await {
+                let acceptor = acceptor.clone();
+                let serve_conn = serve_conn.clone();
+                tokio::spawn(async move {
+                    if let Ok(tls) = acceptor
+                        .accept(Box::new(stream) as Box<dyn shaman_pairing::ByteStream>)
+                        .await
+                    {
+                        serve_conn(tls, false);
+                    }
+                });
+            }
+        })
+    };
+
+    let policy = DirectAddressPolicy::ALLOWING_LOOPBACK;
+    let redeemer = Redeemer::new(
+        dir.path(),
+        PairingProtocol::CURRENT,
+        Arc::new(GivenIdentity(client_id)),
+        fast_timings(policy),
+    )
+    .unwrap()
+    .with_host_resolver(Arc::new(StaticHostResolver {
+        expected_host: "sleep.example".to_owned(),
+        answers: vec![direct_addr],
+    }));
+    redeemer.reach_relays_through(Arc::new(DuplexRelay {
+        address: relay_addr.clone(),
+        incoming: relay_tx,
+    }));
+
+    let mut stored = seed_remote(
+        &redeemer,
+        StoredRemote {
+            remote: Remote {
+                name: "laptop".to_owned(),
+                fingerprint: server_pin.to_hex(),
+                ways: vec![Way::Relay(relay_addr.clone())],
+                status: RemoteStatus::Available,
+                icon: None,
+                capabilities: None,
+                posture_ceiling: None,
+                identity: None,
+            },
+            server_pin,
+            answered: Vec::new(),
+            generation: 1,
+            offer: None,
+            uncommitted: false,
+            direct_ways: StoredDirectWays::default(),
+        },
+    );
+
+    let client = unwrap_ok(redeemer.staged_pairing_client(&stored).await);
+    assert_eq!(
+        unwrap_ok(redeemer.probe_remote("laptop").await).status,
+        RemoteStatus::Available
+    );
+    let mut fence = redeemer.begin_update_stream(&stored, &client).unwrap();
+
+    // Upgrade to standing hostname direct connection.
+    redeemer.apply_staged_pairing_update(
+        &mut stored,
+        &mut fence,
+        &StagedPairingUpdate {
+            direct: DirectListenerOffer::Open {
+                addresses: vec![],
+                hostnames: vec![host_offer("sleep.example", direct_addr.port())],
+            },
+            relays: vec![relay_addr],
+            offer: None,
+            grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
+            discovery_secret: None,
+            transport_support: TransportSupport::empty(),
+        },
+        PairingProtocol::CURRENT.version,
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while client.standing_hostname_direct().is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("hostname direct connection established");
+
+    // Black-hole the standing hostname connection while Relay remains healthy.
+    direct_stalled.store(true, Ordering::Release);
+
+    let checked = redeemer
+        .check_connections("laptop", Duration::from_millis(120))
+        .await;
+    assert_eq!(
+        checked.given_up, 1,
+        "dead standing hostname connection must be given up by check_connections"
+    );
+    assert_eq!(
+        checked.answered, 1,
+        "healthy Relay connection must still be counted as answered"
+    );
+    assert!(
+        client.standing_hostname_direct().is_none(),
+        "dead standing hostname connection must be evicted"
+    );
+
+    // Subsequent probe must go straight over the healthy Relay without hanging.
+    let relay_before = relay_hits.load(Ordering::Acquire);
+    let probed = tokio::time::timeout(Duration::from_secs(1), redeemer.probe_remote("laptop"))
+        .await
+        .expect("probe succeeds immediately over Relay after dead hostname eviction");
+    assert_eq!(unwrap_ok(probed).status, RemoteStatus::Available);
+    assert_eq!(relay_hits.load(Ordering::Acquire) - relay_before, 1);
+
+    drop(client);
+    direct_task.abort();
+    relay_task.abort();
+    redeemer.shutdown().await;
 }

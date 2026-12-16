@@ -659,7 +659,10 @@ impl PairingHttpClient {
             }
         }
         if let Some((addr, standing)) = self.standing_hostname_direct() {
-            return Some((Way::Direct(addr), standing));
+            let way = Way::Direct(addr);
+            if !asked.failed.contains(&way) {
+                return Some((way, standing));
+            }
         }
         for way in &relayed {
             if let Some(standing) = self.over(way).standing() {
@@ -904,6 +907,55 @@ impl PairingHttpClient {
         }
     }
 
+    /// Checks the ephemeral standing hostname direct connection, if any, within
+    /// `deadline`, keeping it if it answers and evicting + giving it up if not.
+    pub async fn check_standing_hostname(
+        &self,
+        request: Request<RequestBody>,
+        deadline: tokio::time::Duration,
+    ) -> CheckedConnection {
+        let Some(carrier) = ({
+            let mut slot = self
+                .standing_direct_hostname
+                .lock()
+                .expect("standing hostname direct lock is not poisoned");
+            match slot.as_ref() {
+                Some((_, _, carrier)) if !carrier.sender.is_closed() => Some(carrier.clone()),
+                Some(_) => {
+                    *slot = None;
+                    None
+                }
+                None => None,
+            }
+        }) else {
+            return CheckedConnection::NoneStanding;
+        };
+        let checked_places = Arc::clone(&carrier.places);
+        let liveness = carrier.liveness.clone();
+        if matches!(
+            tokio::time::timeout(deadline, carrier.send(request)).await,
+            Ok(Ok(_))
+        ) {
+            return CheckedConnection::Answered;
+        }
+        {
+            let mut slot = self
+                .standing_direct_hostname
+                .lock()
+                .expect("standing hostname direct lock is not poisoned");
+            if slot
+                .as_ref()
+                .is_some_and(|(_, _, current)| Arc::ptr_eq(&current.places, &checked_places))
+            {
+                *slot = None;
+            }
+        }
+        if let Some(liveness) = liveness {
+            liveness.give_up();
+        }
+        CheckedConnection::GivenUp
+    }
+
     /// Drops any ephemeral standing hostname direct connection whose
     /// [`HostnameKey`] is no longer in `active_hostnames` (without interrupting
     /// already in-flight requests).
@@ -1035,6 +1087,11 @@ impl PairingHttpClient {
             || self.has_standing_direct_staged(&direct)
             || !self.has_standing_relay(relayed)
         {
+            // Supersede and cancel any older in-flight retry pass (and clear
+            // any queued offer) BEFORE returning so a previously mid-dial way
+            // (e.g. a hostname that was just withdrawn) can never finish and
+            // install itself as standing.
+            self.cancel_direct_retry(false);
             return false;
         }
         let req = ChangedOfferRetryRequest {
