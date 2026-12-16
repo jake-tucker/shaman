@@ -1,7 +1,14 @@
 //! Where a build's updates come from, if anywhere, and how often it looks: the compile-time official-release gate,
 //! the test override sealed out of release builds, and the timings a Server checks by (ADR-0099).
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 #[cfg(shaman_updater_test_override)]
 use serde::Deserialize;
@@ -47,6 +54,10 @@ pub struct UpdaterTimings {
     pub initial_check: Duration,
     /// How long after a check a Server checks again.
     pub poll_interval: Duration,
+    /// How often to reconsider an automatic download deferred for low data.
+    pub network_recheck: Duration,
+    /// How often to check for a restriction during a background transfer.
+    pub download_network_recheck: Duration,
     /// How long after the first of a run of failed checks the next is tried, doubling for each further one up to
     /// `backoff_max`.
     pub backoff_initial: Duration,
@@ -78,6 +89,8 @@ impl Default for UpdaterTimings {
         Self {
             initial_check: Duration::from_secs(30),
             poll_interval: Duration::from_secs(6 * 60 * 60),
+            network_recheck: Duration::from_secs(60),
+            download_network_recheck: Duration::from_secs(3),
             backoff_initial: Duration::from_secs(15 * 60),
             backoff_max: Duration::from_secs(4 * 60 * 60),
             progress_interval: Duration::from_millis(250),
@@ -268,6 +281,8 @@ pub struct UpdaterAccess {
     pub(crate) checks: PayloadChecks,
     pub(crate) target_triple: String,
     pub(crate) launcher: ApplyLauncher,
+    /// A test's changing data preference, independent of the host network.
+    network_restricted: Option<Arc<AtomicBool>>,
     pub timings: UpdaterTimings,
 }
 
@@ -316,6 +331,7 @@ impl UpdaterAccess {
             },
             target_triple: TARGET_TRIPLE.to_owned(),
             launcher: ApplyLauncher::Detached,
+            network_restricted: None,
             timings,
         }
     }
@@ -360,6 +376,23 @@ impl UpdaterAccess {
     pub fn with_launcher(mut self, launcher: ApplyLauncher) -> Self {
         self.launcher = launcher;
         self
+    }
+
+    /// Pose the system's low data preference, including for a loopback release server.
+    pub fn with_network_restricted(mut self, restricted: Arc<AtomicBool>) -> Self {
+        self.network_restricted = Some(restricted);
+        self
+    }
+
+    pub(crate) async fn network_restricted(&self) -> bool {
+        if let Some(restricted) = &self.network_restricted {
+            return restricted.load(Ordering::Relaxed);
+        }
+        // Local dry runs and test releases use no internet data.
+        if self.source.as_ref().is_none_or(ReleaseSource::on_loopback) {
+            return false;
+        }
+        super::network::restricted().await
     }
 
     pub fn with_timings(mut self, timings: UpdaterTimings) -> Self {

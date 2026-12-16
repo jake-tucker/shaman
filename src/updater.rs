@@ -10,6 +10,7 @@ mod apply;
 mod codesign;
 mod fetch;
 mod install;
+mod network;
 mod store;
 #[cfg(shaman_updater_test_override)]
 pub mod test_seam;

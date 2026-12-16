@@ -476,6 +476,7 @@ impl UpdateService {
         // `None` while a check runs: its finishing times the next.
         let mut deadline = Some(Instant::now() + timings.initial_check);
         loop {
+            let downloading = mode == UpdateMode::Auto && self.background_downloading();
             let due = async {
                 match deadline {
                     Some(deadline) => tokio::time::sleep_until(deadline).await,
@@ -498,7 +499,7 @@ impl UpdateService {
                     }
                     let previous = std::mem::replace(&mut mode, next);
                     // A check falling due is left to fall due: changing the mode never puts it off.
-                    deadline = if self.follow_mode(previous, next) {
+                    deadline = if self.follow_mode(previous, next).await {
                         Some(Instant::now())
                     } else {
                         deadline.or_else(|| Some(Instant::now() + self.next_wait(&timings)))
@@ -514,6 +515,25 @@ impl UpdateService {
                         deadline = Some(Instant::now() + self.next_wait(&timings));
                     }
                 }
+                // Revisit the local data preference without repeating the release
+                // check or changing the deadline for the next one.
+                () = tokio::time::sleep(timings.network_recheck),
+                    if mode == UpdateMode::Auto && self.download_deferred() => {
+                    if self.download_deferred() {
+                        self.stage_in_background().await;
+                    }
+                }
+                () = tokio::time::sleep(timings.download_network_recheck), if downloading => {
+                    // A client may have taken over the transfer, or verification
+                    // may have begun, while the system answered.
+                    if let Some(updater) = self.updater()
+                        && updater.access().network_restricted().await
+                        && self.background_downloading()
+                        && self.cancel_background(false)
+                    {
+                        self.show_found();
+                    }
+                }
             }
         }
     }
@@ -526,7 +546,7 @@ impl UpdateService {
     /// off, or changed while backing off after failures, which the change forgets. Turned to auto from check-only, a
     /// release already found is staged; turned from auto, a background download stops, keeping an update already
     /// staged; turned off, no check or stage goes on in the background and nothing found unasked stands to be shown.
-    fn follow_mode(&self, previous: UpdateMode, next: UpdateMode) -> bool {
+    async fn follow_mode(&self, previous: UpdateMode, next: UpdateMode) -> bool {
         let backing_off = self.change(|standing| {
             let backing_off = standing.failures() > 0;
             standing.check_failures = 0;
@@ -535,7 +555,7 @@ impl UpdateService {
         });
         match (previous, next) {
             (UpdateMode::Off, _) => return true,
-            (UpdateMode::CheckOnly, UpdateMode::Auto) => self.stage_in_background(),
+            (UpdateMode::CheckOnly, UpdateMode::Auto) => self.stage_in_background().await,
             (UpdateMode::Auto, UpdateMode::CheckOnly) => {
                 if self.cancel_background(false) {
                     self.show_found();
@@ -623,6 +643,14 @@ impl UpdateService {
             .stage
             .as_ref()
             .is_some_and(|stage| stage.run.running())
+    }
+
+    fn background_downloading(&self) -> bool {
+        let runs = self.runs();
+        runs.stage
+            .as_ref()
+            .is_some_and(|stage| stage.background && stage.run.running())
+            && matches!(self.standing().state, UpdateState::Downloading { .. })
     }
 
     /// Begins a check, or joins the one under way, answering what finishes with it; `None` where none may run: while
@@ -779,9 +807,8 @@ impl UpdateService {
         *told.lock().expect("a check's answer is not poisoned") = Some(self.snapshot());
         self.persist().await;
         if stage && self.mode() == UpdateMode::Auto {
-            self.stage_in_background();
-            // What it found is being staged already, as whoever asked is
-            // answered: no check begins behind a stage, so it stands so.
+            self.stage_in_background().await;
+            // On a restricted network the release remains available for an explicit download.
             *told.lock().expect("a check's answer is not poisoned") = Some(self.snapshot());
         }
         self.inner.rescheduled.notify_one();
@@ -789,6 +816,21 @@ impl UpdateService {
 
     fn install_stages(&self) -> bool {
         self.inner.install.eligibility.stages()
+    }
+
+    fn download_deferred(&self) -> bool {
+        let standing = self.standing();
+        matches!(
+            standing.state,
+            UpdateState::Available {
+                manual_only: None,
+                ..
+            }
+        ) && standing
+            .discovered
+            .as_ref()
+            .is_some_and(|release| standing.stored.failed_version != Some(release.version))
+            && self.install_stages()
     }
 
     /// The release found, where one stands to be staged here and has not failed as no release should.
@@ -802,10 +844,14 @@ impl UpdateService {
         .then(|| release.clone())
     }
 
-    /// Stages the release found, in the background: shown ready at once where it already stands staged, and
-    /// downloaded otherwise.
-    fn stage_in_background(&self) {
-        if let Some(release) = self.stageable()
+    /// Only automatic downloads consult the system's data preference. Re-read
+    /// the mode and release after the probe, which can outlive either.
+    async fn stage_in_background(&self) {
+        if let Some(updater) = self.updater()
+            && !updater.access().network_restricted().await
+            && self.mode() == UpdateMode::Auto
+            && !*self.inner.shutdown.borrow()
+            && let Some(release) = self.stageable()
             && !self.ready_if_staged(&release)
         {
             drop(self.start_stage(release, false));

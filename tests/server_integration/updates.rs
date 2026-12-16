@@ -4,7 +4,10 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -383,6 +386,8 @@ fn timings(initial: Duration) -> UpdaterTimings {
     UpdaterTimings {
         initial_check: initial,
         poll_interval: Duration::from_secs(60 * 60),
+        network_recheck: Duration::from_millis(20),
+        download_network_recheck: Duration::from_millis(20),
         backoff_initial: Duration::from_millis(100),
         backoff_max: Duration::from_millis(400),
         progress_interval: Duration::from_millis(5),
@@ -1195,6 +1200,76 @@ async fn a_check_whose_release_is_staged_at_once_is_answered_as_staging() {
         "{answered:?}"
     );
     running.until("a staged update", is_ready).await;
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn low_data_allows_checks_and_explicit_downloads_only() {
+    let releases = ReleaseServer::start().await;
+    let key = signing_key();
+    let release = ReleaseShape::new("0.2.0").signed_by(&[&key]);
+    releases.publish(&release);
+    let dirs = Dirs::new();
+    let posed = access(&releases, &[&key], dirs.install.path())
+        .with_network_restricted(Arc::new(AtomicBool::new(true)));
+    let running = spawn_in(&dirs, "updates-low-data", posed).await;
+
+    let found = running.check().await;
+    assert!(is_available(&found), "{found:?}");
+    assert_eq!(releases.downloads_of(&release.archive), 0);
+
+    let staged: UpdateSnapshot = running.post("/v1/update/stage", json!(null)).await;
+    assert!(is_ready(&staged), "{staged:?}");
+    assert_eq!(releases.downloads_of(&release.archive), 1);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn leaving_low_data_stages_the_available_release_without_another_check() {
+    let releases = ReleaseServer::start().await;
+    let key = signing_key();
+    let release = ReleaseShape::new("0.2.0").signed_by(&[&key]);
+    releases.publish(&release);
+    let dirs = Dirs::new();
+    let restricted = Arc::new(AtomicBool::new(true));
+    let posed =
+        access(&releases, &[&key], dirs.install.path()).with_network_restricted(restricted.clone());
+    let running = spawn_in(&dirs, "updates-resume", posed).await;
+    assert!(is_available(&running.check().await));
+    assert_eq!(releases.downloads_of(&release.archive), 0);
+
+    restricted.store(false, Ordering::Relaxed);
+    running.until("the deferred download", is_ready).await;
+    assert_eq!(releases.heads(), 1);
+    assert_eq!(releases.downloads_of(&release.archive), 1);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn entering_low_data_stops_a_background_download_and_allows_a_manual_restart() {
+    let releases = ReleaseServer::start().await;
+    let key = signing_key();
+    let release = ReleaseShape::new("0.2.0").signed_by(&[&key]);
+    releases.publish(&release);
+    releases.set(|served| served.stalled = Some(format!("v0.2.0/{}", release.archive)));
+    let dirs = Dirs::new();
+    let restricted = Arc::new(AtomicBool::new(false));
+    let posed = access(&releases, &[&key], dirs.install.path())
+        .with_network_restricted(restricted.clone())
+        .with_timings(timings(Duration::from_millis(10)));
+    let running = spawn_in(&dirs, "updates-enter-low-data", posed).await;
+    running
+        .until("the download under way", |snapshot| {
+            matches!(snapshot.state, UpdateState::Downloading { bytes_downloaded, .. } if bytes_downloaded > 0)
+        })
+        .await;
+
+    restricted.store(true, Ordering::Relaxed);
+    running.until("the download stopped", is_available).await;
+    releases.set(|served| served.stalled = None);
+    let staged: UpdateSnapshot = running.post("/v1/update/stage", json!(null)).await;
+    assert!(is_ready(&staged), "{staged:?}");
+    assert_eq!(releases.downloads_of(&release.archive), 2);
     running.stop().await;
 }
 
