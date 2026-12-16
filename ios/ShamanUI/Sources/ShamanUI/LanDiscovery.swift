@@ -7,6 +7,11 @@ import dnssd
 
 // MARK: - DNS-SD TXT & Interface Prefix Helpers
 
+/// Default candidate TTL in seconds while a service remains live in `NWBrowser` (35 minutes, matching desktop
+/// `DEFAULT_DISCOVERY_CANDIDATE_MAX_TTL` to bridge Shaman's 30-minute announcement rotation without losing live
+/// matches at 120 s; evicted immediately on `.removed`, wake, network/VPN change, denial, or backgrounding).
+let defaultLiveLanCandidateTtlSeconds: UInt32 = 35 * 60
+
 /// Parses raw RFC 6763 length-prefixed DNS-SD TXT record bytes into typed `(key, value)` entries for Rust.
 ///
 /// Swift performs framing alone and never interprets `q` or any other attribute: Rust validates `q=<nonzero u16>` and
@@ -98,6 +103,111 @@ private func canonicalIPString(from sockaddr: UnsafePointer<sockaddr>) -> String
     }
   default:
     return nil
+  }
+}
+
+private func addressFamily(of sockaddr: UnsafePointer<sockaddr>) -> DualFamilyAddressFamily? {
+  switch Int32(sockaddr.pointee.sa_family) {
+  case AF_INET: .ipv4
+  case AF_INET6: .ipv6
+  default: nil
+  }
+}
+
+// MARK: - Dual-Family DNSServiceGetAddrInfo Collector
+
+enum DualFamilyAddressFamily: Sendable, Equatable {
+  case ipv4
+  case ipv6
+}
+
+struct DualFamilyAddressOutput: Sendable, Equatable {
+  let addresses: [String]
+  let ttlSeconds: UInt32
+}
+
+enum DualFamilyStepDecision: Sendable, Equatable {
+  case waitMore
+  case startGraceTimer
+  case finish(Result<DualFamilyAddressOutput, BonjourResolveFailure>)
+}
+
+/// Collects both IPv4 and IPv6 callbacks from `DNSServiceGetAddrInfo` without stopping on the first family's
+/// `kDNSServiceFlagsMoreComing == 0`.
+///
+/// Finishes immediately once BOTH IPv4 and IPv6 have delivered a terminal callback (address or `NoSuchRecord`), or
+/// triggers a short bounded grace window once the first family finishes so a second family arriving ~50 ms later is
+/// never dropped.
+struct DualFamilyAddressCollector: Sendable {
+  private(set) var addresses: [String] = []
+  private var minTtl: UInt32?
+  private var sawV4Terminal = false
+  private var sawV6Terminal = false
+  private var graceScheduled = false
+
+  mutating func record(
+    errorCode: Int32,
+    isAdd: Bool,
+    moreComing: Bool,
+    family: DualFamilyAddressFamily?,
+    ip: String?,
+    ttl: UInt32
+  ) -> DualFamilyStepDecision {
+    if errorCode == DNSServiceErrorType(kDNSServiceErr_PolicyDenied) {
+      return .finish(.failure(.policyDenied))
+    }
+    if errorCode == DNSServiceErrorType(kDNSServiceErr_NoSuchRecord) {
+      markTerminal(family)
+    } else if errorCode != kDNSServiceErr_NoError {
+      if !addresses.isEmpty {
+        return .finish(.success(snapshot()))
+      }
+      return .finish(.failure(.failed(errorCode)))
+    } else {
+      if isAdd, let ip, !addresses.contains(ip) {
+        addresses.append(ip)
+      }
+      if isAdd, ip != nil, ttl > 0 {
+        minTtl = minTtl.map { min($0, ttl) } ?? ttl
+      }
+      if !moreComing {
+        markTerminal(family)
+      }
+    }
+
+    if sawV4Terminal && sawV6Terminal {
+      return .finish(.success(snapshot()))
+    }
+    if (sawV4Terminal || sawV6Terminal) && !moreComing && !graceScheduled {
+      graceScheduled = true
+      return .startGraceTimer
+    }
+    return .waitMore
+  }
+
+  func onGraceExpired() -> DualFamilyAddressOutput {
+    snapshot()
+  }
+
+  func onTimeout() -> Result<DualFamilyAddressOutput, BonjourResolveFailure> {
+    if !addresses.isEmpty {
+      return .success(snapshot())
+    }
+    return .failure(.timedOut)
+  }
+
+  private mutating func markTerminal(_ family: DualFamilyAddressFamily?) {
+    switch family {
+    case .ipv4: sawV4Terminal = true
+    case .ipv6: sawV6Terminal = true
+    case nil:
+      sawV4Terminal = true
+      sawV6Terminal = true
+    }
+  }
+
+  private func snapshot() -> DualFamilyAddressOutput {
+    DualFamilyAddressOutput(addresses: addresses, ttlSeconds: minTtl ?? 120)
   }
 }
 
@@ -337,9 +447,14 @@ protocol BonjourServiceResolver: Sendable {
 /// Production interface-pinned resolver built on Apple's `DNSServiceResolve` and `DNSServiceGetAddrInfo`.
 struct SystemBonjourServiceResolver: BonjourServiceResolver {
   let stepTimeout: DispatchTimeInterval
+  let dualFamilyGrace: DispatchTimeInterval
 
-  init(stepTimeout: DispatchTimeInterval = .seconds(2)) {
+  init(
+    stepTimeout: DispatchTimeInterval = .seconds(2),
+    dualFamilyGrace: DispatchTimeInterval = .milliseconds(200)
+  ) {
     self.stepTimeout = stepTimeout
+    self.dualFamilyGrace = dualFamilyGrace
   }
 
   func resolve(
@@ -365,11 +480,6 @@ struct SystemBonjourServiceResolver: BonjourServiceResolver {
     let hostTarget: String
     let tcpPort: UInt16
     let txtRecords: [LanTxtEntry]
-  }
-
-  private struct AddrResult: Sendable {
-    let addresses: [String]
-    let ttlSeconds: UInt32
   }
 
   private final class SrvStepBox: @unchecked Sendable {
@@ -410,24 +520,55 @@ struct SystemBonjourServiceResolver: BonjourServiceResolver {
 
   private final class AddrStepBox: @unchecked Sendable {
     let queue: DispatchQueue
+    let dualFamilyGrace: DispatchTimeInterval
     var serviceRef: DNSServiceRef?
     var timeoutWork: DispatchWorkItem?
-    var continuation: CheckedContinuation<AddrResult, any Error>?
-    var addresses: [String] = []
-    var minTtl: UInt32?
+    var graceWork: DispatchWorkItem?
+    var continuation: CheckedContinuation<DualFamilyAddressOutput, any Error>?
+    var collector = DualFamilyAddressCollector()
     var finished = false
     var retainedSelf: Unmanaged<AddrStepBox>?
 
-    init(queue: DispatchQueue) {
+    init(queue: DispatchQueue, dualFamilyGrace: DispatchTimeInterval) {
       self.queue = queue
+      self.dualFamilyGrace = dualFamilyGrace
     }
 
-    func finish(_ result: Result<AddrResult, BonjourResolveFailure>) {
+    func handleCallback(
+      errorCode: Int32,
+      isAdd: Bool,
+      moreComing: Bool,
+      family: DualFamilyAddressFamily?,
+      ip: String?,
+      ttl: UInt32
+    ) {
+      dispatchPrecondition(condition: .onQueue(queue))
+      guard !finished else { return }
+      switch collector.record(
+        errorCode: errorCode, isAdd: isAdd, moreComing: moreComing, family: family, ip: ip, ttl: ttl)
+      {
+      case .waitMore:
+        break
+      case .startGraceTimer:
+        let work = DispatchWorkItem { [weak self] in
+          guard let self, !self.finished else { return }
+          self.finish(.success(self.collector.onGraceExpired()))
+        }
+        graceWork = work
+        queue.asyncAfter(deadline: .now() + dualFamilyGrace, execute: work)
+      case .finish(let result):
+        finish(result)
+      }
+    }
+
+    func finish(_ result: Result<DualFamilyAddressOutput, BonjourResolveFailure>) {
       dispatchPrecondition(condition: .onQueue(queue))
       guard !finished else { return }
       finished = true
       timeoutWork?.cancel()
       timeoutWork = nil
+      graceWork?.cancel()
+      graceWork = nil
       if let ref = serviceRef {
         serviceRef = nil
         DNSServiceRefDeallocate(ref)
@@ -532,9 +673,9 @@ struct SystemBonjourServiceResolver: BonjourServiceResolver {
   private func resolveAddresses(
     hostTarget: String,
     interfaceIndex: UInt32
-  ) async throws(BonjourResolveFailure) -> AddrResult {
+  ) async throws(BonjourResolveFailure) -> DualFamilyAddressOutput {
     let queue = DispatchQueue(label: "com.jaketucker.shaman.bonjour-resolve-addr")
-    let box = AddrStepBox(queue: queue)
+    let box = AddrStepBox(queue: queue, dualFamilyGrace: dualFamilyGrace)
     let timeout = stepTimeout
 
     do {
@@ -560,28 +701,12 @@ struct SystemBonjourServiceResolver: BonjourServiceResolver {
               { _, flags, _, errorCode, _, address, ttl, context in
                 guard let context else { return }
                 let step = Unmanaged<AddrStepBox>.fromOpaque(context).takeUnretainedValue()
-                if errorCode != kDNSServiceErr_NoError {
-                  if errorCode == DNSServiceErrorType(kDNSServiceErr_PolicyDenied) {
-                    step.finish(.failure(.policyDenied))
-                  } else {
-                    step.finish(.failure(.failed(errorCode)))
-                  }
-                  return
-                }
-                if (flags & DNSServiceFlags(kDNSServiceFlagsAdd)) != 0, let address,
-                  let ip = canonicalIPString(from: address)
-                {
-                  if !step.addresses.contains(ip) {
-                    step.addresses.append(ip)
-                  }
-                  if ttl > 0 {
-                    step.minTtl = step.minTtl.map { min($0, ttl) } ?? ttl
-                  }
-                }
+                let isAdd = (flags & DNSServiceFlags(kDNSServiceFlagsAdd)) != 0
                 let moreComing = (flags & DNSServiceFlags(kDNSServiceFlagsMoreComing)) != 0
-                if !moreComing {
-                  step.finish(.success(AddrResult(addresses: step.addresses, ttlSeconds: step.minTtl ?? 120)))
-                }
+                let family = address.flatMap { addressFamily(of: $0) }
+                let ip = isAdd ? address.flatMap { canonicalIPString(from: $0) } : nil
+                step.handleCallback(
+                  errorCode: errorCode, isAdd: isAdd, moreComing: moreComing, family: family, ip: ip, ttl: ttl)
               },
               retained.toOpaque())
 
@@ -600,11 +725,7 @@ struct SystemBonjourServiceResolver: BonjourServiceResolver {
               return
             }
             let work = DispatchWorkItem {
-              if !box.addresses.isEmpty {
-                box.finish(.success(AddrResult(addresses: box.addresses, ttlSeconds: box.minTtl ?? 120)))
-              } else {
-                box.finish(.failure(.timedOut))
-              }
+              box.finish(box.collector.onTimeout())
             }
             box.timeoutWork = work
             queue.asyncAfter(deadline: .now() + timeout, execute: work)
@@ -666,21 +787,34 @@ final class LanDiscoveryCoordinator {
   private let browserFactory: any BonjourBrowserFactory
   private let resolver: any BonjourServiceResolver
   private let prefixProvider: any InterfacePrefixProvider
+  private let liveCandidateTtlSeconds: UInt32
+  private let resolveRetryDelays: [Duration]
+  private let browserRetryDelays: [Duration]
 
   private var core: (any DeviceCore)?
   private var directiveTask: Task<Void, Never>?
   private var activeBrowser: ActiveBrowser?
+  private var browserRetryTask: Task<Void, Never>?
+  private var browserRetryAttempt = 0
+  private var liveServices: Set<ResolveKey> = []
   private var inFlightResolves: [ResolveKey: (generation: UInt64, task: Task<Void, Never>)] = [:]
+  private var highestAppliedGeneration: UInt64 = 0
   private(set) var lastDirective: LanDiscoveryDirective?
 
   init(
     browserFactory: any BonjourBrowserFactory = SystemBonjourBrowserFactory(),
     resolver: any BonjourServiceResolver = SystemBonjourServiceResolver(),
-    prefixProvider: any InterfacePrefixProvider = SystemInterfacePrefixProvider()
+    prefixProvider: any InterfacePrefixProvider = SystemInterfacePrefixProvider(),
+    liveCandidateTtlSeconds: UInt32 = defaultLiveLanCandidateTtlSeconds,
+    resolveRetryDelays: [Duration] = [.milliseconds(250), .seconds(1), .seconds(3)],
+    browserRetryDelays: [Duration] = [.milliseconds(500), .seconds(2), .seconds(5)]
   ) {
     self.browserFactory = browserFactory
     self.resolver = resolver
     self.prefixProvider = prefixProvider
+    self.liveCandidateTtlSeconds = liveCandidateTtlSeconds
+    self.resolveRetryDelays = resolveRetryDelays
+    self.browserRetryDelays = browserRetryDelays
   }
 
   var isBrowsing: Bool {
@@ -716,6 +850,8 @@ final class LanDiscoveryCoordinator {
     apply(core.lanDiscoveryDirective())
     defer {
       stopBrowserAndResolves()
+      highestAppliedGeneration = 0
+      lastDirective = nil
       self.core = nil
     }
     for await directive in core.lanDiscoveryDirectives() {
@@ -729,35 +865,54 @@ final class LanDiscoveryCoordinator {
     directiveTask?.cancel()
     directiveTask = nil
     stopBrowserAndResolves()
+    highestAppliedGeneration = 0
+    lastDirective = nil
     core = nil
   }
 
-  /// Applies one authoritative `LanDiscoveryDirective` from Rust.
+  /// Applies one authoritative `LanDiscoveryDirective` from Rust, fencing any stale directive with a superseded
+  /// `browseGeneration` so late buffered directives can never restart browsing after denial or backgrounding.
   func apply(_ directive: LanDiscoveryDirective) {
+    guard directive.browseGeneration >= highestAppliedGeneration else {
+      return
+    }
+    let generationAdvanced = directive.browseGeneration > highestAppliedGeneration
+    highestAppliedGeneration = directive.browseGeneration
     lastDirective = directive
+
     guard directive.shouldBrowse else {
       stopBrowserAndResolves()
       return
     }
-    if let active = activeBrowser,
+    if !generationAdvanced,
+      let active = activeBrowser,
       active.generation == directive.browseGeneration,
       active.serviceType == directive.serviceType
     {
       // Already running the single shared browser for this exact generation.
       return
     }
+    if !generationAdvanced, browserRetryTask != nil {
+      // Bounded transient browser retry is already scheduled for this exact generation.
+      return
+    }
     stopBrowserAndResolves()
+    browserRetryAttempt = 0
+    startBrowser(serviceType: directive.serviceType, generation: directive.browseGeneration)
+  }
+
+  private func startBrowser(serviceType: String, generation: UInt64) {
     let handle = browserFactory.start(
-      serviceType: directive.serviceType,
-      browseGeneration: directive.browseGeneration
-    ) { [weak self] generation, event in
+      serviceType: serviceType,
+      browseGeneration: generation
+    ) { [weak self] eventGeneration, event in
       Task { @MainActor [weak self] in
-        self?.handleBrowseEvent(event, generation: generation)
+        self?.handleBrowseEvent(event, generation: eventGeneration)
       }
     }
     activeBrowser = ActiveBrowser(
-      generation: directive.browseGeneration,
-      serviceType: directive.serviceType,
+      generation: generation,
+      serviceType: serviceType,
       handle: handle)
   }
 
@@ -770,6 +925,7 @@ final class LanDiscoveryCoordinator {
 
     switch event {
     case .ready:
+      browserRetryAttempt = 0
       if lastDirective?.permission == .unknown {
         let updated = core.reportLanDiscoveryPermission(.allowed)
         apply(updated)
@@ -779,9 +935,12 @@ final class LanDiscoveryCoordinator {
       let updated = core.reportLanDiscoveryPermission(.denied)
       apply(updated)
     case .failed:
+      let serviceType = active.serviceType
       stopBrowserAndResolves()
+      scheduleTransientBrowserRetry(serviceType: serviceType, generation: generation)
     case .removed(let instanceName, let interfaceIndex):
       let key = ResolveKey(instanceLower: instanceName.lowercased(), interfaceIndex: interfaceIndex)
+      liveServices.remove(key)
       inFlightResolves.removeValue(forKey: key)?.task.cancel()
       _ = core.reportLanDiscoveryRemoved(
         instanceName: instanceName, interfaceIndex: interfaceIndex, browseGeneration: generation)
@@ -795,8 +954,11 @@ final class LanDiscoveryCoordinator {
       guard decision == .match else {
         return
       }
+      let key = ResolveKey(instanceLower: instanceName.lowercased(), interfaceIndex: interfaceIndex)
+      liveServices.insert(key)
       startResolve(
         core: core,
+        key: key,
         instanceName: instanceName,
         serviceType: serviceType,
         domain: domain,
@@ -806,8 +968,36 @@ final class LanDiscoveryCoordinator {
     }
   }
 
+  private func scheduleTransientBrowserRetry(serviceType: String, generation: UInt64) {
+    guard browserRetryAttempt < browserRetryDelays.count,
+      let directive = lastDirective,
+      directive.shouldBrowse,
+      directive.permission != .denied,
+      directive.browseGeneration == generation
+    else {
+      return
+    }
+    let delay = browserRetryDelays[browserRetryAttempt]
+    browserRetryAttempt += 1
+    browserRetryTask = Task { [weak self] in
+      try? await Task.sleep(for: delay)
+      guard !Task.isCancelled, let self else { return }
+      self.browserRetryTask = nil
+      guard let current = self.lastDirective,
+        current.shouldBrowse,
+        current.permission != .denied,
+        current.browseGeneration == generation,
+        self.activeBrowser == nil
+      else {
+        return
+      }
+      self.startBrowser(serviceType: serviceType, generation: generation)
+    }
+  }
+
   private func startResolve(
     core: any DeviceCore,
+    key: ResolveKey,
     instanceName: String,
     serviceType: String,
     domain: String,
@@ -815,7 +1005,6 @@ final class LanDiscoveryCoordinator {
     interfaceName: String,
     generation: UInt64
   ) {
-    let key = ResolveKey(instanceLower: instanceName.lowercased(), interfaceIndex: interfaceIndex)
     if let existing = inFlightResolves[key], existing.generation == generation {
       return
     }
@@ -823,6 +1012,8 @@ final class LanDiscoveryCoordinator {
 
     let resolver = self.resolver
     let prefixProvider = self.prefixProvider
+    let liveTtl = self.liveCandidateTtlSeconds
+    let retryDelays = self.resolveRetryDelays
     let task = Task { [weak self] in
       defer {
         Task { @MainActor [weak self] in
@@ -831,49 +1022,80 @@ final class LanDiscoveryCoordinator {
           }
         }
       }
-      do {
-        let output = try await resolver.resolve(
-          instanceName: instanceName,
-          serviceType: serviceType,
-          domain: domain,
-          interfaceIndex: interfaceIndex)
-        guard !Task.isCancelled else { return }
-        let interfaceInfo = prefixProvider.interface(index: interfaceIndex, name: interfaceName)
-        await MainActor.run { [weak self] in
-          guard let self, let active = self.activeBrowser, active.generation == generation else {
-            return
-          }
-          let resolved = LanResolvedService(
+      var attempt = 0
+      while !Task.isCancelled {
+        do {
+          let output = try await resolver.resolve(
             instanceName: instanceName,
-            tcpPort: output.tcpPort,
-            txtRecords: output.txtRecords,
-            addresses: output.addresses,
-            interface: interfaceInfo,
-            ttlSeconds: output.ttlSeconds,
-            browseGeneration: generation)
-          _ = core.reportLanDiscoveryResolved(resolved)
-        }
-      } catch BonjourResolveFailure.policyDenied {
-        await MainActor.run { [weak self] in
-          guard let self, let active = self.activeBrowser, active.generation == generation else {
+            serviceType: serviceType,
+            domain: domain,
+            interfaceIndex: interfaceIndex)
+          guard !Task.isCancelled else { return }
+          let interfaceInfo = prefixProvider.interface(index: interfaceIndex, name: interfaceName)
+          let effectiveTtl: UInt32 = output.ttlSeconds == 0 ? 0 : max(output.ttlSeconds, liveTtl)
+          await MainActor.run { [weak self] in
+            guard let self,
+              let active = self.activeBrowser,
+              active.generation == generation,
+              self.liveServices.contains(key)
+            else {
+              return
+            }
+            let resolved = LanResolvedService(
+              instanceName: instanceName,
+              tcpPort: output.tcpPort,
+              txtRecords: output.txtRecords,
+              addresses: output.addresses,
+              interface: interfaceInfo,
+              ttlSeconds: effectiveTtl,
+              browseGeneration: generation)
+            _ = core.reportLanDiscoveryResolved(resolved)
+          }
+          return
+        } catch BonjourResolveFailure.policyDenied {
+          await MainActor.run { [weak self] in
+            guard let self, let active = self.activeBrowser, active.generation == generation else {
+              return
+            }
+            self.stopBrowserAndResolves()
+            let updated = core.reportLanDiscoveryPermission(.denied)
+            self.apply(updated)
+          }
+          return
+        } catch BonjourResolveFailure.cancelled {
+          return
+        } catch {
+          // Bounded retry for transient resolve timeout or lookup error while service remains live.
+          guard attempt < retryDelays.count else {
             return
           }
-          self.stopBrowserAndResolves()
-          let updated = core.reportLanDiscoveryPermission(.denied)
-          self.apply(updated)
+          let delay = retryDelays[attempt]
+          attempt += 1
+          try? await Task.sleep(for: delay)
+          guard !Task.isCancelled else { return }
+          let stillLive = await MainActor.run { [weak self] in
+            guard let self, let active = self.activeBrowser, active.generation == generation else {
+              return false
+            }
+            return self.liveServices.contains(key)
+          }
+          if !stillLive {
+            return
+          }
         }
-      } catch {
-        // Cancelled, timed out, or transient resolution error: drop without retry loop.
       }
     }
     inFlightResolves[key] = (generation: generation, task: task)
   }
 
   private func stopBrowserAndResolves() {
+    browserRetryTask?.cancel()
+    browserRetryTask = nil
     if let active = activeBrowser {
       activeBrowser = nil
       active.handle.cancel()
     }
+    liveServices.removeAll()
     let pending = inFlightResolves
     inFlightResolves.removeAll()
     for (_, entry) in pending {

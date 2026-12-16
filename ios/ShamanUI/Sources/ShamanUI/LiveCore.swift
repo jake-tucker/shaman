@@ -81,10 +81,6 @@ public final class LiveCore: DeviceCore {
     client.leftFront()
   }
 
-  public func pathChanged(hasPath: Bool) {
-    client.pathChanged(hasPath: hasPath)
-  }
-
   public func networkPathUpdated(_ update: NetworkPathUpdate) {
     client.networkPathUpdated(update: update)
   }
@@ -126,11 +122,6 @@ public final class LiveCore: DeviceCore {
   ) -> UInt32 {
     client.reportLanDiscoveryRemoved(
       instanceName: instanceName, interfaceIndex: interfaceIndex, browseGeneration: browseGeneration)
-  }
-
-  @discardableResult
-  public func reportLanInterfaceRemoved(interfaceIndex: UInt32) -> UInt32 {
-    client.reportLanInterfaceRemoved(interfaceIndex: interfaceIndex)
   }
 
   @discardableResult

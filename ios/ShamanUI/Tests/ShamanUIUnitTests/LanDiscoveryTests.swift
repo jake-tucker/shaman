@@ -5,6 +5,7 @@ import ShamanCore
 import SwiftUI
 import Synchronization
 import Testing
+import dnssd
 
 @testable import ShamanUI
 
@@ -78,6 +79,7 @@ private struct ResolveRequest: Sendable, Equatable {
 private final class FakeServiceResolver: BonjourServiceResolver {
   enum Mode: Sendable {
     case immediate(Result<BonjourResolutionOutput, BonjourResolveFailure>)
+    case sequence([Result<BonjourResolutionOutput, BonjourResolveFailure>])
     case suspended
   }
 
@@ -97,18 +99,6 @@ private final class FakeServiceResolver: BonjourServiceResolver {
     mode.withLock { $0 = next }
   }
 
-  func resumeNextSuspended(with result: Result<BonjourResolutionOutput, BonjourResolveFailure>) {
-    let next = pendingContinuations.withLock { list -> CheckedContinuation<BonjourResolutionOutput, any Error>? in
-      guard !list.isEmpty else { return nil }
-      return list.removeFirst()
-    }
-    guard let next else { return }
-    switch result {
-    case .success(let value): next.resume(returning: value)
-    case .failure(let error): next.resume(throwing: error)
-    }
-  }
-
   func resolve(
     instanceName: String,
     serviceType: String,
@@ -123,34 +113,47 @@ private final class FakeServiceResolver: BonjourServiceResolver {
           domain: domain,
           interfaceIndex: interfaceIndex))
     }
-    let current = mode.withLock { $0 }
-    switch current {
-    case .immediate(.success(let output)):
-      return output
-    case .immediate(.failure(let failure)):
-      throw failure
-    case .suspended:
-      do {
-        return try await withTaskCancellationHandler {
-          try await withCheckedThrowingContinuation { continuation in
-            pendingContinuations.withLock { $0.append(continuation) }
-          }
-        } onCancel: {
-          self.cancelledCount.add(1, ordering: .relaxed)
-          let toCancel = self.pendingContinuations.withLock {
-            list -> [CheckedContinuation<BonjourResolutionOutput, any Error>] in
-            defer { list.removeAll() }
-            return list
-          }
-          for cont in toCancel {
-            cont.resume(throwing: BonjourResolveFailure.cancelled)
-          }
+    let nextResult: Result<BonjourResolutionOutput, BonjourResolveFailure>? = mode.withLock { current in
+      switch current {
+      case .immediate(let result):
+        return result
+      case .sequence(var results):
+        guard !results.isEmpty else {
+          return .failure(.timedOut)
         }
-      } catch let error as BonjourResolveFailure {
-        throw error
-      } catch {
-        throw .cancelled
+        let head = results.removeFirst()
+        current = .sequence(results)
+        return head
+      case .suspended:
+        return nil
       }
+    }
+    if let nextResult {
+      switch nextResult {
+      case .success(let output): return output
+      case .failure(let failure): throw failure
+      }
+    }
+    do {
+      return try await withTaskCancellationHandler {
+        try await withCheckedThrowingContinuation { continuation in
+          pendingContinuations.withLock { $0.append(continuation) }
+        }
+      } onCancel: {
+        self.cancelledCount.add(1, ordering: .relaxed)
+        let toCancel = self.pendingContinuations.withLock {
+          list -> [CheckedContinuation<BonjourResolutionOutput, any Error>] in
+          defer { list.removeAll() }
+          return list
+        }
+        for cont in toCancel {
+          cont.resume(throwing: BonjourResolveFailure.cancelled)
+        }
+      }
+    } catch let error as BonjourResolveFailure {
+      throw error
+    } catch {
+      throw .cancelled
     }
   }
 }
@@ -160,10 +163,6 @@ private final class FakeInterfacePrefixProvider: InterfacePrefixProvider {
 
   init(_ interfaces: [UInt32: LanInterface]) {
     self.table = Mutex(interfaces)
-  }
-
-  func set(_ interface: LanInterface) {
-    table.withLock { $0[interface.index] = interface }
   }
 
   func interface(index: UInt32, name: String) -> LanInterface {
@@ -198,7 +197,7 @@ private enum SyntheticVector1 {
   }
 }
 
-// MARK: - Pure Parsing & Classification Tests
+// MARK: - Pure Parsing, Dual-Family Collection & Classification Tests
 
 @Suite struct LanDiscoveryHelpersTests {
   @Test func dnsSdTxtRecordParserHandlesEmptyKeysValuesAndTruncatedInput() {
@@ -259,9 +258,67 @@ private enum SyntheticVector1 {
     #expect(!NetworkPath.isVpnInterface(name: "en0", type: .wifi))
     #expect(!NetworkPath.isVpnInterface(name: "pdp_ip0", type: .cellular))
   }
+
+  @Test func dualFamilyCollectorWaitsForSecondFamilyAfterFirstMoreComingFalse() {
+    var collector = DualFamilyAddressCollector()
+    let noError = DNSServiceErrorType(kDNSServiceErr_NoError)
+
+    // IPv4 arrives first with moreComing = false (e.g. off-link IPv4) -> starts grace timer rather than stopping!
+    let step1 = collector.record(
+      errorCode: noError,
+      isAdd: true,
+      moreComing: false,
+      family: .ipv4,
+      ip: "10.99.0.1",
+      ttl: 120)
+    #expect(step1 == .startGraceTimer)
+
+    // IPv6 arrives ~50 ms later with an on-link address and moreComing = false -> finishes immediately with BOTH!
+    let step2 = collector.record(
+      errorCode: noError,
+      isAdd: true,
+      moreComing: false,
+      family: .ipv6,
+      ip: "fd00:10::55",
+      ttl: 90)
+    #expect(
+      step2
+        == DualFamilyStepDecision.finish(
+          .success(DualFamilyAddressOutput(addresses: ["10.99.0.1", "fd00:10::55"], ttlSeconds: 90))))
+  }
+
+  @Test func dualFamilyCollectorHandlesNoSuchRecordGraceExpiryAndPolicyDenied() {
+    let noError = DNSServiceErrorType(kDNSServiceErr_NoError)
+    // IPv4 arrives then IPv6 reports NoSuchRecord -> finishes immediately with IPv4.
+    var v4Only = DualFamilyAddressCollector()
+    #expect(
+      v4Only.record(
+        errorCode: noError, isAdd: true, moreComing: false, family: .ipv4, ip: "192.168.10.55", ttl: 120)
+        == .startGraceTimer)
+    #expect(
+      v4Only.record(
+        errorCode: DNSServiceErrorType(kDNSServiceErr_NoSuchRecord), isAdd: false, moreComing: false, family: .ipv6,
+        ip: nil, ttl: 0)
+        == .finish(.success(DualFamilyAddressOutput(addresses: ["192.168.10.55"], ttlSeconds: 120))))
+
+    // IPv4-only where IPv6 never arrives -> grace expiry yields IPv4 cleanly.
+    var graceOnly = DualFamilyAddressCollector()
+    #expect(
+      graceOnly.record(
+        errorCode: noError, isAdd: true, moreComing: false, family: .ipv4, ip: "192.168.10.55", ttl: 120)
+        == .startGraceTimer)
+    #expect(graceOnly.onGraceExpired() == DualFamilyAddressOutput(addresses: ["192.168.10.55"], ttlSeconds: 120))
+
+    // PolicyDenied fails immediately.
+    var denied = DualFamilyAddressCollector()
+    #expect(
+      denied.record(
+        errorCode: DNSServiceErrorType(kDNSServiceErr_PolicyDenied), isAdd: false, moreComing: false, family: .ipv4,
+        ip: nil, ttl: 0) == .finish(.failure(.policyDenied)))
+  }
 }
 
-// MARK: - Multi-Window, Lifecycle, Wake, VPN, Permission, and Stale-Callback Tests
+// MARK: - Multi-Window, Lifecycle, Wake, VPN, Permission, Retry, and Stale-Callback Tests
 
 @Suite @MainActor struct LanDiscoveryCoordinatorTests {
   @Test func twoWindowsShareOneBrowserAndStopOnlyOnLastBackgroundTransition() async throws {
@@ -346,7 +403,7 @@ private enum SyntheticVector1 {
     #expect(secondBrowser.browseGeneration > firstBrowser.browseGeneration)
   }
 
-  @Test func sameAddressWakeVpnChangeAndStaleCallbacksAreFenced() async throws {
+  @Test func sameAddressWakeIdenticalPathNoOpVpnChangeAndStaleCallbacks() async throws {
     let core = FakeCore(.paired)
     core.setFakeMatchedLanInstances([SyntheticVector1.instanceLower])
     let browserFactory = FakeBrowserFactory()
@@ -375,12 +432,18 @@ private enum SyntheticVector1 {
 
     core.cameToFront()
     _ = core.setLanDiscoveryStagedEnabled(true)
-    pathContinuation.yield(
-      NetworkPathUpdate(
-        hasPath: true, interfaceSignature: "en0:14:wifi", hasVpn: false, isExpensive: false, isConstrained: false))
+    let wifiUpdate = NetworkPathUpdate(hasPath: true, interfaceSignature: "en0:14:wifi", hasVpn: false)
+    pathContinuation.yield(wifiUpdate)
     try await until { browserFactory.startCount == 1 && coordinator.isBrowsing }
     let browser1 = try #require(browserFactory.latest)
     let gen1 = browser1.browseGeneration
+
+    // Identical consecutive NetworkPathUpdate MUST be a no-op (no browser restart, no generation bump).
+    pathContinuation.yield(wifiUpdate)
+    try await Task.sleep(for: .milliseconds(30))
+    #expect(browserFactory.startCount == 1)
+    #expect(!browser1.isCancelled)
+    #expect(coordinator.activeGeneration == gen1)
 
     // Same-address wake bumps generation, cancels old browser, and starts a fresh one.
     wakeContinuation.yield(())
@@ -402,9 +465,7 @@ private enum SyntheticVector1 {
 
     // VPN toggle while connectivity stays satisfied bumps generation and restarts browser.
     pathContinuation.yield(
-      NetworkPathUpdate(
-        hasPath: true, interfaceSignature: "en0:14:wifi,utun3:22:other", hasVpn: true, isExpensive: false,
-        isConstrained: false))
+      NetworkPathUpdate(hasPath: true, interfaceSignature: "en0:14:wifi,utun3:22:other", hasVpn: true))
     try await until {
       browserFactory.startCount == 3
         && browser2.cancelled.load(ordering: .acquiring)
@@ -413,19 +474,15 @@ private enum SyntheticVector1 {
     let browser3 = try #require(browserFactory.latest)
 
     // Losing network stops browsing immediately.
-    pathContinuation.yield(
-      NetworkPathUpdate(
-        hasPath: false, interfaceSignature: "", hasVpn: false, isExpensive: false, isConstrained: false))
+    pathContinuation.yield(NetworkPathUpdate(hasPath: false, interfaceSignature: "", hasVpn: false))
     try await until { !coordinator.isBrowsing && browser3.cancelled.load(ordering: .acquiring) }
 
     // Regaining network restarts with a new generation.
-    pathContinuation.yield(
-      NetworkPathUpdate(
-        hasPath: true, interfaceSignature: "en0:14:wifi", hasVpn: false, isExpensive: false, isConstrained: false))
+    pathContinuation.yield(wifiUpdate)
     try await until { browserFactory.startCount == 4 && coordinator.isBrowsing }
   }
 
-  @Test func confirmedPermissionDenialStopsWorkOffersSettingsAndRecoversAfterReturn() async throws {
+  @Test func confirmedPermissionDenialStopsWorkFencesStaleDirectivesAndRecoversAfterReturn() async throws {
     let core = FakeCore(.relayed)
     core.setFakeMatchedLanInstances([SyntheticVector1.instanceLower])
     let browserFactory = FakeBrowserFactory()
@@ -444,11 +501,11 @@ private enum SyntheticVector1 {
     _ = core.setLanDiscoveryStagedEnabled(true)
     try await until { browserFactory.startCount == 1 && coordinator.isBrowsing }
     let browser1 = try #require(browserFactory.latest)
+    let preDenialDirective = core.lanDiscoveryDirective()
 
     // `.ready` confirms permission `.allowed` without restarting the active browser.
     browser1.emit(.ready)
     try await until { core.lanDiscoveryDirective().permission == .allowed }
-    #expect(core.lanDiscoveryDirective().remedy == nil)
     #expect(browserFactory.startCount == 1)
     #expect(!browser1.isCancelled)
 
@@ -467,11 +524,13 @@ private enum SyntheticVector1 {
         && core.lanDiscoveryDirective().permission == .denied
     }
 
-    // Offers Settings when relevant (paired remotes exist), no retry loop, and Relay way stays intact.
-    let deniedDirective = core.lanDiscoveryDirective()
-    let remedy = try #require(deniedDirective.remedy)
-    #expect(remedy.openSettings == "Open Settings")
-    #expect(remedy.message.contains("Settings"))
+    // Stale pre-denial directive arriving late MUST NOT restart browsing!
+    coordinator.apply(preDenialDirective)
+    #expect(!coordinator.isBrowsing)
+    #expect(browserFactory.startCount == 1)
+    #expect(coordinator.lastDirective?.permission == .denied)
+
+    // No retry loop after denial, and Relay way stays intact.
     try await Task.sleep(for: .milliseconds(50))
     #expect(browserFactory.startCount == 1, "must not spin in a retry loop after denial")
 
@@ -489,31 +548,77 @@ private enum SyntheticVector1 {
     try await until { browserFactory.startCount == 2 && coordinator.isBrowsing }
     let browser2 = try #require(browserFactory.latest)
     browser2.emit(.ready)
-    try await until {
-      core.lanDiscoveryDirective().permission == .allowed && core.lanDiscoveryDirective().remedy == nil
-    }
+    try await until { core.lanDiscoveryDirective().permission == .allowed }
   }
 
-  @Test func freshUnpairedPhoneNeverBrowsesAndNeverOffersNearbyPickerOrSettingsRemedy() async throws {
-    let core = FakeCore(.fresh)
+  @Test func liveMatchGetsLongFreshnessTtlAndBoundedTransientRetriesRecover() async throws {
+    let core = FakeCore(.paired)
+    core.setFakeMatchedLanInstances([SyntheticVector1.instanceLower])
     let browserFactory = FakeBrowserFactory()
+    // Attempt 1 times out; attempt 2 succeeds with 120 s DNS TTL.
+    let resolver = FakeServiceResolver(
+      .sequence([
+        .failure(.timedOut),
+        .success(
+          BonjourResolutionOutput(tcpPort: 8443, txtRecords: [], addresses: ["192.168.10.55"], ttlSeconds: 120)),
+      ]))
+    let prefixes = FakeInterfacePrefixProvider([
+      14: LanInterface(
+        index: 14, name: "en0",
+        onLinkPrefixes: [LanInterfacePrefix(address: "192.168.10.2", prefixLen: 24)])
+    ])
     let coordinator = LanDiscoveryCoordinator(
-      browserFactory: browserFactory, resolver: FakeServiceResolver(), prefixProvider: FakeInterfacePrefixProvider([:]))
+      browserFactory: browserFactory,
+      resolver: resolver,
+      prefixProvider: prefixes,
+      resolveRetryDelays: [.milliseconds(15), .milliseconds(25)],
+      browserRetryDelays: [.milliseconds(15), .milliseconds(25)])
     coordinator.follow(core)
     defer { coordinator.stop() }
 
     core.cameToFront()
     _ = core.setLanDiscoveryStagedEnabled(true)
-    try await Task.sleep(for: .milliseconds(30))
-    #expect(!coordinator.isBrowsing)
-    #expect(browserFactory.startCount == 0)
+    try await until { browserFactory.startCount == 1 && coordinator.isBrowsing }
+    let browser1 = try #require(browserFactory.latest)
 
-    let denied = core.reportLanDiscoveryPermission(.denied)
-    #expect(!denied.shouldBrowse)
-    #expect(denied.remedy == nil, "no Settings remedy for LAN discovery when no servers are paired")
+    // Transient resolve timeout retries once and admits with the 35-minute live TTL (>= 2100 s) rather than 120 s!
+    browser1.emit(
+      .added(
+        instanceName: SyntheticVector1.instanceLower, serviceType: "_shaman._tcp", domain: "local.",
+        interfaceIndex: 14, interfaceName: "en0"))
+    try await until { core.recordedFakeLanResolutions().count == 1 }
+    #expect(resolver.requests.withLock { $0.count } == 2)
+    let recorded = try #require(core.recordedFakeLanResolutions().first)
+    #expect(recorded.ttlSeconds == defaultLiveLanCandidateTtlSeconds)
+
+    // Transient browser failure retries within the bounded budget and stops after exhausting it.
+    browser1.emit(.failed)
+    try await until { browserFactory.startCount == 2 && coordinator.isBrowsing }
+    let browser2 = try #require(browserFactory.latest)
+    browser2.emit(.failed)
+    try await until { browserFactory.startCount == 3 && coordinator.isBrowsing }
+    let browser3 = try #require(browserFactory.latest)
+    browser3.emit(.failed)
+    try await Task.sleep(for: .milliseconds(60))
+    #expect(!coordinator.isBrowsing)
+    #expect(browserFactory.startCount == 3, "transient browser retries are strictly bounded")
   }
 
-  @Test func serviceRemovedCancelsInFlightResolveAndResolverPolicyDeniedStopsWork() async throws {
+  @Test func freshUnpairedPhoneNeverBrowsesAndServiceRemovedCancelsResolve() async throws {
+    let fresh = FakeCore(.fresh)
+    let freshFactory = FakeBrowserFactory()
+    let freshCoordinator = LanDiscoveryCoordinator(
+      browserFactory: freshFactory, resolver: FakeServiceResolver(), prefixProvider: FakeInterfacePrefixProvider([:]))
+    freshCoordinator.follow(fresh)
+    defer { freshCoordinator.stop() }
+
+    fresh.cameToFront()
+    _ = fresh.setLanDiscoveryStagedEnabled(true)
+    try await Task.sleep(for: .milliseconds(30))
+    #expect(!freshCoordinator.isBrowsing)
+    #expect(freshFactory.startCount == 0)
+
+    // Service removed cancels in-flight resolve and resolver policyDenied stops work.
     let core = FakeCore(.paired)
     core.setFakeMatchedLanInstances([SyntheticVector1.instanceLower])
     let browserFactory = FakeBrowserFactory()
@@ -533,7 +638,6 @@ private enum SyntheticVector1 {
     try await until { browserFactory.startCount == 1 && coordinator.isBrowsing }
     let browser = try #require(browserFactory.latest)
 
-    // Start an in-flight resolve, then receive `.removed` -> cancels resolve & forwards goodbye.
     browser.emit(
       .added(
         instanceName: SyntheticVector1.instanceLower, serviceType: "_shaman._tcp", domain: "local.",
@@ -545,7 +649,6 @@ private enum SyntheticVector1 {
         && core.recordedFakeLanRemovals().count == 1
     }
 
-    // Resolver returning `.policyDenied` stops browsing and surfaces Settings remedy.
     resolver.setMode(.immediate(.failure(.policyDenied)))
     browser.emit(
       .added(
@@ -555,7 +658,6 @@ private enum SyntheticVector1 {
       !coordinator.isBrowsing
         && browser.isCancelled
         && core.lanDiscoveryDirective().permission == .denied
-        && core.lanDiscoveryDirective().remedy?.openSettings == "Open Settings"
     }
   }
 }
@@ -563,7 +665,7 @@ private enum SyntheticVector1 {
 // MARK: - End-to-End Real Rust LiveCore / UniFFI Integration Test
 
 @Suite @MainActor struct LanDiscoveryLiveCoreBridgeTests {
-  @Test func realRustLiveCoreMatchesSecretOnlyInRustValidatesConfinementAndMalformedHints() async throws {
+  @Test func realRustLiveCoreMatchesSecretValidatesDualFamilyConfinementAndMalformedHints() async throws {
     let tempDir = FileManager.default.temporaryDirectory
       .appending(path: "shaman-lan-bridge-\(UUID().uuidString)", directoryHint: .isDirectory)
     try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -621,6 +723,7 @@ private enum SyntheticVector1 {
     core.cameToFront()
     #expect(!core.lanDiscoveryDirective().shouldBrowse)
 
+    // Dual-family resolver returning an off-link IPv4 alongside an on-link IPv6 (simulating DualFamilyAddressCollector).
     let browserFactory = FakeBrowserFactory()
     let resolver = FakeServiceResolver(
       .immediate(
@@ -631,12 +734,15 @@ private enum SyntheticVector1 {
               LanTxtEntry(key: "q", value: Data("not-a-port".utf8)),
               LanTxtEntry(key: "extra", value: Data("ignored".utf8)),
             ],
-            addresses: ["192.168.10.55", "10.99.0.1", "169.254.1.2", "fe80::1"],
+            addresses: ["10.99.0.1", "fd00:10::55", "169.254.1.2", "fe80::1"],
             ttlSeconds: 120))))
     let prefixes = FakeInterfacePrefixProvider([
       14: LanInterface(
         index: 14, name: "en0",
-        onLinkPrefixes: [LanInterfacePrefix(address: "192.168.10.5", prefixLen: 24)])
+        onLinkPrefixes: [
+          LanInterfacePrefix(address: "192.168.10.5", prefixLen: 24),
+          LanInterfacePrefix(address: "fd00:10::5", prefixLen: 64),
+        ])
     ])
     let coordinator = LanDiscoveryCoordinator(
       browserFactory: browserFactory, resolver: resolver, prefixProvider: prefixes)
@@ -682,7 +788,7 @@ private enum SyntheticVector1 {
         txtRecords: [],
         addresses: ["192.168.10.55"],
         interface: LanInterface(index: 14, name: "en0", onLinkPrefixes: []),
-        ttlSeconds: 120,
+        ttlSeconds: 2100,
         browseGeneration: gen))
     #expect(noPrefixes.status == .rejectedUncertainConfinement)
 
@@ -694,10 +800,24 @@ private enum SyntheticVector1 {
         txtRecords: [],
         addresses: ["10.99.0.1", "169.254.1.2", "fe80::1"],
         interface: prefixes.interface(index: 14, name: "en0"),
-        ttlSeconds: 120,
+        ttlSeconds: 2100,
         browseGeneration: gen))
     #expect(offLink.status == .rejectedNoEligibleOnLinkAddresses)
     #expect(offLink.skippedIneligibleOrOffLinkCount == 3)
+
+    //    - Dual-family: off-link IPv4 + on-link IPv6 -> admits on-link IPv6 and skips off-link IPv4!
+    let dualFamily = core.reportLanDiscoveryResolved(
+      LanResolvedService(
+        instanceName: SyntheticVector1.instanceLower,
+        tcpPort: 8443,
+        txtRecords: [LanTxtEntry(key: "q", value: Data("0".utf8))],
+        addresses: ["10.99.0.1", "fd00:10::55"],
+        interface: prefixes.interface(index: 14, name: "en0"),
+        ttlSeconds: 2100,
+        browseGeneration: gen))
+    #expect(dualFamily.status == .admitted)
+    #expect(dualFamily.admittedCount == 1)
+    #expect(dualFamily.skippedIneligibleOrOffLinkCount == 1)
 
     //    - Zero port -> rejectedZeroPort
     let zeroPort = core.reportLanDiscoveryResolved(
@@ -707,30 +827,24 @@ private enum SyntheticVector1 {
         txtRecords: [],
         addresses: ["192.168.10.55"],
         interface: prefixes.interface(index: 14, name: "en0"),
-        ttlSeconds: 120,
+        ttlSeconds: 2100,
         browseGeneration: gen))
     #expect(zeroPort.status == .rejectedZeroPort)
 
-    //    - Valid on-link with malformed TXT `q` hint -> admitted with TCP intact!
-    let admitted = core.reportLanDiscoveryResolved(
-      LanResolvedService(
-        instanceName: SyntheticVector1.instanceLower,
-        tcpPort: 8443,
-        txtRecords: [LanTxtEntry(key: "q", value: Data("0".utf8))],
-        addresses: ["192.168.10.55"],
-        interface: prefixes.interface(index: 14, name: "en0"),
-        ttlSeconds: 120,
-        browseGeneration: gen))
-    #expect(admitted.status == .admitted)
-    #expect(admitted.admittedCount == 1)
-
-    //    - Memory-only invariant: `remotes.json` on disk MUST NOT contain discovered IP `192.168.10.55`.
+    //    - Memory-only invariant: `remotes.json` on disk MUST NOT contain discovered IP `fd00:10::55`.
     let persistedRemotes = try String(contentsOf: remotesFile, encoding: .utf8)
-    #expect(!persistedRemotes.contains("192.168.10.55"))
+    #expect(!persistedRemotes.contains("fd00:10::55"))
 
-    // 6. Stale generation after wake is rejected by Rust.
+    // 6. Identical NetworkPathUpdate does NOT bump generation; changed VPN update DOES.
+    let wifiPath = NetworkPathUpdate(hasPath: true, interfaceSignature: "en0:14:wifi", hasVpn: false)
+    core.networkPathUpdated(wifiPath)
+    let genAfterFirstPath = core.lanDiscoveryDirective().browseGeneration
+    core.networkPathUpdated(wifiPath)
+    #expect(core.lanDiscoveryDirective().browseGeneration == genAfterFirstPath)
+
+    // 7. Stale generation after wake is rejected by Rust.
     let afterWake = core.noteSystemWake()
-    #expect(afterWake.browseGeneration > gen)
+    #expect(afterWake.browseGeneration > genAfterFirstPath)
     let staleReport = core.reportLanDiscoveryResolved(
       LanResolvedService(
         instanceName: SyntheticVector1.instanceLower,
@@ -738,19 +852,20 @@ private enum SyntheticVector1 {
         txtRecords: [],
         addresses: ["192.168.10.55"],
         interface: prefixes.interface(index: 14, name: "en0"),
-        ttlSeconds: 120,
+        ttlSeconds: 2100,
         browseGeneration: gen))
     #expect(staleReport.status == .rejectedStaleGeneration)
 
-    // 7. Confirmed denial stops browsing & offers Settings remedy.
+    // 8. Confirmed denial stops browsing and fences stale pre-denial directives.
     try await until { browserFactory.startCount == 2 && coordinator.isBrowsing }
     let browser2 = try #require(browserFactory.latest)
+    let preDenial = core.lanDiscoveryDirective()
     browser2.emit(.policyDenied)
     try await until {
       !coordinator.isBrowsing && core.lanDiscoveryDirective().permission == .denied
     }
-    let denied = core.lanDiscoveryDirective()
-    #expect(denied.remedy?.openSettings == "Open Settings")
+    coordinator.apply(preDenial)
+    #expect(!coordinator.isBrowsing)
   }
 }
 

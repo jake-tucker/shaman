@@ -303,7 +303,13 @@ async fn with_no_network_path_nothing_is_dialled_and_every_remote_reads_unreacha
 
     gate_cut_all(&[&desk_way, &lab_way]);
     let attempted = (desk_way.attempted(), lab_way.attempted());
-    phone.core.path_changed(false);
+    phone
+        .core
+        .network_path_updated(shaman_thin_client::NetworkPathUpdate {
+            has_path: false,
+            interface_signature: String::new(),
+            has_vpn: false,
+        });
     let listing = phone
         .listing_until(|listing| listing.unreachable.len() == 2)
         .await;
@@ -344,7 +350,13 @@ async fn with_no_network_path_nothing_is_dialled_and_every_remote_reads_unreacha
 
     desk_way.mend();
     lab_way.mend();
-    phone.core.path_changed(true);
+    phone
+        .core
+        .network_path_updated(shaman_thin_client::NetworkPathUpdate {
+            has_path: true,
+            interface_signature: "en0:14:wifi".to_owned(),
+            has_vpn: false,
+        });
     phone.listing_until(answering).await;
 
     phone.shutdown();
@@ -523,7 +535,13 @@ async fn a_path_change_checks_every_remote_and_redials_what_went_silent() {
     gate.mend();
     desk.begin(&workspace(&holder, WORKING), "Write the tests")
         .await;
-    phone.core.path_changed(true);
+    phone
+        .core
+        .network_path_updated(shaman_thin_client::NetworkPathUpdate {
+            has_path: true,
+            interface_signature: "en0:14:wifi".to_owned(),
+            has_vpn: false,
+        });
 
     let listing = phone
         .listing_until(|listing| listed(listing, "Write the tests"))

@@ -36,9 +36,7 @@ enum NetworkPath {
     return NetworkPathUpdate(
       hasPath: path.status == .satisfied,
       interfaceSignature: signatureParts.joined(separator: ","),
-      hasVpn: hasVpn,
-      isExpensive: path.isExpensive,
-      isConstrained: path.isConstrained)
+      hasVpn: hasVpn)
   }
 
   static func isVpnInterface(name: String, type: NWInterface.InterfaceType) -> Bool {

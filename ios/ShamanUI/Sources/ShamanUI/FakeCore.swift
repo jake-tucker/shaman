@@ -139,13 +139,12 @@
       var stagedEnabled = false
       var isForeground = false
       var hasPath = true
-      var hasSeenPath = false
+      var lastNetworkPath: NetworkPathUpdate?
       var permission: LanDiscoveryPermission = .unknown
       var browseGeneration: UInt64 = 1
       var matchedInstances: Set<String> = []
       var resolved: [LanResolvedService] = []
       var removed: [(String, UInt32, UInt64)] = []
-      var removedInterfaces: [UInt32] = []
     }
     private let lanDiscoveryState = Mutex(FakeLanDiscoveryState())
     private let lanDiscoveryListeners = Listeners<LanDiscoveryDirective>()
@@ -699,22 +698,22 @@
     }
 
     /// The fake's network never changes its canned reachability, while still forwarding path changes to LAN discovery.
-    public func pathChanged(hasPath: Bool) {
-      networkPathUpdated(
-        NetworkPathUpdate(
-          hasPath: hasPath, interfaceSignature: "", hasVpn: false, isExpensive: false, isConstrained: false))
-    }
-
     public func networkPathUpdated(_ update: NetworkPathUpdate) {
-      let directive = lanDiscoveryState.withLock { state -> LanDiscoveryDirective in
+      let changed = lanDiscoveryState.withLock { state -> LanDiscoveryDirective? in
+        if state.lastNetworkPath == update {
+          return nil
+        }
+        let hadPrevious = state.lastNetworkPath != nil
         state.hasPath = update.hasPath
-        if state.hasSeenPath || !update.hasPath {
+        state.lastNetworkPath = update
+        if hadPrevious || !update.hasPath {
           state.browseGeneration += 1
         }
-        state.hasSeenPath = true
         return makeLanDiscoveryDirective(state)
       }
-      lanDiscoveryListeners.tell(directive)
+      if let directive = changed {
+        lanDiscoveryListeners.tell(directive)
+      }
     }
 
     @discardableResult
@@ -818,14 +817,6 @@
     }
 
     @discardableResult
-    public func reportLanInterfaceRemoved(interfaceIndex: UInt32) -> UInt32 {
-      lanDiscoveryState.withLock { state in
-        state.removedInterfaces.append(interfaceIndex)
-        return 1
-      }
-    }
-
-    @discardableResult
     public func reportLanDiscoveryPermission(_ permission: LanDiscoveryPermission) -> LanDiscoveryDirective {
       let directive = lanDiscoveryState.withLock { state -> LanDiscoveryDirective in
         let wasDenied = state.permission == .denied
@@ -859,20 +850,11 @@
       let hasRemotes = !held.withLock { $0.isEmpty }
       let shouldBrowse =
         state.stagedEnabled && state.isForeground && state.hasPath && state.permission != .denied && hasRemotes
-      let remedy: LanDiscoveryRemedy? =
-        (state.stagedEnabled && state.permission == .denied && hasRemotes)
-        ? LanDiscoveryRemedy(
-          message:
-            "Local network access is off for Shaman. Turn it on in Settings to rediscover paired servers on this "
-            + "network.",
-          openSettings: "Open Settings")
-        : nil
       return LanDiscoveryDirective(
         shouldBrowse: shouldBrowse,
         browseGeneration: state.browseGeneration,
         serviceType: "_shaman._tcp",
-        permission: state.permission,
-        remedy: remedy)
+        permission: state.permission)
     }
 
     private func settling(_ session: String, to settled: Bool) async throws(ActError) {

@@ -37,14 +37,6 @@ pub enum LanDiscoveryPermission {
     Denied,
 }
 
-/// Core-written remedy surfaced when local network access is confirmed denied
-/// and the device holds at least one paired Remote.
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct LanDiscoveryRemedy {
-    pub message: String,
-    pub open_settings: String,
-}
-
 /// Authoritative instruction pushed from Rust to Swift's single shared
 /// foreground Bonjour coordinator.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -59,9 +51,6 @@ pub struct LanDiscoveryDirective {
     pub service_type: String,
     /// Current local network permission state.
     pub permission: LanDiscoveryPermission,
-    /// Remedy offering iOS Settings when confirmed denied and paired Remotes
-    /// exist; `None` otherwise (never implies an unpaired-device picker).
-    pub remedy: Option<LanDiscoveryRemedy>,
 }
 
 /// Hears changes to [`LanDiscoveryDirective`], at once and on every change.
@@ -116,7 +105,7 @@ pub struct LanResolvedService {
     pub addresses: Vec<String>,
     /// Receiving interface metadata and on-link prefixes.
     pub interface: LanInterface,
-    /// DNS record TTL in seconds (`0` withdraws existing candidates for this
+    /// Candidate TTL in seconds (`0` withdraws existing candidates for this
     /// instance on this interface).
     pub ttl_seconds: u32,
     /// Browse generation captured when the browse/resolve started.
@@ -164,14 +153,13 @@ pub struct LanIngestReport {
 }
 
 /// Typed network path snapshot delivered by Swift's `NWPathMonitor`, capturing
-/// VPN and interface transitions even while connectivity remains satisfied.
+/// connectivity, interface, and VPN transitions even while connectivity remains
+/// satisfied.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct NetworkPathUpdate {
     pub has_path: bool,
     pub interface_signature: String,
     pub has_vpn: bool,
-    pub is_expensive: bool,
-    pub is_constrained: bool,
 }
 
 struct ControllerState {
@@ -180,6 +168,18 @@ struct ControllerState {
     has_network_path: bool,
     last_network_path: Option<NetworkPathUpdate>,
     permission: LanDiscoveryPermission,
+}
+
+impl ControllerState {
+    /// Whether foreground LAN discovery is allowed to run right now (ignoring
+    /// per-remote eligibility, checked separately on `Redeemer`).
+    fn may_browse(&self, redeemer: &Redeemer) -> bool {
+        self.staged_enabled
+            && self.is_foreground
+            && self.has_network_path
+            && self.permission != LanDiscoveryPermission::Denied
+            && redeemer.lan_discovery_cache().is_policy_enabled()
+    }
 }
 
 /// Device-wide coordinator in `ThinClient` bridging Swift's single foreground
@@ -247,10 +247,9 @@ impl LanDiscoveryController {
     /// - Return from a system overlay alone (`.active -> .inactive -> .active`
     ///   without an intervening `left_front`): leaves active browsing and fresh
     ///   LAN candidates intact.
-    pub fn on_entered_front(&self) -> (bool, LanDiscoveryDirective) {
+    pub fn on_entered_front(&self) -> LanDiscoveryDirective {
         let mut state = self.lock();
-        let genuine_return = !state.is_foreground;
-        if genuine_return {
+        if !state.is_foreground {
             state.is_foreground = true;
             let _ = self.redeemer.note_system_wake();
             if state.permission == LanDiscoveryPermission::Denied {
@@ -258,8 +257,7 @@ impl LanDiscoveryController {
                 let _ = self.redeemer.set_lan_discovery_policy_enabled(true);
             }
         }
-        let directive = self.publish_locked(&state);
-        (genuine_return, directive)
+        self.publish_locked(&state)
     }
 
     /// Handles the last window leaving the foreground (`left_front`): stops
@@ -289,19 +287,31 @@ impl LanDiscoveryController {
         self.publish_locked(&state)
     }
 
-    /// Handles a network path or VPN change from `NWPathMonitor`, even when
-    /// connectivity remains satisfied (`has_path == true`): evicts transient
-    /// LAN candidates, clears standing LAN carriers, bumps `browse_generation`,
-    /// and updates the browse directive.
-    pub fn on_network_path_updated(&self, update: NetworkPathUpdate) -> LanDiscoveryDirective {
+    /// Handles a network path or VPN update from `NWPathMonitor`.
+    ///
+    /// Compares `has_path`, `interface_signature`, and `has_vpn` against the
+    /// last seen snapshot:
+    /// - An identical consecutive snapshot is a strict no-op (zero cache
+    ///   eviction, zero `browse_generation` bump, returns `changed = false`).
+    /// - Any change in `has_path`, `interface_signature`, or `has_vpn` (or an
+    ///   initial `has_path == false` snapshot) evicts transient LAN candidates,
+    ///   clears standing LAN carriers, bumps `browse_generation`, and updates
+    ///   the browse directive.
+    pub fn on_network_path_updated(
+        &self,
+        update: NetworkPathUpdate,
+    ) -> (bool, LanDiscoveryDirective) {
         let mut state = self.lock();
+        if state.last_network_path.as_ref() == Some(&update) {
+            return (false, self.publish_locked(&state));
+        }
+        let had_previous = state.last_network_path.is_some();
         state.has_network_path = update.has_path;
-        let should_invalidate = state.last_network_path.is_some() || !update.has_path;
         state.last_network_path = Some(update);
-        if should_invalidate {
+        if had_previous || !state.has_network_path {
             let _ = self.redeemer.note_network_change();
         }
-        self.publish_locked(&state)
+        (true, self.publish_locked(&state))
     }
 
     /// Handles a local network permission update reported by iOS.
@@ -309,8 +319,7 @@ impl LanDiscoveryController {
     /// On confirmed `Denied`: disables LAN discovery policy in `Redeemer`
     /// (evicting memory-only LAN candidates, clearing standing LAN carriers,
     /// bumping `browse_generation`), stops affected browsing without a retry
-    /// loop, and surfaces a Settings remedy when paired Remotes exist while
-    /// leaving Relays and other ways working.
+    /// loop, and leaves Relays and other ways working.
     pub fn on_permission_changed(
         &self,
         permission: LanDiscoveryPermission,
@@ -346,12 +355,9 @@ impl LanDiscoveryController {
         browse_generation: u64,
     ) -> LanMatchDecision {
         let state = self.lock();
-        let active = state.staged_enabled
-            && state.is_foreground
-            && state.has_network_path
-            && state.permission != LanDiscoveryPermission::Denied
-            && self.redeemer.lan_discovery_cache().is_policy_enabled();
-        if !active || self.redeemer.lan_discovery_cache().browse_generation() != browse_generation {
+        if !state.may_browse(&self.redeemer)
+            || self.redeemer.lan_discovery_cache().browse_generation() != browse_generation
+        {
             return LanMatchDecision::StaleOrInactive;
         }
         drop(state);
@@ -389,7 +395,7 @@ impl LanDiscoveryController {
                     skipped_ineligible_or_off_link_count: 0,
                 };
             }
-            if !state.is_foreground || !state.has_network_path {
+            if !state.may_browse(&self.redeemer) {
                 return LanIngestReport {
                     status: LanIngestStatus::RejectedStaleGeneration,
                     admitted_count: 0,
@@ -480,12 +486,6 @@ impl LanDiscoveryController {
         u32::try_from(evicted).unwrap_or(u32::MAX)
     }
 
-    /// Handles a local network interface disappearing or going down.
-    pub fn remove_interface(&self, interface_index: u32) -> u32 {
-        let evicted = self.redeemer.on_interface_removed(interface_index);
-        u32::try_from(evicted).unwrap_or(u32::MAX)
-    }
-
     fn schedule_followups(&self, outcome: &LanDiscoveryIngestOutcome, runtime: &Handle) {
         for (remote_name, _, _) in &outcome.changed_remotes {
             if self.redeemer.is_direct_suspended(remote_name) {
@@ -514,27 +514,12 @@ impl LanDiscoveryController {
 
     fn compute_directive(redeemer: &Redeemer, state: &ControllerState) -> LanDiscoveryDirective {
         let browse_generation = redeemer.lan_discovery_cache().browse_generation();
-        let should_browse = state.staged_enabled
-            && state.is_foreground
-            && state.has_network_path
-            && state.permission != LanDiscoveryPermission::Denied
-            && redeemer.has_discovery_eligible_remotes();
-        let has_paired_remotes = !redeemer.records().is_empty();
-        let remedy = (state.staged_enabled
-            && state.permission == LanDiscoveryPermission::Denied
-            && has_paired_remotes)
-            .then(|| LanDiscoveryRemedy {
-                message: "Local network access is off for Shaman. Turn it on in Settings to \
-                          rediscover paired servers on this network."
-                    .to_owned(),
-                open_settings: "Open Settings".to_owned(),
-            });
+        let should_browse = state.may_browse(redeemer) && redeemer.has_discovery_eligible_remotes();
         LanDiscoveryDirective {
             should_browse,
             browse_generation,
             service_type: BONJOUR_SERVICE_TYPE.to_owned(),
             permission: state.permission,
-            remedy,
         }
     }
 

@@ -9,7 +9,7 @@ app's shape. Everything here is built from a terminal on a Mac with Xcode 27.2; 
 | Path | What |
 |---|---|
 | `Shaman.xcodeproj` | The project, in Xcode 27's JSON format (`project.xcproj`) with folders synced to disk, and the shared `Shaman` scheme |
-| `Shaman/` | The `Shaman` app target: `@main`, the choice of live core or fake, the Info settings |
+| `Shaman/` | The `Shaman` app target: `@main`, the choice of live core or fake; `Shaman-Info.plist` beside the project carries `NSBonjourServices` (`_shaman._tcp`) merged into the generated Info settings |
 | `ShamanUI/` | A local package: the views, the `DeviceCore` and `WindowCore` protocols the app reaches the core through, `LiveCore` and `LiveWindow`, `FakeCore` and `FakeWindow`, and the adapters around the core. Its unit tests are `ShamanUIUnitTests` |
 | `ShamanTests/` | Unit tests hosted in the app, for what needs its entitlements, the Keychain item the identity key's blob is kept in, or a window in its scene, the window a login's authentication sheet stands over, the conversation's list and the composer's foot under a ticking display link, the columns collapsing and expanding, every screen of the main view, a Questionnaire's height and pairing at the root about a fold of the test's own, the Sidebar asked for over the main view where it stands alone, and what Textual draws a Message's blocks as |
 | `ShamanUITests/` | The XCUITest target |
@@ -537,8 +537,9 @@ If the phone is locked, stop and ask for it to be unlocked.
   every Client in `shaman-client-model`'s `remote_access`.
 - A listener the core tells of changes becomes an `AsyncStream` through `listened`, whose ending cancels the core's
   subscription.
-- What is the app's and no window's, the front, background time and the network path, is followed once by `AppFollower`,
-  which the app makes as it launches. A view tells the core nothing of its own `scenePhase`.
+- What is the app's and no window's, the front, background time, the network path, system wake, and the single shared
+  foreground Bonjour discovery coordinator (`LanDiscoveryCoordinator`), is followed once by `AppFollower`, which the
+  app makes as it launches. A view tells the core nothing of its own `scenePhase`.
 - Every iPhone's screens stand in one container, `Columns`: UIKit's split view, with a navigation controller in the
   Sidebar's column and another in the main view's, and each screen hosted in one. `ColumnsScreen`, above it, follows
   the listing and keeps the scene. What is open is `SessionStack.path` and nothing else: a screen is pushed, popped or

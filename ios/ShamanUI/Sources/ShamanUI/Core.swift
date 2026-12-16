@@ -59,9 +59,6 @@ public protocol DeviceCore: AnyObject, Sendable {
   /// connections.
   func leftFront()
 
-  /// Tells the core the network path changed, and whether there is one at all.
-  func pathChanged(hasPath: Bool)
-
   /// Tells the core a typed network path or VPN update from `NWPathMonitor`, even while connectivity stays satisfied.
   func networkPathUpdated(_ update: NetworkPathUpdate)
 
@@ -93,10 +90,6 @@ public protocol DeviceCore: AnyObject, Sendable {
   /// Reports a Bonjour service goodbye/removal, fenced by `browseGeneration`.
   @discardableResult
   func reportLanDiscoveryRemoved(instanceName: String, interfaceIndex: UInt32, browseGeneration: UInt64) -> UInt32
-
-  /// Reports that a local network interface went down or disappeared.
-  @discardableResult
-  func reportLanInterfaceRemoved(interfaceIndex: UInt32) -> UInt32
 
   /// Reports iOS local network permission state (`Unknown`, `Allowed`, `Denied`).
   @discardableResult

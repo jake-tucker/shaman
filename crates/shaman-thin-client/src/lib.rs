@@ -79,8 +79,8 @@ pub use intervention::{
 use lan_discovery::LanDiscoveryController;
 pub use lan_discovery::{
     BONJOUR_SERVICE_TYPE, LanDiscoveryDirective, LanDiscoveryListener, LanDiscoveryPermission,
-    LanDiscoveryRemedy, LanIngestReport, LanIngestStatus, LanInterface, LanInterfacePrefix,
-    LanMatchDecision, LanResolvedService, LanTxtEntry, NetworkPathUpdate,
+    LanIngestReport, LanIngestStatus, LanInterface, LanInterfacePrefix, LanMatchDecision,
+    LanResolvedService, LanTxtEntry, NetworkPathUpdate,
 };
 use listing::Listings;
 pub use listing::{
@@ -398,7 +398,7 @@ impl ThinClient {
     /// resumes by a fresh snapshot. Each Remote holds its last state while
     /// that settles.
     pub fn came_to_front(&self) {
-        let (_, directive) = self.inner.lan_discovery.on_entered_front();
+        let directive = self.inner.lan_discovery.on_entered_front();
         self.inner
             .listing
             .set_local_network_denied(directive.permission == LanDiscoveryPermission::Denied);
@@ -499,11 +499,6 @@ impl ThinClient {
             .remove_instance(&instance_name, interface_index, browse_generation)
     }
 
-    /// Handles a local network interface disappearing or going down.
-    pub fn report_lan_interface_removed(&self, interface_index: u32) -> u32 {
-        self.inner.lan_discovery.remove_interface(interface_index)
-    }
-
     /// Reports iOS local network permission state (`Unknown`, `Allowed`,
     /// `Denied`), stopping affected discovery work and offering Settings when
     /// confirmed denied while leaving other ways working.
@@ -600,26 +595,17 @@ impl ThinClient {
             .await?
     }
 
-    /// Hears that the network path changed, and whether there is one at
-    /// all: with none nothing is dialled and every Remote reads Unreachable;
-    /// with one every Remote is checked, as on a return to the front.
-    pub fn path_changed(&self, has_path: bool) {
-        self.network_path_updated(NetworkPathUpdate {
-            has_path,
-            interface_signature: String::new(),
-            has_vpn: false,
-            is_expensive: false,
-            is_constrained: false,
-        });
-    }
-
     /// Hears a typed network path or VPN change from `NWPathMonitor`, even
-    /// while connectivity stays satisfied: evicts transient LAN candidates,
-    /// bumps `browse_generation`, updates the browse directive, and checks
-    /// Remotes when a path is present.
+    /// while connectivity stays satisfied: ignores identical consecutive
+    /// snapshots, evicts transient LAN candidates and bumps `browse_generation`
+    /// on meaningful changes, updates the browse directive, and checks Remotes
+    /// when a path is present.
     pub fn network_path_updated(&self, update: NetworkPathUpdate) {
         let has_path = update.has_path;
-        let _ = self.inner.lan_discovery.on_network_path_updated(update);
+        let (changed, _) = self.inner.lan_discovery.on_network_path_updated(update);
+        if !changed {
+            return;
+        }
         self.inner.listing.network_path(has_path);
         if has_path {
             self.check();
@@ -2588,7 +2574,6 @@ mod tests {
         assert!(!initial.should_browse);
         assert_eq!(initial.service_type, BONJOUR_SERVICE_TYPE);
         assert_eq!(initial.permission, LanDiscoveryPermission::Unknown);
-        assert!(initial.remedy.is_none());
 
         // 2. Pair a synthetic Remote with a private discovery secret in Rust.
         let server_pin = Fingerprint::from_bytes([0x42; 32]);
@@ -2858,8 +2843,19 @@ mod tests {
         });
         assert_eq!(stale.status, LanIngestStatus::RejectedStaleGeneration);
 
-        // 8. VPN / network path change while still satisfied bumps generation & evicts cache.
+        // 8. Identical consecutive NetworkPathUpdate is a strict no-op (no eviction/bump),
+        //    whereas VPN / interface_signature / has_path changes evict cache & bump generation.
         let gen_wake = d_wake.browse_generation;
+        core.network_path_updated(NetworkPathUpdate {
+            has_path: true,
+            interface_signature: "en0:14:wifi".to_owned(),
+            has_vpn: false,
+        });
+        assert_eq!(
+            core.lan_discovery_directive().browse_generation,
+            gen_wake,
+            "initial satisfied path snapshot does not spuriously bump generation"
+        );
         assert_eq!(
             core.report_lan_discovery_resolved(LanResolvedService {
                 instance_name: valid_instance.clone(),
@@ -2870,33 +2866,39 @@ mod tests {
                 }],
                 addresses: vec!["192.168.10.55".to_owned()],
                 interface: en0.clone(),
-                ttl_seconds: 120,
+                ttl_seconds: 2100,
                 browse_generation: gen_wake,
             })
             .status,
             LanIngestStatus::Admitted
         );
+        // Live candidate with 35-minute TTL survives past 120 s!
+        let now = tokio::time::Instant::now();
+        let after_180s = core
+            .inner
+            .redeemer
+            .fresh_lan_candidates_for_at(&stored, now + Duration::from_secs(180));
+        assert_eq!(after_180s.len(), 1);
         assert_eq!(
-            core.inner.redeemer.fresh_lan_candidates_for(&stored)[0]
-                .ports
-                .udp
-                .map(std::num::NonZeroU16::get),
+            after_180s[0].ports.udp.map(std::num::NonZeroU16::get),
             Some(9443)
         );
+        // Identical path snapshot MUST NOT evict cache or bump browse_generation!
         core.network_path_updated(NetworkPathUpdate {
             has_path: true,
             interface_signature: "en0:14:wifi".to_owned(),
             has_vpn: false,
-            is_expensive: false,
-            is_constrained: false,
         });
-        // Second update (VPN turned on while still satisfied) MUST invalidate & bump generation.
+        assert_eq!(core.lan_discovery_directive().browse_generation, gen_wake);
+        assert_eq!(
+            core.inner.redeemer.fresh_lan_candidates_for(&stored).len(),
+            1
+        );
+        // Changing has_vpn (VPN turned on while still satisfied) MUST invalidate & bump generation.
         core.network_path_updated(NetworkPathUpdate {
             has_path: true,
             interface_signature: "en0:14:wifi,utun3:22:other".to_owned(),
             has_vpn: true,
-            is_expensive: false,
-            is_constrained: false,
         });
         let d_vpn = core.lan_discovery_directive();
         assert!(d_vpn.should_browse);
@@ -2908,16 +2910,35 @@ mod tests {
                 .is_empty()
         );
 
-        // 9. Confirmed local network permission denial stops browsing, offers Settings remedy,
-        //    rejects resolution, and leaves Relay / other ways intact!
+        // Explicit short TTL expires strictly after its TTL window.
+        assert_eq!(
+            core.report_lan_discovery_resolved(LanResolvedService {
+                instance_name: valid_instance.clone(),
+                tcp_port: 8443,
+                txt_records: Vec::new(),
+                addresses: vec!["192.168.10.55".to_owned()],
+                interface: en0.clone(),
+                ttl_seconds: 2,
+                browse_generation: d_vpn.browse_generation,
+            })
+            .status,
+            LanIngestStatus::Admitted
+        );
+        assert!(
+            core.inner
+                .redeemer
+                .fresh_lan_candidates_for_at(
+                    &stored,
+                    tokio::time::Instant::now() + Duration::from_secs(3)
+                )
+                .is_empty()
+        );
+
+        // 9. Confirmed local network permission denial stops browsing, rejects resolution,
+        //    and leaves Relay / other ways intact!
         let d_denied = core.report_lan_discovery_permission(LanDiscoveryPermission::Denied);
         assert!(!d_denied.should_browse);
         assert_eq!(d_denied.permission, LanDiscoveryPermission::Denied);
-        let remedy = d_denied
-            .remedy
-            .expect("Settings remedy offered when paired remotes exist");
-        assert_eq!(remedy.open_settings, "Open Settings");
-        assert!(remedy.message.contains("Local network access is off"));
         assert_eq!(
             core.match_lan_discovery_instance(
                 valid_instance.clone(),
@@ -2947,7 +2968,6 @@ mod tests {
         let d_returned = core.lan_discovery_directive();
         assert_eq!(d_returned.permission, LanDiscoveryPermission::Unknown);
         assert!(d_returned.should_browse);
-        assert!(d_returned.remedy.is_none());
 
         // 11. Goodbye removal fenced by generation.
         let gen_ret = d_returned.browse_generation;
@@ -3140,29 +3160,24 @@ mod tests {
             2
         );
 
-        // Removing en0 evicts ONLY en0's candidate, leaving en1's intact.
-        assert_eq!(core.report_lan_interface_removed(14), 1);
+        // Removing en0 on Redeemer evicts ONLY en0's candidate, leaving en1's intact.
+        assert_eq!(core.inner.redeemer.on_interface_removed(14), 1);
         let remaining = core.inner.redeemer.fresh_lan_candidates_for(&stored);
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].interface_index, 15);
 
-        // Removing the last paired Remote immediately disables browsing and clears
-        // any Settings remedy (never acting as an unpaired-device picker).
-        let _ = core.report_lan_discovery_permission(LanDiscoveryPermission::Denied);
-        assert!(core.lan_discovery_directive().remedy.is_some());
+        // Removing the last paired Remote immediately disables browsing (never
+        // acting as an unpaired-device picker).
         core.inner
             .redeemer
             .delete_remote("lab")
             .unwrap_or_else(|e| panic!("{}", e.message));
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while core.lan_discovery_directive().remedy.is_some()
-            && std::time::Instant::now() < deadline
-        {
+        while core.lan_discovery_directive().should_browse && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
         let after_delete = core.lan_discovery_directive();
         assert!(!after_delete.should_browse);
-        assert!(after_delete.remedy.is_none());
         assert!(!listener.0.lock().unwrap().is_empty());
     }
 }
