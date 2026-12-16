@@ -31,6 +31,9 @@ bytes = "1.12.1"
 flate2 = { version = "1.1.9", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 futures-util = "0.3.31"
 hostname = "0.4.1"
+# UTS #46 IDNA conversion and validation for direct hostname ways (ADR-0119, #506).
+# Already in the workspace lockfile through `url` / `reqwest`.
+idna = "1.1.0"
 http = "1.5.0"
 # The body the redeemer's `http` interface names, so it names no web framework's.
 http-body = "1.1.0"

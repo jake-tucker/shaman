@@ -739,4 +739,76 @@ mod tests {
             }
         ));
     }
+
+    #[test]
+    fn staged_thin_client_display_fixture_preserves_spelling_provenance_and_phone_dialability() {
+        use shaman_pairing::{
+            DirectPorts, HostnameSpec, ManualIpEndpoint, StagedInvitePreview, StagedOffer,
+            StagedOfferInput,
+        };
+
+        let pin = IdentityPin::from_bytes([0xAB; 32]);
+        let offer = StagedOffer::build(&StagedOfferInput {
+            listener_ports: Some(DirectPorts::from_tcp(7777).unwrap()),
+            automatic_ips: vec!["192.168.1.20:7777".parse().unwrap()],
+            persistent_hostnames: vec![
+                HostnameSpec::parse("Büro.Example").unwrap(),
+                HostnameSpec::parse("Edge.Example.:443").unwrap(),
+            ],
+            omit_automatic_direct: false,
+            invite_only_hostnames: vec![HostnameSpec::parse("Workstation.Local").unwrap()],
+            manual_ips: vec![
+                ManualIpEndpoint::parse("198.51.100.10:8443", DirectAddressPolicy::STANDARD)
+                    .unwrap(),
+            ],
+            relays: vec!["https://relay.example".to_owned()],
+            wsl_port: Some(4096),
+            policy: DirectAddressPolicy::STANDARD,
+        })
+        .unwrap();
+
+        let preview = StagedInvitePreview::from_offer("suggested-host.example", pin, &offer);
+
+        // Project the shared model directly into thin-client `OfferedWay` rows
+        // (matching `build_read_invite`'s presentation contract).
+        let offered: Vec<OfferedWay> = preview
+            .ways
+            .iter()
+            .map(|entry| OfferedWay {
+                address: entry.address.clone(),
+                note: (!entry.dialable_on_thin_client)
+                    .then(|| "not dialled from a phone".to_owned()),
+                login: None,
+            })
+            .collect();
+
+        assert_eq!(preview.suggested_name, "suggested-host.example");
+        assert_eq!(
+            offered
+                .iter()
+                .map(|w| w.address.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "192.168.1.20:7777",
+                "Büro.Example:7777",
+                "Edge.Example.:443",
+                "198.51.100.10:8443",
+                "Workstation.Local:7777",
+                "WSL vsock 4096",
+                "https://relay.example",
+            ]
+        );
+        // Every IP, hostname (persistent + invite-only, bare + explicit), and
+        // Relay is dialable on a phone; only WSL carries the phone non-dial note.
+        assert_eq!(offered[1].note, None);
+        assert_eq!(offered[2].note, None);
+        assert_eq!(offered[4].note, None);
+        assert_eq!(offered[5].note.as_deref(), Some("not dialled from a phone"));
+        assert!(
+            offered
+                .iter()
+                .all(|w| !w.address.contains("suggested-host.example")),
+            "suggested display name must never appear as an offered dial way"
+        );
+    }
 }

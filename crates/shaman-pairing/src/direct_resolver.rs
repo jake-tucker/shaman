@@ -1,0 +1,1009 @@
+//! Bounded per-dial OS hostname resolver and staged direct/hostname/relay
+//! dialler (ADR-0119, #506).
+//!
+//! Guarantees:
+//! - Resolves hostnames afresh via the OS (`tokio::net::lookup_host`) on every
+//!   dial; retains zero DNS answers across dials and never resolves at Invite
+//!   issuance.
+//! - Preserves absolute DNS lookup semantics (trailing `.`) when calling the
+//!   OS resolver.
+//! - Filters every returned address through [`DirectAddressPolicy`] (normalizing
+//!   mapped IPv4, rejecting scopes, link-local `169.254/16` and `fe80::/10`,
+//!   loopback under `STANDARD`, unspecified, multicast, broadcast, and port 0),
+//!   deduplicates, and interleaves IPv4 and IPv6 up to
+//!   [`MAX_RESOLVED_ADDRESSES_PER_NAME`] (16) eligible addresses per name.
+//! - Bounds each lookup to injectable [`DEFAULT_DNS_LOOKUP_TIMEOUT`] (2 s) and
+//!   cancels promptly when [`Wanted`] ends or another candidate wins.
+//! - Bounds direct concurrency to [`MAX_CONCURRENT_DIRECT_ATTEMPTS`] (4) with
+//!   injectable [`DEFAULT_ADDRESS_ATTEMPT_STAGGER`] (250 ms), keeps WSL
+//!   preference, enforces [`DirectProxies`] for both hostname and resolved IP,
+//!   keeps wrong-identity failures attempt-local, and starts the independent
+//!   relay timer at dial start without waiting on DNS.
+
+use std::{
+    collections::{HashSet, VecDeque},
+    net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6},
+    num::NonZeroU16,
+    pin::Pin,
+    sync::{Arc, Mutex as StdMutex},
+    time::Duration,
+};
+
+use futures_util::future::BoxFuture;
+use tokio::{sync::watch, task::JoinSet};
+
+use crate::{
+    DirectAddressPolicy, DirectHostname, DirectProxies, StagedDirectWay, StagedWay, Wanted,
+    canonical_relay,
+    client::{
+        AttemptFailures, Carrier, ConnectFailure, PinnedTls, WayDialer, open_connection,
+        open_direct_socket, race, upgrade_stream_to_carrier,
+    },
+    deduplicate_for_dialling,
+    protocol::Way,
+};
+
+/// Default per-hostname OS DNS lookup limit (Spec #1168, ADR-0119).
+pub const DEFAULT_DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Maximum eligible interleaved addresses retained per hostname for one dial
+/// (Spec #1168, ADR-0119).
+pub const MAX_RESOLVED_ADDRESSES_PER_NAME: usize = 16;
+
+/// Maximum concurrent direct connection attempts per remote (Spec #1168).
+pub const MAX_CONCURRENT_DIRECT_ATTEMPTS: usize = 4;
+
+/// Default stagger between successive direct address attempts (Spec #1168).
+pub const DEFAULT_ADDRESS_ATTEMPT_STAGGER: Duration = Duration::from_millis(250);
+
+/// Injectable bounds for per-dial hostname resolution and direct racing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DirectDialLimits {
+    /// Maximum time to wait for one hostname's OS DNS lookup (default `2 s`).
+    pub lookup_timeout: Duration,
+    /// Maximum eligible interleaved addresses kept per hostname (default `16`).
+    pub max_addresses_per_name: usize,
+    /// Maximum concurrent direct attempts per remote (default `4`).
+    pub max_concurrent_direct_attempts: usize,
+    /// Delay before launching the next direct candidate while earlier attempts
+    /// are still pending (default `250 ms`).
+    pub address_attempt_stagger: Duration,
+}
+
+impl Default for DirectDialLimits {
+    fn default() -> Self {
+        Self {
+            lookup_timeout: DEFAULT_DNS_LOOKUP_TIMEOUT,
+            max_addresses_per_name: MAX_RESOLVED_ADDRESSES_PER_NAME,
+            max_concurrent_direct_attempts: MAX_CONCURRENT_DIRECT_ATTEMPTS,
+            address_attempt_stagger: DEFAULT_ADDRESS_ATTEMPT_STAGGER,
+        }
+    }
+}
+
+/// Injectable OS hostname resolver seam used on each dial.
+///
+/// Production code uses [`OsHostResolver`], which calls
+/// `tokio::net::lookup_host` without caching. Tests inject synthetic resolvers
+/// to exercise changing answers, timeouts, failures, and cancellation without
+/// touching real DNS.
+pub trait HostResolver: Send + Sync + 'static {
+    /// Resolves `ascii_host` (UTS #46 ASCII preserving any trailing `.` for
+    /// absolute lookup semantics) and `port` via the OS resolver.
+    fn lookup(
+        &self,
+        ascii_host: &str,
+        port: u16,
+    ) -> BoxFuture<'static, std::io::Result<Vec<SocketAddr>>>;
+}
+
+/// Production OS resolver backed by `tokio::net::lookup_host` (`getaddrinfo`).
+/// Retains no DNS answers.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OsHostResolver;
+
+impl HostResolver for OsHostResolver {
+    fn lookup(
+        &self,
+        ascii_host: &str,
+        port: u16,
+    ) -> BoxFuture<'static, std::io::Result<Vec<SocketAddr>>> {
+        let host = ascii_host.to_owned();
+        Box::pin(async move {
+            let addrs = tokio::net::lookup_host((host.as_str(), port)).await?;
+            Ok(addrs.collect())
+        })
+    }
+}
+
+/// Result of one bounded per-dial OS lookup for a single [`DirectHostname`].
+#[derive(Debug)]
+pub enum ResolveOutcome {
+    /// One to `max_addresses_per_name` (default 16) eligible, deduplicated,
+    /// family-interleaved socket addresses, valid for this dial only.
+    Resolved(Vec<SocketAddr>),
+    /// OS lookup succeeded but returned no eligible addresses (empty response
+    /// or every returned address was filtered out as ineligible).
+    Empty,
+    /// OS lookup returned an I/O / DNS error.
+    Failed(std::io::Error),
+    /// Lookup exceeded [`DirectDialLimits::lookup_timeout`].
+    TimedOut,
+    /// Caller cancelled the dial before lookup completed.
+    Cancelled,
+}
+
+/// Filters, normalizes, deduplicates, and interleaves IPv4 and IPv6 addresses
+/// returned by the OS resolver for one hostname, bounding output to
+/// `max_results`.
+///
+/// Interleaving happens BEFORE enforcing `max_results` so a long prefix of one
+/// address family cannot starve the other family out of the bounded set.
+pub fn filter_dedup_interleave_resolved(
+    raw: &[SocketAddr],
+    port: NonZeroU16,
+    policy: DirectAddressPolicy,
+    max_results: usize,
+) -> Vec<SocketAddr> {
+    if max_results == 0 || raw.is_empty() {
+        return Vec::new();
+    }
+
+    let mut seen = HashSet::new();
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    let mut first_is_v6: Option<bool> = None;
+
+    for &addr in raw {
+        if let SocketAddr::V6(v6_addr) = addr
+            && v6_addr.scope_id() != 0
+        {
+            continue;
+        }
+        let with_port = match addr.ip() {
+            IpAddr::V4(ip) => SocketAddr::V4(SocketAddrV4::new(ip, port.get())),
+            IpAddr::V6(ip) => SocketAddr::V6(SocketAddrV6::new(ip, port.get(), 0, 0)),
+        };
+        let Ok(normalized) = policy.normalize_socket_addr(with_port) else {
+            continue;
+        };
+        if !seen.insert(normalized) {
+            continue;
+        }
+        match normalized {
+            SocketAddr::V4(_) => {
+                if first_is_v6.is_none() {
+                    first_is_v6 = Some(false);
+                }
+                if v4.len() < max_results {
+                    v4.push(normalized);
+                }
+            }
+            SocketAddr::V6(_) => {
+                if first_is_v6.is_none() {
+                    first_is_v6 = Some(true);
+                }
+                if v6.len() < max_results {
+                    v6.push(normalized);
+                }
+            }
+        }
+        if v4.len() >= max_results && v6.len() >= max_results {
+            break;
+        }
+    }
+
+    let (first, second) = match first_is_v6 {
+        Some(true) => (v6, v4),
+        _ => (v4, v6),
+    };
+
+    let mut interleaved = Vec::with_capacity((first.len() + second.len()).min(max_results));
+    let (mut first_iter, mut second_iter) = (first.into_iter(), second.into_iter());
+    while interleaved.len() < max_results {
+        let mut progressed = false;
+        if let Some(addr) = first_iter.next() {
+            interleaved.push(addr);
+            progressed = true;
+            if interleaved.len() >= max_results {
+                break;
+            }
+        }
+        if let Some(addr) = second_iter.next() {
+            interleaved.push(addr);
+            progressed = true;
+        }
+        if !progressed {
+            break;
+        }
+    }
+    interleaved
+}
+
+/// Resolves `hostname` via `resolver` for a single dial only, applying
+/// `limits.lookup_timeout`, `wanted` cancellation, [`DirectAddressPolicy`],
+/// deduplication, and IPv4/IPv6 interleaving up to
+/// `limits.max_addresses_per_name`.
+pub async fn resolve_hostname_for_dial(
+    resolver: &dyn HostResolver,
+    hostname: &DirectHostname,
+    port: NonZeroU16,
+    policy: DirectAddressPolicy,
+    limits: DirectDialLimits,
+    wanted: Wanted,
+) -> ResolveOutcome {
+    if !wanted.still() {
+        return ResolveOutcome::Cancelled;
+    }
+    let mut interest = wanted.0;
+    let lookup_fut = tokio::time::timeout(
+        limits.lookup_timeout,
+        resolver.lookup(hostname.lookup_name(), port.get()),
+    );
+    tokio::select! {
+        biased;
+        () = async { while interest.changed().await.is_ok() {} } => ResolveOutcome::Cancelled,
+        result = lookup_fut => match result {
+            Err(_) => ResolveOutcome::TimedOut,
+            Ok(Err(error)) => ResolveOutcome::Failed(error),
+            Ok(Ok(raw)) => {
+                let eligible = filter_dedup_interleave_resolved(
+                    &raw,
+                    port,
+                    policy,
+                    limits.max_addresses_per_name,
+                );
+                if eligible.is_empty() {
+                    ResolveOutcome::Empty
+                } else {
+                    ResolveOutcome::Resolved(eligible)
+                }
+            }
+        }
+    }
+}
+
+/// A winning staged dial: the winning [`StagedWay`], the ephemeral resolved
+/// socket address (when direct), and the authenticated HTTP/2 [`Carrier`].
+pub struct StagedDialWinner {
+    pub way: StagedWay,
+    /// Ephemeral socket address that answered on this dial (`None` for WSL or
+    /// Relay). Never persisted as a DNS cache.
+    pub resolved_address: Option<SocketAddr>,
+    pub carrier: Carrier,
+}
+
+/// Outcome when no staged way reached the pinned Serving Server.
+#[derive(Clone, Debug)]
+pub struct StagedDialFailed {
+    /// Attempt-scoped failure facts across all direct, WSL, and Relay attempts.
+    pub failures: AttemptFailures,
+    /// Whether the dial was stopped because the caller dropped [`Wanted`].
+    pub cancelled: bool,
+    /// Whether the overall dial deadline (`dialer.handshake_timeout`) elapsed.
+    pub timed_out: bool,
+}
+
+/// Dials a set of staged ways (WSL, direct IP, direct hostname, and Relay)
+/// with fresh per-dial OS resolution, bounded concurrency and stagger,
+/// attempt-scoped pinned PQ mTLS 1.3 verification, proxy policy enforcement,
+/// and an independent relay head-start timer that does not wait on DNS.
+///
+/// DNS answers live strictly on the stack of this call and are never retained.
+pub async fn dial_staged_ways(
+    ways: &[StagedWay],
+    tls: PinnedTls,
+    dialer: WayDialer,
+    resolver: Arc<dyn HostResolver>,
+    limits: DirectDialLimits,
+    wanted: Wanted,
+) -> Result<StagedDialWinner, StagedDialFailed> {
+    if !wanted.still() {
+        return Err(StagedDialFailed {
+            failures: AttemptFailures::default(),
+            cancelled: true,
+            timed_out: false,
+        });
+    }
+
+    let plan = deduplicate_for_dialling(ways);
+    let mut wsl_ports = Vec::new();
+    let mut direct_ways = Vec::new();
+    let mut relay_ways = Vec::new();
+
+    for way in plan {
+        match way {
+            StagedWay::Wsl { port } if dialer.wsl.can_dial() => wsl_ports.push(port),
+            StagedWay::Wsl { .. } => {}
+            StagedWay::Direct(StagedDirectWay::Ip(ip)) => {
+                if dialer
+                    .direct_address_policy
+                    .is_eligible_socket_addr(ip.tcp_socket_addr())
+                {
+                    direct_ways.push(StagedDirectWay::Ip(ip));
+                }
+            }
+            StagedWay::Direct(StagedDirectWay::Hostname(host)) => {
+                direct_ways.push(StagedDirectWay::Hostname(host));
+            }
+            StagedWay::Relay(relay) => {
+                if canonical_relay(&relay)
+                    && dialer
+                        .relays
+                        .get()
+                        .is_some_and(|relays| relays.chosen(&relay))
+                {
+                    relay_ways.push(relay);
+                }
+            }
+        }
+    }
+
+    let failures = Arc::new(StdMutex::new(AttemptFailures::default()));
+    let (local_interest_tx, _) = watch::channel(());
+    let local_interest = Arc::new(local_interest_tx);
+
+    let direct_future = dial_direct_side(
+        wsl_ports,
+        direct_ways,
+        tls.clone(),
+        dialer.clone(),
+        resolver,
+        limits,
+        Arc::clone(&failures),
+        Arc::clone(&local_interest),
+    );
+    let relay_future = dial_relay_side(
+        relay_ways,
+        tls,
+        dialer.clone(),
+        Arc::clone(&failures),
+        Arc::clone(&local_interest),
+    );
+
+    let mut caller_interest = wanted.0;
+    let racing = race(direct_future, relay_future, dialer.direct_head_start);
+    let result = tokio::select! {
+        biased;
+        () = async { while caller_interest.changed().await.is_ok() {} } => {
+            Err(StagedDialFailed {
+                failures: failures.lock().expect("failures lock not poisoned").clone(),
+                cancelled: true,
+                timed_out: false,
+            })
+        }
+        timed = tokio::time::timeout(dialer.handshake_timeout, racing) => match timed {
+            Ok(Some(winner)) => Ok(winner),
+            Ok(None) => Err(StagedDialFailed {
+                failures: failures.lock().expect("failures lock not poisoned").clone(),
+                cancelled: false,
+                timed_out: false,
+            }),
+            Err(_) => Err(StagedDialFailed {
+                failures: failures.lock().expect("failures lock not poisoned").clone(),
+                cancelled: false,
+                timed_out: true,
+            }),
+        }
+    };
+
+    // Dropping `local_interest` signals cancellation to any lingering spawned
+    // lookup or socket attempt.
+    drop(local_interest);
+    result
+}
+
+struct ReadyDirectTarget {
+    way: StagedDirectWay,
+    hostname: Option<DirectHostname>,
+    address: SocketAddr,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dial_direct_side(
+    wsl_ports: Vec<u32>,
+    direct_ways: Vec<StagedDirectWay>,
+    tls: PinnedTls,
+    dialer: WayDialer,
+    resolver: Arc<dyn HostResolver>,
+    limits: DirectDialLimits,
+    failures: Arc<StdMutex<AttemptFailures>>,
+    dial_interest: Arc<watch::Sender<()>>,
+) -> Option<StagedDialWinner> {
+    // Keep WSL preference ahead of network direct ways (Spec #1168).
+    for port in wsl_ports {
+        let interest = dial_interest.subscribe();
+        let way = Way::Wsl { port };
+        match open_connection(&way, &dialer, Wanted(interest.clone()))
+            .await
+            .map_err(ConnectFailure::from_open_error)
+        {
+            Ok(stream) => match upgrade_stream_to_carrier(stream, &tls, &dialer, interest).await {
+                Ok(carrier) => {
+                    return Some(StagedDialWinner {
+                        way: StagedWay::Wsl { port },
+                        resolved_address: None,
+                        carrier,
+                    });
+                }
+                Err(failure) => {
+                    failures
+                        .lock()
+                        .expect("failures lock not poisoned")
+                        .record_failure(true, &failure.kind);
+                }
+            },
+            Err(failure) => {
+                failures
+                    .lock()
+                    .expect("failures lock not poisoned")
+                    .record_failure(true, &failure.kind);
+            }
+        }
+    }
+
+    if direct_ways.is_empty() {
+        return None;
+    }
+
+    let max_conc = limits.max_concurrent_direct_attempts.max(1);
+    let mut pending_ways: VecDeque<StagedDirectWay> = direct_ways.into_iter().collect();
+    let mut ready_targets: VecDeque<ReadyDirectTarget> = VecDeque::new();
+    let mut seen_targets: HashSet<(Option<String>, SocketAddr)> = HashSet::new();
+    let mut lookups: JoinSet<(StagedDirectWay, ResolveOutcome)> = JoinSet::new();
+    let mut attempts: JoinSet<(StagedDirectWay, SocketAddr, Result<Carrier, ConnectFailure>)> =
+        JoinSet::new();
+    let mut next_stagger: Option<Pin<Box<tokio::time::Sleep>>> = None;
+
+    // Scoped child interest dropped immediately on return/cancellation so all
+    // losing lookups and socket attempts cancel at once.
+    let (direct_cancel_tx, _) = watch::channel(());
+    let mut parent_interest = dial_interest.subscribe();
+
+    let enqueue_target = |way: StagedDirectWay,
+                          hostname: Option<DirectHostname>,
+                          address: SocketAddr,
+                          proxies: &DirectProxies,
+                          seen: &mut HashSet<(Option<String>, SocketAddr)>,
+                          queue: &mut VecDeque<ReadyDirectTarget>| {
+        let proxy_key = match &hostname {
+            Some(host) => proxies
+                .for_hostname_and_address(host, address)
+                .map(|intercept| intercept.uri().to_string()),
+            None => proxies
+                .for_address(address)
+                .map(|intercept| intercept.uri().to_string()),
+        };
+        if seen.insert((proxy_key, address)) {
+            queue.push_back(ReadyDirectTarget {
+                way,
+                hostname,
+                address,
+            });
+        }
+    };
+
+    loop {
+        // 1. Feed ready IPs and bounded concurrent OS DNS lookups.
+        while lookups.len() < max_conc {
+            let Some(way) = pending_ways.pop_front() else {
+                break;
+            };
+            match way {
+                StagedDirectWay::Ip(ip) => {
+                    let addr = ip.tcp_socket_addr();
+                    enqueue_target(
+                        StagedDirectWay::Ip(ip),
+                        None,
+                        addr,
+                        &dialer.proxies,
+                        &mut seen_targets,
+                        &mut ready_targets,
+                    );
+                }
+                StagedDirectWay::Hostname(host_ep) => {
+                    let resolver = Arc::clone(&resolver);
+                    let policy = dialer.direct_address_policy;
+                    let lookup_wanted = Wanted(direct_cancel_tx.subscribe());
+                    lookups.spawn(async move {
+                        let outcome = resolve_hostname_for_dial(
+                            resolver.as_ref(),
+                            &host_ep.host,
+                            host_ep.ports.tcp,
+                            policy,
+                            limits,
+                            lookup_wanted,
+                        )
+                        .await;
+                        (StagedDirectWay::Hostname(host_ep), outcome)
+                    });
+                }
+            }
+        }
+
+        // 2. Launch next direct attempt when a concurrency slot is free and
+        //    either nothing is in flight or the stagger timer has elapsed.
+        while attempts.len() < max_conc
+            && (attempts.is_empty() || next_stagger.is_none())
+            && let Some(target) = ready_targets.pop_front()
+        {
+            let tls = tls.clone();
+            let dialer = dialer.clone();
+            let interest = direct_cancel_tx.subscribe();
+            attempts.spawn(async move {
+                let result = dial_one_direct_target(&target, &tls, &dialer, interest).await;
+                (target.way, target.address, result)
+            });
+            if !ready_targets.is_empty() || !lookups.is_empty() || !pending_ways.is_empty() {
+                next_stagger = Some(Box::pin(tokio::time::sleep(limits.address_attempt_stagger)));
+            }
+        }
+
+        // 3. Done if nothing remains pending, resolving, queued, or in flight.
+        if pending_ways.is_empty()
+            && ready_targets.is_empty()
+            && lookups.is_empty()
+            && attempts.is_empty()
+        {
+            return None;
+        }
+
+        // 4. Wait for parent cancellation, lookup completion, attempt
+        //    completion, or stagger timer.
+        let stagger_active =
+            next_stagger.is_some() && !ready_targets.is_empty() && attempts.len() < max_conc;
+        tokio::select! {
+            biased;
+            () = async { while parent_interest.changed().await.is_ok() {} } => {
+                drop(direct_cancel_tx);
+                lookups.abort_all();
+                attempts.abort_all();
+                return None;
+            }
+            Some(joined) = attempts.join_next(), if !attempts.is_empty() => {
+                match joined {
+                    Ok((way, address, Ok(carrier))) => {
+                        drop(direct_cancel_tx);
+                        lookups.abort_all();
+                        attempts.abort_all();
+                        return Some(StagedDialWinner {
+                            way: StagedWay::Direct(way),
+                            resolved_address: Some(address),
+                            carrier,
+                        });
+                    }
+                    Ok((_way, _address, Err(failure))) => {
+                        failures
+                            .lock()
+                            .expect("failures lock not poisoned")
+                            .record_failure(false, &failure.kind);
+                        // Fast failure frees a slot immediately without waiting
+                        // out the stagger interval.
+                        next_stagger = None;
+                    }
+                    Err(_) => {
+                        next_stagger = None;
+                    }
+                }
+            }
+            Some(joined) = lookups.join_next(), if !lookups.is_empty() => {
+                if let Ok((way, ResolveOutcome::Resolved(addrs))) = joined {
+                    let host = match &way {
+                        StagedDirectWay::Hostname(ep) => Some(ep.host.clone()),
+                        StagedDirectWay::Ip(_) => None,
+                    };
+                    for addr in addrs {
+                        enqueue_target(
+                            way.clone(),
+                            host.clone(),
+                            addr,
+                            &dialer.proxies,
+                            &mut seen_targets,
+                            &mut ready_targets,
+                        );
+                    }
+                }
+            }
+            () = async {
+                if let Some(sleep) = next_stagger.as_mut() {
+                    sleep.await;
+                }
+            }, if stagger_active => {
+                next_stagger = None;
+            }
+        }
+    }
+}
+
+async fn dial_one_direct_target(
+    target: &ReadyDirectTarget,
+    tls: &PinnedTls,
+    dialer: &WayDialer,
+    mut interest: watch::Receiver<()>,
+) -> Result<Carrier, ConnectFailure> {
+    let proxy = match &target.hostname {
+        Some(host) => dialer
+            .proxies
+            .for_hostname_and_address(host, target.address),
+        None => dialer.proxies.for_address(target.address),
+    };
+    let upgrade_interest = interest.clone();
+    let connecting = async {
+        let stream = open_direct_socket(target.address, proxy, dialer.direct_address_policy)
+            .await
+            .map_err(ConnectFailure::from_open_error)?;
+        upgrade_stream_to_carrier(stream, tls, dialer, upgrade_interest).await
+    };
+    tokio::select! {
+        biased;
+        () = async { while interest.changed().await.is_ok() {} } => {
+            Err(ConnectFailure::connection_failed(crate::no_longer_wanted()))
+        }
+        result = connecting => result,
+    }
+}
+
+async fn dial_relay_side(
+    relay_ways: Vec<String>,
+    tls: PinnedTls,
+    dialer: WayDialer,
+    failures: Arc<StdMutex<AttemptFailures>>,
+    dial_interest: Arc<watch::Sender<()>>,
+) -> Option<StagedDialWinner> {
+    for relay in relay_ways {
+        let interest = dial_interest.subscribe();
+        let way = Way::Relay(relay.clone());
+        match open_connection(&way, &dialer, Wanted(interest.clone()))
+            .await
+            .map_err(ConnectFailure::from_open_error)
+        {
+            Ok(stream) => match upgrade_stream_to_carrier(stream, &tls, &dialer, interest).await {
+                Ok(carrier) => {
+                    return Some(StagedDialWinner {
+                        way: StagedWay::Relay(relay),
+                        resolved_address: None,
+                        carrier,
+                    });
+                }
+                Err(failure) => {
+                    failures
+                        .lock()
+                        .expect("failures lock not poisoned")
+                        .record_failure(false, &failure.kind);
+                }
+            },
+            Err(failure) => {
+                failures
+                    .lock()
+                    .expect("failures lock not poisoned")
+                    .record_failure(false, &failure.kind);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    struct ScriptedResolver {
+        calls: AtomicUsize,
+        seen_hosts: StdMutex<Vec<(String, u16)>>,
+        delay: Duration,
+        responses: StdMutex<VecDeque<std::io::Result<Vec<SocketAddr>>>>,
+    }
+
+    impl ScriptedResolver {
+        fn new(delay: Duration, responses: Vec<std::io::Result<Vec<SocketAddr>>>) -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                seen_hosts: StdMutex::new(Vec::new()),
+                delay,
+                responses: StdMutex::new(responses.into()),
+            }
+        }
+    }
+
+    impl HostResolver for ScriptedResolver {
+        fn lookup(
+            &self,
+            ascii_host: &str,
+            port: u16,
+        ) -> BoxFuture<'static, std::io::Result<Vec<SocketAddr>>> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            self.seen_hosts
+                .lock()
+                .unwrap()
+                .push((ascii_host.to_owned(), port));
+            let delay = self.delay;
+            let next = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Ok(Vec::new()));
+            Box::pin(async move {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                next
+            })
+        }
+    }
+
+    #[test]
+    fn filters_deduplicates_normalizes_and_interleaves_up_to_16_without_family_starvation() {
+        let port = NonZeroU16::new(7777).unwrap();
+        let mut raw = vec![
+            // Ineligible entries must be dropped:
+            SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 7777, 0, 3)),
+            "169.254.1.2:7777".parse().unwrap(),
+            "127.0.0.1:7777".parse().unwrap(),
+            "0.0.0.0:7777".parse().unwrap(),
+            "224.0.0.1:7777".parse().unwrap(),
+            "255.255.255.255:7777".parse().unwrap(),
+            // Scoped global IPv6 must also be dropped:
+            SocketAddr::V6(SocketAddrV6::new(
+                "2001:db8::99".parse().unwrap(),
+                7777,
+                0,
+                2,
+            )),
+            // Mapped IPv4 normalizes and deduplicates with literal IPv4:
+            "[::ffff:198.51.100.1]:7777".parse().unwrap(),
+            "198.51.100.1:7777".parse().unwrap(),
+        ];
+        // Add 20 more IPv4s BEFORE 2 IPv6s to prove IPv6 is NOT starved by a
+        // naive pre-interleave 16-entry truncation.
+        for i in 2..=21u8 {
+            raw.push(format!("198.51.100.{i}:9999").parse().unwrap());
+        }
+        raw.push("[2001:db8::1]:9999".parse().unwrap());
+        raw.push("[2001:db8::2]:9999".parse().unwrap());
+        // Duplicate IPv6:
+        raw.push("[2001:db8::1]:9999".parse().unwrap());
+
+        let result = filter_dedup_interleave_resolved(
+            &raw,
+            port,
+            DirectAddressPolicy::STANDARD,
+            MAX_RESOLVED_ADDRESSES_PER_NAME,
+        );
+
+        assert_eq!(result.len(), 16);
+        // First eligible was IPv4 (normalized mapped 198.51.100.1), interleaved
+        // with the two IPv6 addresses at indices 1 and 3, and all ports forced
+        // to the target TCP port 7777.
+        assert_eq!(result[0], "198.51.100.1:7777".parse().unwrap());
+        assert_eq!(result[1], "[2001:db8::1]:7777".parse().unwrap());
+        assert_eq!(result[2], "198.51.100.2:7777".parse().unwrap());
+        assert_eq!(result[3], "[2001:db8::2]:7777".parse().unwrap());
+        assert_eq!(result[4], "198.51.100.3:7777".parse().unwrap());
+        assert!(result.iter().all(|addr| addr.port() == 7777));
+    }
+
+    #[test]
+    fn interleaves_starting_with_ipv6_when_os_prefers_ipv6() {
+        let port = NonZeroU16::new(8443).unwrap();
+        let raw = vec![
+            "[2001:db8::1]:8443".parse().unwrap(),
+            "[2001:db8::2]:8443".parse().unwrap(),
+            "198.51.100.1:8443".parse().unwrap(),
+            "198.51.100.2:8443".parse().unwrap(),
+        ];
+        let result = filter_dedup_interleave_resolved(
+            &raw,
+            port,
+            DirectAddressPolicy::STANDARD,
+            MAX_RESOLVED_ADDRESSES_PER_NAME,
+        );
+        assert_eq!(
+            result,
+            vec![
+                "[2001:db8::1]:8443".parse().unwrap(),
+                "198.51.100.1:8443".parse().unwrap(),
+                "[2001:db8::2]:8443".parse().unwrap(),
+                "198.51.100.2:8443".parse().unwrap(),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resolve_preserves_absolute_lookup_times_out_fails_empties_and_cancels() {
+        let port = NonZeroU16::new(7777).unwrap();
+        let abs_host = DirectHostname::parse("Büro.Example.").unwrap();
+        let limits = DirectDialLimits {
+            lookup_timeout: Duration::from_millis(50),
+            ..Default::default()
+        };
+
+        // 1. Absolute IDNA lookup passes trailing-dot punycode to OS resolver
+        //    and returns fresh results on each dial (zero retention).
+        let resolver = ScriptedResolver::new(
+            Duration::ZERO,
+            vec![
+                Ok(vec!["198.51.100.10:7777".parse().unwrap()]),
+                Ok(vec!["198.51.100.20:7777".parse().unwrap()]),
+            ],
+        );
+        let (tx, _) = watch::channel(());
+        let first = resolve_hostname_for_dial(
+            &resolver,
+            &abs_host,
+            port,
+            DirectAddressPolicy::STANDARD,
+            limits,
+            Wanted::while_held(&tx),
+        )
+        .await;
+        let second = resolve_hostname_for_dial(
+            &resolver,
+            &abs_host,
+            port,
+            DirectAddressPolicy::STANDARD,
+            limits,
+            Wanted::while_held(&tx),
+        )
+        .await;
+        assert!(matches!(
+            first,
+            ResolveOutcome::Resolved(ref addrs) if addrs == &["198.51.100.10:7777".parse().unwrap()]
+        ));
+        assert!(matches!(
+            second,
+            ResolveOutcome::Resolved(ref addrs) if addrs == &["198.51.100.20:7777".parse().unwrap()]
+        ));
+        assert_eq!(resolver.calls.load(Ordering::Acquire), 2);
+        assert_eq!(
+            *resolver.seen_hosts.lock().unwrap(),
+            vec![
+                ("xn--bro-hoa.example.".to_owned(), 7777),
+                ("xn--bro-hoa.example.".to_owned(), 7777),
+            ]
+        );
+
+        // 2. Empty and all-ineligible results yield ResolveOutcome::Empty.
+        let empty_resolver = ScriptedResolver::new(
+            Duration::ZERO,
+            vec![
+                Ok(Vec::new()),
+                Ok(vec![
+                    "169.254.1.2:7777".parse().unwrap(),
+                    "[fe80::1]:7777".parse().unwrap(),
+                    "127.0.0.1:7777".parse().unwrap(),
+                ]),
+            ],
+        );
+        assert!(matches!(
+            resolve_hostname_for_dial(
+                &empty_resolver,
+                &abs_host,
+                port,
+                DirectAddressPolicy::STANDARD,
+                limits,
+                Wanted::while_held(&tx),
+            )
+            .await,
+            ResolveOutcome::Empty
+        ));
+        assert!(matches!(
+            resolve_hostname_for_dial(
+                &empty_resolver,
+                &abs_host,
+                port,
+                DirectAddressPolicy::STANDARD,
+                limits,
+                Wanted::while_held(&tx),
+            )
+            .await,
+            ResolveOutcome::Empty
+        ));
+
+        // 3. OS lookup error yields ResolveOutcome::Failed.
+        let failing_resolver = ScriptedResolver::new(
+            Duration::ZERO,
+            vec![Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "nxdomain",
+            ))],
+        );
+        assert!(matches!(
+            resolve_hostname_for_dial(
+                &failing_resolver,
+                &abs_host,
+                port,
+                DirectAddressPolicy::STANDARD,
+                limits,
+                Wanted::while_held(&tx),
+            )
+            .await,
+            ResolveOutcome::Failed(_)
+        ));
+
+        // 4. Slow lookup exceeding injectable timeout yields TimedOut.
+        let slow_resolver = ScriptedResolver::new(
+            Duration::from_secs(5),
+            vec![Ok(vec!["198.51.100.10:7777".parse().unwrap()])],
+        );
+        assert!(matches!(
+            resolve_hostname_for_dial(
+                &slow_resolver,
+                &abs_host,
+                port,
+                DirectAddressPolicy::STANDARD,
+                limits,
+                Wanted::while_held(&tx),
+            )
+            .await,
+            ResolveOutcome::TimedOut
+        ));
+
+        // 5. Dropping Wanted cancels an in-flight lookup immediately.
+        let (cancel_tx, _) = watch::channel(());
+        let cancel_wanted = Wanted::while_held(&cancel_tx);
+        let hang_resolver = Arc::new(ScriptedResolver::new(
+            Duration::from_secs(5),
+            vec![Ok(vec!["198.51.100.10:7777".parse().unwrap()])],
+        ));
+        let host_clone = abs_host.clone();
+        let task = tokio::spawn(async move {
+            resolve_hostname_for_dial(
+                hang_resolver.as_ref(),
+                &host_clone,
+                port,
+                DirectAddressPolicy::STANDARD,
+                limits,
+                cancel_wanted,
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        drop(cancel_tx);
+        assert!(matches!(task.await.unwrap(), ResolveOutcome::Cancelled));
+    }
+
+    #[test]
+    fn proxy_policy_matches_hostname_idna_absolute_and_resolved_ip_exemptions() {
+        let host = DirectHostname::parse("Büro.Example.").unwrap();
+        let local_host = DirectHostname::parse("workstation.local").unwrap();
+        let public_ip: SocketAddr = "198.51.100.10:7777".parse().unwrap();
+        let private_ip: SocketAddr = "192.168.1.20:7777".parse().unwrap();
+
+        // Proxy applies when neither hostname nor resolved IP is in NO_PROXY.
+        let proxies = DirectProxies::given("http://127.0.0.1:3128", "");
+        assert!(proxies.for_hostname_and_address(&host, public_ip).is_some());
+
+        // NO_PROXY matching canonical ASCII hostname exempts even an absolute
+        // trailing-dot IDNA name.
+        let exempt_by_host = DirectProxies::given("http://127.0.0.1:3128", "xn--bro-hoa.example");
+        assert!(
+            exempt_by_host
+                .for_hostname_and_address(&host, public_ip)
+                .is_none()
+        );
+
+        // NO_PROXY matching `.local` exempts `.local` hostnames.
+        let exempt_local = DirectProxies::given("http://127.0.0.1:3128", ".local");
+        assert!(
+            exempt_local
+                .for_hostname_and_address(&local_host, private_ip)
+                .is_none()
+        );
+
+        // NO_PROXY matching resolved IP CIDR exempts even when hostname is not listed.
+        let exempt_by_ip = DirectProxies::given("http://127.0.0.1:3128", "192.168.0.0/16");
+        assert!(
+            exempt_by_ip
+                .for_hostname_and_address(&host, private_ip)
+                .is_none()
+        );
+        assert!(
+            exempt_by_ip
+                .for_hostname_and_address(&host, public_ip)
+                .is_some()
+        );
+    }
+}

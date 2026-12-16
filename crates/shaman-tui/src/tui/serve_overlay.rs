@@ -1931,4 +1931,107 @@ mod tests {
             .expect("picker can still issue WSL invite when direct scan failed/overflowed");
         assert_eq!(issued.ways, vec![wsl_way]);
     }
+
+    #[test]
+    fn staged_serve_and_preview_fixtures_cover_persistent_invite_only_bare_and_explicit_ports() {
+        use shaman_pairing::{
+            DirectAddressPolicy, DirectPorts, HostnameOrigin, HostnameSpec, ManualIpEndpoint,
+            StagedDirectWay, StagedInvitePreview, StagedOffer, StagedOfferInput, StagedWay,
+            invite_v2::IdentityPin,
+        };
+
+        // Persistent configured hostnames in `/serve`:
+        // - bare `Büro.Example` follows listener rebinds (7777 -> 9001)
+        // - explicit `Edge.Example.:443` stays TCP-only on 443 and never infers UDP
+        let persistent = vec![
+            HostnameSpec::parse("Büro.Example").unwrap(),
+            HostnameSpec::parse("Edge.Example.:443").unwrap(),
+        ];
+        // One-invite manual extras:
+        // - bare `workstation.local` takes the listener port at issuance
+        // - explicit manual IP `198.51.100.10:8443` stays TCP-only
+        let invite_only = vec![HostnameSpec::parse("workstation.local").unwrap()];
+        let manual_ips = vec![
+            ManualIpEndpoint::parse("198.51.100.10:8443", DirectAddressPolicy::STANDARD).unwrap(),
+        ];
+
+        let offer_at_7777 = StagedOffer::build(&StagedOfferInput {
+            listener_ports: Some(DirectPorts::from_tcp(7777).unwrap()),
+            automatic_ips: vec!["192.168.1.20:7777".parse().unwrap()],
+            persistent_hostnames: persistent.clone(),
+            omit_automatic_direct: false,
+            invite_only_hostnames: invite_only.clone(),
+            manual_ips: manual_ips.clone(),
+            relays: vec!["https://relay.example".to_owned()],
+            wsl_port: Some(4096),
+            policy: DirectAddressPolicy::STANDARD,
+        })
+        .unwrap();
+
+        let displayed = offer_at_7777.display_entries();
+        assert_eq!(displayed[0].address, "192.168.1.20:7777");
+        assert_eq!(displayed[0].origin, "automatic");
+        assert_eq!(displayed[1].address, "Büro.Example:7777");
+        assert_eq!(displayed[1].origin, "persistent");
+        assert_eq!(displayed[1].port_note, Some("follows listener"));
+        assert_eq!(displayed[2].address, "Edge.Example.:443");
+        assert_eq!(displayed[2].origin, "persistent");
+        assert_eq!(displayed[2].port_note, Some("explicit TCP"));
+        assert_eq!(displayed[3].address, "198.51.100.10:8443");
+        assert_eq!(displayed[3].origin, "manual");
+        assert_eq!(displayed[3].port_note, Some("explicit TCP"));
+        assert_eq!(displayed[4].address, "workstation.local:7777");
+        assert_eq!(displayed[4].origin, "invite_only");
+        assert_eq!(displayed[4].port_note, Some("follows listener"));
+
+        // After a listener rebind to 9001 (even if future Phase 2 UDP 9002 opens),
+        // bare names follow the listener while explicit forwarded ports stay fixed
+        // and TCP-only.
+        let offer_at_9001 = StagedOffer::build(&StagedOfferInput {
+            listener_ports: Some(DirectPorts::from_dual(9001, 9002).unwrap()),
+            automatic_ips: vec!["192.168.1.20:9001".parse().unwrap()],
+            persistent_hostnames: persistent,
+            omit_automatic_direct: false,
+            invite_only_hostnames: invite_only,
+            manual_ips,
+            relays: vec![],
+            wsl_port: None,
+            policy: DirectAddressPolicy::STANDARD,
+        })
+        .unwrap();
+        assert!(matches!(
+            &offer_at_9001.ways[1],
+            StagedWay::Direct(StagedDirectWay::Hostname(ep))
+                if ep.host.display() == "Büro.Example"
+                    && ep.origin == HostnameOrigin::Persistent
+                    && ep.ports == DirectPorts::from_dual(9001, 9002).unwrap()
+        ));
+        assert!(matches!(
+            &offer_at_9001.ways[2],
+            StagedWay::Direct(StagedDirectWay::Hostname(ep))
+                if ep.host.display() == "Edge.Example."
+                    && ep.origin == HostnameOrigin::Persistent
+                    && ep.ports == DirectPorts::from_tcp(443).unwrap()
+                    && !ep.ports.has_udp()
+        ));
+
+        // Invite preview preserves spelling and keeps the suggested display name
+        // strictly display-only (never added to dialable ways).
+        let pin = IdentityPin::from_bytes([0x55; 32]);
+        let preview =
+            StagedInvitePreview::from_offer("machine-display.example", pin, &offer_at_7777);
+        assert_eq!(preview.suggested_name, "machine-display.example");
+        assert!(
+            preview
+                .ways
+                .iter()
+                .all(|w| !w.address.contains("machine-display.example"))
+        );
+        assert!(
+            preview
+                .ways
+                .iter()
+                .any(|w| w.address == "Büro.Example:7777")
+        );
+    }
 }

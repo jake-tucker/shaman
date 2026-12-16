@@ -1283,4 +1283,80 @@ mod tests {
         assert_eq!(printed.kind, "wsl");
         assert_eq!(printed.address, 0x5348_0001u32.to_string());
     }
+
+    #[test]
+    fn staged_cli_serve_invite_fixtures_parse_repeatable_hostnames_and_manual_endpoints() {
+        use shaman_pairing::{
+            DirectAddressPolicy, DirectPorts, HostnameSpec, ManualEndpoint, ManualIpEndpoint,
+            StagedOffer, StagedOfferError, StagedOfferInput,
+        };
+
+        // Repeatable `--hostname HOST[:PORT]` + manual IP endpoint + `--no-addresses`
+        // omits automatic listener IPs and persistent names while keeping explicit
+        // invite-only extras and preserving original spelling for CLI output.
+        let cli_hostnames = ["Workstation", "Büro.Example.", "Edge.Example:443"]
+            .into_iter()
+            .map(|raw| HostnameSpec::parse(raw).unwrap())
+            .collect::<Vec<_>>();
+        let manual_ip =
+            ManualIpEndpoint::parse("198.51.100.10:8443", DirectAddressPolicy::STANDARD).unwrap();
+
+        let offer = StagedOffer::build(&StagedOfferInput {
+            listener_ports: Some(DirectPorts::from_tcp(7777).unwrap()),
+            automatic_ips: vec!["192.168.1.20:7777".parse().unwrap()],
+            persistent_hostnames: vec![HostnameSpec::parse("persistent.example").unwrap()],
+            omit_automatic_direct: true,
+            invite_only_hostnames: cli_hostnames,
+            manual_ips: vec![manual_ip],
+            relays: vec![],
+            wsl_port: None,
+            policy: DirectAddressPolicy::STANDARD,
+        })
+        .unwrap();
+
+        let displayed = offer.display_entries();
+        let addresses: Vec<&str> = displayed
+            .iter()
+            .map(|entry| entry.address.as_str())
+            .collect();
+        assert_eq!(
+            addresses,
+            vec![
+                "198.51.100.10:8443",
+                "Workstation:7777",
+                "Büro.Example.:7777",
+                "Edge.Example:443",
+            ]
+        );
+        assert!(
+            displayed
+                .iter()
+                .all(|entry| matches!(entry.origin, "manual" | "invite_only")),
+            "--no-addresses must omit automatic IPs and persistent hostnames from this invite"
+        );
+
+        // Unified manual endpoint CLI parsing accepts eligible IPs & hostnames
+        // while rejecting URLs and disguised IPs.
+        assert!(matches!(
+            ManualEndpoint::parse("[2001:db8::1]:7777", DirectAddressPolicy::STANDARD),
+            Ok(ManualEndpoint::Ip(_))
+        ));
+        assert!(
+            ManualEndpoint::parse("https://edge.example:443", DirectAddressPolicy::STANDARD)
+                .is_err()
+        );
+        assert!(ManualEndpoint::parse("2130706433:7777", DirectAddressPolicy::STANDARD).is_err());
+
+        // Bare `--hostname` while listener is closed returns an explicit remedy.
+        let closed_err = StagedOffer::build(&StagedOfferInput {
+            listener_ports: None,
+            invite_only_hostnames: vec![HostnameSpec::parse("workstation.local").unwrap()],
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(matches!(
+            closed_err,
+            StagedOfferError::ListenerClosedForBareHostname { .. }
+        ));
+    }
 }

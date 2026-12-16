@@ -6350,6 +6350,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "idna",
  "libc",
  "rcgen",
  "reqwest",

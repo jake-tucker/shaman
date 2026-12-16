@@ -58,7 +58,7 @@ use super::{
     relay_refusal, small_answer,
 };
 use crate::{
-    DirectAddressPolicy, canonical_relay,
+    DirectAddressPolicy, DirectHostname, canonical_relay,
     protocol::{SessionError, SessionErrorCode, Way},
 };
 
@@ -121,10 +121,81 @@ impl DirectProxies {
         self.rules
             .intercept(&format!("https://{address}").parse().ok()?)
     }
+
+    /// The proxy a connection to `host` on `port` would use before resolution,
+    /// matching against the canonical ASCII host without any trailing root dot.
+    pub fn for_hostname(&self, host: &DirectHostname, port: u16) -> Option<Intercept> {
+        self.rules.intercept(
+            &format!("https://{}:{port}", host.proxy_match_host())
+                .parse()
+                .ok()?,
+        )
+    }
+
+    /// The proxy a socket to `host` resolved to `address` is tunnelled through,
+    /// where one is.
+    ///
+    /// Exempts the connection whenever `NO_PROXY` matches either the hostname
+    /// itself or the resolved IP address, and honours `self.loopback` for
+    /// resolved loopback addresses.
+    pub fn for_hostname_and_address(
+        &self,
+        host: &DirectHostname,
+        address: SocketAddr,
+    ) -> Option<Intercept> {
+        let host_proxy = self.for_hostname(host, address.port())?;
+        let _addr_proxy = self.for_address(address)?;
+        Some(host_proxy)
+    }
 }
 
 /// A held client a Serving Server is asked through.
 pub type StrongClient = Arc<PairingHttpClient>;
+
+/// Opens a TCP socket to an eligible direct `address`, tunnelling through
+/// `proxy` when one applies. Only plain `http` proxies are tunnelled through;
+/// any other proxy scheme fails before anything is dialled without leaking the
+/// proxy URL or credentials.
+pub(crate) async fn open_direct_socket(
+    address: SocketAddr,
+    proxy: Option<Intercept>,
+    policy: DirectAddressPolicy,
+) -> std::io::Result<Box<dyn ByteStream>> {
+    let address = policy.normalize_socket_addr(address).map_err(|reason| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("direct address {address} is not eligible: {reason}"),
+        )
+    })?;
+    let target = format!("https://{address}")
+        .parse::<Uri>()
+        .map_err(std::io::Error::other)?;
+    let socket = match proxy {
+        Some(proxy) => {
+            // TLS to a proxy is never built, so an `https` proxy would
+            // be sent its credentials in the clear, and a SOCKS proxy
+            // speaks no CONNECT. Neither is dialled, and the refusal
+            // names the scheme alone, never the proxy's URL.
+            let scheme = proxy.uri().scheme_str().unwrap_or_default();
+            if scheme != "http" {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    format!(
+                        "a direct way is tunnelled through an `http` proxy alone, and \
+                         the one named for it is `{scheme}`"
+                    ),
+                ));
+            }
+            let mut tunnel = Tunnel::new(proxy.uri().clone(), direct_dialer());
+            if let Some(credentials) = proxy.basic_auth() {
+                tunnel = tunnel.with_auth(credentials.clone());
+            }
+            connected(tunnel, target).await?
+        }
+        None => connected(direct_dialer(), target).await?,
+    };
+    Ok(Box::new(socket.into_inner()))
+}
 
 /// Obtains a connection to the Serving Server `way` reaches, as `dialer`
 /// dials it: the byte stream the Pairing's pinned-key TLS, and everything
@@ -140,7 +211,7 @@ pub async fn open_connection(
 ) -> std::io::Result<Box<dyn ByteStream>> {
     match way {
         Way::Direct(address) => {
-            let address = dialer
+            let normalized = dialer
                 .direct_address_policy
                 .normalize_socket_addr(*address)
                 .map_err(|reason| {
@@ -149,34 +220,12 @@ pub async fn open_connection(
                         format!("direct address {address} is not eligible: {reason}"),
                     )
                 })?;
-            let target = format!("https://{address}")
-                .parse::<Uri>()
-                .map_err(std::io::Error::other)?;
-            let socket = match dialer.proxies.for_address(address) {
-                Some(proxy) => {
-                    // TLS to a proxy is never built, so an `https` proxy would
-                    // be sent its credentials in the clear, and a SOCKS proxy
-                    // speaks no CONNECT. Neither is dialled, and the refusal
-                    // names the scheme alone, never the proxy's URL.
-                    let scheme = proxy.uri().scheme_str().unwrap_or_default();
-                    if scheme != "http" {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::Unsupported,
-                            format!(
-                                "a direct way is tunnelled through an `http` proxy alone, and \
-                                 the one named for it is `{scheme}`"
-                            ),
-                        ));
-                    }
-                    let mut tunnel = Tunnel::new(proxy.uri().clone(), direct_dialer());
-                    if let Some(credentials) = proxy.basic_auth() {
-                        tunnel = tunnel.with_auth(credentials.clone());
-                    }
-                    connected(tunnel, target).await?
-                }
-                None => connected(direct_dialer(), target).await?,
-            };
-            Ok(Box::new(socket.into_inner()))
+            open_direct_socket(
+                normalized,
+                dialer.proxies.for_address(normalized),
+                dialer.direct_address_policy,
+            )
+            .await
         }
         Way::Wsl { port } => {
             if !dialer.wsl.can_dial() {
@@ -1331,6 +1380,128 @@ impl Drop for WaitingOnConnection {
     }
 }
 
+/// Runs fresh attempt-scoped pinned PQ mTLS 1.3 and HTTP/2 startup over an
+/// already-opened `connection`, cancelling immediately if `interest` ends.
+///
+/// Shared by both the active [`WayConnector`] path and the staged hostname/direct
+/// dialler so both enforce the exact same fresh verifier, pin verification,
+/// ALPN, liveness, and HTTP/2 setup.
+pub(crate) async fn upgrade_stream_to_carrier(
+    connection: Box<dyn ByteStream>,
+    tls: &PinnedTls,
+    dialer: &WayDialer,
+    mut interest: watch::Receiver<()>,
+) -> std::result::Result<Carrier, ConnectFailure> {
+    let upgrading = async {
+        let paired = finish_pinned_tls(connection, tls, dialer.handshake_timeout).await?;
+        start_h2_carrier(paired, dialer.keepalive, dialer.handshake_timeout).await
+    };
+    tokio::select! {
+        biased;
+        () = async { while interest.changed().await.is_ok() {} } => {
+            Err(ConnectFailure::connection_failed(no_longer_wanted()))
+        }
+        carrier = upgrading => carrier,
+    }
+}
+
+async fn finish_pinned_tls(
+    connection: Box<dyn ByteStream>,
+    tls: &PinnedTls,
+    handshake_timeout: tokio::time::Duration,
+) -> std::result::Result<PairedConnection, ConnectFailure> {
+    let attempt_tls = tls
+        .for_attempt()
+        .map_err(|err| ConnectFailure::connection_failed(std::io::Error::other(err)))?;
+    let server_name = ServerName::try_from(SERVING_IDENTITY_NAME)
+        .expect("the Serving identity's name is a TLS server name");
+    let sign_ctx = SignContext::local().with_budget(handshake_timeout);
+    let paired = tokio::time::timeout(
+        handshake_timeout,
+        pq_tls_connect_with_context(&attempt_tls.tls, server_name, connection, sign_ctx),
+    )
+    .await
+    .map_err(|_| {
+        ConnectFailure::connection_failed(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "the Pairing's TLS handshake did not finish in time",
+        ))
+    })?
+    .map_err(|err| ConnectFailure::from_peer_auth(attempt_tls.verifier.last_failure(), err))?;
+    let server = AuthenticatedServerConnection::from_client_connection(
+        paired.get_ref().1,
+        &tls.expected_pin(),
+    )
+    .map_err(|err| {
+        ConnectFailure::from_connection_auth(attempt_tls.verifier.last_failure(), err)
+    })?;
+    Ok(PairedConnection {
+        stream: paired,
+        server,
+    })
+}
+
+async fn start_h2_carrier(
+    paired: PairedConnection,
+    keepalive: Keepalive,
+    startup: tokio::time::Duration,
+) -> std::result::Result<Carrier, ConnectFailure> {
+    if paired.stream.get_ref().1.alpn_protocol() != Some(MULTIPLEXED) {
+        return Err(ConnectFailure::connection_failed(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the Serving Server would not carry what is asked of it together",
+        )));
+    }
+    let server = paired.server.clone();
+    let (transport, liveness) = Liveness::watch(paired, Preface::of_server());
+    // Given up, whatever it holds, unless it comes to stand.
+    let unless_standing = GivenUpUnlessKept(Some(liveness.clone()));
+    let mut client = http2::Builder::new(TokioExecutor::new());
+    client
+        .timer(TokioTimer::new())
+        .keep_alive_interval(keepalive.interval)
+        .keep_alive_timeout(keepalive.timeout)
+        .keep_alive_while_idle(true)
+        .initial_stream_window_size(STREAM_WINDOW)
+        .initial_connection_window_size(CONNECTION_WINDOW)
+        .max_send_buf_size(STREAM_WINDOW as usize);
+    let (sender, connection) =
+        tokio::time::timeout(startup, client.handshake(TokioIo::new(transport)))
+            .await
+            .map_err(|_| {
+                ConnectFailure::connection_failed(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "HTTP/2 over the connection did not begin in time",
+                ))
+            })?
+            .map_err(|err| ConnectFailure::connection_failed(std::io::Error::other(err)))?;
+    // The connection ends once nothing can ask over it any longer and
+    // what it carries has ended, or as it fails, and its places close
+    // with it, so nothing waits on one any longer.
+    let places = Arc::new(tokio::sync::Semaphore::new(STREAMS_AT_ONCE as usize));
+    let closing = places.clone();
+    tokio::spawn(async move {
+        let _ = connection.await;
+        closing.close();
+    });
+    // It stands once the Serving Server has begun HTTP/2 over it too, and
+    // from then on is let go once the Serving Server is judged gone.
+    liveness
+        .begun_within(startup)
+        .await
+        .map_err(ConnectFailure::connection_failed)?;
+    unless_standing.keep();
+    let watched = liveness.clone();
+    tokio::spawn(async move { watched.lost(startup, keepalive).await });
+    Ok(Carrier {
+        sender,
+        places,
+        standing: false,
+        liveness: Some(liveness),
+        server,
+    })
+}
+
 /// Makes a way's connection as `connector` connects — dialled to a direct
 /// way, or joined at a Relay way's Relay, with the pinned-key TLS run over
 /// it — and has it carry HTTP/2, as the Serving Server agreed in that
@@ -1341,64 +1512,12 @@ pub async fn make_connection(
     let mut interest = connector.interest.clone();
     let making = async {
         let paired = connector.connect().await?;
-        if paired.stream.get_ref().1.alpn_protocol() != Some(MULTIPLEXED) {
-            return Err(ConnectFailure::connection_failed(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "the Serving Server would not carry what is asked of it together",
-            )));
-        }
-        let server = paired.server.clone();
-        let (keepalive, startup) = (
+        start_h2_carrier(
+            paired,
             connector.dialer.keepalive,
             connector.dialer.handshake_timeout,
-        );
-        let (transport, liveness) = Liveness::watch(paired, Preface::of_server());
-        // Given up, whatever it holds, unless it comes to stand.
-        let unless_standing = GivenUpUnlessKept(Some(liveness.clone()));
-        let mut client = http2::Builder::new(TokioExecutor::new());
-        client
-            .timer(TokioTimer::new())
-            .keep_alive_interval(keepalive.interval)
-            .keep_alive_timeout(keepalive.timeout)
-            .keep_alive_while_idle(true)
-            .initial_stream_window_size(STREAM_WINDOW)
-            .initial_connection_window_size(CONNECTION_WINDOW)
-            .max_send_buf_size(STREAM_WINDOW as usize);
-        let (sender, connection) =
-            tokio::time::timeout(startup, client.handshake(TokioIo::new(transport)))
-                .await
-                .map_err(|_| {
-                    ConnectFailure::connection_failed(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "HTTP/2 over the connection did not begin in time",
-                    ))
-                })?
-                .map_err(|err| ConnectFailure::connection_failed(std::io::Error::other(err)))?;
-        // The connection ends once nothing can ask over it any longer and
-        // what it carries has ended, or as it fails, and its places close
-        // with it, so nothing waits on one any longer.
-        let places = Arc::new(tokio::sync::Semaphore::new(STREAMS_AT_ONCE as usize));
-        let closing = places.clone();
-        tokio::spawn(async move {
-            let _ = connection.await;
-            closing.close();
-        });
-        // It stands once the Serving Server has begun HTTP/2 over it too, and
-        // from then on is let go once the Serving Server is judged gone.
-        liveness
-            .begun_within(startup)
-            .await
-            .map_err(ConnectFailure::connection_failed)?;
-        unless_standing.keep();
-        let watched = liveness.clone();
-        tokio::spawn(async move { watched.lost(startup, keepalive).await });
-        Ok(Carrier {
-            sender,
-            places,
-            standing: false,
-            liveness: Some(liveness),
-            server,
-        })
+        )
+        .await
     };
     tokio::select! {
         biased;
@@ -1434,38 +1553,7 @@ impl WayConnector {
                 open_connection(&self.way, &self.dialer, Wanted(self.interest.clone()))
                     .await
                     .map_err(ConnectFailure::from_open_error)?;
-            let attempt_tls = self
-                .tls
-                .for_attempt()
-                .map_err(|err| ConnectFailure::connection_failed(std::io::Error::other(err)))?;
-            let server_name = ServerName::try_from(SERVING_IDENTITY_NAME)
-                .expect("the Serving identity's name is a TLS server name");
-            let sign_ctx = SignContext::local().with_budget(self.dialer.handshake_timeout);
-            let paired = tokio::time::timeout(
-                self.dialer.handshake_timeout,
-                pq_tls_connect_with_context(&attempt_tls.tls, server_name, connection, sign_ctx),
-            )
-            .await
-            .map_err(|_| {
-                ConnectFailure::connection_failed(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "the Pairing's TLS handshake did not finish in time",
-                ))
-            })?
-            .map_err(|err| {
-                ConnectFailure::from_peer_auth(attempt_tls.verifier.last_failure(), err)
-            })?;
-            let server = AuthenticatedServerConnection::from_client_connection(
-                paired.get_ref().1,
-                &self.tls.expected_pin(),
-            )
-            .map_err(|err| {
-                ConnectFailure::from_connection_auth(attempt_tls.verifier.last_failure(), err)
-            })?;
-            Ok(PairedConnection {
-                stream: paired,
-                server,
-            })
+            finish_pinned_tls(connection, &self.tls, self.dialer.handshake_timeout).await
         };
         // Letting go is heard first, so a connection whose interest has gone
         // makes no more progress, however much is ready to be made.
@@ -1625,10 +1713,16 @@ pub enum PrimaryUnreached {
 impl AttemptFailures {
     /// Records one failed connection attempt's classification for `way`.
     pub fn record(&mut self, way: &Way, kind: &AttemptFailure) {
+        self.record_failure(matches!(way, Way::Wsl { .. }), kind);
+    }
+
+    /// Records one failed connection attempt's classification, marking
+    /// `wrong_pin_on_wsl` only when the failing attempt ran over WSL.
+    pub fn record_failure(&mut self, is_wsl: bool, kind: &AttemptFailure) {
         match kind {
             AttemptFailure::WrongPin { .. } => {
                 self.wrong_pin = true;
-                if matches!(way, Way::Wsl { .. }) {
+                if is_wsl {
                     self.wrong_pin_on_wsl = true;
                 }
             }

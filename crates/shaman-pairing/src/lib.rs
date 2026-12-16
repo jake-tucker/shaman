@@ -53,6 +53,8 @@ use crate::protocol::{
 mod client;
 pub mod compression;
 pub mod direct_address;
+pub mod direct_hostname;
+pub mod direct_resolver;
 pub mod discovery;
 pub mod discovery_store;
 pub mod invite_v2;
@@ -70,11 +72,25 @@ pub use client::SOCKET_USER_TIMEOUT;
 #[cfg(any(test, feature = "test-support"))]
 pub use client::test_enrollment_stand_in::EnrollmentStandIn;
 pub use client::{
-    DeliveryDecision, DeliveryPolicy, PairingHttpClient, SOCKET_KEEPALIVE, SOCKET_KEEPALIVE_PROBES,
-    StrongClient, WayAttempt, enrollment_outcome_unknown,
+    AttemptFailure, AttemptFailures, Carrier, DeliveryDecision, DeliveryPolicy, PairingHttpClient,
+    PinnedTls, PrimaryUnreached, SOCKET_KEEPALIVE, SOCKET_KEEPALIVE_PROBES, StrongClient,
+    WayAttempt, WayDialer, enrollment_outcome_unknown,
 };
 pub use direct_address::{
     DirectAddressPolicy, DirectAddressRejection, MAX_DIRECT_ADDRESSES, is_local_network_direct_ip,
+};
+pub use direct_hostname::{
+    DirectEndpointKey, DirectHostname, DirectHostnameEndpoint, DirectIpEndpoint, DirectPorts,
+    EndpointParseError, HostnameKey, HostnameOrigin, HostnamePortMode, HostnameSpec, IpEndpointKey,
+    IpOrigin, MAX_DIRECT_HOSTNAMES, ManualEndpoint, ManualIpEndpoint, StagedDirectWay,
+    StagedInvitePreview, StagedOffer, StagedOfferError, StagedOfferInput, StagedWay,
+    StagedWayDisplay, deduplicate_for_dialling,
+};
+pub use direct_resolver::{
+    DEFAULT_ADDRESS_ATTEMPT_STAGGER, DEFAULT_DNS_LOOKUP_TIMEOUT, DirectDialLimits, HostResolver,
+    MAX_CONCURRENT_DIRECT_ATTEMPTS, MAX_RESOLVED_ADDRESSES_PER_NAME, OsHostResolver,
+    ResolveOutcome, StagedDialFailed, StagedDialWinner, dial_staged_ways,
+    filter_dedup_interleave_resolved, resolve_hostname_for_dial,
 };
 pub use discovery_store::{
     DiscoveryApplyOutcome, DiscoveryFileWriter, MatchedRemoteDiscovery,
