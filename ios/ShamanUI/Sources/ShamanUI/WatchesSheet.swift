@@ -13,9 +13,9 @@ struct WatchesSheet: View {
     NavigationStack {
       List {
         if let controls = model.frame?.watchControls {
-          if controls.canStart {
-            Section("Watch a workflow run") {
-              TextField("GitHub Actions run URL", text: $url)
+          if let form = controls.start {
+            Section(form.heading) {
+              TextField(form.placeholder, text: $url)
                 .keyboardType(.URL)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
@@ -35,9 +35,9 @@ struct WatchesSheet: View {
             if let detail = list.detail {
               Text(verbatim: detail)
             }
-            Section("Active watches") {
-              if list.rows.isEmpty {
-                Text("No active watches").foregroundStyle(.secondary)
+            Section(list.heading) {
+              if let empty = list.empty {
+                Text(verbatim: empty).foregroundStyle(.secondary)
               }
               ForEach(list.rows, id: \.id) { row in
                 VStack(alignment: .leading, spacing: 5) {

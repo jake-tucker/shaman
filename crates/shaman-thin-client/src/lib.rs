@@ -69,7 +69,7 @@ pub use device::{LocalPhoneIdentityState, ThisDevice};
 pub use drafts::{Draft, GivenBack};
 pub use frame::{
     Bar, BarKind, CeilingBanner, Composer, QueuedPrompt, Review, ReviewOpens, SessionFrame,
-    WatchControls, WatchList, WatchRow,
+    WatchControls, WatchList, WatchRow, WatchStart,
 };
 pub use intervention::{
     AnswerField, ChoiceCard, DecisionKind, DecisionOffer, GivenAnswer, Intervention,

@@ -343,7 +343,7 @@ fn a_workflow_watch_can_be_stopped_without_permission_to_start_one() {
     let top = working();
     let controls = |grant| framed(grant, Some(&top), None).watch_controls;
     let observe = controls(PeerGrantPreset::Observe.grant()).expect("may inspect");
-    assert!(!observe.can_stop && !observe.can_start);
+    assert!(!observe.can_stop && observe.start.is_none());
     let operate = PeerGrant::new(
         PeerCapability::ALL
             .into_iter()
@@ -351,9 +351,12 @@ fn a_workflow_watch_can_be_stopped_without_permission_to_start_one() {
         PostureCeiling::Unrestricted,
     );
     let stop_only = controls(operate).expect("may inspect");
-    assert!(stop_only.can_stop && !stop_only.can_start);
+    assert!(stop_only.can_stop && stop_only.start.is_none());
     let full = controls(PeerGrantPreset::Full.grant()).expect("may inspect");
-    assert!(full.can_start && full.can_stop);
+    assert!(full.can_stop);
+    let start = full.start.expect("may watch a workflow run");
+    assert_eq!(start.heading, "Watch a workflow run");
+    assert_eq!(start.placeholder, "GitHub Actions run URL");
     let beneath = InTree {
         subagent: true,
         ..InTree::default()

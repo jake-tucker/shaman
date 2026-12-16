@@ -2,6 +2,12 @@
   import Foundation
   import ShamanCore
 
+  extension WatchControls {
+    static let fake = WatchControls(
+      start: WatchStart(heading: "Watch a workflow run", placeholder: "GitHub Actions run URL"),
+      canStop: true, list: nil)
+  }
+
   struct FakeShelf: Sendable {
     var expanded = false
     var depth = FakeSession.shelfOpening
@@ -283,7 +289,7 @@
         composer: FakeOpenedSession.composer(
           working: bar?.kind == .working, unreachable: unreachable ? line : nil, steers: steers),
         withheld: nil, queued: [], intervention: nil, tree: nil,
-        watchControls: WatchControls(canStart: true, canStop: true, list: nil), waiting: [], steppedBack: false)
+        watchControls: .fake, waiting: [], steppedBack: false)
     }
 
     static let canned: [FakeSession] =

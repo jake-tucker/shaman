@@ -93,15 +93,24 @@ pub struct SessionFrame {
 /// The actions a phone may take while inspecting server-run watches.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct WatchControls {
-    pub can_start: bool,
+    pub start: Option<WatchStart>,
     pub can_stop: bool,
     /// Present once the server has answered for the open sheet.
     pub list: Option<WatchList>,
 }
 
+/// The run URL field stands only where the phone can start a watch.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct WatchStart {
+    pub heading: String,
+    pub placeholder: String,
+}
+
 /// A snapshot of all server-run watches, including quiet pull requests.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct WatchList {
+    pub heading: String,
+    pub empty: Option<String>,
     pub rows: Vec<WatchRow>,
     pub detail: Option<String>,
 }
@@ -118,6 +127,11 @@ pub struct WatchRow {
 impl From<shaman_protocol::SessionWatches> for WatchList {
     fn from(watches: shaman_protocol::SessionWatches) -> Self {
         Self {
+            heading: "Active watches".to_owned(),
+            empty: watches
+                .watches
+                .is_empty()
+                .then(|| "No active watches".to_owned()),
             rows: watches
                 .watches
                 .into_iter()
@@ -625,11 +639,15 @@ pub(crate) fn frame_of(
                         .is_sidekick_workspace(&snapshot.session.workspace.path)
             })
             .map(|_| WatchControls {
-                can_start: operates
+                start: (operates
                     && above.is_none()
                     && listed
                         .access
-                        .allows(shaman_protocol::PeerCapability::ForgeRead),
+                        .allows(shaman_protocol::PeerCapability::ForgeRead))
+                .then(|| WatchStart {
+                    heading: "Watch a workflow run".to_owned(),
+                    placeholder: "GitHub Actions run URL".to_owned(),
+                }),
                 can_stop: operates,
                 list: local.watches.clone(),
             }),

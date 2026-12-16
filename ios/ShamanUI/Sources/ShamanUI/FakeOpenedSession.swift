@@ -229,7 +229,9 @@
         if unreachable || access == .paused || !landed {
           shown.watchControls = nil
         } else {
-          shown.watchControls?.canStart = access != .observe && !(unrestricted && access == .operate)
+          if access == .observe || (unrestricted && access == .operate) {
+            shown.watchControls?.start = nil
+          }
           shown.watchControls?.canStop = access != .observe
         }
         guard let withheld = access.withheld(named) else {
@@ -594,7 +596,7 @@
         title: text, place: place, tags: [], gone: nil,
         bar: Bar(kind: .working, words: "Working", since: Date(), watching: nil, stop: "Stop", review: nil),
         composer: composer(working: true, unreachable: nil), withheld: nil, queued: [], intervention: nil, tree: nil,
-        watchControls: WatchControls(canStart: true, canStop: true, list: nil),
+        watchControls: .fake,
         waiting: [], steppedBack: false)
     }
 
@@ -880,7 +882,9 @@
           }
         case .stop(let id): state.watches.removeAll { $0.id == id }
         }
-        state.frame.watchControls?.list = WatchList(rows: state.watches, detail: nil)
+        state.frame.watchControls?.list = WatchList(
+          heading: "Active watches", empty: state.watches.isEmpty ? "No active watches" : nil,
+          rows: state.watches, detail: nil)
       }
     }
 

@@ -3209,6 +3209,8 @@ mod tests {
             })
         };
         let initial = shown(WatchAction::Refresh, 1);
+        assert_eq!(initial.heading, "Active watches");
+        assert!(initial.empty.is_none());
         let started = shown(
             WatchAction::Start {
                 url: url.to_owned(),
@@ -3226,6 +3228,13 @@ mod tests {
             ),
             initial
         );
+        let empty = shown(
+            WatchAction::Stop {
+                id: "pr-1".to_owned(),
+            },
+            0,
+        );
+        assert_eq!(empty.empty.as_deref(), Some("No active watches"));
     }
 
     #[test]
