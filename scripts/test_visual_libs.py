@@ -36,6 +36,12 @@ class VisualLibsTests(unittest.TestCase):
             visual_libs.DEFAULT_LIBS_DIR, check_upstream=False
         )
         self.assertEqual(errors, [])
+        manifest = visual_libs.load_manifest(visual_libs.DEFAULT_LIBS_DIR)
+        ids = {lib["id"] for lib in manifest["libraries"]}
+        self.assertEqual(
+            ids,
+            {"chart.js", "motion", "d3", "lucide", "three", "katex"},
+        )
 
     def test_update_and_verify_with_controlled_tarball_and_tamper_detection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

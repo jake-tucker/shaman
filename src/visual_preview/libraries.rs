@@ -640,6 +640,101 @@ impl BundledLibraryCatalog {
         ready.assets_by_key.contains_key(&canonical)
     }
 
+    /// Normalizes a bundled library directory prefix (ending with `/`) such as
+    /// `"./libs/three/addons/"` or `"shaman-lib://three/addons/"` to its
+    /// canonical relative prefix (`"libs/three/addons/"`), verifying that the
+    /// catalog passed integrity checks and declares at least one asset beneath
+    /// that prefix without eagerly binding any assets.
+    pub fn resolve_prefix(&self, reference: &str) -> Result<String, LibraryResolveError> {
+        let trimmed = reference.trim();
+        let ready = match self.state.as_ref() {
+            CatalogState::Ready(ready) => ready,
+            CatalogState::Failed(reason) => {
+                return Err(LibraryResolveError::Unverified {
+                    reference: trimmed.to_owned(),
+                    detail: format!("bundled visual library catalog failed verification: {reason}"),
+                });
+            }
+        };
+        if !trimmed.ends_with('/') {
+            return Err(LibraryResolveError::Unknown {
+                reference: trimmed.to_owned(),
+                detail: format!(
+                    "bundled library prefix `{trimmed}` must end with `/`; available bundled \
+                     libraries: {}",
+                    self.format_available()
+                ),
+            });
+        }
+        let without_trailing = trimmed.trim_end_matches('/');
+        if without_trailing.contains(['?', '#']) {
+            return Err(LibraryResolveError::Unknown {
+                reference: trimmed.to_owned(),
+                detail: format!(
+                    "bundled library prefix `{trimmed}` must not include query strings or \
+                     fragments; available bundled libraries: {}",
+                    self.format_available()
+                ),
+            });
+        }
+
+        let rel_after_libs = if let Some((scheme, rest)) = without_trailing.split_once(':')
+            && scheme.eq_ignore_ascii_case(SHAMAN_LIB_SCHEME)
+        {
+            let rest = rest.strip_prefix("//").unwrap_or(rest);
+            rest.trim_start_matches('/')
+        } else {
+            let stripped = strip_leading_relative_prefix(without_trailing);
+            stripped.strip_prefix(BUNDLED_LIB_PREFIX).ok_or_else(|| {
+                LibraryResolveError::Unknown {
+                    reference: trimmed.to_owned(),
+                    detail: format!(
+                        "unknown bundled library prefix `{trimmed}`; available bundled libraries: {}",
+                        self.format_available()
+                    ),
+                }
+            })?
+        };
+
+        if rel_after_libs.is_empty() || !is_safe_rel_path(rel_after_libs) {
+            return Err(LibraryResolveError::Unknown {
+                reference: trimmed.to_owned(),
+                detail: format!(
+                    "invalid bundled library prefix `{trimmed}`; available bundled libraries: {}",
+                    self.format_available()
+                ),
+            });
+        }
+
+        let lib_id = rel_after_libs.split('/').next().unwrap_or_default();
+        if !ready.libraries.contains_key(lib_id) {
+            return Err(LibraryResolveError::Unknown {
+                reference: trimmed.to_owned(),
+                detail: format!(
+                    "unknown bundled library `{lib_id}`; available bundled libraries: {}",
+                    self.format_available()
+                ),
+            });
+        }
+
+        let canonical_prefix = format!("{BUNDLED_LIB_PREFIX}{rel_after_libs}/");
+        if !ready
+            .assets_by_key
+            .keys()
+            .any(|key| key.starts_with(&canonical_prefix))
+        {
+            return Err(LibraryResolveError::Unknown {
+                reference: trimmed.to_owned(),
+                detail: format!(
+                    "bundled library prefix `{trimmed}` matches no declared assets; available \
+                     bundled libraries: {}",
+                    self.format_available()
+                ),
+            });
+        }
+        Ok(canonical_prefix)
+    }
+
     /// Resolves a bundled library reference (`libs/<id>/<asset>`, `libs/<id>`,
     /// `shaman-lib://<id>`, or `shaman-lib://<id>/<asset>`) for `usage`,
     /// re-verifying SHA-256 integrity on every returned asset and returning
@@ -975,7 +1070,7 @@ mod tests {
 
         for bad in [
             "libs/unknown/foo.js",
-            "shaman-lib://d3",
+            "shaman-lib://unbundled",
             "libs/chart.js/missing.js",
             "libs/chart.js/../secret.js",
             "libs/chart.js/chart.umd.min.js?v=1",
@@ -1154,5 +1249,155 @@ mod tests {
             err.to_string().contains("unsupported MIME type"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn bundled_catalog_includes_verified_motion_d3_lucide_three_and_katex() {
+        let catalog = BundledLibraryCatalog::bundled();
+        catalog
+            .verify_ready()
+            .expect("all six bundled visual libraries must verify cleanly");
+
+        for (id, expected_name, expected_spdx, expected_entry) in [
+            (
+                "chart.js",
+                "Chart.js",
+                "MIT",
+                "libs/chart.js/chart.umd.min.js",
+            ),
+            ("motion", "Motion", "MIT", "libs/motion/motion.js"),
+            ("d3", "D3", "ISC", "libs/d3/d3.min.js"),
+            ("lucide", "Lucide", "ISC", "libs/lucide/lucide.min.js"),
+            ("three", "Three.js", "MIT", "libs/three/three.module.js"),
+            ("katex", "KaTeX", "MIT", "libs/katex/katex.min.js"),
+        ] {
+            let spec = catalog
+                .library(id)
+                .unwrap_or_else(|| panic!("expected bundled library `{id}`"));
+            assert_eq!(spec.name, expected_name);
+            assert_eq!(spec.license.spdx, expected_spdx);
+            assert!(!spec.license.attribution.trim().is_empty());
+            assert_eq!(spec.entrypoint, expected_entry);
+
+            let resolved = catalog
+                .resolve(&format!("shaman-lib://{id}"), BundledAssetUsage::Script)
+                .unwrap_or_else(|err| panic!("expected `shaman-lib://{id}` to resolve: {err:?}"));
+            assert_eq!(resolved.canonical_key, expected_entry);
+            assert!(
+                resolved
+                    .assets
+                    .iter()
+                    .any(|asset| asset.kind == CapturedAssetKind::BundledLibraryLicense),
+                "library `{id}` must bind its pinned licence notice"
+            );
+        }
+
+        // Three.js entrypoint pulls its required core module (and NOT OrbitControls).
+        let three = catalog
+            .resolve("shaman-lib://three", BundledAssetUsage::Script)
+            .expect("Three.js resolves");
+        let three_keys: Vec<&str> = three.assets.iter().map(|a| a.key.as_str()).collect();
+        assert_eq!(
+            three_keys,
+            vec![
+                "libs/three/three.module.js",
+                "libs/three/three.core.js",
+                "libs/three/LICENSE",
+            ]
+        );
+
+        // Three.js OrbitControls transitively pulls three.module.js and three.core.js.
+        let orbit = catalog
+            .resolve(
+                "libs/three/addons/controls/OrbitControls.js",
+                BundledAssetUsage::Script,
+            )
+            .expect("OrbitControls resolves");
+        let orbit_keys: Vec<&str> = orbit.assets.iter().map(|a| a.key.as_str()).collect();
+        assert_eq!(
+            orbit_keys,
+            vec![
+                "libs/three/addons/controls/OrbitControls.js",
+                "libs/three/three.module.js",
+                "libs/three/three.core.js",
+                "libs/three/LICENSE",
+            ]
+        );
+
+        // KaTeX stylesheet pulls all 20 bundled WOFF2 fonts plus licence.
+        let katex_css = catalog
+            .resolve("shaman-lib://katex/katex.min.css", BundledAssetUsage::Style)
+            .expect("KaTeX stylesheet resolves");
+        assert_eq!(katex_css.canonical_key, "libs/katex/katex.min.css");
+        let woff2_count = katex_css
+            .assets
+            .iter()
+            .filter(|a| a.mime_type == "font/woff2" && a.key.ends_with(".woff2"))
+            .count();
+        assert_eq!(
+            woff2_count, 20,
+            "KaTeX stylesheet must bind all 20 WOFF2 fonts"
+        );
+        assert!(
+            katex_css
+                .assets
+                .iter()
+                .any(|a| a.key == "libs/katex/LICENSE" && a.mime_type == BUNDLED_LICENSE_MIME_TYPE)
+        );
+
+        // KaTeX auto-render ESM pulls katex.mjs companion module.
+        let auto_render_mjs = catalog
+            .resolve(
+                "libs/katex/contrib/auto-render.mjs",
+                BundledAssetUsage::Script,
+            )
+            .expect("KaTeX auto-render ESM resolves");
+        let ar_keys: Vec<&str> = auto_render_mjs
+            .assets
+            .iter()
+            .map(|a| a.key.as_str())
+            .collect();
+        assert_eq!(
+            ar_keys,
+            vec![
+                "libs/katex/contrib/auto-render.mjs",
+                "libs/katex/katex.mjs",
+                "libs/katex/LICENSE",
+            ]
+        );
+
+        // Prefix resolution validates known prefixes without binding assets and rejects bad ones.
+        for good in [
+            "./libs/three/addons/",
+            "libs/three/addons/",
+            "/libs/three/addons/",
+            "shaman-lib://three/addons/",
+        ] {
+            assert_eq!(
+                catalog
+                    .resolve_prefix(good)
+                    .unwrap_or_else(|e| panic!("expected `{good}` to resolve: {e:?}")),
+                "libs/three/addons/"
+            );
+        }
+        for bad in [
+            "libs/three/addons",
+            "libs/three/nonexistent/",
+            "libs/unknown/",
+            "libs/three/../secret/",
+            "shaman-lib://three/addons/?v=1",
+        ] {
+            assert!(
+                matches!(
+                    catalog.resolve_prefix(bad),
+                    Err(LibraryResolveError::Unknown { .. })
+                ),
+                "expected Unknown for `{bad}`"
+            );
+        }
+        assert!(matches!(
+            BundledLibraryCatalog::failed("corrupt").resolve_prefix("libs/three/addons/"),
+            Err(LibraryResolveError::Unverified { .. })
+        ));
     }
 }

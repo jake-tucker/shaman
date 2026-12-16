@@ -1655,3 +1655,308 @@ async fn unverified_bundled_dependency_is_rejected_without_launching_runner_or_n
 
     hosted.server.shutdown().await.expect("shut down server");
 }
+
+#[tokio::test]
+async fn bundled_motion_d3_lucide_three_and_katex_load_selectively_and_preserve_exact_bindings_across_upgrade()
+ {
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let channel = "broker-all-five-visual-libs";
+
+    // Server v1 ships the full real compiled-in catalog (Chart.js + Motion, D3, Lucide, Three.js, KaTeX).
+    let (clock1, _hand1) = ServerClock::manual();
+    let (runner1, _runner1_calls, runner1_requests) = RecordingPreviewRunner::new();
+    let timings1 = timings_with_runner(runner1, clock1, VisualPreviewConfig::default());
+    let mut hosted1 = host_providers_with_timings(state_dir.path(), channel, None, timings1).await;
+    let desc1 = hosted1.server.descriptor().clone();
+    let workspace = hosted1.workspace.path().to_owned();
+
+    let (session_id, handoff, _prov) = start_session(
+        &desc1,
+        &mut hosted1.claude,
+        &workspace,
+        default_selection(&claude_models()),
+    )
+    .await;
+    let mut client = McpClient::handed(&handoff);
+    client.initialize().await;
+
+    let catalog = BundledLibraryCatalog::bundled();
+
+    // 1. Motion
+    let motion_html = r#"<!doctype html>
+        <div id="pill">Animate me</div>
+        <script src="shaman-lib://motion"></script>
+        <script>Motion.animate('#pill', { opacity: [0, 1] }, { duration: 0.4 });</script>"#;
+    let pv_motion = preview_id_of(
+        &client
+            .call_tool(PREVIEW_VISUAL_TOOL, json!({ "html": motion_html }))
+            .await,
+    );
+    let pub_motion = parse_publish_result(
+        &client
+            .call_tool(
+                PUBLISH_VISUAL_TOOL,
+                json!({
+                    "preview_id": pv_motion.as_str(),
+                    "title": "Motion Animation",
+                    "description": "Animated pill demonstrating bundled Motion for JavaScript offline.",
+                }),
+            )
+            .await,
+    );
+    let motion_keys: Vec<&str> = pub_motion.assets.iter().map(|a| a.key.as_str()).collect();
+    assert_eq!(
+        motion_keys,
+        vec!["libs/motion/motion.js", "libs/motion/LICENSE.md"]
+    );
+
+    // 2. D3
+    let d3_html = r#"<!doctype html>
+        <svg id="chart" width="320" height="120"></svg>
+        <script src="shaman-lib://d3"></script>
+        <script>d3.select('#chart').append('rect').attr('width', 80).attr('height', 40);</script>"#;
+    let pv_d3 = preview_id_of(
+        &client
+            .call_tool(PREVIEW_VISUAL_TOOL, json!({ "html": d3_html }))
+            .await,
+    );
+    let pub_d3 = parse_publish_result(
+        &client
+            .call_tool(
+                PUBLISH_VISUAL_TOOL,
+                json!({
+                    "preview_id": pv_d3.as_str(),
+                    "title": "D3 Bar Visual",
+                    "description": "Custom SVG bar chart authored with bundled D3 offline.",
+                }),
+            )
+            .await,
+    );
+    let d3_keys: Vec<&str> = pub_d3.assets.iter().map(|a| a.key.as_str()).collect();
+    assert_eq!(d3_keys, vec!["libs/d3/d3.min.js", "libs/d3/LICENSE"]);
+
+    // 3. Lucide
+    let lucide_html = r#"<!doctype html>
+        <i data-lucide="activity"></i>
+        <script src="shaman-lib://lucide"></script>
+        <script>lucide.createIcons();</script>"#;
+    let pv_lucide = preview_id_of(
+        &client
+            .call_tool(PREVIEW_VISUAL_TOOL, json!({ "html": lucide_html }))
+            .await,
+    );
+    let pub_lucide = parse_publish_result(
+        &client
+            .call_tool(
+                PUBLISH_VISUAL_TOOL,
+                json!({
+                    "preview_id": pv_lucide.as_str(),
+                    "title": "Lucide Icon Set",
+                    "description": "Status strip rendered using bundled Lucide icons offline.",
+                }),
+            )
+            .await,
+    );
+    let lucide_keys: Vec<&str> = pub_lucide.assets.iter().map(|a| a.key.as_str()).collect();
+    assert_eq!(
+        lucide_keys,
+        vec!["libs/lucide/lucide.min.js", "libs/lucide/LICENSE"]
+    );
+
+    // 4. Three.js (ES module + importmap + OrbitControls addon)
+    let three_html = r#"<!doctype html>
+        <canvas id="scene" width="320" height="200"></canvas>
+        <script type="importmap">
+        {
+          "imports": {
+            "three": "shaman-lib://three",
+            "three/addons/": "./libs/three/addons/"
+          }
+        }
+        </script>
+        <script type="module">
+          import * as THREE from 'three';
+          import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+          console.log(THREE.REVISION, typeof OrbitControls);
+        </script>"#;
+    let pv_three = preview_id_of(
+        &client
+            .call_tool(PREVIEW_VISUAL_TOOL, json!({ "html": three_html }))
+            .await,
+    );
+    let pub_three = parse_publish_result(
+        &client
+            .call_tool(
+                PUBLISH_VISUAL_TOOL,
+                json!({
+                    "preview_id": pv_three.as_str(),
+                    "title": "Three.js Scene",
+                    "description": "Interactive 3D scene using bundled Three.js ES modules and OrbitControls.",
+                }),
+            )
+            .await,
+    );
+    let three_keys: Vec<&str> = pub_three.assets.iter().map(|a| a.key.as_str()).collect();
+    assert_eq!(
+        three_keys,
+        vec![
+            "libs/three/three.module.js",
+            "libs/three/three.core.js",
+            "libs/three/LICENSE",
+            "libs/three/addons/controls/OrbitControls.js",
+        ],
+        "Three.js visual must bind only its requested ES modules, core dependency, and licence"
+    );
+
+    // 5. KaTeX (stylesheet + 20 WOFF2 fonts + script, WITHOUT unrequested katex.mjs / auto-render)
+    let katex_html = r#"<!doctype html>
+        <link rel="stylesheet" href="shaman-lib://katex/katex.min.css">
+        <div id="eq"></div>
+        <script src="shaman-lib://katex"></script>
+        <script>katex.render('e^{i\\pi} + 1 = 0', document.getElementById('eq'));</script>"#;
+    let pv_katex = preview_id_of(
+        &client
+            .call_tool(PREVIEW_VISUAL_TOOL, json!({ "html": katex_html }))
+            .await,
+    );
+    let pub_katex = parse_publish_result(
+        &client
+            .call_tool(
+                PUBLISH_VISUAL_TOOL,
+                json!({
+                    "preview_id": pv_katex.as_str(),
+                    "title": "KaTeX Formula",
+                    "description": "Mathematical identity typeset offline with bundled KaTeX styles and WOFF2 fonts.",
+                }),
+            )
+            .await,
+    );
+    assert_eq!(
+        pub_katex.assets.len(),
+        23,
+        "KaTeX stylesheet + 20 WOFF2 fonts + katex.min.js + LICENSE = 23 bound assets: {:?}",
+        pub_katex
+            .assets
+            .iter()
+            .map(|a| a.key.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        pub_katex
+            .assets
+            .iter()
+            .filter(|a| a.mime_type == "font/woff2")
+            .count(),
+        20
+    );
+    assert!(
+        !pub_katex
+            .assets
+            .iter()
+            .any(|a| a.key == "libs/katex/katex.mjs" || a.key.contains("auto-render")),
+        "unrequested KaTeX ESM / auto-render modules must not be bound"
+    );
+
+    // Confirm none of the 5 previews ever leaked Chart.js or another visual's libraries.
+    {
+        let reqs = runner1_requests.lock().unwrap();
+        assert_eq!(reqs.len(), 5);
+        for req in reqs.iter() {
+            assert!(
+                !req.assets
+                    .iter()
+                    .any(|a| a.key.starts_with("libs/chart.js/")),
+                "unrequested Chart.js must never be attached"
+            );
+        }
+    }
+
+    // 6. Upgrade server to a brand-new catalog and verify EVERY published visual's
+    //    exact original bytes (scripts, ES modules, CSS, WOFF2 fonts, licences) survive!
+    hosted1
+        .server
+        .shutdown()
+        .await
+        .expect("shut down server v1");
+
+    let upgraded_catalog = BundledLibraryCatalog::single_script_library(
+        "chart.js",
+        "Chart.js",
+        "9.9.9",
+        "chart.umd.min.js",
+        b"globalThis.Chart = { version: '9.9.9' };".to_vec(),
+        b"MIT License (9.9.9)".to_vec(),
+    )
+    .expect("build unrelated upgraded catalog");
+    let (clock2, _hand2) = ServerClock::manual();
+    let (runner2, _, _) = RecordingPreviewRunner::new();
+    let mut timings2 = timings_with_runner(runner2, clock2, VisualPreviewConfig::default());
+    timings2.visual_libraries = Some(upgraded_catalog);
+    let hosted2 = host_providers_with_timings(state_dir.path(), channel, None, timings2).await;
+
+    let client_config = shaman_managed_client::ManagedClientConfig::new(state_dir.path(), channel)
+        .expect("managed client config");
+    let shaman_managed_client::Attachment::Attached(attached_client, _) =
+        shaman_managed_client::ManagedClient::attach_if_running(client_config)
+            .await
+            .expect("attach to upgraded server v2")
+    else {
+        panic!("expected upgraded server v2 to attach");
+    };
+    let commands = attached_client.session_commands();
+
+    let expected_katex_main_font = catalog
+        .resolve(
+            "libs/katex/katex.min.css",
+            shaman::visual_preview::BundledAssetUsage::Style,
+        )
+        .expect("bundled katex css")
+        .assets
+        .into_iter()
+        .find(|a| a.key == "libs/katex/fonts/KaTeX_Main-Regular.woff2")
+        .expect("KaTeX_Main-Regular.woff2");
+    let expected_three_core = catalog
+        .resolve(
+            "libs/three/three.module.js",
+            shaman::visual_preview::BundledAssetUsage::Script,
+        )
+        .expect("bundled three")
+        .assets
+        .into_iter()
+        .find(|a| a.key == "libs/three/three.core.js")
+        .expect("three.core.js");
+
+    for published in [&pub_motion, &pub_d3, &pub_lucide, &pub_three, &pub_katex] {
+        let summary = commands
+            .fetch_visual_summary(session_id, &published.visual_id)
+            .await
+            .expect("fetch visual summary after upgrade");
+        assert_eq!(summary.assets.len(), published.assets.len());
+        let (_doc_mime, doc_bytes) = commands
+            .fetch_visual_document(session_id, &published.visual_id)
+            .await
+            .expect("fetch visual document after upgrade");
+        assert!(!doc_bytes.is_empty());
+
+        for binding in &summary.assets {
+            let (mime, bytes) = commands
+                .fetch_visual_asset(session_id, &published.visual_id, &binding.content_hash)
+                .await
+                .unwrap_or_else(|e| panic!("failed to fetch bound asset `{}`: {e}", binding.key));
+            assert_eq!(mime, binding.mime_type);
+            assert_eq!(sha256_hex(&bytes), binding.content_hash);
+            if binding.key == "libs/katex/fonts/KaTeX_Main-Regular.woff2" {
+                assert_eq!(bytes, expected_katex_main_font.bytes.as_ref());
+            }
+            if binding.key == "libs/three/three.core.js" {
+                assert_eq!(bytes, expected_three_core.bytes.as_ref());
+            }
+        }
+    }
+
+    hosted2
+        .server
+        .shutdown()
+        .await
+        .expect("shut down server v2");
+}

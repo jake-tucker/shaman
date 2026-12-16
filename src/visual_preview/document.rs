@@ -558,6 +558,8 @@ struct AssetCapturer<'a> {
     by_canonical_path: HashMap<PathBuf, String>,
     by_hash: HashMap<String, String>,
     bundled_keys: HashSet<String>,
+    import_map_exact: HashMap<String, String>,
+    import_map_prefixes: Vec<(String, String)>,
     assets: Vec<CapturedVisualAsset>,
     #[cfg(test)]
     files_read: usize,
@@ -580,6 +582,8 @@ impl<'a> AssetCapturer<'a> {
             by_canonical_path: HashMap::new(),
             by_hash: HashMap::new(),
             bundled_keys: HashSet::new(),
+            import_map_exact: HashMap::new(),
+            import_map_prefixes: Vec::new(),
             assets: Vec::new(),
             #[cfg(test)]
             files_read: 0,
@@ -613,6 +617,62 @@ impl<'a> AssetCapturer<'a> {
             }
         }
         Ok(resolved.canonical_key)
+    }
+
+    /// Validates and normalizes a bundled library prefix (ending with `/`)
+    /// declared in `<script type="importmap">` without eagerly binding any
+    /// assets until a module actually imports a concrete key under that prefix.
+    fn capture_bundled_prefix(&self, reference: &str) -> Result<String, PreviewError> {
+        self.libraries
+            .resolve_prefix(reference)
+            .map_err(|err| match err {
+                LibraryResolveError::Unknown { reference, detail } => {
+                    PreviewError::UnknownBundledLibrary { reference, detail }
+                }
+                LibraryResolveError::Unverified { reference, detail } => {
+                    PreviewError::UnverifiedDependency { reference, detail }
+                }
+            })
+    }
+
+    /// Resolves an ES module import specifier inside `<script type="module">`,
+    /// honouring previously declared `<script type="importmap">` exact and
+    /// longest-prefix mappings, rewriting direct bundled library references to
+    /// valid relative `./libs/...` module URLs, and rejecting unapproved
+    /// external, local, or unmapped bare specifiers pre-launch.
+    fn resolve_module_specifier(
+        &mut self,
+        raw_specifier: &str,
+    ) -> Result<Option<String>, PreviewError> {
+        let trimmed = raw_specifier.trim();
+        if trimmed.is_empty() {
+            return Err(reject_script_reference(raw_specifier));
+        }
+
+        if self.import_map_exact.contains_key(trimmed) {
+            return Ok(None);
+        }
+
+        if let Some((prefix, canonical_prefix)) = self
+            .import_map_prefixes
+            .iter()
+            .filter(|(prefix, _)| trimmed.starts_with(prefix.as_str()))
+            .max_by_key(|(prefix, _)| prefix.len())
+            .cloned()
+        {
+            let suffix = &trimmed[prefix.len()..];
+            let candidate = format!("{canonical_prefix}{suffix}");
+            self.capture_bundled_library(&candidate, BundledAssetUsage::Script)?;
+            return Ok(None);
+        }
+
+        if BundledLibraryCatalog::looks_like_bundled_reference(trimmed) {
+            let canonical = self.capture_bundled_library(trimmed, BundledAssetUsage::Script)?;
+            let relative = format!("./{canonical}");
+            return Ok((relative != raw_specifier).then_some(relative));
+        }
+
+        Err(reject_script_reference(trimmed))
     }
 
     /// Captures a local image reference (PNG, JPEG, GIF, or WebP) within the
@@ -1032,9 +1092,34 @@ fn rewrite_html_document(
             continue;
         }
 
-        if (tag_name.eq_ignore_ascii_case("script")
-            || tag_name.eq_ignore_ascii_case("textarea")
-            || tag_name.eq_ignore_ascii_case("title"))
+        if tag_name.eq_ignore_ascii_case("script") && !self_closing {
+            let body_start = tag_close;
+            let body_end = find_closing_tag(html, body_start, "script").unwrap_or(html.len());
+            let body = &html[body_start..body_end];
+            match classify_inline_script_kind(tag_attrs) {
+                InlineScriptKind::ImportMap => {
+                    let rewritten_map = rewrite_import_map(body, capturer)?;
+                    out.push_str(&rewritten_map);
+                }
+                InlineScriptKind::Module => {
+                    let rewritten_module = rewrite_es_module(body, capturer)?;
+                    out.push_str(&rewritten_module);
+                }
+                InlineScriptKind::Classic => {
+                    out.push_str(body);
+                }
+            }
+            if body_end < html.len() {
+                let close_end = advance_past_tag_end(bytes, body_end + 2);
+                out.push_str(&html[body_end..close_end]);
+                i = close_end;
+            } else {
+                i = html.len();
+            }
+            continue;
+        }
+
+        if (tag_name.eq_ignore_ascii_case("textarea") || tag_name.eq_ignore_ascii_case("title"))
             && !self_closing
         {
             let body_start = tag_close;
@@ -1340,7 +1425,8 @@ fn check_link_reference(reference: &str, rel: Option<&str>) -> Result<(), Previe
         UrlKind::External if is_stylesheet => Err(PreviewError::DisallowedReference {
             reference: reference.to_owned(),
             detail: "unapproved external stylesheet references are not allowed; inline your CSS \
-                     inside `<style>...</style>` instead"
+                     inside `<style>...</style>` or use a bundled library stylesheet such as \
+                     `libs/katex/katex.min.css`"
                 .to_owned(),
         }),
         UrlKind::External => Err(PreviewError::DisallowedReference {
@@ -1350,7 +1436,8 @@ fn check_link_reference(reference: &str, rel: Option<&str>) -> Result<(), Previe
         _ if is_stylesheet => Err(PreviewError::DisallowedReference {
             reference: reference.to_owned(),
             detail: "local stylesheet `<link>` references are not allowed; inline your CSS inside \
-                     `<style>...</style>` instead"
+                     `<style>...</style>` or use a bundled library stylesheet such as \
+                     `libs/katex/katex.min.css`"
                 .to_owned(),
         }),
         _ => Err(PreviewError::DisallowedReference {
@@ -1867,6 +1954,652 @@ fn decode_single_entity(entity: &str) -> Option<char> {
 
 fn memchr_byte(haystack: &[u8], needle: u8) -> Option<usize> {
     haystack.iter().position(|&b| b == needle)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InlineScriptKind {
+    Classic,
+    Module,
+    ImportMap,
+}
+
+fn classify_inline_script_kind(attrs: &str) -> InlineScriptKind {
+    let parsed = parse_tag_attributes(attrs);
+    let has_src = parsed.iter().any(|attr| {
+        (attr.name.eq_ignore_ascii_case("src")
+            || attr.name.eq_ignore_ascii_case("href")
+            || attr.name.eq_ignore_ascii_case("xlink:href"))
+            && !attr.raw_value.trim().is_empty()
+    });
+    if has_src {
+        return InlineScriptKind::Classic;
+    }
+    let script_type = parsed
+        .iter()
+        .find(|attr| attr.name.eq_ignore_ascii_case("type"))
+        .map(|attr| {
+            decode_html_entities(attr.raw_value)
+                .trim()
+                .to_ascii_lowercase()
+        });
+    match script_type.as_deref() {
+        Some("module") => InlineScriptKind::Module,
+        Some("importmap") => InlineScriptKind::ImportMap,
+        _ => InlineScriptKind::Classic,
+    }
+}
+
+fn rewrite_import_map(
+    body: &str,
+    capturer: &mut AssetCapturer<'_>,
+) -> Result<String, PreviewError> {
+    let mut parsed: serde_json::Value = serde_json::from_str(body).map_err(|err| {
+        PreviewError::InvalidInput(format!("invalid `<script type=\"importmap\">` JSON: {err}"))
+    })?;
+    let Some(root) = parsed.as_object_mut() else {
+        return Err(PreviewError::InvalidInput(
+            "`<script type=\"importmap\">` must contain a JSON object.".to_owned(),
+        ));
+    };
+
+    if let Some(imports_val) = root.get_mut("imports") {
+        let Some(imports_map) = imports_val.as_object_mut() else {
+            return Err(PreviewError::InvalidInput(
+                "`<script type=\"importmap\">` `imports` field must be a JSON object.".to_owned(),
+            ));
+        };
+        rewrite_import_map_entries(imports_map, true, capturer)?;
+    }
+
+    if let Some(scopes_val) = root.get_mut("scopes") {
+        let Some(scopes_map) = scopes_val.as_object_mut() else {
+            return Err(PreviewError::InvalidInput(
+                "`<script type=\"importmap\">` `scopes` field must be a JSON object.".to_owned(),
+            ));
+        };
+        for (scope_key, scope_entries_val) in scopes_map.iter_mut() {
+            let Some(scope_entries) = scope_entries_val.as_object_mut() else {
+                return Err(PreviewError::InvalidInput(format!(
+                    "`<script type=\"importmap\">` scope `{scope_key}` must map to a JSON object."
+                )));
+            };
+            rewrite_import_map_entries(scope_entries, false, capturer)?;
+        }
+    }
+
+    let serialized = serde_json::to_string(&parsed).map_err(|err| {
+        PreviewError::InvalidInput(format!(
+            "could not serialize `<script type=\"importmap\">`: {err}"
+        ))
+    })?;
+    Ok(serialized.replace("</", "<\\/"))
+}
+
+fn rewrite_import_map_entries(
+    entries: &mut serde_json::Map<String, serde_json::Value>,
+    record_top_level: bool,
+    capturer: &mut AssetCapturer<'_>,
+) -> Result<(), PreviewError> {
+    for (specifier, target_val) in entries.iter_mut() {
+        let Some(target) = target_val.as_str() else {
+            return Err(PreviewError::InvalidInput(format!(
+                "`<script type=\"importmap\">` entry `{specifier}` must map to a string URL."
+            )));
+        };
+        let trimmed = target.trim();
+        if !BundledLibraryCatalog::looks_like_bundled_reference(trimmed) {
+            return Err(reject_script_reference(trimmed));
+        }
+
+        if specifier.ends_with('/') && trimmed.ends_with('/') {
+            let canonical_prefix = capturer.capture_bundled_prefix(trimmed)?;
+            *target_val = serde_json::Value::String(format!("./{canonical_prefix}"));
+            if record_top_level {
+                capturer
+                    .import_map_prefixes
+                    .push((specifier.clone(), canonical_prefix));
+            }
+        } else {
+            let canonical = capturer.capture_bundled_library(trimmed, BundledAssetUsage::Script)?;
+            *target_val = serde_json::Value::String(format!("./{canonical}"));
+            if record_top_level {
+                capturer
+                    .import_map_exact
+                    .insert(specifier.clone(), canonical);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Scans an inline `<script type="module">` body for static `import`, static
+/// `export ... from`, and static-literal dynamic `import(...)` specifiers while
+/// skipping JS comments, string literals, template literals, and regex literals.
+fn rewrite_es_module(js: &str, capturer: &mut AssetCapturer<'_>) -> Result<String, PreviewError> {
+    let bytes = js.as_bytes();
+    let mut replacements: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    let mut i = 0usize;
+    let mut prev_sig: Option<u8> = None;
+    let mut prev_ident_allows_regex = true;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+
+        // Line comment `// ...`
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i = skip_js_line_comment(bytes, i);
+            continue;
+        }
+        // Block comment `/* ... */`
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i = skip_js_block_comment(bytes, i);
+            continue;
+        }
+
+        // String literal `'...'` or `"..."`
+        if matches!(b, b'\'' | b'"') {
+            i = skip_js_string(js, i).0;
+            prev_sig = Some(b);
+            prev_ident_allows_regex = false;
+            continue;
+        }
+
+        // Template literal `` `...` ``
+        if b == b'`' {
+            i = skip_js_template_literal(js, i);
+            prev_sig = Some(b'`');
+            prev_ident_allows_regex = false;
+            continue;
+        }
+
+        // Regex literal `/.../` when preceded by an expression-starting token.
+        if b == b'/'
+            && (prev_ident_allows_regex
+                || matches!(
+                    prev_sig,
+                    None | Some(
+                        b'(' | b'['
+                            | b'{'
+                            | b','
+                            | b';'
+                            | b':'
+                            | b'='
+                            | b'!'
+                            | b'&'
+                            | b'|'
+                            | b'?'
+                            | b'+'
+                            | b'-'
+                            | b'*'
+                            | b'%'
+                            | b'^'
+                            | b'~'
+                            | b'<'
+                            | b'>'
+                    )
+                ))
+        {
+            i = skip_js_regex_literal(js, i);
+            prev_sig = Some(b'/');
+            prev_ident_allows_regex = false;
+            continue;
+        }
+
+        // Identifier / keyword
+        if is_js_ident_start(b) {
+            let ident_start = i;
+            i += 1;
+            while i < bytes.len() && is_js_ident_continue(bytes[i]) {
+                i += 1;
+            }
+            let ident = &js[ident_start..i];
+            let preceded_by_dot = prev_sig == Some(b'.');
+
+            if !preceded_by_dot && ident == "import" {
+                let after_ws = skip_js_ws_and_comments(bytes, i);
+                if after_ws < bytes.len() {
+                    if bytes[after_ws] == b'.' {
+                        // `import.meta`
+                    } else if bytes[after_ws] == b'(' {
+                        // Dynamic `import('...')`
+                        let arg_start = skip_js_ws_and_comments(bytes, after_ws + 1);
+                        if arg_start < bytes.len() && matches!(bytes[arg_start], b'\'' | b'"') {
+                            let (str_end, quote, raw_spec) = parse_js_string(js, arg_start);
+                            let after_str = skip_js_ws_and_comments(bytes, str_end);
+                            if after_str < bytes.len() && matches!(bytes[after_str], b')' | b',') {
+                                if let Some(rewritten) =
+                                    capturer.resolve_module_specifier(&raw_spec)?
+                                {
+                                    replacements.push((
+                                        arg_start..str_end,
+                                        format_js_string(&rewritten, quote),
+                                    ));
+                                }
+                                i = str_end;
+                                prev_sig = Some(quote);
+                                prev_ident_allows_regex = false;
+                                continue;
+                            }
+                        }
+                    } else if matches!(bytes[after_ws], b'\'' | b'"') {
+                        // Side-effect `import '...'`
+                        let (str_end, quote, raw_spec) = parse_js_string(js, after_ws);
+                        if let Some(rewritten) = capturer.resolve_module_specifier(&raw_spec)? {
+                            replacements
+                                .push((after_ws..str_end, format_js_string(&rewritten, quote)));
+                        }
+                        i = str_end;
+                        prev_sig = Some(quote);
+                        prev_ident_allows_regex = false;
+                        continue;
+                    } else if let Some((spec_start, spec_end, quote, raw_spec)) =
+                        scan_import_from_specifier(js, after_ws)
+                    {
+                        if let Some(rewritten) = capturer.resolve_module_specifier(&raw_spec)? {
+                            replacements
+                                .push((spec_start..spec_end, format_js_string(&rewritten, quote)));
+                        }
+                        i = spec_end;
+                        prev_sig = Some(quote);
+                        prev_ident_allows_regex = false;
+                        continue;
+                    }
+                }
+            } else if !preceded_by_dot && ident == "export" {
+                let after_ws = skip_js_ws_and_comments(bytes, i);
+                if let Some((spec_start, spec_end, quote, raw_spec)) =
+                    scan_export_from_specifier(js, after_ws)
+                {
+                    if let Some(rewritten) = capturer.resolve_module_specifier(&raw_spec)? {
+                        replacements
+                            .push((spec_start..spec_end, format_js_string(&rewritten, quote)));
+                    }
+                    i = spec_end;
+                    prev_sig = Some(quote);
+                    prev_ident_allows_regex = false;
+                    continue;
+                }
+            }
+
+            prev_sig = Some(b'a');
+            prev_ident_allows_regex = matches!(
+                ident,
+                "return"
+                    | "case"
+                    | "throw"
+                    | "in"
+                    | "of"
+                    | "typeof"
+                    | "void"
+                    | "delete"
+                    | "await"
+                    | "yield"
+                    | "else"
+                    | "do"
+                    | "new"
+            );
+            continue;
+        }
+
+        // Non-ASCII UTF-8 character or punctuation byte.
+        let ch = js[i..].chars().next().expect("valid UTF-8 slice");
+        if ch.is_ascii() {
+            prev_sig = Some(b);
+            prev_ident_allows_regex = false;
+        }
+        i += ch.len_utf8();
+    }
+
+    if replacements.is_empty() {
+        return Ok(js.to_owned());
+    }
+
+    let mut out = String::with_capacity(js.len());
+    let mut cursor = 0usize;
+    for (span, replacement) in replacements {
+        out.push_str(&js[cursor..span.start]);
+        out.push_str(&replacement);
+        cursor = span.end;
+    }
+    out.push_str(&js[cursor..]);
+    Ok(out)
+}
+
+fn scan_import_from_specifier(js: &str, mut i: usize) -> Option<(usize, usize, u8, String)> {
+    let bytes = js.as_bytes();
+    let mut brace_depth = 0usize;
+
+    while i < bytes.len() {
+        i = skip_js_ws_and_comments(bytes, i);
+        if i >= bytes.len() {
+            return None;
+        }
+        match bytes[i] {
+            b';' => return None,
+            b'{' => {
+                brace_depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                i += 1;
+            }
+            b'*' | b',' => {
+                i += 1;
+            }
+            b'\'' | b'"' => {
+                // String-keyed named import inside `{ "foo" as bar }`.
+                if brace_depth > 0 {
+                    i = skip_js_string(js, i).0;
+                } else {
+                    return None;
+                }
+            }
+            b if is_js_ident_start(b) => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && is_js_ident_continue(bytes[i]) {
+                    i += 1;
+                }
+                if brace_depth == 0 && &js[start..i] == "from" {
+                    let spec_pos = skip_js_ws_and_comments(bytes, i);
+                    if spec_pos < bytes.len() && matches!(bytes[spec_pos], b'\'' | b'"') {
+                        let (end, quote, value) = parse_js_string(js, spec_pos);
+                        return Some((spec_pos, end, quote, value));
+                    }
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn scan_export_from_specifier(js: &str, mut i: usize) -> Option<(usize, usize, u8, String)> {
+    let bytes = js.as_bytes();
+    if i >= bytes.len() {
+        return None;
+    }
+
+    if bytes[i] == b'*' {
+        i = skip_js_ws_and_comments(bytes, i + 1);
+        // Optional `as <identifier>`
+        if i < bytes.len() && is_js_ident_start(bytes[i]) {
+            let kw_start = i;
+            let mut kw_end = i + 1;
+            while kw_end < bytes.len() && is_js_ident_continue(bytes[kw_end]) {
+                kw_end += 1;
+            }
+            if &js[kw_start..kw_end] == "as" {
+                i = skip_js_ws_and_comments(bytes, kw_end);
+                if i < bytes.len() && matches!(bytes[i], b'\'' | b'"') {
+                    i = skip_js_string(js, i).0;
+                } else if i < bytes.len() && is_js_ident_start(bytes[i]) {
+                    i += 1;
+                    while i < bytes.len() && is_js_ident_continue(bytes[i]) {
+                        i += 1;
+                    }
+                } else {
+                    return None;
+                }
+                i = skip_js_ws_and_comments(bytes, i);
+            }
+        }
+    } else if bytes[i] == b'{' {
+        let mut depth = 1usize;
+        i += 1;
+        while i < bytes.len() && depth > 0 {
+            i = skip_js_ws_and_comments(bytes, i);
+            if i >= bytes.len() {
+                return None;
+            }
+            match bytes[i] {
+                b'{' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b'}' => {
+                    depth -= 1;
+                    i += 1;
+                }
+                b'\'' | b'"' => {
+                    i = skip_js_string(js, i).0;
+                }
+                _ => {
+                    let ch = js[i..].chars().next().expect("valid UTF-8");
+                    i += ch.len_utf8();
+                }
+            }
+        }
+        i = skip_js_ws_and_comments(bytes, i);
+    } else {
+        return None;
+    }
+
+    if i < bytes.len() && is_js_ident_start(bytes[i]) {
+        let start = i;
+        i += 1;
+        while i < bytes.len() && is_js_ident_continue(bytes[i]) {
+            i += 1;
+        }
+        if &js[start..i] == "from" {
+            let spec_pos = skip_js_ws_and_comments(bytes, i);
+            if spec_pos < bytes.len() && matches!(bytes[spec_pos], b'\'' | b'"') {
+                let (end, quote, value) = parse_js_string(js, spec_pos);
+                return Some((spec_pos, end, quote, value));
+            }
+        }
+    }
+    None
+}
+
+fn is_js_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || matches!(b, b'_' | b'$')
+}
+
+fn is_js_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$')
+}
+
+fn skip_js_line_comment(bytes: &[u8], mut i: usize) -> usize {
+    i += 2;
+    while i < bytes.len() && bytes[i] != b'\n' {
+        i += 1;
+    }
+    i
+}
+
+fn skip_js_block_comment(bytes: &[u8], i: usize) -> usize {
+    find_subslice(&bytes[i + 2..], b"*/").map_or(bytes.len(), |pos| i + 2 + pos + 2)
+}
+
+fn skip_js_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
+    loop {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i = skip_js_line_comment(bytes, i);
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i = skip_js_block_comment(bytes, i);
+            continue;
+        }
+        return i;
+    }
+}
+
+fn skip_js_string(js: &str, start: usize) -> (usize, bool) {
+    let bytes = js.as_bytes();
+    let quote = bytes[start];
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let escaped_len = js[i + 1..].chars().next().map_or(0, char::len_utf8);
+            i += 1 + escaped_len;
+            continue;
+        }
+        if bytes[i] == quote {
+            return (i + 1, true);
+        }
+        let ch_len = js[i..].chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
+    }
+    (bytes.len(), false)
+}
+
+fn parse_js_string(js: &str, start: usize) -> (usize, u8, String) {
+    let bytes = js.as_bytes();
+    let quote = bytes[start];
+    let (end, closed) = skip_js_string(js, start);
+    let inner = if closed {
+        &js[start + 1..end - 1]
+    } else {
+        &js[start + 1..end]
+    };
+    (end, quote, unescape_js_string(inner))
+}
+
+fn unescape_js_string(raw: &str) -> String {
+    if !raw.contains('\\') {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some(other) => out.push(other),
+                None => {}
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn format_js_string(value: &str, quote: u8) -> String {
+    let quote_char = if quote == b'"' { '"' } else { '\'' };
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push(quote_char);
+    for ch in value.chars() {
+        if ch == '\\' || ch == quote_char {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push(quote_char);
+    out
+}
+
+fn skip_js_template_literal(js: &str, start: usize) -> usize {
+    let bytes = js.as_bytes();
+    let mut i = start + 1;
+    let mut expr_brace_depths: Vec<usize> = Vec::new();
+    while i < bytes.len() {
+        if expr_brace_depths.is_empty() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                let escaped_len = js[i + 1..].chars().next().map_or(0, char::len_utf8);
+                i += 1 + escaped_len;
+                continue;
+            }
+            if bytes[i] == b'`' {
+                return i + 1;
+            }
+            if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'{') {
+                expr_brace_depths.push(1);
+                i += 2;
+                continue;
+            }
+        } else {
+            match bytes[i] {
+                b'\'' | b'"' => {
+                    i = skip_js_string(js, i).0;
+                    continue;
+                }
+                b'`' => {
+                    i = skip_js_template_literal(js, i);
+                    continue;
+                }
+                b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                    i = skip_js_line_comment(bytes, i);
+                    continue;
+                }
+                b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                    i = skip_js_block_comment(bytes, i);
+                    continue;
+                }
+                b'{' => {
+                    if let Some(depth) = expr_brace_depths.last_mut() {
+                        *depth += 1;
+                    }
+                    i += 1;
+                    continue;
+                }
+                b'}' => {
+                    if let Some(depth) = expr_brace_depths.last_mut() {
+                        *depth -= 1;
+                        if *depth == 0 {
+                            expr_brace_depths.pop();
+                        }
+                    }
+                    i += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let ch_len = js[i..].chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
+    }
+    bytes.len()
+}
+
+fn skip_js_regex_literal(js: &str, start: usize) -> usize {
+    let bytes = js.as_bytes();
+    let mut i = start + 1;
+    let mut in_char_class = false;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let escaped_len = js[i + 1..].chars().next().map_or(0, char::len_utf8);
+            i += 1 + escaped_len;
+            continue;
+        }
+        if matches!(bytes[i], b'\n' | b'\r') {
+            return i;
+        }
+        if bytes[i] == b'[' {
+            in_char_class = true;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b']' {
+            in_char_class = false;
+            i += 1;
+            continue;
+        }
+        if !in_char_class && bytes[i] == b'/' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            return i;
+        }
+        let ch_len = js[i..].chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
+    }
+    bytes.len()
 }
 
 /// Extracts a compact, cross-platform display basename from a raw `file_path`
@@ -2800,5 +3533,205 @@ mod tests {
             Some("chart.htm")
         );
         assert_eq!(compact_file_basename("   "), None);
+    }
+
+    #[test]
+    fn resolves_es_module_imports_and_import_maps_selectively_and_rejects_unapproved_specifiers() {
+        // 1. Direct `<script type="module">` imports rewrite shorthand/bare-bundled paths to
+        //    valid relative `./libs/...` URLs and bind ONLY requested assets + companion chunks.
+        let direct_three = r#"<!doctype html>
+            <script type="module">
+              // Comments with import x from 'https://cdn.example.com/fake.js' must be ignored.
+              const note = "import y from 'https://cdn.example.com/also-ignored.js'";
+              const metaUrl = import.meta.url;
+              import * as THREE from 'shaman-lib://three';
+              import katex from 'libs/katex/katex.mjs';
+              export const ok = Boolean(THREE && katex && note && metaUrl);
+              export { ok as exportedOk };
+            </script>"#;
+        let prepared = prepare_preview_document(
+            &PreviewInput::InlineHtml(direct_three.to_owned()),
+            760,
+            Err("no scope"),
+        )
+        .expect("direct ES module imports must resolve offline");
+        assert!(
+            prepared
+                .html
+                .contains("import * as THREE from './libs/three/three.module.js';"),
+            "shaman-lib://three must rewrite to relative ./libs/three/three.module.js: {}",
+            prepared.html
+        );
+        assert!(
+            prepared
+                .html
+                .contains("import katex from './libs/katex/katex.mjs';"),
+            "libs/katex/katex.mjs must rewrite to relative ./libs/katex/katex.mjs: {}",
+            prepared.html
+        );
+        let keys: Vec<&str> = prepared.assets.iter().map(|a| a.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "libs/three/three.module.js",
+                "libs/three/three.core.js",
+                "libs/three/LICENSE",
+                "libs/katex/katex.mjs",
+                "libs/katex/LICENSE",
+            ],
+            "only explicitly imported modules and their required companion chunks/licences must bind"
+        );
+
+        // 2. `<script type="importmap">` exact + prefix mappings load ONLY addons actually imported.
+        let importmap_no_addon = r#"<!doctype html>
+            <script type="importmap">
+            {
+              "imports": {
+                "three": "shaman-lib://three",
+                "three/addons/": "./libs/three/addons/"
+              }
+            }
+            </script>
+            <script type="module">
+              import * as THREE from 'three';
+              console.log(THREE.REVISION);
+            </script>"#;
+        let prepared_no_addon = prepare_preview_document(
+            &PreviewInput::InlineHtml(importmap_no_addon.to_owned()),
+            760,
+            Err("no scope"),
+        )
+        .expect("importmap with unused prefix must resolve cleanly");
+        assert!(
+            prepared_no_addon
+                .html
+                .contains(r#""three":"./libs/three/three.module.js""#)
+                || prepared_no_addon
+                    .html
+                    .contains(r#""three": "./libs/three/three.module.js""#),
+            "importmap target must normalize to ./libs/three/three.module.js: {}",
+            prepared_no_addon.html
+        );
+        let no_addon_keys: Vec<&str> = prepared_no_addon
+            .assets
+            .iter()
+            .map(|a| a.key.as_str())
+            .collect();
+        assert!(
+            !no_addon_keys.contains(&"libs/three/addons/controls/OrbitControls.js"),
+            "unused importmap prefix must NOT eagerly bind addons: {no_addon_keys:?}"
+        );
+
+        let importmap_with_addon = r#"<!doctype html>
+            <script type="importmap">
+            {
+              "imports": {
+                "three": "shaman-lib://three",
+                "three/addons/": "shaman-lib://three/addons/"
+              }
+            }
+            </script>
+            <script type="module">
+              import * as THREE from 'three';
+              import {
+                OrbitControls
+              } from 'three/addons/controls/OrbitControls.js';
+              const dyn = () => import('shaman-lib://katex/contrib/auto-render.mjs');
+              console.log(THREE.REVISION, typeof OrbitControls, typeof dyn);
+            </script>"#;
+        let prepared_with_addon = prepare_preview_document(
+            &PreviewInput::InlineHtml(importmap_with_addon.to_owned()),
+            760,
+            Err("no scope"),
+        )
+        .expect("importmap with imported addon and dynamic import must resolve");
+        assert!(
+            prepared_with_addon
+                .html
+                .contains("from 'three/addons/controls/OrbitControls.js'"),
+            "bare specifier resolved through importmap stays intact for browser resolution"
+        );
+        assert!(
+            prepared_with_addon
+                .html
+                .contains("import('./libs/katex/contrib/auto-render.mjs')"),
+            "dynamic import shorthand must rewrite to relative ./libs/...: {}",
+            prepared_with_addon.html
+        );
+        let addon_keys: Vec<&str> = prepared_with_addon
+            .assets
+            .iter()
+            .map(|a| a.key.as_str())
+            .collect();
+        for expected in [
+            "libs/three/three.module.js",
+            "libs/three/three.core.js",
+            "libs/three/addons/controls/OrbitControls.js",
+            "libs/three/LICENSE",
+            "libs/katex/contrib/auto-render.mjs",
+            "libs/katex/katex.mjs",
+            "libs/katex/LICENSE",
+        ] {
+            assert!(
+                addon_keys.contains(&expected),
+                "expected `{expected}` in bound assets, got {addon_keys:?}"
+            );
+        }
+
+        // 3. Unapproved external, local, or unmapped module specifiers and importmap targets
+        //    are rejected pre-launch with zero network fallback.
+        for bad in [
+            r#"<script type="module">import * as T from 'https://cdn.jsdelivr.net/npm/three';</script>"#,
+            r#"<script type="module">import x from './local-helper.js';</script>"#,
+            r#"<script type="module">import _ from 'lodash';</script>"#,
+            r#"<script type="module">export * from 'https://evil.example/a.js';</script>"#,
+            r#"<script type="module">const m = await import('https://evil.example/dyn.js');</script>"#,
+            r#"<script type="importmap">{"imports":{"three":"https://cdn.example.com/three.js"}}</script>"#,
+            r#"<script type="importmap">{"imports":{"local":"./helper.js"}}</script>"#,
+            r#"<script type="importmap">{"scopes":{"/":{"x":"https://evil.example/x.js"}}}</script>"#,
+        ] {
+            let err = prepare_preview_document(
+                &PreviewInput::InlineHtml(bad.to_owned()),
+                760,
+                Err("no scope"),
+            )
+            .expect_err(&format!("expected rejection for `{bad}`"));
+            assert!(
+                matches!(err, PreviewError::DisallowedReference { .. }),
+                "expected DisallowedReference for `{bad}`, got {err:?}"
+            );
+        }
+
+        // Unknown bundled module / prefix in importmap or module script yields UnknownBundledLibrary.
+        for bad in [
+            r#"<script type="module">import x from 'shaman-lib://not-bundled';</script>"#,
+            r#"<script type="importmap">{"imports":{"three/addons/":"./libs/three/nonexistent/"}}</script>"#,
+            r#"<script type="importmap">{"imports":{"three/addons/":"./libs/three/addons/"}}</script><script type="module">import x from 'three/addons/controls/Missing.js';</script>"#,
+        ] {
+            let err = prepare_preview_document(
+                &PreviewInput::InlineHtml(bad.to_owned()),
+                760,
+                Err("no scope"),
+            )
+            .expect_err(&format!("expected unknown library rejection for `{bad}`"));
+            assert!(
+                matches!(err, PreviewError::UnknownBundledLibrary { .. }),
+                "expected UnknownBundledLibrary for `{bad}`, got {err:?}"
+            );
+        }
+
+        // Malformed importmap JSON yields InvalidInput.
+        let bad_json = prepare_preview_document(
+            &PreviewInput::InlineHtml(
+                r#"<script type="importmap">{ not valid json }</script>"#.to_owned(),
+            ),
+            760,
+            Err("no scope"),
+        )
+        .expect_err("malformed importmap JSON must fail");
+        assert!(
+            matches!(bad_json, PreviewError::InvalidInput(_)),
+            "{bad_json:?}"
+        );
     }
 }
