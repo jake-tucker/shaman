@@ -1528,6 +1528,9 @@ fn changing_fold_settings_from_sheet_refolds_open_transcript_behind_sheet_and_pa
         let parked_ref = parked_ref.clone();
         move |window, _| {
             window.toggle_turn(working);
+            // The live marker opens its groups. Close this one so the change
+            // to the group setting below has a visible effect.
+            window.press_group(built, false);
             let parked = window.model.hold_view(parked_ref);
             parked.expand_group(parked_group);
             parked.fold_activity(parked_activity);
