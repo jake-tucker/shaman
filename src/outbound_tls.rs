@@ -1,11 +1,12 @@
-//! TLS configuration for outbound HTTPS requests from the Server (the ACP Registry,
-//! models.dev pricing, Shaman's releases, and GitHub), trusting what the operating
-//! system's trust store trusts so a corporate TLS-inspecting proxy, or a GitHub
-//! Enterprise Server signed by a corporate CA, trusted by the machine is trusted by
-//! Shaman too.
+//! TLS and HTTP client configuration for outbound HTTPS requests from the Server
+//! (the ACP Registry, models.dev pricing, Shaman's releases, the managed preview
+//! browser, and GitHub), trusting what the operating system's trust store trusts
+//! so a corporate TLS-inspecting proxy, or a GitHub Enterprise Server signed by a
+//! corporate CA, trusted by the machine is trusted by Shaman too.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
+use reqwest::Url;
 use rustls::{ClientConfig, pki_types::CertificateDer};
 
 /// A `rustls::ClientConfig` verified against the operating system's trust store and
@@ -70,6 +71,61 @@ pub(crate) fn untrusted_certificate(error: &(dyn std::error::Error + 'static)) -
         return true;
     }
     error.source().is_some_and(untrusted_certificate)
+}
+
+/// Whether `url` may be fetched by an outbound client: HTTPS always, or plain
+/// HTTP to a loopback address alone when `loopback_fixtures` is enabled for tests.
+pub(crate) fn admits_outbound_url(url: &Url, loopback_fixtures: bool) -> bool {
+    match url.scheme() {
+        "https" => true,
+        "http" => {
+            loopback_fixtures
+                && url.host_str().is_some_and(|host| {
+                    let host = host.trim_start_matches('[').trim_end_matches(']');
+                    host.eq_ignore_ascii_case("localhost")
+                        || host
+                            .parse::<std::net::IpAddr>()
+                            .is_ok_and(|address| address.is_loopback())
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Builds an outbound `reqwest::Client` verified against the OS trust store
+/// (skipping system proxies and allowing loopback HTTP only when
+/// `loopback_fixtures` is true), refusing redirects that leave admitted schemes.
+pub(crate) fn build_outbound_http_client(
+    target: &str,
+    loopback_fixtures: bool,
+    max_redirects: usize,
+    connect_timeout: Option<Duration>,
+    user_agent: Option<&str>,
+) -> Result<reqwest::Client, String> {
+    let redirects = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= max_redirects {
+            attempt.error("it redirected too many times")
+        } else if !admits_outbound_url(attempt.url(), loopback_fixtures) {
+            attempt.error("it redirected away from HTTPS")
+        } else {
+            attempt.follow()
+        }
+    });
+    let mut builder = reqwest::Client::builder()
+        .use_preconfigured_tls(platform_tls_config(target))
+        .redirect(redirects);
+    if let Some(timeout) = connect_timeout {
+        builder = builder.connect_timeout(timeout);
+    }
+    if let Some(agent) = user_agent {
+        builder = builder.user_agent(agent);
+    }
+    if loopback_fixtures {
+        builder = builder.no_proxy();
+    } else {
+        builder = builder.https_only(true);
+    }
+    builder.build().map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

@@ -20,10 +20,11 @@ use axum::{Router, body::Body, http::StatusCode, response::IntoResponse, routing
 use shaman::{
     cli::{FAILED, PreviewBrowserCommand, SUCCESS, preview_browser_with_io},
     preview_browser::{
-        BrowserManifest, BrowserPlatform, BrowserProbe, CheckStatus, DiagnosticKind, DownloadError,
-        FALLBACK_NOTE, HostSpec, InstallError, InstallOptions, InstallProgress, InstalledState,
-        LaunchFailure, PINNED_VERSION, PermissionsFailure, PinnedArchive, PreviewBrowserHttp,
-        PreviewBrowserManager, SmokeCheckSuccess, UnpackError, VERIFIED_RECEIPT_FILE, sha256_bytes,
+        BrowserManifest, BrowserPlatform, BrowserProbe, CheckStatus, DependencyCheck,
+        DiagnosticKind, DownloadError, FALLBACK_NOTE, HostSpec, InstallError, InstallOptions,
+        InstallProgress, InstalledState, LaunchFailure, PINNED_VERSION, PermissionsFailure,
+        PinnedArchive, PreviewBrowserHttp, PreviewBrowserManager, SmokeCheckSuccess, UnpackError,
+        VERIFIED_RECEIPT_FILE, sha256_bytes,
     },
 };
 use tokio::{net::TcpListener, sync::Notify};
@@ -89,7 +90,7 @@ async fn serve_router(app: Router) -> (SocketAddr, tokio::task::JoinHandle<()>) 
 #[derive(Clone)]
 struct FakeProbe {
     permissions: Result<(), PermissionsFailure>,
-    dependencies: Result<(), Vec<String>>,
+    dependencies: Result<DependencyCheck, Vec<String>>,
     launch: Result<SmokeCheckSuccess, LaunchFailure>,
 }
 
@@ -97,7 +98,7 @@ impl FakeProbe {
     fn healthy() -> Self {
         Self {
             permissions: Ok(()),
-            dependencies: Ok(()),
+            dependencies: Ok(DependencyCheck::Present),
             launch: Ok(SmokeCheckSuccess {
                 elapsed: Duration::from_millis(42),
             }),
@@ -119,7 +120,7 @@ impl BrowserProbe for FakeProbe {
         &self,
         _executable: &Path,
         _host: &HostSpec,
-    ) -> Result<(), Vec<String>> {
+    ) -> Result<DependencyCheck, Vec<String>> {
         self.dependencies.clone()
     }
 
@@ -264,28 +265,41 @@ async fn concurrent_callers_coalesce_onto_one_download_and_share_result() {
         .with_probe(Arc::new(FakeProbe::healthy()));
 
     let m1 = manager.clone();
+    let leader_saw_progress = Arc::new(Notify::new());
+    let leader_saw_progress_cb = Arc::clone(&leader_saw_progress);
     let task1 = tokio::spawn(async move {
         let mut progress = Vec::new();
         let res = m1
-            .install(InstallOptions::default(), |p| progress.push(p))
+            .install(InstallOptions::default(), |p| {
+                if matches!(p, InstallProgress::Downloading { received_bytes, .. } if received_bytes > 0) {
+                    leader_saw_progress_cb.notify_one();
+                }
+                progress.push(p);
+            })
             .await;
         (res, progress)
     });
 
-    // Wait until the first download is genuinely in flight, then launch the second caller.
+    // Wait deterministically until the leader has received the first chunk and published progress.
     started.notified().await;
+    leader_saw_progress.notified().await;
 
     let m2 = manager.clone();
+    let follower_joined = Arc::new(Notify::new());
+    let follower_joined_cb = Arc::clone(&follower_joined);
     let task2 = tokio::spawn(async move {
         let mut progress = Vec::new();
         let res = m2
-            .install(InstallOptions::default(), |p| progress.push(p))
+            .install(InstallOptions::default(), |p| {
+                follower_joined_cb.notify_one();
+                progress.push(p);
+            })
             .await;
         (res, progress)
     });
 
-    // Give the follower a moment to subscribe before releasing the second chunk.
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    // Wait deterministically until the follower has joined the in-flight install and observed progress.
+    follower_joined.notified().await;
     release.notify_waiters();
 
     let (res1, _p1) = task1.await.unwrap();
@@ -298,6 +312,180 @@ async fn concurrent_callers_coalesce_onto_one_download_and_share_result() {
         !p2.is_empty(),
         "follower should receive shared install progress"
     );
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn cancelled_sole_leader_does_not_poison_subsequent_install() {
+    let (platform, exe_rel, zip_bytes) = controlled_archive_for_current_host();
+    let sha = sha256_bytes(&zip_bytes);
+    let len = zip_bytes.len() as u64;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let first_started = Arc::new(Notify::new());
+
+    let split = zip_bytes.len() / 2;
+    let part1 = zip_bytes[..split].to_vec();
+    let full = Arc::new(zip_bytes);
+
+    let hits_h = Arc::clone(&hits);
+    let first_started_h = Arc::clone(&first_started);
+    let app = Router::new().route(
+        "/browser.zip",
+        get(move || {
+            let hits = Arc::clone(&hits_h);
+            let first_started = Arc::clone(&first_started_h);
+            let part1 = part1.clone();
+            let full = Arc::clone(&full);
+            async move {
+                let attempt = hits.fetch_add(1, Ordering::SeqCst);
+                if attempt == 0 {
+                    // First attempt stalls forever after sending the first chunk.
+                    let release = Arc::new(Notify::new());
+                    let stream = async_stream_two_chunks(part1, Vec::new(), first_started, release);
+                    Body::from_stream(stream)
+                } else {
+                    Body::from((*full).clone())
+                }
+            }
+        }),
+    );
+    let (addr, server_task) = serve_router(app).await;
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let manifest = manifest_for_archive(
+        platform,
+        format!("http://{addr}/browser.zip"),
+        exe_rel,
+        len,
+        sha,
+    );
+    let manager = PreviewBrowserManager::new(data_dir.path())
+        .with_manifest(manifest)
+        .with_http(PreviewBrowserHttp::for_loopback_fixtures())
+        .with_probe(Arc::new(FakeProbe::healthy()));
+
+    let leader_saw_chunk = Arc::new(Notify::new());
+    let leader_saw_chunk_cb = Arc::clone(&leader_saw_chunk);
+    let m1 = manager.clone();
+    let leader = tokio::spawn(async move {
+        m1.install(InstallOptions::default(), |p| {
+            if matches!(p, InstallProgress::Downloading { received_bytes, .. } if received_bytes > 0) {
+                leader_saw_chunk_cb.notify_one();
+            }
+        })
+        .await
+    });
+
+    first_started.notified().await;
+    leader_saw_chunk.notified().await;
+
+    // Cancel the sole leader mid-download and wait for its task handle to settle.
+    leader.abort();
+    let _ = leader.await;
+
+    // A subsequent install on the same manager must start cleanly and succeed (not poisoned).
+    let recovered = manager
+        .install(InstallOptions::default(), |_| {})
+        .await
+        .expect("subsequent install after cancelled leader must succeed");
+    assert!(!recovered.was_reused());
+    assert!(recovered.browser().executable_path.is_file());
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn cancelled_leader_with_active_follower_lets_follower_complete() {
+    let (platform, exe_rel, zip_bytes) = controlled_archive_for_current_host();
+    let sha = sha256_bytes(&zip_bytes);
+    let len = zip_bytes.len() as u64;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+
+    let split = zip_bytes.len() / 2;
+    let part1 = zip_bytes[..split].to_vec();
+    let part2 = zip_bytes[split..].to_vec();
+
+    let hits_h = Arc::clone(&hits);
+    let started_h = Arc::clone(&started);
+    let release_h = Arc::clone(&release);
+    let app = Router::new().route(
+        "/browser.zip",
+        get(move || {
+            let hits = Arc::clone(&hits_h);
+            let started = Arc::clone(&started_h);
+            let release = Arc::clone(&release_h);
+            let part1 = part1.clone();
+            let part2 = part2.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                let stream = async_stream_two_chunks(part1, part2, started, release);
+                Body::from_stream(stream)
+            }
+        }),
+    );
+    let (addr, server_task) = serve_router(app).await;
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let manifest = manifest_for_archive(
+        platform,
+        format!("http://{addr}/browser.zip"),
+        exe_rel,
+        len,
+        sha,
+    );
+    let manager = PreviewBrowserManager::new(data_dir.path())
+        .with_manifest(manifest)
+        .with_http(PreviewBrowserHttp::for_loopback_fixtures())
+        .with_probe(Arc::new(FakeProbe::healthy()));
+
+    let leader_saw_chunk = Arc::new(Notify::new());
+    let leader_saw_chunk_cb = Arc::clone(&leader_saw_chunk);
+    let m1 = manager.clone();
+    let leader = tokio::spawn(async move {
+        m1.install(InstallOptions::default(), |p| {
+            if matches!(p, InstallProgress::Downloading { received_bytes, .. } if received_bytes > 0) {
+                leader_saw_chunk_cb.notify_one();
+            }
+        })
+        .await
+    });
+
+    started.notified().await;
+    leader_saw_chunk.notified().await;
+
+    let follower_joined = Arc::new(Notify::new());
+    let follower_joined_cb = Arc::clone(&follower_joined);
+    let m2 = manager.clone();
+    let follower = tokio::spawn(async move {
+        m2.install(InstallOptions::default(), |_| {
+            follower_joined_cb.notify_one();
+        })
+        .await
+    });
+
+    follower_joined.notified().await;
+
+    // Cancel the leader while the follower is actively waiting, then release the rest of the download.
+    leader.abort();
+    let _ = leader.await;
+    release.notify_waiters();
+
+    let outcome = follower
+        .await
+        .unwrap()
+        .expect("follower must still complete after leader cancels");
+    assert!(outcome.browser().executable_path.is_file());
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    let reused = manager
+        .install(InstallOptions::default(), |_| {})
+        .await
+        .expect("subsequent install must reuse verified install");
+    assert!(reused.was_reused());
 
     server_task.abort();
 }
@@ -835,7 +1023,26 @@ async fn diagnostics_report_actionable_results_for_all_failure_categories() {
         DiagnosticKind::LaunchTimedOut
     );
 
-    // 7. Healthy sandboxed launch.
+    // 7. Healthy sandboxed launch with skipped pre-launch dependency check (non-Linux / no ldd).
+    let mut skipped_deps = FakeProbe::healthy();
+    skipped_deps.dependencies = Ok(DependencyCheck::Skipped(
+        "shared library pre-check skipped".to_owned(),
+    ));
+    let report = base_mgr
+        .clone()
+        .with_probe(Arc::new(skipped_deps))
+        .diagnose()
+        .await;
+    assert!(report.ready);
+    assert!(report.problem.is_none());
+    assert!(
+        report
+            .checks
+            .iter()
+            .any(|check| check.name == "dependencies" && check.status == CheckStatus::Skipped)
+    );
+
+    // 8. Healthy sandboxed launch with all checks passing.
     let report = base_mgr.diagnose().await;
     assert!(report.ready);
     assert!(report.problem.is_none());
@@ -936,6 +1143,35 @@ async fn cli_install_and_diagnose_round_trip_human_and_json() {
     assert_eq!(parsed["installed"], true);
     assert_eq!(parsed["reused"], true);
     assert_eq!(parsed["diagnostics"]["ready"], true);
+
+    // Install failure in --json mode includes structured remedies and fallback_note on stdout.
+    let mgr_unsupported = PreviewBrowserManager::new(data_dir.path())
+        .with_host(HostSpec::new("freebsd", "x86_64"))
+        .with_probe(Arc::new(FakeProbe::healthy()));
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = preview_browser_with_io(
+        &mgr_unsupported,
+        Some(PreviewBrowserCommand::Install {
+            force: false,
+            json: true,
+        }),
+        &mut out,
+        &mut err,
+    )
+    .await;
+    assert_eq!(code, FAILED);
+    let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(parsed["installed"], false);
+    assert!(parsed["error"].as_str().unwrap().contains("freebsd/x86_64"));
+    let remedies = parsed["remedies"].as_array().unwrap();
+    assert!(!remedies.is_empty());
+    assert!(
+        remedies[0]
+            .as_str()
+            .unwrap()
+            .contains("Run Shaman's server on")
+    );
+    assert_eq!(parsed["fallback_note"], FALLBACK_NOTE);
 
     server_task.abort();
 }

@@ -45,7 +45,7 @@ pub struct InstallReceipt {
 }
 
 /// A verified, ready-to-launch Chrome Headless Shell installation on disk.
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InstalledBrowser {
     pub version: String,
     pub platform: BrowserPlatform,

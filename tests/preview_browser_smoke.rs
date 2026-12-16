@@ -96,4 +96,13 @@ async fn installs_verifies_and_launches_real_sandboxed_chrome_headless_shell() {
         serde_json::from_str(&diag_stdout).expect("parse diagnose --json output");
     assert_eq!(diag_json["ready"], true);
     assert!(diag_json["problem"].is_null());
+    let checks = diag_json["checks"]
+        .as_array()
+        .expect("diagnose checks array");
+    assert!(
+        checks
+            .iter()
+            .any(|check| check["name"] == "sandbox" && check["status"] == "pass"),
+        "expected passing sandbox check: {checks:?}"
+    );
 }

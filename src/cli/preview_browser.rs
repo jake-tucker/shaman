@@ -51,6 +51,10 @@ struct InstallJsonReport {
     reused: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    remedies: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fallback_note: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     diagnostics: Option<DiagnosticReport>,
 }
@@ -109,6 +113,8 @@ async fn run_install(
                     installed: true,
                     reused,
                     error: None,
+                    remedies: Vec::new(),
+                    fallback_note: None,
                     diagnostics: Some(report.clone()),
                 };
                 if let Err(error) = write_json_line(out, &payload) {
@@ -133,19 +139,22 @@ async fn run_install(
             if report.ready { SUCCESS } else { FAILED }
         }
         Err(error) => {
+            let remedies = install_error_remedies(&error);
             if json {
                 let payload = InstallJsonReport {
                     action: "install",
                     installed: false,
                     reused: false,
                     error: Some(error.to_string()),
+                    remedies: remedies.clone(),
+                    fallback_note: Some(FALLBACK_NOTE.to_owned()),
                     diagnostics: None,
                 };
                 let _ = write_json_line(out, &payload);
             }
             say(err, &format!("Error: {error}"));
-            if let Some(hint) = install_error_hint(&error) {
-                say(err, hint);
+            for remedy in &remedies {
+                say(err, remedy);
             }
             say(err, FALLBACK_NOTE);
             FAILED
@@ -177,21 +186,24 @@ fn write_json_line(out: &mut dyn Write, value: &impl Serialize) -> anyhow::Resul
     Ok(())
 }
 
-fn install_error_hint(error: &InstallError) -> Option<&'static str> {
+fn install_error_remedies(error: &InstallError) -> Vec<String> {
     match error {
-        InstallError::UnsupportedHost(_) => Some(
-            "Run Shaman's preview server on Linux (x86_64/aarch64), macOS (aarch64/x86_64), or Windows (x86_64/aarch64).",
-        ),
-        InstallError::Permissions { .. } => {
-            Some("Ensure your user can write to Shaman's data directory (`SHAMAN_DATA_DIR`).")
-        }
-        InstallError::Download(_) => Some(
-            "Check network access to Chrome for Testing downloads and retry `shaman server preview-browser install`.",
-        ),
-        InstallError::Unpack(_) => Some(
-            "The downloaded archive could not be unpacked safely. Retry `shaman server preview-browser install --force`.",
-        ),
-        InstallError::InvalidManifest(_) | InstallError::Io(_) => None,
+        InstallError::UnsupportedHost(_) => vec![
+            "Run Shaman's server on Linux (x86_64/aarch64), macOS (aarch64/x86_64), or Windows (x86_64/aarch64)."
+                .to_owned(),
+        ],
+        InstallError::Permissions { .. } => vec![
+            "Ensure your user can write to Shaman's data directory (`SHAMAN_DATA_DIR`).".to_owned(),
+        ],
+        InstallError::Download(_) => vec![
+            "Check network access to Chrome for Testing downloads and retry `shaman server preview-browser install`."
+                .to_owned(),
+        ],
+        InstallError::Unpack(_) => vec![
+            "The downloaded archive could not be unpacked safely. Retry `shaman server preview-browser install --force`."
+                .to_owned(),
+        ],
+        InstallError::InvalidManifest(_) | InstallError::Io(_) => Vec::new(),
     }
 }
 

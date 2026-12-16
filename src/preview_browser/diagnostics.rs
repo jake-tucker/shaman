@@ -16,17 +16,20 @@ use std::{
 };
 
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use super::{
-    manifest::{BrowserPlatform, HostSpec, UnsupportedHost},
+    manifest::{BrowserPlatform, HostOs, HostSpec, UnsupportedHost},
     store::{InstalledBrowser, InstalledState, PREVIEW_BROWSER_DIR},
 };
 
 /// Default timeout for a sandboxed browser smoke-check launch.
 pub const DEFAULT_LAUNCH_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// DOM marker written by JavaScript during the sandboxed launch smoke-check.
+/// Default timeout for running `ldd` when inspecting Linux shared library dependencies.
+pub const DEFAULT_LDD_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// DOM marker produced dynamically by JavaScript during the sandboxed launch smoke-check.
 pub const SMOKE_PROBE_MARKER: &str = "shaman-sandbox-ok";
 
 /// Fallback note included whenever the managed preview browser cannot run.
@@ -44,7 +47,7 @@ pub const FORBIDDEN_SANDBOX_FLAGS: [&str; 6] = [
 ];
 
 /// High-level diagnostic failure category.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiagnosticKind {
     UnsupportedHost,
@@ -58,7 +61,7 @@ pub enum DiagnosticKind {
 }
 
 /// Outcome of an individual diagnostic step.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckStatus {
     Pass,
@@ -67,7 +70,7 @@ pub enum CheckStatus {
 }
 
 /// One step in a [`DiagnosticReport`].
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct DiagnosticCheck {
     pub name: String,
     pub status: CheckStatus,
@@ -77,7 +80,7 @@ pub struct DiagnosticCheck {
 }
 
 /// Actionable failure summary attached when `DiagnosticReport::ready` is `false`.
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct DiagnosticProblem {
     pub kind: DiagnosticKind,
     pub summary: String,
@@ -88,22 +91,21 @@ pub struct DiagnosticProblem {
 }
 
 /// Host summary included in a diagnostic report.
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct HostReport {
     pub os: String,
     pub arch: String,
     pub platform: Option<BrowserPlatform>,
 }
 
-/// Installed browser details included in a diagnostic report.
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+/// Verified installed browser details included in a diagnostic report.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct InstalledBrowserInfo {
     pub version: String,
     pub platform: BrowserPlatform,
     pub install_dir: PathBuf,
     pub executable_path: PathBuf,
     pub archive_sha256: String,
-    pub verified: bool,
 }
 
 impl From<&InstalledBrowser> for InstalledBrowserInfo {
@@ -114,13 +116,12 @@ impl From<&InstalledBrowser> for InstalledBrowserInfo {
             install_dir: browser.install_dir.clone(),
             executable_path: browser.executable_path.clone(),
             archive_sha256: browser.archive_sha256.clone(),
-            verified: true,
         }
     }
 }
 
 /// Complete diagnostic result for a server's managed preview browser.
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct DiagnosticReport {
     pub ready: bool,
     pub host: HostReport,
@@ -207,6 +208,15 @@ pub struct PermissionsFailure {
     pub noexec: bool,
 }
 
+/// Non-failing outcome of inspecting OS shared library dependencies before launch.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DependencyCheck {
+    /// Required shared libraries were inspected and all resolved.
+    Present,
+    /// Pre-launch library inspection does not apply or could not run; launch will verify.
+    Skipped(String),
+}
+
 /// Result of a successful sandboxed browser launch smoke-check.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SmokeCheckSuccess {
@@ -252,7 +262,7 @@ pub trait BrowserProbe: Send + Sync {
         &self,
         executable: &Path,
         host: &HostSpec,
-    ) -> Result<(), Vec<String>>;
+    ) -> Result<DependencyCheck, Vec<String>>;
 
     /// Runs a real sandboxed launch smoke-check of `executable`.
     async fn smoke_check_sandboxed(
@@ -265,12 +275,16 @@ pub trait BrowserProbe: Send + Sync {
 
 /// Builds the command-line arguments for a sandboxed Chrome Headless Shell
 /// smoke-check. Never includes `--no-sandbox` or any sandbox-disabling flag.
+///
+/// The inline script computes [`SMOKE_PROBE_MARKER`] dynamically from separate
+/// string fragments so the literal marker never appears in the input HTML or
+/// `<script>` text; it only appears in `--dump-dom` output if JavaScript
+/// actually executed inside the sandboxed renderer.
 pub fn sandboxed_smoke_args(user_data_dir: &Path) -> Vec<OsString> {
     let mut user_data_arg = OsString::from("--user-data-dir=");
     user_data_arg.push(user_data_dir.as_os_str());
-    let probe_url = format!(
-        "data:text/html,<!doctype html><div id=shaman-probe></div><script>document.getElementById('shaman-probe').textContent='{SMOKE_PROBE_MARKER}'</script>"
-    );
+    let probe_url = "data:text/html,<!doctype html><div id=shaman-probe></div>\
+        <script>document.getElementById('shaman-probe').textContent=['shaman','sandbox','ok'].join('-')</script>";
     vec![
         user_data_arg,
         OsString::from("--disable-gpu"),
@@ -289,8 +303,29 @@ pub fn sandboxed_smoke_args(user_data_dir: &Path) -> Vec<OsString> {
 
 /// Production [`BrowserProbe`] that inspects host permissions, Linux shared
 /// libraries, and performs a real sandboxed launch of `chrome-headless-shell`.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct RealBrowserProbe;
+#[derive(Clone, Copy, Debug)]
+pub struct RealBrowserProbe {
+    ldd_timeout: Duration,
+}
+
+impl RealBrowserProbe {
+    pub const fn new() -> Self {
+        Self {
+            ldd_timeout: DEFAULT_LDD_TIMEOUT,
+        }
+    }
+
+    pub const fn with_ldd_timeout(mut self, timeout: Duration) -> Self {
+        self.ldd_timeout = timeout;
+        self
+    }
+}
+
+impl Default for RealBrowserProbe {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 #[async_trait]
 impl BrowserProbe for RealBrowserProbe {
@@ -320,9 +355,12 @@ impl BrowserProbe for RealBrowserProbe {
         &self,
         executable: &Path,
         host: &HostSpec,
-    ) -> Result<(), Vec<String>> {
-        if !host.is_linux() || !cfg!(target_os = "linux") {
-            return Ok(());
+    ) -> Result<DependencyCheck, Vec<String>> {
+        if host.os_kind() != HostOs::Linux || !cfg!(target_os = "linux") {
+            return Ok(DependencyCheck::Skipped(
+                "shared library pre-check applies only on Linux; runtime libraries are verified during launch"
+                    .to_owned(),
+            ));
         }
         let executable = executable.to_path_buf();
         let mut command = tokio::process::Command::new("ldd");
@@ -332,9 +370,18 @@ impl BrowserProbe for RealBrowserProbe {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(5), command.output()).await
-        else {
-            return Ok(());
+        let output = match tokio::time::timeout(self.ldd_timeout, command.output()).await {
+            Ok(Ok(output)) => output,
+            Ok(Err(error)) => {
+                return Ok(DependencyCheck::Skipped(format!(
+                    "`ldd` unavailable ({error}); runtime libraries will be verified during launch"
+                )));
+            }
+            Err(_) => {
+                return Ok(DependencyCheck::Skipped(
+                    "`ldd` timed out; runtime libraries will be verified during launch".to_owned(),
+                ));
+            }
         };
         let combined = format!(
             "{}\n{}",
@@ -343,7 +390,7 @@ impl BrowserProbe for RealBrowserProbe {
         );
         let missing = parse_ldd_missing(&combined);
         if missing.is_empty() {
-            Ok(())
+            Ok(DependencyCheck::Present)
         } else {
             Err(missing)
         }
@@ -590,7 +637,7 @@ pub fn classify_launch_failure(
         };
     }
     // Windows STATUS_DLL_NOT_FOUND (0xC0000135 / -1073741515).
-    if host.is_windows() && exit_code == Some(-1_073_741_515) {
+    if host.os_kind() == HostOs::Windows && exit_code == Some(-1_073_741_515) {
         return LaunchFailure::MissingSystemDependencies {
             missing: vec!["required Windows runtime DLL (STATUS_DLL_NOT_FOUND)".to_owned()],
             details: bounded_excerpt(stderr),
@@ -626,7 +673,7 @@ pub fn classify_launch_failure(
         || lower.contains("quarantine")
         || lower.contains("code signature invalid")
         || lower.contains("access is denied")
-        || (host.is_macos() && lower.contains("killed: 9"))
+        || (host.os_kind() == HostOs::MacOs && lower.contains("killed: 9"))
     {
         return LaunchFailure::Permissions {
             reason: bounded_excerpt(stderr),
@@ -709,6 +756,77 @@ fn bounded_excerpt(text: &str) -> String {
     }
 }
 
+struct ReportBuilder {
+    host: HostReport,
+    data_dir: PathBuf,
+    pinned_version: String,
+    installed: Option<InstalledBrowserInfo>,
+    checks: Vec<DiagnosticCheck>,
+}
+
+impl ReportBuilder {
+    fn new(host: &HostSpec, data_dir: &Path, pinned_version: &str) -> Self {
+        Self {
+            host: HostReport {
+                os: host.os.clone(),
+                arch: host.arch.clone(),
+                platform: None,
+            },
+            data_dir: data_dir.to_path_buf(),
+            pinned_version: pinned_version.to_owned(),
+            installed: None,
+            checks: Vec::new(),
+        }
+    }
+
+    fn set_platform(&mut self, platform: BrowserPlatform) {
+        self.host.platform = Some(platform);
+    }
+
+    fn set_installed(&mut self, installed: InstalledBrowserInfo) {
+        self.installed = Some(installed);
+    }
+
+    fn push_check(
+        &mut self,
+        name: &str,
+        status: CheckStatus,
+        summary: impl Into<String>,
+        details: Option<String>,
+    ) {
+        self.checks.push(DiagnosticCheck {
+            name: name.to_owned(),
+            status,
+            summary: summary.into(),
+            details,
+        });
+    }
+
+    fn ready(self) -> DiagnosticReport {
+        DiagnosticReport {
+            ready: true,
+            host: self.host,
+            data_dir: self.data_dir,
+            pinned_version: self.pinned_version,
+            installed: self.installed,
+            checks: self.checks,
+            problem: None,
+        }
+    }
+
+    fn fail(self, problem: DiagnosticProblem) -> DiagnosticReport {
+        DiagnosticReport {
+            ready: false,
+            host: self.host,
+            data_dir: self.data_dir,
+            pinned_version: self.pinned_version,
+            installed: self.installed,
+            checks: self.checks,
+            problem: Some(problem),
+        }
+    }
+}
+
 /// Runs the full diagnostic pipeline for `host`, `data_dir`, `pinned_version`,
 /// and `installed_state` using `probe`.
 pub(crate) async fn run_diagnostics(
@@ -720,211 +838,155 @@ pub(crate) async fn run_diagnostics(
     probe: &dyn BrowserProbe,
     launch_timeout: Duration,
 ) -> DiagnosticReport {
-    let mut checks = Vec::new();
+    let mut report = ReportBuilder::new(host, data_dir, pinned_version);
 
-    let resolved_platform = match platform {
+    match platform {
         Ok(platform) => {
-            checks.push(DiagnosticCheck {
-                name: "host".to_owned(),
-                status: CheckStatus::Pass,
-                summary: format!("supported host {}/{} ({platform})", host.os, host.arch),
-                details: None,
-            });
-            platform
+            report.set_platform(platform);
+            report.push_check(
+                "host",
+                CheckStatus::Pass,
+                format!("supported host {}/{} ({platform})", host.os, host.arch),
+                None,
+            );
         }
         Err(unsupported) => {
-            checks.push(DiagnosticCheck {
-                name: "host".to_owned(),
-                status: CheckStatus::Fail,
+            report.push_check("host", CheckStatus::Fail, unsupported.to_string(), None);
+            return report.fail(DiagnosticProblem {
+                kind: DiagnosticKind::UnsupportedHost,
                 summary: unsupported.to_string(),
-                details: None,
+                missing_dependencies: Vec::new(),
+                remedies: vec![
+                    "Run Shaman's server on a supported host (Linux x86_64/aarch64, macOS aarch64/x86_64, or Windows x86_64/aarch64)."
+                        .to_owned(),
+                ],
+                fallback_note: FALLBACK_NOTE.to_owned(),
             });
-            return DiagnosticReport {
-                ready: false,
-                host: HostReport {
-                    os: host.os.clone(),
-                    arch: host.arch.clone(),
-                    platform: None,
-                },
-                data_dir: data_dir.to_path_buf(),
-                pinned_version: pinned_version.to_owned(),
-                installed: None,
-                checks,
-                problem: Some(DiagnosticProblem {
-                    kind: DiagnosticKind::UnsupportedHost,
-                    summary: unsupported.to_string(),
-                    missing_dependencies: Vec::new(),
-                    remedies: vec![
-                        "Run Shaman's preview server on a supported host (Linux x86_64/aarch64, macOS aarch64/x86_64, or Windows x86_64/aarch64).".to_owned(),
-                    ],
-                    fallback_note: FALLBACK_NOTE.to_owned(),
-                }),
-            };
         }
-    };
-
-    let host_report = HostReport {
-        os: host.os.clone(),
-        arch: host.arch.clone(),
-        platform: Some(resolved_platform),
-    };
+    }
 
     let installed_browser = match installed_state {
         Some(InstalledState::Ready(browser)) => {
-            checks.push(DiagnosticCheck {
-                name: "installation".to_owned(),
-                status: CheckStatus::Pass,
-                summary: format!(
+            report.push_check(
+                "installation",
+                CheckStatus::Pass,
+                format!(
                     "verified Chrome Headless Shell {} ({})",
                     browser.version, browser.platform
                 ),
-                details: Some(format!("executable: {}", browser.executable_path.display())),
-            });
+                Some(format!("executable: {}", browser.executable_path.display())),
+            );
+            report.set_installed(InstalledBrowserInfo::from(&browser));
             browser
         }
         Some(InstalledState::Corrupt {
             install_dir,
             reason,
         }) => {
-            checks.push(DiagnosticCheck {
-                name: "installation".to_owned(),
-                status: CheckStatus::Fail,
-                summary: format!("installation is corrupt: {reason}"),
-                details: Some(format!("directory: {}", install_dir.display())),
+            report.push_check(
+                "installation",
+                CheckStatus::Fail,
+                format!("installation is corrupt: {reason}"),
+                Some(format!("directory: {}", install_dir.display())),
+            );
+            return report.fail(DiagnosticProblem {
+                kind: DiagnosticKind::CorruptInstallation,
+                summary: format!("managed preview browser installation is corrupt: {reason}"),
+                missing_dependencies: Vec::new(),
+                remedies: vec![
+                    "Reinstall the managed preview browser with `shaman server preview-browser install --force`."
+                        .to_owned(),
+                ],
+                fallback_note: FALLBACK_NOTE.to_owned(),
             });
-            return DiagnosticReport {
-                ready: false,
-                host: host_report,
-                data_dir: data_dir.to_path_buf(),
-                pinned_version: pinned_version.to_owned(),
-                installed: None,
-                checks,
-                problem: Some(DiagnosticProblem {
-                    kind: DiagnosticKind::CorruptInstallation,
-                    summary: format!("managed preview browser installation is corrupt: {reason}"),
-                    missing_dependencies: Vec::new(),
-                    remedies: vec![
-                        "Reinstall the managed preview browser with `shaman server preview-browser install --force`.".to_owned(),
-                    ],
-                    fallback_note: FALLBACK_NOTE.to_owned(),
-                }),
-            };
         }
         Some(InstalledState::NotInstalled) | None => {
-            // Still check data directory permissions so an operator hears about unwritable paths early.
             if let Err(perm) = probe.check_permissions(data_dir, None).await {
-                checks.push(DiagnosticCheck {
-                    name: "permissions".to_owned(),
-                    status: CheckStatus::Fail,
-                    summary: format!("cannot access `{}`: {}", perm.path.display(), perm.reason),
-                    details: None,
-                });
-                return DiagnosticReport {
-                    ready: false,
-                    host: host_report,
-                    data_dir: data_dir.to_path_buf(),
-                    pinned_version: pinned_version.to_owned(),
-                    installed: None,
-                    checks,
-                    problem: Some(permissions_problem(&perm, host)),
-                };
+                report.push_check(
+                    "permissions",
+                    CheckStatus::Fail,
+                    format!("cannot access `{}`: {}", perm.path.display(), perm.reason),
+                    None,
+                );
+                return report.fail(permissions_problem(&perm, host.os_kind()));
             }
-            checks.push(DiagnosticCheck {
-                name: "permissions".to_owned(),
-                status: CheckStatus::Pass,
-                summary: "data directory is accessible".to_owned(),
-                details: None,
+            report.push_check(
+                "permissions",
+                CheckStatus::Pass,
+                "data directory is accessible",
+                None,
+            );
+            report.push_check(
+                "installation",
+                CheckStatus::Fail,
+                format!("Chrome Headless Shell {pinned_version} is not installed"),
+                None,
+            );
+            return report.fail(DiagnosticProblem {
+                kind: DiagnosticKind::NotInstalled,
+                summary: format!(
+                    "managed preview browser {pinned_version} is not installed under `{}`",
+                    data_dir.display()
+                ),
+                missing_dependencies: Vec::new(),
+                remedies: vec![
+                    "Install it with `shaman server preview-browser install`.".to_owned(),
+                ],
+                fallback_note: FALLBACK_NOTE.to_owned(),
             });
-            checks.push(DiagnosticCheck {
-                name: "installation".to_owned(),
-                status: CheckStatus::Fail,
-                summary: format!("Chrome Headless Shell {pinned_version} is not installed"),
-                details: None,
-            });
-            return DiagnosticReport {
-                ready: false,
-                host: host_report,
-                data_dir: data_dir.to_path_buf(),
-                pinned_version: pinned_version.to_owned(),
-                installed: None,
-                checks,
-                problem: Some(DiagnosticProblem {
-                    kind: DiagnosticKind::NotInstalled,
-                    summary: format!(
-                        "managed preview browser {pinned_version} is not installed under `{}`",
-                        data_dir.display()
-                    ),
-                    missing_dependencies: Vec::new(),
-                    remedies: vec![
-                        "Install it with `shaman server preview-browser install`.".to_owned(),
-                    ],
-                    fallback_note: FALLBACK_NOTE.to_owned(),
-                }),
-            };
         }
     };
-
-    let installed_info = InstalledBrowserInfo::from(&installed_browser);
 
     // Permissions check on data dir + executable.
     if let Err(perm) = probe
         .check_permissions(data_dir, Some(&installed_browser.executable_path))
         .await
     {
-        checks.push(DiagnosticCheck {
-            name: "permissions".to_owned(),
-            status: CheckStatus::Fail,
-            summary: format!(
+        report.push_check(
+            "permissions",
+            CheckStatus::Fail,
+            format!(
                 "permission error on `{}`: {}",
                 perm.path.display(),
                 perm.reason
             ),
-            details: None,
-        });
-        return DiagnosticReport {
-            ready: false,
-            host: host_report,
-            data_dir: data_dir.to_path_buf(),
-            pinned_version: pinned_version.to_owned(),
-            installed: Some(installed_info),
-            checks,
-            problem: Some(permissions_problem(&perm, host)),
-        };
+            None,
+        );
+        return report.fail(permissions_problem(&perm, host.os_kind()));
     }
-    checks.push(DiagnosticCheck {
-        name: "permissions".to_owned(),
-        status: CheckStatus::Pass,
-        summary: "data directory and browser executable permissions look good".to_owned(),
-        details: None,
-    });
+    report.push_check(
+        "permissions",
+        CheckStatus::Pass,
+        "data directory and browser executable permissions look good",
+        None,
+    );
 
     // System dependencies check (shared libraries).
-    if let Err(missing) = probe
+    match probe
         .check_system_dependencies(&installed_browser.executable_path, host)
         .await
     {
-        checks.push(DiagnosticCheck {
-            name: "dependencies".to_owned(),
-            status: CheckStatus::Fail,
-            summary: format!("missing {} shared library(s)", missing.len()),
-            details: Some(missing.join(", ")),
-        });
-        return DiagnosticReport {
-            ready: false,
-            host: host_report,
-            data_dir: data_dir.to_path_buf(),
-            pinned_version: pinned_version.to_owned(),
-            installed: Some(installed_info),
-            checks,
-            problem: Some(missing_dependencies_problem(missing, host, None)),
-        };
+        Ok(DependencyCheck::Present) => {
+            report.push_check(
+                "dependencies",
+                CheckStatus::Pass,
+                "required system libraries are present",
+                None,
+            );
+        }
+        Ok(DependencyCheck::Skipped(reason)) => {
+            report.push_check("dependencies", CheckStatus::Skipped, reason, None);
+        }
+        Err(missing) => {
+            report.push_check(
+                "dependencies",
+                CheckStatus::Fail,
+                format!("missing {} shared library(s)", missing.len()),
+                Some(missing.join(", ")),
+            );
+            return report.fail(missing_dependencies_problem(missing, host.os_kind()));
+        }
     }
-    checks.push(DiagnosticCheck {
-        name: "dependencies".to_owned(),
-        status: CheckStatus::Pass,
-        summary: "required system libraries are present".to_owned(),
-        details: None,
-    });
 
     // Sandboxed launch smoke-check (never disables sandboxing).
     match probe
@@ -932,24 +994,16 @@ pub(crate) async fn run_diagnostics(
         .await
     {
         Ok(success) => {
-            checks.push(DiagnosticCheck {
-                name: "sandbox".to_owned(),
-                status: CheckStatus::Pass,
-                summary: format!(
+            report.push_check(
+                "sandbox",
+                CheckStatus::Pass,
+                format!(
                     "sandboxed launch succeeded in {} ms",
                     success.elapsed.as_millis()
                 ),
-                details: None,
-            });
-            DiagnosticReport {
-                ready: true,
-                host: host_report,
-                data_dir: data_dir.to_path_buf(),
-                pinned_version: pinned_version.to_owned(),
-                installed: Some(installed_info),
-                checks,
-                problem: None,
-            }
+                None,
+            );
+            report.ready()
         }
         Err(LaunchFailure::Permissions { reason, noexec }) => {
             let perm = PermissionsFailure {
@@ -957,145 +1011,97 @@ pub(crate) async fn run_diagnostics(
                 reason: reason.clone(),
                 noexec,
             };
-            checks.push(DiagnosticCheck {
-                name: "sandbox".to_owned(),
-                status: CheckStatus::Fail,
-                summary: format!("could not execute browser: {reason}"),
-                details: None,
-            });
-            DiagnosticReport {
-                ready: false,
-                host: host_report,
-                data_dir: data_dir.to_path_buf(),
-                pinned_version: pinned_version.to_owned(),
-                installed: Some(installed_info),
-                checks,
-                problem: Some(permissions_problem(&perm, host)),
-            }
+            report.push_check(
+                "sandbox",
+                CheckStatus::Fail,
+                format!("could not execute browser: {reason}"),
+                None,
+            );
+            report.fail(permissions_problem(&perm, host.os_kind()))
         }
         Err(LaunchFailure::MissingSystemDependencies { missing, details }) => {
-            checks.push(DiagnosticCheck {
-                name: "sandbox".to_owned(),
-                status: CheckStatus::Fail,
-                summary: format!(
+            report.push_check(
+                "sandbox",
+                CheckStatus::Fail,
+                format!(
                     "browser failed to load shared libraries: {}",
                     missing.join(", ")
                 ),
-                details: (!details.is_empty()).then_some(details.clone()),
-            });
-            DiagnosticReport {
-                ready: false,
-                host: host_report,
-                data_dir: data_dir.to_path_buf(),
-                pinned_version: pinned_version.to_owned(),
-                installed: Some(installed_info),
-                checks,
-                problem: Some(missing_dependencies_problem(missing, host, Some(&details))),
-            }
+                (!details.is_empty()).then_some(details),
+            );
+            report.fail(missing_dependencies_problem(missing, host.os_kind()))
         }
         Err(LaunchFailure::SandboxUnavailable { reason, details }) => {
-            checks.push(DiagnosticCheck {
-                name: "sandbox".to_owned(),
-                status: CheckStatus::Fail,
-                summary: reason.clone(),
-                details: (!details.is_empty()).then_some(details),
-            });
-            DiagnosticReport {
-                ready: false,
-                host: host_report,
-                data_dir: data_dir.to_path_buf(),
-                pinned_version: pinned_version.to_owned(),
-                installed: Some(installed_info),
-                checks,
-                problem: Some(sandbox_problem(&reason, host)),
-            }
+            report.push_check(
+                "sandbox",
+                CheckStatus::Fail,
+                reason.clone(),
+                (!details.is_empty()).then_some(details),
+            );
+            report.fail(sandbox_problem(&reason, host.os_kind()))
         }
         Err(LaunchFailure::TimedOut(timeout)) => {
             let summary = format!(
                 "sandboxed preview browser launch timed out after {} seconds",
                 timeout.as_secs()
             );
-            checks.push(DiagnosticCheck {
-                name: "sandbox".to_owned(),
-                status: CheckStatus::Fail,
-                summary: summary.clone(),
-                details: None,
-            });
-            DiagnosticReport {
-                ready: false,
-                host: host_report,
-                data_dir: data_dir.to_path_buf(),
-                pinned_version: pinned_version.to_owned(),
-                installed: Some(installed_info),
-                checks,
-                problem: Some(DiagnosticProblem {
-                    kind: DiagnosticKind::LaunchTimedOut,
-                    summary,
-                    missing_dependencies: Vec::new(),
-                    remedies: vec![
-                        "Check host CPU/memory load and security tools inspecting new processes, then re-run `shaman server preview-browser diagnose`.".to_owned(),
-                        "If the install appears damaged, run `shaman server preview-browser install --force`.".to_owned(),
-                    ],
-                    fallback_note: FALLBACK_NOTE.to_owned(),
-                }),
-            }
+            report.push_check("sandbox", CheckStatus::Fail, summary.clone(), None);
+            report.fail(DiagnosticProblem {
+                kind: DiagnosticKind::LaunchTimedOut,
+                summary,
+                missing_dependencies: Vec::new(),
+                remedies: vec![
+                    "Check host CPU/memory load and security tools inspecting new processes, then re-run `shaman server preview-browser diagnose`."
+                        .to_owned(),
+                    "If the install appears damaged, run `shaman server preview-browser install --force`."
+                        .to_owned(),
+                ],
+                fallback_note: FALLBACK_NOTE.to_owned(),
+            })
         }
         Err(LaunchFailure::Failed { exit_code, stderr }) => {
             let code_note = exit_code
                 .map(|code| format!(" (exit code {code})"))
                 .unwrap_or_default();
             let summary = format!("sandboxed preview browser launch failed{code_note}");
-            checks.push(DiagnosticCheck {
-                name: "sandbox".to_owned(),
-                status: CheckStatus::Fail,
-                summary: summary.clone(),
-                details: (!stderr.is_empty()).then_some(stderr),
-            });
-            DiagnosticReport {
-                ready: false,
-                host: host_report,
-                data_dir: data_dir.to_path_buf(),
-                pinned_version: pinned_version.to_owned(),
-                installed: Some(installed_info),
-                checks,
-                problem: Some(DiagnosticProblem {
-                    kind: DiagnosticKind::LaunchFailed,
-                    summary,
-                    missing_dependencies: Vec::new(),
-                    remedies: vec![
-                        "Inspect the launch details above, ensure required OS libraries and sandbox support are enabled, and re-run `shaman server preview-browser diagnose`.".to_owned(),
-                        "To replace the installed browser files, run `shaman server preview-browser install --force`.".to_owned(),
-                    ],
-                    fallback_note: FALLBACK_NOTE.to_owned(),
-                }),
-            }
+            report.push_check(
+                "sandbox",
+                CheckStatus::Fail,
+                summary.clone(),
+                (!stderr.is_empty()).then_some(stderr),
+            );
+            report.fail(DiagnosticProblem {
+                kind: DiagnosticKind::LaunchFailed,
+                summary,
+                missing_dependencies: Vec::new(),
+                remedies: vec![
+                    "Inspect the launch details above, ensure required OS libraries and sandbox support are enabled, and re-run `shaman server preview-browser diagnose`."
+                        .to_owned(),
+                    "To replace the installed browser files, run `shaman server preview-browser install --force`."
+                        .to_owned(),
+                ],
+                fallback_note: FALLBACK_NOTE.to_owned(),
+            })
         }
     }
 }
 
-fn permissions_problem(failure: &PermissionsFailure, host: &HostSpec) -> DiagnosticProblem {
-    let mut remedies = Vec::new();
-    if failure.noexec {
-        remedies.push(
-            "Point `SHAMAN_DATA_DIR` to a filesystem mounted without `noexec`, or remount the data directory with execute permission."
-                .to_owned(),
-        );
-    } else if host.is_macos() {
-        remedies.push(
-            "Ensure your user owns Shaman's data directory and remove any quarantine attribute, or reinstall with `shaman server preview-browser install --force`."
-                .to_owned(),
-        );
-    } else if host.is_windows() {
-        remedies.push(
-            "Ensure your user account has read/write/execute permissions on Shaman's data directory and check whether endpoint security or Windows Defender blocked `chrome-headless-shell.exe`."
-                .to_owned(),
-        );
+fn permissions_problem(failure: &PermissionsFailure, os: HostOs) -> DiagnosticProblem {
+    let remedy = if failure.noexec {
+        "Point `SHAMAN_DATA_DIR` to a filesystem mounted without `noexec`, or remount the data directory with execute permission."
     } else {
-        remedies.push(
-            "Ensure your user has read, write, and execute permissions on Shaman's data directory, or reinstall with `shaman server preview-browser install --force`."
-                .to_owned(),
-        );
-    }
+        match os {
+            HostOs::MacOs => {
+                "Ensure your user owns Shaman's data directory and remove any quarantine attribute, or reinstall with `shaman server preview-browser install --force`."
+            }
+            HostOs::Windows => {
+                "Ensure your user account has read/write/execute permissions on Shaman's data directory and check whether endpoint security or Windows Defender blocked `chrome-headless-shell.exe`."
+            }
+            HostOs::Linux | HostOs::Other => {
+                "Ensure your user has read, write, and execute permissions on Shaman's data directory, or reinstall with `shaman server preview-browser install --force`."
+            }
+        }
+    };
     DiagnosticProblem {
         kind: DiagnosticKind::PermissionsError,
         summary: format!(
@@ -1104,41 +1110,30 @@ fn permissions_problem(failure: &PermissionsFailure, host: &HostSpec) -> Diagnos
             failure.reason
         ),
         missing_dependencies: Vec::new(),
-        remedies,
+        remedies: vec![remedy.to_owned()],
         fallback_note: FALLBACK_NOTE.to_owned(),
     }
 }
 
-fn missing_dependencies_problem(
-    missing: Vec<String>,
-    host: &HostSpec,
-    _details: Option<&str>,
-) -> DiagnosticProblem {
-    let mut remedies = Vec::new();
-    if host.is_linux() {
-        remedies.push(
+fn missing_dependencies_problem(missing: Vec<String>, os: HostOs) -> DiagnosticProblem {
+    let remedies = match os {
+        HostOs::Linux => vec![
             "Install Chromium's runtime shared libraries, then re-run `shaman server preview-browser diagnose`."
                 .to_owned(),
-        );
-        remedies.push(
             "Debian/Ubuntu: `sudo apt-get update && sudo apt-get install -y libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libpango-1.0-0 libcairo2 libasound2t64` (use `libasound2` on older releases)."
                 .to_owned(),
-        );
-        remedies.push(
             "Fedora/RHEL: `sudo dnf install -y nss nspr atk at-spi2-atk cups-libs libdrm libxkbcommon libXcomposite libXdamage libXfixes libXrandr mesa-libgbm pango cairo alsa-lib`."
                 .to_owned(),
-        );
-    } else if host.is_windows() {
-        remedies.push(
+        ],
+        HostOs::Windows => vec![
             "Ensure Windows runtime DLLs are intact and reinstall the preview browser with `shaman server preview-browser install --force`."
                 .to_owned(),
-        );
-    } else {
-        remedies.push(
+        ],
+        HostOs::MacOs | HostOs::Other => vec![
             "Reinstall the preview browser with `shaman server preview-browser install --force`."
                 .to_owned(),
-        );
-    }
+        ],
+    };
 
     DiagnosticProblem {
         kind: DiagnosticKind::MissingSystemDependencies,
@@ -1152,36 +1147,27 @@ fn missing_dependencies_problem(
     }
 }
 
-fn sandbox_problem(reason: &str, host: &HostSpec) -> DiagnosticProblem {
-    let mut remedies = Vec::new();
-    if host.is_linux() {
-        remedies.push(
+fn sandbox_problem(reason: &str, os: HostOs) -> DiagnosticProblem {
+    let remedies = match os {
+        HostOs::Linux => vec![
             "Run Shaman as a non-root user with unprivileged user namespaces enabled (Shaman never disables Chromium's sandbox)."
                 .to_owned(),
-        );
-        remedies.push(
             "On Ubuntu 24.04+ with AppArmor userns restrictions, grant an AppArmor profile for Shaman's `chrome-headless-shell` or allow unprivileged user namespaces for this server."
                 .to_owned(),
-        );
-        remedies.push(
             "In containers, ensure the container runtime allows user namespaces and Chromium's seccomp filter rather than disabling sandboxing."
                 .to_owned(),
-        );
-    } else if host.is_windows() {
-        remedies.push(
+        ],
+        HostOs::Windows => vec![
             "Run Shaman under a standard user session that allows Windows Job Objects and restricted tokens (Shaman never disables Chromium's sandbox)."
                 .to_owned(),
-        );
-        remedies.push(
             "Check whether antivirus or endpoint protection software is blocking Chromium's sandboxed renderer process."
                 .to_owned(),
-        );
-    } else {
-        remedies.push(
+        ],
+        HostOs::MacOs | HostOs::Other => vec![
             "Run Shaman in a user environment that permits macOS Seatbelt sandboxing (Shaman never disables Chromium's sandbox)."
                 .to_owned(),
-        );
-    }
+        ],
+    };
 
     DiagnosticProblem {
         kind: DiagnosticKind::SandboxUnavailable,
@@ -1197,7 +1183,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sandboxed_smoke_args_never_include_sandbox_disabling_flags() {
+    fn sandboxed_smoke_args_never_disable_sandbox_or_embed_literal_marker() {
         let profile = if cfg!(windows) {
             PathBuf::from(r"C:\temp\shaman-profile")
         } else {
@@ -1218,7 +1204,10 @@ mod tests {
             );
         }
         assert!(rendered.iter().any(|arg| arg == "--dump-dom"));
-        assert!(rendered.iter().any(|arg| arg.contains(SMOKE_PROBE_MARKER)));
+        assert!(
+            !rendered.iter().any(|arg| arg.contains(SMOKE_PROBE_MARKER)),
+            "probe input must compute `{SMOKE_PROBE_MARKER}` in JS rather than embedding it literally: {rendered:?}"
+        );
     }
 
     #[test]

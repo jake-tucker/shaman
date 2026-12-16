@@ -27,7 +27,7 @@ mod http;
 mod installs;
 mod manifest;
 mod service;
-mod unpack;
+pub(crate) mod unpack;
 
 #[cfg(test)]
 mod tests;

@@ -25,7 +25,7 @@ use crate::protocol::{
 };
 
 mod acp;
-mod acp_registry;
+pub(crate) mod acp_registry;
 mod actual_model;
 mod claude;
 mod codex;

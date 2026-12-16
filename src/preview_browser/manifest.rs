@@ -62,11 +62,20 @@ impl fmt::Display for BrowserPlatform {
     }
 }
 
+/// Classified host operating system family for platform-specific diagnostics.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HostOs {
+    Linux,
+    MacOs,
+    Windows,
+    Other,
+}
+
 /// Host operating system and CPU architecture used to select a pinned archive.
 ///
 /// Injectable so tests can exercise unsupported hosts and cross-platform
 /// selection on any machine.
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HostSpec {
     pub os: String,
     pub arch: String,
@@ -85,37 +94,32 @@ impl HostSpec {
         }
     }
 
+    /// Classifies `self.os` into a typed [`HostOs`] family.
+    pub fn os_kind(&self) -> HostOs {
+        match self.os.as_str() {
+            "linux" => HostOs::Linux,
+            "macos" => HostOs::MacOs,
+            "windows" => HostOs::Windows,
+            _ => HostOs::Other,
+        }
+    }
+
     /// Resolves this host to the pinned [`BrowserPlatform`], or returns an
     /// actionable [`UnsupportedHost`] error when no pinned build exists.
     pub fn resolve_platform(&self) -> Result<BrowserPlatform, UnsupportedHost> {
-        match (self.os.as_str(), self.arch.as_str()) {
-            ("linux", "x86_64") => Ok(BrowserPlatform::Linux64),
-            ("linux", "aarch64") => Ok(BrowserPlatform::LinuxArm64),
-            ("macos", "aarch64") => Ok(BrowserPlatform::MacArm64),
-            ("macos", "x86_64") => Ok(BrowserPlatform::MacX64),
+        match (self.os_kind(), self.arch.as_str()) {
+            (HostOs::Linux, "x86_64") => Ok(BrowserPlatform::Linux64),
+            (HostOs::Linux, "aarch64") => Ok(BrowserPlatform::LinuxArm64),
+            (HostOs::MacOs, "aarch64") => Ok(BrowserPlatform::MacArm64),
+            (HostOs::MacOs, "x86_64") => Ok(BrowserPlatform::MacX64),
             // Windows 11 ARM64 executes x64 binaries via built-in emulation; Chrome for Testing
             // publishes `win64` rather than a native `win-arm64` headless shell archive.
-            ("windows", "x86_64") | ("windows", "aarch64") => Ok(BrowserPlatform::Win64),
+            (HostOs::Windows, "x86_64" | "aarch64") => Ok(BrowserPlatform::Win64),
             _ => Err(UnsupportedHost {
                 os: self.os.clone(),
                 arch: self.arch.clone(),
             }),
         }
-    }
-
-    /// Whether this host runs on Linux.
-    pub fn is_linux(&self) -> bool {
-        self.os == "linux"
-    }
-
-    /// Whether this host runs on macOS.
-    pub fn is_macos(&self) -> bool {
-        self.os == "macos"
-    }
-
-    /// Whether this host runs on Windows.
-    pub fn is_windows(&self) -> bool {
-        self.os == "windows"
     }
 }
 
@@ -139,7 +143,7 @@ impl fmt::Display for UnsupportedHost {
 impl std::error::Error for UnsupportedHost {}
 
 /// A single pinned Chrome Headless Shell archive for one platform.
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PinnedArchive {
     pub version: String,
     pub platform: BrowserPlatform,
@@ -190,7 +194,7 @@ impl PinnedArchive {
 }
 
 /// Complete manifest of pinned Chrome Headless Shell archives shipped with Shaman.
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BrowserManifest {
     pub version: String,
     pub archives: BTreeMap<BrowserPlatform, PinnedArchive>,

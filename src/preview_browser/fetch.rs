@@ -1,10 +1,10 @@
 //! Streaming download and integrity verification for the managed preview browser.
 //!
-//! Downloads go over HTTPS using the operating system's trust store (matching
-//! Shaman's updater and ACP Registry clients); plain HTTP is admitted only for
-//! loopback test fixtures. Downloads stream to a temporary file, enforce the
-//! pinned byte length while reading, compute SHA-256 incrementally, and delete
-//! the temporary file on any failure.
+//! Downloads go over HTTPS using the operating system's trust store (sharing
+//! `crate::outbound_tls` with Shaman's ACP Registry and other outbound clients);
+//! plain HTTP is admitted only for loopback test fixtures. Downloads stream to a
+//! temporary file, enforce the pinned byte length while reading, compute SHA-256
+//! incrementally, and delete the temporary file on any failure.
 
 use std::{fmt, path::Path, sync::Arc, time::Duration};
 
@@ -86,30 +86,24 @@ pub struct PreviewBrowserHttp {
 
 struct HttpInner {
     loopback_fixtures: bool,
-    connect_timeout: Duration,
     client: OnceCell<reqwest::Client>,
 }
 
 impl PreviewBrowserHttp {
     /// Production HTTP client: HTTPS only, honoring the OS trust store and system proxy.
     pub fn new() -> Self {
-        Self::built(false, DEFAULT_CONNECT_TIMEOUT)
+        Self::built(false)
     }
 
     /// Test HTTP client: also admits plain HTTP to loopback addresses and skips system proxies.
     pub fn for_loopback_fixtures() -> Self {
-        Self::built(true, DEFAULT_CONNECT_TIMEOUT)
+        Self::built(true)
     }
 
-    pub fn with_connect_timeout(self, connect_timeout: Duration) -> Self {
-        Self::built(self.inner.loopback_fixtures, connect_timeout)
-    }
-
-    fn built(loopback_fixtures: bool, connect_timeout: Duration) -> Self {
+    fn built(loopback_fixtures: bool) -> Self {
         Self {
             inner: Arc::new(HttpInner {
                 loopback_fixtures,
-                connect_timeout,
                 client: OnceCell::new(),
             }),
         }
@@ -117,17 +111,23 @@ impl PreviewBrowserHttp {
 
     /// Whether `url` is allowed to be fetched by this client.
     pub fn admits(&self, url: &Url) -> bool {
-        admits_url(url, self.inner.loopback_fixtures)
+        crate::outbound_tls::admits_outbound_url(url, self.inner.loopback_fixtures)
     }
 
     async fn client(&self) -> Result<&reqwest::Client, DownloadError> {
         let loopback_fixtures = self.inner.loopback_fixtures;
-        let connect_timeout = self.inner.connect_timeout;
         self.inner
             .client
             .get_or_try_init(|| async move {
                 tokio::task::spawn_blocking(move || {
-                    build_client(loopback_fixtures, connect_timeout)
+                    crate::outbound_tls::build_outbound_http_client(
+                        "the managed preview browser",
+                        loopback_fixtures,
+                        MOST_REDIRECTS,
+                        Some(DEFAULT_CONNECT_TIMEOUT),
+                        Some(concat!("shaman/", env!("CARGO_PKG_VERSION"))),
+                    )
+                    .map_err(DownloadError::Network)
                 })
                 .await
                 .map_err(|error| DownloadError::Network(error.to_string()))?
@@ -146,55 +146,7 @@ impl fmt::Debug for PreviewBrowserHttp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PreviewBrowserHttp")
             .field("loopback_fixtures", &self.inner.loopback_fixtures)
-            .field("connect_timeout", &self.inner.connect_timeout)
             .finish()
-    }
-}
-
-fn build_client(
-    loopback_fixtures: bool,
-    connect_timeout: Duration,
-) -> Result<reqwest::Client, DownloadError> {
-    let redirects = reqwest::redirect::Policy::custom(move |attempt| {
-        if attempt.previous().len() >= MOST_REDIRECTS {
-            attempt.error("too many redirects")
-        } else if !admits_url(attempt.url(), loopback_fixtures) {
-            attempt.error("redirected away from HTTPS")
-        } else {
-            attempt.follow()
-        }
-    });
-    let builder = reqwest::Client::builder()
-        .connect_timeout(connect_timeout)
-        .user_agent(concat!("shaman/", env!("CARGO_PKG_VERSION")))
-        .redirect(redirects);
-    let builder =
-        if loopback_fixtures {
-            builder.no_proxy()
-        } else {
-            builder.https_only(true).use_preconfigured_tls(
-                crate::outbound_tls::platform_tls_config("the managed preview browser"),
-            )
-        };
-    builder
-        .build()
-        .map_err(|error| DownloadError::Network(error.to_string()))
-}
-
-fn admits_url(url: &Url, loopback_fixtures: bool) -> bool {
-    match url.scheme() {
-        "https" => true,
-        "http" => {
-            loopback_fixtures
-                && url.host_str().is_some_and(|host| {
-                    let host = host.trim_start_matches('[').trim_end_matches(']');
-                    host.eq_ignore_ascii_case("localhost")
-                        || host
-                            .parse::<std::net::IpAddr>()
-                            .is_ok_and(|address| address.is_loopback())
-                })
-        }
-        _ => false,
     }
 }
 

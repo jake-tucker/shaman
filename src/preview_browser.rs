@@ -15,25 +15,30 @@ pub mod store;
 pub mod unpack;
 
 use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
-use tokio::sync::{Mutex, watch};
+use tokio::{sync::watch, task::AbortHandle};
 
 pub use diagnostics::{
-    BrowserProbe, CheckStatus, DEFAULT_LAUNCH_TIMEOUT, DiagnosticCheck, DiagnosticKind,
-    DiagnosticProblem, DiagnosticReport, FALLBACK_NOTE, FORBIDDEN_SANDBOX_FLAGS, HostReport,
-    InstalledBrowserInfo, LaunchFailure, PermissionsFailure, RealBrowserProbe, SMOKE_PROBE_MARKER,
-    SmokeCheckSuccess, classify_launch_failure, parse_ldd_missing, sandboxed_smoke_args,
+    BrowserProbe, CheckStatus, DEFAULT_LAUNCH_TIMEOUT, DEFAULT_LDD_TIMEOUT, DependencyCheck,
+    DiagnosticCheck, DiagnosticKind, DiagnosticProblem, DiagnosticReport, FALLBACK_NOTE,
+    FORBIDDEN_SANDBOX_FLAGS, HostReport, InstalledBrowserInfo, LaunchFailure, PermissionsFailure,
+    RealBrowserProbe, SMOKE_PROBE_MARKER, SmokeCheckSuccess, classify_launch_failure,
+    parse_ldd_missing, sandboxed_smoke_args,
 };
 pub use fetch::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_DOWNLOAD_IDLE_TIMEOUT, DownloadError, InstallProgress,
     PreviewBrowserHttp, sha256_bytes,
 };
 pub use manifest::{
-    BrowserManifest, BrowserPlatform, HostSpec, PINNED_VERSION, PinnedArchive, UnsupportedHost,
+    BrowserManifest, BrowserPlatform, HostOs, HostSpec, PINNED_VERSION, PinnedArchive,
+    UnsupportedHost,
 };
 pub use store::{
     InstallError, InstallOptions, InstallOutcome, InstallReceipt, InstalledBrowser, InstalledState,
@@ -43,11 +48,65 @@ pub use unpack::UnpackError;
 
 use store::BrowserStore;
 
-/// Shared state of an in-process installation joined by concurrent callers.
-#[derive(Clone, Debug)]
-struct InFlightInstall {
+/// Active in-process installation shared by concurrent callers.
+///
+/// The work runs inside a detached background Tokio task guarded by
+/// [`TaskCleanupGuard`], while every caller holds a [`WaiterGuard`]. If one
+/// caller is cancelled while others remain, the background task finishes
+/// cleanly for the remaining callers; if the last caller is cancelled, the
+/// task is aborted and the slot is cleared immediately so `in_flight` can
+/// never be poisoned.
+type InstallResult = Result<InstallOutcome, InstallError>;
+
+struct InFlightSlot {
+    id: u64,
+    waiters: usize,
     progress_rx: watch::Receiver<Option<InstallProgress>>,
-    result_rx: watch::Receiver<Option<Result<InstallOutcome, InstallError>>>,
+    result_rx: watch::Receiver<Option<InstallResult>>,
+    task: AbortHandle,
+}
+
+struct JoinedInstall {
+    _guard: WaiterGuard,
+    progress_rx: watch::Receiver<Option<InstallProgress>>,
+    result_rx: watch::Receiver<Option<InstallResult>>,
+}
+
+type InFlightState = Arc<Mutex<Option<InFlightSlot>>>;
+
+struct WaiterGuard {
+    state: InFlightState,
+    id: u64,
+}
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = guard.as_mut()
+            && slot.id == self.id
+        {
+            slot.waiters = slot.waiters.saturating_sub(1);
+            if slot.waiters == 0
+                && let Some(removed) = guard.take()
+            {
+                removed.task.abort();
+            }
+        }
+    }
+}
+
+struct TaskCleanupGuard {
+    state: InFlightState,
+    id: u64,
+}
+
+impl Drop for TaskCleanupGuard {
+    fn drop(&mut self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(|slot| slot.id == self.id) {
+            *guard = None;
+        }
+    }
 }
 
 /// Public manager coordinating installation, verification, sharing, and
@@ -62,7 +121,8 @@ pub struct PreviewBrowserManager {
     probe: Arc<dyn BrowserProbe>,
     download_idle_timeout: Duration,
     launch_timeout: Duration,
-    in_flight: Arc<Mutex<Option<InFlightInstall>>>,
+    in_flight: InFlightState,
+    next_install_id: Arc<AtomicU64>,
 }
 
 impl PreviewBrowserManager {
@@ -78,10 +138,11 @@ impl PreviewBrowserManager {
             manifest: BrowserManifest::pinned(),
             host: HostSpec::current(),
             http: PreviewBrowserHttp::new(),
-            probe: Arc::new(RealBrowserProbe),
+            probe: Arc::new(RealBrowserProbe::new()),
             download_idle_timeout: DEFAULT_DOWNLOAD_IDLE_TIMEOUT,
             launch_timeout: DEFAULT_LAUNCH_TIMEOUT,
             in_flight: Arc::new(Mutex::new(None)),
+            next_install_id: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -115,22 +176,6 @@ impl PreviewBrowserManager {
         self
     }
 
-    pub fn data_dir(&self) -> &Path {
-        &self.data_dir
-    }
-
-    pub fn storage_root(&self) -> &Path {
-        self.store.root()
-    }
-
-    pub fn host(&self) -> &HostSpec {
-        &self.host
-    }
-
-    pub fn manifest(&self) -> &BrowserManifest {
-        &self.manifest
-    }
-
     /// Inspects the current on-disk installation state without downloading or launching.
     pub fn installed(&self) -> Result<InstalledState, UnsupportedHost> {
         let pinned = self.manifest.for_host(&self.host)?;
@@ -142,7 +187,7 @@ impl PreviewBrowserManager {
     ///
     /// - Reuses an already-verified installation unless `options.force` is set.
     /// - Coalesces concurrent in-process callers onto a single download while
-    ///   streaming progress to every caller.
+    ///   streaming progress to every caller, safely surviving caller cancellation.
     /// - Serializes cross-process installations via an exclusive advisory lock.
     /// - Automatically recovers from a corrupt or incomplete installation.
     pub async fn install(
@@ -179,72 +224,91 @@ impl PreviewBrowserManager {
             .map_err(|error| InstallError::Io(error.to_string()))?
             .map_err(|(path, reason)| InstallError::Permissions { path, reason })?;
 
-        // Single-flight coalescing across concurrent in-process callers.
-        let leader = {
-            let mut guard = self.in_flight.lock().await;
-            if let Some(existing) = guard.as_ref() {
-                Err(existing.clone())
-            } else {
-                let (progress_tx, progress_rx) = watch::channel(None);
-                let (result_tx, result_rx) = watch::channel(None);
-                *guard = Some(InFlightInstall {
-                    progress_rx,
-                    result_rx,
-                });
-                Ok((progress_tx, result_tx))
-            }
-        };
+        let mut joined = self.join_or_start(pinned, options);
 
-        match leader {
-            Ok((progress_tx, result_tx)) => {
-                let outcome = self
-                    .store
-                    .install_locked(
-                        &self.http,
-                        &pinned,
-                        options,
-                        self.download_idle_timeout,
-                        |progress| {
-                            let _ = progress_tx.send(Some(progress.clone()));
-                            on_progress(progress);
-                        },
-                    )
-                    .await;
+        if let Some(progress) = joined.progress_rx.borrow().clone() {
+            on_progress(progress);
+        }
 
-                {
-                    let mut guard = self.in_flight.lock().await;
-                    *guard = None;
-                }
-                let _ = result_tx.send(Some(outcome.clone()));
-                outcome
+        loop {
+            if let Some(result) = joined.result_rx.borrow().clone() {
+                return result;
             }
-            Err(mut follower) => {
-                if let Some(progress) = follower.progress_rx.borrow().clone() {
-                    on_progress(progress);
-                }
-                loop {
-                    if let Some(result) = follower.result_rx.borrow().clone() {
-                        return result;
+            tokio::select! {
+                changed = joined.progress_rx.changed() => {
+                    if changed.is_ok()
+                        && let Some(progress) = joined.progress_rx.borrow().clone()
+                    {
+                        on_progress(progress);
                     }
-                    tokio::select! {
-                        changed = follower.progress_rx.changed() => {
-                            if changed.is_ok()
-                                && let Some(progress) = follower.progress_rx.borrow().clone()
-                            {
-                                on_progress(progress);
-                            }
-                        }
-                        changed = follower.result_rx.changed() => {
-                            if changed.is_err() {
-                                return Err(InstallError::Io(
-                                    "in-flight preview browser installation exited unexpectedly"
-                                        .to_owned(),
-                                ));
-                            }
-                        }
+                }
+                changed = joined.result_rx.changed() => {
+                    if changed.is_err() {
+                        return Err(InstallError::Io(
+                            "in-flight preview browser installation exited unexpectedly"
+                                .to_owned(),
+                        ));
                     }
                 }
             }
+        }
+    }
+
+    fn join_or_start(&self, pinned: PinnedArchive, options: InstallOptions) -> JoinedInstall {
+        let mut guard = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = guard.as_mut() {
+            slot.waiters += 1;
+            let id = slot.id;
+            let progress_rx = slot.progress_rx.clone();
+            let result_rx = slot.result_rx.clone();
+            return JoinedInstall {
+                _guard: WaiterGuard {
+                    state: Arc::clone(&self.in_flight),
+                    id,
+                },
+                progress_rx,
+                result_rx,
+            };
+        }
+
+        let id = self.next_install_id.fetch_add(1, Ordering::Relaxed);
+        let (progress_tx, progress_rx) = watch::channel(None);
+        let (result_tx, result_rx) = watch::channel(None);
+
+        let store = self.store.clone();
+        let http = self.http.clone();
+        let idle_timeout = self.download_idle_timeout;
+        let state_for_task = Arc::clone(&self.in_flight);
+
+        let handle = tokio::spawn(async move {
+            let _cleanup = TaskCleanupGuard {
+                state: state_for_task,
+                id,
+            };
+            let outcome = store
+                .install_locked(&http, &pinned, options, idle_timeout, |progress| {
+                    let _ = progress_tx.send(Some(progress));
+                })
+                .await;
+            drop(_cleanup);
+            let _ = result_tx.send(Some(outcome));
+        });
+
+        *guard = Some(InFlightSlot {
+            id,
+            waiters: 1,
+            progress_rx: progress_rx.clone(),
+            result_rx: result_rx.clone(),
+            task: handle.abort_handle(),
+        });
+
+        JoinedInstall {
+            _guard: WaiterGuard {
+                state: Arc::clone(&self.in_flight),
+                id,
+            },
+            progress_rx,
+            result_rx,
         }
     }
 
