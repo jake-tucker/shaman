@@ -145,6 +145,9 @@ use super::{
         TranscriptDisclosure, TranscriptFolds, TranscriptGroups, TranscriptModelNames,
         TranscriptTurnFolds, TranscriptView, UnitKey, UnitStart,
     },
+    visual_preview::{
+        VisualDecodeTarget, VisualPreviews, VisualStill, VisualStillFailure, VisualStillRequest,
+    },
     workspace_picker::{WorkspacePickerChoice, WorkspacePickerView},
     worktree_picker::{
         CheckoutRemovalId, WorktreeChoice, WorktreePickerRow, WorktreePickerView,
@@ -595,6 +598,9 @@ pub struct TuiState {
     /// Thumbnails of the open Session's Attachments, and what each frame
     /// wanted, reserved, and drew of them (ADR 0038).
     pub(super) attachment_previews: AttachmentPreviews,
+    /// Stills of the open Session's published HTML visuals, and what each frame
+    /// wanted, reserved, and drew of them.
+    pub(super) visual_previews: VisualPreviews,
     /// Which Spinner frame is showing, advanced by the run loop's tick and
     /// read only at draw time — never by the transcript projection (ADR 0009).
     pub(super) spinner_frame: usize,
@@ -838,6 +844,7 @@ impl TuiState {
             resumed_redemption: None,
             transcript_cache: TranscriptCache::default(),
             attachment_previews: AttachmentPreviews::default(),
+            visual_previews: VisualPreviews::default(),
             spinner_frame: 0,
             shimmer_clock: super::shimmer::Clock::default(),
             rail_origins: RefCell::new(HashMap::new()),
@@ -3260,6 +3267,7 @@ impl TuiState {
                     grouping: Grouping::of(&self.settings().transcript),
                 },
                 &self.attachment_previews,
+                &self.visual_previews,
                 diagrams,
                 theme,
                 width,
@@ -3995,6 +4003,7 @@ impl TuiState {
                 grouping: Grouping::of(&self.settings().transcript),
             },
             &self.attachment_previews,
+            &self.visual_previews,
             &diagrams,
             theme,
             width,
@@ -4597,6 +4606,18 @@ pub enum ApplicationEvent {
         attachment_id: AttachmentId,
         cell_size: CellSize,
     },
+    /// The decoded still preview for the published HTML visual requested by
+    /// [`ApplicationTransition::FetchVisualStill`] under `request`.
+    VisualStill {
+        request: VisualStillRequest,
+        still: VisualStill,
+    },
+    /// Fetching or decoding a published HTML visual's still preview failed,
+    /// leaving its readable error beside the visual's title and description.
+    VisualStillFailed {
+        request: VisualStillRequest,
+        failure: VisualStillFailure,
+    },
     /// Which of a check's Attachments their Server no longer stores, or why
     /// it could not be asked.
     AttachmentsChecked {
@@ -5078,6 +5099,15 @@ pub enum ApplicationTransition {
         attachment_id: AttachmentId,
         cell_size: CellSize,
         protocol: GraphicsProtocol,
+    },
+    /// Fetch a published HTML visual's still preview PNG from `session`'s
+    /// owning Server, decode it off the UI thread, and answer with
+    /// [`ApplicationEvent::VisualStill`] or
+    /// [`ApplicationEvent::VisualStillFailed`], naming `request`.
+    FetchVisualStill {
+        request: VisualStillRequest,
+        session: SessionReference,
+        visual_id: crate::protocol::VisualId,
     },
     /// Ask `origin` whether it still stores each of `attachments`, which a
     /// Prompt recalled from composer history binds, without fetching their
@@ -5583,7 +5613,8 @@ impl Application {
             self.terminal_facts.graphics,
             self.terminal_facts.cell_size,
         );
-        self.state.attachment_previews.hold_for(scope, mode);
+        self.state.attachment_previews.hold_for(scope.clone(), mode);
+        self.state.visual_previews.hold_for(scope, mode);
         if self.state.attachment_previews.holds_any() {
             let bound = self.state.bound_attachments();
             self.state.attachment_previews.retain_bound(&bound);
@@ -5612,6 +5643,19 @@ impl Application {
         }
     }
 
+    /// The next published HTML visual still the last frame showed in view and
+    /// none is held or coming for; `Continue` once there is none.
+    pub fn take_visual_still_fetch(&mut self) -> ApplicationTransition {
+        let Some((request, session, visual_id)) = self.state.visual_previews.take_fetch() else {
+            return ApplicationTransition::Continue;
+        };
+        ApplicationTransition::FetchVisualStill {
+            request,
+            session,
+            visual_id,
+        }
+    }
+
     /// Whether the thumbnail fetch `request` names is still waited on, which
     /// stops being so once its answer lands or the thumbnails it would join
     /// are dropped. A caller running fetches aborts those no longer waited on.
@@ -5622,6 +5666,25 @@ impl Application {
     /// Every thumbnail fetch whose answer is still awaited.
     pub(super) fn awaited_thumbnails(&self) -> std::collections::HashSet<ThumbnailRequest> {
         self.state.attachment_previews.awaited()
+    }
+
+    /// Whether the visual still fetch `request` names is still waited on.
+    pub fn awaits_visual_still(&self, request: VisualStillRequest) -> bool {
+        self.state.visual_previews.awaits(request)
+    }
+
+    /// Every visual still fetch whose answer is still awaited.
+    pub(super) fn awaited_visual_stills(&self) -> std::collections::HashSet<VisualStillRequest> {
+        self.state.visual_previews.awaited()
+    }
+
+    /// Target terminal geometry and graphics protocol for pre-encoding the
+    /// visual still fetched under `request` off the UI thread.
+    pub(super) fn visual_still_decode_target(
+        &self,
+        request: VisualStillRequest,
+    ) -> Option<VisualDecodeTarget> {
+        self.state.visual_previews.decode_target(request)
     }
 
     /// Follows what the event just taken moved of what the Remotes allow, in
@@ -5907,6 +5970,16 @@ impl Application {
                 self.state
                     .attachment_previews
                     .receive(request, attachment_id, cell_size, None);
+                Ok(ApplicationTransition::Continue)
+            }
+            ApplicationEvent::VisualStill { request, still } => {
+                self.state.visual_previews.receive(request, still);
+                Ok(ApplicationTransition::Continue)
+            }
+            ApplicationEvent::VisualStillFailed { request, failure } => {
+                self.state
+                    .visual_previews
+                    .receive_failure(request, &failure);
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::Managed(event) => self.handle_managed_event(event),
@@ -9664,9 +9737,9 @@ impl Application {
                 .aside
                 .stand_in_for(session.clone(), title, title_pending, true);
             // So does it carry on the thumbnails the claim held.
-            self.state
-                .attachment_previews
-                .carry_to(PreviewScope::Session(session));
+            let carried = PreviewScope::Session(session);
+            self.state.attachment_previews.carry_to(carried.clone());
+            self.state.visual_previews.carry_to(carried);
         }
         Ok(application_transition(
             self.state.model.send_held_interrupt(claim.as_ref()),

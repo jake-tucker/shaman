@@ -71,6 +71,7 @@ mod theme;
 mod transcript;
 mod transcript_attachments;
 mod update;
+mod visual_previews;
 mod waiting_steers;
 mod workspace_description;
 mod workspace_paths;

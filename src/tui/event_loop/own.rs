@@ -28,8 +28,12 @@ use super::super::provider_management::{
 use super::super::state::{
     ApplicationEvent, ApplicationTransition, ModelListRequest, SettingRequest,
 };
+use super::super::visual_preview::{
+    VisualDecodeTarget, VisualStill, VisualStillFailure, VisualStillRequest,
+};
 use super::super::{ClipboardRead, EverywhereListRequest};
 use super::clipboard_reader::{ClipboardReader, native_clipboard_source};
+use shaman_client_model::visuals::VisualStillBytes;
 
 /// What the TUI draws an Attachment's thumbnail at: the terminal's cell and
 /// the graphics protocol it speaks.
@@ -55,6 +59,10 @@ pub(super) struct TuiClient {
     /// answers, so stopping the wait abandons the request — and the Errand
     /// behind it — rather than letting it run on unheard.
     title_proposal: Option<(uuid::Uuid, JoinHandle<()>)>,
+    /// In-flight off-thread PNG decode + protocol encode tasks for published
+    /// HTML visual stills, keyed by request so completed or shut-down tasks
+    /// clean up cleanly.
+    visual_still_decodes: HashMap<VisualStillRequest, JoinHandle<()>>,
 }
 
 impl TuiClient {
@@ -65,6 +73,7 @@ impl TuiClient {
             relay_followers: HashMap::new(),
             notice_claimant: uuid::Uuid::new_v4(),
             title_proposal: None,
+            visual_still_decodes: HashMap::new(),
         }
     }
 }
@@ -87,6 +96,13 @@ pub(super) enum TuiRequest {
     /// The rename dialog waits on the Title proposal `awaited`, or on none:
     /// one held for any other is abandoned, and the Errand behind it with it.
     KeepTitleProposal(Option<uuid::Uuid>),
+    /// Decode fetched still bytes for a published HTML visual and pre-encode
+    /// them for `target` off the UI thread.
+    DecodeVisualStill {
+        request: VisualStillRequest,
+        bytes: VisualStillBytes,
+        target: VisualDecodeTarget,
+    },
 }
 
 /// What one of the TUI's own requests answered.
@@ -104,6 +120,8 @@ pub(super) enum TuiAnswer {
     Providers(ApplicationEvent),
     /// What the Client's own Server answered an act on its identity key.
     Identity(ApplicationEvent),
+    /// Decoded (or failed) still preview for a published HTML visual.
+    VisualStill(ApplicationEvent),
 }
 
 /// Where one kind of the TUI's own answers is sent, as the answer it is.
@@ -165,6 +183,37 @@ impl Client for TuiClient {
                     task.abort();
                 }
             }
+            TuiRequest::DecodeVisualStill {
+                request,
+                bytes,
+                target,
+            } => {
+                let answers = Answers::to(&context, TuiAnswer::VisualStill);
+                let task = tokio::spawn(async move {
+                    let decoded = tokio::task::spawn_blocking(move || {
+                        VisualStill::decode_for(&bytes.0, target)
+                    })
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|result| result);
+                    let event = match decoded {
+                        Ok(still) => ApplicationEvent::VisualStill { request, still },
+                        Err(error) => {
+                            tracing::warn!("could not decode visual still preview: {error:#}");
+                            ApplicationEvent::VisualStillFailed {
+                                request,
+                                failure: VisualStillFailure::Refused(
+                                    "Could not decode visual preview.".to_owned(),
+                                ),
+                            }
+                        }
+                    };
+                    let _ = answers.send(event);
+                });
+                if let Some(previous) = self.visual_still_decodes.insert(request, task) {
+                    previous.abort();
+                }
+            }
         }
     }
 
@@ -198,6 +247,12 @@ impl Client for TuiClient {
                 self.relay_followers
                     .retain(|_, (follower, _)| follower != request);
             }
+            TuiAnswer::VisualStill(
+                ApplicationEvent::VisualStill { request, .. }
+                | ApplicationEvent::VisualStillFailed { request, .. },
+            ) => {
+                self.visual_still_decodes.remove(request);
+            }
             _ => {}
         }
     }
@@ -218,6 +273,9 @@ impl Client for TuiClient {
 
     fn shutdown(&mut self) {
         self.clipboard_reader.shutdown();
+        for (_, task) in self.visual_still_decodes.drain() {
+            task.abort();
+        }
     }
 }
 

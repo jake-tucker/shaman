@@ -199,8 +199,9 @@ async fn run_loop(
                 |frame| render_with_caret(&run.application, frame),
             )?;
             run.needs_redraw = false;
-            // A frame is what learns which thumbnails a strip in view needs.
+            // A frame is what learns which thumbnails and visual stills in view need fetching.
             run.fetch_wanted_thumbnails(&mut after_frame);
+            run.fetch_wanted_visual_stills(&mut after_frame);
             // And whether a Notice could be shown, which is when one of a
             // Relay needing a login is claimed of the Server.
             run.claim_relay_notices(&mut after_frame);
@@ -541,7 +542,7 @@ impl RunLoop {
             thumbnails: application.awaited_thumbnails(),
             // A terminal links a Forge's images rather than drawing them.
             forge_media: Default::default(),
-            visual_stills: Default::default(),
+            visual_stills: application.awaited_visual_stills(),
             awaiting_grace: application.origins_awaiting_grace(),
             opening_loading: application.opening_loading_deadline(),
             tree_loading: application.subagent_tree_loading_deadline(),
@@ -633,6 +634,15 @@ impl RunLoop {
                     protocol,
                 },
             }),
+            Transition::FetchVisualStill {
+                request,
+                session,
+                visual_id,
+            } => asks.push(runtime(RuntimeRequest::FetchVisualStill {
+                request,
+                session,
+                visual_id,
+            })),
             Transition::CreateSession(request) => {
                 let attempt = self
                     .application
@@ -953,6 +963,18 @@ impl RunLoop {
     fn fetch_wanted_thumbnails(&mut self, asks: &mut Vec<TuiAsk>) {
         loop {
             let transition = self.application.take_attachment_fetch();
+            if transition == ApplicationTransition::Continue {
+                return;
+            }
+            self.asks_for(transition, asks);
+        }
+    }
+
+    /// Fetches every published HTML visual still the frame just drawn showed
+    /// in view and none is held or coming for.
+    fn fetch_wanted_visual_stills(&mut self, asks: &mut Vec<TuiAsk>) {
+        loop {
+            let transition = self.application.take_visual_still_fetch();
             if transition == ApplicationTransition::Continue {
                 return;
             }
@@ -1559,8 +1581,42 @@ impl RunLoop {
                 self.needs_redraw = true;
                 self.apply(ApplicationEvent::Forge(answer), asks)?;
             }
-            // Nor is one ever asked for here.
-            RuntimeEvent::ForgeMediaFetched { .. } | RuntimeEvent::VisualStillFetched { .. } => {}
+            // A terminal links a Forge's images rather than drawing them.
+            RuntimeEvent::ForgeMediaFetched { .. } => {}
+            RuntimeEvent::VisualStillFetched { request, result } => {
+                if !self.application.awaits_visual_still(request) {
+                    return Ok(());
+                }
+                match result {
+                    Ok(bytes) => {
+                        if let Some(target) = self.application.visual_still_decode_target(request) {
+                            asks.push(Ask::Own(TuiRequest::DecodeVisualStill {
+                                request,
+                                bytes,
+                                target,
+                            }));
+                        } else {
+                            self.needs_redraw = true;
+                            self.apply(
+                                ApplicationEvent::VisualStillFailed {
+                                    request,
+                                    failure: super::visual_preview::VisualStillFailure::Refused(
+                                        "Could not decode visual preview.".to_owned(),
+                                    ),
+                                },
+                                asks,
+                            )?;
+                        }
+                    }
+                    Err(failure) => {
+                        self.needs_redraw = true;
+                        self.apply(
+                            ApplicationEvent::VisualStillFailed { request, failure },
+                            asks,
+                        )?;
+                    }
+                }
+            }
             RuntimeEvent::Issues(answer) => {
                 self.needs_redraw = true;
                 self.apply(ApplicationEvent::Issues(*answer), asks)?;
@@ -1723,7 +1779,8 @@ impl RunLoop {
             }
             TuiAnswer::Renamed(answer)
             | TuiAnswer::Providers(answer)
-            | TuiAnswer::Identity(answer) => {
+            | TuiAnswer::Identity(answer)
+            | TuiAnswer::VisualStill(answer) => {
                 self.needs_redraw = true;
                 self.apply(answer, asks)
             }
@@ -4462,6 +4519,32 @@ mod thumbnail_tests {
             strips,
         );
         assert!(previews.awaited().is_empty(), "the scope left awaits none");
+    }
+
+    #[test]
+    fn visual_still_decode_for_preencodes_valid_png_and_refuses_corrupt_bytes() {
+        use crate::tui::visual_preview::{VisualDecodeTarget, VisualStill};
+
+        for protocol in [
+            GraphicsProtocol::Kitty,
+            GraphicsProtocol::Iterm2,
+            GraphicsProtocol::Sixel,
+        ] {
+            let target = VisualDecodeTarget {
+                columns: 12,
+                rows: 6,
+                cell_size: CELL,
+                protocol,
+            };
+            assert!(
+                VisualStill::decode_for(&png(), target).is_ok(),
+                "valid PNG decodes and pre-encodes for {protocol}"
+            );
+            assert!(
+                VisualStill::decode_for(b"\x89PNG\r\n\x1a\ntruncated", target).is_err(),
+                "corrupt PNG fails cleanly for {protocol}"
+            );
+        }
     }
 }
 

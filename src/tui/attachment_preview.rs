@@ -98,12 +98,7 @@ impl Thumbnail {
         cell_size: CellSize,
         protocol: GraphicsProtocol,
     ) -> anyhow::Result<Self> {
-        let format = image::guess_format(bytes).context("recognize the attachment's format")?;
-        if !PREVIEWED_FORMATS.contains(&format) {
-            bail!("an attachment stored as {format:?} is not previewed");
-        }
-        let image =
-            image::load_from_memory_with_format(bytes, format).context("decode the attachment")?;
+        let image = decode_preview_image(bytes)?;
         Self::from_image(image, cell_size, protocol)
     }
 
@@ -121,16 +116,8 @@ impl Thumbnail {
         let (width, height) = thumbnail_pixels(image.width(), image.height(), cell_size);
         let scaled = image.resize_exact(width, height, FilterType::Triangle);
         let columns = thumbnail_columns(image.width(), image.height(), cell_size);
-        let rows = cells(height, cell_size.height).min(STRIP_ROWS);
-        let area = Rect::new(0, 0, columns, rows);
-        // Shaman never draws under a multiplexer, so nothing is wrapped for one.
-        let protocol = match protocol {
-            GraphicsProtocol::Kitty => {
-                Protocol::Kitty(Kitty::new(scaled, area, kitty_image_id(), false)?)
-            }
-            GraphicsProtocol::Iterm2 => Protocol::ITerm2(Iterm2::new(scaled, area, false)?),
-            GraphicsProtocol::Sixel => Protocol::Sixel(Sixel::new(scaled, area, false)?),
-        };
+        let rows = cells_for_pixels(height, cell_size.height).min(STRIP_ROWS);
+        let protocol = encode_protocol_image(scaled, columns, rows, protocol)?;
         Ok(Self {
             columns,
             rows,
@@ -147,6 +134,36 @@ impl Thumbnail {
     pub fn rows(&self) -> u16 {
         self.rows
     }
+}
+
+/// Decodes image bytes admitted for TUI previews (`PNG`, `JPEG`, `GIF`, `WebP`)
+/// and refuses any other format before handing bytes to a decoder.
+pub(super) fn decode_preview_image(bytes: &[u8]) -> anyhow::Result<DynamicImage> {
+    let format = image::guess_format(bytes).context("recognize the preview image format")?;
+    if !PREVIEWED_FORMATS.contains(&format) {
+        bail!("an image stored as {format:?} is not previewed");
+    }
+    image::load_from_memory_with_format(bytes, format).context("decode the preview image")
+}
+
+/// Encodes an already-scaled image into a `ratatui-image` protocol payload for
+/// `columns` by `rows` cells. Shaman never draws under a multiplexer, so
+/// nothing is wrapped for one.
+pub(super) fn encode_protocol_image(
+    scaled: DynamicImage,
+    columns: u16,
+    rows: u16,
+    protocol: GraphicsProtocol,
+) -> anyhow::Result<Protocol> {
+    let area = Rect::new(0, 0, columns, rows);
+    let protocol = match protocol {
+        GraphicsProtocol::Kitty => {
+            Protocol::Kitty(Kitty::new(scaled, area, kitty_image_id(), false)?)
+        }
+        GraphicsProtocol::Iterm2 => Protocol::ITerm2(Iterm2::new(scaled, area, false)?),
+        GraphicsProtocol::Sixel => Protocol::Sixel(Sixel::new(scaled, area, false)?),
+    };
+    Ok(protocol)
 }
 
 /// The pixel size a thumbnail of a `width` by `height` image is scaled to: a
@@ -169,7 +186,7 @@ fn thumbnail_pixels(width: u32, height: u32, cell_size: CellSize) -> (u32, u32) 
 
 /// The cells `pixels` span at `cell` pixels a cell, a partial cell counting
 /// whole.
-fn cells(pixels: u32, cell: u16) -> u16 {
+pub(super) fn cells_for_pixels(pixels: u32, cell: u16) -> u16 {
     u16::try_from(pixels.div_ceil(u32::from(cell)))
         .unwrap_or(u16::MAX)
         .max(1)
@@ -179,7 +196,7 @@ fn cells(pixels: u32, cell: u16) -> u16 {
 /// `cell_size`: what a slot is sized by before its thumbnail is ready, so the
 /// strip does not move when it arrives.
 fn thumbnail_columns(width: u32, height: u32, cell_size: CellSize) -> u16 {
-    cells(
+    cells_for_pixels(
         thumbnail_pixels(width, height, cell_size).0,
         cell_size.width,
     )
@@ -219,6 +236,16 @@ impl PreviewMode {
                 protocol,
             },
             _ => Self::Lines,
+        }
+    }
+
+    pub(super) fn graphics(self) -> Option<(CellSize, GraphicsProtocol)> {
+        match self {
+            Self::Lines => None,
+            Self::Strips {
+                cell_size,
+                protocol,
+            } => Some((cell_size, protocol)),
         }
     }
 }
@@ -499,6 +526,11 @@ impl AttachmentPreviews {
         self.frame.borrow_mut().covers.push(area);
     }
 
+    /// Every area recorded as covering graphics previews on this frame.
+    pub(super) fn covers(&self) -> std::cell::Ref<'_, [Rect]> {
+        std::cell::Ref::map(self.frame.borrow(), |frame| frame.covers.as_slice())
+    }
+
     /// The next Attachment the last frame wanted a thumbnail of and none is
     /// held or coming for, marked as coming, with the request its answer must
     /// name and the cell size and protocol its thumbnail is made for.
@@ -646,6 +678,34 @@ impl AttachmentPreviews {
     }
 }
 
+/// The area a reserved graphics preview of `width` by `height` cells is drawn
+/// over this frame: all of its cells, when every one of them stands inside
+/// `viewport` and none lies under any of `covers` — the Sidebar, the Aside,
+/// and every picker, dialog, and notice drawn over the frame. `None` leaves
+/// its rows blank at their reserved height, since no image is ever drawn
+/// clipped or obscured (ADR 0038).
+pub(super) fn drawable_area(
+    top: i32,
+    left: u16,
+    width: u16,
+    height: u16,
+    viewport: Rect,
+    covers: &[Rect],
+) -> Option<Rect> {
+    let top = u16::try_from(top).ok()?;
+    let area = Rect {
+        x: left,
+        y: top,
+        width,
+        height,
+    };
+    let whole = width > 0
+        && height > 0
+        && u32::from(top) + u32::from(height) <= u32::from(viewport.bottom())
+        && viewport.intersection(area) == area;
+    (whole && !covers.iter().any(|cover| cover.intersects(area))).then_some(area)
+}
+
 /// The area a reserved strip is drawn over this frame: all of its rows, when
 /// every one of them stands inside `viewport` and none of its cells lies
 /// under any of `covers` — the Sidebar, the Aside, and every picker, dialog,
@@ -658,17 +718,7 @@ pub(super) fn drawable_strip_area(
     viewport: Rect,
     covers: &[Rect],
 ) -> Option<Rect> {
-    let top = u16::try_from(top).ok()?;
-    let area = Rect {
-        x: left,
-        y: top,
-        width,
-        height: STRIP_ROWS,
-    };
-    let whole = width > 0
-        && u32::from(top) + u32::from(STRIP_ROWS) <= u32::from(viewport.bottom())
-        && viewport.intersection(area) == area;
-    (whole && !covers.iter().any(|cover| cover.intersects(area))).then_some(area)
+    drawable_area(top, left, width, STRIP_ROWS, viewport, covers)
 }
 
 /// Where the parts of a drawable strip stand.

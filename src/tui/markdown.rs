@@ -39,6 +39,9 @@ pub(super) struct DiagramToggleLine {
 pub(super) struct RenderedMarkdown {
     pub(super) lines: Vec<StyledLine>,
     pub(super) diagram_toggles: Vec<DiagramToggleLine>,
+    /// Next 0-based Mermaid fence ordinal after this render (for multi-segment
+    /// Agent Messages that interleave HTML visuals and Mermaid diagrams).
+    pub(super) mermaid_end: usize,
 }
 
 #[cfg(test)]
@@ -63,7 +66,26 @@ pub(super) fn render_with_diagrams(
     hyperlinks: bool,
     show_source: Option<&HashSet<usize>>,
 ) -> RenderedMarkdown {
-    render_prose(content, theme, false, width, hyperlinks, show_source)
+    render_with_diagrams_offset(content, theme, width, hyperlinks, show_source, 0)
+}
+
+pub(super) fn render_with_diagrams_offset(
+    content: &str,
+    theme: &Theme,
+    width: u16,
+    hyperlinks: bool,
+    show_source: Option<&HashSet<usize>>,
+    mermaid_offset: usize,
+) -> RenderedMarkdown {
+    render_prose(
+        content,
+        theme,
+        false,
+        width,
+        hyperlinks,
+        show_source,
+        mermaid_offset,
+    )
 }
 
 /// An issue's Markdown, as anyone may have written it: a link is followed
@@ -93,6 +115,7 @@ pub(super) fn render_issue_with_diagrams(
         code_block_closed,
         footnotes,
         show_source,
+        0,
     );
     renderer.image_links = true;
     for event in events {
@@ -130,7 +153,7 @@ pub(super) fn render_reasoning_with_diagrams(
     hyperlinks: bool,
     show_source: Option<&HashSet<usize>>,
 ) -> RenderedMarkdown {
-    render_prose(content, theme, true, width, hyperlinks, show_source)
+    render_prose(content, theme, true, width, hyperlinks, show_source, 0)
 }
 
 /// How many lines [`render_reasoning_with_diagrams`] projects for the same
@@ -157,10 +180,19 @@ pub(super) fn reasoning_line_count_with_diagrams(
     hyperlinks: bool,
     show_source: Option<&HashSet<usize>>,
 ) -> usize {
-    paint(content, theme, true, width, hyperlinks, false, show_source)
-        .0
-        .lines
-        .len()
+    paint(
+        content,
+        theme,
+        true,
+        width,
+        hyperlinks,
+        false,
+        show_source,
+        0,
+    )
+    .0
+    .lines
+    .len()
 }
 
 fn render_prose(
@@ -170,6 +202,7 @@ fn render_prose(
     width: u16,
     hyperlinks: bool,
     show_source: Option<&HashSet<usize>>,
+    mermaid_offset: usize,
 ) -> RenderedMarkdown {
     let (mut rendered, document) = paint(
         content,
@@ -179,6 +212,7 @@ fn render_prose(
         hyperlinks,
         true,
         show_source,
+        mermaid_offset,
     );
     if let Some(document) = document.map(std::sync::Arc::new) {
         for line in &mut rendered.lines {
@@ -191,6 +225,7 @@ fn render_prose(
 /// Paints `content` into lines, and builds the copy Document beside them when
 /// `copy` asks for one. Whether it does changes only the source ranges the
 /// painted spans carry, never which lines are painted or what they read.
+#[allow(clippy::too_many_arguments)]
 fn paint(
     content: &str,
     theme: &Theme,
@@ -199,6 +234,7 @@ fn paint(
     hyperlinks: bool,
     copy: bool,
     show_source: Option<&HashSet<usize>>,
+    mermaid_offset: usize,
 ) -> (RenderedMarkdown, Option<copy::Document>) {
     let (list_plans, code_block_closed) = block_plans(content);
     let events = html::normalize(Parser::new_ext(content, options()));
@@ -217,6 +253,7 @@ fn paint(
         code_block_closed,
         footnotes,
         show_source,
+        mermaid_offset,
     );
     for event in events {
         if let Some(builder) = &mut builder {
@@ -476,6 +513,7 @@ impl<'a> Renderer<'a> {
         code_block_closed: VecDeque<bool>,
         footnote_numbers: HashMap<String, usize>,
         show_source: Option<&'a HashSet<usize>>,
+        mermaid_offset: usize,
     ) -> Self {
         Self {
             theme,
@@ -500,7 +538,7 @@ impl<'a> Renderer<'a> {
             footnote_lines: Vec::new(),
             in_footnote: false,
             show_source,
-            mermaid_count: 0,
+            mermaid_count: mermaid_offset,
             diagram_toggles: Vec::new(),
             footnote_diagram_toggles: Vec::new(),
         }
@@ -969,6 +1007,9 @@ impl<'a> Renderer<'a> {
             self.push_chrome(closing_chrome, destination_style);
         }
         if let Some((destination, _)) = self.links.pop() {
+            if shaman_client_model::visuals::is_shaman_visual_uri(&destination) {
+                return;
+            }
             let target = super::clipboard::safe_hyperlink_target(&destination);
             if !self.hyperlinks || target.is_none() {
                 let visible = destination
@@ -1222,6 +1263,7 @@ impl<'a> Renderer<'a> {
         RenderedMarkdown {
             lines: self.lines,
             diagram_toggles: self.diagram_toggles,
+            mermaid_end: self.mermaid_count,
         }
     }
 }
@@ -1570,12 +1612,12 @@ pub(super) mod tests {
                 for hyperlinks in [false, true] {
                     for subdued in [false, true] {
                         let (rendered, document) =
-                            paint(content, &theme, subdued, width, hyperlinks, false, None);
+                            paint(content, &theme, subdued, width, hyperlinks, false, None, 0);
                         assert!(document.is_none());
                         assert_eq!(
                             rendered.lines,
                             without_sources(
-                                render_prose(content, &theme, subdued, width, hyperlinks, None)
+                                render_prose(content, &theme, subdued, width, hyperlinks, None, 0)
                                     .lines
                             ),
                             "{content:?} at {width} columns"
@@ -3529,5 +3571,50 @@ pub(super) mod tests {
         assert!(text.contains("Flowchart · Show source"), "{text}");
         assert!(text.contains("Listed") && text.contains("Done"), "{text}");
         assert!(!text.contains("A[Listed] --> B[Done]"), "{text}");
+    }
+
+    #[test]
+    fn shaman_visual_links_render_clean_labels_without_uri_chrome_or_hyperlink_targets() {
+        let theme = Theme::system();
+        for hyperlinks in [false, true] {
+            let lines = super::render_with_hyperlinks(
+                "Compare [Revenue chart](shaman-visual://vis_1) here.",
+                &theme,
+                80,
+                hyperlinks,
+            );
+            let text = line_texts(&lines).join("\n");
+            assert!(text.contains("Compare Revenue chart here."), "{text}");
+            assert!(!text.contains("shaman-visual://"), "{text}");
+            assert!(
+                lines
+                    .iter()
+                    .flat_map(|line| &line.spans)
+                    .all(|span| span.target.is_none()),
+                "shaman-visual links never produce external hyperlink targets"
+            );
+        }
+    }
+
+    #[test]
+    fn mermaid_offset_shifts_diagram_indices_and_show_source_lookup() {
+        let theme = Theme::system();
+        let show = HashSet::from([1usize]);
+        let rendered = super::render_with_diagrams_offset(
+            "```mermaid\nstateDiagram-v2\n  [*] --> Ready\n```",
+            &theme,
+            80,
+            false,
+            Some(&show),
+            1,
+        );
+        assert_eq!(rendered.mermaid_end, 2);
+        assert_eq!(rendered.diagram_toggles.len(), 1);
+        assert_eq!(rendered.diagram_toggles[0].index, 1);
+        let text = line_texts(&rendered.lines).join("\n");
+        assert!(
+            text.contains("mermaid · State diagram · Show diagram"),
+            "{text}"
+        );
     }
 }

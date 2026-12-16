@@ -72,6 +72,7 @@ mod transcript;
 mod unreachable_reason;
 mod update;
 mod usage;
+mod visual_preview;
 mod workspace_picker;
 mod worktree_picker;
 mod wrapped_text;
@@ -118,4 +119,5 @@ pub use state::{
     WorkspaceResolutionSurface,
 };
 pub use update::{RunEnd, UPDATED, UpdateAnswer, UpdateAsk, UpdateHandoff, hand_over};
+pub use visual_preview::{VisualStill, VisualStillFailure, VisualStillRequest};
 pub use wsl::{WslAnswer, WslAsk, WslInputCommand};
