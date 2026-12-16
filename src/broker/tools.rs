@@ -540,6 +540,7 @@ impl BrokerTool {
                         "type": "string",
                         "description": "The session_id spawn_subagent answered with.",
                     },
+                    "inactivity_timeout_seconds": inactivity_property(),
                     "message": {
                         "type": "string",
                         "description": "Everything the Subagent needs to know of what it is to \
@@ -783,7 +784,9 @@ macro_rules! read_subagent_description {
         concat!(
             "Read how a subagent spawned with spawn_subagent is doing — one you spawned, or \
              one a subagent beneath you spawned: whether it still works, how long it has \
-             worked, and what it last wrote. Takes \"id\", the session_id spawn_subagent \
+             worked, and what it last wrote. While working, the effective \"inactivity_timeout_seconds\" \
+             is null when off and \"progress\" gives the activity, command, \
+             running and quiet times in milliseconds and recent output where available. Takes \"id\", the session_id spawn_subagent \
              answered with. Answers with JSON of the shape {\"session_id\": \"...\", \
              \"status\": \"...\", \"duration_ms\": ..., \"message\": ...}, describing \
              the subagent's latest stretch of work: \"status\" is \"working\" while it \
@@ -857,14 +860,18 @@ refused, as is an empty message. So is a resume that would pass the user's \
 limit on how many Subagents spawned this way work at once beneath the \
 top-level Session; it is never queued, and wait_subagents waits for one to \
 settle. A message the Subagent is stopped before receiving is refused, saying \
-so. A refused message reaches no one.";
+so. A refused message reaches no one. Optionally give \"inactivity_timeout_seconds\" \
+(at least 60). Give just that and \"id\" to restart the countdown without sending a \
+message or resuming the subagent. This returns \"adjusted\": true.";
 
 /// `wait_subagents`' description, `$more` saying what a caller reaching
 /// Remotes is answered besides.
 macro_rules! wait_subagents_description {
     ($($more:literal)?) => {
         concat!(
-            "Wait until a subagent spawned with spawn_subagent settles with nothing more of \
+            "A notice can end a wait early with \"inactivity\" listing the notices, \
+             \"settled\" empty and \"timed_out\" false. Work continues. \
+             Wait until a subagent spawned with spawn_subagent settles with nothing more of \
              the work you delegated still running, when you must have its result before \
              your turn ends. When you have nothing left to do but wait, \
              end your turn instead: a Subagent's settling reaches you as a new message that \
@@ -1134,13 +1141,34 @@ impl BrokerTools {
             BrokerTool::SpawnSubagent => self.spawn_subagent(call).await,
             BrokerTool::ReadSubagent => self.read_subagent(call).await,
             BrokerTool::SendToSubagent => {
+                let seconds = inactivity_interval(&call.arguments)?;
+                let caller = call.caller.delegates_as();
+                if let Some(interval) = seconds
+                    && !call.arguments.contains_key("message")
+                {
+                    let id = named_subagent(
+                        tool,
+                        &call.arguments,
+                        &["id", "inactivity_timeout_seconds"],
+                    )?;
+                    if !self.sessions.adjust_interval(caller, id, interval) {
+                        return Err(ToolRefusal::new(
+                            "You can adjust only your own active delegation while inactivity notices are enabled.",
+                        ));
+                    }
+                    return Ok(
+                        json!({"session_id":id,"adjusted":true,"inactivity_timeout_seconds":interval}),
+                    );
+                }
                 let send = SendArguments::read(&call.arguments)?;
                 if let Some(target) = self
                     .operations
                     .remote_subagent(call.caller.delegates_as(), send.id)
                     .await
                 {
-                    return self.send_to_remote_subagent(&call, send, target).await;
+                    return self
+                        .send_to_remote_subagent(&call, send, target, seconds)
+                        .await;
                 }
                 let delivered = self
                     .providers
@@ -1150,7 +1178,7 @@ impl BrokerTools {
                         &send.message,
                         send.summary.as_deref(),
                         send.delivery,
-                        None,
+                        seconds.map(crate::sessions::DelegationContext::Interval),
                     )
                     .await
                     .map_err(|refusal| send_refusal(refusal, send.id))?;
@@ -1283,22 +1311,44 @@ impl BrokerTools {
     /// Subagents beneath it.
     async fn read_subagent(&self, call: ToolCall) -> Result<Value, ToolRefusal> {
         let subagent = named_subagent(BrokerTool::ReadSubagent, &call.arguments, &["id"])?;
-        if let Some(reading) = self
-            .operations
-            .read_remote_subagent(call.caller.delegates_as(), subagent)
-            .await
-        {
-            let reading = reading
-                .map_err(|error| unreachable_refusal(BrokerTool::ReadSubagent, error, subagent))?;
-            return Ok(serde_json::to_value(SubagentReadout::from(reading))
-                .expect("a Subagent's reading always serializes"));
+        let caller = call.caller.delegates_as();
+        let readout =
+            if let Some(reading) = self.operations.read_remote_subagent(caller, subagent).await {
+                SubagentReadout::from(reading.map_err(|error| {
+                    unreachable_refusal(BrokerTool::ReadSubagent, error, subagent)
+                })?)
+            } else {
+                SubagentReadout::from(
+                    self.sessions
+                        .read_brokered_subagent(caller, subagent)
+                        .map_err(|error| {
+                            unreachable_refusal(BrokerTool::ReadSubagent, error, subagent)
+                        })?,
+                )
+            };
+        let mut answer =
+            serde_json::to_value(&readout).expect("a Subagent's reading always serializes");
+        if readout.status != SubagentStatus::Working {
+            return Ok(answer);
         }
-        let reading = self
-            .sessions
-            .read_brokered_subagent(call.caller.delegates_as(), subagent)
-            .map_err(|error| unreachable_refusal(BrokerTool::ReadSubagent, error, subagent))?;
-        Ok(serde_json::to_value(SubagentReadout::from(reading))
-            .expect("a Subagent's reading always serializes"))
+        let supervision = self.sessions.supervision_reading(caller, subagent);
+        answer["inactivity_timeout_seconds"] = json!(supervision.interval);
+        let now = crate::protocol::SessionTimestamp::now().0;
+        if let Some(progress) = supervision.progress {
+            answer["progress"] = json!({
+                "elapsed_ms":now.saturating_sub(progress.started_at.0),
+                "quiet_ms":now.saturating_sub(progress.last_output_at.unwrap_or(progress.started_at).0),
+                "activity":progress.activity, "command":progress.command,
+                "command_duration_ms":progress.command_started_at.map(|at|now.saturating_sub(at.0)),
+                "output":progress.output,"waiting":progress.waiting
+            });
+        } else if readout.origin.is_some() {
+            answer["progress"] = json!({
+                "unknown": true,
+                "unreachable_ms": supervision.unreachable_since.map(|lost| now.saturating_sub(lost.0)),
+            });
+        }
+        Ok(answer)
     }
 
     /// Answers `wait_subagents`: blocks until a Subagent waited on settles
@@ -1347,6 +1397,12 @@ impl BrokerTools {
             unreachable_refusal(tool, unreachable.error, unreachable.subagent)
         })?;
         let (settled, timed_out, unreachable) = match outcome {
+            WaitOutcome::Inactivity(notices) => {
+                return Ok(json!({
+                    "settled": [], "timed_out": false, "inactivity": notices,
+                    "timeout_seconds": arguments.timeout_seconds,
+                }));
+            }
             WaitOutcome::Settled(readings) => (
                 readings
                     .into_iter()
@@ -1382,6 +1438,7 @@ impl BrokerTools {
         call: &ToolCall,
         send: SendArguments,
         target: Result<RemoteTarget, BrokeredReadError>,
+        seconds: Option<u64>,
     ) -> Result<Value, ToolRefusal> {
         let target = target
             .map_err(|error| unreachable_refusal(BrokerTool::SendToSubagent, error, send.id))?;
@@ -1406,6 +1463,7 @@ impl BrokerTools {
                 &send.message,
                 description,
                 delivery,
+                seconds,
             )
             .await
             .map_err(|refusal| remote_send_refusal(&target, refusal))?;
@@ -1855,16 +1913,39 @@ struct SendArguments {
     delivery: DeliveryMode,
 }
 
+fn inactivity_property() -> Value {
+    json!({"type": "integer", "minimum": 60, "description": "Seconds of silence before each inactivity notice for this work."})
+}
+
+fn inactivity_interval(arguments: &Map<String, Value>) -> Result<Option<u64>, ToolRefusal> {
+    arguments
+        .get("inactivity_timeout_seconds")
+        .map(|value| {
+            value.as_u64().filter(|n| *n >= 60).ok_or_else(|| {
+                ToolRefusal::new(
+                    "inactivity_timeout_seconds must be a whole number of at least 60 seconds.",
+                )
+            })
+        })
+        .transpose()
+}
+
 impl SendArguments {
     /// Everything a call may name.
-    const TAKES: [&'static str; 4] = ["id", "message", "summary", "delivery"];
+    const TAKES: [&'static str; 5] = [
+        "id",
+        "message",
+        "summary",
+        "delivery",
+        "inactivity_timeout_seconds",
+    ];
     /// How `delivery` may be spelled, each as it is delivered.
     const DELIVERIES: [(&'static str, DeliveryMode); 2] = [
         ("steer", DeliveryMode::Steer),
         ("queue", DeliveryMode::Queue),
     ];
-    /// What a call must name: a summary may be left out.
-    const REQUIRED: [&'static str; 2] = ["id", "message"];
+    /// An interval adjustment needs no message.
+    const REQUIRED: [&'static str; 1] = ["id"];
 
     fn read(arguments: &Map<String, Value>) -> Result<Self, ToolRefusal> {
         let id = named_subagent(BrokerTool::SendToSubagent, arguments, &Self::TAKES)?;
@@ -2011,7 +2092,8 @@ struct SpawnArguments {
 
 impl SpawnArguments {
     /// What every caller may name.
-    const TAKES: [&'static str; 7] = [
+    const TAKES: [&'static str; 8] = [
+        "inactivity_timeout_seconds",
         "provider",
         "model",
         "options",
@@ -3964,7 +4046,7 @@ mod tests {
             (
                 json!({ "id": id, "message": "Go on.", "urgent": true }),
                 "send_to_subagent takes no argument `urgent`; it takes `id`, `message`, \
-                 `summary`, `delivery`.",
+                 `summary`, `delivery`, `inactivity_timeout_seconds`.",
             ),
             (
                 json!({ "id": id, "message": "Go on.", "delivery": "later" }),

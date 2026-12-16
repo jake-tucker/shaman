@@ -10,7 +10,8 @@
 //! orchestration hands it to that Agent's Provider: at once — steering a Turn
 //! at work, or waking an idle Agent into a Continuation — or at the head of
 //! the Session's next Turn when no Provider process is running to take it.
-//! Shaman never relaunches a Provider to deliver one, but for the two below. A
+//! A due inactivity notice is revalidated on handoff and may reconnect
+//! a resumable Provider, as the two cases below also open a connection. A
 //! Report its Provider takes has its Agent working again, so a Session the
 //! user had set aside is brought back once one is delivered — never while one
 //! only waits.
@@ -75,6 +76,7 @@ impl SessionStore {
             .get_mut(&session_id)
             .map(|record| record.held_reports.drain(..).collect::<Vec<_>>())
             .unwrap_or_default();
+        reports.extend(state.take_notices(session_id, None));
         reports.extend(state.hand_over_watch_report(session_id));
         state.withhold_remote_words(session_id, reports)
     }
@@ -92,7 +94,9 @@ impl SessionStore {
             .lock()
             .expect("Session store lock is not poisoned");
         state.take_move_continuation(session_id);
-        state.take_turn_head(session_id)
+        let mut reports = state.take_turn_head(session_id);
+        reports.extend(state.take_notices(session_id, None));
+        reports
     }
 
     /// Puts `reports` — taken for input its Provider never took — back where
@@ -110,6 +114,9 @@ impl SessionStore {
                 return;
             };
             match report {
+                Report::SubagentInactivity { subagent, .. } => {
+                    state.retry_notice(session_id, subagent)
+                }
                 Report::Move(note) => record.owe_move_note(note.from),
                 Report::IssueContext(context) => record.owe_issue_context(context),
                 Report::PullRequest(context) => record.owe_pull_request_context(context),
@@ -141,6 +148,7 @@ impl SessionStore {
             .state
             .lock()
             .expect("Session store lock is not poisoned");
+        state.notice_input(session_id, reports);
         state.record_watch_outcomes(&self.storage, session_id, turn_id, reports);
         state.watch_report_taken(&self.storage, session_id);
         state.bring_back(&self.storage, session_id);
@@ -194,7 +202,8 @@ impl SessionStore {
         // The note is what a Move's Continuation carries, so with none owed
         // there is nothing to begin one with.
         let continues = state.take_move_continuation(session_id) && note_owed;
-        if nothing_waits && !continues {
+        let notices = state.take_notices(session_id, None);
+        if nothing_waits && !continues && notices.is_empty() {
             return Ok(ReportContinuation::NothingWaits);
         }
         let turn = Turn::unprompted(Some(agent));
@@ -205,9 +214,11 @@ impl SessionStore {
             vec![SessionChange::TurnAdded { turn }],
         )?;
         let mut reports = state.take_turn_head(session_id);
+        reports.extend(notices);
         if continues && let Some(Report::Move(note)) = reports.first_mut() {
             note.continues = true;
         }
+        state.begin_check(session_id, turn_id, &reports);
         Ok(ReportContinuation::Began(turn_id, reports))
     }
 }

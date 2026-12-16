@@ -95,7 +95,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 148;
+pub const PROTOCOL_VERSION: u32 = 149;
 
 /// The first protocol version whose issue listings take
 /// [`IssueFilter::mentions`] and [`IssueFilter::sort`]: a Server speaking an
@@ -2260,6 +2260,32 @@ pub enum AutoSettle {
     Idle(u64),
 }
 
+/// How often the delegating agent hears about a quiet subagent (ADR-0126).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum SubagentInactivityTimeout {
+    #[serde(rename = "off")]
+    Off,
+    #[serde(untagged)]
+    Seconds(std::num::NonZeroU64),
+}
+
+impl SubagentInactivityTimeout {
+    pub const DEFAULT_SECONDS: u64 = 300;
+    pub fn seconds(self) -> Option<u64> {
+        match self {
+            Self::Off => None,
+            Self::Seconds(seconds) => Some(seconds.get()),
+        }
+    }
+}
+
+impl Default for SubagentInactivityTimeout {
+    fn default() -> Self {
+        Self::Seconds(std::num::NonZeroU64::new(Self::DEFAULT_SECONDS).unwrap())
+    }
+}
+
 /// Whether the Server Reclaims Managed Worktrees, and the age threshold used
 /// by age-based rules. Orphaned Worktrees use the same switch but no age.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2962,6 +2988,8 @@ pub struct BrokerSettings {
     /// top-level Session: a spawn while that many work is refused. Native
     /// Subagents are not counted, because Shaman cannot refuse them.
     pub max_concurrent_subagents: u32,
+    #[serde(default)]
+    pub subagent_inactivity_timeout: SubagentInactivityTimeout,
 }
 
 impl Default for BrokerSettings {
@@ -2972,6 +3000,7 @@ impl Default for BrokerSettings {
             forge_writes: BrokerForgeWrites::Full,
             max_depth: 4,
             max_concurrent_subagents: 10,
+            subagent_inactivity_timeout: SubagentInactivityTimeout::default(),
         }
     }
 }
@@ -4267,6 +4296,9 @@ pub enum SettingMutation {
     },
     BrokerMaxDepth {
         value: Option<u32>,
+    },
+    BrokerSubagentInactivityTimeout {
+        value: Option<SubagentInactivityTimeout>,
     },
     BrokerMaxConcurrentSubagents {
         value: Option<u32>,

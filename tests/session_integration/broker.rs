@@ -635,8 +635,8 @@ async fn a_session_lists_every_hosted_provider_through_the_broker_with_the_token
     );
     assert_eq!(
         tools[3]["inputSchema"]["required"],
-        json!(["id", "message"]),
-        "a send names the Subagent and what it sends"
+        json!(["id"]),
+        "an interval adjustment names the subagent without sending a message"
     );
     assert_eq!(
         tools[4]["inputSchema"]["required"],
@@ -2450,7 +2450,9 @@ async fn reading_a_brokered_subagent_says_it_works_and_for_how_long_then_how_it_
         fields,
         [
             "duration_ms",
+            "inactivity_timeout_seconds",
             "message",
+            "progress",
             "session_id",
             "status",
             "still_running"

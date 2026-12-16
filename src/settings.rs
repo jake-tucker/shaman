@@ -569,6 +569,14 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
                 Applied::Whole
             },
         },
+        SettingMutation::BrokerSubagentInactivityTimeout { .. } => ServerDeclaration {
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |timeout| {
+                    settings.broker.subagent_inactivity_timeout = timeout
+                })
+            },
+        },
         SettingMutation::BrokerMaxConcurrentSubagents { .. } => ServerDeclaration {
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
@@ -1399,6 +1407,9 @@ fn pin_for(mutation: &SettingMutation) -> (Cow<'static, str>, Option<Value>) {
         }
         SettingMutation::BrokerForgeWrites { value } => (BROKER_FORGE_WRITES, pinned(value)),
         SettingMutation::BrokerMaxDepth { value } => (BROKER_MAX_DEPTH, pinned(value)),
+        SettingMutation::BrokerSubagentInactivityTimeout { value } => {
+            (BROKER_SUBAGENT_INACTIVITY_TIMEOUT, pinned(value))
+        }
         SettingMutation::BrokerMaxConcurrentSubagents { value } => {
             (BROKER_MAX_CONCURRENT_SUBAGENTS, pinned(value))
         }
@@ -2312,6 +2323,7 @@ mod tests {
                 // A Broker cap names both ends of what it takes, the upper one
                 // being the most the count it is kept in can hold.
                 "one of \"full\", \"noMergeOrApprove\", or \"readOnly\"".to_owned(),
+                "one of \"off\" or a positive whole number of seconds".to_owned(),
                 "an integer from 1 to 4294967295".to_owned(),
                 "an integer from 1 to 4294967295".to_owned(),
                 "one of false or true".to_owned(),
@@ -3099,6 +3111,7 @@ mod tests {
                 "provider.claude.permissionMode",
                 "broker.crossWorkspaceSubagents",
                 "broker.forgeWrites",
+                "broker.subagentInactivityTimeout",
                 "forge.hosts",
                 "provider.copilot.fusionTiers",
                 "compaction.scheduled.enabled",
@@ -3110,7 +3123,7 @@ mod tests {
         );
         assert_eq!(
             declaring(|access| access == SidekickAccess::ReadAndChange).len(),
-            SCHEMA.len() - 22
+            SCHEMA.len() - 23
         );
         for descriptor in SCHEMA {
             if let SidekickAccess::ReadOnly { why } = descriptor.sidekick {

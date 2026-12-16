@@ -29,6 +29,7 @@ use super::{SessionStore, projection::active_turn_id};
 /// `None` until one does.
 #[derive(Debug)]
 pub(super) struct OpenWait {
+    notices: Option<(Vec<SessionId>, tokio::sync::mpsc::UnboundedSender<()>)>,
     id: u64,
     turn_id: Option<TurnId>,
 }
@@ -40,6 +41,23 @@ pub(crate) struct SubagentWait {
     sessions: SessionStore,
     session_id: SessionId,
     id: u64,
+}
+
+impl SubagentWait {
+    pub(crate) fn listen(&self, targets: &[SessionId], tx: tokio::sync::mpsc::UnboundedSender<()>) {
+        let mut state = self
+            .sessions
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned");
+        if let Some(wait) = state
+            .sessions
+            .get_mut(&self.session_id)
+            .and_then(|r| r.subagent_waits.iter_mut().find(|wait| wait.id == self.id))
+        {
+            wait.notices = Some((targets.to_vec(), tx));
+        }
+    }
 }
 
 impl Drop for SubagentWait {
@@ -66,8 +84,15 @@ impl SessionStore {
         let record = state.sessions.get_mut(&session_id)?;
         let turn_id = active_turn_id(&record.snapshot).ok().flatten();
         let id = NEXT_WAIT.fetch_add(1, Ordering::Relaxed);
-        record.subagent_waits.push(OpenWait { id, turn_id });
+        record.subagent_waits.push(OpenWait {
+            id,
+            turn_id,
+            notices: None,
+        });
         record.announce_subagent_waits(&self.storage, session_id);
+        if record.snapshot.only_waiting_on_subagents() {
+            state.pause_inactivity(session_id);
+        }
         // A wait holds back a scheduled Compaction, here and above.
         state.reconcile_pending_compactions(&self.storage, session_id);
         Some(SubagentWait {
@@ -91,11 +116,20 @@ impl SessionStore {
         };
         record.subagent_waits.retain(|wait| wait.id != id);
         record.announce_subagent_waits(&self.storage, session_id);
+        state.reroute_notices(session_id);
         state.reconcile_pending_compactions(&self.storage, session_id);
     }
 }
 
 impl super::SessionRecord {
+    pub(super) fn notify_wait(&self, child: SessionId) -> bool {
+        self.subagent_waits.iter().any(|wait| {
+            wait.notices
+                .as_ref()
+                .is_some_and(|(ids, tx)| ids.contains(&child) && tx.send(()).is_ok())
+        })
+    }
+
     /// The Turn the Session reads as waiting on its Subagents in: that of the
     /// latest open wait spent in one. A call from a Turn that has since
     /// settled lingers until the Server learns its client has gone, so the

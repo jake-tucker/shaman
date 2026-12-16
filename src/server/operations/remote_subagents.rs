@@ -695,6 +695,7 @@ impl SessionOperations {
         message: &str,
         description: String,
         delivery: BrokeredDelegationDelivery,
+        seconds: Option<u64>,
     ) -> Result<BrokeredDelegationOutcome, RemoteSendRefusal> {
         let subagent = target.session_id;
         let (max_concurrent, inherited) = self
@@ -733,6 +734,7 @@ impl SessionOperations {
         }
         match (answer.delivered, answer.turn_id) {
             (BrokeredDelegationOutcome::Resumed, Some(turn_id)) => {
+                self.sessions.configure_interval(caller, subagent, seconds);
                 if let Err(error) =
                     self.sessions
                         .open_remote_resume(caller, subagent, turn_id, description)
@@ -745,9 +747,14 @@ impl SessionOperations {
             }
             (BrokeredDelegationOutcome::Queued, _) => {
                 self.sessions
-                    .queue_remote_delegation(caller, subagent, act, description);
+                    .queue_remote_delegation(caller, subagent, act, description, seconds);
             }
-            _ => self.sessions.remote_delegated(caller, subagent),
+            _ => {
+                if seconds.is_some() {
+                    self.sessions.configure_interval(caller, subagent, seconds);
+                }
+                self.sessions.remote_delegated(caller, subagent);
+            }
         }
         self.remote_subagents.write(subagent, Persist::Now);
         self.follow_remote_subagent(subagent);

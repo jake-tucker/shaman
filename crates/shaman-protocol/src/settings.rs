@@ -27,8 +27,9 @@ use crate::{
     MAX_WRITING_STYLE_INSTRUCTIONS_CHARS, NotificationEvents, PenaltyThreshold, ProviderId,
     ReasoningSummaryDetail, ReasoningVisibility, RelayAddressError, ScheduledCompactionSessions,
     SessionContentWidth, SettingMutation, SettingScope, SidebarRowDensity, SidebarScope,
-    SidebarVisibility, TextSelectionCopy, TextSelectionPlainText, ToolCallVisibility, UpdateMode,
-    WritingStyle, holdable_relay_address, holdable_relay_addresses, parse_relay_address,
+    SidebarVisibility, SubagentInactivityTimeout, TextSelectionCopy, TextSelectionPlainText,
+    ToolCallVisibility, UpdateMode, WritingStyle, holdable_relay_address, holdable_relay_addresses,
+    parse_relay_address,
 };
 
 use keys::*;
@@ -88,6 +89,7 @@ pub mod keys {
     pub const BROKER_CROSS_WORKSPACE_SUBAGENTS: &str = "broker.crossWorkspaceSubagents";
     pub const BROKER_FORGE_WRITES: &str = "broker.forgeWrites";
     pub const BROKER_MAX_DEPTH: &str = "broker.maxDepth";
+    pub const BROKER_SUBAGENT_INACTIVITY_TIMEOUT: &str = "broker.subagentInactivityTimeout";
     pub const BROKER_MAX_CONCURRENT_SUBAGENTS: &str = "broker.maxConcurrentSubagents";
     pub const COMPACTION_SCHEDULED_ENABLED: &str = "compaction.scheduled.enabled";
     pub const COMPACTION_SCHEDULED_MINIMUM_PENALTY: &str = "compaction.scheduled.minimumPenalty";
@@ -906,6 +908,29 @@ const BROKER_MAX_DEPTH_NUMERIC: NumericSettingChoice = NumericSettingChoice::new
     },
 );
 
+const INACTIVITY_SECONDS: NumericSettingChoice = NumericSettingChoice::new(
+    "Seconds without output",
+    |settings| {
+        settings
+            .broker
+            .subagent_inactivity_timeout
+            .seconds()
+            .unwrap_or(SubagentInactivityTimeout::DEFAULT_SECONDS)
+    },
+    |input| {
+        input
+            .parse::<std::num::NonZeroU64>()
+            .map(|seconds| seconds.get())
+            .map_err(|_| "a positive whole number")
+    },
+    |seconds| format!("{seconds}s"),
+    |seconds| SettingMutation::BrokerSubagentInactivityTimeout {
+        value: Some(SubagentInactivityTimeout::Seconds(
+            std::num::NonZeroU64::new(seconds).expect("validated positive interval"),
+        )),
+    },
+);
+
 const BROKER_MAX_CONCURRENT_SUBAGENTS_NUMERIC: NumericSettingChoice = NumericSettingChoice::new(
     "Subagents at once",
     |settings| u64::from(settings.broker.max_concurrent_subagents),
@@ -1307,6 +1332,11 @@ fn in_force(mutation: &SettingMutation, settings: &EffectiveSettings) -> Setting
         SettingMutation::BrokerMaxDepth { .. } => SettingMutation::BrokerMaxDepth {
             value: Some(settings.broker.max_depth),
         },
+        SettingMutation::BrokerSubagentInactivityTimeout { .. } => {
+            SettingMutation::BrokerSubagentInactivityTimeout {
+                value: Some(settings.broker.subagent_inactivity_timeout),
+            }
+        }
         SettingMutation::BrokerMaxConcurrentSubagents { .. } => {
             SettingMutation::BrokerMaxConcurrentSubagents {
                 value: Some(settings.broker.max_concurrent_subagents),
@@ -2488,6 +2518,38 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         reset: SettingMutation::BrokerForgeWrites { value: None },
     },
     SettingDescriptor {
+        key: BROKER_SUBAGENT_INACTIVITY_TIMEOUT,
+        label: "Subagent inactivity notices",
+        description: "How often to tell the delegating agent that a brokered subagent has gone quiet",
+        group: SettingGroup::Orchestration,
+        scope: SettingScope::Server,
+        sidekick: SidekickAccess::ReadOnly {
+            why: "only the user can disable subagent supervision",
+        },
+        values: SettingValues::Open {
+            named: &[SettingChoice {
+                value: "off",
+                plain: None,
+                build_mutation: || SettingMutation::BrokerSubagentInactivityTimeout {
+                    value: Some(SubagentInactivityTimeout::Off),
+                },
+            }],
+            accepts: "a positive whole number of seconds",
+            spell: |settings| {
+                settings
+                    .broker
+                    .subagent_inactivity_timeout
+                    .seconds()
+                    .map_or_else(
+                        || "off".to_owned(),
+                        |seconds| INACTIVITY_SECONDS.spell(seconds),
+                    )
+            },
+            chosen_at: Some(SettingChoiceSurface::Numeric(INACTIVITY_SECONDS)),
+        },
+        reset: SettingMutation::BrokerSubagentInactivityTimeout { value: None },
+    },
+    SettingDescriptor {
         key: BROKER_MAX_DEPTH,
         label: "Broker depth limit",
         description: "How many sessions deep the broker may spawn subagents, the top-level session counting as one",
@@ -3274,6 +3336,7 @@ mod tests {
                 keys::BROKER_ENABLED,
                 keys::BROKER_CROSS_WORKSPACE_SUBAGENTS,
                 keys::BROKER_FORGE_WRITES,
+                keys::BROKER_SUBAGENT_INACTIVITY_TIMEOUT,
                 keys::BROKER_MAX_DEPTH,
                 keys::BROKER_MAX_CONCURRENT_SUBAGENTS,
                 keys::SERVING_ENABLED,

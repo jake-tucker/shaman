@@ -43,8 +43,9 @@ use super::{
     begin_delegated_turn, delegated_prompt, delegation_text, release_watch_outcomes,
 };
 use crate::ansi::{NormalizedText, normalize_provider_text};
-use crate::protocol::{ActId, ProviderId, SessionId, TurnId};
+use crate::protocol::{ProviderId, SessionId, TurnId};
 use crate::provider::{ProviderInput, ProviderPrompt, ProviderSession, ProviderSteerInput};
+use crate::sessions::DelegationContext;
 use crate::sessions::{
     BrokeredReadError, BrokeredResumeError, BrokeredSpawnCap, DeliveredDelegation, QueuedResume,
     SessionStore,
@@ -99,10 +100,9 @@ pub(super) struct SentDelegation {
     text: NormalizedText,
     summary: Option<String>,
     mode: DeliveryMode,
-    /// What the Peer sending it named it, where a Peer's Agent sent it to a
-    /// remote brokered Subagent here (ADR-0095): told back as a queued one
-    /// begins.
-    act: Option<ActId>,
+    /// A local inactivity override or the peer's act ID, echoed when
+    /// a queued delegation begins so the peer can apply its override.
+    context: Option<DelegationContext>,
     /// When it was sent, among every Delegation this Server is sent: what
     /// orders it against those queued in the store, first sent first begun.
     arrived: u64,
@@ -191,7 +191,7 @@ impl ProviderOrchestrator {
         message: &str,
         summary: Option<&str>,
         mode: DeliveryMode,
-        act: Option<ActId>,
+        context: Option<DelegationContext>,
     ) -> Result<DeliveryOutcome, BrokeredSendRefusal> {
         self.sessions
             .reach_brokered_subagent(caller, subagent)
@@ -232,7 +232,7 @@ impl ProviderOrchestrator {
                     text,
                     summary,
                     mode,
-                    act,
+                    context,
                     arrived: SENT.fetch_add(1, Ordering::Relaxed),
                 },
                 response,
@@ -330,6 +330,13 @@ pub(super) fn open_resume(
         ),
         Some(Err(error)) => (Err(refused_resume(error)), None),
     };
+    if begun.is_some() {
+        connector.sessions.configure_interval(
+            delegation.caller,
+            connector.session_id,
+            delegation.context.and_then(DelegationContext::interval),
+        );
+    }
     let _ = response.send(answer);
     begun
 }
@@ -441,6 +448,9 @@ pub(super) async fn steer_with_delegation(
     }) {
         tracing::warn!(%session_id, "a steering Delegation could not be recorded: {error:#}");
     }
+    if let Some(DelegationContext::Interval(seconds)) = delegation.context {
+        sessions.configure_interval(delegation.caller, session_id, Some(seconds));
+    }
     let _ = response.send(Ok(DeliveryOutcome::Steered));
     SteerOutcome::Answered
 }
@@ -494,7 +504,7 @@ pub(super) fn queue_behind(connector: &ProviderConnector<'_>, pending: PendingDe
             delegation.text,
             delegation.summary,
             delegation.arrived,
-            delegation.act,
+            delegation.context,
         )
     });
     let _ = response.send(match queued {

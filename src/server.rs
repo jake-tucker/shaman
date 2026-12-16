@@ -429,6 +429,8 @@ pub struct ServerTimings {
     /// How long one of the seconds a Broker wait's `timeout_seconds` counts
     /// lasts, so a test observes a wait's bounds without waiting them out.
     pub broker_wait_second: Duration,
+    /// Length of a second for inactivity notices.
+    pub subagent_inactivity_second: Duration,
     /// How often a Broker wait still waiting reports progress, keeping the
     /// idle window of the harness that called it open (ADR 0034).
     pub broker_wait_progress_interval: Duration,
@@ -586,6 +588,7 @@ impl Default for ServerTimings {
             state_dir_check_interval: STATE_DIR_CHECK_INTERVAL,
             config_document_check_interval: Duration::from_secs(1),
             broker_wait_second: broker::WaitTimings::default().second,
+            subagent_inactivity_second: Duration::from_secs(1),
             broker_wait_progress_interval: broker::WaitTimings::default().progress_every,
             broker_call_placed_within: broker::CALL_PLACED_WITHIN,
             workspace_clone_timeout: Duration::from_secs(10 * 60),
@@ -1088,6 +1091,11 @@ impl ServerTimings {
     /// wait time out, and its bounds kept, at millisecond scale.
     pub fn with_broker_wait_second(mut self, second: Duration) -> Self {
         self.broker_wait_second = second;
+        self
+    }
+
+    pub fn with_subagent_inactivity_second(mut self, second: Duration) -> Self {
+        self.subagent_inactivity_second = second;
         self
     }
 
@@ -2815,6 +2823,10 @@ async fn started(
         apart: config.data_dir().join("pushes"),
         shutdown: git_action_shutdown,
     });
+    sessions.start_supervision(
+        timings.subagent_inactivity_second,
+        provider_shutdown_rx.clone(),
+    );
     let broker_routes = broker::router(
         broker_access,
         BrokerTools::new(

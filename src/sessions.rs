@@ -27,6 +27,7 @@ use crate::storage::{
 mod actor_owner;
 mod brokered;
 mod brokered_events;
+mod inactivity;
 pub(crate) use brokered_events::BrokeredEventsFeed;
 pub(crate) use forge_stand::{ForgeStand, MovedRemotes, PinnedRemote, spelled_repository};
 mod catalog;
@@ -151,7 +152,7 @@ pub(crate) use prompts::{
     PromptAdmissionDisposition, PromptMutationError, SteerSupport, earliest_pending_prompt,
     effective_delivery,
 };
-pub(crate) use queued_delegations::QueuedResume;
+pub(crate) use queued_delegations::{DelegationContext, QueuedResume};
 pub(crate) use selection::AgentSelectionMutationError;
 pub(crate) use settled::SettleSessionError;
 pub(crate) use settlement::{
@@ -227,6 +228,7 @@ pub(crate) enum CheckoutMove {
 }
 
 struct SessionStoreState {
+    supervision: inactivity::Supervision,
     sessions: HashMap<SessionId, SessionRecord>,
     unreadable_sessions: HashMap<SessionId, UnreadableStoredSession>,
     prompts: HashMap<PromptId, PromptOwner>,
@@ -733,6 +735,7 @@ impl SessionStore {
             })
             .collect();
         let mut state = SessionStoreState {
+            supervision: Default::default(),
             sessions,
             unreadable_sessions,
             prompts,
@@ -1291,6 +1294,7 @@ impl SessionStore {
             state.stored_subagent_rows.remove(doomed_id);
         }
         state.forget_sidekicks(&doomed);
+        state.supervision.forget(&doomed);
         state.forget_peer_owned(&doomed);
         state.forget_brokered_events(&doomed);
         let remote_subagents = state.forget_remote_subagents(&doomed);

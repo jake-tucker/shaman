@@ -291,6 +291,7 @@ async fn list_settings_lists_every_setting_but_servings_by_key_and_value_in_forc
             "broker.enabled",
             "broker.crossWorkspaceSubagents",
             "broker.forgeWrites",
+            "broker.subagentInactivityTimeout",
             "broker.maxDepth",
             "broker.maxConcurrentSubagents",
             "server.description",

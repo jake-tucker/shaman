@@ -1,5 +1,5 @@
 {
-  "protocol_version": 148,
+  "protocol_version": 149,
   "protocol_floor": 147,
   "headers": {
     "accept-encoding": {
@@ -2724,6 +2724,74 @@
         }
       }
     },
+    "BrokeredProgress": {
+      "type": "object",
+      "properties": {
+        "turn_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "started_at": {
+          "$ref": "#/$defs/SessionTimestamp"
+        },
+        "last_output_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionTimestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "waiting": {
+          "type": "boolean"
+        },
+        "activity": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "command": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "command_started_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionTimestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "output": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "turn_id",
+        "started_at",
+        "waiting"
+      ],
+      "x-always-written": [
+        "turn_id",
+        "started_at",
+        "last_output_at",
+        "waiting",
+        "activity",
+        "command",
+        "command_started_at",
+        "output"
+      ]
+    },
     "BrokeredStillRunning": {
       "type": "object",
       "properties": {
@@ -2967,6 +3035,16 @@
     "BrokeredSubagentReading": {
       "type": "object",
       "properties": {
+        "progress": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BrokeredProgress"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "status": {
           "$ref": "#/$defs/BrokeredSubagentStatus"
         },

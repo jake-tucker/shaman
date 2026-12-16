@@ -42,6 +42,8 @@ pub use sidekick::{
 /// renders itself as.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Report {
+    /// A quiet turn is still open. Only its delegating agent decides whether to act.
+    SubagentInactivity { subagent: SessionId, notice: String },
     /// Of a brokered Subagent's settled stretch of work, to the Agent that
     /// delegated it.
     Subagent(SubagentReport),
@@ -118,6 +120,7 @@ impl From<IssueContext> for Report {
 impl fmt::Display for Report {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::SubagentInactivity { notice, .. } => formatter.write_str(notice),
             Self::Subagent(report) => report.fmt(formatter),
             Self::SubagentWorkEnded(report) => report.fmt(formatter),
             Self::SubagentQuestionnaire(report) => report.fmt(formatter),

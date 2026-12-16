@@ -248,12 +248,30 @@ pub struct BrokeredStillRunning {
     pub continuation: bool,
 }
 
+/// Evidence from an open turn, limited to the owning peer (ADR-0126).
+/// Timestamps stay fixed across repeated readings and reconnects.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct BrokeredProgress {
+    pub turn_id: TurnId,
+    pub started_at: SessionTimestamp,
+    pub last_output_at: Option<SessionTimestamp>,
+    pub waiting: bool,
+    pub activity: Option<String>,
+    pub command: Option<String>,
+    pub command_started_at: Option<SessionTimestamp>,
+    pub output: Option<String>,
+}
+
 /// What `GET /v1/sessions/{session_id}/brokered-reading` answers: how a
 /// remote brokered Subagent stands, what it last wrote, and what its entry in
 /// its spawner's tree says of it.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BrokeredSubagentReading {
+    /// Absent for older peers and when no turn is open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<Box<BrokeredProgress>>,
     pub status: BrokeredSubagentStatus,
     /// How long its latest stretch of work took, where it settled and that
     /// is known.

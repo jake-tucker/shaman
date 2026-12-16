@@ -156,6 +156,13 @@ impl<R> Work<R> {
         }
     }
 
+    pub(super) fn awaiting_subagent_report(recipient: R) -> Self {
+        Self {
+            recipient,
+            stage: Stage::FollowingSubagents,
+        }
+    }
+
     /// Whether this piece of work is a settled Turn's Subagents working on.
     pub(super) fn is_delegated(&self) -> bool {
         matches!(self.stage, Stage::Delegated(_))

@@ -528,6 +528,7 @@ impl SessionStoreState {
         let tree = self.read_subagent_tree(session_id)?.top_level;
         let queued_delegations = self.sessions.get(&session_id)?.snapshot.queued_delegations;
         Some(crate::protocol::BrokeredSubagentReading {
+            progress: self.progress(session_id),
             status: match reading.status {
                 TurnStatus::Active => BrokeredSubagentStatus::Working,
                 TurnStatus::Completed => BrokeredSubagentStatus::Completed,

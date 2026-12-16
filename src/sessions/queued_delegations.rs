@@ -48,6 +48,23 @@ use super::{
     subagent_reports::DelegatingSession,
 };
 
+/// The server that delegated work owns its countdown. A peer uses
+/// its act ID to apply the override when the queued work starts there.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DelegationContext {
+    Peer(ActId),
+    Interval(u64),
+}
+
+impl DelegationContext {
+    pub(crate) fn interval(self) -> Option<u64> {
+        match self {
+            Self::Interval(seconds) => Some(seconds),
+            Self::Peer(_) => None,
+        }
+    }
+}
+
 /// One Delegation queued behind a brokered Subagent's work: the Session whose
 /// Agent sent it, what it asks, that Agent's few words on it for the row its
 /// resume adds, where it gave any, and when it reached the Subagent among
@@ -58,8 +75,7 @@ struct QueuedDelegation {
     text: NormalizedText,
     summary: Option<String>,
     arrived: u64,
-    /// What the Peer that sent it named it, where a Peer's Agent sent it.
-    act: Option<ActId>,
+    context: Option<DelegationContext>,
 }
 
 /// Why queued Delegations were dropped before they began, as the Agent that
@@ -207,7 +223,7 @@ impl SessionStore {
         text: NormalizedText,
         summary: Option<String>,
         arrived: u64,
-        act: Option<ActId>,
+        context: Option<DelegationContext>,
     ) -> Result<(), BrokeredReadError> {
         let mut state = self
             .state
@@ -226,7 +242,7 @@ impl SessionStore {
                 text,
                 summary,
                 arrived,
-                act,
+                context,
             });
         state.announce_queued_delegations(&self.storage, subagent);
         Ok(())
@@ -293,7 +309,12 @@ impl SessionStore {
                         queued.summary.clone(),
                     ) {
                         Ok(resumed) => {
-                            if let Some(act) = queued.act {
+                            state.set_interval(
+                                caller,
+                                subagent,
+                                queued.context.and_then(DelegationContext::interval),
+                            );
+                            if let Some(DelegationContext::Peer(act)) = queued.context {
                                 state.tell_delegation_started(subagent, act, resumed.turn_id);
                             }
                             return Some(QueuedResume {
@@ -806,7 +827,7 @@ mod tests {
                 text: text("Something else."),
                 summary: None,
                 arrived: 0,
-                act: None,
+                context: None,
             });
         completes(&store, child, turn_id);
         let reading = store.read_brokered_subagent(caller, child).unwrap();

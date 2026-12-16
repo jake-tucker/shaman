@@ -536,7 +536,7 @@ pub(super) async fn send_brokered_delegation(
             &sent.message,
             None,
             mode,
-            Some(sent.act_id),
+            Some(crate::sessions::DelegationContext::Peer(sent.act_id)),
         )
         .await;
     let answer = match delivered {

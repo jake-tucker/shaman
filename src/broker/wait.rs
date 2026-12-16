@@ -80,12 +80,15 @@ pub(super) fn kept_timeout(timeout_seconds: f64) -> u64 {
 /// How a wait ended.
 #[derive(Debug)]
 pub(super) enum WaitOutcome {
+    Inactivity(Vec<String>),
     /// Every Subagent waited on that has settled, as each now stands: at
     /// least one.
     Settled(Vec<Waited>),
     /// None settled before the bound passed: among those waited on, these
     /// lived on Remotes that did not answer as it passed (ADR-0095).
-    TimedOut { unreachable: Vec<SessionId> },
+    TimedOut {
+        unreachable: Vec<SessionId>,
+    },
 }
 
 /// A Subagent a wait answers with, as it stands: one of this Server's own,
@@ -164,8 +167,16 @@ pub(super) async fn until_one_settles(
     // Taken only once the wait finds it must wait, so a wait answering at
     // once never shows its caller waiting, and dropped however the wait ends:
     // answered, refused, or cancelled with its call.
-    let _waiting = sessions.begin_subagent_wait(caller);
+    let waiting = sessions.begin_subagent_wait(caller);
+    let (tx, mut notices) = tokio::sync::mpsc::unbounded_channel();
+    if let Some(wait) = &waiting {
+        wait.listen(waited_on, tx);
+    }
     reports.send().await;
+    let due = sessions.wait_notices(caller, waited_on);
+    if !due.is_empty() {
+        return Ok(WaitOutcome::Inactivity(due));
+    }
     loop {
         tokio::select! {
             biased;
@@ -180,6 +191,10 @@ pub(super) async fn until_one_settles(
                     })
                     .collect();
                 return Ok(WaitOutcome::TimedOut { unreachable });
+            }
+            Some(()) = notices.recv() => {
+                let due = sessions.wait_notices(caller, waited_on);
+                if !due.is_empty() { return Ok(WaitOutcome::Inactivity(due)); }
             }
             _ = ticks.tick(), if reports.reporter.is_some() => reports.send().await,
             () = next_turn_moving(sessions, &mut feeds) => {}

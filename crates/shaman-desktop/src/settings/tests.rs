@@ -449,17 +449,18 @@ fn real_schema_lists_all_eight_groups_and_all_desktop_fixed_client_and_server_se
         }
     }
 
-    // Total non-Providers listed Settings offered to Desktop: 36 (24 Fixed + 4 pure Numeric + 3 hybrid Numeric +
+    // Total non-Providers listed Settings offered to Desktop: 37 (24 Fixed + 4 pure Numeric + 4 hybrid Numeric +
     // serving.bindAddress + 2 TextList + 1 Text + 1 AgentSelection, including serving.interactivePairing).
-    assert_eq!(all_seen.len(), 36);
+    assert_eq!(all_seen.len(), 37);
 
-    // All 8 Fixed Server Settings plus the 4 pure Numeric, 3 hybrid Numeric, serving.bindAddress, 2 TextList, and
+    // All 8 Fixed Server Settings plus the 4 pure Numeric, 4 hybrid Numeric, serving.bindAddress, 2 TextList, and
     // AgentSelection Open Settings are present.
     for expected_key in [
         "derivation.errand",
         "broker.enabled",
         "broker.crossWorkspaceSubagents",
         "broker.forgeWrites",
+        "broker.subagentInactivityTimeout",
         "broker.maxDepth",
         "broker.maxConcurrentSubagents",
         "serving.enabled",
@@ -5139,7 +5140,7 @@ fn all_forty_three_in_scope_schema_settings_render_across_all_eight_groups_with_
         .filter(|d| !d.scope.offered_to(ClientKind::Desktop))
         .map(|d| d.key)
         .collect();
-    assert_eq!(expected_in_scope.len(), 44);
+    assert_eq!(expected_in_scope.len(), 45);
     assert_eq!(
         expected_unlisted,
         std::collections::BTreeSet::from([keys::FORGE_HOSTS, keys::SERVER_DESCRIPTION])

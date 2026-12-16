@@ -129,6 +129,7 @@ impl OpenRow {
 /// before it was queued, can drop it.
 #[derive(Clone, Debug)]
 struct QueuedRemote {
+    seconds: Option<u64>,
     holder: SessionId,
     description: String,
     readings_asked: u64,
@@ -153,6 +154,7 @@ struct RemoteLink {
     interventions: Vec<SubagentInterventions>,
     /// Whether its Remote does not answer now.
     unanswered: bool,
+    unreachable_since: Option<SessionTimestamp>,
     queued: HashMap<ActId, QueuedRemote>,
     /// How many fresh readings of it — each stream opening with one, and
     /// each read — this Server has asked its Remote for.
@@ -163,6 +165,38 @@ struct RemoteLink {
 }
 
 impl RemoteLink {
+    fn observation(&self) -> Option<super::inactivity::Observation<'_>> {
+        let reading = &self.meta.reading;
+        if self.meta.let_go.is_some()
+            || self.pending_stop
+            || !(self.is_working() || self.unanswered && self.owes_more())
+        {
+            return None;
+        }
+        let progress = reading.progress.as_deref();
+        let row = self.meta.open_rows.last();
+        Some(super::inactivity::Observation {
+            child: self.session_id,
+            recipient: row
+                .map(|r| r.holder)
+                .or(self.meta.last_delegator)
+                .unwrap_or(self.parent),
+            turn: progress
+                .map(|p| p.turn_id)
+                .or_else(|| row.map(|r| r.turn_id)),
+            evidence: progress
+                .map(|p| p.last_output_at.unwrap_or(p.started_at))
+                .or_else(|| row.map(|r| r.opened_at))
+                .or(reading.working_since)
+                .unwrap_or(self.created_at),
+            waiting: !self.unanswered
+                && (progress.is_some_and(|p| p.waiting) || reading.needs_intervention),
+            unreachable: self.unreachable_since,
+            remote: Some(&self.remote_name),
+            progress,
+        })
+    }
+
     fn row(&self) -> RemoteSubagentRow {
         RemoteSubagentRow {
             session_id: self.session_id,
@@ -356,6 +390,22 @@ impl Default for RemoteSubagents {
 }
 
 impl RemoteSubagents {
+    pub(super) fn observations(&self) -> impl Iterator<Item = super::inactivity::Observation<'_>> {
+        self.links.values().filter_map(RemoteLink::observation)
+    }
+
+    pub(super) fn progress(&self, child: SessionId) -> Option<&crate::protocol::BrokeredProgress> {
+        let link = self.links.get(&child)?;
+        if link.unanswered {
+            return None;
+        }
+        link.meta.reading.progress.as_deref()
+    }
+
+    pub(super) fn unreachable_since(&self, child: SessionId) -> Option<SessionTimestamp> {
+        self.links.get(&child)?.unreachable_since
+    }
+
     pub(super) fn changed(&self) {
         self.changes
             .send_modify(|count| *count = count.wrapping_add(1));
@@ -549,6 +599,7 @@ impl SessionStore {
                 descendants: Vec::new(),
                 interventions: Vec::new(),
                 unanswered: false,
+                unreachable_since: None,
                 queued: HashMap::new(),
                 readings_asked: 0,
                 told_questionnaires: HashSet::new(),
@@ -729,6 +780,7 @@ impl SessionStore {
                 name: spawned.name.clone(),
                 provider: Some(spawned.provider),
                 reading: RemoteReading {
+                    progress: None,
                     status: BrokeredSubagentStatus::Working,
                     duration_ms: None,
                     message: None,
@@ -756,6 +808,7 @@ impl SessionStore {
             descendants: Vec::new(),
             interventions: Vec::new(),
             unanswered: false,
+            unreachable_since: None,
             queued: HashMap::new(),
             readings_asked: 0,
             told_questionnaires: HashSet::new(),
@@ -1111,6 +1164,7 @@ impl SessionStore {
             link.descendants = snapshot.tree.subagents;
             link.interventions = snapshot.interventions;
             link.unanswered = false;
+            link.unreachable_since = None;
             link.parent
         };
         let mut persist = Persist::Later;
@@ -1182,6 +1236,7 @@ impl SessionStore {
             return;
         }
         link.unanswered = true;
+        link.unreachable_since = Some(SessionTimestamp::now());
         let parent = link.parent;
         state.remote_moved(&self.storage, parent);
     }
@@ -1221,6 +1276,7 @@ impl SessionStore {
         subagent: SessionId,
         act: ActId,
         description: String,
+        seconds: Option<u64>,
     ) {
         let mut state = self
             .state
@@ -1233,6 +1289,7 @@ impl SessionStore {
         link.queued.insert(
             act,
             QueuedRemote {
+                seconds,
                 holder: caller,
                 description,
                 readings_asked,
@@ -1702,6 +1759,9 @@ impl SessionStoreState {
                     .get_mut(&subagent)?
                     .queued
                     .remove(&act_id);
+                if let Some(queued) = &queued {
+                    self.set_interval(queued.holder, subagent, queued.seconds);
+                }
                 if let Some(queued) = queued
                     && let Err(error) = self.open_remote_row(
                         storage,
@@ -2340,6 +2400,7 @@ mod tests {
             name: "Researcher".to_owned(),
             provider: None,
             reading: RemoteReading {
+                progress: None,
                 status,
                 duration_ms: None,
                 message: None,
@@ -2498,7 +2559,7 @@ mod tests {
         // answered so before that stream opens or a reading told before the
         // Delegation arrives.
         let asked_before = store.remote_reading_asked(subagent);
-        store.queue_remote_delegation(parent, subagent, ActId::new(), "Next".to_owned());
+        store.queue_remote_delegation(parent, subagent, ActId::new(), "Next".to_owned(), None);
         store.take_up_remote_event(
             subagent,
             8,
@@ -2529,7 +2590,7 @@ mod tests {
         );
         assert!(!store.remote_queue_in_doubt(subagent));
 
-        store.queue_remote_delegation(parent, subagent, ActId::new(), "Then".to_owned());
+        store.queue_remote_delegation(parent, subagent, ActId::new(), "Then".to_owned(), None);
         let asked_after = store.remote_reading_asked(subagent);
         store.take_up_remote_snapshot(subagent, asked_after, opening(10));
         assert!(

@@ -712,6 +712,12 @@ impl SessionStoreState {
                 queued_delegations: Default::default(),
             },
         );
+        // A spawn constructs its first turn directly. Supervise even a
+        // provider that produces no events at all after startup.
+        if brokered {
+            self.hold_delegations(session_id, &[]);
+            self.observe_brokered_turn(session_id, &[], timestamp);
+        }
         // The child begins working the moment it exists, which the listed
         // root's Working reading has to carry. Its total is derived on the
         // same terms, so both readings above it are answered from the same

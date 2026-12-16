@@ -358,6 +358,32 @@ impl SessionStoreState {
     ) {
         for owed in owed {
             let (recipient, settled, report) = match owed {
+                // The last child can settle during a check. A provider that
+                // cannot take a steer will receive its result in another
+                // continuation. Keep following that continuation upstream.
+                Followed::Settled {
+                    recipient,
+                    session_id,
+                    turn_id,
+                } if self.checking(session_id, turn_id)
+                    && self.sessions.get(&session_id).is_some_and(|record| {
+                        record
+                            .snapshot
+                            .turns
+                            .last()
+                            .is_some_and(|t| t.id == turn_id && t.status == TurnStatus::Completed)
+                            && record.held_reports.iter().any(|r| {
+                                matches!(r, Report::Subagent(_) | Report::SubagentWorkEnded(_))
+                            })
+                    }) =>
+                {
+                    if let Some(record) = self.sessions.get_mut(&session_id) {
+                        record
+                            .delegated_work
+                            .hold(Work::awaiting_subagent_report(recipient));
+                    }
+                    continue;
+                }
                 Followed::Settled {
                     recipient,
                     session_id,
@@ -418,6 +444,14 @@ impl SessionStoreState {
             // A status only a newer Server knows says nothing settled.
             TurnStatus::Unknown => return None,
         };
+        let running = self.still_running(child, &self.reporting_for(child, delegating));
+        if turn.status == TurnStatus::Completed
+            && self.checking(child, turn_id)
+            && is_continuation(snapshot, turn)
+            && !running.subagents.is_empty()
+        {
+            return None;
+        }
         let (duration_ms, final_message) = if repaired.contains(&turn.id) {
             (None, None)
         } else {
@@ -441,8 +475,7 @@ impl SessionStoreState {
                 } else {
                     SubagentStretch::Delegated
                 },
-                self.still_running(child, &self.reporting_for(child, delegating))
-                    .into(),
+                running.into(),
             ),
         )
     }

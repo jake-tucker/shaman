@@ -1846,13 +1846,26 @@ impl ProviderOrchestrator {
     /// actor holding its conversation: its own, or — for a native Subagent —
     /// the one its nearest ancestor owns. With no actor running there is no
     /// Provider process to take them, and they wait for the head of the
-    /// Session's next Turn: Shaman starts no Provider to deliver one.
+    /// Session's next Turn. A due inactivity notice can resume a stopped
+    /// provider from the conversation it stored.
     fn deliver_held_reports(&self, recipient: SessionId) {
         let sent = self.owner_commands(recipient).is_some_and(|actor| {
             actor
                 .send(ProviderCommand::DeliverReports { target: recipient })
                 .is_ok()
         });
+        if !sent
+            && self.sessions.notice_waiting(recipient)
+            && let Ok(runtime) = self.resolve_runtime(recipient)
+            && self
+                .sessions
+                .resume_state(recipient, &runtime.provider_id())
+                .is_some()
+            && let Ok(actor) = self.get_or_spawn_actor_commands(recipient, runtime)
+        {
+            let _ = actor.send(ProviderCommand::DeliverReports { target: recipient });
+            return;
+        }
         if !sent {
             self.sessions.reports_woke_no_continuation(recipient);
         }
@@ -6052,7 +6065,10 @@ async fn wake_idle_agent(
     // What a Watch the Server runs found is told whether or not a Provider
     // runs: its Agent handed the wait over, and its process was let go.
     let owes_watch_wake = sessions.owes_watch_wake(session_id);
-    let opens_a_connection = sessions.owes_move_continuation(session_id) || owes_watch_wake;
+    let opens_a_connection = sessions.owes_move_continuation(session_id)
+        || owes_watch_wake
+        || (sessions.notice_waiting(session_id)
+            && sessions.resume_state(session_id, provider_id).is_some());
     if (provider.is_none() && !opens_a_connection)
         || !runtime.is_enabled(&settings.borrow().settings)
     {

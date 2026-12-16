@@ -110,7 +110,10 @@ pub(super) fn spawn_subagent_description(profile: BrokerProfile) -> String {
          take is refused, saying what was wrong. So is a spawn that would pass the user's \
          limits on how deep subagents spawned this way nest or how many work at once beneath \
          the top-level session; it is never queued. A \"worktree\" is refused {outside}, and \
-         where its branch is checked out elsewhere, saying where."
+         where its branch is checked out elsewhere, saying where. \
+         Investigate inactivity notices with read_subagent. Silence alone can be normal. \
+         For slow work set \"inactivity_timeout_seconds\" (at least 60) here or adjust it with \
+         send_to_subagent. Consider intervening if repeated notices show no progress."
     )
 }
 
@@ -118,6 +121,7 @@ pub(super) fn spawn_subagent_description(profile: BrokerProfile) -> String {
 /// `profile` offers may give them.
 pub(super) fn spawn_subagent_schema(profile: BrokerProfile) -> Value {
     let mut properties = json!({
+        "inactivity_timeout_seconds": super::inactivity_property(),
         "provider": {
             "type": "string",
             "description": "The id of the provider to run the subagent on, as list_providers \
@@ -194,9 +198,12 @@ impl BrokerTools {
     /// Worktree as the spawn found it.
     pub(super) async fn spawn_subagent(&self, call: ToolCall) -> Result<Value, ToolRefusal> {
         let spawn = SpawnArguments::read(call.profile, &call.arguments)?;
+        let seconds = super::inactivity_interval(&call.arguments)?;
         let caller = call.caller.delegates_as();
         if let Some(origin) = spawn.origin.clone() {
-            return self.spawn_remote_subagent(caller, &origin, spawn).await;
+            return self
+                .spawn_remote_subagent(caller, &origin, spawn, seconds)
+                .await;
         }
         let selection = requested_selection(
             &self.model_catalog.known().await,
@@ -259,6 +266,8 @@ impl BrokerTools {
             Some(worktree) => kept_worktree_refusal(refusal, worktree),
             None => spawn_refusal(refusal),
         })?;
+        self.sessions
+            .configure_interval(caller, session_id, seconds);
         Ok(serde_json::to_value(SpawnAnswer {
             session_id,
             origin: None,
@@ -278,6 +287,7 @@ impl BrokerTools {
         caller: SessionId,
         origin: &str,
         spawn: SpawnArguments,
+        seconds: Option<u64>,
     ) -> Result<Value, ToolRefusal> {
         let catalog = self
             .operations
@@ -302,6 +312,8 @@ impl BrokerTools {
             )
             .await
             .map_err(|refusal| remote_spawn_refusal(origin, refusal))?;
+        self.sessions
+            .configure_interval(caller, spawned.session_id, seconds);
         let response = spawned.response;
         Ok(serde_json::to_value(SpawnAnswer {
             session_id: spawned.session_id,

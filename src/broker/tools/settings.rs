@@ -1161,6 +1161,7 @@ mod tests {
                 "broker.enabled",
                 "broker.crossWorkspaceSubagents",
                 "broker.forgeWrites",
+                "broker.subagentInactivityTimeout",
                 "broker.maxDepth",
                 "broker.maxConcurrentSubagents",
                 "server.description",

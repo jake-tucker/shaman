@@ -169,6 +169,7 @@ impl SessionStoreState {
         }
         let update = record.commit(storage, revision, updated_at)?;
         let standing_inputs = record.summary.standing_inputs.clone();
+        self.observe_brokered_turn(session_id, &update.changes, updated_at);
         self.follow_stopped_messages(session_id, &update.changes);
         self.follow_agent_closings(session_id, &update.changes);
         // Whether this Session's own Interventions came or went, which its
