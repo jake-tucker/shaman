@@ -1402,7 +1402,7 @@ fn reasoning_row(
                 scope: crate::mermaid::transcript_scope(&drawing.session, key),
                 key_prefix: key,
                 streaming,
-                transcript_focus: Some(crate::mermaid::TranscriptFocusWire {
+                transcript_focus: Some(crate::mermaid::TranscriptFocusContext {
                     session: &drawing.session,
                     selected,
                 }),

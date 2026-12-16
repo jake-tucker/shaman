@@ -277,7 +277,7 @@ pub(crate) fn agent_message_view(
             scope: crate::mermaid::transcript_scope(session, row_key),
             key_prefix: row_key,
             streaming,
-            transcript_focus: Some(crate::mermaid::TranscriptFocusWire { session, selected }),
+            transcript_focus: Some(crate::mermaid::TranscriptFocusContext { session, selected }),
             markdown_style,
             syntax,
             kit,

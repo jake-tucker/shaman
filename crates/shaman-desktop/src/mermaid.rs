@@ -25,9 +25,16 @@ use crate::window::Window;
 /// Internal fenced-code info tag used by [`fallback_transform`] to route a failed,
 /// unsupported, or oversized Mermaid fence through `Markdown::code_frame` while
 /// leaving the original Markdown untouched.
+// Workaround over Rune: `rune_kit::Markdown` falls back to an unframed `code` block
+// when a Mermaid diagram fails to render, invoking neither `diagram_frame` nor
+// `code_frame`. Removed once `rune_kit::Markdown` invokes a failed-diagram frame
+// callback (carrying the `MermaidError` and raw source).
 const FALLBACK_LANG: &str = "shaman-mermaid-fallback";
 
 /// Maximum source bytes highlighted synchronously, matching `rune_kit::syntax`.
+// Workaround over Rune: `rune_kit::syntax` keeps its synchronous byte ceiling private
+// and `rune-highlights` has no built-in Mermaid lexer. Removed once `rune-highlights`
+// ships a Mermaid lexer or `rune_kit::syntax` exports its synchronous ceiling.
 const MAX_HIGHLIGHT_BYTES: usize = 128 * 1024;
 
 /// Element key for the `index`th Mermaid diagram container in a Markdown surface.
@@ -211,7 +218,7 @@ pub(crate) fn metadata(source: &str) -> DiagramMeta {
             .strip_prefix("showData")
             .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
             .map_or(rest, str::trim);
-        if let Some(after_title) = strip_keyword(after_show, "title") {
+        if let Some(after_title) = strip_title_statement(after_show, false) {
             let cleaned = clean_title(after_title);
             if !cleaned.is_empty() {
                 body_title = Some(cleaned);
@@ -219,71 +226,140 @@ pub(crate) fn metadata(source: &str) -> DiagramMeta {
         }
     }
 
+    let allows_body_title = supports_body_title(header_word);
+    let mut brace_depth = 0usize;
+
     for &line in &cleaned_lines[idx + 1..] {
-        if let Some(rest) = line.strip_prefix("accTitle:") {
+        if let Some(rest) = line
+            .strip_prefix("accTitle")
+            .and_then(|r| r.trim_start().strip_prefix(':'))
+        {
             let cleaned = clean_title(rest);
             if !cleaned.is_empty() {
                 acc_title = Some(cleaned);
             }
             continue;
         }
-        if let Some(rest) = strip_keyword(line, "title") {
-            let rest = rest.strip_prefix(':').map_or(rest, str::trim);
-            let cleaned = clean_title(rest);
-            if !cleaned.is_empty() {
-                body_title = Some(cleaned);
+        if brace_depth == 0 {
+            if allows_body_title
+                && let Some(rest) = strip_title_statement(line, header_word == "sequenceDiagram")
+            {
+                let cleaned = clean_title(rest);
+                if !cleaned.is_empty() {
+                    body_title = Some(cleaned);
+                }
+            } else if header_word.starts_with("C4")
+                && let Some(inner) = line
+                    .strip_prefix("Title(")
+                    .and_then(|r| r.strip_suffix(')'))
+            {
+                let cleaned = clean_title(inner);
+                if !cleaned.is_empty() {
+                    body_title = Some(cleaned);
+                }
             }
-            continue;
         }
-        if header_word.starts_with("C4")
-            && let Some(inner) = line
-                .strip_prefix("Title(")
-                .and_then(|r| r.strip_suffix(')'))
-        {
-            let cleaned = clean_title(inner);
-            if !cleaned.is_empty() {
-                body_title = Some(cleaned);
+        for b in line.bytes() {
+            match b {
+                b'{' => brace_depth += 1,
+                b'}' => brace_depth = brace_depth.saturating_sub(1),
+                _ => {}
             }
         }
     }
 
     DiagramMeta {
         kind,
-        title: body_title.or(acc_title).or(fm_title),
+        title: acc_title.or(body_title).or(fm_title),
+    }
+}
+
+/// Maps a recognized Rune Mermaid header keyword to its reader-facing English name.
+fn known_diagram_kind(header: &str) -> Option<&'static str> {
+    let trimmed = header.trim_end_matches(':');
+    match trimmed {
+        "graph" | "flowchart" => Some("Flowchart"),
+        "sequenceDiagram" => Some("Sequence diagram"),
+        "stateDiagram" | "stateDiagram-v2" => Some("State diagram"),
+        "classDiagram" => Some("Class diagram"),
+        "erDiagram" => Some("Entity relationship diagram"),
+        "gantt" => Some("Gantt chart"),
+        "pie" => Some("Pie chart"),
+        "mindmap" => Some("Mind map"),
+        "timeline" => Some("Timeline"),
+        "journey" => Some("User journey"),
+        "gitGraph" => Some("Git graph"),
+        "quadrantChart" => Some("Quadrant chart"),
+        "xychart-beta" | "xychart" => Some("XY chart"),
+        "sankey-beta" | "sankey" => Some("Sankey diagram"),
+        "block-beta" | "block" => Some("Block diagram"),
+        "requirementDiagram" => Some("Requirement diagram"),
+        "C4Context" | "C4Container" | "C4Component" | "C4Dynamic" | "C4Deployment" => {
+            Some("C4 diagram")
+        }
+        _ => None,
     }
 }
 
 fn diagram_kind(header: &str) -> &'static str {
-    let trimmed = header.trim_end_matches(':');
-    match trimmed.trim_end_matches("-beta").trim_end_matches("-v2") {
-        "graph" | "flowchart" => "Flowchart",
-        "sequenceDiagram" => "Sequence diagram",
-        "stateDiagram" => "State diagram",
-        "classDiagram" => "Class diagram",
-        "erDiagram" => "Entity relationship diagram",
-        "gantt" => "Gantt chart",
-        "pie" => "Pie chart",
-        "mindmap" => "Mind map",
-        "timeline" => "Timeline",
-        "journey" => "User journey",
-        "gitGraph" => "Git graph",
-        "quadrantChart" => "Quadrant chart",
-        "xychart" => "XY chart",
-        "sankey" => "Sankey diagram",
-        "block" => "Block diagram",
-        "requirementDiagram" => "Requirement diagram",
-        c if c.starts_with("C4") => "C4 diagram",
-        _ => "Mermaid diagram",
-    }
+    known_diagram_kind(header).unwrap_or("Mermaid diagram")
 }
 
-fn strip_keyword<'a>(line: &'a str, kw: &str) -> Option<&'a str> {
-    let rest = line.strip_prefix(kw)?;
-    if rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace() || c == ':') {
-        Some(rest.trim())
-    } else {
-        None
+/// Whether `header` names a Mermaid diagram type that recognizes a top-level `title <text>`
+/// statement in its body (matching `rune-mermaid`, excluding types such as `mindmap` where
+/// bare lines are nodes).
+fn supports_body_title(header: &str) -> bool {
+    matches!(
+        header,
+        "graph"
+            | "flowchart"
+            | "sequenceDiagram"
+            | "stateDiagram"
+            | "stateDiagram-v2"
+            | "classDiagram"
+            | "erDiagram"
+            | "gantt"
+            | "pie"
+            | "timeline"
+            | "journey"
+            | "quadrantChart"
+            | "xychart-beta"
+            | "xychart"
+            | "C4Context"
+            | "C4Container"
+            | "C4Component"
+            | "C4Dynamic"
+            | "C4Deployment"
+    )
+}
+
+/// Matches a top-level `title <text>` statement, rejecting member declarations (`title: String`),
+/// state descriptions (`title : desc`), node definitions (`title[Label]`), and edges (`title --> B`).
+/// Sequence diagrams uniquely allow `title: <text>` syntax.
+fn strip_title_statement(line: &str, allow_colon: bool) -> Option<&str> {
+    let rest = line.strip_prefix("title")?;
+    if allow_colon {
+        let trimmed = rest.trim_start();
+        if let Some(after_colon) = trimmed.strip_prefix(':') {
+            let text = after_colon.trim();
+            return (!text.is_empty()).then_some(text);
+        }
     }
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let trimmed = rest.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with(':')
+        || arrow_len(trimmed).is_some()
+        || trimmed.starts_with("--")
+        || trimmed.starts_with("-.")
+        || trimmed.starts_with("==")
+        || trimmed.starts_with("~~")
+    {
+        return None;
+    }
+    Some(trimmed)
 }
 
 fn clean_title(raw: &str) -> String {
@@ -329,7 +405,6 @@ pub(crate) fn short_reason(error: &MermaidError) -> String {
             line: Some(line), ..
         } => format!("Could not parse diagram (line {line})"),
         MermaidError::NoItems { line: None, .. } => "Could not parse diagram".to_owned(),
-        MermaidError::InternalError => "Could not render diagram".to_owned(),
         _ => "Could not render diagram".to_owned(),
     }
 }
@@ -481,35 +556,7 @@ fn arrow_len(rest: &str) -> Option<usize> {
 }
 
 fn is_diagram_header(word: &str) -> bool {
-    matches!(
-        word,
-        "graph"
-            | "flowchart"
-            | "sequenceDiagram"
-            | "stateDiagram"
-            | "stateDiagram-v2"
-            | "classDiagram"
-            | "erDiagram"
-            | "gantt"
-            | "pie"
-            | "mindmap"
-            | "timeline"
-            | "journey"
-            | "gitGraph"
-            | "quadrantChart"
-            | "xychart-beta"
-            | "xychart"
-            | "sankey-beta"
-            | "sankey"
-            | "block-beta"
-            | "block"
-            | "requirementDiagram"
-            | "C4Context"
-            | "C4Container"
-            | "C4Component"
-            | "C4Dynamic"
-            | "C4Deployment"
-    )
+    known_diagram_kind(word).is_some()
 }
 
 fn is_mermaid_keyword(word: &str) -> bool {
@@ -619,8 +666,13 @@ pub(crate) fn may_contain_mermaid(markdown: &str) -> bool {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct MermaidFence {
     pub(crate) index: usize,
+    /// Fence body normalized identically to `rune_kit`'s `push_code` (single trailing line
+    /// break stripped, or trailing line breaks stripped at EOF) so toggled and fallback views
+    /// show identical text.
     pub(crate) source: String,
     pub(crate) open: bool,
+    /// Whether the raw fence text ended with `\n` before trailing-newline trimming.
+    pub(crate) line_ended: bool,
     /// Byte range of the info word `"mermaid"` on the opening fence line.
     info_word_range: std::ops::Range<usize>,
 }
@@ -628,14 +680,17 @@ pub(crate) struct MermaidFence {
 /// Scans `markdown` for all ```` ```mermaid ```` fences, numbering them with the exact
 /// source-block index (`Block::Code` + `Block::Mermaid`, excluding `diff`/`patch`)
 /// that `rune_kit::Markdown` assigns.
+// Workaround over Rune: `rune_kit::Markdown` neither exposes parsed fence ordinals /
+// raw unclipped open-fence text on `DiagramFrame` nor invokes a frame callback when a
+// Mermaid fence fails to draw. Removed once `rune_kit::Markdown` supplies full raw source
+// on `DiagramFrame` and invokes a failed-diagram frame callback.
 pub(crate) fn mermaid_fences(markdown: &str) -> Vec<MermaidFence> {
     if !may_contain_mermaid(markdown) {
         return Vec::new();
     }
     let mut out = Vec::new();
     let mut source_index = 0usize;
-    let mut active: Option<(usize, bool, std::ops::Range<usize>, String)> = None;
-    let mut in_non_mermaid = false;
+    let mut active: Option<(usize, bool, bool, std::ops::Range<usize>, String)> = None;
 
     for (event, range) in Parser::new_ext(markdown, MARKDOWN_OPTIONS).into_offset_iter() {
         match event {
@@ -647,43 +702,50 @@ pub(crate) fn mermaid_fences(markdown: &str) -> Vec<MermaidFence> {
                         .unwrap_or("");
                     let lower = word.to_ascii_lowercase();
                     if lower == "diff" || lower == "patch" {
-                        in_non_mermaid = true;
-                    } else if lower == "mermaid" {
+                        continue;
+                    }
+                    if lower == "mermaid" {
                         let block_slice = &markdown[range.clone()];
                         let open = !fence_closed(block_slice);
+                        let eof = range.end >= markdown.len();
                         let word_range = find_info_word_range(markdown, range.start, word.len())
                             .unwrap_or(range.start..range.start);
-                        active = Some((source_index, open, word_range, String::new()));
-                        source_index += 1;
-                    } else {
-                        in_non_mermaid = true;
-                        source_index += 1;
+                        active = Some((source_index, open, eof, word_range, String::new()));
                     }
+                    source_index += 1;
                 }
                 CodeBlockKind::Indented => {
-                    in_non_mermaid = true;
                     source_index += 1;
                 }
             },
             Event::Text(text) => {
-                if let Some((_, _, _, ref mut buf)) = active {
+                if let Some((_, _, _, _, ref mut buf)) = active {
                     buf.push_str(&text);
                 }
             }
             Event::End(TagEnd::CodeBlock) => {
-                if let Some((index, open, info_word_range, source)) = active.take() {
+                if let Some((index, open, eof, info_word_range, mut source)) = active.take() {
+                    let line_ended = source.ends_with('\n');
+                    // Mirror `rune_kit`'s `push_code` trimming so toggled and fallback source
+                    // blocks display the exact same lines with no extra trailing blank line.
+                    if eof && open {
+                        source.truncate(source.trim_end_matches(['\n', '\r']).len());
+                    } else if line_ended {
+                        source.pop();
+                        if source.ends_with('\r') {
+                            source.pop();
+                        }
+                    }
                     out.push(MermaidFence {
                         index,
                         source,
                         open,
+                        line_ended,
                         info_word_range,
                     });
                 }
-                in_non_mermaid = false;
             }
-            _ => {
-                let _ = in_non_mermaid;
-            }
+            _ => {}
         }
     }
     out
@@ -691,6 +753,9 @@ pub(crate) fn mermaid_fences(markdown: &str) -> Vec<MermaidFence> {
 
 /// Mirrors `rune_kit`'s `fence_closed` check for whether a fenced code block ends with a
 /// closing fence line of at least as many matching fence characters (` or ~).
+// Workaround over Rune: `rune_kit::markdown` keeps fence-closure detection crate-private.
+// Removed once `rune_kit::Markdown` invokes a failed-diagram frame callback or exposes
+// parsed fence metadata publicly.
 fn fence_closed(block: &str) -> bool {
     let trimmed = block.trim_end_matches(['\r', '\n']);
     let Some((first_line, rest)) = trimmed.split_once('\n') else {
@@ -743,37 +808,52 @@ fn find_info_word_range(
         .then_some(start..end)
 }
 
-/// The lines of `source` that Rune's Mermaid renderer evaluates: complete lines while
-/// `open && streaming`, otherwise the whole fence body.
-fn evaluated_lines(source: &str, open: bool, streaming: bool) -> &str {
-    if open && streaming {
-        if source.ends_with('\n') {
-            source
-        } else {
-            source.rfind('\n').map_or("", |i| &source[..=i])
-        }
-    } else {
+/// The lines of `source` that Rune's Mermaid renderer evaluates: complete lines whenever the
+/// fence is `open` (even after streaming settles), otherwise the whole fence body.
+// Workaround over Rune: matches `rune_kit`'s `push_code` (`coloured`) and `Renderer::mermaid`
+// open-fence slice rule so our classifier agrees with what Rune draws. Removed once
+// `rune_kit::Markdown` exposes a failed-diagram frame callback directly.
+fn evaluated_lines(source: &str, open: bool, line_ended: bool) -> &str {
+    if !open || line_ended {
         source
+    } else {
+        source.rfind('\n').map_or("", |i| &source[..i])
     }
 }
 
-/// Whether a Mermaid fence should be rewritten to [`FALLBACK_LANG`] so `code_frame`
-/// shows highlighted source and a short reason.
-fn should_fallback(source: &str, open: bool, streaming: bool, style: &MarkdownStyle) -> bool {
-    let lines = evaluated_lines(source, open, streaming);
+/// Single classification of a Mermaid fence shared by the fallback transform, fallback
+/// frame rendering, and Transcript keyboard stop discovery.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum FenceOutcome {
+    /// Rune draws the diagram card and invokes `diagram_frame`.
+    Drawn,
+    /// Open streaming fence with a recognized header waiting for its first complete item;
+    /// Rune holds an empty placeholder until complete drawable lines arrive.
+    Held,
+    /// Rendering fails (unsupported, oversized, over-nested, invalid, or settled unclosed
+    /// fence with no complete drawable lines); routed to highlighted source + short reason.
+    Failed(String),
+}
+
+fn classify_fence(
+    source: &str,
+    open: bool,
+    line_ended: bool,
+    streaming: bool,
+    style: &MarkdownStyle,
+) -> FenceOutcome {
+    let lines = evaluated_lines(source, open, line_ended);
     match rune_kit::mermaid::try_render(lines, style) {
-        Ok(_) => false,
+        Ok(_) => FenceOutcome::Drawn,
         Err(err) => {
             if open
                 && streaming
                 && matches!(err, MermaidError::Empty | MermaidError::NoItems { .. })
                 && rune_kit::mermaid::may_draw(lines)
             {
-                // Still streaming a supported header before its first drawable statement lands:
-                // let Rune hold the block cleanly without flashing raw source.
-                false
+                FenceOutcome::Held
             } else {
-                true
+                FenceOutcome::Failed(short_reason(&err))
             }
         }
     }
@@ -788,7 +868,16 @@ fn fallback_transform(streaming: bool, style: MarkdownStyle) -> InputTransform {
             .into_iter()
             .filter(|fence| {
                 !fence.info_word_range.is_empty()
-                    && should_fallback(&fence.source, fence.open, streaming, &style)
+                    && matches!(
+                        classify_fence(
+                            &fence.source,
+                            fence.open,
+                            fence.line_ended,
+                            streaming,
+                            &style,
+                        ),
+                        FenceOutcome::Failed(_)
+                    )
             })
             .map(|fence| InputEdit::new(fence.info_word_range, FALLBACK_LANG))
             .collect()
@@ -806,15 +895,23 @@ pub(crate) fn toggleable_diagram_indices(
     mermaid_fences(markdown)
         .into_iter()
         .filter(|fence| {
-            let lines = evaluated_lines(&fence.source, fence.open, streaming);
-            rune_kit::mermaid::try_render(lines, style).is_ok()
+            matches!(
+                classify_fence(
+                    &fence.source,
+                    fence.open,
+                    fence.line_ended,
+                    streaming,
+                    style,
+                ),
+                FenceOutcome::Drawn
+            )
         })
         .map(|fence| fence.index)
         .collect()
 }
 
 /// Transcript roving-focus context passed when rendering Mermaid inside a Transcript row.
-pub(crate) struct TranscriptFocusWire<'a> {
+pub(crate) struct TranscriptFocusContext<'a> {
     pub(crate) session: &'a SessionReference,
     pub(crate) selected: Option<&'a str>,
 }
@@ -825,7 +922,7 @@ pub(crate) struct MermaidContext<'a> {
     pub(crate) scope: String,
     pub(crate) key_prefix: &'a str,
     pub(crate) streaming: bool,
-    pub(crate) transcript_focus: Option<TranscriptFocusWire<'a>>,
+    pub(crate) transcript_focus: Option<TranscriptFocusContext<'a>>,
     pub(crate) markdown_style: &'a MarkdownStyle,
     pub(crate) syntax: &'a SyntaxTheme,
     pub(crate) kit: &'a Kit,
@@ -836,7 +933,7 @@ pub(crate) fn transcript_scope(session: &SessionReference, unit_key: &str) -> St
     format!("session:{}:{unit_key}", session.session_id)
 }
 
-/// Unique toggle-state scope for an Issue description or comment body.
+/// Unique toggle-state scope for an issue description or comment body.
 pub(crate) fn issue_scope(at: &shaman_client_model::issues::IssueAt, body_key: &str) -> String {
     format!("issue:{}:{}:{body_key}", at.issue.scope, at.issue.key)
 }
@@ -860,10 +957,10 @@ pub(crate) fn apply(
         return md;
     }
 
-    let raw_sources: Rc<HashMap<usize, String>> = Rc::new(
+    let raw_fences: Rc<HashMap<usize, (String, bool)>> = Rc::new(
         fences
             .into_iter()
-            .map(|fence| (fence.index, fence.source))
+            .map(|fence| (fence.index, (fence.source, fence.line_ended)))
             .collect(),
     );
     let shown_indices: Rc<HashSet<usize>> = Rc::new(window.mermaid.shown_in_scope(&ctx.scope));
@@ -884,17 +981,19 @@ pub(crate) fn apply(
     let diagram_scope = scope.clone();
     let diagram_kit = kit.clone();
     let diagram_syntax = syntax;
-    let diagram_sources = raw_sources.clone();
+    let diagram_fences = raw_fences.clone();
     let diagram_shown = shown_indices.clone();
 
     let code_key_prefix = key_prefix;
     let code_kit = kit;
     let code_syntax = syntax;
     let code_style = style_for_fallback.clone();
+    let code_fences = raw_fences;
+    let streaming = ctx.streaming;
 
     let frame_cache_key = (
         scope_digest,
-        ctx.streaming,
+        streaming,
         ctx.kit.dark,
         window.theme.identity(),
         ctx.transcript_focus
@@ -903,14 +1002,14 @@ pub(crate) fn apply(
             .map(str::to_owned),
     );
 
-    md.input_transform(fallback_transform(ctx.streaming, style_for_fallback))
+    md.input_transform(fallback_transform(streaming, style_for_fallback))
         .highlighter(highlighter())
         .diagram_frame_key(frame_cache_key.clone())
         .code_frame_key(frame_cache_key)
         .diagram_frame(move |card, frame| {
-            let full_source = diagram_sources
+            let full_source = diagram_fences
                 .get(&frame.index)
-                .map_or(frame.source, String::as_str);
+                .map_or(frame.source, |(src, _)| src.as_str());
             let meta = metadata(full_source);
             let accessible = meta.accessible_name();
             let showing_source = diagram_shown.contains(&frame.index);
@@ -919,6 +1018,8 @@ pub(crate) fn apply(
             let t_key = toggle_key(&diagram_key_prefix, frame.index);
             let s_key = source_key(&diagram_key_prefix, frame.index);
 
+            // Dynamic action label without `aria-pressed` so assistive technology never
+            // announces contradictory state like "Show diagram, pressed".
             let visible_toggle = if showing_source {
                 "Show diagram"
             } else {
@@ -930,7 +1031,6 @@ pub(crate) fn apply(
             let mut toggle_btn = Button::new(accessible_toggle)
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
-                .pressed(showing_source)
                 .label_with(move |font, ink| text(visible_toggle).font(font).color(ink))
                 .on_press(move |window: &mut Window| {
                     window.toggle_mermaid_source(toggle_id.clone());
@@ -956,7 +1056,7 @@ pub(crate) fn apply(
             }
 
             let caption = if showing_source {
-                format!("{} · Source", meta.kind)
+                format!("{} · source", meta.kind)
             } else {
                 meta.kind.to_owned()
             };
@@ -1004,12 +1104,20 @@ pub(crate) fn apply(
             if frame.language != Some(FALLBACK_LANG) {
                 return card;
             }
-            let meta = metadata(frame.source);
+            let (source, line_ended) = code_fences
+                .get(&frame.index)
+                .map_or((frame.source, !frame.open), |(src, ended)| {
+                    (src.as_str(), *ended)
+                });
+            let meta = metadata(source);
             let accessible = meta.accessible_name();
-            let reason = match rune_kit::mermaid::try_render(frame.source, &code_style) {
-                Err(err) => short_reason(&err),
-                Ok(_) => "Could not render diagram".to_owned(),
-            };
+            let reason =
+                match classify_fence(source, frame.open, line_ended, streaming, &code_style) {
+                    FenceOutcome::Failed(reason) => reason,
+                    FenceOutcome::Drawn | FenceOutcome::Held => {
+                        "Could not render diagram".to_owned()
+                    }
+                };
             let d_key = diagram_key(&code_key_prefix, frame.index);
             let r_key = reason_key(&code_key_prefix, frame.index);
             let s_key = source_key(&code_key_prefix, frame.index);
@@ -1024,7 +1132,7 @@ pub(crate) fn apply(
             );
 
             let source_card = highlighted_source_card(
-                frame.source,
+                source,
                 &s_key,
                 &accessible,
                 Some(&reason),
@@ -1032,8 +1140,10 @@ pub(crate) fn apply(
                 &code_kit,
             );
 
-            // Outer unkeyed wrapper because `Markdown::code_frame` overwrites the returned
-            // element's top-level key with its `b{i}` block key.
+            // Workaround over Rune: wrap in an outer unkeyed container because
+            // `rune_kit::Markdown::code_frame` overwrites the returned element's top-level
+            // key with its `b{i}` block key. Removed once `rune_kit::Markdown` preserves a
+            // caller-supplied key on `code_frame`'s returned element.
             col().w_full().min_w(0.0).child(
                 col()
                     .key(d_key)

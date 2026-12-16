@@ -301,38 +301,117 @@ sequenceDiagram
 }
 
 #[test]
-fn should_fallback_respects_streaming_waits_and_default_limits() {
+fn metadata_ignores_title_false_positives_and_prefers_acc_title() {
+    // Class members inside a class block must not be mistaken for a diagram title.
+    let class_member = "classDiagram\n  class Doc {\n    title: String\n  }\n";
+    let meta = metadata(class_member);
+    assert_eq!(meta.kind, "Class diagram");
+    assert_eq!(meta.title, None);
+    assert_eq!(meta.accessible_name(), "Class diagram");
+
+    // Mindmap lines are nodes, not `title` statements.
+    let mindmap_node = "mindmap\n  root((Docs))\n    title page\n";
+    let meta = metadata(mindmap_node);
+    assert_eq!(meta.kind, "Mind map");
+    assert_eq!(meta.title, None);
+    assert_eq!(meta.accessible_name(), "Mind map");
+
+    // Flowchart edges starting with a node named `title` must not become a title.
+    let flowchart_edge = "flowchart TD\n  title --> B\n";
+    let meta = metadata(flowchart_edge);
+    assert_eq!(meta.kind, "Flowchart");
+    assert_eq!(meta.title, None);
+    assert_eq!(meta.accessible_name(), "Flowchart");
+
+    // State descriptions and transitions starting with `title` must not become a title.
+    let state_desc = "stateDiagram-v2\n  title : state description\n  title --> Done\n";
+    let meta = metadata(state_desc);
+    assert_eq!(meta.kind, "State diagram");
+    assert_eq!(meta.title, None);
+    assert_eq!(meta.accessible_name(), "State diagram");
+
+    // Sequence diagrams accept `title: <text>` syntax.
+    let seq_colon = "sequenceDiagram\n  title: Auth handshake\n  Alice->>Bob: Token\n";
+    let meta = metadata(seq_colon);
+    assert_eq!(meta.kind, "Sequence diagram");
+    assert_eq!(meta.title.as_deref(), Some("Auth handshake"));
+
+    // `accTitle` takes precedence over both visible body `title` and YAML front matter `title`.
+    let acc_over_body =
+        "flowchart TD\n  title Visible title\n  accTitle: Accessible title\n  A --> B\n";
+    let meta = metadata(acc_over_body);
+    assert_eq!(meta.title.as_deref(), Some("Accessible title"));
+    assert_eq!(meta.accessible_name(), "Flowchart: Accessible title");
+
+    let acc_over_fm = "---\ntitle: Front matter title\n---\nflowchart TD\n  accTitle: Accessible title\n  A --> B\n";
+    let meta = metadata(acc_over_fm);
+    assert_eq!(meta.title.as_deref(), Some("Accessible title"));
+}
+
+#[test]
+fn classify_fence_unifies_drawn_held_and_failed_states() {
     let styles = theme::styles(Theme::NEUTRAL, Form::Dark);
-    assert!(!should_fallback(
-        "flowchart TD\n  A --> B\n",
-        false,
-        false,
-        &styles.markdown
+    assert_eq!(
+        classify_fence(
+            "flowchart TD\n  A --> B",
+            false,
+            true,
+            false,
+            &styles.markdown
+        ),
+        FenceOutcome::Drawn
+    );
+    // Open streaming fence with recognized header waits (held) until complete items arrive.
+    assert_eq!(
+        classify_fence("flowchart TD", true, true, true, &styles.markdown),
+        FenceOutcome::Held
+    );
+    // Once settled, an open fence with only a header fails instead of holding.
+    assert!(matches!(
+        classify_fence("flowchart TD", true, true, false, &styles.markdown),
+        FenceOutcome::Failed(_)
     ));
-    assert!(!should_fallback(
-        "flowchart TD\n",
-        true,
-        true,
-        &styles.markdown
+    // Settled unclosed fence with no trailing newline only evaluates complete lines (`flowchart LR`),
+    // matching Rune's open-fence rule, so it fails cleanly instead of claiming to draw.
+    assert!(matches!(
+        classify_fence(
+            "flowchart LR\n  A --> B",
+            true,
+            false,
+            false,
+            &styles.markdown
+        ),
+        FenceOutcome::Failed(_)
     ));
-    assert!(should_fallback(
-        "flowchart TD\n",
-        false,
-        false,
-        &styles.markdown
+    // Settled unclosed fence with at least one complete drawable line draws.
+    assert_eq!(
+        classify_fence(
+            "flowchart LR\n  A --> B\n  B --> C",
+            true,
+            false,
+            false,
+            &styles.markdown
+        ),
+        FenceOutcome::Drawn
+    );
+    // Unsupported diagram fails immediately even while streaming.
+    assert!(matches!(
+        classify_fence("kanban\n  Todo", true, true, true, &styles.markdown),
+        FenceOutcome::Failed(reason) if reason == "Unsupported diagram type: kanban"
     ));
-    assert!(should_fallback(
-        "kanban\n  Todo\n",
-        true,
-        true,
-        &styles.markdown
-    ));
+    // Oversized diagram exceeds Rune's default 400-item limit in both streaming and settled states.
     let mut big = String::from("flowchart TD\n");
     for i in 0..410 {
         big.push_str(&format!("  N{i} --> N{}\n", i + 1));
     }
-    assert!(should_fallback(&big, false, false, &styles.markdown));
-    assert!(should_fallback(&big, true, true, &styles.markdown));
+    assert!(matches!(
+        classify_fence(&big, false, true, false, &styles.markdown),
+        FenceOutcome::Failed(reason) if reason.contains("400")
+    ));
+    assert!(matches!(
+        classify_fence(&big, true, true, true, &styles.markdown),
+        FenceOutcome::Failed(reason) if reason.contains("400")
+    ));
 }
 
 // ---- Desktop reader integration tests (headless Runtime<Window>) ----
@@ -414,6 +493,10 @@ fn streamed_mermaid_renders_grows_recovers_source_mid_stream_and_settles_with_or
         source_fig.label.as_deref(),
         Some("Flowchart: Request flow"),
         "toggled source view keeps diagram accessible name"
+    );
+    assert!(
+        text_of(&rt, &d_key).contains("Flowchart · source"),
+        "toggled caption uses lowercase after middle dot"
     );
 
     // 3. Toggle back to diagram, finish the line and close the fence, then settle the message.
@@ -984,4 +1067,84 @@ fn keyboard_nav_toggles_individual_mermaid_diagrams_and_keeps_transcript_one_tab
     assert!(has_card_in(&rt, &d0), "diagram 0 stays rendered");
     assert!(!has_card_in(&rt, &d1), "diagram 1 switched to source");
     assert!(text_of(&rt, &source_key(&row, 1)).contains("U->>S: Ping"));
+}
+
+#[test]
+fn settled_unclosed_fence_matches_rune_open_fence_rule_and_keeps_source_trimming_consistent() {
+    let styles = theme::styles(Theme::NEUTRAL, Form::Dark);
+    let open_agent = |content: &str| {
+        let session = fixtures::session();
+        let mut snapshot = fixtures::snapshot(&session, "Settled fence");
+        let turn = fixtures::turn(TurnStatus::Completed);
+        let turn_id = turn.id;
+        snapshot.turns.push(turn);
+        fixtures::say(
+            &mut snapshot,
+            turn_id,
+            MessageRole::User,
+            MessageStatus::Completed,
+            "Draw diagram",
+        );
+        let msg_id = fixtures::say(
+            &mut snapshot,
+            turn_id,
+            MessageRole::Agent,
+            MessageStatus::Completed,
+            content,
+        );
+        let (rt, _) = open_session(&snapshot, |_| ());
+        (rt, msg_key(msg_id))
+    };
+
+    // 1. Settled unclosed fence with no trailing newline (e.g. interrupted turn):
+    // Rune only evaluates complete lines (`flowchart LR`), so it fails to draw and must route
+    // through our framed fallback with no keyboard stop.
+    let interrupted_md = "```mermaid\nflowchart LR\n  A --> B";
+    assert!(
+        toggleable_diagram_indices(interrupted_md, false, &styles.markdown).is_empty(),
+        "keyboard stop discovery agrees with fallback for settled unclosed fence"
+    );
+    let (rt, row) = open_agent(interrupted_md);
+    let d_key = diagram_key(&row, 0);
+    assert!(!has_card_in(&rt, &d_key));
+    assert!(find(&rt, &toggle_key(&row, 0)).is_none());
+    assert!(find(&rt, &reason_key(&row, 0)).is_some());
+    assert_eq!(
+        text_of(&rt, &source_key(&row, 0)),
+        "flowchart LR\n  A --> B"
+    );
+
+    // 2. Settled unclosed fence with one complete line plus an incomplete trailing line:
+    // Rune draws `A --> B` natively, exposes a toggle, and toggling shows full trimmed source.
+    let partial_unclosed_md = "```mermaid\nflowchart LR\n  A --> B\n  B --> C";
+    assert_eq!(
+        toggleable_diagram_indices(partial_unclosed_md, false, &styles.markdown),
+        vec![0]
+    );
+    let (mut rt, row) = open_agent(partial_unclosed_md);
+    let d_key = diagram_key(&row, 0);
+    let t_key = toggle_key(&row, 0);
+    assert!(has_card_in(&rt, &d_key));
+    assert!(has_node_in(&rt, &d_key, "n:A"));
+    assert!(has_node_in(&rt, &d_key, "n:B"));
+    assert!(!has_node_in(&rt, &d_key, "n:C"));
+    press(&mut rt, &t_key);
+    settle_frames(&mut rt);
+    assert_eq!(
+        text_of(&rt, &source_key(&row, 0)),
+        "flowchart LR\n  A --> B\n  B --> C"
+    );
+
+    // 3. Closed valid diagram toggled to source vs closed invalid fallback diagram:
+    // both strip the fence's trailing newline identically (no trailing blank line mismatch).
+    let (mut rt, row) = open_agent("```mermaid\nflowchart LR\n  X --> Y\n```\n");
+    press(&mut rt, &toggle_key(&row, 0));
+    settle_frames(&mut rt);
+    let valid_source = text_of(&rt, &source_key(&row, 0));
+    assert_eq!(valid_source, "flowchart LR\n  X --> Y");
+
+    let (rt, row) = open_agent("```mermaid\nkanban\n  Todo\n```\n");
+    let invalid_source = text_of(&rt, &source_key(&row, 0));
+    assert_eq!(invalid_source, "kanban\n  Todo");
+    assert!(!valid_source.ends_with('\n') && !invalid_source.ends_with('\n'));
 }
