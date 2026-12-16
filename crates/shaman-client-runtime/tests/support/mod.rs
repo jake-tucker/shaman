@@ -609,7 +609,8 @@ impl Held {
                 self.media.push((request, result));
                 return Vec::new();
             }
-            RuntimeEvent::VisualStillFetched { .. } => {
+            RuntimeEvent::VisualStillFetched { .. }
+            | RuntimeEvent::VisualDocumentFetched { .. } => {
                 return Vec::new();
             }
             RuntimeEvent::PullRequestStatuses(answer) => {

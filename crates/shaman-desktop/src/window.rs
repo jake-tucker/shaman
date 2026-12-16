@@ -504,7 +504,8 @@ pub(crate) fn app(window: Window) -> App<Window> {
                 .attach_image_cache(rune::ImageCache::new(waker.clone()));
             window
                 .visuals
-                .attach_image_cache(rune::ImageCache::new(waker));
+                .attach_image_cache(rune::ImageCache::new(waker.clone()));
+            window.visuals.attach_waker(waker);
             window
                 .composer_attachments
                 .redecode_previews(&window.pictures);
@@ -742,6 +743,7 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
     });
     window.mermaid.set_form(form);
     let styles = theme::styles(window.theme, form);
+    window.visuals.sync_theme(&styles, window.theme, form);
     let kit = &styles.kit;
     // An element with no ring of its own takes the kit's, where Rune would draw the OS's accent.
     cx.focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, kit.c.border_focus);

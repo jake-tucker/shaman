@@ -81,6 +81,98 @@ impl VisualStillFailure {
     }
 }
 
+/// Identifies one in-flight fetch of a published visual's immutable HTML
+/// document and captured assets so an answer from a superseded run or closed
+/// session is dropped cleanly.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct VisualDocumentRequest(u64);
+
+impl VisualDocumentRequest {
+    pub const fn numbered(number: u64) -> Self {
+        Self(number)
+    }
+
+    pub const fn number(self) -> u64 {
+        self.0
+    }
+}
+
+/// One captured binary asset bound to a published visual, held in memory so an
+/// isolated interactive host can serve it strictly without network or
+/// filesystem access.
+#[derive(Clone, Eq, PartialEq)]
+pub struct VisualCapturedAsset {
+    pub key: String,
+    pub content_hash: String,
+    pub mime_type: String,
+    pub bytes: Arc<[u8]>,
+}
+
+impl fmt::Debug for VisualCapturedAsset {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("VisualCapturedAsset")
+            .field("key", &self.key)
+            .field("content_hash", &self.content_hash)
+            .field("mime_type", &self.mime_type)
+            .field("bytes", &self.bytes.len())
+            .finish()
+    }
+}
+
+/// Self-contained immutable HTML document and captured asset set fetched for
+/// one published visual on demand from its owning Server.
+#[derive(Clone, Eq, PartialEq)]
+pub struct VisualDocumentBundle {
+    pub html: Arc<[u8]>,
+    pub assets: Arc<[VisualCapturedAsset]>,
+}
+
+impl fmt::Debug for VisualDocumentBundle {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("VisualDocumentBundle")
+            .field("html_bytes", &self.html.len())
+            .field("asset_count", &self.assets.len())
+            .finish()
+    }
+}
+
+/// Why a published visual's HTML document or captured assets could not be
+/// fetched for interactive display.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum VisualDocumentFailure {
+    /// The visual or its Session no longer exists on the owning Server.
+    NotFound,
+    /// The visual document or one of its assets exceeded the published visual
+    /// size bound.
+    TooLarge,
+    /// The Server refused the request (for example, lacking read capability or
+    /// too old to serve visual documents).
+    Refused(String),
+    /// The owning Server could not be reached or did not answer.
+    Unanswered,
+}
+
+impl VisualDocumentFailure {
+    /// Whether this failure was a transient connection or timeout failure that
+    /// should be cleared automatically once the owning Server reconnects.
+    pub fn is_transient(&self) -> bool {
+        matches!(self, Self::Unanswered)
+    }
+
+    /// Concise reader-facing explanation when interactive content cannot load.
+    pub fn message(&self) -> &str {
+        match self {
+            Self::NotFound => "This visual is no longer available on its server.",
+            Self::TooLarge => "This visual exceeds the 25 MiB visual size limit.",
+            Self::Refused(message) if !message.is_empty() => message.as_str(),
+            Self::Refused(_) => "Could not load interactive visual.",
+            Self::Unanswered => "Could not reach the server to load this interactive visual.",
+        }
+    }
+}
+
 /// Whether `uri` uses the `shaman-visual:` URI scheme (regardless of case or
 /// whether its visual ID suffix is valid). Clients must never hand any
 /// `shaman-visual:` URI to the operating system's browser.

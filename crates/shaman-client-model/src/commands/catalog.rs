@@ -3812,6 +3812,18 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         window: None,
     },
     SemanticCommandDescriptor {
+        id: SemanticCommandId::VisualRestart,
+        over_issues: OverIssues::Stands,
+        title: "Restart visual",
+        reach: SemanticReach::Client,
+        description: "Restart an interactive visual to its published initial state",
+        only: Some(ClientKind::Desktop),
+        listed: None,
+        slash: None,
+        terminal: None,
+        window: None,
+    },
+    SemanticCommandDescriptor {
         id: SemanticCommandId::VisualViewerClose,
         over_issues: OverIssues::Stands,
         title: "Close visual",

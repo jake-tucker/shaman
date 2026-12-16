@@ -51,6 +51,15 @@ jiff = { version = "0.2.38", default-features = false, features = ["std", "tz-sy
 # the user's shell environment before starting a Server.
 libc = "0.2"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# Isolated WKWebView hosting inside Rune `NativeView` containers (`#1228`); pinned to the exact versions Rune already
+# locks in `Cargo.lock`.
+block2 = "0.6.2"
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSResponder", "NSView", "objc2-core-foundation"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes", "objc2"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSData", "NSDictionary", "NSError", "NSGeometry", "NSObject", "NSString", "NSURL", "NSURLRequest", "NSURLResponse", "objc2-core-foundation"] }
+
 [dev-dependencies]
 # A real Server, in the Server-backed tests' own process and in the one their start launches. A test's alone: what
 # ships never depends on the root package (ADR-0083).

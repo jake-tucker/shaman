@@ -31,6 +31,9 @@ use shaman_protocol::MAX_ATTACHMENT_BYTES;
 use crate::menu_bar::MenuEntry;
 use crate::notifications::NotificationPoster;
 use crate::theme::Form;
+use crate::visuals::host::VisualHost;
+#[cfg(any(debug_assertions, test))]
+use crate::visuals::host::{RecordedVisualHost, RecordingVisualHost};
 
 /// The services a window and its handlers reach, each through its own interface.
 pub(crate) struct Services {
@@ -44,6 +47,7 @@ pub(crate) struct Services {
     pub(crate) window: Box<dyn BringForward>,
     pub(crate) menu_bar: Box<dyn MenuBar>,
     pub(crate) notifications: Arc<NotificationPoster>,
+    pub(crate) visual_host: Box<dyn VisualHost>,
 }
 
 /// Slots the app binds to its Rune `AppHandle` once the window is built.
@@ -94,6 +98,14 @@ impl Services {
         let menu_bar: Box<dyn MenuBar> = Box::new(RuneMenuBar(menu_bar_slot.clone()));
         #[cfg(not(target_os = "macos"))]
         let menu_bar: Box<dyn MenuBar> = Box::new(NoopMenuBar);
+        #[cfg(target_os = "macos")]
+        let visual_host: Box<dyn VisualHost> =
+            Box::new(crate::visuals::macos::MacOsVisualHost::new());
+        #[cfg(not(target_os = "macos"))]
+        let visual_host: Box<dyn VisualHost> =
+            Box::new(crate::visuals::host::UnavailableVisualHost::new(
+                "Interactive visuals are not available on this platform yet.",
+            ));
         let services = Services {
             files: Box::new(RuneFiles),
             save_file: Box::new(RuneSaveFile),
@@ -105,6 +117,7 @@ impl Services {
             window: Box::new(RuneBringForward(focus.clone())),
             menu_bar,
             notifications: poster,
+            visual_host,
         };
         let slots = WindowSlots {
             focus,
@@ -149,6 +162,7 @@ impl Services {
         let quit = RecordingQuit::default();
         let window = RecordingBringForward::default();
         let menu_bar = RecordingMenuBar::default();
+        let (visual_host, recorded_visual_host) = RecordingVisualHost::new();
         let recorded = Recorded {
             revealed: files.revealed.clone(),
             save_requests: save_file.requests.clone(),
@@ -165,6 +179,7 @@ impl Services {
             activation_tokens: window.activation_tokens.clone(),
             menus: menu_bar.menus.clone(),
             notifications: recorded_notifications,
+            visual_host: recorded_visual_host,
         };
         let services = Services {
             files: Box::new(files),
@@ -177,6 +192,7 @@ impl Services {
             window: Box::new(window),
             menu_bar: Box::new(menu_bar),
             notifications: poster,
+            visual_host: Box::new(visual_host),
         };
         (services, recorded)
     }
@@ -589,6 +605,8 @@ pub(crate) struct Recorded {
     pub(crate) menus: Rc<RefCell<Vec<Vec<MenuEntry>>>>,
     /// Everything asked of the OS Notification backend stand-in.
     pub(crate) notifications: RecordedNotifications,
+    /// Everything asked of the interactive visual hosting stand-in.
+    pub(crate) visual_host: RecordedVisualHost,
 }
 
 /// What the appearance's stand-in was asked.

@@ -19,7 +19,10 @@ use shaman_client_model::{
     pull_request_work::{WorkAnswer, WorkAsk, WorkFailure, WorkRequest, WorkResponse},
     session::AttachFailure,
     submission::{CreationAttempt, PreparationAttempt, PreparationFailure},
-    visuals::{VisualStillBytes, VisualStillFailure, VisualStillRequest},
+    visuals::{
+        VisualCapturedAsset, VisualDocumentBundle, VisualDocumentFailure, VisualDocumentRequest,
+        VisualStillBytes, VisualStillFailure, VisualStillRequest,
+    },
     workspaces::{WorkspaceListRequest, WorkspaceResolutionSurface},
     worktree_picker::CheckoutRemovalId,
 };
@@ -2031,6 +2034,124 @@ pub(crate) fn spawn_visual_still(
             }
         };
         let _ = arrivals.send(Arrival::Answer(RuntimeEvent::VisualStillFetched {
+            request,
+            result,
+        }));
+    })
+}
+
+fn classify_visual_document_error(error: &anyhow::Error) -> VisualDocumentFailure {
+    if error.downcast_ref::<PayloadTooLarge>().is_some() {
+        return VisualDocumentFailure::TooLarge;
+    }
+    match error.downcast_ref::<SessionError>() {
+        Some(refusal)
+            if matches!(
+                refusal.code,
+                SessionErrorCode::VisualNotFound | SessionErrorCode::SessionNotFound
+            ) =>
+        {
+            VisualDocumentFailure::NotFound
+        }
+        Some(refusal) if refusal.code == SessionErrorCode::VisualTooLarge => {
+            VisualDocumentFailure::TooLarge
+        }
+        Some(refusal)
+            if matches!(
+                refusal.code,
+                SessionErrorCode::PairingConnectionFailed
+                    | SessionErrorCode::PairingOutcomeUnknown
+                    | SessionErrorCode::ServerUnreachable
+            ) =>
+        {
+            VisualDocumentFailure::Unanswered
+        }
+        Some(refusal) => VisualDocumentFailure::Refused(refusal.message.clone()),
+        None => VisualDocumentFailure::Unanswered,
+    }
+}
+
+/// Fetches the immutable HTML document and all bound captured assets for one
+/// published visual owned by `session_id` through `commands`.
+pub(crate) fn spawn_visual_document(
+    commands: SessionCommands,
+    request: VisualDocumentRequest,
+    session_id: SessionId,
+    visual_id: shaman_protocol::VisualId,
+    arrivals: Arrivals,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let result = async {
+            let summary = commands
+                .fetch_visual_summary(session_id, &visual_id)
+                .await
+                .map_err(|error| {
+                    tracing::warn!(
+                        %session_id,
+                        %visual_id,
+                        "could not fetch published visual summary: {error}"
+                    );
+                    classify_visual_document_error(&error)
+                })?;
+            let (_, html) = commands
+                .fetch_visual_document(session_id, &visual_id)
+                .await
+                .map_err(|error| {
+                    tracing::warn!(
+                        %session_id,
+                        %visual_id,
+                        "could not fetch published visual document: {error}"
+                    );
+                    classify_visual_document_error(&error)
+                })?;
+
+            let mut fetched_by_hash: std::collections::HashMap<
+                String,
+                (String, std::sync::Arc<[u8]>),
+            > = std::collections::HashMap::new();
+            let mut assets = Vec::with_capacity(summary.assets.len());
+            for binding in summary.assets {
+                let (mime_type, bytes) =
+                    if let Some(existing) = fetched_by_hash.get(&binding.content_hash) {
+                        existing.clone()
+                    } else {
+                        let (content_type, raw) = commands
+                            .fetch_visual_asset(session_id, &visual_id, &binding.content_hash)
+                            .await
+                            .map_err(|error| {
+                                tracing::warn!(
+                                    %session_id,
+                                    %visual_id,
+                                    content_hash = %binding.content_hash,
+                                    "could not fetch published visual asset: {error}"
+                                );
+                                classify_visual_document_error(&error)
+                            })?;
+                        let mime = if binding.mime_type.is_empty() {
+                            content_type
+                        } else {
+                            binding.mime_type.clone()
+                        };
+                        let arc: std::sync::Arc<[u8]> = raw.into();
+                        fetched_by_hash
+                            .insert(binding.content_hash.clone(), (mime.clone(), arc.clone()));
+                        (mime, arc)
+                    };
+                assets.push(VisualCapturedAsset {
+                    key: binding.key,
+                    content_hash: binding.content_hash,
+                    mime_type,
+                    bytes,
+                });
+            }
+
+            Ok(VisualDocumentBundle {
+                html: html.into(),
+                assets: assets.into(),
+            })
+        }
+        .await;
+        let _ = arrivals.send(Arrival::Answer(RuntimeEvent::VisualDocumentFetched {
             request,
             result,
         }));

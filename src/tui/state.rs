@@ -11255,6 +11255,7 @@ impl Application {
             | SemanticCommandId::DiagramViewerReset
             | SemanticCommandId::DiagramViewerClose
             | SemanticCommandId::VisualOpen
+            | SemanticCommandId::VisualRestart
             | SemanticCommandId::VisualViewerClose => Ok(ApplicationTransition::Continue),
             // Carried out above, by `/update`'s own surface.
             SemanticCommandId::UpdateOpen

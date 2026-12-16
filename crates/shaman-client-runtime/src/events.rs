@@ -13,7 +13,10 @@ use shaman_client_model::{
     model_picker::ModelListRequest,
     session::AttachFailure,
     submission::{CreationAttempt, PreparationAttempt, PreparationFailure},
-    visuals::{VisualStillBytes, VisualStillFailure, VisualStillRequest},
+    visuals::{
+        VisualDocumentBundle, VisualDocumentFailure, VisualDocumentRequest, VisualStillBytes,
+        VisualStillFailure, VisualStillRequest,
+    },
     workspaces::{WorkspaceListRequest, WorkspaceResolutionSurface},
     worktree_picker::CheckoutRemovalId,
 };
@@ -296,6 +299,12 @@ pub enum RuntimeEvent {
     VisualStillFetched {
         request: VisualStillRequest,
         result: Result<VisualStillBytes, VisualStillFailure>,
+    },
+    /// What fetching a published visual's immutable HTML document and captured
+    /// assets came to: the self-contained bundle, or why it could not be read.
+    VisualDocumentFetched {
+        request: VisualDocumentRequest,
+        result: Result<VisualDocumentBundle, VisualDocumentFailure>,
     },
     /// What one of the Issues browser's asks came to.
     Issues(Box<shaman_client_model::issues::IssuesAnswer>),

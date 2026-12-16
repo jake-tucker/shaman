@@ -122,6 +122,7 @@ impl Window {
             thumbnails: self.pictures.awaited_requests(),
             forge_media: self.forge_media.awaited(),
             visual_stills: self.visuals.awaited(),
+            visual_documents: self.visuals.awaited_documents(),
             notification_hold: self.model.next_notification_deadline(),
             ticking: self.model.owes_live_output_growth(),
         }
@@ -577,6 +578,10 @@ impl Window {
             }
             RuntimeEvent::VisualStillFetched { request, result } => {
                 self.land_visual_still(request, result);
+                return Vec::new();
+            }
+            RuntimeEvent::VisualDocumentFetched { request, result } => {
+                self.land_visual_document(request, result);
                 return Vec::new();
             }
             // The shared Issues state takes what its Servers answer; the

@@ -461,7 +461,7 @@ fn transcript(
                         .then(|| window.pictures.revision());
                     let visuals_rev = window
                         .row_has_visuals(at)
-                        .then(|| window.visuals.revision());
+                        .then(|| (window.visuals.revision(), window.viewport[1].round() as u32));
                     let mermaid_digest = window.row_mermaid_digest(at, &drawing.session);
                     let catalog_revision = window.model.model_picker().catalog_revision();
                     memo(

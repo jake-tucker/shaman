@@ -543,6 +543,8 @@ impl RunLoop {
             // A terminal links a Forge's images rather than drawing them.
             forge_media: Default::default(),
             visual_stills: application.awaited_visual_stills(),
+            // A terminal renders visual stills rather than interactive HTML documents.
+            visual_documents: Default::default(),
             awaiting_grace: application.origins_awaiting_grace(),
             opening_loading: application.opening_loading_deadline(),
             tree_loading: application.subagent_tree_loading_deadline(),
@@ -1602,6 +1604,8 @@ impl RunLoop {
                     }
                 }
             }
+            // A terminal renders visual stills rather than interactive HTML documents.
+            RuntimeEvent::VisualDocumentFetched { .. } => {}
             RuntimeEvent::Issues(answer) => {
                 self.needs_redraw = true;
                 self.apply(ApplicationEvent::Issues(*answer), asks)?;

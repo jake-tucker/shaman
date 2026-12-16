@@ -14,7 +14,7 @@ use shaman_client_model::{
     forge_media::{ForgeMedia, ForgeMediaRequest},
     listing::SessionListRequest,
     model_picker::ModelListRequest,
-    visuals::VisualStillRequest,
+    visuals::{VisualDocumentRequest, VisualStillRequest},
     workspaces::{WorkspaceListRequest, WorkspaceResolutionSurface},
     worktree_picker::CheckoutRemovalId,
 };
@@ -329,6 +329,14 @@ pub enum RuntimeRequest {
         session: SessionReference,
         visual_id: VisualId,
     },
+    /// Fetch the immutable HTML document and all bound captured assets for one
+    /// published visual owned by `session`, answering with
+    /// [`crate::RuntimeEvent::VisualDocumentFetched`] under `request`.
+    FetchVisualDocument {
+        request: VisualDocumentRequest,
+        session: SessionReference,
+        visual_id: VisualId,
+    },
     /// Carry out what the Issues browser asks of the Server the ask names,
     /// answering with [`crate::RuntimeEvent::Issues`] under its number.
     Issues(shaman_client_model::issues::IssuesAsk),
@@ -540,6 +548,9 @@ pub struct Wants {
     /// The fetches of published visual still previews whose answers the Client
     /// still waits on; any other in flight is stopped.
     pub visual_stills: HashSet<VisualStillRequest>,
+    /// The fetches of published visual document + asset bundles whose answers
+    /// the Client still waits on; any other in flight is stopped.
+    pub visual_documents: HashSet<VisualDocumentRequest>,
     /// The Origins whose loss the Client holds back from the reader for a
     /// grace, each of which is answered once with
     /// [`crate::RuntimeEvent::GraceElapsed`].

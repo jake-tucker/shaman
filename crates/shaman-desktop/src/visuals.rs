@@ -1,14 +1,27 @@
-//! Published visual still-preview store and full-window viewer (`#1223`, `#1211`).
+//! Published visual still-preview store, reusable interactive hosting seam, and
+//! full-window viewer (`#1223`, `#1228`, `#1211`).
 //!
 //! Each published visual's still PNG is fetched strictly on demand from its
 //! owning Server (`GET /v1/sessions/{session_id}/visuals/{visual_id}/still` via
-//! [`RuntimeRequest::FetchVisualStill`]) when the reader opens it, held in a
-//! bounded in-memory byte cache ([`HeldImages`]), and decoded on the window's
-//! waker-backed Rune [`ImageCache`]. Nothing here lives in a static.
+//! [`RuntimeRequest::FetchVisualStill`]), held in a bounded in-memory byte
+//! cache ([`HeldImages`]), and decoded on the window's waker-backed Rune
+//! [`ImageCache`]. When the platform [`host::VisualHost`] is available and can
+//! enforce isolation, visible inline visuals also fetch their immutable HTML
+//! document and captured assets (`RuntimeRequest::FetchVisualDocument`), mount
+//! into a window-scoped Rune [`NativeView`], receive live CSS theme variable
+//! updates, and fall back cleanly to the stored still while loading or if
+//! isolation fails. Nothing here lives in a static.
 
+pub(crate) mod host;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos;
+pub(crate) mod theme_css;
+
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
-use rune::{Cursor, El, Icon, ImageCache, KeyEvent, Tx, col, el, row, text};
+use rune::{Cursor, El, Icon, ImageCache, KeyEvent, NativeView, Tx, Waker, col, el, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, ImageZoom, Kit, Preview,
     Spinner,
@@ -17,20 +30,26 @@ use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::forge_media::MediaRetry;
 use shaman_client_model::pictures::DEFAULT_PICTURE_CACHE_BYTES;
 use shaman_client_model::remotes::RemoteRenames;
-use shaman_client_model::transcript::TranscriptUnit;
+use shaman_client_model::transcript::{TranscriptUnit, UnitKey};
 use shaman_client_model::visuals::{
-    SessionVisuals, UnresolvedVisualReference, VisualStillBytes, VisualStillFailure,
+    MessageVisualSegmentKind, SessionVisuals, UnresolvedVisualReference, VisualDocumentBundle,
+    VisualDocumentFailure, VisualDocumentRequest, VisualStillBytes, VisualStillFailure,
     VisualStillRequest, is_shaman_visual_uri, may_mention_visual_uri, placed_visual_ids_in_message,
+    segment_agent_message_visuals,
 };
 use shaman_client_runtime::RuntimeRequest;
 use shaman_protocol::{
     MessageRole, PublishVisualResult, SessionReference, SessionTimestamp, VisualId,
+    VisualMeasurements,
 };
 
+use self::host::{HostedVisual, VisualHostAvailability, VisualInstanceEvent, VisualMountRequest};
+use self::theme_css::VisualThemeCss;
 use crate::chords::is_mac_quit_or_close;
 use crate::pictures::viewer;
 use crate::pictures::{Decoding, HeldImages, PictureState};
 use crate::run::Ask;
+use crate::theme::{self, Form, Styles, Theme};
 use crate::window::Window;
 
 /// Minus glyph for the visual viewer's zoom-out control.
@@ -70,6 +89,18 @@ pub(crate) fn inline_preview_key(card_key: &str) -> String {
     format!("{card_key}-preview")
 }
 
+/// Element key for the live interactive native view container inside visual
+/// card `card_key` once mounted and ready.
+pub(crate) fn inline_live_key(card_key: &str) -> String {
+    format!("{card_key}-live")
+}
+
+/// Element key for the `"Restart"` button inside a live interactive visual
+/// card keyed `card_key`.
+pub(crate) fn inline_restart_key(card_key: &str) -> String {
+    format!("{card_key}-restart")
+}
+
 /// Element key for the `"Try again"` button inside a failed inline visual card
 /// keyed `card_key`.
 pub(crate) fn inline_retry_key(card_key: &str) -> String {
@@ -107,17 +138,44 @@ pub(crate) fn parse_segment_index(segment: &str, unit_key: &str) -> Option<usize
         .flatten()
 }
 
-/// Whether `target_key` is a placed visual's `"Expand"` button belonging to
+/// Whether `target_key` is a placed visual's inline control button belonging to
 /// Transcript row/unit `row_key`.
 pub(crate) fn is_inline_control_key_for(row_key: &str, target_key: &str) -> bool {
     let Some(rest) = target_key
         .strip_prefix(row_key)
         .and_then(|rest| rest.strip_prefix("-visual-"))
-        .and_then(|rest| rest.strip_suffix("-expand"))
     else {
         return false;
     };
-    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+    const SUFFIXES: &[&str] = &["-expand", "-restart", "-retry"];
+    SUFFIXES.iter().any(|suffix| {
+        rest.strip_suffix(suffix)
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+/// Reserves measured `[width, height]` space for one inline visual card,
+/// respecting the transcript column width and fitting up to roughly one
+/// viewport height so taller content scrolls internally without layout shift.
+pub(crate) fn measured_inline_frame(
+    measurements: &VisualMeasurements,
+    viewport_height: f32,
+) -> [f32; 2] {
+    let transcript_max_w = (crate::transcript::COLUMN - 24.0).max(240.0);
+    let natural_w = measurements.viewport_width.max(240) as f32;
+    let natural_h = measurements
+        .content_height
+        .max(measurements.captured_height)
+        .max(120) as f32;
+    let width = natural_w.min(transcript_max_w);
+    let scaled_h = natural_h * (width / natural_w);
+    let viewport_cap_h = if viewport_height > 0.0 {
+        (viewport_height - crate::window::BAND - 140.0).clamp(240.0, 960.0)
+    } else {
+        540.0
+    };
+    let height = scaled_h.clamp(120.0, viewport_cap_h);
+    [width, height]
 }
 
 /// Element keys for the full-window visual still viewer.
@@ -146,14 +204,48 @@ pub(crate) struct VisualViewer {
     pub(crate) returns_to: Option<String>,
 }
 
-/// Window-owned published visual still cache, in-flight fetch tracking, and
-/// full-window still viewer state.
+/// One visible inline visual placement discovered in the Transcript.
+#[derive(Clone, Debug)]
+struct VisibleVisualCard {
+    card_key: String,
+    key: VisualKey,
+    title: String,
+    initial_size: [f32; 2],
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum LiveVisualStatus {
+    Loading,
+    Ready,
+    Failed(String),
+}
+
+struct LiveVisualInstance {
+    key: VisualKey,
+    slot: NativeView,
+    hosted: Option<Box<dyn HostedVisual>>,
+    status: LiveVisualStatus,
+}
+
+/// Window-owned published visual still cache, immutable document bundle cache,
+/// live interactive web view instances, and full-window still viewer state.
 pub(crate) struct VisualStore {
     held: HeldImages<VisualKey, VisualStillRequest>,
     failures: HashMap<VisualKey, (String, bool)>,
+    waker: Option<Waker>,
+    live_revision: u64,
+    next_doc_request: u64,
+    doc_in_flight: HashMap<VisualDocumentRequest, VisualKey>,
+    doc_pending_keys: HashSet<VisualKey>,
+    doc_bundles: HashMap<VisualKey, VisualDocumentBundle>,
+    doc_failures: HashMap<VisualKey, (String, bool)>,
+    visible_cards: Vec<VisibleVisualCard>,
+    live_instances: RefCell<HashMap<String, LiveVisualInstance>>,
+    current_theme: RefCell<Option<VisualThemeCss>>,
     pub(crate) viewer: Option<VisualViewer>,
     pub(crate) viewer_zoom: ImageZoom,
     pending_open: Option<VisualViewer>,
+    pending_restart: Option<String>,
 }
 
 impl Default for VisualStore {
@@ -171,9 +263,20 @@ impl VisualStore {
                 VisualStillRequest::numbered,
             ),
             failures: HashMap::new(),
+            waker: None,
+            live_revision: 0,
+            next_doc_request: 1,
+            doc_in_flight: HashMap::new(),
+            doc_pending_keys: HashSet::new(),
+            doc_bundles: HashMap::new(),
+            doc_failures: HashMap::new(),
+            visible_cards: Vec::new(),
+            live_instances: RefCell::new(HashMap::new()),
+            current_theme: RefCell::new(None),
             viewer: None,
             viewer_zoom: ImageZoom::new(),
             pending_open: None,
+            pending_restart: None,
         }
     }
 
@@ -184,8 +287,18 @@ impl VisualStore {
         self.held.attach_cache(cache);
     }
 
+    /// Attaches the window's Rune [`Waker`] during `AppSpec::setup` so async
+    /// native web view readiness and failure callbacks wake the frame loop.
+    pub(crate) fn attach_waker(&mut self, waker: Waker) {
+        self.waker = Some(waker);
+    }
+
     pub(crate) fn revision(&self) -> u64 {
-        self.held.revision()
+        self.held.revision().wrapping_add(self.live_revision)
+    }
+
+    fn bump_live_revision(&mut self) {
+        self.live_revision = self.live_revision.wrapping_add(1);
     }
 
     pub(crate) fn viewer_open(&self) -> bool {
@@ -199,6 +312,12 @@ impl VisualStore {
         self.held.awaited()
     }
 
+    /// Every in-flight visual document + asset fetch the window still awaits,
+    /// reported in `Wants::visual_documents`.
+    pub(crate) fn awaited_documents(&self) -> HashSet<VisualDocumentRequest> {
+        self.doc_in_flight.keys().copied().collect()
+    }
+
     pub(crate) fn state_of(&self, key: &VisualKey) -> PictureState<'_> {
         self.held.state_of(key)
     }
@@ -207,10 +326,76 @@ impl VisualStore {
         self.failures.get(key).map(|(message, _)| message.as_str())
     }
 
+    /// Returns the mounted Rune [`NativeView`] slot for `card_key` once its
+    /// isolated web view has finished loading and is ready to display.
+    pub(crate) fn live_slot_if_ready(&self, card_key: &str) -> Option<NativeView> {
+        let instances = self.live_instances.borrow();
+        let instance = instances.get(card_key)?;
+        (instance.status == LiveVisualStatus::Ready).then(|| instance.slot.clone())
+    }
+
+    /// Whether `card_key` currently has a ready live interactive instance.
+    pub(crate) fn has_live_instance(&self, card_key: &str) -> bool {
+        let instances = self.live_instances.borrow();
+        instances
+            .get(card_key)
+            .is_some_and(|instance| instance.status == LiveVisualStatus::Ready)
+    }
+
+    /// Synchronizes documented `--shaman-*` CSS variables to every mounted live
+    /// interactive visual whenever the viewing window's theme or light/dark
+    /// form changes, without reloading pages or losing interaction state.
+    pub(crate) fn sync_theme(&self, styles: &Styles, theme: Theme, form: Form) {
+        let unchanged = self.current_theme.borrow().as_ref().is_some_and(|current| {
+            current.theme_identity == theme.identity() && current.form == form
+        });
+        if unchanged {
+            return;
+        }
+        let next = VisualThemeCss::from_styles(styles, theme, form);
+        *self.current_theme.borrow_mut() = Some(next.clone());
+        let mut instances = self.live_instances.borrow_mut();
+        for instance in instances.values_mut() {
+            if let Some(hosted) = instance.hosted.as_mut() {
+                hosted.apply_theme(&next);
+            }
+        }
+    }
+
+    fn current_or_build_theme(&self, theme: Theme, form: Form) -> VisualThemeCss {
+        if let Some(current) = self.current_theme.borrow().as_ref() {
+            return current.clone();
+        }
+        let styles = theme::styles(theme, form);
+        let built = VisualThemeCss::from_styles(&styles, theme, form);
+        *self.current_theme.borrow_mut() = Some(built.clone());
+        built
+    }
+
     /// Ensures `key` is cached or queued to fetch from its owning Server.
     pub(crate) fn ensure_fetched(&mut self, key: VisualKey) -> Option<Ask> {
         let request = self.held.want(&key, SessionTimestamp(0))?;
         Some(Ask::Runtime(RuntimeRequest::FetchVisualStill {
+            request,
+            session: key.session,
+            visual_id: key.visual_id,
+        }))
+    }
+
+    /// Ensures `key`'s immutable HTML document and bound captured assets are
+    /// cached or queued to fetch from its owning Server.
+    pub(crate) fn ensure_document_fetched(&mut self, key: VisualKey) -> Option<Ask> {
+        if self.doc_bundles.contains_key(&key)
+            || self.doc_pending_keys.contains(&key)
+            || self.doc_failures.contains_key(&key)
+        {
+            return None;
+        }
+        let request = VisualDocumentRequest::numbered(self.next_doc_request);
+        self.next_doc_request = self.next_doc_request.wrapping_add(1).max(1);
+        self.doc_pending_keys.insert(key.clone());
+        self.doc_in_flight.insert(request, key.clone());
+        Some(Ask::Runtime(RuntimeRequest::FetchVisualDocument {
             request,
             session: key.session,
             visual_id: key.visual_id,
@@ -252,16 +437,49 @@ impl VisualStore {
         }
     }
 
+    /// Lands a completed document + asset bundle fetch from
+    /// [`RuntimeEvent::VisualDocumentFetched`].
+    pub(crate) fn finish_document_fetch(
+        &mut self,
+        request: VisualDocumentRequest,
+        result: Result<VisualDocumentBundle, VisualDocumentFailure>,
+    ) -> bool {
+        let Some(key) = self.doc_in_flight.remove(&request) else {
+            return false;
+        };
+        self.doc_pending_keys.remove(&key);
+        match result {
+            Ok(bundle) => {
+                self.doc_failures.remove(&key);
+                self.doc_bundles.insert(key, bundle);
+            }
+            Err(failure) => {
+                let transient = failure.is_transient();
+                self.doc_failures
+                    .insert(key, (failure.message().to_owned(), transient));
+            }
+        }
+        self.bump_live_revision();
+        true
+    }
+
     /// Checks background Rune decodes that completed since the last frame.
     pub(crate) fn poll_decoded(&mut self) -> bool {
         self.held.poll_decoded()
     }
 
-    /// Clears in-flight fetches, transient failures, and closes any open viewer
-    /// when a Server run ends.
+    /// Clears in-flight fetches, transient failures, live interactive
+    /// instances, and closes any open viewer when a Server run ends.
     pub(crate) fn end_run(&mut self) {
         self.held.end_run();
         self.failures.retain(|_, (_, transient)| !*transient);
+        self.doc_in_flight.clear();
+        self.doc_pending_keys.clear();
+        self.doc_failures.retain(|_, (_, transient)| !*transient);
+        if !self.live_instances.borrow().is_empty() {
+            self.live_instances.borrow_mut().clear();
+            self.bump_live_revision();
+        }
         self.close_viewer_quietly();
     }
 
@@ -279,6 +497,8 @@ impl VisualStore {
             self.failures.remove(&key);
             self.held.forget(&key);
         }
+        self.doc_failures
+            .retain(|key, (_, transient)| !(*transient && key.session == *session));
     }
 
     /// Clears transient (`Unanswered`) failures for every Session owned by
@@ -297,6 +517,8 @@ impl VisualStore {
             self.failures.remove(&key);
             self.held.forget(&key);
         }
+        self.doc_failures
+            .retain(|key, (_, transient)| !(*transient && key.session.origin == *origin));
     }
 
     pub(crate) fn close_viewer_quietly(&mut self) {
@@ -305,8 +527,9 @@ impl VisualStore {
         }
     }
 
-    /// Re-keys cached stills, in-flight fetches, recorded failures, and viewer
-    /// state when paired Remotes are renamed.
+    /// Re-keys cached stills, document bundles, in-flight fetches, recorded
+    /// failures, live instances, and viewer state when paired Remotes are
+    /// renamed.
     pub(crate) fn rename_origins(&mut self, renames: &RemoteRenames) {
         if renames.is_empty() {
             return;
@@ -322,6 +545,39 @@ impl VisualStore {
                 (key, entry)
             })
             .collect();
+        for key in self.doc_in_flight.values_mut() {
+            renames.apply_reference(&mut key.session);
+        }
+        self.doc_pending_keys = self
+            .doc_pending_keys
+            .drain()
+            .map(|mut key| {
+                renames.apply_reference(&mut key.session);
+                key
+            })
+            .collect();
+        self.doc_bundles = self
+            .doc_bundles
+            .drain()
+            .map(|(mut key, bundle)| {
+                renames.apply_reference(&mut key.session);
+                (key, bundle)
+            })
+            .collect();
+        self.doc_failures = self
+            .doc_failures
+            .drain()
+            .map(|(mut key, entry)| {
+                renames.apply_reference(&mut key.session);
+                (key, entry)
+            })
+            .collect();
+        for card in &mut self.visible_cards {
+            renames.apply_reference(&mut card.key.session);
+        }
+        for instance in self.live_instances.borrow_mut().values_mut() {
+            renames.apply_reference(&mut instance.key.session);
+        }
         if let Some(viewer) = &mut self.viewer {
             renames.apply_reference(&mut viewer.session);
         }
@@ -341,6 +597,26 @@ impl VisualStore {
         let key = VisualKey { session, visual_id };
         self.failures.remove(&key);
         self.held.seed_ready(key, bytes);
+    }
+
+    /// Seeds a ready immutable document + asset bundle for debug scenes and
+    /// headless tests.
+    #[cfg(any(debug_assertions, test))]
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "used by headless interactive visual tests")
+    )]
+    pub(crate) fn seed_document_ready(
+        &mut self,
+        session: SessionReference,
+        visual_id: VisualId,
+        bundle: VisualDocumentBundle,
+    ) {
+        let key = VisualKey { session, visual_id };
+        self.doc_failures.remove(&key);
+        self.doc_pending_keys.remove(&key);
+        self.doc_bundles.insert(key, bundle);
+        self.bump_live_revision();
     }
 
     #[cfg(test)]
@@ -437,6 +713,52 @@ impl Window {
         let _ = self.visuals.finish_fetch(request, result);
     }
 
+    /// Lands a completed immutable document + asset bundle fetch from the
+    /// runtime.
+    pub(crate) fn land_visual_document(
+        &mut self,
+        request: VisualDocumentRequest,
+        result: Result<VisualDocumentBundle, VisualDocumentFailure>,
+    ) {
+        let _ = self.visuals.finish_document_fetch(request, result);
+    }
+
+    /// Stages `card_key` and dispatches [`SemanticCommandId::VisualRestart`]
+    /// through [`Window::run_command`].
+    pub(crate) fn dispatch_visual_restart(&mut self, card_key: String, tx: &mut Tx) {
+        self.visuals.pending_restart = Some(card_key);
+        let _ = self.run_command(SemanticCommandId::VisualRestart, tx);
+    }
+
+    /// Executes [`SemanticCommandId::VisualRestart`] against the staged inline
+    /// visual card, reloading its published initial state and displaying the
+    /// stored still until ready again.
+    pub(crate) fn run_visual_restart_command(&mut self) -> bool {
+        let Some(card_key) = self.visuals.pending_restart.take() else {
+            return false;
+        };
+        let fallback_form = self.pinned().unwrap_or(Form::Light);
+        let theme_css = self
+            .visuals
+            .current_or_build_theme(self.theme, fallback_form);
+        let restarted = {
+            let mut instances = self.visuals.live_instances.borrow_mut();
+            if let Some(instance) = instances.get_mut(&card_key)
+                && let Some(hosted) = instance.hosted.as_mut()
+            {
+                hosted.restart(&theme_css);
+                instance.status = LiveVisualStatus::Loading;
+                true
+            } else {
+                false
+            }
+        };
+        if restarted {
+            self.visuals.bump_live_revision();
+        }
+        restarted
+    }
+
     /// Closes the visual still viewer and restores keyboard focus to the
     /// triggering control (or main foot).
     pub(crate) fn close_visual_viewer(&mut self, tx: &mut Tx) {
@@ -451,16 +773,132 @@ impl Window {
         }
     }
 
-    /// Advances background Rune image decodes and closes the viewer if the
-    /// open Session changed underneath it.
+    /// Advances background Rune image decodes, mounts ready interactive visual
+    /// documents into [`NativeView`] slots, drains web view lifecycle events,
+    /// and tears down instances when the host is unavailable or the open
+    /// Session changes.
     pub(crate) fn poll_visuals(&mut self) -> bool {
         let mut changed = self.visuals.poll_decoded();
+        let open_session = self.model.open().reference().cloned();
         if let Some(viewer) = self.visuals.viewer.as_ref()
-            && self.model.open().reference() != Some(&viewer.session)
+            && open_session.as_ref() != Some(&viewer.session)
         {
             self.visuals.close_viewer_quietly();
             changed = true;
         }
+
+        // Drop live instances belonging to a closed or switched Session.
+        {
+            let mut instances = self.visuals.live_instances.borrow_mut();
+            let before = instances.len();
+            instances.retain(|_, instance| open_session.as_ref() == Some(&instance.key.session));
+            if instances.len() != before {
+                drop(instances);
+                self.visuals.bump_live_revision();
+                changed = true;
+            }
+        }
+
+        if self.services.visual_host.availability() != VisualHostAvailability::Available {
+            if !self.visuals.live_instances.borrow().is_empty() {
+                self.visuals.live_instances.borrow_mut().clear();
+                self.visuals.bump_live_revision();
+                changed = true;
+            }
+            return changed;
+        }
+
+        // Mount newly ready visible cards that do not yet have a live instance.
+        let to_mount: Vec<(VisibleVisualCard, VisualDocumentBundle)> = {
+            let instances = self.visuals.live_instances.borrow();
+            self.visuals
+                .visible_cards
+                .iter()
+                .filter(|card| {
+                    open_session.as_ref() == Some(&card.key.session)
+                        && !instances.contains_key(&card.card_key)
+                })
+                .filter_map(|card| {
+                    let bundle = self.visuals.doc_bundles.get(&card.key)?.clone();
+                    Some((card.clone(), bundle))
+                })
+                .collect()
+        };
+
+        if !to_mount.is_empty() {
+            let fallback_form = self.pinned().unwrap_or(Form::Light);
+            let theme_css = self
+                .visuals
+                .current_or_build_theme(self.theme, fallback_form);
+            for (card, bundle) in to_mount {
+                let slot = NativeView::new();
+                let wake: Arc<dyn Fn() + Send + Sync> = self
+                    .visuals
+                    .waker
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(|| {}));
+                let request = VisualMountRequest {
+                    key: card.key.clone(),
+                    title: card.title,
+                    bundle,
+                    theme: theme_css.clone(),
+                    initial_size: card.initial_size,
+                };
+                let instance = match self.services.visual_host.mount(&slot, request, wake) {
+                    Ok(hosted) => LiveVisualInstance {
+                        key: card.key,
+                        slot,
+                        hosted: Some(hosted),
+                        status: LiveVisualStatus::Loading,
+                    },
+                    Err(reason) => LiveVisualInstance {
+                        key: card.key,
+                        slot,
+                        hosted: None,
+                        status: LiveVisualStatus::Failed(reason),
+                    },
+                };
+                self.visuals
+                    .live_instances
+                    .borrow_mut()
+                    .insert(card.card_key, instance);
+                self.visuals.bump_live_revision();
+                changed = true;
+            }
+        }
+
+        // Drain readiness / failure events from mounted web views.
+        let mut status_changed = false;
+        {
+            let mut instances = self.visuals.live_instances.borrow_mut();
+            for instance in instances.values_mut() {
+                let events = match instance.hosted.as_mut() {
+                    Some(hosted) => hosted.poll_events(),
+                    None => continue,
+                };
+                for event in events {
+                    match event {
+                        VisualInstanceEvent::Ready => {
+                            if instance.status != LiveVisualStatus::Ready {
+                                instance.status = LiveVisualStatus::Ready;
+                                status_changed = true;
+                            }
+                        }
+                        VisualInstanceEvent::Failed(reason) => {
+                            // Fail closed: tear down the native web view and fall back to the still.
+                            instance.hosted = None;
+                            instance.status = LiveVisualStatus::Failed(reason);
+                            status_changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if status_changed {
+            self.visuals.bump_live_revision();
+            changed = true;
+        }
+
         changed
     }
 
@@ -501,42 +939,57 @@ impl Window {
             .unwrap_or(false)
     }
 
-    /// Collects lazy [`RuntimeRequest::FetchVisualStill`] asks for every
-    /// resolved placed visual or unplaced fallback visual in or near the
-    /// Transcript's visible rows. Compact `publish_visual` Activity rows alone
-    /// stay strictly on-demand until pressed.
+    /// Collects lazy [`RuntimeRequest::FetchVisualStill`] (and, when the
+    /// platform interactive visual host is available,
+    /// [`RuntimeRequest::FetchVisualDocument`]) asks for every resolved placed
+    /// visual or unplaced fallback visual in or near the Transcript's visible
+    /// rows. Compact `publish_visual` Activity rows alone stay strictly
+    /// on-demand until pressed.
     pub(crate) fn collect_visible_visual_asks(&mut self, asks: &mut Vec<Ask>) {
-        if self.replier.is_none() {
-            return;
-        }
         let Some(session) = self.model.open().reference().cloned() else {
+            self.visuals.visible_cards.clear();
             return;
         };
         let Some(snapshot) = self.model.open().snapshot() else {
+            self.visuals.visible_cards.clear();
             return;
         };
         let visuals = SessionVisuals::of(snapshot);
         if visuals.is_empty() {
+            self.visuals.visible_cards.clear();
             return;
         }
         let row_count = self.model.transcript_rows().map_or(0, |rows| rows.len());
         let Some(range) = self.pictures.visible_row_range(&session, row_count) else {
             return;
         };
-        let mut needed: Vec<VisualId> = Vec::new();
+        let viewport_h = self.viewport[1];
+        let mut discovered: Vec<VisibleVisualCard> = Vec::new();
         for at in range {
             self.model.read_transcript_row(at, |units| {
                 for unit in units {
-                    collect_unit_visible_visuals(unit, &visuals, &mut needed);
+                    collect_unit_visible_visuals(
+                        unit,
+                        &session,
+                        &visuals,
+                        viewport_h,
+                        &mut discovered,
+                    );
                 }
             });
         }
-        for visual_id in needed {
-            let key = VisualKey {
-                session: session.clone(),
-                visual_id,
-            };
-            if let Some(ask) = self.visuals.ensure_fetched(key) {
+        self.visuals.visible_cards = discovered.clone();
+
+        if self.replier.is_none() {
+            return;
+        }
+        let host_available =
+            self.services.visual_host.availability() == VisualHostAvailability::Available;
+        for card in discovered {
+            if let Some(ask) = self.visuals.ensure_fetched(card.key.clone()) {
+                asks.push(ask);
+            }
+            if host_available && let Some(ask) = self.visuals.ensure_document_fetched(card.key) {
                 asks.push(ask);
             }
         }
@@ -558,30 +1011,62 @@ fn unit_has_visuals(unit: &TranscriptUnit<'_>, visuals: &SessionVisuals) -> bool
 
 fn collect_unit_visible_visuals(
     unit: &TranscriptUnit<'_>,
+    session: &SessionReference,
     visuals: &SessionVisuals,
-    out: &mut Vec<VisualId>,
+    viewport_height: f32,
+    out: &mut Vec<VisibleVisualCard>,
 ) {
     match unit {
-        TranscriptUnit::UnplacedVisual { visual, .. } => {
-            out.push(visual.visual_id.clone());
+        TranscriptUnit::UnplacedVisual {
+            activity, visual, ..
+        } => {
+            let unit_key = UnitKey::UnplacedVisual(activity.id()).to_string();
+            out.push(VisibleVisualCard {
+                card_key: inline_card_key(&unit_key, 0),
+                key: VisualKey {
+                    session: session.clone(),
+                    visual_id: visual.visual_id.clone(),
+                },
+                title: visual.title.clone(),
+                initial_size: measured_inline_frame(&visual.measurements, viewport_height),
+            });
         }
         TranscriptUnit::Message(message, _)
             if message.role == MessageRole::Agent && may_mention_visual_uri(&message.content) =>
         {
-            for id in placed_visual_ids_in_message(&message.content, visuals) {
-                out.push(id);
+            let unit_key = UnitKey::Message(message.id).to_string();
+            let mut visual_index = 0usize;
+            for segment in segment_agent_message_visuals(&message.content, visuals) {
+                if let MessageVisualSegmentKind::Visual(placed) = segment.kind {
+                    let card_key = inline_card_key(&unit_key, visual_index);
+                    visual_index += 1;
+                    out.push(VisibleVisualCard {
+                        card_key,
+                        key: VisualKey {
+                            session: session.clone(),
+                            visual_id: placed.visual.visual_id,
+                        },
+                        title: placed.label,
+                        initial_size: measured_inline_frame(
+                            &placed.visual.measurements,
+                            viewport_height,
+                        ),
+                    });
+                }
             }
         }
         TranscriptUnit::TurnMember(inner) => {
-            collect_unit_visible_visuals(inner, visuals, out);
+            collect_unit_visible_visuals(inner, session, visuals, viewport_height, out);
         }
         _ => {}
     }
 }
 
 /// Renders one inline placed visual (between Agent Message paragraphs) or one
-/// unplaced settled-Turn visual card with reserved measured dimensions, still
-/// preview, meaningful text alternative, and accessible `"Expand"` control.
+/// unplaced settled-Turn visual card with reserved measured dimensions, live
+/// isolated [`NativeView`] once ready (falling back to the stored still while
+/// loading or on unavailable/unsafe hosts), meaningful text alternative, and
+/// accessible controls.
 pub(crate) fn inline_card(
     card_key: &str,
     expand_key: &str,
@@ -595,11 +1080,9 @@ pub(crate) fn inline_card(
         session: session.clone(),
         visual_id: visual.visual_id.clone(),
     };
-    let natural_w = visual.measurements.viewport_width.max(240) as f32;
-    let natural_h = visual.measurements.captured_height.max(120) as f32;
-    let max_w = natural_w.min(crate::transcript::COLUMN - 24.0);
-    let preview_h = (natural_h * (max_w / natural_w)).clamp(120.0, 480.0);
+    let [max_w, preview_h] = measured_inline_frame(&visual.measurements, window.viewport[1]);
     let accessible_image_label = format!("{display_title} — {}", visual.description);
+    let live_slot = window.visuals.live_slot_if_ready(card_key);
 
     let open_session = session.clone();
     let open_visual = visual.clone();
@@ -623,9 +1106,13 @@ pub(crate) fn inline_card(
 
     let dimensions = format!(
         "{}×{} px",
-        visual.measurements.viewport_width, visual.measurements.captured_height
+        visual.measurements.viewport_width,
+        visual
+            .measurements
+            .content_height
+            .max(visual.measurements.captured_height)
     );
-    let header = row()
+    let mut header = row()
         .w_full()
         .min_w(0.0)
         .gap(8.0)
@@ -640,99 +1127,127 @@ pub(crate) fn inline_card(
                 .grow(1.0)
                 .min_w(0.0),
         )
-        .child(text(dimensions).font(kit.ty.small).color(kit.c.text_faint))
-        .child(expand);
+        .child(text(dimensions).font(kit.ty.small).color(kit.c.text_faint));
 
-    let preview_key = inline_preview_key(card_key);
-    let preview = match window.visuals.state_of(&key) {
-        PictureState::Ready(image) => {
-            let press_session = session.clone();
-            let press_visual = visual.clone();
-            let press_return = expand_key.to_owned();
-            el().key(preview_key)
-                .w_full()
-                .max_w(max_w)
-                .h(preview_h)
-                .radius(kit.radius.md)
-                .fill(kit.c.layer_02)
-                .pixels(image.pixels())
-                .role("image")
-                .label(accessible_image_label)
-                .cursor(Cursor::ZoomIn)
-                .preserve_focus_on_press(true)
-                .on_press(move |window: &mut Window, tx: &mut Tx| {
-                    window.dispatch_visual_open(
-                        press_session.clone(),
-                        press_visual.clone(),
-                        Some(press_return.clone()),
-                        tx,
-                    );
-                })
-        }
-        PictureState::Failed => {
-            let reason = window
-                .visuals
-                .failure_message(&key)
-                .unwrap_or("Could not load visual preview.")
-                .to_owned();
-            let retry_session = session.clone();
-            let retry_id = visual.visual_id.clone();
-            let retry = Button::new(crate::transcript::TRY_AGAIN)
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press(move |window: &mut Window| {
-                    window.retry_visual(retry_session.clone(), retry_id.clone());
-                })
-                .build(kit)
-                .key(inline_retry_key(card_key))
-                .tab_index(-1)
-                .preserve_focus_on_press(true);
-            col()
-                .key(preview_key)
-                .w_full()
-                .max_w(max_w)
-                .h(preview_h)
-                .center()
-                .gap(8.0)
-                .padding(12.0)
-                .radius(kit.radius.md)
-                .fill(kit.c.layer_02)
-                .role("group")
-                .label(accessible_image_label)
-                .child(
-                    text(reason)
-                        .font(kit.ty.small_medium)
-                        .color(kit.c.text_base)
-                        .wrap(),
-                )
-                .child(retry)
-        }
-        PictureState::Loading => {
-            let press_session = session.clone();
-            let press_visual = visual.clone();
-            let press_return = expand_key.to_owned();
-            col()
-                .key(preview_key)
-                .w_full()
-                .max_w(max_w)
-                .h(preview_h)
-                .center()
-                .radius(kit.radius.md)
-                .fill(kit.c.layer_02)
-                .role("image")
-                .label(accessible_image_label)
-                .busy(true)
-                .cursor(Cursor::ZoomIn)
-                .preserve_focus_on_press(true)
-                .on_press(move |window: &mut Window, tx: &mut Tx| {
-                    window.dispatch_visual_open(
-                        press_session.clone(),
-                        press_visual.clone(),
-                        Some(press_return.clone()),
-                        tx,
-                    );
-                })
-                .child(Spinner::new().size(16.0).color(kit.c.icon_muted).build(kit))
+    if window.visuals.has_live_instance(card_key) {
+        let restart_card = card_key.to_owned();
+        let restart = Button::new("Restart")
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press(move |window: &mut Window, tx: &mut Tx| {
+                window.dispatch_visual_restart(restart_card.clone(), tx);
+            })
+            .build(kit)
+            .key(inline_restart_key(card_key))
+            .label(format!("Restart visual: {display_title}"))
+            .tab_index(-1)
+            .preserve_focus_on_press(true);
+        header = header.child(restart);
+    }
+    header = header.child(expand);
+
+    let body = if let Some(slot) = live_slot {
+        el().key(inline_live_key(card_key))
+            .w_full()
+            .max_w(max_w)
+            .h(preview_h)
+            .radius(kit.radius.md)
+            .fill(kit.c.layer_02)
+            .role("region")
+            .label(accessible_image_label)
+            .native_view(&slot)
+    } else {
+        let preview_key = inline_preview_key(card_key);
+        match window.visuals.state_of(&key) {
+            PictureState::Ready(image) => {
+                let press_session = session.clone();
+                let press_visual = visual.clone();
+                let press_return = expand_key.to_owned();
+                el().key(preview_key)
+                    .w_full()
+                    .max_w(max_w)
+                    .h(preview_h)
+                    .radius(kit.radius.md)
+                    .fill(kit.c.layer_02)
+                    .pixels(image.pixels())
+                    .role("image")
+                    .label(accessible_image_label)
+                    .cursor(Cursor::ZoomIn)
+                    .preserve_focus_on_press(true)
+                    .on_press(move |window: &mut Window, tx: &mut Tx| {
+                        window.dispatch_visual_open(
+                            press_session.clone(),
+                            press_visual.clone(),
+                            Some(press_return.clone()),
+                            tx,
+                        );
+                    })
+            }
+            PictureState::Failed => {
+                let reason = window
+                    .visuals
+                    .failure_message(&key)
+                    .unwrap_or("Could not load visual preview.")
+                    .to_owned();
+                let retry_session = session.clone();
+                let retry_id = visual.visual_id.clone();
+                let retry = Button::new(crate::transcript::TRY_AGAIN)
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |window: &mut Window| {
+                        window.retry_visual(retry_session.clone(), retry_id.clone());
+                    })
+                    .build(kit)
+                    .key(inline_retry_key(card_key))
+                    .tab_index(-1)
+                    .preserve_focus_on_press(true);
+                col()
+                    .key(preview_key)
+                    .w_full()
+                    .max_w(max_w)
+                    .h(preview_h)
+                    .center()
+                    .gap(8.0)
+                    .padding(12.0)
+                    .radius(kit.radius.md)
+                    .fill(kit.c.layer_02)
+                    .role("group")
+                    .label(accessible_image_label)
+                    .child(
+                        text(reason)
+                            .font(kit.ty.small_medium)
+                            .color(kit.c.text_base)
+                            .wrap(),
+                    )
+                    .child(retry)
+            }
+            PictureState::Loading => {
+                let press_session = session.clone();
+                let press_visual = visual.clone();
+                let press_return = expand_key.to_owned();
+                col()
+                    .key(preview_key)
+                    .w_full()
+                    .max_w(max_w)
+                    .h(preview_h)
+                    .center()
+                    .radius(kit.radius.md)
+                    .fill(kit.c.layer_02)
+                    .role("image")
+                    .label(accessible_image_label)
+                    .busy(true)
+                    .cursor(Cursor::ZoomIn)
+                    .preserve_focus_on_press(true)
+                    .on_press(move |window: &mut Window, tx: &mut Tx| {
+                        window.dispatch_visual_open(
+                            press_session.clone(),
+                            press_visual.clone(),
+                            Some(press_return.clone()),
+                            tx,
+                        );
+                    })
+                    .child(Spinner::new().size(16.0).color(kit.c.icon_muted).build(kit))
+            }
         }
     };
 
@@ -748,7 +1263,7 @@ pub(crate) fn inline_card(
         .role("region")
         .label(display_title.to_owned())
         .child(header)
-        .child(preview)
+        .child(body)
         .child(
             text(visual.description.clone())
                 .key(inline_description_key(card_key))

@@ -1588,3 +1588,576 @@ fn transient_remote_visual_failure_retries_on_reconnect_while_permanent_failure_
         Some("This visual preview exceeds the 25 MiB visual size limit.")
     );
 }
+
+fn visual_document_fetches(
+    replies: &mut Replies,
+) -> Vec<(
+    shaman_client_model::visuals::VisualDocumentRequest,
+    SessionReference,
+    VisualId,
+)> {
+    asked(replies)
+        .into_iter()
+        .filter_map(|ask| match ask {
+            Ask::Runtime(RuntimeRequest::FetchVisualDocument {
+                request,
+                session,
+                visual_id,
+            }) => Some((request, session, visual_id)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn open_session_with_placed_visual(
+    measurements: VisualMeasurements,
+    configure: impl FnOnce(&crate::os::Recorded),
+) -> (
+    Opened,
+    Replies,
+    SessionReference,
+    shaman_protocol::MessageId,
+    VisualId,
+) {
+    let mut opened = crate::testing::opened();
+    configure(&opened.recorded);
+    let mut replies = running(&mut opened.rt);
+    asked(&mut replies);
+
+    let visual_id = VisualId::parse("vis_live0123456789abcdef0123456789ab").unwrap();
+    let session = fixtures::session();
+    let session_ref = SessionReference::new(Outlook::Local, session.id);
+    let mut snapshot = fixtures::snapshot(&session, "Interactive visual");
+    let turn = fixtures::turn(TurnStatus::Completed);
+    let turn_id = turn.id;
+    snapshot.turns.push(turn);
+    let output_json = format!(
+        concat!(
+            "{{\"visual_id\":\"{id}\",\"title\":\"Latency chart\",",
+            "\"description\":\"Interactive chart comparing build latencies across commits.\",",
+            "\"markdown_reference\":\"[Latency chart](shaman-visual://{id})\",",
+            "\"measurements\":{{\"viewport_width\":{vw},\"content_width\":{cw},",
+            "\"content_height\":{ch},\"captured_height\":{caph}}},",
+            "\"document_bytes\":4096,\"still_bytes\":24576}}"
+        ),
+        id = visual_id,
+        vw = measurements.viewport_width,
+        cw = measurements.content_width,
+        ch = measurements.content_height,
+        caph = measurements.captured_height,
+    );
+    let activity = Activity::ToolCall {
+        id: ActivityId::new(),
+        turn_id,
+        status: ActivityStatus::Completed,
+        name: PUBLISH_VISUAL_TOOL.to_owned(),
+        server: Some(BROKER_SERVER_NAME.to_owned()),
+        input: "{\"title\":\"Latency chart\"}".to_owned(),
+        input_truncated: false,
+        output: output_json,
+        output_truncated: false,
+        omitted_parts: 0,
+        read: None,
+        pictures: Vec::new(),
+        progress: None,
+    };
+    fixtures::act(&mut snapshot, activity);
+    let msg_id = fixtures::say(
+        &mut snapshot,
+        turn_id,
+        MessageRole::Agent,
+        MessageStatus::Completed,
+        &format!(
+            "Here is the interactive comparison:\n\n{}\n\nUse the filters to compare branches.",
+            visual_id.markdown_reference("Latency chart")
+        ),
+    );
+    let listed = fixtures::listed(&session, "Interactive visual");
+    opened.rt.update({
+        let reference = session_ref.clone();
+        move |window, _| {
+            fixtures::listing(window, vec![listed]);
+            window.open_session(reference);
+        }
+    });
+    hand(
+        &mut opened.rt,
+        RuntimeEvent::SessionAttached {
+            reference: session_ref.clone(),
+            snapshot: Box::new(snapshot),
+        },
+    );
+    settle(&mut opened.rt);
+    (opened, replies, session_ref, msg_id, visual_id)
+}
+
+fn sample_document_bundle() -> shaman_client_model::visuals::VisualDocumentBundle {
+    shaman_client_model::visuals::VisualDocumentBundle {
+        html: Arc::from(
+            b"<!doctype html><html><body><button id=\"b\">Filter</button><img src=\"assets/logo.png\"></body></html>"
+                .to_vec(),
+        ),
+        assets: Arc::from(vec![shaman_client_model::visuals::VisualCapturedAsset {
+            key: "assets/logo.png".to_owned(),
+            content_hash: "deadbeef".to_owned(),
+            mime_type: "image/png".to_owned(),
+            bytes: Arc::from(solid_png(16, 16, [0x11, 0x22, 0x33])),
+        }]),
+    }
+}
+
+#[test]
+fn interactive_visual_shows_still_while_loading_mounts_native_view_updates_theme_live_and_restarts()
+{
+    let measurements = VisualMeasurements {
+        viewport_width: 760,
+        content_width: 760,
+        content_height: 420,
+        captured_height: 420,
+        truncated: false,
+        horizontal_overflow: false,
+    };
+    let (mut opened, mut replies, session_ref, msg_id, visual_id) =
+        open_session_with_placed_visual(measurements, |_| {});
+
+    let msg_unit = UnitKey::Message(msg_id).to_string();
+    let card_key = inline_card_key(&msg_unit, 0);
+    let preview_key = inline_preview_key(&card_key);
+    let live_key = super::inline_live_key(&card_key);
+    let restart_key = super::inline_restart_key(&card_key);
+    let expand_key = inline_expand_key(&msg_unit, 0);
+
+    // Collect both the still fetch and the document+assets bundle fetch.
+    let mut still_req = None;
+    let mut doc_req = None;
+    for ask in asked(&mut replies) {
+        match ask {
+            Ask::Runtime(RuntimeRequest::FetchVisualStill {
+                request,
+                session,
+                visual_id: id,
+            }) => {
+                assert_eq!(session, session_ref);
+                assert_eq!(id, visual_id);
+                still_req = Some(request);
+            }
+            Ask::Runtime(RuntimeRequest::FetchVisualDocument {
+                request,
+                session,
+                visual_id: id,
+            }) => {
+                assert_eq!(session, session_ref);
+                assert_eq!(id, visual_id);
+                doc_req = Some(request);
+            }
+            _ => {}
+        }
+    }
+    let still_req = still_req.expect("still requested");
+    let doc_req = doc_req.expect("document bundle requested when visual host is available");
+
+    // Deliver the still first: displayed while the live page is still fetching and loading.
+    hand(
+        &mut opened.rt,
+        RuntimeEvent::VisualStillFetched {
+            request: still_req,
+            result: Ok(VisualStillBytes(Arc::from(solid_png(
+                760,
+                420,
+                [0x24, 0x5c, 0x99],
+            )))),
+        },
+    );
+    opened.rt.update(|w, _| w.visuals.wait_all_decoded());
+    settle(&mut opened.rt);
+
+    let still_el = element(&opened.rt, &preview_key);
+    assert_eq!(still_el.role, "image");
+    assert!(!still_el.busy);
+    assert!(
+        opened.rt.native_views().is_empty(),
+        "no native view while document is still fetching"
+    );
+    assert!(
+        find(&opened.rt, &restart_key).is_none(),
+        "Restart button is not shown before the live view is ready"
+    );
+    let reserved_rect = still_el.rect;
+
+    // Deliver the captured document + assets bundle: mounts in the VisualHost but stays on the
+    // stored still until the web view emits Ready.
+    let bundle = sample_document_bundle();
+    hand(
+        &mut opened.rt,
+        RuntimeEvent::VisualDocumentFetched {
+            request: doc_req,
+            result: Ok(bundle.clone()),
+        },
+    );
+    settle(&mut opened.rt);
+
+    let mounts = opened.recorded.visual_host.mounts();
+    assert_eq!(mounts.len(), 1);
+    assert_eq!(mounts[0].key.session, session_ref);
+    assert_eq!(mounts[0].key.visual_id, visual_id);
+    assert_eq!(mounts[0].title, "Latency chart");
+    assert_eq!(mounts[0].bundle, bundle);
+    assert!(
+        mounts[0].initial_size[0] <= crate::transcript::COLUMN - 24.0
+            && mounts[0].initial_size[1] >= 120.0
+    );
+    assert_eq!(mounts[0].themes.len(), 1);
+    assert_eq!(mounts[0].themes[0].appearance(), "light");
+    assert!(
+        opened.rt.native_views().is_empty(),
+        "stored still stays visible while mounted web view is still loading"
+    );
+    assert!(find(&opened.rt, &preview_key).is_some());
+
+    // Emit Ready from the web view: swaps into Rune's NativeView with zero layout shift and
+    // exposes accessible Expand + Restart controls alongside the text description.
+    opened
+        .recorded
+        .visual_host
+        .emit(mounts[0].id, super::host::VisualInstanceEvent::Ready);
+    settle(&mut opened.rt);
+
+    assert!(find(&opened.rt, &preview_key).is_none());
+    let live_el = element(&opened.rt, &live_key);
+    assert_eq!(live_el.role, "region");
+    assert!(
+        live_el
+            .label
+            .as_deref()
+            .is_some_and(|l| l.contains("Latency chart") && l.contains("Interactive chart")),
+        "live container keeps accessible label: {:?}",
+        live_el.label
+    );
+    assert_eq!(
+        live_el.rect[2].round(),
+        reserved_rect[2].round(),
+        "live width matches reserved still width (no layout shift)"
+    );
+    assert_eq!(
+        live_el.rect[3].round(),
+        reserved_rect[3].round(),
+        "live height matches reserved still height (no layout shift)"
+    );
+    let native_views = opened.rt.native_views();
+    assert_eq!(native_views.len(), 1);
+    assert_eq!(native_views[0].view_id, mounts[0].view_id);
+
+    let expand_btn = element(&opened.rt, &expand_key);
+    assert_eq!(expand_btn.role, "button");
+    assert_eq!(
+        expand_btn.label.as_deref(),
+        Some("Expand visual: Latency chart")
+    );
+    let restart_btn = element(&opened.rt, &restart_key);
+    assert_eq!(restart_btn.role, "button");
+    assert_eq!(
+        restart_btn.label.as_deref(),
+        Some("Restart visual: Latency chart")
+    );
+    assert!(
+        text_of(&opened.rt, &inline_description_key(&card_key))
+            .contains("Interactive chart comparing build latencies")
+    );
+
+    // Switching appearance to dark pushes updated documented CSS variables live WITHOUT
+    // remounting or restarting the visual.
+    land(
+        &mut opened.rt,
+        settings_as(|settings| {
+            settings.appearance.mode = shaman_protocol::AppearanceMode::Dark;
+        }),
+    );
+    settle(&mut opened.rt);
+
+    let after_theme = opened.recorded.visual_host.mounts();
+    assert_eq!(
+        after_theme.len(),
+        1,
+        "live theme change never remounts the web view"
+    );
+    assert!(
+        after_theme[0].restarts.is_empty(),
+        "live theme change never reloads the document"
+    );
+    assert_eq!(after_theme[0].themes.len(), 2);
+    assert_eq!(after_theme[0].themes[0].appearance(), "light");
+    assert_eq!(after_theme[0].themes[1].appearance(), "dark");
+    for &var in super::theme_css::DOCUMENTED_THEME_VARIABLES {
+        assert!(
+            after_theme[0].themes[1].get(var).is_some(),
+            "dark update includes {var}"
+        );
+    }
+    assert_ne!(
+        after_theme[0].themes[0].get("--shaman-bg"),
+        after_theme[0].themes[1].get("--shaman-bg")
+    );
+    assert_ne!(
+        after_theme[0].themes[0].get("--shaman-chart-1"),
+        after_theme[0].themes[1].get("--shaman-chart-1")
+    );
+
+    // Pressing Restart dispatches SemanticCommandId::VisualRestart, shows the still while
+    // reloading, and restores the live NativeView once Ready fires again.
+    press(&mut opened.rt, &restart_key);
+    settle(&mut opened.rt);
+
+    let after_restart = opened.recorded.visual_host.mounts();
+    assert_eq!(after_restart[0].restarts.len(), 1);
+    assert_eq!(after_restart[0].restarts[0].appearance(), "dark");
+    assert!(
+        opened.rt.native_views().is_empty(),
+        "stored still shows while restarted visual reloads"
+    );
+    assert!(find(&opened.rt, &preview_key).is_some());
+
+    opened
+        .recorded
+        .visual_host
+        .emit(mounts[0].id, super::host::VisualInstanceEvent::Ready);
+    settle(&mut opened.rt);
+    assert_eq!(opened.rt.native_views().len(), 1);
+}
+
+#[test]
+fn unavailable_or_unsafe_visual_host_fails_closed_to_still_preview() {
+    let measurements = VisualMeasurements {
+        viewport_width: 760,
+        content_width: 760,
+        content_height: 360,
+        captured_height: 360,
+        truncated: false,
+        horizontal_overflow: false,
+    };
+
+    // Case 1: Host reports Unavailable (e.g. unsupported OS or unsafe environment).
+    let (mut opened, mut replies, _session_ref, msg_id, _visual_id) =
+        open_session_with_placed_visual(measurements, |recorded| {
+            recorded.visual_host.set_availability(
+                super::host::VisualHostAvailability::Unavailable(
+                    "Interactive visual isolation is unavailable.".to_owned(),
+                ),
+            );
+        });
+    let all_asks = asked(&mut replies);
+    let still_req = all_asks.iter().find_map(|ask| match ask {
+        Ask::Runtime(RuntimeRequest::FetchVisualStill { request, .. }) => Some(*request),
+        _ => None,
+    });
+    let doc_asked = all_asks.iter().any(|ask| {
+        matches!(
+            ask,
+            Ask::Runtime(RuntimeRequest::FetchVisualDocument { .. })
+        )
+    });
+    assert!(
+        still_req.is_some(),
+        "still preview is still fetched on unavailable hosts"
+    );
+    assert!(
+        !doc_asked,
+        "document bundle is never fetched when host is unavailable"
+    );
+    assert!(opened.recorded.visual_host.mounts().is_empty());
+    assert!(opened.rt.native_views().is_empty());
+
+    hand(
+        &mut opened.rt,
+        RuntimeEvent::VisualStillFetched {
+            request: still_req.unwrap(),
+            result: Ok(VisualStillBytes(Arc::from(solid_png(
+                760,
+                360,
+                [0x2e, 0x7d, 0x5b],
+            )))),
+        },
+    );
+    opened.rt.update(|w, _| w.visuals.wait_all_decoded());
+    settle(&mut opened.rt);
+    let card_key = inline_card_key(&UnitKey::Message(msg_id).to_string(), 0);
+    assert_eq!(
+        element(&opened.rt, &inline_preview_key(&card_key)).role,
+        "image"
+    );
+    assert!(find(&opened.rt, &super::inline_live_key(&card_key)).is_none());
+
+    // Case 2: Host fails closed at mount time (e.g. WebKit/sandbox setup failure).
+    let (mut mount_fail, mut mf_replies, _, mf_msg, _) =
+        open_session_with_placed_visual(measurements, |recorded| {
+            recorded
+                .visual_host
+                .set_fail_mounts(Some("isolation unavailable".to_owned()));
+        });
+    let mf_doc_req = visual_document_fetches(&mut mf_replies)[0].0;
+    hand(
+        &mut mount_fail.rt,
+        RuntimeEvent::VisualDocumentFetched {
+            request: mf_doc_req,
+            result: Ok(sample_document_bundle()),
+        },
+    );
+    settle(&mut mount_fail.rt);
+    assert!(mount_fail.rt.native_views().is_empty());
+    let mf_card = inline_card_key(&UnitKey::Message(mf_msg).to_string(), 0);
+    assert!(find(&mount_fail.rt, &inline_preview_key(&mf_card)).is_some());
+    assert!(find(&mount_fail.rt, &super::inline_live_key(&mf_card)).is_none());
+
+    // Case 3: Host fails closed at runtime (e.g. content rule compilation failed or WebContent
+    // process crashed): tears down the native view and falls back to the stored still.
+    let (mut runtime_fail, mut rf_replies, _, rf_msg, _) =
+        open_session_with_placed_visual(measurements, |recorded| {
+            recorded.visual_host.set_auto_ready(true);
+        });
+    let rf_asks = asked(&mut rf_replies);
+    let rf_still = rf_asks
+        .iter()
+        .find_map(|ask| match ask {
+            Ask::Runtime(RuntimeRequest::FetchVisualStill { request, .. }) => Some(*request),
+            _ => None,
+        })
+        .unwrap();
+    let rf_doc = rf_asks
+        .iter()
+        .find_map(|ask| match ask {
+            Ask::Runtime(RuntimeRequest::FetchVisualDocument { request, .. }) => Some(*request),
+            _ => None,
+        })
+        .unwrap();
+    hand(
+        &mut runtime_fail.rt,
+        RuntimeEvent::VisualStillFetched {
+            request: rf_still,
+            result: Ok(VisualStillBytes(Arc::from(solid_png(
+                760,
+                360,
+                [0x44, 0x55, 0x66],
+            )))),
+        },
+    );
+    hand(
+        &mut runtime_fail.rt,
+        RuntimeEvent::VisualDocumentFetched {
+            request: rf_doc,
+            result: Ok(sample_document_bundle()),
+        },
+    );
+    runtime_fail.rt.update(|w, _| w.visuals.wait_all_decoded());
+    settle(&mut runtime_fail.rt);
+    assert_eq!(runtime_fail.rt.native_views().len(), 1);
+
+    runtime_fail.recorded.visual_host.emit(
+        0,
+        super::host::VisualInstanceEvent::Failed("content rule list failed".to_owned()),
+    );
+    settle(&mut runtime_fail.rt);
+
+    assert!(runtime_fail.rt.native_views().is_empty());
+    assert!(
+        runtime_fail.recorded.visual_host.mounts()[0].dropped,
+        "failed native web view is torn down immediately"
+    );
+    let rf_card = inline_card_key(&UnitKey::Message(rf_msg).to_string(), 0);
+    assert_eq!(
+        element(&runtime_fail.rt, &inline_preview_key(&rf_card)).role,
+        "image"
+    );
+}
+
+#[test]
+fn inline_visual_reserves_measured_space_respects_transcript_width_and_viewport_height_cap() {
+    // Wide & very tall visual: clamped to transcript width and ~one viewport height (scrolling
+    // internally beyond that).
+    let wide_tall = VisualMeasurements {
+        viewport_width: 1400,
+        content_width: 1400,
+        content_height: 2400,
+        captured_height: 2400,
+        truncated: false,
+        horizontal_overflow: false,
+    };
+    let [w, h] = super::measured_inline_frame(&wide_tall, 800.0);
+    assert!(
+        w <= crate::transcript::COLUMN - 24.0,
+        "width {w} respects transcript column"
+    );
+    assert!(
+        (240.0..=800.0).contains(&h),
+        "tall visual height {h} fits up to roughly one viewport"
+    );
+
+    // Compact visual: preserves its exact measured height without unnecessary stretching.
+    let compact = VisualMeasurements {
+        viewport_width: 600,
+        content_width: 600,
+        content_height: 280,
+        captured_height: 280,
+        truncated: false,
+        horizontal_overflow: false,
+    };
+    let [cw, ch] = super::measured_inline_frame(&compact, 800.0);
+    assert_eq!(cw, 600.0);
+    assert_eq!(ch, 280.0);
+
+    // Switching Sessions tears down active live visual instances cleanly.
+    let (mut opened, mut replies, _, _, _) = open_session_with_placed_visual(compact, |recorded| {
+        recorded.visual_host.set_auto_ready(true);
+    });
+    let doc_req = visual_document_fetches(&mut replies)[0].0;
+    hand(
+        &mut opened.rt,
+        RuntimeEvent::VisualDocumentFetched {
+            request: doc_req,
+            result: Ok(sample_document_bundle()),
+        },
+    );
+    settle(&mut opened.rt);
+    assert_eq!(opened.rt.native_views().len(), 1);
+    assert!(!opened.recorded.visual_host.mounts()[0].dropped);
+
+    opened.rt.update(|window, _| {
+        window.new_session();
+    });
+    settle(&mut opened.rt);
+    assert!(opened.rt.native_views().is_empty());
+    assert!(
+        opened.recorded.visual_host.mounts()[0].dropped,
+        "leaving the session tears down the live web view instance"
+    );
+}
+
+#[test]
+fn visual_store_seed_document_ready_mounts_live_view_without_server_run() {
+    let mut opened = crate::testing::opened();
+    opened.recorded.visual_host.set_auto_ready(true);
+    pose(&mut opened.rt, "visual-placed");
+    settle(&mut opened.rt);
+
+    let session = opened
+        .rt
+        .state
+        .model
+        .open()
+        .reference()
+        .cloned()
+        .expect("open session");
+    let placed_id =
+        VisualId::parse("vis_placed0123456789abcdef0123456789").expect("scene placed id");
+    opened.rt.update({
+        let session = session.clone();
+        let placed_id = placed_id.clone();
+        move |window, _| {
+            window
+                .visuals
+                .seed_document_ready(session, placed_id, sample_document_bundle());
+        }
+    });
+    settle(&mut opened.rt);
+
+    assert_eq!(opened.recorded.visual_host.mounts().len(), 1);
+    assert_eq!(opened.rt.native_views().len(), 1);
+}
