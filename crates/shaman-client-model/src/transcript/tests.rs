@@ -880,6 +880,7 @@ fn publish_visual_activity(
         omitted_parts: 0,
         read: None,
         pictures: Vec::new(),
+        progress: None,
     }
 }
 

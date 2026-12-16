@@ -463,6 +463,7 @@ pub(crate) const SCENES: &[Scene] = &[
                 omitted_parts: 0,
                 read: None,
                 pictures: Vec::new(),
+                progress: None,
             };
             fixtures::act(&mut snapshot, activity);
         }

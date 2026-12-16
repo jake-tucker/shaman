@@ -1038,6 +1038,7 @@ fn settled_turns_preserve_unplaced_visuals_outside_turn_cards_without_duplicates
             omitted_parts: 0,
             read: None,
             pictures: Vec::new(),
+            progress: None,
         });
         built
             .snapshot

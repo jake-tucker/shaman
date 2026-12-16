@@ -962,6 +962,7 @@ mod tests {
             omitted_parts: 0,
             read: None,
             pictures: Vec::new(),
+            progress: None,
         });
         snapshot
             .transcript

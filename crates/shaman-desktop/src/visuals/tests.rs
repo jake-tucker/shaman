@@ -451,6 +451,7 @@ fn push_published_visual(
         omitted_parts: 0,
         read: None,
         pictures: Vec::new(),
+        progress: None,
     };
     let activity_id = fixtures::act(snapshot, activity);
     (activity_id, id)
