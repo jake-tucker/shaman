@@ -177,6 +177,16 @@ pub const SHUTDOWN_OVERRUN: Duration = Duration::from_secs(5);
 
 /// Wall-clock intervals the server schedules against; injectable so tests can
 /// observe periodic behavior without waiting out production-scale delays.
+/// Shared injectable visual preview browser runner for [`ServerTimings`].
+#[derive(Clone)]
+pub struct SharedVisualPreviewRunner(pub Arc<dyn crate::visual_preview::VisualPreviewRunner>);
+
+impl std::fmt::Debug for SharedVisualPreviewRunner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SharedVisualPreviewRunner(..)")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ServerTimings {
     pub sse_keepalive_interval: Duration,
@@ -522,6 +532,11 @@ pub struct ServerTimings {
     /// The build the Server says it is, where a test stands it in for another build, as one an update moves to; the
     /// build of its own executable where none is given.
     pub build_identity: Option<String>,
+    /// Injectable headless browser runner for `preview_visual` (`None` uses the
+    /// real sandboxed Chrome Headless Shell managed beneath `data_dir`).
+    pub visual_preview_runner: Option<SharedVisualPreviewRunner>,
+    /// Execution timeout, concurrency cap, and expiry TTL for `preview_visual`.
+    pub visual_preview: crate::visual_preview::VisualPreviewConfig,
 }
 
 impl Default for ServerTimings {
@@ -620,6 +635,8 @@ impl Default for ServerTimings {
             wsl_supervisor: crate::wsl::WslSupervisorTimings::default(),
             wsl_env_binary: None,
             identity_test_override: None,
+            visual_preview_runner: None,
+            visual_preview: crate::visual_preview::VisualPreviewConfig::default(),
         }
     }
 }
@@ -1267,6 +1284,7 @@ pub struct RunningServer {
     workspace_reads: WorkspaceReads,
     /// How many outlines of its Session trees this Server has served.
     outlines_served: Arc<std::sync::atomic::AtomicU64>,
+    visual_previews: crate::visual_preview::VisualPreviewService,
     task: JoinHandle<Result<()>>,
     /// The Server's operations, which a test in the crate performs directly
     /// where no route yet reaches one.
@@ -1385,6 +1403,11 @@ impl RunningServer {
     }
     pub fn descriptor(&self) -> &RuntimeDescriptor {
         &self.descriptor
+    }
+
+    /// Server-owned unpublished visual preview store and service.
+    pub fn visual_previews(&self) -> &crate::visual_preview::VisualPreviewService {
+        &self.visual_previews
     }
 
     #[cfg(test)]
@@ -2794,6 +2817,41 @@ async fn started(
         apart: config.data_dir().join("pushes"),
         shutdown: git_action_shutdown,
     });
+    let visual_preview_runner: Arc<dyn crate::visual_preview::VisualPreviewRunner> =
+        match &timings.visual_preview_runner {
+            Some(runner) => Arc::clone(&runner.0),
+            None => Arc::new(crate::visual_preview::RealVisualPreviewRunner::new(
+                crate::preview_browser::PreviewBrowserManager::new(config.data_dir()),
+            )),
+        };
+    let visual_previews = crate::visual_preview::VisualPreviewService::new(
+        visual_preview_runner,
+        timings.clock.clone(),
+        timings.visual_preview,
+    );
+    sessions.set_visual_previews(visual_previews.clone());
+    if !timings.visual_preview.sweep_interval.is_zero() {
+        let sweep_previews = visual_previews.clone();
+        let sweep_clock = timings.clock.clone();
+        let sweep_interval = timings.visual_preview.sweep_interval;
+        let mut sweep_shutdown = provider_shutdown_rx.clone();
+        tokio::spawn(async move {
+            let interval_ms = u64::try_from(sweep_interval.as_millis())
+                .unwrap_or(u64::MAX)
+                .max(1);
+            loop {
+                let next = crate::protocol::SessionTimestamp(
+                    sweep_clock.now().0.saturating_add(interval_ms),
+                );
+                tokio::select! {
+                    () = crate::provider::wait_for_shutdown(&mut sweep_shutdown) => break,
+                    () = sweep_clock.sleep_until(next) => {
+                        sweep_previews.expire_abandoned();
+                    }
+                }
+            }
+        });
+    }
     let broker_routes = broker::router(
         broker_access,
         BrokerTools::new(
@@ -2809,6 +2867,7 @@ async fn started(
         })
         .placing_calls_within(timings.broker_call_placed_within)
         .with_clock(timings.clock.clone())
+        .with_visual_previews(visual_previews.clone())
         .with_forge(
             forge_standing,
             pull_requests.clone(),
@@ -3144,6 +3203,7 @@ async fn started(
             standing: registry_standing,
         },
         outlines_served,
+        visual_previews,
         task,
         #[cfg(test)]
         operations: tested_operations,

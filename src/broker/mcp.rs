@@ -242,6 +242,8 @@ fn calling_agent(meta: &RequestMetaObject) -> CallNames {
     let named = |key: &str| meta.get(key).and_then(Value::as_str);
     CallNames {
         agent: named("threadId").map(ProviderSubagentId::new),
+        root_session: named("sessionId").map(ProviderSubagentId::new),
+        malformed_agent: meta.get("threadId").is_some_and(|v| !v.is_string()),
         tool_use: TOOL_USE_KEYS.into_iter().find_map(named).map(str::to_owned),
     }
 }
@@ -382,6 +384,11 @@ impl ServerHandler for BrokerServer {
                 None,
             ));
         };
+        if tool.requires_certain_attribution()
+            && let Some(refusal) = caller.uncertain_attribution_refusal(tool.name())
+        {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(refusal)]).into());
+        }
         let call = ToolCall {
             caller,
             profile,
@@ -404,7 +411,15 @@ impl ServerHandler for BrokerServer {
             }
         };
         let result = match answered {
-            Ok(answer) => CallToolResult::structured(answer),
+            Ok(answer) => {
+                let mut result = CallToolResult::structured(answer.structured);
+                for image in answer.images {
+                    result
+                        .content
+                        .push(ContentBlock::image(image.base64_data, image.mime_type));
+                }
+                result
+            }
             Err(refusal) => CallToolResult::error(vec![ContentBlock::text(refusal.to_string())]),
         };
         Ok(result.into())

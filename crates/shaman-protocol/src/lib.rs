@@ -143,6 +143,7 @@ mod short_code;
 mod source_control;
 mod standing;
 mod usage_metrics;
+mod visual_preview;
 pub use crate::approval::{Approval, ApprovalOutcome, ApprovalSubject, CommandAction, Decision};
 pub use crate::questionnaire::{
     Answer, Question, QuestionAnswer, QuestionChoice, Questionnaire, QuestionnaireOutcome,
@@ -173,6 +174,7 @@ pub use short_code::*;
 pub use source_control::*;
 pub use standing::{SessionStanding, StandingReading, Waiting};
 pub use usage_metrics::*;
+pub use visual_preview::*;
 /// The response header naming a [`SessionError`]'s code beside its body, so
 /// an answer that carries no body, such as one to a `HEAD`, still says why it
 /// was refused.
@@ -5296,6 +5298,21 @@ impl Activity {
                 name,
                 ..
             } if server == BROKER_SERVER_NAME && name == WAIT_SUBAGENTS_TOOL
+        )
+    }
+
+    /// Whether this is a Tool Call of the Broker's [`PREVIEW_VISUAL_TOOL`],
+    /// which renders compact preview status and expandable diagnostics while
+    /// keeping raw HTML and unpublished image payloads out of normal tool
+    /// details.
+    pub fn is_visual_preview(&self) -> bool {
+        matches!(
+            self,
+            Self::ToolCall {
+                server: Some(server),
+                name,
+                ..
+            } if server == BROKER_SERVER_NAME && name == PREVIEW_VISUAL_TOOL
         )
     }
 

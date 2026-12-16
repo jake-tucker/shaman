@@ -782,6 +782,7 @@ pub(crate) fn detail(
             omitted_parts,
             ..
         } => {
+            let is_preview = activity.is_visual_preview();
             let tool = server
                 .as_ref()
                 .map_or_else(|| name.clone(), |server| format!("{server}/{name}"));
@@ -794,7 +795,13 @@ pub(crate) fn detail(
             if *input_truncated {
                 sections.push(prose(None, "Input truncated"));
             }
-            sections.push(output_section(*status, output));
+            let formatted_output = is_preview
+                .then(|| shaman_protocol::format_preview_visual_diagnostics(output))
+                .flatten();
+            sections.push(output_section(
+                *status,
+                formatted_output.as_deref().unwrap_or(output),
+            ));
             if *output_truncated {
                 sections.push(prose(None, "Output truncated"));
             }
@@ -808,7 +815,11 @@ pub(crate) fn detail(
                 ));
             }
             ActivityDetail {
-                title: name.clone(),
+                title: if is_preview {
+                    "Preview visual".to_owned()
+                } else {
+                    name.clone()
+                },
                 facts,
                 sections,
             }

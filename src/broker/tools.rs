@@ -27,6 +27,7 @@ mod session_moves;
 mod session_reading;
 mod settings;
 mod subagent_spawns;
+mod visuals;
 mod workspaces;
 
 pub(super) use forge::{ForgeTool, any_offered as any_forge_tool_offered};
@@ -93,6 +94,9 @@ pub(super) enum BrokerTool {
     /// Moved no further than where it works — and for a Sidekick, any other
     /// Session, on its own Server or a Remote, anywhere there.
     MoveSession,
+    /// Every Agent's: renders a self-contained inline HTML document privately
+    /// in isolated sandboxed Chrome Headless Shell on the owning Server.
+    PreviewVisual,
     /// A Sidekick's: the Sessions on its own Server, a Remote, or Everywhere,
     /// as compact rows.
     ListSessions,
@@ -142,8 +146,8 @@ impl BrokerTool {
     /// Every Tool, in the order `tools/list` lists those a caller is offered:
     /// every Agent's first, then a Sidekick's own, then those reaching a
     /// Forge.
-    pub(super) const ALL: [Self; 50] = {
-        let mut all = [Self::ListProviders; 50];
+    pub(super) const ALL: [Self; 51] = {
+        let mut all = [Self::ListProviders; 51];
         let mut at = 0;
         while at < Self::OWN.len() {
             all[at] = Self::OWN[at];
@@ -157,7 +161,7 @@ impl BrokerTool {
     };
 
     /// Those that work across Shaman itself.
-    const OWN: [Self; 26] = [
+    const OWN: [Self; 27] = [
         Self::ListProviders,
         Self::SpawnSubagent,
         Self::ReadSubagent,
@@ -167,6 +171,7 @@ impl BrokerTool {
         Self::ListWorkspaces,
         Self::ListRemotes,
         Self::MoveSession,
+        Self::PreviewVisual,
         Self::ListSessions,
         Self::ReadSession,
         Self::SendPrompt,
@@ -220,6 +225,7 @@ impl BrokerTool {
             | Self::ListWorkspaces
             | Self::ListRemotes
             | Self::MoveSession
+            | Self::PreviewVisual
             | Self::Forge(_) => false,
         }
     }
@@ -260,6 +266,7 @@ impl BrokerTool {
             | Self::WaitSubagents
             | Self::StopSubagent
             | Self::ListRemotes
+            | Self::PreviewVisual
             | Self::ListSettings
             | Self::DescribeSetting
             | Self::SetSetting
@@ -298,6 +305,7 @@ impl BrokerTool {
             | Self::WaitSubagents
             | Self::StopSubagent
             | Self::ListRemotes
+            | Self::PreviewVisual
             | Self::ListSettings
             | Self::DescribeSetting
             | Self::SetSetting
@@ -322,7 +330,8 @@ impl BrokerTool {
             | Self::WaitSubagents
             | Self::StopSubagent
             | Self::ListWorkspaces
-            | Self::MoveSession => true,
+            | Self::MoveSession
+            | Self::PreviewVisual => true,
             Self::ListSessions
             | Self::ReadSession
             | Self::SendPrompt
@@ -360,6 +369,7 @@ impl BrokerTool {
             Self::WaitSubagents => crate::protocol::WAIT_SUBAGENTS_TOOL,
             Self::StopSubagent => "stop_subagent",
             Self::MoveSession => "move_session",
+            Self::PreviewVisual => crate::protocol::PREVIEW_VISUAL_TOOL,
             Self::ListSessions => "list_sessions",
             Self::ReadSession => "read_session",
             Self::SendPrompt => "send_prompt",
@@ -402,6 +412,7 @@ impl BrokerTool {
             | Self::AnswerQuestionnaire
             | Self::ListWorkspaces
             | Self::MoveSession
+            | Self::PreviewVisual
             | Self::SetWorkspaceDescription
             | Self::CloneWorkspace
             | Self::ListRemotes
@@ -424,6 +435,19 @@ impl BrokerTool {
         self.affects_a_subagent_row()
     }
 
+    /// Whether returned MCP image blocks from this Tool stay private to the
+    /// authoring workflow and must not be persisted as normal Tool Call
+    /// Pictures in the Transcript.
+    pub(super) const fn withholds_returned_pictures(self) -> bool {
+        matches!(self, Self::PreviewVisual)
+    }
+
+    /// Whether invoking this Tool requires confirmed Session attribution (never
+    /// falling back to a parent Session when attribution is uncertain).
+    pub(super) const fn requires_certain_attribution(self) -> bool {
+        matches!(self, Self::PreviewVisual)
+    }
+
     pub(super) fn title(self) -> &'static str {
         match self {
             Self::ListProviders => "List Providers",
@@ -433,6 +457,7 @@ impl BrokerTool {
             Self::WaitSubagents => "Wait on Subagents",
             Self::StopSubagent => "Stop Subagent",
             Self::MoveSession => "Move Session",
+            Self::PreviewVisual => "Preview Visual",
             Self::ListSessions => "List Sessions",
             Self::ReadSession => "Read Session",
             Self::SendPrompt => "Send Prompt",
@@ -475,6 +500,7 @@ impl BrokerTool {
                 BrokerRole::Sidekick => session_moves::SIDEKICK_DESCRIPTION,
                 BrokerRole::Agent | BrokerRole::PeersSubagent => session_moves::DESCRIPTION,
             },
+            Self::PreviewVisual => visuals::DESCRIPTION,
             Self::ListSessions => session_listing::DESCRIPTION,
             Self::ReadSession => session_reading::DESCRIPTION,
             Self::SendPrompt => session_acts::SEND_PROMPT_DESCRIPTION,
@@ -586,6 +612,7 @@ impl BrokerTool {
                 "additionalProperties": false,
             }),
             Self::MoveSession => session_moves::input_schema(profile.role()),
+            Self::PreviewVisual => visuals::input_schema(),
             Self::ListSessions => session_listing::input_schema(),
             Self::ReadSession => session_reading::input_schema(),
             Self::SendPrompt => session_acts::send_prompt_schema(),
@@ -623,6 +650,7 @@ impl BrokerTool {
             Self::AnswerQuestionnaire => {
                 Cow::Owned(session_acts::recorded_answer_arguments(arguments))
             }
+            Self::PreviewVisual => Cow::Owned(visuals::recorded_preview_arguments(arguments)),
             Self::ListProviders
             | Self::SpawnSubagent
             | Self::ReadSubagent
@@ -665,7 +693,8 @@ impl BrokerTool {
             | Self::ListSettings
             | Self::DescribeSetting
             | Self::SearchMemory
-            | Self::RecallMemory => true,
+            | Self::RecallMemory
+            | Self::PreviewVisual => true,
             Self::SpawnSubagent
             | Self::SendToSubagent
             | Self::StopSubagent
@@ -708,7 +737,8 @@ impl BrokerTool {
             | Self::SendPrompt
             | Self::AnswerQuestionnaire
             | Self::CloneWorkspace
-            | Self::StoreMemory => false,
+            | Self::StoreMemory
+            | Self::PreviewVisual => false,
             Self::Forge(tool) => tool.is_idempotent(),
             _ => true,
         }
@@ -946,6 +976,35 @@ pub(super) struct ToolProgress {
 pub(super) type ProgressReporter =
     Box<dyn Fn(ToolProgress) -> BoxFuture<'static, ()> + Send + Sync>;
 
+/// An image block returned beside structured JSON in a Broker Tool's answer.
+#[derive(Debug)]
+pub(super) struct ToolImage {
+    pub(super) base64_data: String,
+    pub(super) mime_type: &'static str,
+}
+
+/// The answer returned by a Broker Tool call: always carries structured JSON,
+/// and may carry additional MCP image content blocks (for example, the PNG
+/// screenshot from `preview_visual`).
+#[derive(Debug)]
+pub(super) struct ToolAnswer {
+    pub(super) structured: Value,
+    pub(super) images: Vec<ToolImage>,
+}
+
+impl ToolAnswer {
+    pub(super) fn structured(structured: Value) -> Self {
+        Self {
+            structured,
+            images: Vec::new(),
+        }
+    }
+
+    pub(super) fn with_images(structured: Value, images: Vec<ToolImage>) -> Self {
+        Self { structured, images }
+    }
+}
+
 /// Why a Tool refused a call, in words the calling Agent reads.
 #[derive(Debug, Eq, PartialEq)]
 pub(super) struct ToolRefusal(String);
@@ -984,6 +1043,7 @@ pub(crate) struct BrokerTools {
     /// without one, whose callers then reach none.
     standing: Option<ForgeStanding>,
     forge: Option<forge::ForgeServices>,
+    visual_previews: Option<crate::visual_preview::VisualPreviewService>,
 }
 
 impl BrokerTools {
@@ -1005,7 +1065,17 @@ impl BrokerTools {
             placed_within: PLACED_WITHIN,
             standing: None,
             forge: None,
+            visual_previews: None,
         }
+    }
+
+    /// Serves isolated HTML visual previews through `visual_previews`.
+    pub(crate) fn with_visual_previews(
+        mut self,
+        visual_previews: crate::visual_preview::VisualPreviewService,
+    ) -> Self {
+        self.visual_previews = Some(visual_previews);
+        self
     }
 
     /// Offers the Tools reaching a Forge to whom `standing` finds may have
@@ -1109,7 +1179,7 @@ impl BrokerTools {
         &self,
         tool: BrokerTool,
         call: ToolCall,
-    ) -> Result<Value, ToolRefusal> {
+    ) -> Result<ToolAnswer, ToolRefusal> {
         tracing::debug!(
             tool = tool.name(),
             session_id = %call.caller.session_id(),
@@ -1117,9 +1187,10 @@ impl BrokerTools {
         );
         match (tool, self.held_call(tool, &call).await?) {
             (tool, HeldCall::AsAsked) => self.answer(tool, call).await,
-            (BrokerTool::ListSessions, HeldCall::ListingThisServerAlone(limit)) => {
-                self.list_sessions(&call, Some(limit)).await
-            }
+            (BrokerTool::ListSessions, HeldCall::ListingThisServerAlone(limit)) => self
+                .list_sessions(&call, Some(limit))
+                .await
+                .map(ToolAnswer::structured),
             // A listing that cannot be narrowed so is refused its Remotes.
             (_, HeldCall::ListingThisServerAlone(limit)) => {
                 Err(ToolRefusal::new(limit.refuses_a_remote()))
@@ -1128,8 +1199,22 @@ impl BrokerTools {
     }
 
     /// Answers a call nothing holds back, as it was asked.
-    async fn answer(&self, tool: BrokerTool, call: ToolCall) -> Result<Value, ToolRefusal> {
+    async fn answer(&self, tool: BrokerTool, call: ToolCall) -> Result<ToolAnswer, ToolRefusal> {
+        if tool == BrokerTool::PreviewVisual {
+            return self.preview_visual(call).await;
+        }
+        self.answer_structured(tool, call)
+            .await
+            .map(ToolAnswer::structured)
+    }
+
+    async fn answer_structured(
+        &self,
+        tool: BrokerTool,
+        call: ToolCall,
+    ) -> Result<Value, ToolRefusal> {
         match tool {
+            BrokerTool::PreviewVisual => unreachable!("handled in answer()"),
             BrokerTool::ListProviders => self.list_providers(&call).await,
             BrokerTool::SpawnSubagent => self.spawn_subagent(call).await,
             BrokerTool::ReadSubagent => self.read_subagent(call).await,
@@ -2980,6 +3065,7 @@ mod tests {
             "stop_subagent",
             "list_workspaces",
             "move_session",
+            "preview_visual",
         ];
         assert_eq!(
             BrokerTool::offered_to(BrokerProfile::SIDEKICK).collect::<Vec<_>>(),
@@ -3003,6 +3089,7 @@ mod tests {
                 "list_workspaces",
                 "list_remotes",
                 "move_session",
+                "preview_visual",
             ]
         );
         for confined in [

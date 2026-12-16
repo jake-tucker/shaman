@@ -583,13 +583,34 @@ pub(crate) struct BrokerCaller {
     /// Why it may be a native Subagent of the Session it stands for, where that
     /// cannot be told.
     unplaced: Option<Unplaced>,
+    /// Why a Codex-style thread-attributed call could not be placed with
+    /// certainty onto a known Session on this connection.
+    uncertain_thread: Option<UncertainThread>,
+}
+
+/// Why a call's calling Session could not be confirmed with certainty on a
+/// thread-attributed connection (such as Codex).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UncertainThread {
+    /// `_meta.threadId` named a thread that is neither the root session's own
+    /// confirmed thread nor any known native Subagent riding this connection.
+    UnknownThread,
+    /// `_meta.threadId` was present but not a string.
+    MalformedThread,
+    /// A native Subagent is at work on this shared connection and the call did
+    /// not identify which thread made it.
+    MissingWhileSubagentActive,
 }
 
 /// How a call names the Agent that made it.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct CallNames {
-    /// By its Provider's own identity for that Agent.
+    /// By its Provider's own identity for that Agent (`_meta.threadId`).
     pub(crate) agent: Option<ProviderSubagentId>,
+    /// By the root session thread id sent beside `agent` (`_meta.sessionId`).
+    pub(crate) root_session: Option<ProviderSubagentId>,
+    /// Whether `_meta.threadId` was present with a non-string value.
+    pub(crate) malformed_agent: bool,
     /// By the tool use the call is, which its Provider's own stream places.
     pub(crate) tool_use: Option<String>,
 }
@@ -648,6 +669,48 @@ impl BrokerCaller {
         self.unplaced
     }
 
+    /// Refusal message when `tool` requires certain Session attribution and
+    /// Shaman could not confirm which Session on this connection made the call.
+    pub(crate) fn uncertain_attribution_refusal(self, tool: &str) -> Option<String> {
+        if let Some(unplaced) = self.unplaced {
+            let name = unplaced.harness.name;
+            let (since, until) = if unplaced.named {
+                (
+                    format!("{name} has yet to say which session made this tool call"),
+                    "Call it again".to_owned(),
+                )
+            } else {
+                (
+                    format!("{name} did not say which of your tool calls it was"),
+                    format!(
+                        "Call it again once none of your own subagents is at work, or have the \
+                         user {}",
+                        unplaced.harness.remedy
+                    ),
+                )
+            };
+            return Some(format!(
+                "{tool} was not done: Shaman could not confirm which session made this call, \
+                 since {since}. {until}."
+            ));
+        }
+        let reason = match self.uncertain_thread? {
+            UncertainThread::UnknownThread => {
+                "the call named a thread that is neither this session's confirmed thread nor a \
+                 known native subagent riding this connection"
+            }
+            UncertainThread::MalformedThread => "the call carried an invalid thread identifier",
+            UncertainThread::MissingWhileSubagentActive => {
+                "a native subagent is at work on this connection and the call did not identify \
+                 which thread made it"
+            }
+        };
+        Some(format!(
+            "{tool} was not done: Shaman could not confirm which session made this call because \
+             {reason}."
+        ))
+    }
+
     /// What the calling Agent is to the Broker.
     pub(crate) fn role(self) -> BrokerRole {
         self.role
@@ -683,9 +746,51 @@ impl BrokerCaller {
                     role: self.role.beneath(),
                     delegates_as: session_id,
                     unplaced: None,
+                    uncertain_thread: None,
                 }
             }
             None => self,
+        }
+    }
+
+    /// Attributes a call on a connection that does not undertake tool-use
+    /// matching (such as Codex), recording [`UncertainThread`] whenever the
+    /// calling session cannot be confirmed with certainty so tools like
+    /// `preview_visual` never leak into a parent or wrong session.
+    fn attributed_with_certainty(self, names: &CallNames, sessions: &SessionStore) -> Self {
+        if names.malformed_agent {
+            return Self {
+                uncertain_thread: Some(UncertainThread::MalformedThread),
+                ..self
+            };
+        }
+        if let Some(agent) = names.agent.as_ref() {
+            let found = self.attributed(Some(agent), sessions);
+            if found.session_id != self.session_id {
+                return found;
+            }
+            // The thread is not a known native subagent. It is confirmed as
+            // the root session only when `_meta.sessionId` matches `threadId`.
+            if names.root_session.as_ref() == Some(agent) {
+                return Self {
+                    uncertain_thread: None,
+                    ..self
+                };
+            }
+            return Self {
+                uncertain_thread: Some(UncertainThread::UnknownThread),
+                ..self
+            };
+        }
+        if sessions.has_native_subagent_at_work(self.session_id) {
+            return Self {
+                uncertain_thread: Some(UncertainThread::MissingWhileSubagentActive),
+                ..self
+            };
+        }
+        Self {
+            uncertain_thread: None,
+            ..self
         }
     }
 
@@ -714,7 +819,7 @@ impl BrokerCaller {
         within: Duration,
     ) -> Self {
         let Some(harness) = calls.undertaken() else {
-            return self.attributed(names.agent.as_ref(), sessions);
+            return self.attributed_with_certainty(names, sessions);
         };
         let has_one_at_work = || {
             sessions.has_native_subagent_at_work(self.session_id)
@@ -771,6 +876,7 @@ impl BrokerCaller {
         Self {
             role: self.role.beneath(),
             unplaced: Some(Unplaced { harness, named }),
+            uncertain_thread: None,
             ..self
         }
     }
@@ -929,6 +1035,7 @@ impl BrokerAccess {
                         role,
                         delegates_as: session_id,
                         unplaced: None,
+                        uncertain_thread: None,
                     },
                     note: match terms.instructions {
                         McpInstructions::Brief => None,
@@ -1140,6 +1247,7 @@ mod tests {
                 role: BrokerRole::Agent,
                 delegates_as: session_id,
                 unplaced: None,
+                uncertain_thread: None,
             }),
             "the authentication scheme is matched regardless of case"
         );
@@ -1175,6 +1283,7 @@ mod tests {
                 role: BrokerRole::Agent,
                 delegates_as: session_id,
                 unplaced: None,
+                uncertain_thread: None,
             }),
             "retiring one connection's token leaves the next one's live"
         );

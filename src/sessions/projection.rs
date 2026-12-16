@@ -168,6 +168,9 @@ impl SessionStoreState {
             );
         }
         let update = record.commit(storage, revision, updated_at)?;
+        if turn_settled && let Some(previews) = &self.visual_previews {
+            previews.discard_for_session(session_id);
+        }
         let standing_inputs = record.summary.standing_inputs.clone();
         self.follow_stopped_messages(session_id, &update.changes);
         self.follow_agent_closings(session_id, &update.changes);

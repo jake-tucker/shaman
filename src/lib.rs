@@ -50,6 +50,7 @@ mod terminal;
 mod theme;
 pub mod tui;
 pub mod updater;
+pub mod visual_preview;
 pub mod wsl;
 pub mod wsl_helpers;
 

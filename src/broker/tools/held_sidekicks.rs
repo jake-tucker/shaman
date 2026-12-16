@@ -55,7 +55,8 @@ impl BrokerTool {
             Self::SpawnSubagent
             | Self::ListRemotes
             | Self::ListProviders
-            | Self::ListWorkspaces => WhileHeld::Stays,
+            | Self::ListWorkspaces
+            | Self::PreviewVisual => WhileHeld::Stays,
             // The Subagents beneath the caller, wherever they work.
             Self::ReadSubagent
             | Self::SendToSubagent

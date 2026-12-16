@@ -411,6 +411,12 @@ pub async fn tells_a_native_subagent_by_its_tool_use(
         .refusal("move_session", json!({ "directory": "." }))
         .await;
     assert!(refused.contains("could not tell whether you"), "{refused}");
+    // Session-scoped preview_visual requires certain attribution even though
+    // both parent and native subagent are offered it.
+    let refused = nobody
+        .refusal("preview_visual", json!({ "html": "<p>Ambiguous</p>" }))
+        .await;
+    assert!(refused.contains("could not tell whether you"), "{refused}");
     // Nor is one that names a tool use called already, as whoever saw it might.
     let refused = by(own, 1)
         .await

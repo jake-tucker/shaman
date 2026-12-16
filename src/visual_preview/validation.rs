@@ -1,0 +1,396 @@
+//! Input validation for inline HTML previews: size caps, viewport bounds, and
+//! static rejection of viewport-height sizing feedback loops.
+
+use super::{MAX_INLINE_HTML_BYTES, MAX_VIEWPORT_WIDTH_PX, MIN_VIEWPORT_WIDTH_PX, PreviewError};
+
+/// Viewport-height-dependent CSS units that create resizing feedback loops when
+/// a visual's container sizes to its rendered content height.
+const VIEWPORT_HEIGHT_UNITS: [&str; 10] = [
+    "dvh", "svh", "lvh", "vh", "dvb", "svb", "lvb", "vb", "vmin", "vmax",
+];
+
+/// Validates inline HTML content and viewport width before launching any
+/// browser work.
+pub(crate) fn validate_inline_request(html: &str, viewport_width: u32) -> Result<(), PreviewError> {
+    if !(MIN_VIEWPORT_WIDTH_PX..=MAX_VIEWPORT_WIDTH_PX).contains(&viewport_width) {
+        return Err(PreviewError::InvalidInput(format!(
+            "viewport_width must be between {MIN_VIEWPORT_WIDTH_PX} and {MAX_VIEWPORT_WIDTH_PX} \
+             CSS pixels; got {viewport_width}."
+        )));
+    }
+    if html.trim().is_empty() {
+        return Err(PreviewError::InvalidInput(
+            "html must be a non-empty inline HTML document.".to_owned(),
+        ));
+    }
+    let bytes = html.len();
+    if bytes > MAX_INLINE_HTML_BYTES {
+        return Err(PreviewError::HtmlTooLarge {
+            bytes,
+            limit: MAX_INLINE_HTML_BYTES,
+        });
+    }
+    if let Some(offending) = find_viewport_height_unit_in_html(html) {
+        return Err(PreviewError::ViewportHeightFeedbackLoop {
+            detail: format!(
+                "CSS uses viewport-height unit `{offending}`, which causes resizing feedback loops \
+                 when visuals auto-size to their content height"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Scans `<style>` blocks and inline `style="..."` / `style='...'` attributes
+/// for CSS viewport-height units (`vh`, `dvh`, `svh`, `lvh`, `vb`, `dvb`,
+/// `svb`, `lvb`, `vmin`, `vmax`), ignoring ordinary prose and quoted strings.
+pub(crate) fn find_viewport_height_unit_in_html(html: &str) -> Option<String> {
+    let bytes = html.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+
+        // Skip HTML comments <!-- ... -->
+        if bytes[i..].starts_with(b"<!--") {
+            if let Some(end) = find_subslice(&bytes[i + 4..], b"-->") {
+                i += 4 + end + 3;
+            } else {
+                break;
+            }
+            continue;
+        }
+
+        // Parse tag name
+        let tag_start = i + 1;
+        if tag_start >= bytes.len() {
+            break;
+        }
+        if matches!(bytes[tag_start], b'/' | b'!' | b'?') {
+            i = advance_past_tag_end(bytes, tag_start);
+            continue;
+        }
+
+        let mut name_end = tag_start;
+        while name_end < bytes.len()
+            && (bytes[name_end].is_ascii_alphanumeric() || matches!(bytes[name_end], b'-' | b':'))
+        {
+            name_end += 1;
+        }
+        let tag_name = &html[tag_start..name_end];
+        let tag_close = advance_past_tag_end(bytes, name_end);
+        let tag_attrs = &html[name_end..tag_close.saturating_sub(1).max(name_end)];
+
+        // Inspect inline `style="..."` / `style='...'` attributes on any element.
+        if let Some(found) = scan_style_attributes(tag_attrs) {
+            return Some(found);
+        }
+
+        // For `<style ...>...</style>`, scan the CSS body.
+        if tag_name.eq_ignore_ascii_case("style") {
+            let body_start = tag_close;
+            let body_end = find_closing_tag(html, body_start, "style").unwrap_or(html.len());
+            if let Some(found) = find_viewport_height_unit_in_css(&html[body_start..body_end]) {
+                return Some(found);
+            }
+            i = if body_end < html.len() {
+                advance_past_tag_end(bytes, body_end + 2)
+            } else {
+                html.len()
+            };
+            continue;
+        }
+
+        // Skip `<script>...</script>` bodies so literal text inside JS isn't
+        // misread as HTML tags. Dynamic JS viewport-height loops are caught by
+        // the browser runtime's two-height probe.
+        if tag_name.eq_ignore_ascii_case("script") {
+            let body_start = tag_close;
+            let body_end = find_closing_tag(html, body_start, "script").unwrap_or(html.len());
+            i = if body_end < html.len() {
+                advance_past_tag_end(bytes, body_end + 2)
+            } else {
+                html.len()
+            };
+            continue;
+        }
+
+        i = tag_close;
+    }
+
+    None
+}
+
+fn scan_style_attributes(attrs: &str) -> Option<String> {
+    let bytes = attrs.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'=' | b'>' | b'/')
+        {
+            i += 1;
+        }
+        let name = &attrs[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1; // skip '='
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+
+        let (value, next_i) = if matches!(bytes[i], b'"' | b'\'') {
+            let quote = bytes[i];
+            let val_start = i + 1;
+            let mut end = val_start;
+            while end < bytes.len() && bytes[end] != quote {
+                end += 1;
+            }
+            let next = if end < bytes.len() { end + 1 } else { end };
+            (&attrs[val_start..end], next)
+        } else {
+            let val_start = i;
+            let mut end = val_start;
+            while end < bytes.len() && !bytes[end].is_ascii_whitespace() && bytes[end] != b'>' {
+                end += 1;
+            }
+            (&attrs[val_start..end], end)
+        };
+        i = next_i;
+
+        if name.eq_ignore_ascii_case("style")
+            && let Some(found) = find_viewport_height_unit_in_css(value)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Scans a CSS stylesheet or inline style declaration list for viewport-height
+/// numeric dimensions, ignoring comments, quoted strings, and `url(...)`.
+pub(crate) fn find_viewport_height_unit_in_css(css: &str) -> Option<String> {
+    let bytes = css.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        // Skip CSS comments /* ... */
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            if let Some(end) = find_subslice(&bytes[i + 2..], b"*/") {
+                i += 2 + end + 2;
+            } else {
+                break;
+            }
+            continue;
+        }
+
+        // Skip quoted strings "..." and '...'
+        if matches!(bytes[i], b'"' | b'\'') {
+            let quote = bytes[i];
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        // Skip url(...) arguments
+        if i + 4 <= bytes.len()
+            && css[i..i + 4].eq_ignore_ascii_case("url(")
+            && (i == 0 || !is_css_ident_char(bytes[i - 1]))
+        {
+            i += 4;
+            while i < bytes.len() && bytes[i] != b')' {
+                if matches!(bytes[i], b'"' | b'\'') {
+                    let quote = bytes[i];
+                    i += 1;
+                    while i < bytes.len() && bytes[i] != quote {
+                        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        // Detect numeric CSS dimension: optional leading '.', digits, optional '.digits', then unit.
+        if bytes[i].is_ascii_digit() && (i == 0 || !is_css_ident_char(bytes[i - 1])) {
+            let num_start = if i > 0 && bytes[i - 1] == b'.' {
+                i - 1
+            } else {
+                i
+            };
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j + 1 < bytes.len() && bytes[j] == b'.' && bytes[j + 1].is_ascii_digit() {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+            }
+            let unit_start = j;
+            while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            if unit_start < j {
+                let followed_by_ident = j < bytes.len() && is_css_ident_char(bytes[j]);
+                if !followed_by_ident {
+                    let unit = &css[unit_start..j];
+                    if VIEWPORT_HEIGHT_UNITS
+                        .iter()
+                        .any(|candidate| unit.eq_ignore_ascii_case(candidate))
+                    {
+                        return Some(css[num_start..j].to_owned());
+                    }
+                }
+            }
+            i = j;
+            continue;
+        }
+
+        i += 1;
+    }
+
+    None
+}
+
+fn is_css_ident_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
+}
+
+fn advance_past_tag_end(bytes: &[u8], mut i: usize) -> usize {
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if matches!(b, b'"' | b'\'') => quote = Some(b),
+            None if b == b'>' => return i + 1,
+            None => {}
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn find_closing_tag(html: &str, start: usize, tag_name: &str) -> Option<usize> {
+    let bytes = html.as_bytes();
+    let tag_len = tag_name.len();
+    let mut i = start;
+    while i + 2 + tag_len <= bytes.len() {
+        if bytes[i] == b'<'
+            && bytes[i + 1] == b'/'
+            && html[i + 2..i + 2 + tag_len].eq_ignore_ascii_case(tag_name)
+        {
+            let after = i + 2 + tag_len;
+            if after == bytes.len() || bytes[after].is_ascii_whitespace() || bytes[after] == b'>' {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_empty_and_oversized_inline_html_and_out_of_range_viewports() {
+        assert!(matches!(
+            validate_inline_request("   \n\t ", 760),
+            Err(PreviewError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            validate_inline_request("<p>ok</p>", 239),
+            Err(PreviewError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            validate_inline_request("<p>ok</p>", 1601),
+            Err(PreviewError::InvalidInput(_))
+        ));
+        let exact = "a".repeat(MAX_INLINE_HTML_BYTES);
+        assert!(validate_inline_request(&exact, 760).is_ok());
+
+        let oversized = "a".repeat(MAX_INLINE_HTML_BYTES + 1);
+        assert!(matches!(
+            validate_inline_request(&oversized, 760),
+            Err(PreviewError::HtmlTooLarge {
+                bytes,
+                limit
+            }) if bytes == MAX_INLINE_HTML_BYTES + 1 && limit == MAX_INLINE_HTML_BYTES
+        ));
+    }
+
+    #[test]
+    fn rejects_viewport_height_units_in_style_blocks_and_inline_styles() {
+        for html in [
+            "<style>body { min-height: 100vh; }</style><div>hi</div>",
+            "<style>.wrap { height: calc(100dvh - 16px); }</style>",
+            "<STYLE>section { block-size: 50svh; }</STYLE>",
+            "<div style=\"height: 100lvh\">tall</div>",
+            "<div style='min-height: 80vmin'>square</div>",
+            "<svg><style>svg { height: 100vb; }</style></svg>",
+        ] {
+            let err = validate_inline_request(html, 760)
+                .expect_err(&format!("expected viewport-height rejection for: {html}"));
+            assert!(
+                matches!(err, PreviewError::ViewportHeightFeedbackLoop { .. }),
+                "unexpected error for {html}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn allows_viewport_width_units_prose_comments_and_strings_containing_vh() {
+        for html in [
+            "<p>Use 100vh only in full-screen pages, not inline cards.</p>",
+            "<style>/* 100vh comment */ .box { width: 100vw; height: 320px; content: '100vh'; }</style>",
+            "<style>.v2vh-class { height: 24rem; max-width: 100%; }</style>",
+            "<div class=\"chart-100vh\" data-note=\"50dvh\" style=\"height: 400px;\">ok</div>",
+        ] {
+            validate_inline_request(html, 760)
+                .unwrap_or_else(|err| panic!("unexpected rejection for {html}: {err}"));
+        }
+    }
+}

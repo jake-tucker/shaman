@@ -10,7 +10,7 @@
 //! step opens onto are one rule. A member of a work Group, of a Turn Fold's
 //! work or a lone Activity opens alike.
 
-use std::path::Path;
+use std::{borrow::Cow, path::Path};
 
 use shaman_protocol::{Activity, ActivityStatus, FileChange, ReadLayout};
 
@@ -85,8 +85,19 @@ impl<'a> Opening<'a> {
                 output,
                 output_truncated,
                 ..
+            } => {
+                let tail = match (step, status) {
+                    (FoldStep::Expanded, _) => None,
+                    (_, ActivityStatus::Active) => Some(LIVE_TAIL),
+                    _ => Some(PEEK_TAIL),
+                };
+                Self::Output(Output {
+                    output: Cow::Borrowed(output.as_str()),
+                    tail,
+                    truncated: *output_truncated,
+                })
             }
-            | Activity::ToolCall {
+            Activity::ToolCall {
                 status,
                 output,
                 output_truncated,
@@ -97,8 +108,15 @@ impl<'a> Opening<'a> {
                     (_, ActivityStatus::Active) => Some(LIVE_TAIL),
                     _ => Some(PEEK_TAIL),
                 };
+                let shown_output = if activity.is_visual_preview() {
+                    shaman_protocol::format_preview_visual_diagnostics(output)
+                        .map(Cow::Owned)
+                        .unwrap_or_else(|| Cow::Borrowed(output.as_str()))
+                } else {
+                    Cow::Borrowed(output.as_str())
+                };
                 Self::Output(Output {
-                    output,
+                    output: shown_output,
                     tail,
                     truncated: *output_truncated,
                 })
@@ -164,9 +182,9 @@ impl<'a> Opening<'a> {
 
 /// What a command printed or a Tool Call returned, as an opened Activity
 /// shows it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Output<'a> {
-    pub output: &'a str,
+    pub output: Cow<'a, str>,
     /// How many of its last lines stand on show, or none where all of it does.
     pub tail: Option<usize>,
     /// Whether Shaman's cap cut what is stored short of what was sent.
@@ -185,7 +203,7 @@ impl Output<'_> {
     /// The lines it shows, read whole first, so a colour the output set
     /// above its tail still holds in the lines the tail keeps.
     pub fn shown(&self) -> ShownOutput {
-        let mut lines = output_lines(self.output);
+        let mut lines = output_lines(&self.output);
         let hidden = self.tail.map_or(0, |tail| lines.len().saturating_sub(tail));
         lines.drain(..hidden);
         ShownOutput { hidden, lines }
@@ -761,7 +779,7 @@ mod tests {
         assert!(matches!(
             Opening::of(&with_kept, FoldStep::Peek),
             Opening::Output(Output {
-                output: "",
+                output: Cow::Borrowed(""),
                 truncated: false,
                 ..
             })
@@ -777,6 +795,34 @@ mod tests {
         assert_eq!(
             Opening::disclosure(&legacy_omitted, FoldStep::Folded),
             Some(FoldDisclosure::Staged(FoldStep::Folded))
+        );
+    }
+
+    #[test]
+    fn preview_visual_tool_call_opens_onto_formatted_diagnostics() {
+        let output_json = r#"{"preview_id":"pv_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","viewport_width":760,"content_width":820,"content_height":450,"captured_height":450,"truncated":false,"horizontal_overflow":true,"console":[],"exceptions":[],"blocked_resources":[],"missing_resources":[],"warnings":["Content overflows horizontally."]}"#;
+        let preview = Activity::ToolCall {
+            id: ActivityId::new(),
+            turn_id: TurnId::new(),
+            status: ActivityStatus::Completed,
+            name: shaman_protocol::PREVIEW_VISUAL_TOOL.to_owned(),
+            server: Some(shaman_protocol::BROKER_SERVER_NAME.to_owned()),
+            input: "html=inline HTML (1.0 KiB)".to_owned(),
+            input_truncated: false,
+            output: output_json.to_owned(),
+            output_truncated: false,
+            omitted_parts: 0,
+            pictures: Vec::new(),
+            read: None,
+        };
+        let Opening::Output(output) = Opening::of(&preview, FoldStep::Expanded) else {
+            panic!("expected Opening::Output");
+        };
+        assert!(output.output.contains("Viewport: 760 px wide"));
+        assert!(
+            output
+                .output
+                .contains("horizontal overflow (820 px > 760 px viewport)")
         );
     }
 }

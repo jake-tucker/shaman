@@ -1002,7 +1002,7 @@ fn content_pane(
                 return (file_read_pane(pane, &read, styles), false);
             }
             let shown = Output {
-                output,
+                output: std::borrow::Cow::Borrowed(output),
                 tail: None,
                 truncated: *output_truncated,
             }

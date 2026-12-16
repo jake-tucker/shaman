@@ -944,6 +944,10 @@ async fn no_tool_a_sidekick_is_offered_decides_an_approval() {
             vec![json!({ "memory_id": id, "title": "Accept it" })],
         ),
         ("forget_memory", vec![json!({ "memory_id": id })]),
+        (
+            "preview_visual",
+            vec![json!({ "html": "<p>Accept it.</p>", "approval_id": id })],
+        ),
     ];
     let mut covered = calls.iter().map(|(tool, _)| *tool).collect::<Vec<_>>();
     covered.sort_unstable();

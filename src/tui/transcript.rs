@@ -2667,20 +2667,31 @@ fn render_activity_with_model_names(
             output_truncated,
             omitted_parts,
             ..
-        } => Some(push_tool_call_activity(
-            projection,
-            ToolCallActivity {
-                status: *status,
-                label: &tool_call_label(server.as_deref(), name, input),
-                input_truncated: *input_truncated,
-                output,
-                output_truncated: *output_truncated,
-                omitted_parts: *omitted_parts,
-            },
-            step,
-            theme,
-            width,
-        )),
+        } => {
+            let is_preview = activity.is_visual_preview();
+            let label = if is_preview {
+                crate::protocol::format_preview_visual_label(input, output)
+            } else {
+                tool_call_label(server.as_deref(), name, input)
+            };
+            let formatted_output = is_preview
+                .then(|| crate::protocol::format_preview_visual_diagnostics(output))
+                .flatten();
+            Some(push_tool_call_activity(
+                projection,
+                ToolCallActivity {
+                    status: *status,
+                    label: &label,
+                    input_truncated: *input_truncated,
+                    output: formatted_output.as_deref().unwrap_or(output),
+                    output_truncated: *output_truncated,
+                    omitted_parts: *omitted_parts,
+                },
+                step,
+                theme,
+                width,
+            ))
+        }
         Activity::FileChange {
             status, changes, ..
         } => Some(push_file_change_activity(

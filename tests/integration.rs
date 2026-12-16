@@ -61,6 +61,9 @@ mod preview_browser;
 #[path = "preview_browser_smoke.rs"]
 mod preview_browser_smoke;
 
+#[path = "visual_preview_smoke.rs"]
+mod visual_preview_smoke;
+
 #[path = "pull_request_checkout.rs"]
 mod pull_request_checkout;
 

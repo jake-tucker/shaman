@@ -238,6 +238,10 @@ struct SessionStoreState {
     remote_readings: remote_sessions::RemoteReadings,
     /// What Sidekicks are owed Reports of at each Remote.
     remote_reports: remote_reports::RemoteReports,
+    /// Server-owned unpublished visual preview store, notified synchronously
+    /// when a Turn settles or a Session is deleted so unpublished previews are
+    /// discarded immediately.
+    visual_previews: Option<crate::visual_preview::VisualPreviewService>,
     /// Where a Sidekick's Session is known to be, once the server has said:
     /// none until then, so nothing is a Sidekick's.
     sidekick_workspace: Option<crate::sidekick::SidekickWorkspace>,
@@ -739,6 +743,7 @@ impl SessionStore {
             subagent_trees: Default::default(),
             remote_readings: Default::default(),
             remote_reports: Default::default(),
+            visual_previews: None,
             sidekick_workspace: None,
             stored_subagent_rows: HashMap::new(),
             observed_checkouts: HashMap::new(),
@@ -821,6 +826,30 @@ impl SessionStore {
     /// What moves on with every change of the Server's Settings.
     pub(crate) fn settings_changes(&self) -> watch::Receiver<SettingsSnapshot> {
         self.settings.clone()
+    }
+
+    /// Attaches the Server's unpublished visual preview service so unpublished
+    /// previews are discarded synchronously on Turn settlement and Session
+    /// deletion.
+    pub(crate) fn set_visual_previews(
+        &self,
+        previews: crate::visual_preview::VisualPreviewService,
+    ) {
+        let mut state = self
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned");
+        state.visual_previews = Some(previews);
+    }
+
+    /// The active Turn ID for `session_id`, if any Turn is currently open.
+    pub(crate) fn active_turn_id(&self, session_id: SessionId) -> Option<TurnId> {
+        let state = self
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned");
+        let record = state.sessions.get(&session_id)?;
+        projection::active_turn_id(&record.snapshot).ok().flatten()
     }
 
     /// Follows the live Server Settings rather than the built-in defaults a
@@ -1270,6 +1299,9 @@ impl SessionStore {
             }
             if let Some(record) = state.sessions.remove(doomed_id) {
                 state.heard_by_deleted.keep(*doomed_id, record.heard_peers);
+            }
+            if let Some(previews) = &state.visual_previews {
+                previews.discard_for_session(*doomed_id);
             }
             state.scheduled_compactions.forget(*doomed_id);
             state.agent_moves.remove(doomed_id);
