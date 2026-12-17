@@ -25,10 +25,10 @@ use noq::{
     AsyncUdpSocket, Endpoint, EndpointConfig, TokioRuntime, TransportConfig, UdpSender, udp,
 };
 use noq_proto::{
-    Connection as ProtoConnection, ConnectionHandle, DatagramEvent, Endpoint as ProtoEndpoint,
-    EndpointConfig as ProtoEndpointConfig, Event as ProtoEvent, FourTuple, PathId,
-    ServerConfig as ProtoServerConfig, Transmit as ProtoTransmit,
-    TransportConfig as ProtoTransportConfig,
+    ConnectError, Connection as ProtoConnection, ConnectionHandle, ConnectionId, DatagramEvent,
+    Endpoint as ProtoEndpoint, EndpointConfig as ProtoEndpointConfig, Event as ProtoEvent,
+    FourTuple, PathId, PreValidationBudget, ServerConfig as ProtoServerConfig, Side,
+    Transmit as ProtoTransmit, TransportError, crypto, transport_parameters::TransportParameters,
 };
 use shaman_identity::{
     AttemptGuard, IdentityKind, IdentitySigner, JobFailure, ScheduledSigner, SignCancelToken,
@@ -102,14 +102,296 @@ fn make_transport(gso: bool, initial_rtt_ms: u64) -> Arc<TransportConfig> {
     Arc::new(t)
 }
 
-fn make_proto_transport(gso: bool, initial_rtt_ms: u64) -> Arc<ProtoTransportConfig> {
-    let mut t = ProtoTransportConfig::default();
-    t.initial_mtu(1200)
-        .min_mtu(1200)
-        .mtu_discovery_config(None)
-        .enable_segmentation_offload(gso)
-        .initial_rtt(Duration::from_millis(initial_rtt_ms));
-    Arc::new(t)
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum PacketDirection {
+    ClientToServer,
+    ServerToClient,
+}
+
+struct ScheduledDatagram {
+    deliver_at: Instant,
+    direction: PacketDirection,
+    src: SocketAddr,
+    #[allow(dead_code)]
+    dst: SocketAddr,
+    payload: Vec<u8>,
+}
+
+/// Captured live QUIC header/packet key pair from a real PQ client handshake.
+type CapturedLocalKeys = (Arc<dyn crypto::HeaderKey>, Arc<dyn crypto::PacketKey>);
+
+#[derive(Default)]
+struct CapturedClientKeys {
+    /// Client-to-server Initial keys captured when the client starts its session.
+    initial_local: Mutex<Option<CapturedLocalKeys>>,
+    /// Latest local keys written by `Session::write_handshake` (1-RTT once established).
+    latest_local: Mutex<Option<CapturedLocalKeys>>,
+}
+
+struct SpyHeaderKey(Arc<dyn crypto::HeaderKey>);
+
+impl crypto::HeaderKey for SpyHeaderKey {
+    fn decrypt(&self, pn_offset: usize, packet: &mut [u8]) {
+        self.0.decrypt(pn_offset, packet);
+    }
+
+    fn encrypt(&self, pn_offset: usize, packet: &mut [u8]) {
+        self.0.encrypt(pn_offset, packet);
+    }
+
+    fn sample_size(&self) -> usize {
+        self.0.sample_size()
+    }
+}
+
+struct SpyPacketKey(Arc<dyn crypto::PacketKey>);
+
+impl crypto::PacketKey for SpyPacketKey {
+    fn encrypt(&self, path_id: PathId, packet: u64, buf: &mut [u8], header_len: usize) {
+        self.0.encrypt(path_id, packet, buf, header_len);
+    }
+
+    fn decrypt(
+        &self,
+        path_id: PathId,
+        packet: u64,
+        header: &[u8],
+        payload: &mut BytesMut,
+    ) -> Result<(), crypto::CryptoError> {
+        self.0.decrypt(path_id, packet, header, payload)
+    }
+
+    fn tag_len(&self) -> usize {
+        self.0.tag_len()
+    }
+
+    fn confidentiality_limit(&self) -> u64 {
+        self.0.confidentiality_limit()
+    }
+
+    fn integrity_limit(&self) -> u64 {
+        self.0.integrity_limit()
+    }
+}
+
+struct SpyClientConfig {
+    inner: Arc<dyn crypto::ClientConfig>,
+    captured: Arc<CapturedClientKeys>,
+}
+
+impl crypto::ClientConfig for SpyClientConfig {
+    fn start_session(
+        &self,
+        version: u32,
+        server_name: &str,
+        params: &TransportParameters,
+    ) -> Result<Box<dyn crypto::Session>, ConnectError> {
+        let inner = self.inner.start_session(version, server_name, params)?;
+        Ok(Box::new(SpySession {
+            inner,
+            captured: Arc::clone(&self.captured),
+        }))
+    }
+}
+
+struct SpySession {
+    inner: Box<dyn crypto::Session>,
+    captured: Arc<CapturedClientKeys>,
+}
+
+impl crypto::Session for SpySession {
+    fn initial_keys(&self, dst_cid: ConnectionId, side: Side) -> crypto::Keys {
+        let keys = self.inner.initial_keys(dst_cid, side);
+        let header_local: Arc<dyn crypto::HeaderKey> = Arc::from(keys.header.local);
+        let packet_local: Arc<dyn crypto::PacketKey> = Arc::from(keys.packet.local);
+        *self.captured.initial_local.lock().unwrap() =
+            Some((Arc::clone(&header_local), Arc::clone(&packet_local)));
+        crypto::Keys {
+            header: crypto::KeyPair {
+                local: Box::new(SpyHeaderKey(header_local)),
+                remote: keys.header.remote,
+            },
+            packet: crypto::KeyPair {
+                local: Box::new(SpyPacketKey(packet_local)),
+                remote: keys.packet.remote,
+            },
+        }
+    }
+
+    fn handshake_data(&self) -> Option<Box<dyn std::any::Any>> {
+        self.inner.handshake_data()
+    }
+
+    fn peer_identity(&self) -> Option<Box<dyn std::any::Any>> {
+        self.inner.peer_identity()
+    }
+
+    fn early_crypto(&self) -> Option<(Box<dyn crypto::HeaderKey>, Box<dyn crypto::PacketKey>)> {
+        self.inner.early_crypto()
+    }
+
+    fn early_data_accepted(&self) -> Option<bool> {
+        self.inner.early_data_accepted()
+    }
+
+    fn is_handshaking(&self) -> bool {
+        self.inner.is_handshaking()
+    }
+
+    fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
+        self.inner.read_handshake(buf)
+    }
+
+    fn read_handshake_in_space(
+        &mut self,
+        buf: &[u8],
+        level: crypto::EncryptionLevel,
+    ) -> Result<bool, TransportError> {
+        self.inner.read_handshake_in_space(buf, level)
+    }
+
+    fn transport_parameters(&self) -> Result<Option<TransportParameters>, TransportError> {
+        self.inner.transport_parameters()
+    }
+
+    fn write_handshake(&mut self, buf: &mut Vec<u8>) -> Option<crypto::Keys> {
+        let keys = self.inner.write_handshake(buf)?;
+        let header_local: Arc<dyn crypto::HeaderKey> = Arc::from(keys.header.local);
+        let packet_local: Arc<dyn crypto::PacketKey> = Arc::from(keys.packet.local);
+        *self.captured.latest_local.lock().unwrap() =
+            Some((Arc::clone(&header_local), Arc::clone(&packet_local)));
+        Some(crypto::Keys {
+            header: crypto::KeyPair {
+                local: Box::new(SpyHeaderKey(header_local)),
+                remote: keys.header.remote,
+            },
+            packet: crypto::KeyPair {
+                local: Box::new(SpyPacketKey(packet_local)),
+                remote: keys.packet.remote,
+            },
+        })
+    }
+
+    fn poll_handshake(&mut self, cx: &mut Context<'_>) -> Poll<Result<bool, TransportError>> {
+        self.inner.poll_handshake(cx)
+    }
+
+    fn cancel_handshake(&mut self) {
+        self.inner.cancel_handshake();
+    }
+
+    fn next_1rtt_keys(&mut self) -> Option<crypto::KeyPair<Box<dyn crypto::PacketKey>>> {
+        self.inner.next_1rtt_keys()
+    }
+
+    fn is_valid_retry(&self, orig_dst_cid: ConnectionId, header: &[u8], payload: &[u8]) -> bool {
+        self.inner.is_valid_retry(orig_dst_cid, header, payload)
+    }
+
+    fn export_keying_material(
+        &self,
+        output: &mut [u8],
+        label: &[u8],
+        context: &[u8],
+    ) -> Result<(), crypto::ExportKeyingMaterialError> {
+        self.inner.export_keying_material(output, label, context)
+    }
+}
+
+fn push_quic_varint(out: &mut Vec<u8>, value: u64) {
+    if value < (1 << 6) {
+        out.push(value as u8);
+    } else if value < (1 << 14) {
+        let v = (value as u16) | 0x4000;
+        out.extend_from_slice(&v.to_be_bytes());
+    } else if value < (1 << 30) {
+        let v = (value as u32) | 0x8000_0000;
+        out.extend_from_slice(&v.to_be_bytes());
+    } else {
+        let v = value | 0xc000_0000_0000_0000;
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+}
+
+/// Parses `(dst_cid, src_cid)` from an uncorrupted QUIC v1 Long Header (Initial).
+fn parse_initial_cids(pkt: &[u8]) -> (ConnectionId, ConnectionId) {
+    assert!(
+        pkt.len() > 7 && (pkt[0] & 0x80) != 0,
+        "expected long header"
+    );
+    let dcid_len = pkt[5] as usize;
+    let dcid = ConnectionId::new(&pkt[6..6 + dcid_len]);
+    let scid_off = 6 + dcid_len;
+    let scid_len = pkt[scid_off] as usize;
+    let scid = ConnectionId::new(&pkt[scid_off + 1..scid_off + 1 + scid_len]);
+    (dcid, scid)
+}
+
+/// Crafts an authenticated QUIC v1 Initial packet padded to `target_len`.
+fn build_initial_packet(
+    keys: &CapturedLocalKeys,
+    dst_cid: ConnectionId,
+    src_cid: ConnectionId,
+    token: &[u8],
+    pn: u32,
+    frames: &[u8],
+    target_len: usize,
+) -> Vec<u8> {
+    let (header_key, packet_key) = keys;
+    let tag_len = packet_key.tag_len();
+    let mut prefix = Vec::with_capacity(64);
+    prefix.push(0xc3); // Long header | Fixed | Initial | 4-byte PN
+    prefix.extend_from_slice(&1u32.to_be_bytes()); // QUIC v1
+    prefix.push(dst_cid.len() as u8);
+    prefix.extend_from_slice(&dst_cid);
+    prefix.push(src_cid.len() as u8);
+    prefix.extend_from_slice(&src_cid);
+    push_quic_varint(&mut prefix, token.len() as u64);
+    prefix.extend_from_slice(token);
+
+    // Choose a 2-byte varint length field so total size hits `target_len` exactly.
+    let len_field_size = 2usize;
+    let header_len = prefix.len() + len_field_size + 4;
+    let min_total = header_len + frames.len() + tag_len;
+    let total_len = target_len.max(min_total);
+    let payload_len = total_len - header_len - tag_len;
+    let quic_length = (4 + payload_len + tag_len) as u16;
+    assert!(quic_length < (1 << 14));
+    prefix.extend_from_slice(&(quic_length | 0x4000).to_be_bytes());
+
+    let pn_offset = prefix.len();
+    prefix.extend_from_slice(&pn.to_be_bytes());
+    debug_assert_eq!(prefix.len(), header_len);
+
+    let mut packet = prefix;
+    packet.extend_from_slice(frames);
+    packet.resize(header_len + payload_len + tag_len, 0);
+    packet_key.encrypt(PathId::ZERO, u64::from(pn), &mut packet, header_len);
+    header_key.encrypt(pn_offset, &mut packet);
+    assert_eq!(packet.len(), total_len);
+    packet
+}
+
+/// Crafts an authenticated QUIC v1 1-RTT short-header packet with a 4-byte PN.
+fn build_short_1rtt_packet(
+    keys: &CapturedLocalKeys,
+    dst_cid: &[u8],
+    pn: u32,
+    frames: &[u8],
+) -> Vec<u8> {
+    let (header_key, packet_key) = keys;
+    let tag_len = packet_key.tag_len();
+    let mut packet = Vec::with_capacity(1 + dst_cid.len() + 4 + frames.len() + tag_len);
+    packet.push(0x43); // Short header | Fixed | 4-byte PN
+    packet.extend_from_slice(dst_cid);
+    let pn_offset = packet.len();
+    packet.extend_from_slice(&pn.to_be_bytes());
+    let header_len = packet.len();
+    packet.extend_from_slice(frames);
+    packet.resize(header_len + frames.len() + tag_len, 0);
+    packet_key.encrypt(PathId::ZERO, u64::from(pn), &mut packet, header_len);
+    header_key.encrypt(pn_offset, &mut packet);
+    packet
 }
 
 /// Deterministic xorshift64 PRNG for seeded loss/delay/reordering sweeps.
@@ -172,8 +454,11 @@ struct ProtoSim {
     server_connected: bool,
     client_err: Option<noq_proto::ConnectionError>,
     server_err: Option<noq_proto::ConnectionError>,
-    /// In-flight scheduled datagrams: (deliver_at, from_client, src_addr, dst_addr, payload).
-    queue: Vec<(Instant, bool, SocketAddr, SocketAddr, Vec<u8>)>,
+    /// In-flight scheduled datagrams.
+    queue: Vec<ScheduledDatagram>,
+    /// Captured live client keys from the real PQ handshake (for crafting
+    /// authenticated regression packets on the wire).
+    captured_client_keys: Arc<CapturedClientKeys>,
 }
 
 impl ProtoSim {
@@ -185,7 +470,7 @@ impl ProtoSim {
         require_retry: bool,
     ) -> Self {
         let now = Instant::now();
-        let transport = make_proto_transport(gso, 20);
+        let transport = make_transport(gso, 20);
         let pinned = QuicPinnedClient::new(
             server_signer.fingerprint(),
             client_signer,
@@ -195,7 +480,12 @@ impl ProtoSim {
         .expect("valid PQ client config")
         .with_opening_flight_padding(padding);
         let attempt = pinned.for_attempt().expect("client attempt");
-        let mut client_cfg = noq_proto::ClientConfig::new(attempt.config);
+        let captured_client_keys = Arc::new(CapturedClientKeys::default());
+        let spy_client = Arc::new(SpyClientConfig {
+            inner: attempt.config,
+            captured: Arc::clone(&captured_client_keys),
+        });
+        let mut client_cfg = noq_proto::ClientConfig::new(spy_client);
         client_cfg.transport_config(Arc::clone(&transport));
 
         let server_tls = QuicTlsServerConfig::new(
@@ -245,7 +535,16 @@ impl ProtoSim {
             client_err: None,
             server_err: None,
             queue: Vec::new(),
+            captured_client_keys,
         }
+    }
+
+    fn server_budget(&self) -> PreValidationBudget {
+        self.server_conn
+            .as_ref()
+            .expect("server connection exists")
+            .pre_validation_budget(PathId::ZERO)
+            .expect("PathId::ZERO exists")
     }
 
     fn drain_client_transmits(&mut self) -> Vec<Vec<u8>> {
@@ -410,7 +709,7 @@ impl ProtoSim {
     fn next_timeout(&self) -> Option<Instant> {
         let c = self.client_conn.poll_timeout();
         let s = self.server_conn.as_ref().and_then(|c| c.poll_timeout());
-        let q = self.queue.iter().map(|(t, ..)| *t).min();
+        let q = self.queue.iter().map(|d| d.deliver_at).min();
         [c, s, q].into_iter().flatten().min()
     }
 
@@ -450,13 +749,13 @@ impl ProtoSim {
                 let idx = client_pkt_idx;
                 client_pkt_idx += 1;
                 if let Some(delay) = hook(true, idx, dgram.len()) {
-                    self.queue.push((
-                        self.now + delay,
-                        true,
-                        self.client_addr,
-                        self.server_addr,
-                        dgram,
-                    ));
+                    self.queue.push(ScheduledDatagram {
+                        deliver_at: self.now + delay,
+                        direction: PacketDirection::ClientToServer,
+                        src: self.client_addr,
+                        dst: self.server_addr,
+                        payload: dgram,
+                    });
                 }
             }
 
@@ -466,13 +765,13 @@ impl ProtoSim {
                     let idx = server_pkt_idx;
                     server_pkt_idx += 1;
                     if let Some(delay) = hook(false, idx, dgram.len()) {
-                        self.queue.push((
-                            self.now + delay,
-                            false,
-                            self.server_addr,
-                            t.destination,
-                            dgram,
-                        ));
+                        self.queue.push(ScheduledDatagram {
+                            deliver_at: self.now + delay,
+                            direction: PacketDirection::ServerToClient,
+                            src: self.server_addr,
+                            dst: t.destination,
+                            payload: dgram,
+                        });
                     }
                 }
             }
@@ -492,24 +791,32 @@ impl ProtoSim {
             let mut due = Vec::new();
             let mut i = 0;
             while i < self.queue.len() {
-                if self.queue[i].0 <= self.now {
+                if self.queue[i].deliver_at <= self.now {
                     due.push(self.queue.remove(i));
                 } else {
                     i += 1;
                 }
             }
-            for (_, from_client, src, _dst, payload) in due {
-                if from_client {
-                    if let Some(resp) = self.deliver_to_server(src, payload) {
-                        let idx = server_pkt_idx;
-                        server_pkt_idx += 1;
-                        if let Some(delay) = hook(false, idx, resp.len()) {
-                            self.queue
-                                .push((self.now + delay, false, self.server_addr, src, resp));
+            for item in due {
+                match item.direction {
+                    PacketDirection::ClientToServer => {
+                        if let Some(resp) = self.deliver_to_server(item.src, item.payload) {
+                            let idx = server_pkt_idx;
+                            server_pkt_idx += 1;
+                            if let Some(delay) = hook(false, idx, resp.len()) {
+                                self.queue.push(ScheduledDatagram {
+                                    deliver_at: self.now + delay,
+                                    direction: PacketDirection::ServerToClient,
+                                    src: self.server_addr,
+                                    dst: item.src,
+                                    payload: resp,
+                                });
+                            }
                         }
                     }
-                } else {
-                    self.deliver_to_client(src, payload);
+                    PacketDirection::ServerToClient => {
+                        self.deliver_to_client(item.src, item.payload);
+                    }
                 }
             }
 
@@ -1669,7 +1976,7 @@ async fn retry_screens_every_arrival_including_interleaved_unvalidated_before_ex
         .expect("unvalidated pinned");
         let mut ep = ProtoEndpoint::new(Arc::new(ProtoEndpointConfig::default()), None, false);
         let mut cfg = noq_proto::ClientConfig::new(pinned.for_attempt().unwrap().config);
-        cfg.transport_config(make_proto_transport(false, 15));
+        cfg.transport_config(make_transport(false, 15));
         let (_, mut conn) = ep
             .connect(Instant::now(), cfg, SERVER_ADDR, "peer.invalid")
             .unwrap();
@@ -2243,4 +2550,339 @@ fn unvalidated_connection_close_respects_tight_remaining_budget_without_overspen
         after_close.committed_sent
     );
     assert_eq!(sim.server_max_excess, 0);
+}
+
+/// Helper to obtain the server's active 1-RTT DCID (from a client short-header
+/// packet) and the live client 1-RTT keys after handshake completion.
+fn establish_and_capture_1rtt(sim: &mut ProtoSim) -> (Vec<u8>, CapturedLocalKeys) {
+    assert!(sim.drive_with_filter(250, |_, _, _| Some(Duration::from_millis(5))));
+    assert!(sim.client_connected && sim.server_connected);
+    assert!(sim.server_budget().validated);
+
+    // Trigger one small client 1-RTT packet so we can read the exact active
+    // server DCID from its short header (bytes [1..9], default 8-byte CID).
+    let probe_stream = sim
+        .client_conn
+        .streams()
+        .open(noq_proto::Dir::Uni)
+        .expect("open probe stream");
+    sim.client_conn
+        .send_stream(probe_stream)
+        .write(b"cid-probe")
+        .expect("write probe");
+    sim.client_conn
+        .send_stream(probe_stream)
+        .finish()
+        .expect("finish probe");
+    let client_1rtt = sim.drain_client_transmits();
+    assert_eq!(client_1rtt.len(), 1);
+    let pkt = &client_1rtt[0];
+    assert_eq!(pkt[0] & 0x80, 0, "expected 1-RTT short header");
+    let dcid = pkt[1..9].to_vec();
+    assert!(sim.deliver_to_server(CLIENT_ADDR, pkt.clone()).is_none());
+    let _ = sim.drain_server_transmits();
+
+    let keys = sim
+        .captured_client_keys
+        .latest_local
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("captured 1-RTT client keys");
+    (dcid, keys)
+}
+
+#[test]
+fn off_path_multi_path_challenge_packet_credits_wire_len_once() {
+    let (client_id, server_id) = make_pq_identities(120);
+    let mut sim = ProtoSim::new(
+        &client_id,
+        &server_id,
+        QuicOpeningFlightPadding::TargetThreeDatagrams,
+        false,
+        false,
+    );
+    let (dcid, keys) = establish_and_capture_1rtt(&mut sim);
+
+    // Craft one authenticated 1-RTT packet carrying 6 PATH_CHALLENGE frames
+    // (6 * 9 = 54B payload + 1B flags + 8B DCID + 4B PN + 16B AEAD tag = 83 bytes).
+    // Before the fix, 6 frames multiplied credit to 6 * 83 = 498 (3x = 1,494 >= 1,200),
+    // causing `send_off_path_path_response` to emit a 1,200-byte padded datagram (~14x).
+    let mut six_challenges = Vec::with_capacity(6 * 9);
+    for i in 0u64..6 {
+        six_challenges.push(0x1a); // PATH_CHALLENGE frame type
+        six_challenges.extend_from_slice(&(0x1111_0000_0000_0000u64 + i).to_be_bytes());
+    }
+    let off_path_pkt_1 = build_short_1rtt_packet(&keys, &dcid, 1_000, &six_challenges);
+    assert_eq!(off_path_pkt_1.len(), 83);
+
+    // Deliver from an unvalidated off-path remote address.
+    assert!(
+        sim.deliver_to_server(ATTACKER_ADDR, off_path_pkt_1)
+            .is_none()
+    );
+
+    let tx_1 = sim.drain_server_transmits();
+    let off_path_1: Vec<_> = tx_1
+        .iter()
+        .filter(|(t, _)| t.destination == ATTACKER_ADDR)
+        .collect();
+    assert_eq!(
+        off_path_1.len(),
+        1,
+        "server should emit a single unpadded off-path PATH_RESPONSE to ATTACKER_ADDR"
+    );
+    assert!(
+        off_path_1[0].0.size <= 83 * 3,
+        "off-path PATH_RESPONSE ({} bytes) exceeded 3x single-packet wire_len ({} bytes)",
+        off_path_1[0].0.size,
+        83 * 3
+    );
+    assert!(
+        off_path_1[0].0.size < 1_200,
+        "off-path PATH_RESPONSE must not expand to 1,200 bytes for a single 83-byte arrival"
+    );
+
+    // Also deliver two distinct 83-byte multi-challenge packets back-to-back before
+    // draining: total eligible credit must be 2 * 83 = 166 (3x = 498 < 1,200),
+    // never 12 * 83 = 996.
+    let off_path_pkt_2 = build_short_1rtt_packet(&keys, &dcid, 1_001, &six_challenges);
+    let off_path_pkt_3 = build_short_1rtt_packet(&keys, &dcid, 1_002, &six_challenges);
+    assert_eq!(off_path_pkt_2.len(), 83);
+    assert_eq!(off_path_pkt_3.len(), 83);
+    assert!(
+        sim.deliver_to_server(ATTACKER_ADDR, off_path_pkt_2)
+            .is_none()
+    );
+    assert!(
+        sim.deliver_to_server(ATTACKER_ADDR, off_path_pkt_3)
+            .is_none()
+    );
+
+    let tx_2 = sim.drain_server_transmits();
+    let off_path_2: Vec<_> = tx_2
+        .iter()
+        .filter(|(t, _)| t.destination == ATTACKER_ADDR)
+        .collect();
+    assert_eq!(off_path_2.len(), 1);
+    assert!(
+        off_path_2[0].0.size <= (83 * 2) * 3,
+        "coalesced multi-challenge off-path PATH_RESPONSE ({} bytes) exceeded 3x two-packet credit ({} bytes)",
+        off_path_2[0].0.size,
+        83 * 2 * 3
+    );
+    assert!(off_path_2[0].0.size < 1_200);
+}
+
+#[test]
+fn discarded_and_rejected_packets_do_not_credit_unvalidated_budget() {
+    let (client_id, server_id) = make_pq_identities(125);
+    let mut sim = ProtoSim::new(
+        &client_id,
+        &server_id,
+        QuicOpeningFlightPadding::TargetThreeDatagrams,
+        false,
+        false,
+    );
+
+    // Deliver ONLY Initial #1 (1,200 bytes) so PathId::ZERO is unvalidated with
+    // eligible_recvd == 1,200 and remote_handshake_cid set to the client's SCID.
+    let opening = sim.drain_client_transmits();
+    assert_eq!(opening.len(), 3);
+    let (orig_dst_cid, client_scid) = parse_initial_cids(&opening[0]);
+    assert!(
+        sim.deliver_to_server(CLIENT_ADDR, opening[0].clone())
+            .is_none()
+    );
+    let initial_budget = sim.server_budget();
+    assert!(!initial_budget.validated);
+    assert_eq!(initial_budget.eligible_recvd, 1_200);
+
+    // Use the standard RFC 9001 client Initial keys derived from the public original DCID.
+    let client_init_keys = sim
+        .captured_client_keys
+        .initial_local
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("captured client initial keys");
+
+    // 1. Discarded mismatched-SCID Initial: validly encrypted with Initial keys
+    //    on the same 4-tuple and original DCID, but carrying a forged SCID.
+    let mut forged_scid_bytes = client_scid.to_vec();
+    forged_scid_bytes[0] ^= 0xff;
+    let forged_scid = ConnectionId::new(&forged_scid_bytes);
+    let mismatched_scid_initial = build_initial_packet(
+        &client_init_keys,
+        orig_dst_cid,
+        forged_scid,
+        &[],
+        50,
+        &[0x01], // PING
+        1_200,
+    );
+    assert!(
+        sim.deliver_to_server(CLIENT_ADDR, mismatched_scid_initial)
+            .is_none()
+    );
+    let after_mismatched = sim.server_budget();
+    assert!(!after_mismatched.validated);
+    assert_eq!(
+        after_mismatched.eligible_recvd, 1_200,
+        "discarded mismatched-SCID Initial must not credit unvalidated total_recvd"
+    );
+
+    // 2. Rejected TransportError Initial: matching SCID and DCID, validly
+    //    encrypted, but carrying a 1-RTT-only PATH_CHALLENGE frame (0x1a) illegal
+    //    in Initial packets (triggers PROTOCOL_VIOLATION).
+    let mut illegal_frame = vec![0x1a];
+    illegal_frame.extend_from_slice(&0xdead_beef_cafe_babeu64.to_be_bytes());
+    let rejected_initial = build_initial_packet(
+        &client_init_keys,
+        orig_dst_cid,
+        client_scid,
+        &[],
+        51,
+        &illegal_frame,
+        1_200,
+    );
+    assert!(
+        sim.deliver_to_server(CLIENT_ADDR, rejected_initial)
+            .is_none()
+    );
+    let after_rejected = sim.server_budget();
+    assert!(!after_rejected.validated);
+    assert_eq!(
+        after_rejected.eligible_recvd, 1_200,
+        "rejected TransportError Initial must not credit unvalidated total_recvd"
+    );
+
+    // Any CONNECTION_CLOSE response emitted must remain strictly within the
+    // original 3 * 1,200 = 3,600 budget.
+    let _ = sim.drain_server_transmits();
+    let final_budget = sim.server_budget();
+    assert_eq!(final_budget.eligible_recvd, 1_200);
+    assert!(
+        final_budget.committed_sent <= 3_600,
+        "committed_sent={} exceeded 3 * 1,200 after rejected packet",
+        final_budget.committed_sent
+    );
+    assert_eq!(sim.server_max_excess, 0);
+}
+
+#[test]
+fn failed_off_path_transmit_cannot_over_release_migrated_path_budget() {
+    let (client_id, server_id) = make_pq_identities(130);
+    let mut sim = ProtoSim::new(
+        &client_id,
+        &server_id,
+        QuicOpeningFlightPadding::TargetThreeDatagrams,
+        false,
+        false,
+    );
+    let (dcid, keys) = establish_and_capture_1rtt(&mut sim);
+
+    // 1. Send a probing-only off-path PATH_CHALLENGE packet from CLIENT_MIGRATED_ADDR
+    //    (PathId::ZERO is still on CLIENT_ADDR).
+    let mut challenge_frame = vec![0x1a];
+    challenge_frame.extend_from_slice(&0x0102_0304_0506_0708u64.to_be_bytes());
+    let off_path_probe = build_short_1rtt_packet(&keys, &dcid, 2_000, &challenge_frame);
+    assert!(
+        sim.deliver_to_server(CLIENT_MIGRATED_ADDR, off_path_probe)
+            .is_none()
+    );
+
+    // 2. Poll the server's off-path PATH_RESPONSE addressed to CLIENT_MIGRATED_ADDR
+    //    and hold it unsent (simulating `noq`'s buffered_transmit). This transmit was
+    //    never charged to any `PathData::total_sent`.
+    let mut off_path_buf = Vec::new();
+    let off_path_tx = sim
+        .server_conn
+        .as_mut()
+        .unwrap()
+        .poll_transmit(sim.now, NonZeroUsize::MIN, &mut off_path_buf)
+        .expect("server should emit off-path PATH_RESPONSE");
+    assert_eq!(off_path_tx.destination, CLIENT_MIGRATED_ADDR);
+    assert!(off_path_tx.size > 0);
+
+    // 3. Before `off_path_tx` completes or fails, the peer migrates to
+    //    CLIENT_MIGRATED_ADDR with a non-probing 1-RTT packet carrying a higher PN
+    //    (RFC 9000 §9.3 requires highest received PN to trigger migration). Server
+    //    creates a fresh unvalidated PathData on CLIENT_MIGRATED_ADDR.
+    let mut non_probing_frames = vec![0x01]; // PING (non-probing)
+    non_probing_frames.resize(71, 0x00); // PADDING -> 100-byte total 1-RTT packet
+    let mig_pkt = build_short_1rtt_packet(&keys, &dcid, 2_001, &non_probing_frames);
+    let mig_len = mig_pkt.len() as u64;
+    assert_eq!(mig_len, 100);
+    sim.client_addr = CLIENT_MIGRATED_ADDR;
+    assert!(
+        sim.deliver_to_server(CLIENT_MIGRATED_ADDR, mig_pkt)
+            .is_none()
+    );
+
+    let budget_after_mig = sim.server_budget();
+    assert!(!budget_after_mig.validated);
+    assert_eq!(budget_after_mig.eligible_recvd, mig_len);
+    assert_eq!(budget_after_mig.committed_sent, 0);
+
+    // 4. Server sends a charged on-path transmit (PATH_CHALLENGE) on the migrated path.
+    let mut on_path_buf = Vec::new();
+    let on_path_tx = sim
+        .server_conn
+        .as_mut()
+        .unwrap()
+        .poll_transmit(sim.now, NonZeroUsize::MIN, &mut on_path_buf)
+        .expect("server should emit on-path PATH_CHALLENGE on migrated path");
+    assert_eq!(on_path_tx.destination, CLIENT_MIGRATED_ADDR);
+    let budget_charged = sim.server_budget();
+    assert_eq!(budget_charged.committed_sent, on_path_tx.size as u64);
+    assert_eq!(
+        budget_charged.remaining,
+        Some(mig_len * 3 - on_path_tx.size as u64)
+    );
+
+    // 5. Now the earlier buffered `off_path_tx` fails/is cancelled! Calling
+    //    `on_transmit_failed` for the uncharged off-path transmit MUST return false
+    //    and MUST NOT subtract bytes from the migrated PathData's committed_sent.
+    let off_path_released = sim
+        .server_conn
+        .as_mut()
+        .unwrap()
+        .on_transmit_failed(sim.now, &off_path_tx);
+    assert!(
+        !off_path_released,
+        "uncharged off-path PATH_RESPONSE must not release migrated PathData budget"
+    );
+    let budget_after_off_path_fail = sim.server_budget();
+    assert_eq!(
+        budget_after_off_path_fail.committed_sent,
+        budget_charged.committed_sent
+    );
+    assert_eq!(
+        budget_after_off_path_fail.remaining,
+        budget_charged.remaining
+    );
+
+    // 6. Failing the genuinely charged `on_path_tx` MUST release its exact reservation
+    //    once, and a duplicate `on_transmit_failed` call for the same transmit MUST be
+    //    a no-op (cannot double-release).
+    let on_path_released = sim
+        .server_conn
+        .as_mut()
+        .unwrap()
+        .on_transmit_failed(sim.now, &on_path_tx);
+    assert!(on_path_released);
+    assert_eq!(sim.server_budget().committed_sent, 0);
+    assert_eq!(sim.server_budget().remaining, Some(mig_len * 3));
+
+    let duplicate_released = sim
+        .server_conn
+        .as_mut()
+        .unwrap()
+        .on_transmit_failed(sim.now, &on_path_tx);
+    assert!(
+        !duplicate_released,
+        "duplicate on_transmit_failed must be idempotent"
+    );
+    assert_eq!(sim.server_budget().committed_sent, 0);
 }

@@ -956,8 +956,12 @@ impl PathResponses {
             .find(|x| x.network_path.remote == network_path.remote);
         if let Some(existing) = existing {
             // Update a queued response while preserving accumulated eligible bytes
-            // received from this remote address.
-            let total_recvd = existing.recvd_bytes.saturating_add(recvd_bytes);
+            // received from this remote address, crediting each packet at most once.
+            let total_recvd = if existing.packet == packet {
+                existing.recvd_bytes
+            } else {
+                existing.recvd_bytes.saturating_add(recvd_bytes)
+            };
             if existing.packet <= packet {
                 *existing = PathResponse {
                     recvd_bytes: total_recvd,

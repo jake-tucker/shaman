@@ -12,7 +12,7 @@ use core::{
     convert::TryFrom,
     fmt, mem,
     net::SocketAddr,
-    num::{NonZeroU32, NonZeroUsize},
+    num::{NonZeroU32, NonZeroU64, NonZeroUsize},
 };
 use std::io;
 
@@ -190,6 +190,12 @@ pub struct Connection {
     /// migrations. So a single multipath path ID could see several [`PathData`]s each with
     /// their unique [`PathData::generation].
     path_generation_counter: u64,
+    /// Monotonic counter for identifying charged pre-validation transmits.
+    next_pre_validation_reservation_id: u64,
+    /// Active pre-validation send reservations charged to unvalidated server paths,
+    /// allowing [`Self::on_transmit_failed`] to release only transmits that actually
+    /// debited the matching `PathData` generation.
+    pre_validation_reservations: VecDeque<PreValidationReservation>,
     /// Whether MTU detection is supported in this environment
     allow_mtud: bool,
     state: State,
@@ -387,6 +393,8 @@ impl Connection {
                 },
             )]),
             path_generation_counter: 0,
+            next_pre_validation_reservation_id: 1,
+            pre_validation_reservations: VecDeque::new(),
             allow_mtud,
             state,
             side: connection_side,
@@ -1398,8 +1406,17 @@ impl Connection {
             transmit.len(),
             transmit.num_datagrams()
         );
-        self.path_data_mut(path_id)
-            .inc_total_sent(transmit.len() as u64);
+        let (path_generation, is_unvalidated_server) = {
+            let path = self.path_data(path_id);
+            (path.generation(), self.side().is_server() && !path.validated)
+        };
+        let bytes = transmit.len() as u64;
+        self.path_data_mut(path_id).inc_total_sent(bytes);
+        let pre_validation_reservation = if is_unvalidated_server {
+            self.record_pre_validation_reservation(path_id, path_generation, bytes)
+        } else {
+            None
+        };
 
         self.path_stats
             .get_mut(path_id)
@@ -1419,6 +1436,7 @@ impl Connection {
                 _ => Some(transmit.segment_size()),
             },
             src_ip: network_path.local_ip,
+            pre_validation_reservation,
         }
     }
 
@@ -2166,7 +2184,7 @@ impl Connection {
         let min_frame_space = if can_send.close {
             frame::ConnectionClose::SIZE_BOUND + 1
         } else {
-            32
+            MIN_UNVALIDATED_FRAME_SPACE
         };
         self.min_unvalidated_packet_size(space_id, remote_cid, min_frame_space)
     }
@@ -2195,47 +2213,81 @@ impl Connection {
         self.path(path_id).map(PathData::pre_validation_budget)
     }
 
+    /// Records a pre-validation anti-amplification reservation charged to a
+    /// specific unvalidated server `(path_id, path_generation)` so that
+    /// [`Self::on_transmit_failed`] can only release transmits that actually
+    /// debited that path generation.
+    fn record_pre_validation_reservation(
+        &mut self,
+        path_id: PathId,
+        path_generation: u64,
+        bytes: u64,
+    ) -> Option<NonZeroU64> {
+        if !self.side().is_server() || bytes == 0 {
+            return None;
+        }
+        let id = NonZeroU64::new(self.next_pre_validation_reservation_id)?;
+        self.next_pre_validation_reservation_id = self
+            .next_pre_validation_reservation_id
+            .checked_add(1)
+            .unwrap_or(1);
+        if self.pre_validation_reservations.len() >= MAX_PRE_VALIDATION_RESERVATIONS {
+            self.pre_validation_reservations.pop_front();
+        }
+        self.pre_validation_reservations
+            .push_back(PreValidationReservation {
+                id,
+                path_id,
+                path_generation,
+                bytes,
+            });
+        Some(id)
+    }
+
     /// Releases pre-validation anti-amplification send credit previously
     /// reserved by a [`Transmit`] returned from [`Self::poll_transmit`] that
     /// failed before leaving the local sender, and re-arms loss detection if
     /// needed.
     ///
-    /// Returns `true` if a pre-validation reservation was released.
+    /// Only transmits that actually debited an unvalidated server path
+    /// generation can release that path's reservation; uncharged transmits
+    /// (such as off-path `PATH_RESPONSE`, NAT probes, or sends on already
+    /// validated paths) and duplicate calls return `false` without mutating any
+    /// path's budget.
     pub fn on_transmit_failed(&mut self, now: Instant, transmit: &Transmit) -> bool {
         if !self.side().is_server() || transmit.size == 0 {
             return false;
         }
-        let transmit_path = FourTuple {
-            remote: transmit.destination,
-            local_ip: transmit.src_ip,
+        let Some(reservation_id) = transmit.pre_validation_reservation else {
+            return false;
         };
-        let matching_path_id = self.paths.iter().find_map(|(&path_id, path_state)| {
-            if !path_state.data.validated
-                && path_state
-                    .data
-                    .network_path
-                    .is_probably_same_path(&transmit_path)
-            {
-                Some(path_id)
-            } else {
-                None
+        let Some(idx) = self
+            .pre_validation_reservations
+            .iter()
+            .position(|res| res.id == reservation_id)
+        else {
+            return false;
+        };
+        let res = self
+            .pre_validation_reservations
+            .remove(idx)
+            .expect("reservation index was just located");
+        if let Some(path_state) = self.paths.get_mut(&res.path_id) {
+            if path_state.data.generation() == res.path_generation {
+                if path_state.data.validated {
+                    return false;
+                }
+                let released = path_state.data.release_sent(res.bytes);
+                if released {
+                    self.set_loss_detection_timer(now, res.path_id);
+                }
+                return released;
             }
-        });
-        if let Some(path_id) = matching_path_id {
-            let released = self
-                .path_data_mut(path_id)
-                .release_sent(transmit.size as u64);
-            if released {
-                self.set_loss_detection_timer(now, path_id);
-            }
-            return released;
-        }
-        for path_state in self.paths.values_mut() {
             if let Some((_, prev_path)) = path_state.prev.as_mut()
+                && prev_path.generation() == res.path_generation
                 && !prev_path.validated
-                && prev_path.network_path.is_probably_same_path(&transmit_path)
             {
-                return prev_path.release_sent(transmit.size as u64);
+                return prev_path.release_sent(res.bytes);
             }
         }
         false
@@ -2308,7 +2360,11 @@ impl Connection {
         };
         let mut datagram_size = usize::from(MIN_INITIAL_SIZE);
         if let Some(remaining) = unvalidated_cap {
-            let min_required = self.min_unvalidated_packet_size(SpaceId::Data, prev_cid, 32);
+            let min_required = self.min_unvalidated_packet_size(
+                SpaceId::Data,
+                prev_cid,
+                MIN_UNVALIDATED_FRAME_SPACE,
+            );
             if remaining < min_required as u64 {
                 trace!(
                     %path_id,
@@ -2354,9 +2410,18 @@ impl Connection {
         }
 
         builder.finish(self, now);
-        if let Some((_, prev_path)) = self.paths.get_mut(&path_id).and_then(|p| p.prev.as_mut()) {
-            prev_path.inc_total_sent(buf.len() as u64);
-        }
+        let bytes = buf.len() as u64;
+        let is_server = self.side().is_server();
+        let prev_unvalidated_gen = if let Some((_, prev_path)) =
+            self.paths.get_mut(&path_id).and_then(|p| p.prev.as_mut())
+        {
+            prev_path.inc_total_sent(bytes);
+            (is_server && !prev_path.validated).then_some(prev_path.generation())
+        } else {
+            None
+        };
+        let pre_validation_reservation = prev_unvalidated_gen
+            .and_then(|generation| self.record_pre_validation_reservation(path_id, generation, bytes));
         self.path_stats
             .get_mut(path_id)
             .udp_tx
@@ -2374,6 +2439,7 @@ impl Connection {
             ecn: None,
             segment_size: None,
             src_ip: network_path.local_ip,
+            pre_validation_reservation,
         })
     }
 
@@ -2399,7 +2465,8 @@ impl Connection {
                 .is_none()
         {
             let budget = recvd_bytes.saturating_mul(3);
-            let min_required = self.min_unvalidated_packet_size(SpaceId::Data, cid, 32);
+            let min_required =
+                self.min_unvalidated_packet_size(SpaceId::Data, cid, MIN_UNVALIDATED_FRAME_SPACE);
             if budget < min_required as u64 {
                 trace!(
                     dst = ?network_path.remote,
@@ -2465,6 +2532,7 @@ impl Connection {
             ecn: None,
             segment_size: None,
             src_ip: network_path.local_ip,
+            pre_validation_reservation: None,
         })
     }
 
@@ -2522,6 +2590,7 @@ impl Connection {
             ecn: None,
             segment_size: None,
             src_ip: None,
+            pre_validation_reservation: None,
         })
     }
 
@@ -4048,7 +4117,11 @@ impl Connection {
                         .get(&path_id)
                         .map(CidQueue::active)
                         .unwrap_or_else(|| ConnectionId::new(&[]));
-                    self.min_unvalidated_packet_size(space, remote_cid, 32) as u64
+                    self.min_unvalidated_packet_size(
+                        space,
+                        remote_cid,
+                        MIN_UNVALIDATED_FRAME_SPACE,
+                    ) as u64
                 };
                 if self.side().is_server() && path.anti_amplification_blocked(min_pto_bytes) {
                     // Nothing would be able to be sent.
@@ -4363,7 +4436,7 @@ impl Connection {
         let mut qlog = QlogRecvPacket::new(wire_len);
         qlog.header(&packet.header, Some(packet_number), path_id);
 
-        self.process_decrypted_packet(
+        let _ = self.process_decrypted_packet(
             now,
             network_path,
             path_id,
@@ -4847,7 +4920,6 @@ impl Connection {
                         }
                     }
 
-                    eligible_packet = self.paths.contains_key(&path_id);
                     let res = self.process_decrypted_packet(
                         now,
                         network_path,
@@ -4859,7 +4931,13 @@ impl Connection {
                     );
 
                     self.qlog.emit_packet_received(qlog, now);
-                    res
+                    match res {
+                        Ok(accepted) => {
+                            eligible_packet = accepted;
+                            Ok(())
+                        }
+                        Err(err) => Err(err),
+                    }
                 }
             }
         };
@@ -4954,6 +5032,11 @@ impl Connection {
         eligible_packet
     }
 
+    /// Returns `Ok(true)` when the decrypted packet was accepted on an active
+    /// path (making its inner wire bytes eligible for pre-validation
+    /// anti-amplification credit), `Ok(false)` when it was discarded (e.g.
+    /// unknown path, mismatched remote CID, invalid Retry, draining state), or
+    /// `Err(_)` when it triggered a connection/transport error.
     fn process_decrypted_packet(
         &mut self,
         now: Instant,
@@ -4963,41 +5046,48 @@ impl Connection {
         wire_len: usize,
         packet: Packet,
         qlog: &mut QlogRecvPacket,
-    ) -> Result<(), ConnectionError> {
+    ) -> Result<bool, ConnectionError> {
         if !self.paths.contains_key(&path_id) {
             // There is a chance this is a server side, first (for this path) packet, which would
             // be a protocol violation. It's more likely, however, that this is a packet of a
             // pruned path
             trace!(%path_id, ?number, "discarding packet for unknown path");
-            return Ok(());
+            return Ok(false);
         }
         let state = match self.state.as_type() {
             StateType::Established => {
-                match packet.header.space() {
-                    SpaceKind::Data => self.process_payload(
-                        now,
-                        network_path,
-                        path_id,
-                        number.unwrap(),
-                        wire_len,
-                        packet,
-                        qlog,
-                    )?,
+                let accepted = match packet.header.space() {
+                    SpaceKind::Data => {
+                        self.process_payload(
+                            now,
+                            network_path,
+                            path_id,
+                            number.unwrap(),
+                            wire_len,
+                            packet,
+                            qlog,
+                        )?;
+                        true
+                    }
                     _ if packet.header.has_frames() => {
-                        self.process_early_payload(now, path_id, packet, qlog)?
+                        self.process_early_payload(now, path_id, packet, qlog)?;
+                        true
                     }
                     _ => {
                         trace!("discarding unexpected pre-handshake packet");
+                        false
                     }
-                }
-                return Ok(());
+                };
+                return Ok(accepted);
             }
             StateType::Closed => {
+                let mut had_decode_error = false;
                 for result in frame::Iter::new(packet.payload.freeze())? {
                     let frame = match result {
                         Ok(frame) => frame,
                         Err(err) => {
                             debug!("frame decoding error: {err:?}");
+                            had_decode_error = true;
                             continue;
                         }
                     };
@@ -5016,9 +5106,9 @@ impl Connection {
                         break;
                     }
                 }
-                return Ok(());
+                return Ok(!had_decode_error);
             }
-            StateType::Draining | StateType::Drained => return Ok(()),
+            StateType::Draining | StateType::Drained => return Ok(false),
             StateType::Handshake => self.state.as_handshake_mut().expect("checked"),
         };
 
@@ -5054,7 +5144,7 @@ impl Connection {
                     // - A client MUST discard a Retry packet with a zero-length Retry Token field.
                     // - Clients MUST discard Retry packets that have a Retry Integrity Tag that
                     //   cannot be validated
-                    return Ok(());
+                    return Ok(false);
                 }
 
                 trace!("retrying with CID {}", remote_cid);
@@ -5121,7 +5211,7 @@ impl Connection {
                     client_hello: None,
                     allow_server_migration: self.config.server_handshake_migration,
                 });
-                Ok(())
+                Ok(true)
             }
             Header::Long {
                 ty: LongType::Handshake,
@@ -5135,22 +5225,22 @@ impl Connection {
                         "discarding packet with mismatched remote CID: {} != {}",
                         self.remote_handshake_cid, remote_cid
                     );
-                    return Ok(());
+                    return Ok(false);
                 }
                 self.on_path_validated(path_id);
 
                 self.process_early_payload(now, path_id, packet, qlog)?;
                 if self.state.is_closed() {
-                    return Ok(());
+                    return Ok(true);
                 }
 
                 if self.crypto_state.session.is_handshaking() {
                     trace!("handshake ongoing");
-                    return Ok(());
+                    return Ok(true);
                 }
 
                 self.complete_handshake(now, path_id, local_cid, remote_cid)?;
-                Ok(())
+                Ok(true)
             }
             Header::Initial(InitialHeader {
                 src_cid: remote_cid,
@@ -5174,7 +5264,7 @@ impl Connection {
                         "discarding packet with mismatched remote CID: {} != {}",
                         self.remote_handshake_cid, remote_cid
                     );
-                    return Ok(());
+                    return Ok(false);
                 }
 
                 let starting_space = self.highest_space;
@@ -5198,7 +5288,7 @@ impl Connection {
                     self.issue_first_cids(now);
                     self.init_0rtt(now);
                 }
-                Ok(())
+                Ok(true)
             }
             Header::Long {
                 ty: LongType::ZeroRtt,
@@ -5213,11 +5303,11 @@ impl Connection {
                     packet,
                     qlog,
                 )?;
-                Ok(())
+                Ok(true)
             }
             Header::VersionNegotiate { .. } => {
                 if self.total_authed_packets > 1 {
-                    return Ok(());
+                    return Ok(false);
                 }
                 let supported = packet
                     .payload
@@ -5227,7 +5317,7 @@ impl Connection {
                         Err(_) => false,
                     });
                 if supported {
-                    return Ok(());
+                    return Ok(false);
                 }
                 debug!("remote doesn't support our version");
                 Err(ConnectionError::VersionMismatch)
@@ -5328,6 +5418,9 @@ impl Connection {
         let mut close = None;
         let payload_len = payload.len();
         let mut ack_eliciting = false;
+        // Credit this packet's wire length at most once across all PATH_CHALLENGE frames
+        // in the packet so multiple frames in one packet cannot multiply off-path budget.
+        let mut path_challenge_wire_len = wire_len as u64;
         // if this packet triggers a path migration and includes a observed address frame, it's
         // stored here
         let mut migration_observed_addr = None;
@@ -5417,10 +5510,11 @@ impl Connection {
                     close = Some(reason);
                 }
                 Frame::PathChallenge(challenge) => {
+                    let credit = mem::take(&mut path_challenge_wire_len);
                     self.spaces[SpaceKind::Data]
                         .for_path(path_id)
                         .pending_path_responses
-                        .push(number, challenge.0, network_path, wire_len as u64);
+                        .push(number, challenge.0, network_path, credit);
                     // If we were passively migrated (e.g. NAT rebinding), our local_ip will
                     // not match. Once we processed a non-probing packet the local_ip will
                     // finally be updated.
@@ -7483,7 +7577,13 @@ impl Connection {
 
     /// Mark the path as validated, and enqueue NEW_TOKEN frames to be sent as appropriate
     fn on_path_validated(&mut self, path_id: PathId) {
-        self.path_data_mut(path_id).validated = true;
+        let validated_generation = {
+            let path = self.path_data_mut(path_id);
+            path.validated = true;
+            path.generation()
+        };
+        self.pre_validation_reservations
+            .retain(|res| res.path_generation != validated_generation);
         let ConnectionSide::Server { server_config } = &self.side else {
             return;
         };
@@ -8038,6 +8138,27 @@ const SLOW_RTT_THRESHOLD: Duration =
 /// datagram (because we coalesce in ascending packet space order and the only reason to split a
 /// packet is when packet space changes).
 const MIN_PACKET_SPACE: usize = MAX_HANDSHAKE_OR_0RTT_HEADER_SIZE + 32;
+
+/// Minimum frame payload space reserved when computing the smallest useful
+/// non-Initial packet that can be emitted under an unvalidated path's 3×
+/// anti-amplification budget (enough for a minimal ACK, PING, CRYPTO,
+/// PATH_CHALLENGE, or PATH_RESPONSE frame).
+const MIN_UNVALIDATED_FRAME_SPACE: usize = 32;
+
+/// Maximum number of active pre-validation send reservations tracked per
+/// connection for [`Connection::on_transmit_failed`].
+const MAX_PRE_VALIDATION_RESERVATIONS: usize = 256;
+
+/// Record tying a single [`Transmit`] returned from [`Connection::poll_transmit`]
+/// to the specific unvalidated server `(PathId, PathData::generation)` whose
+/// `total_sent` counter it debited.
+#[derive(Debug, Copy, Clone)]
+struct PreValidationReservation {
+    id: NonZeroU64,
+    path_id: PathId,
+    path_generation: u64,
+    bytes: u64,
+}
 
 /// Largest amount of space that could be occupied by a Handshake or 0-RTT packet's header
 ///

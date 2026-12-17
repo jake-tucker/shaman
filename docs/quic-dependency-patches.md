@@ -103,7 +103,7 @@ Retire `patches/rustls` and remove the `rustls` line from `crates/shaman-quic/Ca
 
 ### Exact narrow diff
 
-Only eight files are modified (`crypto.rs`, `crypto/rustls.rs`, `endpoint.rs`, `lib.rs`, `connection/mod.rs`, `connection/paths.rs`, `connection/packet_builder.rs`, `connection/transmit_buf.rs`):
+Only nine files are modified (`crypto.rs`, `crypto/rustls.rs`, `endpoint.rs`, `lib.rs`, `connection/mod.rs`, `connection/paths.rs`, `connection/packet_builder.rs`, `connection/transmit_buf.rs`, `tests/util.rs`):
 
 1. `patches/noq-proto/src/crypto.rs`:
    - Added `pub enum EncryptionLevel { Initial, Handshake, ApplicationData }`.
@@ -111,12 +111,13 @@ Only eight files are modified (`crypto.rs`, `crypto/rustls.rs`, `endpoint.rs`, `
 2. `patches/noq-proto/src/crypto/rustls.rs`:
    - Implemented `TlsSession::read_handshake_in_space` forwarding to `read_hs_in_space`.
    - Kept stock `QuicClientConfig` / `QuicServerConfig` constructors untouched so tests reproduce both stock configuration failures directly.
-3. `patches/noq-proto/src/endpoint.rs`:
+3. `patches/noq-proto/src/endpoint.rs` and `patches/noq-proto/src/tests/util.rs`:
    - Captured `Incoming::first_packet_len` before AEAD decryption strips the tag and forwarded it to `Connection::handle_first_packet`.
+   - Initialized `Transmit::pre_validation_reservation` to `None` on endpoint-generated and split-test transmits that do not debit any `PathData`.
 4. `patches/noq-proto/src/connection/paths.rs`:
    - Changed `PathId::as_u32` visibility from `pub(crate)` to `pub const fn as_u32(self) -> u32`.
    - Added `pub struct PreValidationBudget`, `PathData::anti_amplification_remaining`, `PathData::release_sent`, and `PathData::pre_validation_budget`.
-   - Tracked authenticated `recvd_bytes` on `PathResponse` so off-path `PATH_RESPONSE` respects 3× anti-amplification for unvalidated remotes.
+   - Tracked authenticated `recvd_bytes` on `PathResponse` (crediting each packet number at most once) so off-path `PATH_RESPONSE` respects 3× anti-amplification for unvalidated remotes.
 5. `patches/noq-proto/src/connection/transmit_buf.rs` and `patches/noq-proto/src/connection/packet_builder.rs`:
    - Added `TransmitBuf::datagram_capacity()`.
    - Updated `PacketBuilder::finish_and_track` so `PadDatagram::ToSegmentSize` clamps to `datagram_capacity` and `PadDatagram::ToMinMtu` omits 1,200-byte padding when anti-amplification caps a non-Initial datagram (e.g. `PATH_CHALLENGE` / `PATH_RESPONSE` per RFC 9000 §8.2.1–8.2.2) below 1,200 bytes.
@@ -124,10 +125,10 @@ Only eight files are modified (`crypto.rs`, `crypto/rustls.rs`, `endpoint.rs`, `
    - Updated `Connection::read_crypto` to map `SpaceId` to `crypto::EncryptionLevel` and invoke `read_handshake_in_space`.
    - Added `Connection::poll_crypto(&mut self, now: Instant, cx: &mut core::task::Context<'_>) -> bool` driving `poll_handshake`, `write_crypto`, `complete_handshake`, and `fail_handshake_transport`, and invoked `cancel_handshake()` in `Connection::close_common`.
    - Replaced the 1-byte `anti_amplification_blocked(transmit.len() + 1)` check in `poll_transmit_path_space` with exact full-datagram reservation and clamping against `anti_amplification_remaining(path_id, transmit.len())` (enforcing `MIN_INITIAL_SIZE` for ack-eliciting server Initials and smaller minimum packet bounds for Handshake/1-RTT/Close packets so smaller eligible counts make progress without deadlock), plus GSO tail-padding and `CONNECTION_CLOSE` guards and a `debug_assert!` in `build_transmit`.
-   - Enforced unvalidated server budgets in `send_off_path_path_response` and `send_prev_path_challenge`.
-   - Updated `handle_first_packet` to record exact pre-decrypt `wire_len` and insert Initial PN 0 into `dedup`; updated `handle_event`, `handle_coalesced`, `handle_decode`, and `handle_packet` to credit `total_recvd` only for authenticated, non-duplicate, active-path packets matching `path.network_path`.
+   - Enforced unvalidated server budgets in `send_off_path_path_response` (crediting each packet's `wire_len` at most once across multiple `PATH_CHALLENGE` frames in `process_payload`) and `send_prev_path_challenge`.
+   - Updated `handle_first_packet` to record exact pre-decrypt `wire_len` and insert Initial PN 0 into `dedup`; updated `handle_event`, `handle_coalesced`, `handle_decode`, `handle_packet`, and `process_decrypted_packet` to credit `total_recvd` only for authenticated, non-duplicate, accepted (not discarded for mismatched `remote_cid` or rejected with a `TransportError`) active-path packets matching `path.network_path`.
    - Updated `pto_time_and_space` and `was_anti_amplification_blocked` to use real minimum datagram thresholds, and updated `on_loss_detection_timeout` so a Handshake PTO probe prioritizes pending `Initial` CRYPTO frames when Initial keys and anti-amplification budget allow.
-   - Added and re-exported `PreValidationBudget`, `Connection::pre_validation_budget`, and `Connection::on_transmit_failed` (releasing pre-validation reservations and re-arming loss detection after failed sends).
+   - Added `Transmit::pre_validation_reservation` (internal `Option<NonZeroU64>` tied to `(PathId, PathData::generation)`) and re-exported `PreValidationBudget`, `Connection::pre_validation_budget`, and `Connection::on_transmit_failed` so only transmits that actually debited a specific unvalidated `PathData` generation can release that reservation (idempotently, never over-releasing uncharged off-path transmits) and re-arm loss detection after failed sends.
 
 ### Regression coverage
 
@@ -140,7 +141,7 @@ Covered in `crates/shaman-quic/tests/`:
 - `security_and_facts::tampered_server_finished_aborts_before_client_identity_or_token_disclosure`
 - `strategy_suite_matrix::all_16_ordered_strategy_pairs_times_both_256bit_suites_on_real_isolated_sockets`
 - All 10 tests in `suspended_signing_and_admission.rs`
-- All 11 tests in `pre_validation_budget_and_loss.rs` (3×1,200 opening target with/without Retry, 7,248-byte regression / 7,200 & 10,800 caps, eligible inner byte counting excluding relay framing/login/echo/corrupt/duplicate/spoofed, smaller eligible counts and changed-address migration, Retry per-arrival screening before expensive work, individual flight loss + 24-seed loss/delay/reordering + deadlock recovery, failed-send reservation release, cancellation, and real UDP loopback)
+- All 14 tests in `pre_validation_budget_and_loss.rs` (3×1,200 opening target with/without Retry, 7,248-byte regression / 7,200 & 10,800 caps, eligible inner byte counting excluding relay framing/login/echo/corrupt/duplicate/spoofed, discarded mismatched-SCID & rejected `TransportError` packets, multi-`PATH_CHALLENGE` single-packet off-path credit, smaller eligible counts and changed-address migration, Retry per-arrival screening before expensive work, individual flight loss + 24-seed loss/delay/reordering + deadlock recovery, failed-send reservation release including uncharged off-path non-release on same 4-tuple and idempotency, cancellation, and real UDP loopback)
 
 ### Conditions for retiring this patch
 

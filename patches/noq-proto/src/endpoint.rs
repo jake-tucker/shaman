@@ -200,6 +200,7 @@ impl Endpoint {
                     size: buf.len(),
                     segment_size: None,
                     src_ip: network_path.local_ip,
+                    pre_validation_reservation: None,
                 }));
             }
             Err(e) => {
@@ -324,6 +325,7 @@ impl Endpoint {
             size: buf.len(),
             segment_size: None,
             src_ip: network_path.local_ip,
+            pre_validation_reservation: None,
         })
     }
 
@@ -803,6 +805,7 @@ impl Endpoint {
             size: buf.len(),
             segment_size: None,
             src_ip: incoming.network_path.local_ip,
+            pre_validation_reservation: None,
         })
     }
 
@@ -936,6 +939,7 @@ impl Endpoint {
             size: buf.len(),
             segment_size: None,
             src_ip: network_path.local_ip,
+            pre_validation_reservation: None,
         }
     }
 

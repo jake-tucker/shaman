@@ -32,6 +32,7 @@ extern crate std;
 use core::{
     fmt,
     net::{IpAddr, SocketAddr},
+    num::NonZeroU64,
     ops,
 };
 
@@ -413,6 +414,13 @@ pub struct Transmit {
     pub segment_size: Option<usize>,
     /// Optional source IP address for the datagram
     pub src_ip: Option<IpAddr>,
+    /// Internal identifier tying this transmit to a specific unvalidated
+    /// server path's pre-validation anti-amplification reservation, if any.
+    ///
+    /// `None` for transmits that never debited an unvalidated `PathData`
+    /// (endpoint responses, validated paths, off-path `PATH_RESPONSE`, NAT
+    /// traversal probes).
+    pub(crate) pre_validation_reservation: Option<NonZeroU64>,
 }
 
 //

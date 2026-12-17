@@ -314,7 +314,7 @@ pub async fn accept_quic_incoming(
             return Err(QuicServingHandshakeError::Shed(shed));
         }
     };
-    accept_quic_with_slot(admission, slot, tls_config, incoming, options).await
+    accept_screened_quic_with_slot(admission, slot, tls_config, incoming, options).await
 }
 
 /// Accepts an incoming QUIC connection using a pre-acquired [`HandshakeSlot`],
@@ -338,6 +338,16 @@ pub async fn accept_quic_with_slot(
             return Err(QuicServingHandshakeError::UnvalidatedIgnored);
         }
     };
+    accept_screened_quic_with_slot(admission, slot, tls_config, incoming, options).await
+}
+
+async fn accept_screened_quic_with_slot(
+    admission: &ServingHandshakeAdmission,
+    slot: HandshakeSlot,
+    tls_config: &QuicTlsServerConfig,
+    incoming: Incoming,
+    options: QuicAcceptOptions,
+) -> Result<EstablishedQuicConnection, QuicServingHandshakeError> {
     let kind = slot.kind();
     let clock = Arc::clone(&admission.config().clock);
     let deadline = slot.enclosing_deadline();
