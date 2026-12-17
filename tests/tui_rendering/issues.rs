@@ -1995,3 +1995,150 @@ fn the_wheel_moves_what_it_stands_over() {
     wheel(&mut desk, 5);
     assert_eq!(desk.app.issues().selected().unwrap().issue.key, "11");
 }
+
+#[test]
+fn issue_descriptions_and_comments_render_mermaid_and_toggle_independently() {
+    let mut whole = detail(summary("acme/widgets", "12", "Diagram review", 5));
+    whole.body = concat!(
+        "Architecture:\n\n",
+        "```mermaid\nstateDiagram-v2\n  [*] --> Open\n  Open --> Closed\n```\n\n",
+        "```mermaid\npie title Share\n  \"A\" : 10\n```"
+    )
+    .to_owned();
+    whole.comments[0].body = "```mermaid\nflowchart TD\n  A[Ask] --> B[Answer]\n```".to_owned();
+    let mut desk = Desk::reading(whole);
+
+    let buffer = rendered_application_buffer(&desk.app, WIDE.0, WIDE.1);
+    let screen = buffer_rows(&buffer).join("\n");
+    assert!(screen.contains("State diagram · Show source"), "{screen}");
+    assert!(
+        screen.contains("Open") && screen.contains("Closed"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("mermaid · Unsupported diagram type: pie"),
+        "{screen}"
+    );
+    assert!(screen.contains("Flowchart · Show source"), "{screen}");
+    assert!(
+        screen.contains("Ask") && screen.contains("Answer"),
+        "{screen}"
+    );
+
+    // Clicking the description diagram toggles only the description diagram to source.
+    left_click_at(
+        &mut desk.app,
+        text_position(&buffer, "State diagram · Show source"),
+    );
+    let toggled = desk.frame(WIDE);
+    assert!(
+        toggled.contains("mermaid · State diagram · Show diagram")
+            && toggled.contains("[*] --> Open"),
+        "issue description diagram should switch to source:\n{toggled}"
+    );
+    assert!(
+        toggled.contains("Flowchart · Show source") && !toggled.contains("A[Ask] --> B[Answer]"),
+        "comment diagram must stay rendered independently:\n{toggled}"
+    );
+}
+
+#[test]
+fn issue_reader_keyboard_diagram_toggle_respects_viewport_and_body_extent() {
+    let tall_flow = concat!(
+        "flowchart TD\n",
+        "  A[Alpha] --> B[Bravo]\n",
+        "  B --> C[Charlie]\n",
+        "  C --> D[Delta]\n",
+        "  D --> E[Echo]"
+    );
+    let tail = (0..30)
+        .map(|i| format!("Issue tail line {i}."))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let mut whole = detail(summary("acme/widgets", "12", "Diagram keyboard toggle", 5));
+    whole.body = format!("```mermaid\n{tall_flow}\n```\n\n{tail}");
+    whole.comments.clear();
+    let mut desk = Desk::reading(whole);
+    let short: (u16, u16) = (WIDE.0, 20);
+
+    // 1. Diagram visible at top: Ctrl+X D toggles to source and back.
+    let initial = desk.frame(short);
+    assert!(
+        initial.contains("Flowchart · Show source") && initial.contains("Alpha"),
+        "expected rendered diagram at top of issue reader:\n{initial}"
+    );
+    desk.lead('d');
+    let after_key = desk.frame(short);
+    assert!(
+        after_key.contains("mermaid · Flowchart · Show diagram")
+            && after_key.contains("A[Alpha] --> B[Bravo]"),
+        "Ctrl+X D in issue reader should toggle visible diagram to source:\n{after_key}"
+    );
+    desk.lead('d');
+    let restored = desk.frame(short);
+    assert!(
+        restored.contains("Flowchart · Show source") && !restored.contains("A[Alpha] --> B[Bravo]"),
+        "second Ctrl+X D in issue reader should restore Unicode rendering:\n{restored}"
+    );
+
+    let scroll_reader = |desk: &mut Desk, kind: MouseEventKind| {
+        desk.app
+            .handle_terminal_event(InputEvent::Mouse(MouseEvent {
+                kind,
+                column: 60,
+                row: 10,
+                modifiers: KeyModifiers::NONE,
+            }))
+            .unwrap();
+    };
+
+    // 2. Scroll so the diagram's header is above the viewport while its body ("Echo") is visible.
+    let mut body_only = String::new();
+    for _ in 0..20 {
+        scroll_reader(&mut desk, MouseEventKind::ScrollDown);
+        let frame = desk.frame(short);
+        if frame.contains("Echo") && !frame.contains("Show source") {
+            body_only = frame;
+            break;
+        }
+    }
+    assert!(
+        body_only.contains("Echo") && !body_only.contains("Show source"),
+        "expected diagram header scrolled off-screen with body visible:\n{body_only}"
+    );
+    desk.lead('d');
+    for _ in 0..20 {
+        scroll_reader(&mut desk, MouseEventKind::ScrollUp);
+    }
+    let after_body_toggle = desk.frame(short);
+    assert!(
+        after_body_toggle.contains("mermaid · Flowchart · Show diagram")
+            && after_body_toggle.contains("A[Alpha] --> B[Bravo]"),
+        "Ctrl+X D should toggle when only the diagram body is in view:\n{after_body_toggle}"
+    );
+    // Restore to Unicode before testing off-screen no-op.
+    desk.lead('d');
+    assert!(desk.frame(short).contains("Flowchart · Show source"));
+
+    // 3. Scroll completely past the diagram: Ctrl+X D must be a no-op.
+    for _ in 0..40 {
+        scroll_reader(&mut desk, MouseEventKind::ScrollDown);
+    }
+    let offscreen = desk.frame(short);
+    assert!(
+        offscreen.contains("Issue tail line 29.")
+            && !offscreen.contains("Show source")
+            && !offscreen.contains("Echo"),
+        "expected reader scrolled past all diagrams:\n{offscreen}"
+    );
+    desk.lead('d');
+    for _ in 0..50 {
+        scroll_reader(&mut desk, MouseEventKind::ScrollUp);
+    }
+    let back_at_top = desk.frame(short);
+    assert!(
+        back_at_top.contains("Flowchart · Show source")
+            && !back_at_top.contains("A[Alpha] --> B[Bravo]"),
+        "Ctrl+X D with no diagram in view must not toggle an off-screen diagram:\n{back_at_top}"
+    );
+}

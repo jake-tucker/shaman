@@ -3,13 +3,22 @@ import SwiftUI
 import Textual
 
 /// One block of what the Agent said, as Markdown across the width: code blocks and tables scroll sideways rather than
-/// wrap. Where another Model answered than the one selected, a subdued line above a Message's first block names both.
+/// wrap, and completed Mermaid fences draw natively with a per-diagram switch back to source. Where another Model
+/// answered than the one selected, a subdued line above a Message's first block names both.
 struct AgentBlockView: View {
   let kind: AgentBlockKind
   let markdown: String
   let model: String?
+  var diagram: MermaidDiagram?
+  var diagramID: String?
+  /// Live lookup returning the latest original Markdown of the enclosing agent Message (keeping original Mermaid
+  /// fences intact), evaluated when Copy Markdown is tapped so streamed messages never copy stale partial text.
+  var resolveMarkdown: (@MainActor () -> String?)?
+  var mermaidToggles: MermaidToggleStore?
+  @Environment(\.mermaidActions) private var mermaidActions
 
   var body: some View {
+    let words = mermaidWords()
     VStack(alignment: .leading, spacing: 4) {
       if let model {
         Text(verbatim: model)
@@ -17,12 +26,25 @@ struct AgentBlockView: View {
           .foregroundStyle(.tertiary)
           .accessibilityIdentifier("session.model")
       }
-      StructuredText(markdown: markdown)
-        .textual.overflowMode(.scroll)
-        .textual.tableStyle(.overflow)
-        .frame(maxWidth: .infinity, alignment: .leading)
+      if let diagram {
+        MermaidDiagramBlock(
+          diagram: diagram, diagramID: diagramID ?? diagram.source, resolveMarkdown: resolveMarkdown,
+          toggles: mermaidToggles)
+      } else {
+        StructuredText(markdown: markdown)
+          .textual.overflowMode(.scroll)
+          .textual.tableStyle(.overflow)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .contextMenu {
+            Button {
+              mermaidActions.copyText(resolveMarkdown?() ?? markdown)
+            } label: {
+              Label(words.copyMarkdown, systemImage: "doc.text")
+            }
+          }
+      }
     }
-    .accessibilityElement(children: .combine)
+    .accessibilityElement(children: diagram == nil ? .combine : .contain)
     .accessibilityIdentifier("session.agentMessage")
     // A rule alone holds nothing to read.
     .accessibilityHidden(kind == .rule && model == nil)
@@ -69,8 +91,8 @@ extension ConversationRow {
   /// where they are not, as any two other rows stand the list's own gap apart.
   func gap(below upper: ConversationRow) -> CGFloat? {
     guard case .item(let above) = upper, case .item(let below) = self,
-      case .agentBlock(let message, let kind, let holds, _, _) = above.kind,
-      case .agentBlock(message, let lowerKind, let lowerHolds, _, _) = below.kind
+      case .agentBlock(let message, let kind, let holds, _, _, _) = above.kind,
+      case .agentBlock(message, let lowerKind, let lowerHolds, _, _, _) = below.kind
     else { return nil }
     return BlockMargins(kind, holding: holds).gap(above: BlockMargins(lowerKind, holding: lowerHolds))
   }

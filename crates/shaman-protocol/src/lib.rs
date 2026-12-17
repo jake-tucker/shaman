@@ -109,7 +109,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 151;
+pub const PROTOCOL_VERSION: u32 = 152;
 
 /// The first protocol version whose issue listings take
 /// [`IssueFilter::mentions`] and [`IssueFilter::sort`]: a Server speaking an
@@ -158,6 +158,7 @@ mod relay;
 mod source_control;
 mod standing;
 mod usage_metrics;
+mod visual_preview;
 mod workflows;
 pub use crate::approval::{Approval, ApprovalOutcome, ApprovalSubject, CommandAction, Decision};
 pub use crate::questionnaire::{
@@ -188,6 +189,7 @@ pub use relay::*;
 pub use source_control::*;
 pub use standing::{SessionStanding, StandingReading, Waiting};
 pub use usage_metrics::*;
+pub use visual_preview::*;
 pub use workflows::*;
 /// The response header naming a [`SessionError`]'s code beside its body, so
 /// an answer that carries no body, such as one to a `HEAD`, still says why it
@@ -2940,6 +2942,57 @@ pub enum UpdateMode {
     Off,
 }
 
+/// How this Server prepares the managed preview browser and offers HTML visual
+/// authoring tools, together with the client display mode for published HTML
+/// visuals in the transcript.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct VisualSettings {
+    pub preview_browser: PreviewBrowserMode,
+    /// Client display setting governing whether visible published HTML visuals
+    /// load interactively automatically, wait for reader activation, or stay
+    /// static stills. Independent of `preview_browser` and Mermaid.
+    #[serde(default)]
+    pub display: VisualDisplayMode,
+}
+
+/// Client display mode for published HTML visuals in the transcript.
+///
+/// Independent of the Server's `visuals.previewBrowser` authoring policy and
+/// of Mermaid diagram rendering, which stays enabled in every mode.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum VisualDisplayMode {
+    /// Loads visible published HTML visuals as live interactive pages
+    /// automatically where the host supports isolated web views.
+    #[default]
+    Interactive,
+    /// Shows the stored still preview until the reader activates an individual
+    /// visual card.
+    OnDemand,
+    /// Keeps the stored still preview throughout and runs no page scripts.
+    Static,
+}
+
+/// Server policy governing automatic preview browser installation and HTML
+/// visual authoring eligibility. Mermaid diagrams and existing published
+/// visuals remain usable in every mode.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewBrowserMode {
+    /// Downloads and verifies the managed preview browser on first preview,
+    /// respecting low-data and metered network connections.
+    #[default]
+    Automatic,
+    /// Uses an already-installed preview browser without downloading
+    /// automatically; points to explicit setup when missing.
+    Manual,
+    /// Withholds HTML visual authoring tools at discovery and invocation.
+    Disabled,
+}
+
 /// A dollar figure a Lapse Penalty is held against, to the cent. A Config
 /// Document spells it as a number of USD, as `0.5`.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -3959,6 +4012,9 @@ pub struct EffectiveSettings {
     pub broker: BrokerSettings,
     pub compaction: CompactionSettings,
     pub updates: UpdateSettings,
+    /// How this Server prepares the managed preview browser for HTML visuals.
+    #[serde(default)]
+    pub visuals: VisualSettings,
     /// The Forge Hosts this Server reaches, and how (ADR-0109).
     pub forge: ForgeSettings,
     pub source_control: SourceControlSettings,
@@ -4432,6 +4488,12 @@ pub enum SettingMutation {
     },
     InteractivePairing {
         value: Option<bool>,
+    },
+    VisualsPreviewBrowser {
+        value: Option<PreviewBrowserMode>,
+    },
+    VisualsDisplay {
+        value: Option<VisualDisplayMode>,
     },
 }
 
@@ -5038,6 +5100,12 @@ pub enum Activity {
         /// (added at protocol 125).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         read: Option<FileRead>,
+        /// Ephemeral live progress reported while an Active Tool Call is
+        /// preparing or running (for example, downloading the managed preview
+        /// browser on first use). Cleared when the Tool Call settles and never
+        /// persisted to storage (added at protocol 147).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        progress: Option<String>,
     },
     /// One block of Reasoning the Provider reported while working the Turn.
     Reasoning {
@@ -5457,6 +5525,85 @@ impl Activity {
                 ..
             } if server == BROKER_SERVER_NAME && name == WAIT_SUBAGENTS_TOOL
         )
+    }
+
+    /// Whether this is a Tool Call of the Broker's [`PREVIEW_VISUAL_TOOL`],
+    /// which renders compact preview status and expandable diagnostics while
+    /// keeping raw HTML and unpublished image payloads out of normal tool
+    /// details.
+    pub fn is_visual_preview(&self) -> bool {
+        matches!(
+            self,
+            Self::ToolCall {
+                server: Some(server),
+                name,
+                ..
+            } if server == BROKER_SERVER_NAME && name == PREVIEW_VISUAL_TOOL
+        )
+    }
+
+    /// Whether this is a Tool Call of the Broker's [`PUBLISH_VISUAL_TOOL`],
+    /// which renders a compact publication activity with expandable metadata
+    /// and an action to open the published visual's still preview.
+    pub fn is_visual_publication(&self) -> bool {
+        matches!(
+            self,
+            Self::ToolCall {
+                server: Some(server),
+                name,
+                ..
+            } if server == BROKER_SERVER_NAME && name == PUBLISH_VISUAL_TOOL
+        )
+    }
+
+    /// Parsed compact publication metadata when this Activity is a completed
+    /// [`PUBLISH_VISUAL_TOOL`] Tool Call.
+    pub fn published_visual(&self) -> Option<PublishVisualResult> {
+        let Self::ToolCall {
+            status: ActivityStatus::Completed,
+            server: Some(server),
+            name,
+            output,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if server != BROKER_SERVER_NAME || name != PUBLISH_VISUAL_TOOL {
+            return None;
+        }
+        PublishVisualResult::parse(output)
+    }
+
+    /// Whether this is a Tool Call of the Broker's [`EXPORT_VISUAL_TOOL`].
+    pub fn is_visual_export(&self) -> bool {
+        matches!(
+            self,
+            Self::ToolCall {
+                server: Some(server),
+                name,
+                ..
+            } if server == BROKER_SERVER_NAME && name == EXPORT_VISUAL_TOOL
+        )
+    }
+
+    /// Parsed compact export metadata when this Activity is a completed
+    /// [`EXPORT_VISUAL_TOOL`] Tool Call.
+    pub fn exported_visual(&self) -> Option<ExportVisualResult> {
+        let Self::ToolCall {
+            status: ActivityStatus::Completed,
+            server: Some(server),
+            name,
+            output,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if server != BROKER_SERVER_NAME || name != EXPORT_VISUAL_TOOL {
+            return None;
+        }
+        ExportVisualResult::parse(output)
     }
 
     /// The lifecycle this Activity settles through, or `None` for the kinds
@@ -6009,6 +6156,7 @@ mod newer_kind_tests {
                 output_truncated: false,
                 omitted_parts: 0,
                 pictures: Vec::new(),
+                progress: None,
             },
             Activity::Reasoning {
                 id: id(),
@@ -8990,6 +9138,14 @@ pub enum SessionChange {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         read: Option<FileRead>,
     },
+    /// Ephemeral live progress shown on an Active Tool Call row (such as
+    /// preview browser download and verification progress), replacing any prior
+    /// progress text; `None` clears it (added at protocol 147).
+    ToolCallProgressChanged {
+        activity_id: ActivityId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        progress: Option<String>,
+    },
     ToolCallOutputAppended {
         activity_id: ActivityId,
         content: String,
@@ -9701,6 +9857,11 @@ pub enum SessionErrorCode {
     /// A stacked git action, or the copy written for one, was refused before
     /// anything was done, as its `git_action` says.
     GitActionRefused,
+    /// No published visual with the named id belongs to the named Session.
+    VisualNotFound,
+    /// A published visual's document, still preview, or captured asset exceeds
+    /// the published visual size bound (added at protocol 148).
+    VisualTooLarge,
     /// A code this reader does not know, from a Server newer than it: what
     /// went wrong is whatever the message beside it says (ADR-0078). No
     /// Server sends it; a reader reads every code it was built without as

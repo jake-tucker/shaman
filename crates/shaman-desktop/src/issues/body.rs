@@ -15,6 +15,7 @@ use std::rc::Rc;
 
 use pulldown_cmark::{Event, Parser, Tag};
 use rune::{El, IntersectionSpec, Tx, col, memo};
+use rune_kit::syntax::SyntaxTheme;
 use rune_kit::{Kit, Markdown, MarkdownStyle};
 use shaman_client_model::forge_media::ForgeMedia;
 use shaman_client_model::issues::{IssueAt, plain};
@@ -332,6 +333,7 @@ fn escaped(words: &str) -> String {
 pub(crate) struct Drawing {
     pub(crate) kit: Kit,
     pub(crate) markdown: MarkdownStyle,
+    pub(crate) syntax: SyntaxTheme,
     /// Names the styles above, so a body kept drawn is drawn again in others.
     pub(crate) version: u64,
     /// The widest an image in one is drawn.
@@ -378,6 +380,8 @@ pub(crate) fn view(
         })
         .collect::<Vec<_>>();
     let copied = window.markdown_copy.active_in(key);
+    let mermaid_scope = crate::mermaid::issue_scope(at, key);
+    let mermaid_digest = window.mermaid.scope_digest(&mermaid_scope);
     memo(
         key,
         (
@@ -388,8 +392,9 @@ pub(crate) fn view(
             drawing.width.to_bits(),
             images,
             copied,
+            mermaid_digest,
         ),
-        || built(window, at, said, &readable, key, drawing),
+        || built(window, at, said, &readable, key, &mermaid_scope, drawing),
     )
 }
 
@@ -399,12 +404,14 @@ fn built(
     said: &Said,
     readable: &Readable,
     key: &str,
+    mermaid_scope: &str,
     drawing: &Drawing,
 ) -> El {
     let kit = &drawing.kit;
     let mut markdown = Markdown::new(readable.markdown.as_str())
         .style(drawing.markdown.clone())
         .selectable(true)
+        .copy_source(window.copies_markdown_selection())
         .wrap_anywhere(true)
         .on_link_tx(|window: &mut Window, url: &str, tx: &mut Tx| {
             if let Some(url) = plain::web_url(url) {
@@ -415,16 +422,28 @@ fn built(
             let link = plain::web_url(url).map(str::to_owned);
             window.offer_copy(press, link, tx);
         });
-    markdown = crate::markdown_copy::attach_copy_frames(
+    markdown = crate::mermaid::apply(
         markdown,
-        crate::markdown_copy::CopyFrames {
-            memo_key: key,
-            owner: key,
-            active: window.markdown_copy.active_for_owner(key),
-            focusable: true,
-            style_version: drawing.version,
+        readable.markdown.as_str(),
+        crate::mermaid::MermaidContext {
+            scope: mermaid_scope.to_owned(),
+            key_prefix: key,
+            index_offset: 0,
+            streaming: false,
+            transcript_focus: None,
+            markdown_style: &drawing.markdown,
+            syntax: &drawing.syntax,
+            copy_frames: Some(crate::markdown_copy::CopyFrames {
+                memo_key: key,
+                owner: key,
+                active: window.markdown_copy.active_for_owner(key),
+                focusable: true,
+                style_version: drawing.version,
+                kit,
+            }),
             kit,
         },
+        window,
     );
     if !readable.images.is_empty() {
         let drawn = readable

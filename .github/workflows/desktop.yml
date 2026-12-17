@@ -216,6 +216,21 @@ jobs:
           cargo nextest run --locked --tests -p shaman-desktop --target "$TARGET" \
             --run-ignored only -E 'binary(smoke)'
 
+      - name: Verify macOS WKWebView visual isolation
+        # Runs the harness-free macOS WKWebView integration test on the real AppKit main thread.
+        if: ${{ !cancelled() && contains(matrix.target, 'apple-darwin') }}
+        run: cargo nextest run --locked -p shaman-desktop --target "$TARGET" -E 'binary(macos_visual_webview)'
+
+      - name: Verify Windows WebView2 visual isolation
+        # Runs the harness-free Windows WebView2 integration test on the real Win32 UI STA thread.
+        if: ${{ !cancelled() && contains(matrix.target, 'windows-msvc') }}
+        run: cargo nextest run --locked -p shaman-desktop --target "$TARGET" -E 'binary(windows_visual_webview)'
+
+      - name: Verify Linux visual host capabilities, fallback, clipping, and isolation
+        # Runs the harness-free Linux visual host smoke test on Linux runners.
+        if: ${{ !cancelled() && contains(matrix.target, 'linux') }}
+        run: cargo nextest run --locked -p shaman-desktop --target "$TARGET" -E 'binary(linux_visual_webview)'
+
       - name: Refuse arguments in a release build
         # Where Rune's `tooling` is off, as in what ships: even Rune's own flags are refused, and nothing is pictured.
         if: ${{ !cancelled() }}

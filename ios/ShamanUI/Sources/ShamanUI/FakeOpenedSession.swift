@@ -764,6 +764,18 @@
       following.withLock { $0?.cancel() }
     }
 
+    func messageMarkdown(_ message: String) -> String? {
+      guard scenario == .mermaid else { return nil }
+      switch message {
+      case "answer", "message:answer":
+        return FakeConversation.mermaidAnswerMarkdown
+      case "message:mermaid-note":
+        return FakeConversation.mermaidWorkMarkdown
+      default:
+        return nil
+      }
+    }
+
     func send(_ text: String) async throws(ActError) {
       try await acts.during { () async throws(ActError) in
         let text = try prompt(text)
@@ -1083,7 +1095,7 @@
   extension ConversationItem {
     /// Whether it is a block of the agent Message `message`.
     fileprivate func isBlock(of message: String) -> Bool {
-      if case .agentBlock(message, _, _, _, _) = kind { true } else { false }
+      if case .agentBlock(message, _, _, _, _, _) = kind { true } else { false }
     }
   }
 #endif

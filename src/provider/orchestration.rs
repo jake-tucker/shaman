@@ -737,6 +737,10 @@ struct ActiveProviderCommand {
 struct ActiveProviderToolCall {
     id: ActivityId,
     output_normalizer: ProviderTextNormalizer,
+    /// Whether this Tool Call's returned MCP image blocks stay private to the
+    /// authoring workflow and must not be persisted as normal Tool Call Pictures
+    /// (for example, `shaman/preview_visual`).
+    withholds_pictures: bool,
 }
 
 /// A Reasoning block the Provider is still streaming. Shaman times the block
@@ -3599,6 +3603,7 @@ async fn run_provider_session(
                     }
                 }
                 ActorInput::Event(Some(Ok(mut attributed))) => {
+                    strip_withheld_tool_pictures(&mut attributed, None, &subagents);
                     if !keep_returned_pictures(&mut attributed, &pictures, &mut shutdown).await {
                         break 'actor;
                     }
@@ -5264,10 +5269,11 @@ async fn run_provider_session(
                 );
             }
             ActorInput::Event(mut event) => {
-                if let Some(Ok(attributed)) = &mut event
-                    && !keep_returned_pictures(attributed, &pictures, &mut shutdown).await
-                {
-                    break 'actor;
+                if let Some(Ok(attributed)) = &mut event {
+                    strip_withheld_tool_pictures(attributed, active.as_ref(), &subagents);
+                    if !keep_returned_pictures(attributed, &pictures, &mut shutdown).await {
+                        break 'actor;
+                    }
                 }
                 let Some(current) = active.as_mut() else {
                     continue;
@@ -7011,6 +7017,40 @@ pub(crate) fn skill_delivery_failure_message(error: SkillCatalogError) -> String
     format!("Skill Invocation delivery failed: {cause}")
 }
 
+/// Drops returned MCP image blocks before [`keep_returned_pictures`] runs for
+/// Broker Tools whose screenshots stay private to the authoring workflow (such
+/// as `shaman/preview_visual`), keeping unpublished payloads out of persistent
+/// Picture storage and ordinary Tool Call details.
+fn strip_withheld_tool_pictures(
+    attributed: &mut AttributedProviderEvent,
+    active: Option<&ActiveProviderTurn>,
+    subagents: &SubagentRoutes,
+) {
+    let ProviderEvent::ToolCallCompleted {
+        activity_id,
+        omitted_parts,
+        pictures,
+        ..
+    } = &mut attributed.event
+    else {
+        return;
+    };
+    let turn = match &attributed.attribution {
+        ProviderEventAttribution::OwningSession => active,
+        ProviderEventAttribution::Subagent(subagent_id) => {
+            subagents.routes.get(subagent_id).map(|route| &route.turn)
+        }
+    };
+    if turn.is_some_and(|turn| {
+        turn.tool_call_activities
+            .get(activity_id)
+            .is_some_and(|call| call.withholds_pictures)
+    }) {
+        *pictures = super::ToolCallPictures::new();
+        *omitted_parts = 0;
+    }
+}
+
 /// Keeps the Pictures a completed Tool Call's result returned, as the event
 /// is taken from its Provider and before anything of it is published, so the
 /// completion that says what became of each hands no Client an id it cannot
@@ -7616,10 +7656,14 @@ fn project_provider_event(
                                     output_truncated: false,
                                     omitted_parts: 0,
                                     pictures: Vec::new(),
+                                    progress: None,
                                 },
                             },
                         )
                         .map(|_| {
+                            let withholds_pictures = server.as_deref()
+                                == Some(crate::protocol::BROKER_SERVER_NAME)
+                                && crate::broker::tool_withholds_returned_pictures(&name);
                             active.tool_call_activities.insert(
                                 activity_id,
                                 ActiveProviderToolCall {
@@ -7627,6 +7671,7 @@ fn project_provider_event(
                                     output_normalizer: ProviderTextNormalizer::with_max_chars(
                                         MAX_STORED_COMMAND_OUTPUT_CHARS,
                                     ),
+                                    withholds_pictures,
                                 },
                             );
                             ProviderEventProjection::Continue

@@ -39,7 +39,55 @@
       case rewriting
       /// The `long` Session ending in eight one-line answers.
       case longTailed
+      /// A settled Session with Mermaid diagrams in both its Conversation and Turn work.
+      case mermaid
     }
+
+    static let mermaidSessionID = "workstation-key/40"
+
+    static let mermaidSessions: [FakeSession] = [
+      FakeSession(
+        id: mermaidSessionID, remote: "workstation", workspace: "shaman", title: "Diagram the request pipeline",
+        glyph: nil, checkout: CheckoutLine(glyph: nil, words: "feature/mermaid-viewer"), standing: .done, running: 0,
+        moved: 1, settled: false, reads: .mermaid)
+    ]
+
+    static let mermaidAnswerMarkdown = """
+      Here is how requests flow through the gateway:
+
+      ```mermaid
+      ---
+      title: Request flow
+      ---
+      flowchart LR
+        Client[iOS Client] --> Gateway[API Gateway]
+        Gateway --> Auth{Valid token?}
+        Auth -->|Yes| Worker[Worker Pool]
+        Auth -->|No| Reject[401 Unauthorized]
+        Worker --> Store[(Session DB)]
+      ```
+
+      And the authentication exchange:
+
+      ```mermaid
+      sequenceDiagram
+        participant Phone
+        participant Server
+        Phone->>Server: Hello + Pairing Key
+        Server-->>Phone: Session Snapshot
+      ```
+      """
+
+    static let mermaidWorkMarkdown = """
+      Checked the session states while wiring the pipeline:
+
+      ```mermaid
+      stateDiagram-v2
+        [*] --> Idle
+        Idle --> Working: send
+        Working --> Idle: settle
+      ```
+      """
 
     /// How the conversation stands of the Session whose last Turn stands as `scenario`.
     static func items(_ scenario: Scenario) -> [ConversationItem] {
@@ -93,6 +141,11 @@
           user("open", "Write the release notes"),
           card("work", .worked, "Worked for 40s", "1 tool"),
         ] + agent("answer", FakeLong.rewritten(long: true), model: "auto · gpt-5.5")
+      case .mermaid:
+        return [
+          user("open", "Diagram the request pipeline"),
+          card("work", .worked, "Worked for 1m 04s", "2 tools · 1 edit"),
+        ] + agent("answer", mermaidAnswerMarkdown)
       }
     }
 
@@ -172,7 +225,7 @@
             ]),
         ]
       case .working, .settled, .stopped, .failed, .undelivered, .monitoring, .delegating, .questionnaire, .long,
-        .longWorking, .rewriting, .longTailed:
+        .longWorking, .rewriting, .longTailed, .mermaid:
         return []
       }
     }

@@ -26,7 +26,7 @@
 
 use std::{
     cell::{Cell, Ref, RefCell},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     hash::{Hash, Hasher},
     path::Path,
 };
@@ -49,13 +49,17 @@ pub(super) use shaman_client_model::transcript::{
     FoldStep, Grouping, PendingPrompt, TranscriptDisclosure, TranscriptFolds, TranscriptGroups,
     TranscriptPlanner, TranscriptTurnFolds, TranscriptVisibility, UnitKey,
 };
+use shaman_client_model::visuals::{
+    MessageVisualSegmentKind, SessionVisuals, UnresolvedVisualReference, may_mention_visual_uri,
+    segment_agent_message_visuals, segments_have_visual_changes,
+};
 
 use crate::{
     ansi::{AnsiScanner, FragmentRole},
     protocol::{
         Activity, AttachmentDescriptor, Author, Delegator, FileChange, Message, MessageId,
-        MessageRole, MessageStatus, ModelAttribution, ModelId, Outlook, ProviderId, RouteDecision,
-        SessionId, SessionRevision, SessionSnapshot,
+        MessageRole, MessageStatus, ModelAttribution, ModelId, Outlook, ProviderId,
+        PublishVisualResult, RouteDecision, SessionId, SessionRevision, SessionSnapshot, VisualId,
     },
     theme::Theme,
 };
@@ -69,6 +73,7 @@ use super::{
     subagent_place::{Separator, SpawnPlaces},
     text_binding::{BindingStyle as _, TextBindings},
     text_layout::{StyledLayout, StyledLine, StyledRow, StyledSpan, TextLayout},
+    visual_preview::{VisualPresentationState, VisualPreviews},
 };
 
 /// Source lines wrapping to more rows than this are split, so no one line's
@@ -198,6 +203,79 @@ impl UnitStart {
 
     pub(super) const fn is_header(&self, row: usize) -> bool {
         row >= self.row && row < self.row + self.header_rows
+    }
+}
+
+/// One Mermaid diagram inside a Transcript unit: which unit holds it, and its
+/// 0-based Mermaid fence ordinal within that unit's Markdown.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) struct TranscriptDiagramId {
+    pub(super) unit: UnitKey,
+    pub(super) index: usize,
+}
+
+/// Where a toggleable Mermaid diagram stands in the laid-out Transcript rows:
+/// clicking its header toggles that diagram, and a keyboard shortcut acts on
+/// whichever toggleable diagram's full extent intersects the viewport.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct DiagramToggleRow {
+    pub(super) id: TranscriptDiagramId,
+    pub(super) row: usize,
+    pub(super) header_row_count: usize,
+    pub(super) extent_row_count: usize,
+}
+
+impl DiagramToggleRow {
+    pub(super) const fn contains_header(&self, row: usize) -> bool {
+        row >= self.row && row < self.row + self.header_row_count
+    }
+
+    pub(super) const fn intersects_viewport(&self, top: usize, bottom: usize) -> bool {
+        self.row < bottom && self.row + self.extent_row_count > top
+    }
+}
+
+/// Per-Session set of Transcript Mermaid diagrams currently toggled to
+/// highlighted source view.
+#[derive(Clone, Debug, Default)]
+pub(super) struct TranscriptDiagrams {
+    source_toggled: HashMap<UnitKey, HashSet<usize>>,
+    generation: u64,
+}
+
+impl TranscriptDiagrams {
+    pub(super) fn toggle_source(&mut self, id: TranscriptDiagramId) -> bool {
+        let entry = self.source_toggled.entry(id.unit).or_default();
+        let showing_source = if entry.remove(&id.index) {
+            if entry.is_empty() {
+                self.source_toggled.remove(&id.unit);
+            }
+            false
+        } else {
+            entry.insert(id.index);
+            true
+        };
+        self.generation = self.generation.wrapping_add(1);
+        showing_source
+    }
+
+    pub(super) fn showing_source_for(&self, unit: UnitKey) -> Option<&HashSet<usize>> {
+        self.source_toggled.get(&unit).filter(|set| !set.is_empty())
+    }
+
+    pub(super) fn fingerprint(&self) -> u64 {
+        self.generation
+    }
+
+    fn unit_digest(&self, unit: UnitKey) -> u64 {
+        let Some(indices) = self.showing_source_for(unit) else {
+            return 0;
+        };
+        let mut sorted: Vec<usize> = indices.iter().copied().collect();
+        sorted.sort_unstable();
+        let mut hasher = std::hash::DefaultHasher::new();
+        sorted.hash(&mut hasher);
+        hasher.finish()
     }
 }
 
@@ -376,6 +454,8 @@ impl TranscriptCache {
         width: u16,
         hyperlinks: bool,
     ) -> Ref<'_, TranscriptView> {
+        let diagrams = TranscriptDiagrams::default();
+        let visual_previews = VisualPreviews::default();
         self.view_with_model_names(
             &TranscriptPlanner::default(),
             generation,
@@ -383,6 +463,8 @@ impl TranscriptCache {
             provisional,
             disclosure,
             previews,
+            &visual_previews,
+            &diagrams,
             theme,
             width,
             hyperlinks,
@@ -404,6 +486,8 @@ impl TranscriptCache {
         provisional: &[&PendingPrompt],
         disclosure: TranscriptDisclosure<'_>,
         previews: &AttachmentPreviews,
+        visual_previews: &VisualPreviews,
+        diagrams: &TranscriptDiagrams,
         theme: &Theme,
         width: u16,
         hyperlinks: bool,
@@ -418,6 +502,8 @@ impl TranscriptCache {
             catalog_revision: model_names.map_or(0, |names| names.revision),
             places_fingerprint: places.map_or(0, |places| places.fingerprint(&snapshot.activities)),
             previews: previews.fingerprint(),
+            visual_previews: visual_previews.fingerprint(),
+            diagrams_fingerprint: diagrams.fingerprint(),
             generation,
             session_id: snapshot.session.id,
             revision: snapshot.revision,
@@ -458,6 +544,8 @@ impl TranscriptCache {
                 &planned,
                 disclosure.folds,
                 previews,
+                visual_previews,
+                diagrams,
                 theme,
                 width,
                 model_names,
@@ -477,6 +565,7 @@ impl TranscriptCache {
                     && old.folds_fingerprint == key.folds_fingerprint
                     && old.groups_fingerprint == key.groups_fingerprint
                     && old.turns_fingerprint == key.turns_fingerprint
+                    && old.diagrams_fingerprint == key.diagrams_fingerprint
             });
             let pure_append = rebuilt.units.len() >= previous_units.len()
                 && previous_units
@@ -534,6 +623,12 @@ struct ViewKey {
     /// are ready, are inputs outside the snapshot too: a thumbnail arriving
     /// turns its Message's dimmed lines into the strip they stood in for.
     previews: u64,
+    /// Whether HTML visuals present as stills or text only, and which stills
+    /// have landed or failed.
+    visual_previews: u64,
+    /// Per-diagram Mermaid source toggle state is outside the snapshot, so a
+    /// toggled diagram rebuilds its unit immediately.
+    diagrams_fingerprint: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -543,6 +638,7 @@ pub(super) struct TranscriptView {
     row_count: usize,
     message_starts: Vec<MessageStart>,
     unit_starts: Vec<UnitStart>,
+    diagram_toggles: Vec<DiagramToggleRow>,
 }
 
 /// A place in the Transcript's projected text: which projected line, counted
@@ -613,6 +709,7 @@ impl TranscriptView {
             Markdown(
                 std::sync::Arc<markdown::copy::Document>,
                 Vec<markdown::copy::SourceRange>,
+                HashMap<usize, String>,
             ),
         }
         let mut parts = Vec::new();
@@ -620,6 +717,8 @@ impl TranscriptView {
         let mut has_source_line = false;
         let mut markdown: Option<std::sync::Arc<markdown::copy::Document>> = None;
         let mut ranges = Vec::new();
+        let mut painted: HashMap<usize, String> = HashMap::new();
+        let mut painted_last_line: HashMap<usize, usize> = HashMap::new();
         for index in start.line..=end.line {
             let line = self.projected_line(index)?;
             if !line.spans.is_empty()
@@ -638,7 +737,12 @@ impl TranscriptView {
             if !same_document {
                 if let Some(document) = markdown.take() {
                     parts.push(Part::Plain(std::mem::take(&mut copied)));
-                    parts.push(Part::Markdown(document, std::mem::take(&mut ranges)));
+                    parts.push(Part::Markdown(
+                        document,
+                        std::mem::take(&mut ranges),
+                        std::mem::take(&mut painted),
+                    ));
+                    painted_last_line.clear();
                 }
                 if has_source_line && line.markdown.is_some() {
                     copied.push('\n');
@@ -667,6 +771,23 @@ impl TranscriptView {
                 if markdown.is_some() {
                     if let Some(source) = &span.source {
                         ranges.push(source.clone());
+                        if source.is_whole() {
+                            let node = source.node();
+                            let entry = painted.entry(node).or_default();
+                            if let Some(&last_line) = painted_last_line.get(&node)
+                                && index > last_line
+                            {
+                                if line.continuation && index == last_line + 1 {
+                                    entry.push_str(&line.omitted_prefix);
+                                } else {
+                                    for _ in last_line..index {
+                                        entry.push('\n');
+                                    }
+                                }
+                            }
+                            entry.push_str(&span.content);
+                            painted_last_line.insert(node, index);
+                        }
                     }
                 } else {
                     copied.push_str(&span.content);
@@ -675,14 +796,14 @@ impl TranscriptView {
         }
         if let Some(document) = markdown {
             parts.push(Part::Plain(std::mem::take(&mut copied)));
-            parts.push(Part::Markdown(document, ranges));
+            parts.push(Part::Markdown(document, ranges, painted));
         }
         parts.push(Part::Plain(copied));
         let single_content = parts
             .iter()
             .filter(|part| match part {
                 Part::Plain(text) => !text.trim().is_empty(),
-                Part::Markdown(_, ranges) => !ranges.is_empty(),
+                Part::Markdown(_, ranges, _) => !ranges.is_empty(),
             })
             .count()
             == 1;
@@ -690,8 +811,8 @@ impl TranscriptView {
             .into_iter()
             .map(|part| match part {
                 Part::Plain(text) => super::ClipboardContent::from(text),
-                Part::Markdown(document, ranges) => {
-                    document.copy(&ranges, single_content, plain_text)
+                Part::Markdown(document, ranges, painted) => {
+                    document.copy_with_painted(&ranges, &painted, single_content, plain_text)
                 }
             })
             .collect::<Vec<_>>();
@@ -1029,6 +1150,10 @@ impl TranscriptView {
         &self.unit_starts
     }
 
+    pub(super) fn diagram_toggles(&self) -> &[DiagramToggleRow] {
+        &self.diagram_toggles
+    }
+
     /// The last unit whose `start` is at or before `index`: the one an index
     /// counted across the view falls in, or `None` before the first unit.
     fn unit_at(&self, start: impl Fn(&UnitView) -> usize, index: usize) -> Option<&UnitView> {
@@ -1054,6 +1179,7 @@ impl TranscriptView {
                 spinner_rows,
                 hyperlinks,
                 strips: Vec::new(),
+                visuals: Vec::new(),
             };
         }
         let first_unit = self
@@ -1061,6 +1187,7 @@ impl TranscriptView {
             .partition_point(|unit| unit.start_row <= scroll_position)
             .saturating_sub(1);
         let strips = self.strips_in(first_unit, scroll_position, viewport_rows);
+        let visuals = self.visuals_in(first_unit, scroll_position, viewport_rows);
         'units: for unit in &self.units[first_unit..] {
             let mut skip = scroll_position.saturating_sub(unit.start_row);
             if unit.leading_separator {
@@ -1098,6 +1225,7 @@ impl TranscriptView {
             spinner_rows,
             hyperlinks,
             strips,
+            visuals,
         }
     }
 
@@ -1132,6 +1260,39 @@ impl TranscriptView {
         strips
     }
 
+    /// Every visual still with any of its reserved rows inside the window,
+    /// whole or not, so a visual scrolled partway into view still starts
+    /// fetching while only wholly visible ones are drawn.
+    fn visuals_in(
+        &self,
+        first_unit: usize,
+        scroll_position: usize,
+        viewport_rows: usize,
+    ) -> Vec<WindowVisual> {
+        let end = scroll_position.saturating_add(viewport_rows);
+        let mut visuals = Vec::new();
+        for unit in &self.units[first_unit..] {
+            let first_row = unit.start_row + usize::from(unit.leading_separator);
+            if unit.start_row >= end {
+                break;
+            }
+            for visual in &unit.visuals {
+                let top = first_row + visual.start;
+                if top + usize::from(visual.rows) > scroll_position && top < end {
+                    visuals.push(WindowVisual {
+                        top: top as isize - scroll_position as isize,
+                        left: visual.left,
+                        columns: visual.columns,
+                        rows: visual.rows,
+                        visual_id: visual.visual_id.clone(),
+                        ready: visual.ready,
+                    });
+                }
+            }
+        }
+        visuals
+    }
+
     /// Draws the memoized Transcript followed by transient, one-row tail
     /// presentation. The tail participates in scrolling without joining the
     /// projection or its cache key, so changing elapsed time or animation
@@ -1154,6 +1315,7 @@ impl TranscriptView {
                 spinner_rows: Vec::new(),
                 hyperlinks: Vec::new(),
                 strips: Vec::new(),
+                visuals: Vec::new(),
             }
         };
         let first_tail = scroll_position.saturating_sub(self.row_count);
@@ -1175,6 +1337,8 @@ pub(super) struct TranscriptWindow {
     pub(super) hyperlinks: Vec<VisibleHyperlink>,
     /// The strips of thumbnails with any reserved row in the window.
     pub(super) strips: Vec<WindowStrip>,
+    /// The published HTML visual stills with any reserved row in the window.
+    pub(super) visuals: Vec<WindowVisual>,
 }
 
 /// A strip of thumbnails as a window sees it: the window row its reserved
@@ -1185,6 +1349,18 @@ pub(super) struct WindowStrip {
     pub(super) left: u16,
     pub(super) width: u16,
     pub(super) strip: AttachmentStrip,
+}
+
+/// A published HTML visual still as a window sees it: the window row its
+/// reserved rows begin on — negative where scrolled partway off the top — and
+/// its reserved column and row extent.
+pub(super) struct WindowVisual {
+    pub(super) top: isize,
+    pub(super) left: u16,
+    pub(super) columns: u16,
+    pub(super) rows: u16,
+    pub(super) visual_id: VisualId,
+    pub(super) ready: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1244,6 +1420,9 @@ struct UnitRenderContext<'a> {
     /// are ready, which together say how a Message presents its Attachments.
     attachments: &'a [AttachmentDescriptor],
     previews: &'a AttachmentPreviews,
+    session_visuals: &'a SessionVisuals,
+    visual_previews: &'a VisualPreviews,
+    diagrams: &'a TranscriptDiagrams,
     theme: &'a Theme,
     width: u16,
     hyperlinks: bool,
@@ -1264,6 +1443,8 @@ trait UnitRendering {
     fn render(
         &self,
         projection: &mut ActivityProjection<'_>,
+        diagram_toggles: &mut Vec<markdown::DiagramToggleLine>,
+        visuals: &mut Vec<ProjectedVisualStill>,
         context: UnitRenderContext<'_>,
     ) -> Option<UnitAnchor>;
 }
@@ -1273,12 +1454,55 @@ impl UnitRendering for TranscriptUnit<'_> {
     /// any entry it holds changes and reuses its lines when none did.
     fn fingerprint(&self, context: UnitRenderContext<'_>) -> u64 {
         let folds = context.folds;
+        let diagram_digest = context.diagrams.unit_digest(self.key());
         match self {
             Self::Message(message, _) => {
+                let mut hasher = std::hash::DefaultHasher::new();
                 message_fingerprint(message, &message_attachments(message, context))
+                    .hash(&mut hasher);
+                diagram_digest.hash(&mut hasher);
+                if matches!(message.role, MessageRole::Agent | MessageRole::Unknown)
+                    && may_mention_visual_uri(&message.content)
+                {
+                    let content_width = context.width.saturating_sub(2);
+                    for segment in
+                        segment_agent_message_visuals(&message.content, context.session_visuals)
+                    {
+                        match segment.kind {
+                            MessageVisualSegmentKind::Visual(placed) => {
+                                1u8.hash(&mut hasher);
+                                placed.visual.visual_id.hash(&mut hasher);
+                                placed.label.hash(&mut hasher);
+                                placed.visual.title.hash(&mut hasher);
+                                placed.visual.description.hash(&mut hasher);
+                                placed.visual.measurements.viewport_width.hash(&mut hasher);
+                                placed.visual.measurements.captured_height.hash(&mut hasher);
+                                context
+                                    .visual_previews
+                                    .presentation(
+                                        &placed.visual.visual_id,
+                                        placed.visual.measurements,
+                                        content_width,
+                                    )
+                                    .hash(&mut hasher);
+                            }
+                            MessageVisualSegmentKind::Unresolved(unresolved) => {
+                                2u8.hash(&mut hasher);
+                                unresolved.label.hash(&mut hasher);
+                                unresolved.uri.hash(&mut hasher);
+                            }
+                            MessageVisualSegmentKind::Markdown(_) => {}
+                        }
+                    }
+                }
+                hasher.finish()
             }
             Self::Activity(activity) => {
+                let mut hasher = std::hash::DefaultHasher::new();
                 activity_fingerprint(activity, resolved_fold_step(folds, activity))
+                    .hash(&mut hasher);
+                diagram_digest.hash(&mut hasher);
+                hasher.finish()
             }
             Self::Group {
                 kind,
@@ -1293,6 +1517,7 @@ impl UnitRendering for TranscriptUnit<'_> {
                 let mut hasher = std::hash::DefaultHasher::new();
                 activity_fingerprint(activity, resolved_fold_step(folds, activity))
                     .hash(&mut hasher);
+                diagram_digest.hash(&mut hasher);
                 true.hash(&mut hasher);
                 hasher.finish()
             }
@@ -1301,7 +1526,11 @@ impl UnitRendering for TranscriptUnit<'_> {
             // member gutter, nor the move back out.
             Self::TurnMember(unit) => {
                 let mut hasher = std::hash::DefaultHasher::new();
-                unit.fingerprint(context).hash(&mut hasher);
+                unit.fingerprint(UnitRenderContext {
+                    width: context.width.saturating_sub(MEMBER_INDENT.len() as u16),
+                    ..context
+                })
+                .hash(&mut hasher);
                 true.hash(&mut hasher);
                 hasher.finish()
             }
@@ -1323,6 +1552,29 @@ impl UnitRendering for TranscriptUnit<'_> {
                 pending.author.hash(&mut hasher);
                 hasher.finish()
             }
+            Self::UnplacedVisual {
+                turn_id,
+                activity,
+                visual,
+            } => {
+                let mut hasher = std::hash::DefaultHasher::new();
+                turn_id.hash(&mut hasher);
+                activity.id().hash(&mut hasher);
+                visual.visual_id.hash(&mut hasher);
+                visual.title.hash(&mut hasher);
+                visual.description.hash(&mut hasher);
+                visual.measurements.viewport_width.hash(&mut hasher);
+                visual.measurements.captured_height.hash(&mut hasher);
+                context
+                    .visual_previews
+                    .presentation(
+                        &visual.visual_id,
+                        visual.measurements,
+                        context.width.saturating_sub(2),
+                    )
+                    .hash(&mut hasher);
+                hasher.finish()
+            }
         }
     }
 
@@ -1339,14 +1591,19 @@ impl UnitRendering for TranscriptUnit<'_> {
                 .into_iter()
                 .collect(),
             Self::TurnMember(unit) => unit.spinner_lines(folds),
-            Self::Message(..) | Self::TurnFold(_) | Self::Provisional(..) => Vec::new(),
+            Self::Message(..)
+            | Self::TurnFold(_)
+            | Self::Provisional(..)
+            | Self::UnplacedVisual { .. } => Vec::new(),
         }
     }
 
     fn spacing_kind(&self) -> SpacingKind {
         match self {
             Self::TurnMember(unit) => unit.spacing_kind(),
-            Self::Message(..) | Self::Provisional(..) => SpacingKind::Message,
+            Self::Message(..) | Self::Provisional(..) | Self::UnplacedVisual { .. } => {
+                SpacingKind::Message
+            }
             Self::Activity(activity) | Self::GroupMember(activity) => match activity {
                 Activity::Error { .. } => SpacingKind::Error,
                 _ => SpacingKind::Activity,
@@ -1371,10 +1628,15 @@ impl UnitRendering for TranscriptUnit<'_> {
     fn render(
         &self,
         projection: &mut ActivityProjection<'_>,
+        diagram_toggles: &mut Vec<markdown::DiagramToggleLine>,
+        visuals: &mut Vec<ProjectedVisualStill>,
         context: UnitRenderContext<'_>,
     ) -> Option<UnitAnchor> {
         let UnitRenderContext {
             folds,
+            session_visuals,
+            visual_previews,
+            diagrams,
             theme,
             width,
             hyperlinks,
@@ -1384,11 +1646,21 @@ impl UnitRendering for TranscriptUnit<'_> {
             places,
             ..
         } = context;
+        let show_source = diagrams.showing_source_for(self.key());
         match self {
             Self::Message(message, parent) => {
                 let attachments = &message_attachments(message, context);
                 let strip = render_message_with_model_names(
                     projection.lines,
+                    Some(DiagramProjection {
+                        toggles: diagram_toggles,
+                        show_source,
+                    }),
+                    Some(VisualProjection {
+                        session_visuals,
+                        previews: visual_previews,
+                        projected: visuals,
+                    }),
                     message,
                     *parent,
                     attachments,
@@ -1408,6 +1680,10 @@ impl UnitRendering for TranscriptUnit<'_> {
             }
             Self::Activity(activity) => render_activity_with_model_names(
                 projection,
+                Some(DiagramProjection {
+                    toggles: diagram_toggles,
+                    show_source,
+                }),
                 activity,
                 resolved_fold_step(folds, activity),
                 theme,
@@ -1435,6 +1711,10 @@ impl UnitRendering for TranscriptUnit<'_> {
                 let start = projection.lines.len();
                 let anchor = render_activity_with_model_names(
                     projection,
+                    Some(DiagramProjection {
+                        toggles: diagram_toggles,
+                        show_source,
+                    }),
                     activity,
                     resolved_fold_step(folds, activity),
                     theme,
@@ -1451,8 +1731,11 @@ impl UnitRendering for TranscriptUnit<'_> {
             Self::TurnMember(unit) => {
                 let start = projection.lines.len();
                 let strips = projection.strips.len();
+                let visuals_start = visuals.len();
                 let anchor = unit.render(
                     projection,
+                    diagram_toggles,
+                    visuals,
                     UnitRenderContext {
                         width: width.saturating_sub(MEMBER_INDENT.len() as u16),
                         ..context
@@ -1461,6 +1744,9 @@ impl UnitRendering for TranscriptUnit<'_> {
                 indent_members(&mut projection.lines[start..]);
                 for strip in &mut projection.strips[strips..] {
                     strip.left = strip.left.saturating_add(MEMBER_INDENT.len() as u16);
+                }
+                for visual in &mut visuals[visuals_start..] {
+                    visual.left = visual.left.saturating_add(MEMBER_INDENT.len() as u16);
                 }
                 anchor
             }
@@ -1495,6 +1781,18 @@ impl UnitRendering for TranscriptUnit<'_> {
                     Some(UnitAnchor::binary(1, false))
                 }
             },
+            Self::UnplacedVisual { visual, .. } => {
+                push_visual_block(
+                    projection.lines,
+                    visuals,
+                    visual,
+                    &visual.title,
+                    visual_previews,
+                    theme,
+                    width,
+                );
+                None
+            }
         }
     }
 }
@@ -1648,8 +1946,49 @@ struct UnitView {
     /// The strips of thumbnails the unit reserved rows for, each by the
     /// unit-local row its reserved rows begin on.
     strips: Vec<ProjectedStrip>,
+    /// The published HTML visual stills the unit reserved rows for, each by
+    /// the unit-local row its reserved rows begin on.
+    visuals: Vec<ProjectedVisualStill>,
+    /// Toggleable Mermaid diagram headers in this unit, in unit-local rows.
+    diagram_toggles: Vec<UnitDiagramToggle>,
     message_id: Option<MessageId>,
     anchor: Option<LaidOutAnchor>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct UnitDiagramToggle {
+    index: usize,
+    row: usize,
+    header_row_count: usize,
+    extent_row_count: usize,
+}
+
+/// Optional collector for toggleable Mermaid diagram headers emitted while
+/// projecting one unit's Markdown.
+struct DiagramProjection<'a> {
+    toggles: &'a mut Vec<markdown::DiagramToggleLine>,
+    show_source: Option<&'a HashSet<usize>>,
+}
+
+/// Optional collector for HTML visual stills placed inside an Agent Message.
+struct VisualProjection<'a> {
+    session_visuals: &'a SessionVisuals,
+    previews: &'a VisualPreviews,
+    projected: &'a mut Vec<ProjectedVisualStill>,
+}
+
+impl DiagramProjection<'_> {
+    fn record_offset(&mut self, line_offset: usize, toggles: Vec<markdown::DiagramToggleLine>) {
+        self.toggles.extend(
+            toggles
+                .into_iter()
+                .map(|toggle| markdown::DiagramToggleLine {
+                    line: toggle.line + line_offset,
+                    end_line: toggle.end_line + line_offset,
+                    index: toggle.index,
+                }),
+        );
+    }
 }
 
 /// One row of a unit: which of the unit's lines it wraps, and the row itself.
@@ -1680,6 +2019,8 @@ fn rebuild(
     planned: &[TranscriptUnit<'_>],
     folds: &TranscriptFolds,
     previews: &AttachmentPreviews,
+    visual_previews: &VisualPreviews,
+    diagrams: &TranscriptDiagrams,
     theme: &Theme,
     width: u16,
     model_names: Option<TranscriptModelNames<'_>>,
@@ -1703,10 +2044,14 @@ fn rebuild(
                 .collect()
         })
         .unwrap_or_default();
+    let session_visuals = SessionVisuals::of(snapshot);
     let render_context = UnitRenderContext {
         folds,
         attachments: &snapshot.attachments,
         previews,
+        session_visuals: &session_visuals,
+        visual_previews,
+        diagrams,
         theme,
         width,
         hyperlinks: key.hyperlinks,
@@ -1725,6 +2070,7 @@ fn rebuild(
     let mut line_count = 0;
     let mut message_starts = Vec::new();
     let mut unit_starts = Vec::new();
+    let mut diagram_toggles = Vec::new();
     for unit in &mut units {
         unit.start_line = line_count;
         unit.start_row = row_count;
@@ -1740,6 +2086,17 @@ fn rebuild(
             message_starts.push(MessageStart {
                 message_id,
                 row: unit_start_row,
+            });
+        }
+        for toggle in &unit.diagram_toggles {
+            diagram_toggles.push(DiagramToggleRow {
+                id: TranscriptDiagramId {
+                    unit: unit.key,
+                    index: toggle.index,
+                },
+                row: unit_start_row + toggle.row,
+                header_row_count: toggle.header_row_count,
+                extent_row_count: toggle.extent_row_count,
             });
         }
         row_count += unit.rows.len();
@@ -1764,6 +2121,7 @@ fn rebuild(
         row_count,
         message_starts,
         unit_starts,
+        diagram_toggles,
     }
 }
 
@@ -1817,11 +2175,15 @@ fn reuse_or_render(
     }
     let mut rendered = Vec::new();
     let mut strips = Vec::new();
+    let mut raw_diagram_toggles = Vec::new();
+    let mut visuals = Vec::new();
     let rendered_anchor = unit.render(
         &mut ActivityProjection {
             lines: &mut rendered,
             strips: &mut strips,
         },
+        &mut raw_diagram_toggles,
+        &mut visuals,
         context,
     );
     let source_lines = rendered.len();
@@ -1864,6 +2226,38 @@ fn reuse_or_render(
             })
         })
         .collect();
+    let visuals = visuals
+        .into_iter()
+        .filter_map(|visual| {
+            let row = *first_row_of_source_line.get(visual.start)?;
+            Some(ProjectedVisualStill {
+                start: row,
+                ..visual
+            })
+        })
+        .collect();
+    let diagram_toggles = raw_diagram_toggles
+        .into_iter()
+        .filter_map(|toggle| {
+            let start = *first_row_of_source_line.get(toggle.line)?;
+            let header_end = first_row_of_source_line
+                .get(toggle.line + 1)
+                .copied()
+                .unwrap_or(rows.len());
+            let extent_end = first_row_of_source_line
+                .get(toggle.end_line)
+                .copied()
+                .unwrap_or(rows.len());
+            let header_row_count = header_end.saturating_sub(start).max(1);
+            let extent_row_count = extent_end.saturating_sub(start).max(header_row_count);
+            Some(UnitDiagramToggle {
+                index: toggle.index,
+                row: start,
+                header_row_count,
+                extent_row_count,
+            })
+        })
+        .collect();
     UnitView {
         key,
         fingerprint,
@@ -1876,6 +2270,8 @@ fn reuse_or_render(
         start_row: 0,
         spinner_rows,
         strips,
+        visuals,
+        diagram_toggles,
         message_id: unit.message_id(),
         anchor: rendered_anchor.map(|anchor| LaidOutAnchor {
             header_lines,
@@ -2218,6 +2614,8 @@ fn render_message(
 ) -> Option<usize> {
     render_message_with_model_names(
         lines,
+        None,
+        None,
         message,
         parent,
         attachments,
@@ -2231,6 +2629,8 @@ fn render_message(
 #[allow(clippy::too_many_arguments)]
 fn render_message_with_model_names(
     lines: &mut Vec<StyledLine>,
+    diagrams: Option<DiagramProjection<'_>>,
+    visuals: Option<VisualProjection<'_>>,
     message: &Message,
     parent: Option<SessionId>,
     attachments: &AttachmentRows,
@@ -2262,6 +2662,8 @@ fn render_message_with_model_names(
         (MessageRole::Agent, _) if message.status == MessageStatus::Superseded => {
             push_superseded_message_with_model_names(
                 lines,
+                diagrams,
+                visuals,
                 message,
                 theme,
                 width,
@@ -2281,6 +2683,8 @@ fn render_message_with_model_names(
             }
             push_agent_message(
                 lines,
+                diagrams,
+                visuals,
                 &message.content,
                 message.truncated,
                 theme,
@@ -2429,6 +2833,7 @@ fn render_activity(
 ) -> Option<UnitAnchor> {
     render_activity_with_model_names(
         projection,
+        None,
         activity,
         step,
         theme,
@@ -2446,6 +2851,7 @@ fn render_activity(
 #[allow(clippy::too_many_arguments)]
 fn render_activity_with_model_names(
     projection: &mut ActivityProjection<'_>,
+    diagrams: Option<DiagramProjection<'_>>,
     activity: &Activity,
     step: FoldStep,
     theme: &Theme,
@@ -2614,6 +3020,7 @@ fn render_activity_with_model_names(
         }
         Activity::Route { decision, .. } => push_route_row(
             projection,
+            diagrams,
             decision,
             model_names,
             step != FoldStep::Expanded,
@@ -2666,21 +3073,45 @@ fn render_activity_with_model_names(
             output,
             output_truncated,
             omitted_parts,
+            progress,
             ..
-        } => Some(push_tool_call_activity(
-            projection,
-            ToolCallActivity {
-                status: *status,
-                label: &tool_call_label(server.as_deref(), name, input),
-                input_truncated: *input_truncated,
-                output,
-                output_truncated: *output_truncated,
-                omitted_parts: *omitted_parts,
-            },
-            step,
-            theme,
-            width,
-        )),
+        } => {
+            let is_preview = activity.is_visual_preview();
+            let is_publication = activity.is_visual_publication();
+            let is_export = activity.is_visual_export();
+            let label = if is_preview {
+                crate::protocol::format_preview_visual_label(input, output, progress.as_deref())
+            } else if is_publication {
+                crate::protocol::format_publish_visual_label(input, output)
+            } else if is_export {
+                crate::protocol::format_export_visual_label(input, output)
+            } else {
+                tool_call_label(server.as_deref(), name, input)
+            };
+            let formatted_output = if is_preview {
+                crate::protocol::format_preview_visual_diagnostics(output)
+            } else if is_publication {
+                crate::protocol::format_publish_visual_details(output)
+            } else if is_export {
+                crate::protocol::format_export_visual_details(output)
+            } else {
+                None
+            };
+            Some(push_tool_call_activity(
+                projection,
+                ToolCallActivity {
+                    status: *status,
+                    label: &label,
+                    input_truncated: *input_truncated,
+                    output: formatted_output.as_deref().unwrap_or(output),
+                    output_truncated: *output_truncated,
+                    omitted_parts: *omitted_parts,
+                },
+                step,
+                theme,
+                width,
+            ))
+        }
         Activity::FileChange {
             status, changes, ..
         } => Some(push_file_change_activity(
@@ -2694,7 +3125,14 @@ fn render_activity_with_model_names(
         )),
         Activity::Reasoning { .. } => {
             if let Some(reasoning) = ReasoningActivity::of(activity) {
-                push_reasoning_activity(projection.lines, reasoning, theme, width, hyperlinks);
+                push_reasoning_activity(
+                    projection.lines,
+                    diagrams,
+                    reasoning,
+                    theme,
+                    width,
+                    hyperlinks,
+                );
             }
             None
         }
@@ -2745,6 +3183,7 @@ fn render_activity_with_model_names(
             ..
         } => push_compaction_activity(
             projection.lines,
+            diagrams,
             CompactionActivity {
                 status: *status,
                 trigger: *trigger,
@@ -2997,6 +3436,19 @@ struct ProjectedStrip {
     left: u16,
     width: u16,
     strip: AttachmentStrip,
+}
+
+/// A published HTML visual still as a unit projected it: the unit-local line
+/// (before layout) or wrapped row (after layout) its reserved rows begin on,
+/// its column indent, and its reserved extent.
+#[derive(Clone, Debug)]
+struct ProjectedVisualStill {
+    start: usize,
+    left: u16,
+    columns: u16,
+    rows: u16,
+    visual_id: VisualId,
+    ready: bool,
 }
 
 /// What a command Activity contributes to the transcript, gathered so the
@@ -3597,15 +4049,17 @@ fn reasoning_marker(
 /// short.
 fn reasoning_body_lines(
     reasoning: &ReasoningActivity<'_>,
+    show_source: Option<&HashSet<usize>>,
     theme: &Theme,
     width: u16,
     hyperlinks: bool,
-) -> Vec<StyledLine> {
+) -> (Vec<StyledLine>, Vec<markdown::DiagramToggleLine>) {
     subdued_prose_lines(
         reasoning.content,
         reasoning
             .content_truncated
             .then_some(CappedStream::Reasoning),
+        show_source,
         theme,
         width,
         hyperlinks,
@@ -3618,23 +4072,31 @@ fn reasoning_body_lines(
 fn subdued_prose_lines(
     content: &str,
     truncated: Option<CappedStream>,
+    show_source: Option<&HashSet<usize>>,
     theme: &Theme,
     width: u16,
     hyperlinks: bool,
-) -> Vec<StyledLine> {
+) -> (Vec<StyledLine>, Vec<markdown::DiagramToggleLine>) {
     #[cfg(test)]
     tests::count_content_projection();
     let content = sanitize_content(content);
     let content_width = subdued_prose_width(width);
-    let mut body =
-        markdown::render_reasoning_with_hyperlinks(&content, theme, content_width, hyperlinks)
-            .into_iter()
-            .map(|line| indented_reasoning_line(line, OUTPUT_INDENT, theme))
-            .collect::<Vec<_>>();
+    let rendered = markdown::render_reasoning_with_diagrams(
+        &content,
+        theme,
+        content_width,
+        hyperlinks,
+        show_source,
+    );
+    let mut body = rendered
+        .lines
+        .into_iter()
+        .map(|line| indented_reasoning_line(line, OUTPUT_INDENT, theme))
+        .collect::<Vec<_>>();
     if let Some(stream) = truncated {
         push_truncation_marker(&mut body, stream, OUTPUT_INDENT, theme);
     }
-    body
+    (body, rendered.diagram_toggles)
 }
 
 /// How many lines [`subdued_prose_lines`] projects for the same prose, counted
@@ -3645,13 +4107,19 @@ fn subdued_prose_lines(
 fn subdued_prose_line_count(
     content: &str,
     truncated: bool,
+    show_source: Option<&HashSet<usize>>,
     theme: &Theme,
     width: u16,
     hyperlinks: bool,
 ) -> usize {
     let content = sanitize_content(content);
-    markdown::reasoning_line_count(&content, theme, subdued_prose_width(width), hyperlinks)
-        + usize::from(truncated)
+    markdown::reasoning_line_count_with_diagrams(
+        &content,
+        theme,
+        subdued_prose_width(width),
+        hyperlinks,
+        show_source,
+    ) + usize::from(truncated)
 }
 
 /// The columns subdued prose is painted to: the view's, less the Activity
@@ -3666,6 +4134,7 @@ fn subdued_prose_width(width: u16) -> u16 {
 /// arrives.
 fn push_reasoning_activity(
     lines: &mut Vec<StyledLine>,
+    mut diagrams: Option<DiagramProjection<'_>>,
     activity: ReasoningActivity<'_>,
     theme: &Theme,
     width: u16,
@@ -3673,7 +4142,9 @@ fn push_reasoning_activity(
 ) {
     let (marker, marker_style) = reasoning_marker(activity.status, theme);
     let prefix = format!("  {marker}");
-    let mut body = reasoning_body_lines(&activity, theme, width, hyperlinks);
+    let show_source = diagrams.as_ref().and_then(|d| d.show_source);
+    let (mut body, toggles) =
+        reasoning_body_lines(&activity, show_source, theme, width, hyperlinks);
     if let Some(title) = reasoning_heading(activity.title) {
         let title_style = theme.text.subdued.add_modifier(Modifier::BOLD);
         let sanitized = sanitize_content(title);
@@ -3690,7 +4161,11 @@ fn push_reasoning_activity(
                 ]));
             }
         }
+        let body_offset = lines.len();
         lines.append(&mut body);
+        if let Some(diagrams) = &mut diagrams {
+            diagrams.record_offset(body_offset, toggles);
+        }
         return;
     }
     if let Some(first_line) = body.iter_mut().find(|line| !line.spans.is_empty()) {
@@ -3701,7 +4176,11 @@ fn push_reasoning_activity(
                 .spans
                 .insert(0, StyledSpan::chrome(prefix, marker_style));
         }
+        let body_offset = lines.len();
         lines.append(&mut body);
+        if let Some(diagrams) = &mut diagrams {
+            diagrams.record_offset(body_offset, toggles);
+        }
         return;
     }
     lines.push(StyledLine::from(vec![
@@ -3866,6 +4345,7 @@ struct CompactionActivity<'a> {
 /// nothing.
 fn push_compaction_activity(
     lines: &mut Vec<StyledLine>,
+    mut diagrams: Option<DiagramProjection<'_>>,
     compaction: CompactionActivity<'_>,
     folded: bool,
     theme: &Theme,
@@ -3883,17 +4363,23 @@ fn push_compaction_activity(
     let header_start = lines.len();
     push_prefixed_lines_with_indent(lines, &format!("  {marker}"), "    ", &text, style);
     let header_source_lines = lines.len() - header_start;
+    let show_source = diagrams.as_ref().and_then(|d| d.show_source);
     if !folded {
-        let mut fold = compaction_fold_lines(&compaction, theme, width, hyperlinks);
+        let (mut fold, toggles) =
+            compaction_fold_lines(&compaction, show_source, theme, width, hyperlinks);
         if fold.is_empty() {
             return None;
         }
+        let fold_offset = lines.len();
         lines.append(&mut fold);
+        if let Some(diagrams) = &mut diagrams {
+            diagrams.record_offset(fold_offset, toggles);
+        }
         return Some(UnitAnchor::binary(header_source_lines, false));
     }
     // Folded, the row reads only how many lines its Fold holds, so those are
     // counted rather than projected, as a folded Reasoning block's are.
-    let hidden = compaction_fold_line_count(&compaction, theme, width, hyperlinks);
+    let hidden = compaction_fold_line_count(&compaction, show_source, theme, width, hyperlinks);
     if hidden == 0 {
         return None;
     }
@@ -3917,15 +4403,17 @@ fn push_compaction_activity(
 /// empty Fold is none at all.
 fn compaction_fold_lines(
     compaction: &CompactionActivity<'_>,
+    show_source: Option<&HashSet<usize>>,
     theme: &Theme,
     width: u16,
     hyperlinks: bool,
-) -> Vec<StyledLine> {
+) -> (Vec<StyledLine>, Vec<markdown::DiagramToggleLine>) {
     let mut lines = compaction
         .instructions
         .filter(|instructions| !instructions.trim().is_empty())
         .map(|instructions| compaction_instructions_lines(instructions, theme))
         .unwrap_or_default();
+    let mut toggles = Vec::new();
     if let Some(summary) = compaction
         .summary
         .filter(|summary| !summary.trim().is_empty())
@@ -3933,17 +4421,29 @@ fn compaction_fold_lines(
         if !lines.is_empty() {
             lines.push(StyledLine::default());
         }
-        lines.extend(subdued_prose_lines(
+        let offset = lines.len();
+        let (summary_lines, summary_toggles) = subdued_prose_lines(
             summary,
             compaction
                 .summary_truncated
                 .then_some(CappedStream::CompactionSummary),
+            show_source,
             theme,
             width,
             hyperlinks,
-        ));
+        );
+        lines.extend(summary_lines);
+        toggles.extend(
+            summary_toggles
+                .into_iter()
+                .map(|toggle| markdown::DiagramToggleLine {
+                    line: toggle.line + offset,
+                    end_line: toggle.end_line + offset,
+                    index: toggle.index,
+                }),
+        );
     }
-    lines
+    (lines, toggles)
 }
 
 /// How many lines [`compaction_fold_lines`] projects for the same Compaction,
@@ -3952,6 +4452,7 @@ fn compaction_fold_lines(
 /// long as the cap allows, is counted without being projected.
 fn compaction_fold_line_count(
     compaction: &CompactionActivity<'_>,
+    show_source: Option<&HashSet<usize>>,
     theme: &Theme,
     width: u16,
     hyperlinks: bool,
@@ -3969,6 +4470,7 @@ fn compaction_fold_line_count(
             subdued_prose_line_count(
                 summary,
                 compaction.summary_truncated,
+                show_source,
                 theme,
                 width,
                 hyperlinks,
@@ -4242,33 +4744,215 @@ fn push_message_block_row(
     lines.push(StyledLine::from(spans));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_agent_message(
     lines: &mut Vec<StyledLine>,
+    mut diagrams: Option<DiagramProjection<'_>>,
+    visuals: Option<VisualProjection<'_>>,
     content: &str,
     truncated: bool,
     theme: &Theme,
     width: u16,
     hyperlinks: bool,
 ) {
-    let content = sanitize_content(content);
     let content_width = width.saturating_sub(2);
-    for mut line in markdown::render_with_hyperlinks(&content, theme, content_width, hyperlinks) {
+    if let Some(visuals) = visuals
+        && may_mention_visual_uri(content)
+    {
+        let segments = segment_agent_message_visuals(content, visuals.session_visuals);
+        if segments_have_visual_changes(content, &segments) {
+            let start_len = lines.len();
+            let mut mermaid_offset = 0usize;
+            for segment in segments {
+                if lines.len() > start_len
+                    && lines.last().is_some_and(|line| !line.spans.is_empty())
+                {
+                    lines.push(StyledLine::default());
+                }
+                match segment.kind {
+                    MessageVisualSegmentKind::Markdown(chunk) => {
+                        let sanitized = sanitize_content(&chunk);
+                        let show_source = diagrams.as_ref().and_then(|d| d.show_source);
+                        let offset = lines.len();
+                        let rendered = markdown::render_with_diagrams_offset(
+                            &sanitized,
+                            theme,
+                            content_width,
+                            hyperlinks,
+                            show_source,
+                            mermaid_offset,
+                        );
+                        mermaid_offset = rendered.mermaid_end;
+                        for mut line in rendered.lines {
+                            if !line.spans.is_empty() {
+                                line.spans
+                                    .insert(0, StyledSpan::chrome("  ", theme.text.primary));
+                            }
+                            lines.push(line);
+                        }
+                        if let Some(diagrams) = &mut diagrams {
+                            diagrams.record_offset(offset, rendered.diagram_toggles);
+                        }
+                    }
+                    MessageVisualSegmentKind::Visual(placed) => {
+                        push_visual_block(
+                            lines,
+                            visuals.projected,
+                            &placed.visual,
+                            &placed.label,
+                            visuals.previews,
+                            theme,
+                            width,
+                        );
+                    }
+                    MessageVisualSegmentKind::Unresolved(unresolved) => {
+                        push_unresolved_visual(lines, &unresolved, theme);
+                    }
+                }
+            }
+            if truncated {
+                push_truncation_marker(lines, CappedStream::Message, "  ", theme);
+            }
+            return;
+        }
+    }
+
+    let content = sanitize_content(content);
+    let show_source = diagrams.as_ref().and_then(|d| d.show_source);
+    let offset = lines.len();
+    let rendered =
+        markdown::render_with_diagrams(&content, theme, content_width, hyperlinks, show_source);
+    for mut line in rendered.lines {
         if !line.spans.is_empty() {
             line.spans
                 .insert(0, StyledSpan::chrome("  ", theme.text.primary));
         }
         lines.push(line);
     }
+    if let Some(diagrams) = &mut diagrams {
+        diagrams.record_offset(offset, rendered.diagram_toggles);
+    }
     if truncated {
         push_truncation_marker(lines, CappedStream::Message, "  ", theme);
     }
 }
 
+/// Projects one published HTML visual: its title, either its reserved still
+/// rows (loading or ready) or a readable failure message on graphics
+/// terminals, and its meaningful description in every terminal.
+fn push_visual_block(
+    lines: &mut Vec<StyledLine>,
+    projected: &mut Vec<ProjectedVisualStill>,
+    visual: &PublishVisualResult,
+    display_title: &str,
+    visual_previews: &VisualPreviews,
+    theme: &Theme,
+    width: u16,
+) {
+    const INDENT: u16 = 2;
+    let title = sanitize_content(display_title);
+    let title = if title.trim().is_empty() {
+        let fallback = sanitize_content(&visual.title);
+        if fallback.trim().is_empty() {
+            "Untitled visual".to_owned()
+        } else {
+            fallback.into_owned()
+        }
+    } else {
+        title.into_owned()
+    };
+    lines.push(StyledLine::from(vec![
+        StyledSpan::chrome("  Visual · ", theme.text.subdued),
+        StyledSpan::text(title, theme.text.primary.add_modifier(Modifier::BOLD)),
+    ]));
+
+    let content_width = width.saturating_sub(INDENT);
+    // A chrome-only blank row so layout reserves the still's exact height
+    // while text selection skips it instead of copying blank lines.
+    let reserved_row = || StyledLine::from(vec![StyledSpan::chrome(" ", Style::default())]);
+    match visual_previews.presentation(&visual.visual_id, visual.measurements, content_width) {
+        VisualPresentationState::TextOnly => {}
+        VisualPresentationState::Loading { columns, rows } => {
+            let start = lines.len();
+            lines.push(StyledLine::from(vec![
+                StyledSpan::chrome("  ", theme.text.subdued),
+                StyledSpan::chrome("Loading visual preview…", theme.text.subdued),
+            ]));
+            for _ in 1..rows {
+                lines.push(reserved_row());
+            }
+            projected.push(ProjectedVisualStill {
+                start,
+                left: INDENT,
+                columns,
+                rows,
+                visual_id: visual.visual_id.clone(),
+                ready: false,
+            });
+        }
+        VisualPresentationState::Ready { columns, rows } => {
+            let start = lines.len();
+            for _ in 0..rows {
+                lines.push(reserved_row());
+            }
+            projected.push(ProjectedVisualStill {
+                start,
+                left: INDENT,
+                columns,
+                rows,
+                visual_id: visual.visual_id.clone(),
+                ready: true,
+            });
+        }
+        VisualPresentationState::Failed { message } => {
+            let reason = sanitize_content(&message);
+            if !reason.trim().is_empty() {
+                lines.push(StyledLine::from(vec![
+                    StyledSpan::chrome("  ", theme.text.subdued),
+                    StyledSpan::chrome(reason, theme.text.subdued),
+                ]));
+            }
+        }
+    }
+
+    for line in sanitize_content(&visual.description).lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        lines.push(StyledLine::from(vec![
+            StyledSpan::chrome("  ", theme.text.subdued),
+            StyledSpan::text(line.to_owned(), theme.text.subdued),
+        ]));
+    }
+}
+
+/// Projects a standalone unresolved `shaman-visual:` reference as a readable
+/// label without fetching bytes or creating an external link.
+fn push_unresolved_visual(
+    lines: &mut Vec<StyledLine>,
+    unresolved: &UnresolvedVisualReference,
+    theme: &Theme,
+) {
+    let label = sanitize_content(&unresolved.label);
+    let label = if label.trim().is_empty() {
+        "Untitled visual".to_owned()
+    } else {
+        label.into_owned()
+    };
+    lines.push(StyledLine::from(vec![
+        StyledSpan::chrome("  ", theme.text.subdued),
+        StyledSpan::text(label, theme.text.subdued),
+        StyledSpan::chrome(" · visual unavailable", theme.text.subdued),
+    ]));
+}
+
 /// Projects a Route's decision. A review's account of itself can run to pages, so it folds beneath
 /// its verdict as a Compaction's summary does beneath its row; what any other decision says of
 /// itself is a line or two, and the reason it stands at all.
+#[allow(clippy::too_many_arguments)]
 fn push_route_row(
     projection: &mut ActivityProjection<'_>,
+    mut diagrams: Option<DiagramProjection<'_>>,
     decision: &RouteDecision,
     model_names: Option<TranscriptModelNames<'_>>,
     folded: bool,
@@ -4300,13 +4984,18 @@ fn push_route_row(
     let header_start = projection.lines.len();
     push_styled_prefixed_lines(projection, GUTTER, &sentence, style, theme);
     let header_source_lines = projection.lines.len() - header_start;
+    let show_source = diagrams.as_ref().and_then(|d| d.show_source);
     if !folded {
-        projection
-            .lines
-            .extend(subdued_prose_lines(account, None, theme, width, hyperlinks));
+        let offset = projection.lines.len();
+        let (account_lines, toggles) =
+            subdued_prose_lines(account, None, show_source, theme, width, hyperlinks);
+        projection.lines.extend(account_lines);
+        if let Some(diagrams) = &mut diagrams {
+            diagrams.record_offset(offset, toggles);
+        }
         return Some(UnitAnchor::binary(header_source_lines, false));
     }
-    let hidden = subdued_prose_line_count(account, false, theme, width, hyperlinks);
+    let hidden = subdued_prose_line_count(account, false, show_source, theme, width, hyperlinks);
     let header_line = projection
         .lines
         .last_mut()
@@ -4330,11 +5019,16 @@ fn push_superseded_message(
     width: u16,
     hyperlinks: bool,
 ) {
-    push_superseded_message_with_model_names(lines, message, theme, width, hyperlinks, None);
+    push_superseded_message_with_model_names(
+        lines, None, None, message, theme, width, hyperlinks, None,
+    );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_superseded_message_with_model_names(
     lines: &mut Vec<StyledLine>,
+    diagrams: Option<DiagramProjection<'_>>,
+    visuals: Option<VisualProjection<'_>>,
     message: &Message,
     theme: &Theme,
     width: u16,
@@ -4355,6 +5049,8 @@ fn push_superseded_message_with_model_names(
     let content = lines.len();
     push_agent_message(
         lines,
+        diagrams,
+        visuals,
         &message.content,
         message.truncated,
         theme,
@@ -5210,6 +5906,7 @@ mod tests {
             output_truncated: true,
             omitted_parts: 2,
             pictures: Vec::new(),
+            progress: None,
         };
         let theme = Theme::system();
         let mut lines = Vec::new();
@@ -8346,6 +9043,7 @@ mod tests {
                         output_truncated,
                         omitted_parts,
                         pictures: Vec::new(),
+                        progress: None,
                     };
                     assert_folded_output_row(
                         &activity,
@@ -8499,6 +9197,7 @@ mod tests {
                 output_truncated: true,
                 omitted_parts: 0,
                 pictures: Vec::new(),
+                progress: None,
             },
             Activity::Compaction {
                 id: ActivityId::new(),

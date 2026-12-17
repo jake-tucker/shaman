@@ -1,6 +1,15 @@
 {
-  "originHash" : "056bfd16656fb60ae001a91b5139c45eaa01a93d473cd309d81b1cdae182da57",
+  "originHash" : "63ac9f6e0dba3a800d9b7788ea636269ba27f975b1fdcb8d798654739b1f97ad",
   "pins" : [
+    {
+      "identity" : "mermaidkit",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/2389-research/MermaidKit",
+      "state" : {
+        "revision" : "d1e6de6d30728d1b829ccac836bf1abd2f6359e1",
+        "version" : "2.13.0"
+      }
+    },
     {
       "identity" : "swift-concurrency-extras",
       "kind" : "remoteSourceControl",

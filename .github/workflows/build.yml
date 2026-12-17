@@ -112,6 +112,28 @@ jobs:
         shell: pwsh
         run: Invoke-ScriptAnalyzer -Path scripts/test-install.ps1 -ExcludeRule PSAvoidUsingWriteHost -EnableExit
 
+  visual-assets:
+    name: Visual assets
+    if: ${{ !inputs.tag }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.x"
+      - name: Verify bundled visual libraries and test the maintenance script
+        shell: bash
+        run: |
+          python scripts/visual-libs.py verify
+          python -m unittest -v scripts/test_visual_libs.py
+      - name: Verify reviewed visual guide snapshots and test the maintenance script
+        shell: bash
+        run: |
+          python scripts/visual-guides.py verify
+          python -m unittest -v scripts/test_visual_guides.py
+
   # What a Peer may ask of a Serving Server is held to compatibility (ADR-0078). A PR's schema of that wire is judged
   # against its base's: a removal, rename, retype, newly required field or dropped default fails unless PROTOCOL_FLOOR
   # rises to the PR's version with it, and any change fails unless PROTOCOL_VERSION moves. Every platform's tests
@@ -383,6 +405,29 @@ jobs:
       - name: Test Linux TPM (swtpm)
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && runner.os == 'Linux' }}
         run: cargo nextest run --locked --tests --no-fail-fast --target "$TARGET" --no-tests=fail --run-ignored only -E 'test(swtpm)'
+
+      # The managed preview browser and isolated visual preview smoke tests are ignored in ordinary runs because they
+      # download the pinned Chrome Headless Shell (~110–130 MiB) and verify real sandboxed launch, screenshots, and
+      # isolation across every supported host (#1218, #1219).
+      - name: Smoke-check the managed preview browser and visual previews
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        env:
+          SHAMAN_PREVIEW_BROWSER_SMOKE: "1"
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get install -y \
+              libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 \
+              libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 \
+              libgbm1 libpango-1.0-0 libcairo2 libasound2t64
+            # Ubuntu 24.04 restricts unprivileged user namespaces by default; allow Chromium's
+            # namespace sandbox on the runner rather than disabling sandboxing.
+            if [ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] \
+              && [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" != "0" ]; then
+              sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+            fi
+          fi
+          cargo nextest run --locked --tests --no-fail-fast --target "$TARGET" --run-ignored only -E 'test(preview_browser_smoke) | test(visual_preview_smoke)'
 
       # The Secure Enclave's tests are ignored where they run by default, as a Mac may have no chip to run them on
       # (ADR-0097); each makes its keys afresh and keeps nothing in any keychain. On macOS 26 runners, this exercises

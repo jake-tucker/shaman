@@ -629,12 +629,15 @@ If the phone is locked, stop and ask for it to be unlocked.
   `com.apple.UIKit.UISplitViewController.Root`, the columns' widths, once a split view has stood them side by side. The
   workflow's check passes over that key alone.
 - The fake and every debug-only path stay behind `#if DEBUG`.
-- `ShamanUI` depends on one package from outside, Textual, which draws an agent Message's Markdown, and through it on
-  two more, swift-concurrency-extras and swiftui-math. Textual is pinned exactly, and both `Package.resolved` files,
-  which pin all three, are committed. Move them deliberately: the conversation's list stands a Message's blocks apart by
-  Textual's own numbers, which `BlockMargins` holds a copy of and `AgentBlockHostedTests` holds to what it draws.
-- An agent Message crosses as an item for each of its top-level blocks, which the core cuts; the fake has the core cut its
-  own, by `agentMessageItems`.
+- `ShamanUI` depends on two packages from outside: Textual, which draws an agent Message's Markdown (and through it on
+  swift-concurrency-extras and swiftui-math), and MermaidKit, which draws completed Mermaid fences natively over
+  CoreGraphics and CoreText. Both are pinned exactly, and both `Package.resolved` files are committed. Move them
+  deliberately: the conversation's list stands a Message's blocks apart by Textual's own numbers, which `BlockMargins`
+  holds a copy of and `AgentBlockHostedTests` holds to what it draws.
+- An agent Message crosses as an item for each of its top-level blocks, which the core cuts; where a completed Mermaid
+  fence stands inside a list or quotation, the core splits that container around the diagram so each diagram crosses as
+  its own block while surrounding fragments keep their Markdown and referenced link definitions. The fake has the core
+  cut its own, by `agentMessageItems`.
 - Add a Swift file by creating it in a synced folder; the project does not list files. Change a build setting with
   `xcrun xcodeproj setting set`, and keep `Shaman.xcodeproj` committed.
 - The app's version is its own (`MARKETING_VERSION`, from 0.1.0) and its build number is set by hand. Commits under

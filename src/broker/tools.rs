@@ -27,6 +27,8 @@ mod session_moves;
 mod session_reading;
 mod settings;
 mod subagent_spawns;
+mod visual_guide;
+mod visuals;
 mod workspaces;
 
 pub(super) use forge::{ForgeTool, any_offered as any_forge_tool_offered};
@@ -93,6 +95,20 @@ pub(super) enum BrokerTool {
     /// Moved no further than where it works — and for a Sidekick, any other
     /// Session, on its own Server or a Remote, anywhere there.
     MoveSession,
+    /// Every Agent's: reads Shaman's concise visual authoring index or a
+    /// focused topic guide (such as `mermaid`), available in every mode.
+    ReadVisualGuide,
+    /// Every Agent's: renders a self-contained inline HTML document privately
+    /// in isolated sandboxed Chrome Headless Shell on the owning Server.
+    PreviewVisual,
+    /// Every Agent's: commits a checked preview as an immutable session-owned
+    /// visual and returns a fresh visual ID and labelled `shaman-visual`
+    /// Markdown reference.
+    PublishVisual,
+    /// Every Agent's: prepares a single offline standalone HTML file for a
+    /// published session-owned visual in Shaman-managed storage and returns
+    /// its prepared path alongside an authenticated download reference.
+    ExportVisual,
     /// A Sidekick's: the Sessions on its own Server, a Remote, or Everywhere,
     /// as compact rows.
     ListSessions,
@@ -157,7 +173,7 @@ impl BrokerTool {
     };
 
     /// Those that work across Shaman itself.
-    const OWN: [Self; 26] = [
+    const OWN: [Self; 30] = [
         Self::ListProviders,
         Self::SpawnSubagent,
         Self::ReadSubagent,
@@ -167,6 +183,10 @@ impl BrokerTool {
         Self::ListWorkspaces,
         Self::ListRemotes,
         Self::MoveSession,
+        Self::ReadVisualGuide,
+        Self::PreviewVisual,
+        Self::PublishVisual,
+        Self::ExportVisual,
         Self::ListSessions,
         Self::ReadSession,
         Self::SendPrompt,
@@ -220,6 +240,10 @@ impl BrokerTool {
             | Self::ListWorkspaces
             | Self::ListRemotes
             | Self::MoveSession
+            | Self::ReadVisualGuide
+            | Self::PreviewVisual
+            | Self::PublishVisual
+            | Self::ExportVisual
             | Self::Forge(_) => false,
         }
     }
@@ -260,6 +284,10 @@ impl BrokerTool {
             | Self::WaitSubagents
             | Self::StopSubagent
             | Self::ListRemotes
+            | Self::ReadVisualGuide
+            | Self::PreviewVisual
+            | Self::PublishVisual
+            | Self::ExportVisual
             | Self::ListSettings
             | Self::DescribeSetting
             | Self::SetSetting
@@ -298,6 +326,10 @@ impl BrokerTool {
             | Self::WaitSubagents
             | Self::StopSubagent
             | Self::ListRemotes
+            | Self::ReadVisualGuide
+            | Self::PreviewVisual
+            | Self::PublishVisual
+            | Self::ExportVisual
             | Self::ListSettings
             | Self::DescribeSetting
             | Self::SetSetting
@@ -315,6 +347,7 @@ impl BrokerTool {
         match self {
             Self::ListRemotes => profile.reaches_remotes(),
             Self::Forge(tool) => tool.is_offered_to(profile),
+            Self::PreviewVisual | Self::PublishVisual => profile.html_authoring_enabled(),
             Self::ListProviders
             | Self::SpawnSubagent
             | Self::ReadSubagent
@@ -322,7 +355,9 @@ impl BrokerTool {
             | Self::WaitSubagents
             | Self::StopSubagent
             | Self::ListWorkspaces
-            | Self::MoveSession => true,
+            | Self::MoveSession
+            | Self::ReadVisualGuide
+            | Self::ExportVisual => true,
             Self::ListSessions
             | Self::ReadSession
             | Self::SendPrompt
@@ -360,6 +395,10 @@ impl BrokerTool {
             Self::WaitSubagents => crate::protocol::WAIT_SUBAGENTS_TOOL,
             Self::StopSubagent => "stop_subagent",
             Self::MoveSession => "move_session",
+            Self::ReadVisualGuide => crate::protocol::READ_VISUAL_GUIDE_TOOL,
+            Self::PreviewVisual => crate::protocol::PREVIEW_VISUAL_TOOL,
+            Self::PublishVisual => crate::protocol::PUBLISH_VISUAL_TOOL,
+            Self::ExportVisual => crate::protocol::EXPORT_VISUAL_TOOL,
             Self::ListSessions => "list_sessions",
             Self::ReadSession => "read_session",
             Self::SendPrompt => "send_prompt",
@@ -402,6 +441,10 @@ impl BrokerTool {
             | Self::AnswerQuestionnaire
             | Self::ListWorkspaces
             | Self::MoveSession
+            | Self::ReadVisualGuide
+            | Self::PreviewVisual
+            | Self::PublishVisual
+            | Self::ExportVisual
             | Self::SetWorkspaceDescription
             | Self::CloneWorkspace
             | Self::ListRemotes
@@ -424,6 +467,22 @@ impl BrokerTool {
         self.affects_a_subagent_row()
     }
 
+    /// Whether returned MCP image blocks from this Tool stay private to the
+    /// authoring workflow and must not be persisted as normal Tool Call
+    /// Pictures in the Transcript.
+    pub(super) const fn withholds_returned_pictures(self) -> bool {
+        matches!(self, Self::PreviewVisual | Self::PublishVisual)
+    }
+
+    /// Whether invoking this Tool requires confirmed Session attribution (never
+    /// falling back to a parent Session when attribution is uncertain).
+    pub(super) const fn requires_certain_attribution(self) -> bool {
+        matches!(
+            self,
+            Self::PreviewVisual | Self::PublishVisual | Self::ExportVisual
+        )
+    }
+
     pub(super) fn title(self) -> &'static str {
         match self {
             Self::ListProviders => "List Providers",
@@ -433,6 +492,10 @@ impl BrokerTool {
             Self::WaitSubagents => "Wait on Subagents",
             Self::StopSubagent => "Stop Subagent",
             Self::MoveSession => "Move Session",
+            Self::ReadVisualGuide => "Read Visual Guide",
+            Self::PreviewVisual => "Preview Visual",
+            Self::PublishVisual => "Publish Visual",
+            Self::ExportVisual => "Export Visual",
             Self::ListSessions => "List Sessions",
             Self::ReadSession => "Read Session",
             Self::SendPrompt => "Send Prompt",
@@ -475,6 +538,10 @@ impl BrokerTool {
                 BrokerRole::Sidekick => session_moves::SIDEKICK_DESCRIPTION,
                 BrokerRole::Agent | BrokerRole::PeersSubagent => session_moves::DESCRIPTION,
             },
+            Self::ReadVisualGuide => visual_guide::description(profile),
+            Self::PreviewVisual => visuals::DESCRIPTION,
+            Self::PublishVisual => visuals::PUBLISH_DESCRIPTION,
+            Self::ExportVisual => visuals::EXPORT_DESCRIPTION,
             Self::ListSessions => session_listing::DESCRIPTION,
             Self::ReadSession => session_reading::DESCRIPTION,
             Self::SendPrompt => session_acts::SEND_PROMPT_DESCRIPTION,
@@ -587,6 +654,10 @@ impl BrokerTool {
                 "additionalProperties": false,
             }),
             Self::MoveSession => session_moves::input_schema(profile.role()),
+            Self::ReadVisualGuide => visual_guide::input_schema(profile),
+            Self::PreviewVisual => visuals::input_schema(),
+            Self::PublishVisual => visuals::publish_input_schema(),
+            Self::ExportVisual => visuals::export_input_schema(),
             Self::ListSessions => session_listing::input_schema(),
             Self::ReadSession => session_reading::input_schema(),
             Self::SendPrompt => session_acts::send_prompt_schema(),
@@ -624,6 +695,9 @@ impl BrokerTool {
             Self::AnswerQuestionnaire => {
                 Cow::Owned(session_acts::recorded_answer_arguments(arguments))
             }
+            Self::PreviewVisual => Cow::Owned(visuals::recorded_preview_arguments(arguments)),
+            Self::PublishVisual => Cow::Owned(visuals::recorded_publish_arguments(arguments)),
+            Self::ExportVisual => Cow::Owned(visuals::recorded_export_arguments(arguments)),
             Self::ListProviders
             | Self::SpawnSubagent
             | Self::ReadSubagent
@@ -631,6 +705,7 @@ impl BrokerTool {
             | Self::WaitSubagents
             | Self::StopSubagent
             | Self::MoveSession
+            | Self::ReadVisualGuide
             | Self::ListSessions
             | Self::ReadSession
             | Self::SendPrompt
@@ -666,11 +741,15 @@ impl BrokerTool {
             | Self::ListSettings
             | Self::DescribeSetting
             | Self::SearchMemory
-            | Self::RecallMemory => true,
+            | Self::RecallMemory
+            | Self::ReadVisualGuide
+            | Self::PreviewVisual
+            | Self::ExportVisual => true,
             Self::SpawnSubagent
             | Self::SendToSubagent
             | Self::StopSubagent
             | Self::MoveSession
+            | Self::PublishVisual
             | Self::SendPrompt
             | Self::InterruptSession
             | Self::SettleSession
@@ -709,7 +788,9 @@ impl BrokerTool {
             | Self::SendPrompt
             | Self::AnswerQuestionnaire
             | Self::CloneWorkspace
-            | Self::StoreMemory => false,
+            | Self::StoreMemory
+            | Self::PreviewVisual
+            | Self::PublishVisual => false,
             Self::Forge(tool) => tool.is_idempotent(),
             _ => true,
         }
@@ -953,6 +1034,40 @@ pub(super) struct ToolProgress {
 pub(super) type ProgressReporter =
     Box<dyn Fn(ToolProgress) -> BoxFuture<'static, ()> + Send + Sync>;
 
+/// One additional MCP content item returned beside structured JSON in a Broker
+/// Tool's answer (for example, labelled screenshots or payload-omission notes
+/// from `preview_visual`).
+#[derive(Debug)]
+pub(super) enum ToolContent {
+    Text(String),
+    Image {
+        base64_data: String,
+        mime_type: &'static str,
+    },
+}
+
+/// The answer returned by a Broker Tool call: always carries structured JSON,
+/// and may carry additional MCP text and image content blocks (for example,
+/// labelled PNG screenshots from `preview_visual`).
+#[derive(Debug)]
+pub(super) struct ToolAnswer {
+    pub(super) structured: Value,
+    pub(super) extras: Vec<ToolContent>,
+}
+
+impl ToolAnswer {
+    pub(super) fn structured(structured: Value) -> Self {
+        Self {
+            structured,
+            extras: Vec::new(),
+        }
+    }
+
+    pub(super) fn with_extras(structured: Value, extras: Vec<ToolContent>) -> Self {
+        Self { structured, extras }
+    }
+}
+
 /// Why a Tool refused a call, in words the calling Agent reads.
 #[derive(Debug, Eq, PartialEq)]
 pub(super) struct ToolRefusal(String);
@@ -991,6 +1106,8 @@ pub(crate) struct BrokerTools {
     /// without one, whose callers then reach none.
     standing: Option<ForgeStanding>,
     forge: Option<forge::ForgeServices>,
+    visual_previews: Option<crate::visual_preview::VisualPreviewService>,
+    visual_preview_progress_interval: Duration,
 }
 
 impl BrokerTools {
@@ -1012,7 +1129,26 @@ impl BrokerTools {
             placed_within: PLACED_WITHIN,
             standing: None,
             forge: None,
+            visual_previews: None,
+            visual_preview_progress_interval:
+                crate::visual_preview::DEFAULT_PREVIEW_PROGRESS_INTERVAL,
         }
+    }
+
+    /// Serves isolated HTML visual previews through `visual_previews`.
+    pub(crate) fn with_visual_previews(
+        mut self,
+        visual_previews: crate::visual_preview::VisualPreviewService,
+    ) -> Self {
+        self.visual_previews = Some(visual_previews);
+        self
+    }
+
+    /// Sets the periodic MCP progress heartbeat interval used while
+    /// `preview_visual` prepares the managed preview browser.
+    pub(crate) fn with_visual_preview_progress_interval(mut self, interval: Duration) -> Self {
+        self.visual_preview_progress_interval = interval;
+        self
     }
 
     /// Offers the Tools reaching a Forge to whom `standing` finds may have
@@ -1116,7 +1252,7 @@ impl BrokerTools {
         &self,
         tool: BrokerTool,
         call: ToolCall,
-    ) -> Result<Value, ToolRefusal> {
+    ) -> Result<ToolAnswer, ToolRefusal> {
         tracing::debug!(
             tool = tool.name(),
             session_id = %call.caller.session_id(),
@@ -1124,9 +1260,10 @@ impl BrokerTools {
         );
         match (tool, self.held_call(tool, &call).await?) {
             (tool, HeldCall::AsAsked) => self.answer(tool, call).await,
-            (BrokerTool::ListSessions, HeldCall::ListingThisServerAlone(limit)) => {
-                self.list_sessions(&call, Some(limit)).await
-            }
+            (BrokerTool::ListSessions, HeldCall::ListingThisServerAlone(limit)) => self
+                .list_sessions(&call, Some(limit))
+                .await
+                .map(ToolAnswer::structured),
             // A listing that cannot be narrowed so is refused its Remotes.
             (_, HeldCall::ListingThisServerAlone(limit)) => {
                 Err(ToolRefusal::new(limit.refuses_a_remote()))
@@ -1135,8 +1272,25 @@ impl BrokerTools {
     }
 
     /// Answers a call nothing holds back, as it was asked.
-    async fn answer(&self, tool: BrokerTool, call: ToolCall) -> Result<Value, ToolRefusal> {
+    async fn answer(&self, tool: BrokerTool, call: ToolCall) -> Result<ToolAnswer, ToolRefusal> {
+        if tool == BrokerTool::PreviewVisual {
+            return self.preview_visual(call).await;
+        }
+        self.answer_structured(tool, call)
+            .await
+            .map(ToolAnswer::structured)
+    }
+
+    async fn answer_structured(
+        &self,
+        tool: BrokerTool,
+        call: ToolCall,
+    ) -> Result<Value, ToolRefusal> {
         match tool {
+            BrokerTool::ReadVisualGuide => self.read_visual_guide(&call),
+            BrokerTool::PreviewVisual => unreachable!("handled in answer()"),
+            BrokerTool::PublishVisual => self.publish_visual(call).await,
+            BrokerTool::ExportVisual => self.export_visual(call).await,
             BrokerTool::ListProviders => self.list_providers(&call).await,
             BrokerTool::SpawnSubagent => self.spawn_subagent(call).await,
             BrokerTool::ReadSubagent => self.read_subagent(call).await,
@@ -3053,6 +3207,10 @@ mod tests {
             "stop_subagent",
             "list_workspaces",
             "move_session",
+            "read_visual_guide",
+            "preview_visual",
+            "publish_visual",
+            "export_visual",
         ];
         assert_eq!(
             BrokerTool::offered_to(BrokerProfile::SIDEKICK).collect::<Vec<_>>(),
@@ -3076,6 +3234,10 @@ mod tests {
                 "list_workspaces",
                 "list_remotes",
                 "move_session",
+                "read_visual_guide",
+                "preview_visual",
+                "publish_visual",
+                "export_visual",
             ]
         );
         for confined in [

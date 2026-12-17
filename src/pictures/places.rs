@@ -29,6 +29,8 @@
 
 use std::path::{Path, PathBuf, is_separator};
 
+use crate::paths::{is_drive_relative, is_spelt_on_a_host};
+
 /// The places a Session stood in as its Message stopped being written,
 /// which a name is read against.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -164,37 +166,6 @@ fn joined(base: &Path, written: &str) -> Joined {
     } else {
         Joined::Read(joined)
     }
-}
-
-/// Whether `written` is spelt as a path on a host: on Windows, one opening
-/// with two separators, which is a UNC path, `\\host\share\…` or
-/// `//host/share/…`, or a verbatim or device path such as `\\?\UNC\…`,
-/// `\\.\UNC\…` or `\\?\GLOBALROOT\…`, any of which may reach one; told by
-/// its text, before Windows is asked to read a prefix, since `/\host\…`
-/// reads as none.
-#[cfg(windows)]
-fn is_spelt_on_a_host(written: &str) -> bool {
-    let mut characters = written.chars();
-    characters.next().is_some_and(is_separator) && characters.next().is_some_and(is_separator)
-}
-
-/// Off Windows no spelling names a host: `//host/…` is `/host/…`.
-#[cfg(not(windows))]
-fn is_spelt_on_a_host(_written: &str) -> bool {
-    false
-}
-
-/// Whether `path` names a drive and no root, as `C:docs\a.png` does: on
-/// Windows only.
-#[cfg(windows)]
-fn is_drive_relative(path: &Path) -> bool {
-    use std::path::Component;
-    matches!(path.components().next(), Some(Component::Prefix(_))) && !path.has_root()
-}
-
-#[cfg(not(windows))]
-fn is_drive_relative(_path: &Path) -> bool {
-    false
 }
 
 /// Whether `path` is on a host: on Windows, a UNC path, verbatim or not,

@@ -491,6 +491,31 @@ pub async fn walk_every_command(judge: impl Fn(&'static str, Vec<(Method, http::
         "file_change_diffs" => {
             commands.file_change_diffs(session, crate::protocol::ActivityId::new()).await
         },
+        "fetch_visual_summary" => {
+            commands
+                .fetch_visual_summary(session, &crate::protocol::VisualId::fresh())
+                .await
+        },
+        "fetch_visual_still" => {
+            commands
+                .fetch_visual_still(session, &crate::protocol::VisualId::fresh())
+                .await
+        },
+        "fetch_visual_document" => {
+            commands
+                .fetch_visual_document(session, &crate::protocol::VisualId::fresh())
+                .await
+        },
+        "fetch_visual_asset" => {
+            commands
+                .fetch_visual_asset(session, &crate::protocol::VisualId::fresh(), "deadbeef")
+                .await
+        },
+        "fetch_visual_export" => {
+            commands
+                .fetch_visual_export(session, &crate::protocol::VisualId::fresh())
+                .await
+        },
         "delete_session" => commands.delete_session(session).await,
         "settle_session" => commands.settle_session(session, true).await,
         "set_session_icon" => commands.set_session_icon(session, "star").await,

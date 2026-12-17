@@ -460,6 +460,7 @@ fn archive_name(kind: InstallKind, tag: &str) -> (String, ArchiveKind) {
 
 /// An archive of `files` — each a path within it, the file it holds, and whether it is executable — stored rather
 /// than compressed, so a test spends no time compressing a binary.
+#[cfg_attr(windows, allow(dead_code))]
 fn archive(kind: ArchiveKind, files: &[(String, Vec<u8>, bool)]) -> Bytes {
     let mut bytes = Vec::new();
     match kind {

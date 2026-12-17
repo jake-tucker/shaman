@@ -11,7 +11,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::protocol::{AttachmentDescriptor, MAX_PICTURE_BYTES, PictureNotKept};
+#[cfg(test)]
+use crate::paths::is_a_legacy_device_name;
+use crate::{
+    paths::names_a_device,
+    protocol::{AttachmentDescriptor, MAX_PICTURE_BYTES, PictureNotKept},
+};
 
 /// A file read as a Picture: its description, and its bytes.
 #[derive(Debug)]
@@ -42,56 +47,6 @@ pub(crate) fn read_first(candidates: &[PathBuf]) -> Result<ReadPicture, PictureN
     } else {
         PictureNotKept::NoFile
     })
-}
-
-/// Whether `path` names a device, a pipe or a stream as Windows reads one,
-/// none of them a regular file, and a device or a pipe one that even looking
-/// at would open: anything in its namespace of devices, `\\.\…` or a `\\?\`
-/// that names no drive; a file named as a legacy device is, `NUL.png`,
-/// `docs\COM1.png` or `COM1:a.png`, in any directory; and any file name
-/// holding a `:`, which no regular file's does: what follows it is a stream
-/// of the file before it, `chart.png:hidden`, or, before Windows 11, ends a
-/// device's name. So it is passed over unlooked at.
-#[cfg(windows)]
-fn names_a_device(path: &Path) -> bool {
-    use std::path::{Component, Prefix};
-    let in_device_namespace = matches!(
-        path.components().next(),
-        Some(Component::Prefix(prefix))
-            if matches!(prefix.kind(), Prefix::DeviceNS(_) | Prefix::Verbatim(_))
-    );
-    in_device_namespace
-        || path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.contains(':') || is_a_legacy_device_name(name))
-}
-
-/// Whether a file named `name` is one of the devices Windows keeps a name
-/// for in every directory, whatever follows the first `.` or `:` that ends
-/// it.
-#[cfg(any(windows, test))]
-fn is_a_legacy_device_name(name: &str) -> bool {
-    let stem = name
-        .split(['.', ':'])
-        .next()
-        .unwrap_or_default()
-        .trim_end_matches(' ')
-        .to_ascii_uppercase();
-    if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str()) {
-        return true;
-    }
-    let mut characters = stem.chars();
-    let numbered = characters.by_ref().take(3).collect::<String>();
-    let number = characters.collect::<Vec<_>>();
-    (numbered == "COM" || numbered == "LPT")
-        && matches!(number.as_slice(), [digit] if digit.is_ascii_digit() || "¹²³".contains(*digit))
-}
-
-/// Off Windows a device is looked at like any file, and is no regular one.
-#[cfg(not(windows))]
-fn names_a_device(_path: &Path) -> bool {
-    false
 }
 
 /// Whether `error` says nothing stands at a path, as against something

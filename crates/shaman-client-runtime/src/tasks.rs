@@ -16,6 +16,7 @@ use shaman_client_model::{
     listing::SessionListRequest,
     model_picker::ModelListRequest,
     submission::CreationAttempt,
+    visuals::{VisualDocumentRequest, VisualExportRequest, VisualStillRequest},
     workspaces::{WorkspaceListRequest, WorkspaceResolutionSurface},
 };
 use shaman_managed_client::{Administration, ManagedClient, SessionCommands, SessionSubscription};
@@ -87,6 +88,9 @@ pub(crate) struct SessionTasks {
     /// Each thumbnail fetch in flight, by the request its answer names.
     pub(crate) fetching_thumbnails: HashMap<ThumbnailRequest, JoinHandle<()>>,
     fetching_forge_media: HashMap<ForgeMediaRequest, JoinHandle<()>>,
+    fetching_visual_stills: HashMap<VisualStillRequest, JoinHandle<()>>,
+    fetching_visual_documents: HashMap<VisualDocumentRequest, JoinHandle<()>>,
+    fetching_visual_exports: HashMap<VisualExportRequest, JoinHandle<()>>,
     /// The Session creation request currently in flight, if any; replaced and
     /// aborted whenever a retry supersedes it.
     creating_session: Option<(CreationAttempt, JoinHandle<()>)>,
@@ -243,6 +247,43 @@ impl SessionTasks {
         abort_unawaited(&mut self.fetching_forge_media, awaited);
     }
 
+    pub(crate) fn fetch_visual_still(&mut self, request: VisualStillRequest, task: JoinHandle<()>) {
+        self.fetching_visual_stills.insert(request, task);
+    }
+
+    pub(crate) fn abort_unawaited_visual_stills(&mut self, awaited: &HashSet<VisualStillRequest>) {
+        abort_unawaited(&mut self.fetching_visual_stills, awaited);
+    }
+
+    pub(crate) fn fetch_visual_document(
+        &mut self,
+        request: VisualDocumentRequest,
+        task: JoinHandle<()>,
+    ) {
+        self.fetching_visual_documents.insert(request, task);
+    }
+
+    pub(crate) fn abort_unawaited_visual_documents(
+        &mut self,
+        awaited: &HashSet<VisualDocumentRequest>,
+    ) {
+        abort_unawaited(&mut self.fetching_visual_documents, awaited);
+    }
+
+    pub(crate) fn fetch_visual_export(
+        &mut self,
+        request: VisualExportRequest,
+        task: JoinHandle<()>,
+    ) {
+        self.fetching_visual_exports.insert(request, task);
+    }
+
+    pub(crate) fn abort_unawaited_visual_exports(
+        &mut self,
+        awaited: &HashSet<VisualExportRequest>,
+    ) {
+        abort_unawaited(&mut self.fetching_visual_exports, awaited);
+    }
     pub(crate) fn reconcile_catalog_origins(
         &mut self,
         client: &ManagedClient,
@@ -694,6 +735,15 @@ impl Drop for SessionTasks {
             task.abort();
         }
         for (_, task) in self.fetching_forge_media.drain() {
+            task.abort();
+        }
+        for (_, task) in self.fetching_visual_stills.drain() {
+            task.abort();
+        }
+        for (_, task) in self.fetching_visual_documents.drain() {
+            task.abort();
+        }
+        for (_, task) in self.fetching_visual_exports.drain() {
             task.abort();
         }
         if let Some((_, task)) = self.creating_session.take() {

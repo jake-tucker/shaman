@@ -8,6 +8,13 @@
 //! tracker keeps — labels, logins, states, scopes — are made plain here, where
 //! they are shown.
 
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    hash::{Hash, Hasher},
+    rc::Rc,
+};
+
 use ratatui::{
     Frame,
     layout::{Position, Rect},
@@ -30,7 +37,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::{
     centered_rect, feedback_style,
-    rows::{self, Field, SheetSurface, bold, chip, chip_rows, foot, prose, wrapped},
+    rows::{self, Field, SheetSurface, bold, chip, chip_rows, foot, wrapped},
 };
 use crate::{
     protocol::{
@@ -39,11 +46,17 @@ use crate::{
     },
     theme::Theme,
     tui::{
-        issues::{INBOX_ROW_HEIGHT, IssuesKey, IssuesTarget, first_shown},
+        issues::{
+            INBOX_ROW_HEIGHT, IssueDiagramId, IssueDiagramScope, IssuesKey, IssuesTarget,
+            first_shown,
+        },
+        markdown,
         selection::{SelectionFrame, SelectionSurface},
         side_column::SideColumn,
         slots::truncate_to_width,
         state::{ComposerMode, TuiState},
+        text_layout::{StyledLayout, StyledLine},
+        transcript::hyperlink_ranges,
         wrapped_text::WrappedText,
     },
 };
@@ -59,6 +72,146 @@ type Row = rows::Row<IssuesTarget>;
 type Chip = rows::Chip<IssuesTarget>;
 type DrawnSheet = rows::DrawnSheet<IssuesTarget>;
 
+/// The lines of one body laid out as Markdown alongside any interactive
+/// Mermaid source toggles.
+type RenderedBody = Rc<(Vec<StyledLine>, Vec<markdown::DiagramToggleLine>)>;
+
+/// Bodies laid out as Markdown, for the width, Theme, and diagram source toggle
+/// state they were drawn at: those the last frame's issue holds, and no others.
+#[derive(Clone, Debug, Default)]
+pub(in crate::tui) struct RenderedBodies {
+    theme: Option<Theme>,
+    /// By the width, body, and diagram-source digest each is laid out at, with
+    /// whether the frame being drawn has read it.
+    bodies: HashMap<(u16, u64, String), (bool, RenderedBody)>,
+}
+
+fn diagram_set_digest(show_source: Option<&HashSet<usize>>) -> u64 {
+    let Some(indices) = show_source.filter(|set| !set.is_empty()) else {
+        return 0;
+    };
+    let mut sorted: Vec<usize> = indices.iter().copied().collect();
+    sorted.sort_unstable();
+    let mut hasher = std::hash::DefaultHasher::new();
+    sorted.hash(&mut hasher);
+    hasher.finish()
+}
+
+impl RenderedBodies {
+    fn body(
+        &mut self,
+        body: &str,
+        theme: &Theme,
+        width: u16,
+        show_source: Option<&HashSet<usize>>,
+    ) -> RenderedBody {
+        if self.theme != Some(*theme) {
+            self.bodies.clear();
+            self.theme = Some(*theme);
+        }
+        let digest = diagram_set_digest(show_source);
+        let (read, lines) = self
+            .bodies
+            .entry((width, digest, body.to_owned()))
+            .or_insert_with(|| {
+                let mut rendered =
+                    markdown::render_issue_with_diagrams(body, theme, width, show_source);
+                for span in rendered.lines.iter_mut().flat_map(|line| &mut line.spans) {
+                    if let Cow::Owned(content) = drawn(&span.content) {
+                        span.content = content;
+                    }
+                }
+                (true, Rc::new((rendered.lines, rendered.diagram_toggles)))
+            });
+        *read = true;
+        Rc::clone(lines)
+    }
+
+    /// Lets go of what the frame just drawn did not read.
+    fn keep_read(&mut self) {
+        self.bodies
+            .retain(|_, (read, _)| std::mem::replace(read, false));
+    }
+}
+
+/// Vertical row span `[start_row, end_row)` occupied by one toggleable Mermaid
+/// diagram (header through last body row) inside an issue reader layout.
+struct IssueDiagramExtent {
+    start_row: usize,
+    end_row: usize,
+    id: IssueDiagramId,
+}
+
+/// `lines` of Markdown wrapped over rows of `width`, behind `lead`, tagging
+/// toggleable Mermaid diagram headers with `IssuesTarget::DiagramToggle` and
+/// returning the full vertical row extent of each toggleable diagram.
+fn prose(
+    lines: &[StyledLine],
+    toggles: &[markdown::DiagramToggleLine],
+    at: &shaman_client_model::issues::IssueAt,
+    scope: &IssueDiagramScope,
+    lead: &str,
+    lead_style: Style,
+    width: usize,
+) -> (Vec<Row>, Vec<IssueDiagramExtent>) {
+    let room = u16::try_from(width.saturating_sub(lead.width())).unwrap_or(u16::MAX);
+    let mut rows = Vec::new();
+    let mut first_row_of_line = Vec::with_capacity(lines.len());
+    for (line_index, line) in lines.iter().enumerate() {
+        first_row_of_line.push(rows.len());
+        let toggle_target = toggles
+            .iter()
+            .find(|toggle| toggle.line == line_index)
+            .map(|toggle| {
+                IssuesTarget::DiagramToggle(IssueDiagramId {
+                    at: at.clone(),
+                    scope: scope.clone(),
+                    index: toggle.index,
+                })
+            });
+        for drawn in StyledLayout::new(line, room).rows() {
+            let links = hyperlink_ranges(line, drawn, 0, usize::from(room))
+                .into_iter()
+                .map(|link| {
+                    let from = lead.width() + link.column;
+                    (from, from + link.width, link.target)
+                })
+                .collect();
+            let mut spans = vec![Span::styled(lead.to_owned(), lead_style)];
+            spans.extend(drawn.line.spans.iter().cloned());
+            let mut targets = Vec::new();
+            if let Some(target) = &toggle_target {
+                targets.push((lead.width(), width, target.clone()));
+            }
+            rows.push(Row {
+                line: Line::from(spans),
+                targets,
+                links,
+            });
+        }
+    }
+    let extents = toggles
+        .iter()
+        .filter_map(|toggle| {
+            let start_row = *first_row_of_line.get(toggle.line)?;
+            let end_row = first_row_of_line
+                .get(toggle.end_line)
+                .copied()
+                .unwrap_or(rows.len())
+                .max(start_row + 1);
+            Some(IssueDiagramExtent {
+                start_row,
+                end_row,
+                id: IssueDiagramId {
+                    at: at.clone(),
+                    scope: scope.clone(),
+                    index: toggle.index,
+                },
+            })
+        })
+        .collect();
+    (rows, extents)
+}
 /// Draws `rows` from the top of `area`, as [`rows::draw`] does, the web pages
 /// among them kept for a key to open.
 fn draw(frame: &mut Frame<'_>, state: &TuiState, area: Rect, rows: &[Row]) {
@@ -541,6 +694,7 @@ fn render_main(
         &[foot],
     );
     let Some(reading) = browser.reading() else {
+        state.issues.visible_diagrams.borrow_mut().clear();
         let rows = if blocked {
             browser
                 .banners()
@@ -558,7 +712,7 @@ fn render_main(
         draw(frame, state, body, &rows);
         return;
     };
-    let rows = reader_rows(
+    let (rows, diagram_extents) = reader_rows(
         state,
         browser,
         &reading,
@@ -577,6 +731,16 @@ fn render_main(
     surface.page.set(room);
     let first = surface.scroll.get().min(furthest);
     surface.scroll.set(first);
+    {
+        let bottom = first.saturating_add(room);
+        let mut visible = surface.visible_diagrams.borrow_mut();
+        visible.clear();
+        for extent in &diagram_extents {
+            if extent.start_row < bottom && extent.end_row > first {
+                visible.push(extent.id.clone());
+            }
+        }
+    }
     draw(frame, state, body, &rows[first..]);
 }
 
@@ -628,15 +792,16 @@ fn reader_rows(
     without_inspector: bool,
     width: usize,
     theme: &Theme,
-) -> Vec<Row> {
+) -> (Vec<Row>, Vec<IssueDiagramExtent>) {
     let now = browser.now();
     let mut rows = Vec::new();
+    let mut diagram_extents = Vec::new();
     let Some(summary) = reading.summary else {
         match &reading.problem {
             Some(problem) => rows.extend(guidance_rows(state, problem, width, theme)),
             None => rows.push(Row::styled(READING_ISSUE, theme.text.subdued)),
         }
-        return rows;
+        return (rows, diagram_extents);
     };
     rows.extend(wrapped(
         &summary.title,
@@ -691,18 +856,49 @@ fn reader_rows(
         if reading.standing == IssueStanding::Reading {
             rows.push(Row::styled(READING_ISSUE, theme.text.subdued));
         }
-        return rows;
+        return (rows, diagram_extents);
     };
     let mut bodies = state.issues.rendered.borrow_mut();
-    let mut body = |body: &str, lead: &str, rows: &mut Vec<Row>| {
+    let mut body = |body: &str,
+                    scope: IssueDiagramScope,
+                    lead: &str,
+                    rows: &mut Vec<Row>,
+                    diagram_extents: &mut Vec<IssueDiagramExtent>| {
         let room = width.saturating_sub(lead.width());
-        let lines = bodies.body(body, theme, u16::try_from(room).unwrap_or(u16::MAX));
-        rows.extend(prose(&lines, lead, theme.border.subdued, width));
+        let show_source = state.issues.showing_source_for(&reading.at, &scope);
+        let rendered = bodies.body(
+            body,
+            theme,
+            u16::try_from(room).unwrap_or(u16::MAX),
+            show_source,
+        );
+        let row_offset = rows.len();
+        let (body_rows, body_extents) = prose(
+            &rendered.0,
+            &rendered.1,
+            &reading.at,
+            &scope,
+            lead,
+            theme.border.subdued,
+            width,
+        );
+        rows.extend(body_rows);
+        diagram_extents.extend(body_extents.into_iter().map(|extent| IssueDiagramExtent {
+            start_row: extent.start_row + row_offset,
+            end_row: extent.end_row + row_offset,
+            id: extent.id,
+        }));
     };
     if detail.body.trim().is_empty() {
         rows.push(Row::styled("No description", theme.text.subdued));
     } else {
-        body(&detail.body, "", &mut rows);
+        body(
+            &detail.body,
+            IssueDiagramScope::Description,
+            "",
+            &mut rows,
+            &mut diagram_extents,
+        );
     }
     let mut reactions = reaction_chips(&detail.reactions, theme);
     if offered(&IssueChange::Reaction(None)) {
@@ -811,7 +1007,13 @@ fn reader_rows(
                         .insert(0, Span::styled("▎ ", theme.border.subdued));
                 }
                 rows.extend(head);
-                body(&comment.body, "▎ ", &mut rows);
+                body(
+                    &comment.body,
+                    IssueDiagramScope::Comment(comment.id.clone()),
+                    "▎ ",
+                    &mut rows,
+                    &mut diagram_extents,
+                );
                 let reactions = reaction_chips(&comment.reactions, theme);
                 if !reactions.is_empty() {
                     let mut lines =
@@ -849,7 +1051,7 @@ fn reader_rows(
         }
         Some(why) => rows.extend(wrapped(&why, theme.text.subdued, width, None)),
     }
-    rows
+    (rows, diagram_extents)
 }
 
 /// What the inspector offers, where the frame has no room for it.

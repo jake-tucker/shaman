@@ -110,6 +110,7 @@ impl Built {
             output_truncated: false,
             omitted_parts: 0,
             pictures: Vec::new(),
+            progress: None,
         });
     }
 
@@ -224,6 +225,9 @@ fn read_as(items: &[ConversationItem]) -> Vec<String> {
             ItemKind::Error { text } => format!("error: {text}"),
             ItemKind::Compaction { words, .. } => format!("compaction: {words}"),
             ItemKind::Refused { words, .. } => format!("refused: {words}"),
+            ItemKind::Visual {
+                title, description, ..
+            } => format!("visual: {title} — {description}"),
         })
         .collect()
 }
@@ -690,6 +694,7 @@ fn an_agent_message_is_an_item_for_each_block_named_by_its_position() {
                 holds: Vec::new(),
                 markdown: markdown.to_owned(),
                 model: None,
+                diagram: None,
             },
         })
         .collect::<Vec<_>>()
@@ -1003,4 +1008,119 @@ fn a_bubble_counts_the_attachments_its_message_carried_and_names_its_skills_besi
         Some("3 attachments · review")
     );
     assert_eq!(carried(0, &[]), None);
+}
+
+#[test]
+fn settled_turns_preserve_unplaced_visuals_outside_turn_cards_without_duplicates() {
+    let publish = |built: &mut Built, turn: TurnId, visual_id: &str, title: &str| {
+        let id = ActivityId::new();
+        let output = format!(
+            concat!(
+                "{{\"visual_id\":\"{visual_id}\",\"title\":\"{title}\",",
+                "\"description\":\"Chart summarizing {title}.\",",
+                "\"markdown_reference\":\"[{title}](shaman-visual://{visual_id})\",",
+                "\"measurements\":{{\"viewport_width\":760,\"content_width\":760,",
+                "\"content_height\":420,\"captured_height\":420}},",
+                "\"document_bytes\":2048,\"still_bytes\":16384}}"
+            ),
+            visual_id = visual_id,
+            title = title,
+        );
+        built.snapshot.activities.push(Activity::ToolCall {
+            id,
+            turn_id: turn,
+            status: ActivityStatus::Completed,
+            name: shaman_protocol::PUBLISH_VISUAL_TOOL.to_owned(),
+            server: Some(shaman_protocol::BROKER_SERVER_NAME.to_owned()),
+            input: format!("{{\"title\":\"{title}\"}}"),
+            input_truncated: false,
+            output,
+            output_truncated: false,
+            omitted_parts: 0,
+            read: None,
+            pictures: Vec::new(),
+            progress: None,
+        });
+        built
+            .snapshot
+            .transcript
+            .push(TranscriptItem::Activity { activity_id: id });
+        id
+    };
+
+    // Completed turn: intermediate message referenced Chart A, final answer placed Chart B only.
+    let mut built = Built::new();
+    let t1 = built.turn(TurnStatus::Completed, 1_000, Some(3_000));
+    built.user(t1, "Compare charts");
+    let pub_a = publish(
+        &mut built,
+        t1,
+        "vis_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "Chart A",
+    );
+    let _pub_b = publish(
+        &mut built,
+        t1,
+        "vis_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "Chart B",
+    );
+    built.agent(
+        t1,
+        "Draft: [Chart A](shaman-visual://vis_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)",
+    );
+    built.agent(
+        t1,
+        "Final: [Chart B](shaman-visual://vis_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb)",
+    );
+
+    let items = built.read();
+    assert_eq!(
+        read_as(&items),
+        [
+            "user: Compare charts",
+            "card: Worked for 3s",
+            "agent: Final: [Chart B](shaman-visual://vis_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb)",
+            "visual: Chart A — Chart summarizing Chart A.",
+        ]
+    );
+    assert_eq!(items[3].id, format!("visual:{pub_a}"));
+    assert_eq!(
+        items[3].kind,
+        ItemKind::Visual {
+            visual_id: "vis_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+            title: "Chart A".to_owned(),
+            description: "Chart summarizing Chart A.".to_owned(),
+        }
+    );
+
+    // Failed turn: unplaced visual appears at turn end after the terminal Error.
+    let t2 = built.turn(TurnStatus::Failed, 4_000, Some(5_000));
+    built.user(t2, "Try again");
+    let pub_c = publish(
+        &mut built,
+        t2,
+        "vis_cccccccccccccccccccccccccccccccc",
+        "Chart C",
+    );
+    built.error(t2, "Lost connection");
+
+    let items = built.read();
+    assert_eq!(
+        read_as(&items[4..]),
+        [
+            "user: Try again",
+            "card: Failed after 5s",
+            "error: Lost connection",
+            "visual: Chart C — Chart summarizing Chart C.",
+        ]
+    );
+    assert_eq!(items[7].id, format!("visual:{pub_c}"));
+    assert_eq!(
+        items[7].kind,
+        ItemKind::Visual {
+            visual_id: "vis_cccccccccccccccccccccccccccccccc".to_owned(),
+            title: "Chart C".to_owned(),
+            description: "Chart summarizing Chart C.".to_owned(),
+        }
+    );
 }

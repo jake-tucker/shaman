@@ -262,6 +262,7 @@ mod tests {
             output_truncated: false,
             omitted_parts: 1,
             pictures,
+            progress: None,
         };
         let none = tool_call(Vec::new());
         let sent = serde_json::to_value(&none).unwrap();

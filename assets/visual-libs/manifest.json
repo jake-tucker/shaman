@@ -1,0 +1,490 @@
+{
+  "schema_version": 1,
+  "libraries": [
+    {
+      "id": "chart.js",
+      "name": "Chart.js",
+      "version": "4.6.3",
+      "homepage": "https://www.chartjs.org",
+      "upstream": {
+        "package": "chart.js",
+        "tarball_url": "https://registry.npmjs.org/chart.js/-/chart.js-4.6.3.tgz",
+        "tarball_bytes": 1689859,
+        "tarball_sha256": "669713ee97fa3712f2d7442a69e2c5f63216bbd246e45ad7009c71f0364e6db9"
+      },
+      "license": {
+        "spdx": "MIT",
+        "attribution": "Copyright (c) 2014-2024 Chart.js Contributors",
+        "tarball_path": "package/LICENSE.md",
+        "file": "chart.js/LICENSE.md",
+        "bytes": 1093,
+        "sha256": "41a84aa2caba645f966a18d9c2056b73e6d3a81d80bc0046bc0011a2634d4cce"
+      },
+      "entrypoint": "libs/chart.js/chart.umd.min.js",
+      "assets": [
+        {
+          "key": "libs/chart.js/chart.umd.min.js",
+          "file": "chart.js/chart.umd.min.js",
+          "tarball_path": "package/dist/chart.umd.min.js",
+          "mime_type": "application/javascript",
+          "kind": "script",
+          "bytes": 222343,
+          "sha256": "aa7281a46b2bee72d57d87f710ff7d4e085b6c44681b0eb79556dd2513c96ea8",
+          "required_assets": []
+        }
+      ]
+    },
+    {
+      "id": "motion",
+      "name": "Motion",
+      "version": "15.0.3",
+      "homepage": "https://motion.dev",
+      "upstream": {
+        "package": "motion",
+        "tarball_url": "https://registry.npmjs.org/motion/-/motion-15.0.3.tgz",
+        "tarball_bytes": 294394,
+        "tarball_sha256": "581a7da677177045aa43ca29e7751ea16995beb57055759e4a1ced0fd0cf832e"
+      },
+      "license": {
+        "spdx": "MIT",
+        "attribution": "Copyright (c) 2024 Motion B.V.",
+        "tarball_path": "package/LICENSE.md",
+        "file": "motion/LICENSE.md",
+        "bytes": 1100,
+        "sha256": "1bf0dc3f7727723e5a032ed12164a47cf92c05204cb1a3485f123c24e2833ed1"
+      },
+      "entrypoint": "libs/motion/motion.js",
+      "assets": [
+        {
+          "key": "libs/motion/motion.js",
+          "file": "motion/motion.js",
+          "tarball_path": "package/dist/motion.js",
+          "mime_type": "application/javascript",
+          "kind": "script",
+          "bytes": 209702,
+          "sha256": "c37ba99f27232bf8d99ff79fe9e3eb121b4262a7bc6cb821bdc70843bfdceea6",
+          "required_assets": []
+        }
+      ]
+    },
+    {
+      "id": "d3",
+      "name": "D3",
+      "version": "7.9.2",
+      "homepage": "https://d3js.org",
+      "upstream": {
+        "package": "d3",
+        "tarball_url": "https://registry.npmjs.org/d3/-/d3-7.9.2.tgz",
+        "tarball_bytes": 236072,
+        "tarball_sha256": "f0c1d2c2479907a6e3265370d0fd715f7aef0f561cdd2b415df385ba7df9d1aa"
+      },
+      "license": {
+        "spdx": "ISC",
+        "attribution": "Copyright 2010-2026 Mike Bostock",
+        "tarball_path": "package/LICENSE",
+        "file": "d3/LICENSE",
+        "bytes": 731,
+        "sha256": "2a6d2d5f32ba0b755ddbc1c833f766e30cdbe6ebe9a6d4e3e24427721f0b63d3"
+      },
+      "entrypoint": "libs/d3/d3.min.js",
+      "assets": [
+        {
+          "key": "libs/d3/d3.min.js",
+          "file": "d3/d3.min.js",
+          "tarball_path": "package/dist/d3.min.js",
+          "mime_type": "application/javascript",
+          "kind": "script",
+          "bytes": 280622,
+          "sha256": "912111098ea99503a6f4967361d2bbdc9dbf58cf9c678c8e27e5b02d1a07f0c1",
+          "required_assets": []
+        }
+      ]
+    },
+    {
+      "id": "lucide",
+      "name": "Lucide",
+      "version": "1.93.0",
+      "homepage": "https://lucide.dev",
+      "upstream": {
+        "package": "lucide",
+        "tarball_url": "https://registry.npmjs.org/lucide/-/lucide-1.93.0.tgz",
+        "tarball_bytes": 2638917,
+        "tarball_sha256": "00bb33ddd7b205d39200cb6deef71d54072375eb453f1d70ba3248b1faf08d6e"
+      },
+      "license": {
+        "spdx": "ISC",
+        "attribution": "Copyright (c) 2026 Lucide Icons and Contributors",
+        "tarball_path": "package/LICENSE",
+        "file": "lucide/LICENSE",
+        "bytes": 3208,
+        "sha256": "b495047bd93a9b06913511076f504daba17d5bbeb3e0650f3bb53a4220329c57"
+      },
+      "entrypoint": "libs/lucide/lucide.min.js",
+      "assets": [
+        {
+          "key": "libs/lucide/lucide.min.js",
+          "file": "lucide/lucide.min.js",
+          "tarball_path": "package/dist/umd/lucide.min.js",
+          "mime_type": "application/javascript",
+          "kind": "script",
+          "bytes": 527740,
+          "sha256": "cf0e6c9b972246cbb78c39c07516553b2f9817ad2c4c234c99335047b1495a5d",
+          "required_assets": []
+        }
+      ]
+    },
+    {
+      "id": "three",
+      "name": "Three.js",
+      "version": "0.187.0",
+      "homepage": "https://threejs.org",
+      "upstream": {
+        "package": "three",
+        "tarball_url": "https://registry.npmjs.org/three/-/three-0.187.0.tgz",
+        "tarball_bytes": 4795351,
+        "tarball_sha256": "ff540832ded0cfe919764d24a3d88f3e2a05f23303f876423e4f893841e90728"
+      },
+      "license": {
+        "spdx": "MIT",
+        "attribution": "Copyright (c) 2010-2026 three.js authors",
+        "tarball_path": "package/LICENSE",
+        "file": "three/LICENSE",
+        "bytes": 1081,
+        "sha256": "8b378ebe60e2fe500158cb0ac71cb5e8b7d92953c2abcc63a0eb90499653b5bc"
+      },
+      "entrypoint": "libs/three/three.module.js",
+      "assets": [
+        {
+          "key": "libs/three/three.module.js",
+          "file": "three/three.module.js",
+          "tarball_path": "package/build/three.module.js",
+          "mime_type": "application/javascript",
+          "kind": "module",
+          "bytes": 658900,
+          "sha256": "104f56145899722094556490d787aae0617cc2fc3382f31df02d724ea1aee341",
+          "required_assets": [
+            "libs/three/three.core.js"
+          ]
+        },
+        {
+          "key": "libs/three/three.core.js",
+          "file": "three/three.core.js",
+          "tarball_path": "package/build/three.core.js",
+          "mime_type": "application/javascript",
+          "kind": "module",
+          "bytes": 1474799,
+          "sha256": "613e370f76638fdef83926642bf256dc9615684922de1ce1f63a8583e5d78578",
+          "required_assets": []
+        },
+        {
+          "key": "libs/three/addons/controls/OrbitControls.js",
+          "file": "three/addons/controls/OrbitControls.js",
+          "tarball_path": "package/examples/jsm/controls/OrbitControls.js",
+          "mime_type": "application/javascript",
+          "kind": "module",
+          "bytes": 40918,
+          "sha256": "e7fca2fe9e7670a828af9b28084669a5909445b7f36f1f26cee9bf8f2961c32c",
+          "required_assets": [
+            "libs/three/three.module.js"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "katex",
+      "name": "KaTeX",
+      "version": "0.19.1",
+      "homepage": "https://katex.org",
+      "upstream": {
+        "package": "katex",
+        "tarball_url": "https://registry.npmjs.org/katex/-/katex-0.19.1.tgz",
+        "tarball_bytes": 1499956,
+        "tarball_sha256": "24da5a599eb2fcede2e270b99a6ff48bca816beecc95feeb84e8cccbd1bb34fd"
+      },
+      "license": {
+        "spdx": "MIT",
+        "attribution": "Copyright (c) 2013-2020 Khan Academy and other contributors",
+        "tarball_path": "package/LICENSE",
+        "file": "katex/LICENSE",
+        "bytes": 1107,
+        "sha256": "766ccc1f306c885aa45542a9846bbd0a505b27a0374f146778171c2254ce18e3"
+      },
+      "entrypoint": "libs/katex/katex.min.js",
+      "assets": [
+        {
+          "key": "libs/katex/katex.min.js",
+          "file": "katex/katex.min.js",
+          "tarball_path": "package/dist/katex.min.js",
+          "mime_type": "application/javascript",
+          "kind": "script",
+          "bytes": 273081,
+          "sha256": "fa140498b8cfc8302cbe5e7cb1bdbc1f952bc38b3fa258ede09e73edbf9a74bc",
+          "required_assets": []
+        },
+        {
+          "key": "libs/katex/katex.mjs",
+          "file": "katex/katex.mjs",
+          "tarball_path": "package/dist/katex.mjs",
+          "mime_type": "application/javascript",
+          "kind": "module",
+          "bytes": 603305,
+          "sha256": "5f0c3749f8b28ce1a63b68de34d3950bb4aa1a9e0130865e4b09ecc9a250c8b7",
+          "required_assets": []
+        },
+        {
+          "key": "libs/katex/contrib/auto-render.min.js",
+          "file": "katex/contrib/auto-render.min.js",
+          "tarball_path": "package/dist/contrib/auto-render.min.js",
+          "mime_type": "application/javascript",
+          "kind": "script",
+          "bytes": 3486,
+          "sha256": "e5372d199bcdae8b4de71d0f7ceba72a4ba12774a27c60a6f1f77d03b3228ee4",
+          "required_assets": []
+        },
+        {
+          "key": "libs/katex/contrib/auto-render.mjs",
+          "file": "katex/contrib/auto-render.mjs",
+          "tarball_path": "package/dist/contrib/auto-render.mjs",
+          "mime_type": "application/javascript",
+          "kind": "module",
+          "bytes": 6929,
+          "sha256": "e0410e8ce6c38869bf2f703fcc3b8d192308b5f3b34264625d605d742b1309e0",
+          "required_assets": [
+            "libs/katex/katex.mjs"
+          ]
+        },
+        {
+          "key": "libs/katex/katex.min.css",
+          "file": "katex/katex.min.css",
+          "tarball_path": "package/dist/katex.min.css",
+          "mime_type": "text/css",
+          "kind": "style",
+          "bytes": 24793,
+          "sha256": "00e0b094171b07f58422075f469b4feac2b2f7bce1aeec943c08da4d697f4dcf",
+          "required_assets": [
+            "libs/katex/fonts/KaTeX_AMS-Regular.woff2",
+            "libs/katex/fonts/KaTeX_Caligraphic-Bold.woff2",
+            "libs/katex/fonts/KaTeX_Caligraphic-Regular.woff2",
+            "libs/katex/fonts/KaTeX_Fraktur-Bold.woff2",
+            "libs/katex/fonts/KaTeX_Fraktur-Regular.woff2",
+            "libs/katex/fonts/KaTeX_Main-Bold.woff2",
+            "libs/katex/fonts/KaTeX_Main-BoldItalic.woff2",
+            "libs/katex/fonts/KaTeX_Main-Italic.woff2",
+            "libs/katex/fonts/KaTeX_Main-Regular.woff2",
+            "libs/katex/fonts/KaTeX_Math-BoldItalic.woff2",
+            "libs/katex/fonts/KaTeX_Math-Italic.woff2",
+            "libs/katex/fonts/KaTeX_SansSerif-Bold.woff2",
+            "libs/katex/fonts/KaTeX_SansSerif-Italic.woff2",
+            "libs/katex/fonts/KaTeX_SansSerif-Regular.woff2",
+            "libs/katex/fonts/KaTeX_Script-Regular.woff2",
+            "libs/katex/fonts/KaTeX_Size1-Regular.woff2",
+            "libs/katex/fonts/KaTeX_Size2-Regular.woff2",
+            "libs/katex/fonts/KaTeX_Size3-Regular.woff2",
+            "libs/katex/fonts/KaTeX_Size4-Regular.woff2",
+            "libs/katex/fonts/KaTeX_Typewriter-Regular.woff2"
+          ]
+        },
+        {
+          "key": "libs/katex/fonts/KaTeX_AMS-Regular.woff2",
+          "file": "katex/fonts/KaTeX_AMS-Regular.woff2",
+          "tarball_path": "package/dist/fonts/KaTeX_AMS-Regular.woff2",
+          "mime_type": "font/woff2",
+          "kind": "font",
+          "bytes": 28076,
+          "sha256": "0cdd387c9590a1a9f9794560022dbb59654a7d86f187aa0c81495ad42d3a7308",
+          "required_assets": []
+        },
+        {
+          "key": "libs/katex/fonts/KaTeX_Caligraphic-Bold.woff2",
+          "file": "katex/fonts/KaTeX_Caligraphic-Bold.woff2",
+          "tarball_path": "package/dist/fonts/KaTeX_Caligraphic-Bold.woff2",
+          "mime_type": "font/woff2",
+          "kind": "font",
+          "bytes": 6912,
+          "sha256": "de7701e42cf1f4cf0b766c03fb27977207eee2f4fd5d76fa82188406da43ea4c",
+          "required_assets": []
+        },
+        {
+          "key": "libs/katex/fonts/KaTeX_Caligraphic-Regular.woff2",
+          "file": "katex/fonts/KaTeX_Caligraphic-Regular.woff2",
+          "tarball_path": "package/dist/fonts/KaTeX_Caligraphic-Regular.woff2",
+          "mime_type": "font/woff2",
+          "kind": "font",
+          "bytes": 6908,
+          "sha256": "5d53e70ad607c2352162dec9e0923fb54ecdafaccbf604cd8dcf7d00facb989b",
+          "required_assets": []
+        },
+        {
+          "key": "libs/katex/fonts/KaTeX_Fraktur-Bold.woff2",
+          "file": "katex/fonts/KaTeX_Fraktur-Bold.woff2",
+          "tarball_path": "package/dist/fonts/KaTeX_Fraktur-Bold.woff2",
+          "mime_type": "font/woff2",
+          "kind": "font",
+          "bytes": 11348,
+          "sha256": "74444efd593c005e3f4573b44524704c0af0a937fe911cca9e94068d0d140d3f",
+          "required_assets": []
+        },
+        {
+          "key": "libs/katex/fonts/KaTeX_Fraktur-Regular.woff2",
+          "file": "katex/fonts/KaTeX_Fraktur-Regular.woff2",
+          "tarball_path": "package/dist/fonts/KaTeX_Fraktur-Regular.woff2",
+          "mime_type": "font/woff2",
+          "kind": "font",
+          "bytes": 11316,
+          "sha256": "51814d270d06ff0255dba0799994fa4d8c84d11f09951d47595f4abb1f3602dc",
+          "required_assets": []
+        },
+        {
+          "key": "libs/katex/fonts/KaTeX_Main-Bold.woff2",
+          "file": "katex/fonts/KaTeX_Main-Bold.woff2",
+          "tarball_path": "package/dist/fonts/KaTeX_Main-Bold.woff2",
+          "mime_type": "font/woff2",
+          "kind": "font",
+          "bytes": 25324,
+          "sha256": "0f60d1b897938ec918c8ce073092411baf9438f6739465693ff18b0f9d20b021",
+          "required_assets": []
+        },
+        {
+          "key": "libs/katex/fonts/KaTeX_Main-BoldItalic.woff2",
+          "file": "katex/fonts/KaTeX_Main-BoldItalic.woff2",
+          "tarball_path": "package/dist/fonts/KaTeX_Main-BoldItalic.woff2",
+          "mime_type": "font/woff2",
+          "kind": "font",
+          "bytes": 16780,
+          "sha256": "99cd42a3c072d918f2f44984a807cf7aa16e13545fd0875fc07c6c65f99e715b",
+          "required_assets": []
+        },
+        {
+          "key": "libs/katex/fonts/KaTeX_Main-Italic.woff2",
+          "file": "katex/fonts/KaTeX_Main-Italic.woff2",
+          "tarball_path": "package/dist/fonts/KaTeX_Main-Italic.woff2",
+          "mime_type": "font/woff2",
+          "kind": "font",
+          "bytes": 16988,
+          "sha256": "97479ca6cce906abc961ecac96faa5f9ca2e61b8e7670d475826bcdee9a7c267",
+          "required_assets": []
+        },
+        {
+          "key": "libs/katex/fonts/KaTeX_Main-Regular.woff2",
+          "file": "katex/fonts/KaTeX_Main-Regular.woff2",
+          "tarball_path": "package/dist/fonts/KaTeX_Main-Regular.woff2",
+          "mime_type": "font/woff2",
+          "kind": "font",
+          "bytes": 26272,
+          "sha256": "c2342cd8b869e01752a9321dc17213fc40d4d04c79688c1d43f2cf316abd7866",
+          "required_assets": []
+        },
+        {
+          "key": "libs/katex/fonts/KaTeX_Math-BoldItalic.woff2",
+          "file": "katex/fonts/KaTeX_Math-BoldItalic.woff2",
+          "tarball_path": "package/dist/fonts/KaTeX_Math-BoldItalic.woff2",
+          "mime_type": "font/woff2",
+          "kind": "font",
+          "bytes": 16400,
+          "sha256": "dc47344dbb6cb5b655c8460d561f4df5f501b90c804ad3c6cec65fe322351ab1",
+          "required_assets": []
+        },
+        {
+          "key": "libs/katex/fonts/KaTeX_Math-Italic.woff2",
+          "file": "katex/fonts/KaTeX_Math-Italic.woff2",
+          "tarball_path": "package/dist/fonts/KaTeX_Math-Italic.woff2",
+          "mime_type": "font/woff2",
+          "kind": "font",
+          "bytes": 16440,
+          "sha256": "7af58c5ec8f132a2ddde9027c6d7814decce4d3b822a11192a42a20e2e973264",
+          "required_assets": []
+        },
+        {
+          "key": "libs/katex/fonts/KaTeX_SansSerif-Bold.woff2",
+          "file": "katex/fonts/KaTeX_SansSerif-Bold.woff2",
+          "tarball_path": "package/dist/fonts/KaTeX_SansSerif-Bold.woff2",
+          "mime_type": "font/woff2",
+          "kind": "font",
+          "bytes": 12216,
+          "sha256": "e99ae51144bf1232efcc1bfe5add36262c6866b0faab24fa75740e1b98577a62",
+          "required_assets": []
+        },
+        {
+          "key": "libs/katex/fonts/KaTeX_SansSerif-Italic.woff2",
+          "file": "katex/fonts/KaTeX_SansSerif-Italic.woff2",
+          "tarball_path": "package/dist/fonts/KaTeX_SansSerif-Italic.woff2",
+          "mime_type": "font/woff2",
+          "kind": "font",
+          "bytes": 12028,
+          "sha256": "00b26ac825e2095056396e0553b8ac26d3f8ad158c3826e28b4c45b385c4714a",
+          "required_assets": []
+        },
+        {
+          "key": "libs/katex/fonts/KaTeX_SansSerif-Regular.woff2",
+          "file": "katex/fonts/KaTeX_SansSerif-Regular.woff2",
+          "tarball_path": "package/dist/fonts/KaTeX_SansSerif-Regular.woff2",
+          "mime_type": "font/woff2",
+          "kind": "font",
+          "bytes": 10344,
+          "sha256": "68e8c73ef42afd3ccec58bf0fba302cce448938e7fc020a5e31f8a952eee1342",
+          "required_assets": []
+        },
+        {
+          "key": "libs/katex/fonts/KaTeX_Script-Regular.woff2",
+          "file": "katex/fonts/KaTeX_Script-Regular.woff2",
+          "tarball_path": "package/dist/fonts/KaTeX_Script-Regular.woff2",
+          "mime_type": "font/woff2",
+          "kind": "font",
+          "bytes": 9644,
+          "sha256": "036d4e95149b69ff9bcc0cd55771efeb25ffa3947293e69acd78d5ac328c684b",
+          "required_assets": []
+        },
+        {
+          "key": "libs/katex/fonts/KaTeX_Size1-Regular.woff2",
+          "file": "katex/fonts/KaTeX_Size1-Regular.woff2",
+          "tarball_path": "package/dist/fonts/KaTeX_Size1-Regular.woff2",
+          "mime_type": "font/woff2",
+          "kind": "font",
+          "bytes": 5468,
+          "sha256": "6b47c40166b6dbe21a5dfca7718413f2147fd2399be1ba605d8ad39cedf25dfe",
+          "required_assets": []
+        },
+        {
+          "key": "libs/katex/fonts/KaTeX_Size2-Regular.woff2",
+          "file": "katex/fonts/KaTeX_Size2-Regular.woff2",
+          "tarball_path": "package/dist/fonts/KaTeX_Size2-Regular.woff2",
+          "mime_type": "font/woff2",
+          "kind": "font",
+          "bytes": 5208,
+          "sha256": "d04c54219f9eaec6d4d4fd42dfb28785975a4794d6b2fc71e566b9cd6db842dd",
+          "required_assets": []
+        },
+        {
+          "key": "libs/katex/fonts/KaTeX_Size3-Regular.woff2",
+          "file": "katex/fonts/KaTeX_Size3-Regular.woff2",
+          "tarball_path": "package/dist/fonts/KaTeX_Size3-Regular.woff2",
+          "mime_type": "font/woff2",
+          "kind": "font",
+          "bytes": 3624,
+          "sha256": "73d591271b1604960cb10bb90fee021670af7297017e0e98480b332d11f51995",
+          "required_assets": []
+        },
+        {
+          "key": "libs/katex/fonts/KaTeX_Size4-Regular.woff2",
+          "file": "katex/fonts/KaTeX_Size4-Regular.woff2",
+          "tarball_path": "package/dist/fonts/KaTeX_Size4-Regular.woff2",
+          "mime_type": "font/woff2",
+          "kind": "font",
+          "bytes": 4928,
+          "sha256": "a4af7d414440a1c1790825cfb700cf9cf43b0f2c4b04f0ebc523011ad9853ec0",
+          "required_assets": []
+        },
+        {
+          "key": "libs/katex/fonts/KaTeX_Typewriter-Regular.woff2",
+          "file": "katex/fonts/KaTeX_Typewriter-Regular.woff2",
+          "tarball_path": "package/dist/fonts/KaTeX_Typewriter-Regular.woff2",
+          "mime_type": "font/woff2",
+          "kind": "font",
+          "bytes": 13568,
+          "sha256": "71d517d67827787cfabdf186914cc3358eda539e37931941f2b2fd4a21f68c0b",
+          "required_assets": []
+        }
+      ]
+    }
+  ]
+}

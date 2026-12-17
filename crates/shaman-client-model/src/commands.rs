@@ -801,6 +801,52 @@ pub enum SemanticCommandId {
     WorktreeNext,
     WorktreeSelect,
     WorktreeClose,
+    /// Opens a rendered diagram in the expanded full-window viewer.
+    DiagramExpand,
+    /// Toggles one diagram between its rendered view and highlighted source.
+    DiagramSourceToggle,
+    /// Copies a diagram's raw source without Markdown fences.
+    DiagramCopySource,
+    /// Copies a diagram's rasterized image to the clipboard.
+    DiagramCopyImage,
+    /// Saves a diagram as a self-contained SVG file.
+    DiagramSaveSvg,
+    /// Saves a diagram as a PNG image file.
+    DiagramSavePng,
+    /// Zooms in inside the expanded diagram viewer.
+    DiagramViewerZoomIn,
+    /// Zooms out inside the expanded diagram viewer.
+    DiagramViewerZoomOut,
+    /// Fits the diagram to the expanded viewer's viewport.
+    DiagramViewerFit,
+    /// Resets zoom and pan to actual size in the expanded diagram viewer.
+    DiagramViewerReset,
+    /// Closes the expanded diagram viewer and restores focus.
+    DiagramViewerClose,
+    /// Opens a published visual in the still preview viewer.
+    VisualOpen,
+    /// Activates an on-demand published visual to load interactively.
+    VisualActivate,
+    /// Restarts an interactive visual to its published initial state.
+    VisualRestart,
+    /// Deliberately focuses an inline interactive visual so wheel and keyboard input route to it.
+    VisualFocus,
+    /// Releases deliberate focus from an inline interactive visual back to the transcript.
+    VisualFocusRelease,
+    /// Copies the accessible description of a published visual to the clipboard.
+    VisualCopyDescription,
+    /// Closes the published visual preview viewer and restores focus.
+    VisualViewerClose,
+    /// Exports a published visual as a standalone offline HTML file.
+    VisualSaveHtml,
+    /// Inspects the authored HTML source of a published visual.
+    VisualViewSource,
+    /// Copies the authored HTML source of the currently viewed published visual.
+    VisualCopySource,
+    /// Copies the current live interactive visual viewport as a PNG image to the clipboard.
+    VisualCopyImage,
+    /// Saves the current live interactive visual viewport as a PNG image file.
+    VisualSavePng,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -1299,6 +1345,29 @@ impl SemanticCommandId {
             Self::WorktreeNext => "worktree.next",
             Self::WorktreeSelect => "worktree.select",
             Self::WorktreeClose => "worktree.close",
+            Self::DiagramExpand => "diagram.expand",
+            Self::DiagramSourceToggle => "diagram.source.toggle",
+            Self::DiagramCopySource => "diagram.source.copy",
+            Self::DiagramCopyImage => "diagram.image.copy",
+            Self::DiagramSaveSvg => "diagram.export.svg",
+            Self::DiagramSavePng => "diagram.export.png",
+            Self::DiagramViewerZoomIn => "diagram.viewer.zoom-in",
+            Self::DiagramViewerZoomOut => "diagram.viewer.zoom-out",
+            Self::DiagramViewerFit => "diagram.viewer.fit",
+            Self::DiagramViewerReset => "diagram.viewer.reset",
+            Self::DiagramViewerClose => "diagram.viewer.close",
+            Self::VisualOpen => "visual.open",
+            Self::VisualActivate => "visual.activate",
+            Self::VisualRestart => "visual.restart",
+            Self::VisualFocus => "visual.focus",
+            Self::VisualFocusRelease => "visual.focus.release",
+            Self::VisualCopyDescription => "visual.copy.description",
+            Self::VisualViewerClose => "visual.viewer.close",
+            Self::VisualSaveHtml => "visual.export.html",
+            Self::VisualViewSource => "visual.source.view",
+            Self::VisualCopySource => "visual.source.copy",
+            Self::VisualCopyImage => "visual.copy.image",
+            Self::VisualSavePng => "visual.export.png",
         }
     }
 }

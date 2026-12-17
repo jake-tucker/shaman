@@ -4162,6 +4162,7 @@ fn tool_call_activity_session(
         output_truncated: false,
         omitted_parts: 0,
         pictures: Vec::new(),
+        progress: None,
     };
     snapshot
 }
@@ -6505,6 +6506,7 @@ fn command_run_snapshot(
                     output_truncated: false,
                     omitted_parts: 0,
                     pictures: Vec::new(),
+                    progress: None,
                 }
             }
             RunEntry::Reasoning(block) => Activity::Reasoning {

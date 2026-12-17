@@ -161,6 +161,44 @@ impl PictureStore {
         self.held.revision()
     }
 
+    /// Returns the exact visible Transcript row range (without prefetch margin)
+    /// for `session`, used to distinguish live onscreen visuals from offscreen
+    /// suspended instances.
+    pub(crate) fn exact_visible_row_range(
+        &self,
+        session: &SessionReference,
+        row_count: usize,
+    ) -> Option<Range<usize>> {
+        if row_count == 0 {
+            return None;
+        }
+        let (recorded, range) = self.visible_rows.as_ref()?;
+        if recorded != session {
+            return None;
+        }
+        Some(range.start.min(row_count)..range.end.min(row_count))
+    }
+
+    pub(crate) fn visible_row_range(
+        &self,
+        session: &SessionReference,
+        row_count: usize,
+    ) -> Option<Range<usize>> {
+        if row_count == 0 {
+            return None;
+        }
+        let (recorded, range) = self.visible_rows.as_ref()?;
+        if recorded != session {
+            return None;
+        }
+        let start = range.start.saturating_sub(PREFETCH_MARGIN_ROWS);
+        let end = range
+            .end
+            .saturating_add(PREFETCH_MARGIN_ROWS)
+            .min(row_count);
+        Some(start..end)
+    }
+
     pub(crate) fn viewer_open(&self) -> bool {
         self.viewer.is_some()
     }
@@ -412,10 +450,11 @@ impl Window {
         self.pictures.visible_rows = Some((session, clamped));
         let mut asks = Vec::new();
         self.collect_visible_picture_asks(&mut asks);
+        let visuals_changed = self.collect_visible_visual_asks(&mut asks);
         if !asks.is_empty() {
             self.reply(asks);
         }
-        false
+        visuals_changed
     }
 
     /// Collects lazy [`Ask::Thumbnail`] fetches for every readable kept Picture
@@ -432,16 +471,8 @@ impl Window {
         if row_count == 0 {
             return;
         }
-        let range = match self.pictures.visible_rows.as_ref() {
-            Some((recorded, range)) if recorded == &session => {
-                let start = range.start.saturating_sub(PREFETCH_MARGIN_ROWS);
-                let end = range
-                    .end
-                    .saturating_add(PREFETCH_MARGIN_ROWS)
-                    .min(row_count);
-                start..end
-            }
-            _ => return,
+        let Some(range) = self.pictures.visible_row_range(&session, row_count) else {
+            return;
         };
         let mut needed: Vec<AttachmentId> = Vec::new();
         for at in range {
@@ -530,7 +561,9 @@ fn unit_has_pictures(model: &ClientModel, unit: &TranscriptUnit<'_>) -> bool {
                 && tool_call_is_open(model, activity)
         }
         TranscriptUnit::TurnMember(inner) => unit_has_pictures(model, inner),
-        TranscriptUnit::Group { .. } | TranscriptUnit::TurnFold(_) => false,
+        TranscriptUnit::Group { .. }
+        | TranscriptUnit::TurnFold(_)
+        | TranscriptUnit::UnplacedVisual { .. } => false,
     }
 }
 

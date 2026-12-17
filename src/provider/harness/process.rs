@@ -386,6 +386,28 @@ fn launched_executable(spec: &HarnessSpec) -> Result<OsString, &'static str> {
     Ok(spec.executable.clone())
 }
 
+/// Resolves `executable` for direct launch with `args` under the current process
+/// environment, matching [`launched_executable`]: on Windows, searches `PATH`
+/// and `PATHEXT` for `.exe`/`.cmd`/`.bat`/`.com` shims while passing over app
+/// execution aliases; on other platforms returns `executable` unchanged.
+#[cfg(windows)]
+pub(crate) fn resolve_for_current_env(executable: &std::ffi::OsStr, args: &[OsString]) -> OsString {
+    use super::windows_command::{Lookup, resolve};
+
+    let lookup = Lookup::for_child(&[], |name| std::env::var_os(name));
+    resolve(executable, args, &lookup)
+}
+
+/// Resolves `executable` for direct launch with `args` under the current process
+/// environment.
+#[cfg(not(windows))]
+pub(crate) fn resolve_for_current_env(
+    executable: &std::ffi::OsStr,
+    _args: &[OsString],
+) -> OsString {
+    executable.to_os_string()
+}
+
 /// Finds the executable a launch of `spec` would run without launching anything, as the child's
 /// environment would find it: a path is looked for as it is, and a bare name in each directory of
 /// the child's `PATH` (through `PATHEXT`, on Windows). Answers the launch's failure where nothing

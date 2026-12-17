@@ -350,6 +350,10 @@ final class LiveOpenedSession: OpenedSession {
     session.close()
   }
 
+  func messageMarkdown(_ message: String) -> String? {
+    session.messageMarkdown(message: message)
+  }
+
   func send(_ text: String) async throws(ActError) {
     try await acted { try await session.send(text: text) }
   }

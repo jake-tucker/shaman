@@ -73,6 +73,14 @@ pub(crate) fn tool_is_recorded_by_its_row(name: &str) -> bool {
     tools::BrokerTool::named(name).is_some_and(tools::BrokerTool::is_recorded_by_its_row)
 }
 
+/// Whether a call of the Broker Tool `name` withholds image content blocks it
+/// returns from persistent Tool Call Picture storage (for example,
+/// `preview_visual`, whose unpublished screenshots stay private to the
+/// authoring workflow and out of ordinary tool details).
+pub(crate) fn tool_withholds_returned_pictures(name: &str) -> bool {
+    tools::BrokerTool::named(name).is_some_and(tools::BrokerTool::withholds_returned_pictures)
+}
+
 /// The Broker Tool called `name`, named as the Broker names it, where it is
 /// one: the name as the Broker serves it, which the note and every row use.
 pub(crate) fn tool_named(name: &str) -> Option<&'static str> {

@@ -238,6 +238,7 @@ async fn session_create_and_resume_append_the_broker_note_to_copilots_system_mes
             "shaman-read_subagent",
             "shaman-stop_subagent",
             "shaman-list_workspaces",
+            "shaman-read_visual_guide",
         ] {
             assert!(
                 note.contains(tool),

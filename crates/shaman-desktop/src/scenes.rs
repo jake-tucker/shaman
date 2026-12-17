@@ -353,6 +353,364 @@ pub(crate) const SCENES: &[Scene] = &[
             ));
         rune::scene_hover(crate::markdown_copy::code_copy_key(&owner, 0));
     }),
+    // Mermaid diagrams in a Transcript: one rendered diagram, one toggled to highlighted source, and one unsupported fallback with its short reason.
+    ("mermaid", |w| {
+        attached(w, Platform::current());
+        let open = listed(w);
+        let mut snapshot = fixtures::snapshot(&open, "Mermaid diagrams");
+        let turn = fixtures::turn(shaman_protocol::TurnStatus::Completed);
+        let turn_id = turn.id;
+        snapshot.turns.push(turn);
+        fixtures::say(
+            &mut snapshot,
+            turn_id,
+            shaman_protocol::MessageRole::User,
+            shaman_protocol::MessageStatus::Completed,
+            "Show the sync flow and sequence",
+        );
+        let msg_id = fixtures::say(
+            &mut snapshot,
+            turn_id,
+            shaman_protocol::MessageRole::Agent,
+            shaman_protocol::MessageStatus::Completed,
+            "```mermaid\nflowchart LR\n  title Sync flow\n  Client[Desktop] --> Server[Local server]\n  Server --> Store[(SQLite)]\n```\n\n```mermaid\nsequenceDiagram\n  title Handshake\n  Desktop->>Server: Attach\n  Server-->>Desktop: Snapshot\n```\n\n```mermaid\nkanban\n  Backlog\n```\n",
+        );
+        let session_ref = shaman_protocol::SessionReference::new(Default::default(), open.id);
+        fixtures::open(w, snapshot);
+        let scope = crate::mermaid::transcript_scope(
+            &session_ref,
+            &shaman_client_model::transcript::UnitKey::Message(msg_id).to_string(),
+        );
+        w.toggle_mermaid_source(crate::mermaid::DiagramId::new(scope, 1));
+    }),
+    // Expanded full-window Mermaid diagram viewer with vector zoom/pan controls and export toolbar.
+    ("mermaid-viewer", |w| {
+        attached(w, Platform::current());
+        let open = listed(w);
+        let mut snapshot = fixtures::snapshot(&open, "Mermaid diagrams");
+        let turn = fixtures::turn(shaman_protocol::TurnStatus::Completed);
+        let turn_id = turn.id;
+        snapshot.turns.push(turn);
+        let source = "flowchart LR\n  title Sync flow\n  Client[Desktop] --> Server[Local server]\n  Server --> Store[(SQLite)]\n  Server --> Relay[Cloud relay]";
+        let msg_id = fixtures::say(
+            &mut snapshot,
+            turn_id,
+            shaman_protocol::MessageRole::Agent,
+            shaman_protocol::MessageStatus::Completed,
+            &format!("```mermaid\n{source}\n```\n"),
+        );
+        let session_ref = shaman_protocol::SessionReference::new(Default::default(), open.id);
+        fixtures::open(w, snapshot);
+        let scope = crate::mermaid::transcript_scope(
+            &session_ref,
+            &shaman_client_model::transcript::UnitKey::Message(msg_id).to_string(),
+        );
+        let mut tx = rune::Tx::default();
+        w.open_mermaid_viewer(
+            crate::mermaid::MermaidTarget {
+                id: crate::mermaid::DiagramId::new(scope, 0),
+                source: source.to_owned(),
+                meta: crate::mermaid::metadata(source),
+                trigger_key: None,
+                renderable: true,
+            },
+            &mut tx,
+        );
+    }),
+    // Full-window published visual still preview opened from a compact publication activity row.
+    ("visual-viewer", |w| {
+        attached(w, Platform::current());
+        let open = listed(w);
+        let mut snapshot = fixtures::snapshot(&open, "Published visual");
+        let turn = fixtures::turn(shaman_protocol::TurnStatus::Completed);
+        let turn_id = turn.id;
+        snapshot.turns.push(turn);
+        let visual_id =
+            shaman_protocol::VisualId::parse("vis_scene0123456789abcdef0123456789ab").unwrap();
+        let published = shaman_protocol::PublishVisualResult {
+            visual_id: visual_id.clone(),
+            title: "Build latency comparison".to_owned(),
+            description: "Bar chart comparing p50 and p95 build times before and after caching."
+                .to_owned(),
+            markdown_reference: visual_id.markdown_reference("Build latency comparison"),
+            measurements: shaman_protocol::VisualMeasurements {
+                viewport_width: 760,
+                content_width: 760,
+                content_height: 420,
+                captured_height: 420,
+                truncated: false,
+                horizontal_overflow: false,
+            },
+            document_bytes: 2_048,
+            still_bytes: 24_576,
+            assets: vec![],
+        };
+        let activity = shaman_protocol::Activity::ToolCall {
+            id: shaman_protocol::ActivityId::new(),
+            turn_id,
+            status: shaman_protocol::ActivityStatus::Completed,
+            name: shaman_protocol::PUBLISH_VISUAL_TOOL.to_owned(),
+            server: Some(shaman_protocol::BROKER_SERVER_NAME.to_owned()),
+            input: "{\"preview_id\":\"pv_scene\",\"title\":\"Build latency comparison\"}"
+                .to_owned(),
+            input_truncated: false,
+            output: r#"{"visual_id":"vis_scene0123456789abcdef0123456789ab","title":"Build latency comparison","description":"Bar chart comparing p50 and p95 build times before and after caching.","markdown_reference":"[Build latency comparison](shaman-visual://vis_scene0123456789abcdef0123456789ab)","measurements":{"viewport_width":760,"content_width":760,"content_height":420,"captured_height":420},"document_bytes":2048,"still_bytes":24576}"#
+                .to_owned(),
+            output_truncated: false,
+            omitted_parts: 0,
+            read: None,
+            pictures: Vec::new(),
+            progress: None,
+        };
+        let activity_id = activity.id();
+        snapshot.activities.push(activity);
+        snapshot
+            .transcript
+            .push(shaman_protocol::TranscriptItem::Activity { activity_id });
+        let session_ref = shaman_protocol::SessionReference::new(Default::default(), open.id);
+        fixtures::open(w, snapshot);
+        let png = crate::pictures::assets::solid_png(760, 420, [0x24, 0x5c, 0x99]);
+        w.visuals.seed_ready(session_ref.clone(), visual_id, png);
+        w.open_visual(session_ref, published, false, None);
+    }),
+    // Full-window published visual viewer opened in non-executing syntax-highlighted HTML source mode.
+    ("visual-source", |w| {
+        attached(w, Platform::current());
+        let open = listed(w);
+        let mut snapshot = fixtures::snapshot(&open, "Published visual source");
+        let turn = fixtures::turn(shaman_protocol::TurnStatus::Completed);
+        let turn_id = turn.id;
+        snapshot.turns.push(turn);
+        let visual_id =
+            shaman_protocol::VisualId::parse("vis_source0123456789abcdef0123456789").unwrap();
+        let published = shaman_protocol::PublishVisualResult {
+            visual_id: visual_id.clone(),
+            title: "Build latency comparison".to_owned(),
+            description: "Bar chart comparing p50 and p95 build times before and after caching."
+                .to_owned(),
+            markdown_reference: visual_id.markdown_reference("Build latency comparison"),
+            measurements: shaman_protocol::VisualMeasurements {
+                viewport_width: 760,
+                content_width: 760,
+                content_height: 420,
+                captured_height: 420,
+                truncated: false,
+                horizontal_overflow: false,
+            },
+            document_bytes: 2_048,
+            still_bytes: 24_576,
+            assets: vec![],
+        };
+        let activity = shaman_protocol::Activity::ToolCall {
+            id: shaman_protocol::ActivityId::new(),
+            turn_id,
+            status: shaman_protocol::ActivityStatus::Completed,
+            name: shaman_protocol::PUBLISH_VISUAL_TOOL.to_owned(),
+            server: Some(shaman_protocol::BROKER_SERVER_NAME.to_owned()),
+            input: "{\"preview_id\":\"pv_scene\",\"title\":\"Build latency comparison\"}"
+                .to_owned(),
+            input_truncated: false,
+            output: r#"{"visual_id":"vis_source0123456789abcdef0123456789","title":"Build latency comparison","description":"Bar chart comparing p50 and p95 build times before and after caching.","markdown_reference":"[Build latency comparison](shaman-visual://vis_source0123456789abcdef0123456789)","measurements":{"viewport_width":760,"content_width":760,"content_height":420,"captured_height":420},"document_bytes":2048,"still_bytes":24576}"#
+                .to_owned(),
+            output_truncated: false,
+            omitted_parts: 0,
+            read: None,
+            pictures: Vec::new(),
+            progress: None,
+        };
+        let activity_id = activity.id();
+        snapshot.activities.push(activity);
+        snapshot
+            .transcript
+            .push(shaman_protocol::TranscriptItem::Activity { activity_id });
+        let session_ref = shaman_protocol::SessionReference::new(Default::default(), open.id);
+        fixtures::open(w, snapshot);
+        let authored_html = concat!(
+            "<!DOCTYPE html>\n",
+            "<html lang=\"en\">\n",
+            "<head>\n",
+            "  <meta charset=\"utf-8\">\n",
+            "  <title>Build latency comparison</title>\n",
+            "  <script src=\"shaman-lib://chart.js\"></script>\n",
+            "</head>\n",
+            "<body>\n",
+            "  <main class=\"card\">\n",
+            "    <h1>Build latency comparison</h1>\n",
+            "    <canvas id=\"latency\" width=\"720\" height=\"320\"></canvas>\n",
+            "  </main>\n",
+            "</body>\n",
+            "</html>\n",
+        );
+        w.visuals
+            .seed_ready_source(session_ref.clone(), visual_id, authored_html);
+        w.open_visual(session_ref, published, true, None);
+    }),
+    ("visual-placed", |w| {
+        attached(w, Platform::current());
+        let open = listed(w);
+        let mut snapshot = fixtures::snapshot(&open, "Placed and unplaced visuals");
+        let turn = fixtures::turn(shaman_protocol::TurnStatus::Completed);
+        let turn_id = turn.id;
+        snapshot.turns.push(turn);
+        let placed_id =
+            shaman_protocol::VisualId::parse("vis_placed0123456789abcdef0123456789").unwrap();
+        let unplaced_id =
+            shaman_protocol::VisualId::parse("vis_unplaced0123456789abcdef01234567").unwrap();
+        fixtures::say(
+            &mut snapshot,
+            turn_id,
+            shaman_protocol::MessageRole::User,
+            shaman_protocol::MessageStatus::Completed,
+            "Compare build latency and cache hit rate",
+        );
+        for (visual_id, title, description) in [
+            (
+                &placed_id,
+                "Build latency comparison",
+                "Bar chart comparing p50 and p95 build times before and after caching.",
+            ),
+            (
+                &unplaced_id,
+                "Cache hit rate trend",
+                "Line chart showing cache hit rate rising from 42% to 91% across builds.",
+            ),
+        ] {
+            let output = format!(
+                concat!(
+                    "{{\"visual_id\":\"{id}\",\"title\":\"{title}\",",
+                    "\"description\":\"{description}\",",
+                    "\"markdown_reference\":\"[{title}](shaman-visual://{id})\",",
+                    "\"measurements\":{{\"viewport_width\":760,\"content_width\":760,",
+                    "\"content_height\":320,\"captured_height\":320}},",
+                    "\"document_bytes\":2048,\"still_bytes\":24576}}"
+                ),
+                id = visual_id,
+                title = title,
+                description = description,
+            );
+            let activity = shaman_protocol::Activity::ToolCall {
+                id: shaman_protocol::ActivityId::new(),
+                turn_id,
+                status: shaman_protocol::ActivityStatus::Completed,
+                name: shaman_protocol::PUBLISH_VISUAL_TOOL.to_owned(),
+                server: Some(shaman_protocol::BROKER_SERVER_NAME.to_owned()),
+                input: format!("{{\"title\":\"{title}\"}}"),
+                input_truncated: false,
+                output,
+                output_truncated: false,
+                omitted_parts: 0,
+                read: None,
+                pictures: Vec::new(),
+                progress: None,
+            };
+            fixtures::act(&mut snapshot, activity);
+        }
+        fixtures::say(
+            &mut snapshot,
+            turn_id,
+            shaman_protocol::MessageRole::Agent,
+            shaman_protocol::MessageStatus::Completed,
+            &format!(
+                "Caching cut median build time nearly in half:\n\n{}\n\nTail latency dropped even further on warm builds.",
+                placed_id.markdown_reference("Build latency comparison")
+            ),
+        );
+        let session_ref = shaman_protocol::SessionReference::new(Default::default(), open.id);
+        fixtures::open(w, snapshot);
+        w.visuals.seed_ready(
+            session_ref.clone(),
+            placed_id,
+            crate::pictures::assets::solid_png(760, 320, [0x24, 0x5c, 0x99]),
+        );
+        w.visuals.seed_ready(
+            session_ref,
+            unplaced_id,
+            crate::pictures::assets::solid_png(760, 320, [0x2e, 0x7d, 0x5b]),
+        );
+    }),
+    // A placed interactive visual mounted live inside its inline Rune NativeView slot, showing the
+    // Restart and Expand controls alongside its accessible description.
+    ("visual-interactive", pose_visual_interactive),
+    // A placed published visual under `visuals.display = "on_demand"`, showing its stored still
+    // preview with an accessible "Load interactive" activation action and description.
+    ("visual-on-demand", |w| {
+        attached(w, Platform::current());
+        let _ = w.model.apply(fixtures::settings_event(|settings| {
+            settings.visuals.display = shaman_protocol::VisualDisplayMode::OnDemand;
+        }));
+        let open = listed(w);
+        let mut snapshot = fixtures::snapshot(&open, TITLES[0]);
+        let turn = fixtures::turn(shaman_protocol::TurnStatus::Completed);
+        let turn_id = turn.id;
+        snapshot.turns.push(turn);
+        let placed_id =
+            shaman_protocol::VisualId::parse("vis_0123456789abcdef0123456789abcdef").unwrap();
+        fixtures::say(
+            &mut snapshot,
+            turn_id,
+            shaman_protocol::MessageRole::User,
+            shaman_protocol::MessageStatus::Completed,
+            "Build an interactive latency explorer",
+        );
+        let output = format!(
+            concat!(
+                "{{\"visual_id\":\"{id}\",\"title\":\"Build latency explorer\",",
+                "\"description\":\"Interactive chart comparing p50 and p95 build times across targets.\",",
+                "\"markdown_reference\":\"[Build latency explorer](shaman-visual://{id})\",",
+                "\"measurements\":{{\"viewport_width\":760,\"content_width\":760,",
+                "\"content_height\":360,\"captured_height\":360}},",
+                "\"document_bytes\":4096,\"still_bytes\":24576}}"
+            ),
+            id = placed_id,
+        );
+        let activity = shaman_protocol::Activity::ToolCall {
+            id: shaman_protocol::ActivityId::new(),
+            turn_id,
+            status: shaman_protocol::ActivityStatus::Completed,
+            name: shaman_protocol::PUBLISH_VISUAL_TOOL.to_owned(),
+            server: Some(shaman_protocol::BROKER_SERVER_NAME.to_owned()),
+            input: r#"{"title":"Build latency explorer"}"#.to_owned(),
+            input_truncated: false,
+            output,
+            output_truncated: false,
+            omitted_parts: 0,
+            read: None,
+            pictures: Vec::new(),
+            progress: None,
+        };
+        fixtures::act(&mut snapshot, activity);
+        fixtures::say(
+            &mut snapshot,
+            turn_id,
+            shaman_protocol::MessageRole::Agent,
+            shaman_protocol::MessageStatus::Completed,
+            &format!(
+                "Explore each target's warm and cold build timings below:\n\n{}\n\nActivate the chart to inspect individual build phases.",
+                placed_id.markdown_reference("Build latency explorer")
+            ),
+        );
+        let session_ref = shaman_protocol::SessionReference::new(Default::default(), open.id);
+        fixtures::open(w, snapshot);
+        w.visuals.seed_ready(
+            session_ref,
+            placed_id,
+            crate::pictures::assets::solid_png(760, 360, [0x24, 0x5c, 0x99]),
+        );
+    }),
+    // The expanded live interactive visual modal reusing the seeded live NativeView slot alongside
+    // prominent title, description, Restart, More, and Close controls.
+    ("visual-viewer-live", pose_visual_viewer_live),
+    // Expanded live visual viewer showing a runtime PNG capture failure beside its Save as HTML fallback.
+    ("visual-viewer-capture-failed", |w| {
+        pose_visual_viewer_live(w);
+        if let Some(viewer) = w.visuals.viewer.as_mut() {
+            viewer.status = Some(
+                "Could not capture live visual: GPU compositor surface unavailable. Save as standalone HTML instead."
+                    .to_owned(),
+            );
+            viewer.status_offer_html = true;
+        }
+    }),
     // A settled Turn's work behind its fold, between its Prompt and its answer.
     ("fold-shut", |w| {
         worked(w);
@@ -1116,6 +1474,47 @@ pub(crate) const SCENES: &[Scene] = &[
                 snapshot,
             )),
             moment: std::time::Instant::now(),
+        });
+    }),
+    // Inline live visual PNG capture failed at runtime, raising a Notice offering Save as HTML.
+    ("notice-strip-visual-capture-failed", |w| {
+        pose_visual_interactive(w);
+        let session = w.model.open().reference().cloned().unwrap_or_else(|| {
+            shaman_protocol::SessionReference::new(
+                Default::default(),
+                shaman_protocol::SessionId::new(),
+            )
+        });
+        let visual_id =
+            shaman_protocol::VisualId::parse("vis_0123456789abcdef0123456789abcdef").unwrap();
+        let visual = shaman_protocol::PublishVisualResult {
+            visual_id: visual_id.clone(),
+            title: "Build latency explorer".to_owned(),
+            description: "Interactive chart comparing p50 and p95 build times across targets."
+                .to_owned(),
+            markdown_reference: visual_id.markdown_reference("Build latency explorer"),
+            measurements: shaman_protocol::VisualMeasurements {
+                viewport_width: 760,
+                content_width: 760,
+                content_height: 360,
+                captured_height: 360,
+                truncated: false,
+                horizontal_overflow: false,
+            },
+            document_bytes: 4096,
+            still_bytes: 24576,
+            assets: Vec::new(),
+        };
+        w.notices.raise(crate::notice_strip::StripNotice {
+            kind: crate::notice_strip::StripNoticeKind::VisualCaptureFailure,
+            id: crate::notice_strip::StripNoticeId::VisualCaptureFailure(1),
+            severity: shaman_client_model::notice::NoticeSeverity::Warning,
+            text: "Could not capture live visual: GPU compositor surface unavailable. Save as standalone HTML instead."
+                .to_owned(),
+            action: Some(crate::notice_strip::NoticeAction::SaveVisualHtml {
+                session,
+                visual: Box::new(visual),
+            }),
         });
     }),
     // Shell environment read fell back to the login shell alone (first grade).
@@ -4541,6 +4940,7 @@ fn pose_pictures_tool_call(window: &mut Window) {
             shaman_protocol::PictureOutcome::not_kept(shaman_protocol::PictureNotKept::TooMany),
         ],
         read: None,
+        progress: None,
     }];
     snapshot.transcript = vec![
         shaman_protocol::TranscriptItem::Message {
@@ -5060,6 +5460,159 @@ pub(crate) fn scene(name: &str) -> fn(&mut Window) {
         .find(|(scene, _)| *scene == name)
         .map(|(_, set)| *set)
         .unwrap_or_else(|| panic!("no scene named {name:?}"))
+}
+
+/// A settled transcript with an inline interactive visual card seeded ready for live hosting.
+fn pose_visual_interactive(w: &mut Window) {
+    attached(w, Platform::current());
+    let open = listed(w);
+    let mut snapshot = fixtures::snapshot(&open, TITLES[0]);
+    let turn = fixtures::turn(shaman_protocol::TurnStatus::Completed);
+    let turn_id = turn.id;
+    snapshot.turns.push(turn);
+    let placed_id =
+        shaman_protocol::VisualId::parse("vis_0123456789abcdef0123456789abcdef").unwrap();
+    fixtures::say(
+        &mut snapshot,
+        turn_id,
+        shaman_protocol::MessageRole::User,
+        shaman_protocol::MessageStatus::Completed,
+        "Build an interactive latency explorer",
+    );
+    let output = format!(
+        concat!(
+            "{{\"visual_id\":\"{id}\",\"title\":\"Build latency explorer\",",
+            "\"description\":\"Interactive chart comparing p50 and p95 build times across targets.\",",
+            "\"markdown_reference\":\"[Build latency explorer](shaman-visual://{id})\",",
+            "\"measurements\":{{\"viewport_width\":760,\"content_width\":760,",
+            "\"content_height\":360,\"captured_height\":360}},",
+            "\"document_bytes\":4096,\"still_bytes\":24576}}"
+        ),
+        id = placed_id,
+    );
+    let activity = shaman_protocol::Activity::ToolCall {
+        id: shaman_protocol::ActivityId::new(),
+        turn_id,
+        status: shaman_protocol::ActivityStatus::Completed,
+        name: shaman_protocol::PUBLISH_VISUAL_TOOL.to_owned(),
+        server: Some(shaman_protocol::BROKER_SERVER_NAME.to_owned()),
+        input: r#"{"title":"Build latency explorer"}"#.to_owned(),
+        input_truncated: false,
+        output,
+        output_truncated: false,
+        omitted_parts: 0,
+        read: None,
+        pictures: Vec::new(),
+        progress: None,
+    };
+    fixtures::act(&mut snapshot, activity);
+    let msg_id = fixtures::say(
+        &mut snapshot,
+        turn_id,
+        shaman_protocol::MessageRole::Agent,
+        shaman_protocol::MessageStatus::Completed,
+        &format!(
+            "Explore each target's warm and cold build timings below:\n\n{}\n\nClick any bar to inspect individual build phases.",
+            placed_id.markdown_reference("Build latency explorer")
+        ),
+    );
+    let session_ref = shaman_protocol::SessionReference::new(Default::default(), open.id);
+    fixtures::open(w, snapshot);
+    w.visuals.seed_ready(
+        session_ref.clone(),
+        placed_id.clone(),
+        crate::pictures::assets::solid_png(760, 360, [0x24, 0x5c, 0x99]),
+    );
+    let msg_unit = shaman_client_model::transcript::UnitKey::Message(msg_id).to_string();
+    let card_key = crate::visuals::inline_card_key(&msg_unit, 0);
+    w.visuals.seed_live_scene(card_key, session_ref, placed_id);
+}
+
+fn pose_visual_viewer_live(w: &mut Window) {
+    attached(w, Platform::current());
+    let open = listed(w);
+    let mut snapshot = fixtures::snapshot(&open, TITLES[0]);
+    let turn = fixtures::turn(shaman_protocol::TurnStatus::Completed);
+    let turn_id = turn.id;
+    snapshot.turns.push(turn);
+    let placed_id =
+        shaman_protocol::VisualId::parse("vis_0123456789abcdef0123456789abcdef").unwrap();
+    let published = shaman_protocol::PublishVisualResult {
+        visual_id: placed_id.clone(),
+        title: "Build latency explorer".to_owned(),
+        description: "Interactive chart comparing p50 and p95 build times across targets."
+            .to_owned(),
+        markdown_reference: placed_id.markdown_reference("Build latency explorer"),
+        measurements: shaman_protocol::VisualMeasurements {
+            viewport_width: 760,
+            content_width: 760,
+            content_height: 360,
+            captured_height: 360,
+            truncated: false,
+            horizontal_overflow: false,
+        },
+        document_bytes: 4096,
+        still_bytes: 24576,
+        assets: Vec::new(),
+    };
+    let output = format!(
+        concat!(
+            "{{\"visual_id\":\"{id}\",\"title\":\"Build latency explorer\",",
+            "\"description\":\"Interactive chart comparing p50 and p95 build times across targets.\",",
+            "\"markdown_reference\":\"[Build latency explorer](shaman-visual://{id})\",",
+            "\"measurements\":{{\"viewport_width\":760,\"content_width\":760,",
+            "\"content_height\":360,\"captured_height\":360}},",
+            "\"document_bytes\":4096,\"still_bytes\":24576}}"
+        ),
+        id = placed_id,
+    );
+    let activity = shaman_protocol::Activity::ToolCall {
+        id: shaman_protocol::ActivityId::new(),
+        turn_id,
+        status: shaman_protocol::ActivityStatus::Completed,
+        name: shaman_protocol::PUBLISH_VISUAL_TOOL.to_owned(),
+        server: Some(shaman_protocol::BROKER_SERVER_NAME.to_owned()),
+        input: r#"{"title":"Build latency explorer"}"#.to_owned(),
+        input_truncated: false,
+        output,
+        output_truncated: false,
+        omitted_parts: 0,
+        read: None,
+        pictures: Vec::new(),
+        progress: None,
+    };
+    fixtures::act(&mut snapshot, activity);
+    let msg_id = fixtures::say(
+        &mut snapshot,
+        turn_id,
+        shaman_protocol::MessageRole::Agent,
+        shaman_protocol::MessageStatus::Completed,
+        &format!(
+            "Explore each target's warm and cold build timings below:\n\n{}",
+            placed_id.markdown_reference("Build latency explorer")
+        ),
+    );
+    let session_ref = shaman_protocol::SessionReference::new(Default::default(), open.id);
+    fixtures::open(w, snapshot);
+    w.visuals.seed_ready(
+        session_ref.clone(),
+        placed_id.clone(),
+        crate::pictures::assets::solid_png(760, 360, [0x24, 0x5c, 0x99]),
+    );
+    let msg_unit = shaman_client_model::transcript::UnitKey::Message(msg_id).to_string();
+    let card_key = crate::visuals::inline_card_key(&msg_unit, 0);
+    w.visuals
+        .seed_live_scene(card_key.clone(), session_ref.clone(), placed_id);
+    w.visuals.viewer = Some(crate::visuals::VisualViewer {
+        session: session_ref,
+        display_title: published.title.clone(),
+        instance_key: card_key,
+        visual: published,
+        show_source: false,
+        status: None,
+        status_offer_html: false,
+        returns_to: Some(crate::visuals::inline_expand_key(&msg_unit, 0)),
+    });
 }
 
 /// The settings view open on `General` over a working Session with two pinned rows (dot, "Reset", and rail pinned

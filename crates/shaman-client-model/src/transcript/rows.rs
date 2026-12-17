@@ -22,13 +22,14 @@ use std::{
     hash::{Hash, Hasher},
 };
 
-use shaman_protocol::{ActivityId, SessionSnapshot, TurnId};
+use shaman_protocol::{ActivityId, MessageRole, SessionSnapshot, TurnId};
 
 use super::{
     FoldRun, FoldRunStart, PendingPrompt, PlanKey, TranscriptDisclosure, TranscriptFolds,
     TranscriptPlanner, TranscriptUnit, UnitKey, resolved_fold_step,
 };
 use crate::session::EntryRevisions;
+use crate::visuals::{SessionVisuals, may_mention_visual_uri, placed_visual_ids_in_message};
 
 /// One row of a Transcript as a Client draws it: the units it draws, its key
 /// and their revision.
@@ -219,6 +220,7 @@ impl TranscriptPlanner {
         };
         if self.rows.borrow().key != Some(key) {
             let units = self.units(generation, snapshot, provisional, disclosure);
+            let session_visuals = SessionVisuals::of(snapshot);
             let fold_runs = self.with_plan(generation, snapshot, disclosure, |plan| {
                 plan.fold_runs.clone()
             });
@@ -234,6 +236,7 @@ impl TranscriptPlanner {
                             &units[at],
                             revisions,
                             disclosure.folds,
+                            &session_visuals,
                             unreachable,
                             &diff_version,
                             &mut hasher,
@@ -363,6 +366,7 @@ fn turn_of(unit: &TranscriptUnit<'_>) -> Option<TurnId> {
         TranscriptUnit::Group { members, .. } => members.first()?.turn_id(),
         TranscriptUnit::TurnMember(inner) => turn_of(inner),
         TranscriptUnit::TurnFold(marker) => Some(marker.turn_id),
+        TranscriptUnit::UnplacedVisual { turn_id, .. } => Some(*turn_id),
         TranscriptUnit::Provisional(_) => None,
     }
 }
@@ -371,6 +375,7 @@ fn hash_unit(
     unit: &TranscriptUnit<'_>,
     revisions: &EntryRevisions,
     folds: &TranscriptFolds,
+    session_visuals: &SessionVisuals,
     unreachable: bool,
     diff_version: &impl Fn(ActivityId) -> u64,
     hasher: &mut impl Hasher,
@@ -382,6 +387,17 @@ fn hash_unit(
             // Only a Message binding an Attachment presents its description.
             if !message.attachments.is_empty() {
                 revisions.attachments().hash(hasher);
+            }
+            if message.role == MessageRole::Agent
+                && !session_visuals.is_empty()
+                && may_mention_visual_uri(&message.content)
+            {
+                let mut ids: Vec<_> =
+                    placed_visual_ids_in_message(&message.content, session_visuals)
+                        .into_iter()
+                        .collect();
+                ids.sort();
+                ids.hash(hasher);
             }
         }
         TranscriptUnit::Activity(activity) | TranscriptUnit::GroupMember(activity) => {
@@ -406,13 +422,31 @@ fn hash_unit(
             }
         }
         TranscriptUnit::TurnMember(inner) => {
-            hash_unit(inner, revisions, folds, unreachable, diff_version, hasher);
+            hash_unit(
+                inner,
+                revisions,
+                folds,
+                session_visuals,
+                unreachable,
+                diff_version,
+                hasher,
+            );
         }
         TranscriptUnit::TurnFold(marker) => {
             marker.hash(hasher);
             revisions.turn(marker.turn_id).hash(hasher);
         }
         TranscriptUnit::Provisional(pending) => hash_pending(pending, hasher),
+        TranscriptUnit::UnplacedVisual {
+            turn_id,
+            activity,
+            visual,
+        } => {
+            turn_id.hash(hasher);
+            activity.id().hash(hasher);
+            revisions.activity(activity.id()).hash(hasher);
+            visual.visual_id.hash(hasher);
+        }
     }
 }
 
@@ -452,6 +486,7 @@ impl fmt::Display for UnitKey {
             Self::TurnFoldAfterSteer(id, message) => write!(formatter, "turn-fold-{id}-{message}"),
             Self::TurnFold(id) => write!(formatter, "turn-fold-{id}"),
             Self::Provisional(id) => write!(formatter, "provisional-{id}"),
+            Self::UnplacedVisual(id) => write!(formatter, "unplaced-visual-{id}"),
         }
     }
 }

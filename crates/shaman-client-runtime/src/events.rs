@@ -13,6 +13,11 @@ use shaman_client_model::{
     model_picker::ModelListRequest,
     session::AttachFailure,
     submission::{CreationAttempt, PreparationAttempt, PreparationFailure},
+    visuals::{
+        VisualDocumentBundle, VisualDocumentFailure, VisualDocumentRequest, VisualExportBytes,
+        VisualExportFailure, VisualExportRequest, VisualStillBytes, VisualStillFailure,
+        VisualStillRequest,
+    },
     workspaces::{WorkspaceListRequest, WorkspaceResolutionSurface},
     worktree_picker::CheckoutRemovalId,
 };
@@ -289,6 +294,24 @@ pub enum RuntimeEvent {
     ForgeMediaFetched {
         request: ForgeMediaRequest,
         result: Result<ForgeMediaBytes, ForgeMediaFailure>,
+    },
+    /// What fetching a published visual's still preview came to: its bytes, or
+    /// why it could not be read.
+    VisualStillFetched {
+        request: VisualStillRequest,
+        result: Result<VisualStillBytes, VisualStillFailure>,
+    },
+    /// What fetching a published visual's immutable HTML document and captured
+    /// assets came to: the self-contained bundle, or why it could not be read.
+    VisualDocumentFetched {
+        request: VisualDocumentRequest,
+        result: Result<VisualDocumentBundle, VisualDocumentFailure>,
+    },
+    /// What fetching a published visual's standalone HTML export came to: its
+    /// standalone HTML bytes, or why it could not be read.
+    VisualExportFetched {
+        request: VisualExportRequest,
+        result: Result<VisualExportBytes, VisualExportFailure>,
     },
     /// What one of the Issues browser's asks came to.
     Issues(Box<shaman_client_model::issues::IssuesAnswer>),

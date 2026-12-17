@@ -83,7 +83,7 @@ To add one, push `("name", |w| …)` onto `SCENES`, setting only what the window
 say, it lands in the window's model directly: [`src/fixtures.rs`](src/fixtures.rs), compiled where the scenes are,
 holds Sessions with no Server behind them and puts them in the model as their Server would (`settled`, `listing`,
 `open`); `sessions` and `transcript` are the first window's scenes, a Transcript's states are scenes of their own
-(`fold-shut`, `fold-open`, `compact-progress`, `group-open`, `activity-open`, `command-colours`, `transcript-markdown-copy`, `opening-loading`, `opening-failed`), the
+(`fold-shut`, `fold-open`, `compact-progress`, `group-open`, `activity-open`, `command-colours`, `transcript-markdown-copy`, `mermaid`, `mermaid-viewer`, `visual-viewer`, `visual-viewer-live`, `visual-viewer-capture-failed`, `visual-source`, `visual-placed`, `visual-interactive`, `visual-on-demand`, `opening-loading`, `opening-failed`), the
 Sidebar is pictured at each row density (`sidebar-detailed`, `sidebar-balanced`, `sidebar-compact`) with the card a one-line row shows
 (`sidebar-card`), a row's menu (`sidebar-menu`, `sidebar-menu-working`, `sidebar-menu-unreadable`), and Remote Outlook / Everywhere / Unreachable states (`sidebar-remote`, `sidebar-outlook-menu`, `sidebar-everywhere`, `sidebar-unreachable`), each state of beginning a Session is one (`landing`, `landing-remote`,
 `provisional`, `provisional-worktree`, `provisional-refused`), queued Prompt cards (`queued-prompts`,
@@ -91,7 +91,7 @@ Sidebar is pictured at each row density (`sidebar-detailed`, `sidebar-balanced`,
 `approval-paths-only`, `approval-command`, `approval-dismissed`), Questionnaire states (`questionnaire`,
 `questionnaire-dismissed`), reconnect and notice strip states
 (`reconnecting`, `reconnecting-failed`, `reconnecting-over-sheet`, `notice-strip`,
-`notice-strip-action`, `notice-strip-shell-fallback`,
+`notice-strip-action`, `notice-strip-visual-capture-failed`, `notice-strip-shell-fallback`,
 `notice-strip-shell-failed`, `notice-strip-pairing-ended`, `notice-strip-remote-incompatible`, `notice-strip-identity`, `starting-reading-environment`, `restart-confirm`,
 `restart-confirm-remote`, `restart-reading`, `restarting`), the software update's band pill, popover, split sheet, confirmation, applying overlay, rollback Notice and settings card (`update-pill`, `update-pill-downloading`, `update-popover`, `update-popover-available`, `update-popover-manual`, `update-popover-failed`, `update-sheet`, `update-sheet-downloading`, `update-confirm`, `update-confirm-remote`, `update-applying`, `update-applying-rolling-back`, `update-updated`, `update-rollback-notice`, `settings-update-card`), the desktop onboarding flow (`onboarding-providers`, `onboarding-registry`, `onboarding-derivation`, `onboarding-roots`), the Windows WSL2 surfaces (`wsl-look-into-setup`, `wsl-look-into-distros`, `wsl-onboarding-escape`, `wsl-sheet-distros`, `wsl-sheet-setup-progress`, `wsl-sheet-identity-consent`, `wsl-sheet-confirm`, `wsl-sheet-handoff`), the Command Palette (`palette`, `palette-query`), the usage metrics view (`metrics`, `metrics-cadence`, `metrics-reliability`, `metrics-bucket`, `metrics-empty`, `metrics-error`), the settings view (`settings`, `settings-medium`, `settings-narrow`, `settings-diagnostics`, `settings-source-control`, `settings-orchestration`, `settings-experimental`) and its Providers tab (`settings-providers`, `settings-providers-native`, `settings-providers-manual`, `settings-providers-unavailable`, `settings-providers-detected`, `settings-providers-narrow`, `settings-providers-diagnostics`, `settings-providers-loading`, `settings-provider-removal`, `settings-provider-removal-conflict`, `settings-provider-update-quarantine`) with its ACP registry browser (`settings-registry`, `settings-registry-offline`, `settings-registry-quarantine`, `settings-registry-narrow`) and manual ACP form (`settings-manual-form`, `settings-manual-form-edit`, `settings-manual-form-narrow`) and its Integrations tab (`settings-integrations`, `settings-integrations-token`, `settings-integrations-narrow`), its "Paired peers" under Orchestration (`settings-peers`, `settings-peer-edit`, `settings-peer-removal`, `settings-peers-removal`), what a Remote does not allow this side (`access-read-only`, `access-read-only-landing`, `access-paused`, `access-paused-landing`, `access-outlook-menu`, `access-above-ceiling`, `access-landing-capped`, `access-model-picker`, `access-model-picker-mode`, `access-unknown-limit`, `access-no-browsing`, `access-no-metrics`, `access-subagent-capped`, `access-forbidden-beginning`; [`src/scenes/access.rs`](src/scenes/access.rs)), the Issues browser (`issues-browser`, `issues-browser-narrow`, `issues-rate-limited`, `issues-read-only`, `issues-filters`, `issues-views`, `issues-labels`, `issues-edit`, `issues-comment-failed`), the dialog an issue is filed in (`issues-create-template`, `issues-create-form`) and the Landing an issue begins a Session on (`landing-issue`), the work on pull requests (`session-pr-band`, `sidebar-pr-balanced`, `sidebar-pr-card`, `session-links-watches-popover`, `session-link-form`, `git-stacked-actions-modal`, `git-stacked-actions-refused`, `git-stacked-actions-too-small`, `git-stacked-actions-running`, `git-stacked-actions-finished`, `git-stacked-actions-failed`, `pr-checkout-modal`) and the Landing a pull request checked out begins a Session on (`landing-pull-request`), a Subagent tree spanning Workspaces and Servers (`subagent-remote-tree`, `subagent-remote-open`, `subagent-remote-unreachable`, `subagent-from-peer`), the Session, Move, Context, and Icon dialogs (`rename-dialog`, `rename-dialog-error`, `delete-dialog`, `delete-dialog-working`, `icon-picker`, `workspace-row-menu`, `move-picker`, `move-waiting`, `move-applied`, `context-breakdown`, `context-unsupported`), and each layout of the panes is one (`landing`,
 `band-remote`, `aside-shut`, `sidebar-shut`, `sidebar-peek`, `opened-hidden`), each platform's scene drawing a Session
@@ -238,6 +238,13 @@ named, as `shaman __server` does, which is why it has a harness of its own (`har
 and `cargo test` ask. A Server one of its tests starts is stopped as the test ends. The harness refuses any argument
 it does not take, so a run it cannot honour fails rather than passing by running nothing.
 
+`tests/macos_visual_webview.rs`, `tests/windows_visual_webview.rs`, and `tests/linux_visual_webview.rs` use the same
+`harness = false` pattern so the native macOS `WKWebView`, Windows WebView2, and Linux visual host capability,
+isolation, focus, clipping, overlay, scaling, live `--shaman-*` theme update, live viewport PNG capture (including
+mutated controls, SVG, Canvas, WebGL, independent windows, and chrome exclusion), fallback, and restart verifications
+run directly on `fn main()` (the real AppKit main thread on macOS, the Win32 UI STA thread on Windows, or the Linux
+main thread) — and in `desktop.yml` on their respective runners — while listing zero tests on other platforms.
+
 ## What the crate holds to
 
 - **No Rune type appears outside this crate**, and there is no layer over Rune inside it: views use Rune and its kit
@@ -251,10 +258,18 @@ it does not take, so a run it cannot honour fails rather than passing by running
   implementation that calls Rune or the OS and a recording stand-in a test hands the app instead, then asks what was
   requested of it. A stand-in is compiled where the scenes are, in debug and test builds and never in a release, so a
   scene whose handlers reach a service can be handed one too. The single-instance claim, the App icon handed to Rune,
-  revealing a file, the clipboard, opening a link in the system's browser, the OS's light or dark appearance (read for
+  revealing a file, saving exported files through a native Save dialog (`SaveFile`), the clipboard (text and PNG images
+  via `Clipboard::copy_image`), opening a link in the system's browser, the OS's light or dark appearance (read for
   "system", and forced on the native frame for a pinned form), quitting, updating the macOS menu bar (`MenuBar`),
   posting and withdrawing Notifications (through one process-wide `NotificationPoster` keyed by top-level Session,
-  behind `OsNotifications`), and what the OS says of
+  behind `OsNotifications`), hosting isolated interactive HTML visuals inside Rune `NativeView` slots (`VisualHost`,
+  backed by `WKWebView` on macOS in `src/visuals/macos.rs`, WebView2 on Windows in `src/visuals/windows.rs`, and
+  `LinuxVisualHost` on Linux in `src/visuals/linux.rs`, failing closed to the stored still and text alternative on
+  unavailable or unsafe hosts — on the pinned Rune, Linux `NativeView` uses an unbacked stub so all Wayland
+  (`WAYLAND_DISPLAY` / `WAYLAND_SOCKET`), XWayland, X11 (`DISPLAY`), and headless Linux configurations currently use
+  still/text fallback, and `src/visuals/linux.rs` additionally enforces Wayland clipped-subsurface, WebKitGTK 6.0 / 4.1
+  runtime, and bubblewrap + `xdg-dbus-proxy` + user-namespace sandbox checks while unconditionally refusing
+  `WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS` whenever set to anything other than `"0"`), and what the OS says of
   the path the app runs from are there (`Services` holds the ones a window reaches); files dropped in join them. A menu
   a
   secondary press opens is Rune's own (`Tx::popup_menu`), which a headless runtime holds open for a test to read

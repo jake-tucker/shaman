@@ -25,7 +25,7 @@ use crate::protocol::{
 };
 
 mod acp;
-mod acp_registry;
+pub(crate) mod acp_registry;
 mod actual_model;
 mod claude;
 mod codex;
@@ -362,6 +362,20 @@ pub(crate) fn resolve_executable(variable: &str, name: &str) -> std::ffi::OsStri
     std::env::var_os(variable)
         .filter(|path| !path.is_empty())
         .unwrap_or_else(|| std::ffi::OsString::from(name))
+}
+
+/// Resolves a Provider's harness executable for direct invocation (such as
+/// probing `--version`), matching how the Server launches it: honors `variable`
+/// over `name`, and on Windows resolves `.cmd`/`.bat`/`.exe` shims via
+/// `PATH`/`PATHEXT` while passing over app execution aliases.
+pub fn resolve_provider_executable(
+    variable: &str,
+    name: &str,
+    args: &[&str],
+) -> std::ffi::OsString {
+    let executable = resolve_executable(variable, name);
+    let owned_args: Vec<std::ffi::OsString> = args.iter().map(std::ffi::OsString::from).collect();
+    harness::resolve_for_current_env(&executable, &owned_args)
 }
 
 /// The reading version of an identifier a Provider names in wire case, such as `long_context`.

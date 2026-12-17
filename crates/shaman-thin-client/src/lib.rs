@@ -44,6 +44,7 @@ mod frame;
 mod intervention;
 mod lan_discovery;
 mod listing;
+mod mermaid;
 mod models;
 mod notices;
 mod pairing;
@@ -56,12 +57,13 @@ mod relays;
 mod remotes;
 mod session;
 mod tree;
+mod visuals;
 mod window;
 mod work;
 
 pub use answers::{HalfAnswered, HalfAnsweredPage};
 pub use beginning::{Landing, LandingWorkspace, WorktreeChoice};
-pub use blocks::AgentBlockKind;
+pub use blocks::{AgentBlock, AgentBlockKind, agent_blocks};
 pub use conversation::{
     ConversationItem, ItemKind, Tone, TurnCard, TurnOutcome, agent_message_items,
 };
@@ -88,6 +90,10 @@ pub use listing::{
     SettledHeading, SettledRow, Slot, Standing, UnreachableHint, UnreachableRow, UnreachableSheet,
     WithheldRow,
 };
+pub use mermaid::{
+    MermaidDiagram, MermaidToken, MermaidTokenKind, MermaidWords, mermaid_parse_error_on_line,
+    mermaid_unsupported_reason, mermaid_words, prepare_mermaid_diagram,
+};
 pub use models::{
     ModelOptionChoiceRow, ModelOptionControl, ModelOptionRow, ModelRow, ModelSection,
     ModelSelector, ModelSheet, ModelTile,
@@ -112,6 +118,7 @@ pub use session::{
     TreeListener, WatchAction, WorkListener,
 };
 pub use tree::{SubagentTree, TreeButton, TreeRow};
+pub use visuals::{VisualAsset, VisualFetchError, VisualPayload, VisualSummary};
 pub use window::ThinClientWindow;
 pub use work::{
     ActivityDetail, BodyStyle, DetailSection, Fact, Tap, TurnWork, WorkItem, WorkKind, WorkRow,

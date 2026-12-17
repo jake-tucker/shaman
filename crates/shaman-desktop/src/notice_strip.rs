@@ -13,8 +13,10 @@ use shaman_client_model::{
     client::ClientModel,
     keys::FocusedSurface,
     notice::{NoticeIdentity, NoticeKind, NoticeSeverity},
+    remotes::RemoteRenames,
     status::StatusRole,
 };
+use shaman_protocol::{PublishVisualResult, SessionReference};
 
 use crate::theme;
 use crate::whole_window::prose;
@@ -29,6 +31,7 @@ pub(crate) const DISMISS_NOTICE: &str = "Dismiss notice";
 pub(crate) enum StripNoticeKind {
     Model(NoticeKind),
     ShellEnvironment,
+    VisualCaptureFailure,
     #[cfg(test)]
     Custom(&'static str),
 }
@@ -39,6 +42,7 @@ pub(crate) enum StripNoticeKind {
 pub(crate) enum StripNoticeId {
     Model(NoticeIdentity),
     ShellEnvironment(u64),
+    VisualCaptureFailure(u64),
     #[cfg(test)]
     Custom(&'static str, u64),
 }
@@ -53,6 +57,11 @@ pub(crate) enum NoticeAction {
     /// Opens the "Restart server" confirmation dialog (offered on the
     /// shell-environment notice once the reader has fixed their profile).
     RestartServer,
+    /// Exports the visual whose live PNG capture failed as a standalone HTML file.
+    SaveVisualHtml {
+        session: SessionReference,
+        visual: Box<PublishVisualResult>,
+    },
     /// A test action that records its press.
     #[cfg(test)]
     Custom {
@@ -66,6 +75,7 @@ impl NoticeAction {
         match self {
             NoticeAction::ShowLog | NoticeAction::ShowNoticeLog(_) => "Show log",
             NoticeAction::RestartServer => crate::restart::TITLE,
+            NoticeAction::SaveVisualHtml { .. } => "Save as HTML",
             #[cfg(test)]
             NoticeAction::Custom { label, .. } => label,
         }
@@ -124,6 +134,31 @@ impl NoticeStrip {
     /// Withdraws any active Notice of `kind` without marking it dismissed.
     pub(crate) fn withdraw_kind(&mut self, kind: &StripNoticeKind) {
         self.stack.retain(|existing| &existing.kind != kind);
+    }
+
+    /// Withdraws any visual capture failure Notice whose visual does not belong
+    /// to `open_session`.
+    pub(crate) fn withdraw_visual_capture_not_in(
+        &mut self,
+        open_session: Option<&SessionReference>,
+    ) {
+        self.stack.retain(|entry| match &entry.action {
+            Some(NoticeAction::SaveVisualHtml { session, .. }) => open_session == Some(session),
+            _ => true,
+        });
+    }
+
+    /// Re-keys any Session references held by standing Notices when paired
+    /// Remotes are renamed.
+    pub(crate) fn rename_origins(&mut self, renames: &RemoteRenames) {
+        if renames.is_empty() {
+            return;
+        }
+        for entry in &mut self.stack {
+            if let Some(NoticeAction::SaveVisualHtml { session, .. }) = &mut entry.action {
+                renames.apply_reference(session);
+            }
+        }
     }
 
     /// Dismisses the currently showing Notice, recording its identity so it
@@ -232,6 +267,11 @@ impl Window {
             NoticeAction::ShowLog => self.reveal_server_log(tx),
             NoticeAction::ShowNoticeLog(log) => self.services.files.reveal(tx, &log),
             NoticeAction::RestartServer => self.open_restart_dialog(),
+            NoticeAction::SaveVisualHtml { session, visual } => {
+                self.notices
+                    .withdraw_kind(&StripNoticeKind::VisualCaptureFailure);
+                self.dispatch_visual_save_html(session, *visual, false, tx);
+            }
             #[cfg(test)]
             NoticeAction::Custom { id, .. } => self.notices.triggered.push(id),
         }

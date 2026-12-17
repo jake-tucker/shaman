@@ -987,3 +987,51 @@ fn packaging_script_produces_valid_macos_dmg_with_workspace_version() {
         );
     }
 }
+
+#[test]
+fn desktop_workflow_runs_macos_wkwebview_isolation_verification() {
+    let workflow = std::fs::read_to_string(root().join(".github/workflows/desktop.yml")).unwrap();
+    let desktop = workflow_job(&workflow, "desktop");
+    let step = workflow_step(&desktop, "Verify macOS WKWebView visual isolation");
+    assert!(
+        step.contains("contains(matrix.target, 'apple-darwin')"),
+        "macOS WKWebView verification step must run on apple-darwin: {step}"
+    );
+    assert!(
+        step.contains("binary(macos_visual_webview)"),
+        "macOS WKWebView verification step must run binary(macos_visual_webview): {step}"
+    );
+}
+
+#[test]
+fn desktop_workflow_runs_windows_webview2_isolation_verification() {
+    let workflow = std::fs::read_to_string(root().join(".github/workflows/desktop.yml")).unwrap();
+    let desktop = workflow_job(&workflow, "desktop");
+    let step = workflow_step(&desktop, "Verify Windows WebView2 visual isolation");
+    assert!(
+        step.contains("contains(matrix.target, 'windows-msvc')"),
+        "Windows WebView2 verification step must run on windows-msvc: {step}"
+    );
+    assert!(
+        step.contains("binary(windows_visual_webview)"),
+        "Windows WebView2 verification step must run binary(windows_visual_webview): {step}"
+    );
+}
+
+#[test]
+fn desktop_workflow_runs_linux_visual_host_verification() {
+    let workflow = std::fs::read_to_string(root().join(".github/workflows/desktop.yml")).unwrap();
+    let desktop = workflow_job(&workflow, "desktop");
+    let step = workflow_step(
+        &desktop,
+        "Verify Linux visual host capabilities, fallback, clipping, and isolation",
+    );
+    assert!(
+        step.contains("contains(matrix.target, 'linux')"),
+        "Linux visual host verification step must run on linux: {step}"
+    );
+    assert!(
+        step.contains("binary(linux_visual_webview)"),
+        "Linux visual host verification step must run binary(linux_visual_webview): {step}"
+    );
+}

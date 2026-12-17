@@ -57,7 +57,8 @@ use super::{
     BROKER_PATH, BrokerAccess, BrokerCaller, BrokerCalls, BrokerProfile,
     access::CallNames,
     tools::{
-        BrokerTool, BrokerTools, ProgressReporter, ToolCall, ToolProgress, any_forge_tool_offered,
+        BrokerTool, BrokerTools, ProgressReporter, ToolCall, ToolContent, ToolProgress,
+        any_forge_tool_offered,
     },
 };
 use crate::provider::{ProviderSubagentId, wait_for_shutdown};
@@ -85,6 +86,21 @@ wait_subagents only when you must have a subagent's result before your turn ends
 Call list_workspaces to learn where the user's other work lives: the workspaces \
 they work in (often called \"projects\"), each with what it is for. Call move_session to change where a \
 session works; its description says which sessions and directories you reach.";
+
+/// Visual authoring sentence appended to [`INSTRUCTIONS`] when HTML visual
+/// authoring (`visuals.previewBrowser != disabled`) is available.
+const VISUAL_INSTRUCTIONS_WITH_HTML: &str = "\
+Prefer clear prose or tables for simple answers, volunteer a Mermaid diagram for flows or \
+relationships, volunteer interactive HTML visuals (preview_visual, publish_visual) when \
+comparisons or exploration benefit, and honour explicit user preferences; call read_visual_guide \
+for authoring and library topics.";
+
+/// Visual authoring sentence appended to [`INSTRUCTIONS`] when HTML visual
+/// authoring is disabled (`visuals.previewBrowser == disabled`).
+const VISUAL_INSTRUCTIONS_MERMAID_ONLY: &str = "\
+Prefer clear prose or tables for simple answers, volunteer a Mermaid diagram when it clarifies \
+relationships or flows, and honour explicit user preferences for plain text or a specific format; \
+call read_visual_guide for the portable Mermaid subset and renderer limits.";
 
 /// What the Broker adds to [`INSTRUCTIONS`] for an Agent offered any Tool
 /// reaching a Forge as the MCP session opens (ADR-0112).
@@ -178,14 +194,20 @@ impl BrokerServer {
         if let Some(note) = caller_note(context) {
             return note.to_string();
         }
-        let reaches_a_forge = match caller(context) {
-            Some(caller) => any_forge_tool_offered(self.tools.profile(caller).await),
-            None => false,
+        let profile = match caller(context) {
+            Some(caller) => Some(self.tools.profile(caller).await),
+            None => None,
+        };
+        let visual = if profile.is_some_and(BrokerProfile::html_authoring_enabled) {
+            VISUAL_INSTRUCTIONS_WITH_HTML
+        } else {
+            VISUAL_INSTRUCTIONS_MERMAID_ONLY
         };
         let note = format!(
-            "{INSTRUCTIONS} {}",
+            "{INSTRUCTIONS} {} {visual}",
             super::instructions::INACTIVITY_GUIDANCE
         );
+        let reaches_a_forge = profile.is_some_and(any_forge_tool_offered);
         if reaches_a_forge {
             format!("{note} {FORGE_INSTRUCTIONS}")
         } else {
@@ -247,6 +269,8 @@ fn calling_agent(meta: &RequestMetaObject) -> CallNames {
     let named = |key: &str| meta.get(key).and_then(Value::as_str);
     CallNames {
         agent: named("threadId").map(ProviderSubagentId::new),
+        root_session: named("sessionId").map(ProviderSubagentId::new),
+        malformed_agent: meta.get("threadId").is_some_and(|v| !v.is_string()),
         tool_use: TOOL_USE_KEYS.into_iter().find_map(named).map(str::to_owned),
     }
 }
@@ -381,12 +405,32 @@ impl ServerHandler for BrokerServer {
             });
             return Ok(CallToolResult::error(vec![ContentBlock::text(withheld)]).into());
         }
+        // When HTML visual authoring is disabled via `visuals.previewBrowser`,
+        // withhold `preview_visual` and `publish_visual` at invocation as well
+        // as discovery with a clear explanation (a list read moments earlier
+        // may still have named them).
+        if let Some(tool @ (BrokerTool::PreviewVisual | BrokerTool::PublishVisual)) = named
+            && !profile.html_authoring_enabled()
+        {
+            let withheld = format!(
+                "{} is not offered: HTML visual authoring is disabled on this server \
+                 (`visuals.previewBrowser` is `disabled`). {}",
+                tool.name(),
+                crate::preview_browser::FALLBACK_NOTE
+            );
+            return Ok(CallToolResult::error(vec![ContentBlock::text(withheld)]).into());
+        }
         let Some(tool) = named.filter(|tool| tool.is_offered_to(profile)) else {
             return Err(ErrorData::invalid_params(
                 format!("The Broker offers no Tool named `{}`", request.name),
                 None,
             ));
         };
+        if tool.requires_certain_attribution()
+            && let Some(refusal) = caller.uncertain_attribution_refusal(tool.name())
+        {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(refusal)]).into());
+        }
         let call = ToolCall {
             caller,
             profile,
@@ -409,7 +453,21 @@ impl ServerHandler for BrokerServer {
             }
         };
         let result = match answered {
-            Ok(answer) => CallToolResult::structured(answer),
+            Ok(answer) => {
+                let mut result = CallToolResult::structured(answer.structured);
+                for extra in answer.extras {
+                    match extra {
+                        ToolContent::Text(text) => result.content.push(ContentBlock::text(text)),
+                        ToolContent::Image {
+                            base64_data,
+                            mime_type,
+                        } => result
+                            .content
+                            .push(ContentBlock::image(base64_data, mime_type)),
+                    }
+                }
+                result
+            }
             Err(refusal) => CallToolResult::error(vec![ContentBlock::text(refusal.to_string())]),
         };
         Ok(result.into())

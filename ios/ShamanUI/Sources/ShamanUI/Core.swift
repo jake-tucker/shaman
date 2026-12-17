@@ -335,6 +335,10 @@ public protocol OpenedSession: AnyObject, Sendable {
 
   /// Presents the Interventions dismissed again, oldest first.
   func review()
+
+  /// The original Markdown of the agent Message `message` names, keeping original Mermaid fences intact; `nil` when
+  /// unavailable.
+  func messageMarkdown(_ message: String) -> String?
 }
 
 extension ActError {

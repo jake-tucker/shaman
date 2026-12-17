@@ -97,6 +97,7 @@ mod root_discovery;
 mod serve;
 mod signals;
 mod updates;
+mod visuals;
 mod workflow_tools;
 mod workflow_watches;
 mod wsl;
@@ -177,6 +178,36 @@ pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(10);
 /// milliseconds; one still running five seconds on — a busy database's whole
 /// wait for its lock — has storage that does not answer.
 pub const SHUTDOWN_OVERRUN: Duration = Duration::from_secs(5);
+
+/// Shared injectable visual preview browser runner for [`ServerTimings`].
+#[derive(Clone)]
+pub struct SharedVisualPreviewRunner(pub Arc<dyn crate::visual_preview::VisualPreviewRunner>);
+
+impl std::fmt::Debug for SharedVisualPreviewRunner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SharedVisualPreviewRunner(..)")
+    }
+}
+
+/// Shared injectable low-data / metered network policy probe for [`ServerTimings`].
+#[derive(Clone)]
+pub struct SharedNetworkPolicyProbe(pub Arc<dyn crate::preview_browser::NetworkPolicyProbe>);
+
+impl std::fmt::Debug for SharedNetworkPolicyProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SharedNetworkPolicyProbe(..)")
+    }
+}
+
+/// Shared injectable managed preview browser manager for [`ServerTimings`].
+#[derive(Clone)]
+pub struct SharedPreviewBrowserManager(pub crate::preview_browser::PreviewBrowserManager);
+
+impl std::fmt::Debug for SharedPreviewBrowserManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SharedPreviewBrowserManager(..)")
+    }
+}
 
 /// Wall-clock intervals the server schedules against; injectable so tests can
 /// observe periodic behavior without waiting out production-scale delays.
@@ -538,6 +569,24 @@ pub struct ServerTimings {
     /// The build the Server says it is, where a test stands it in for another build, as one an update moves to; the
     /// build of its own executable where none is given.
     pub build_identity: Option<String>,
+    /// Injectable headless browser runner for `preview_visual` (`None` uses the
+    /// real sandboxed Chrome Headless Shell managed beneath `data_dir`).
+    pub visual_preview_runner: Option<SharedVisualPreviewRunner>,
+    /// Injectable bundled visual library catalog (`None` uses the verified
+    /// catalog compiled into this server).
+    pub visual_libraries: Option<crate::visual_preview::BundledLibraryCatalog>,
+    /// Injectable managed preview browser manager for exercising controlled
+    /// downloads, verification, coalescing, and policy transitions without
+    /// fetching from the public internet.
+    pub preview_browser: Option<SharedPreviewBrowserManager>,
+    /// Injectable low-data / metered connection probe for automatic preview
+    /// browser installation (`None` uses [`crate::preview_browser::SystemNetworkPolicyProbe`]).
+    pub preview_network_policy: Option<SharedNetworkPolicyProbe>,
+    /// Heartbeat interval for MCP progress notifications during preview browser
+    /// installation so provider harnesses keep the call pending without polling.
+    pub visual_preview_progress_interval: Duration,
+    /// Execution timeout, concurrency cap, and expiry TTL for `preview_visual`.
+    pub visual_preview: crate::visual_preview::VisualPreviewConfig,
 }
 
 impl Default for ServerTimings {
@@ -641,6 +690,13 @@ impl Default for ServerTimings {
             wsl_env_binary: None,
             identity_test_override: None,
             interactive_pairing_hook: None,
+            visual_preview_runner: None,
+            visual_libraries: None,
+            preview_browser: None,
+            preview_network_policy: None,
+            visual_preview_progress_interval:
+                crate::visual_preview::DEFAULT_PREVIEW_PROGRESS_INTERVAL,
+            visual_preview: crate::visual_preview::VisualPreviewConfig::default(),
         }
     }
 }
@@ -1332,6 +1388,7 @@ pub struct RunningServer {
     workspace_reads: WorkspaceReads,
     /// How many outlines of its Session trees this Server has served.
     outlines_served: Arc<std::sync::atomic::AtomicU64>,
+    visual_previews: crate::visual_preview::VisualPreviewService,
     task: JoinHandle<Result<()>>,
     /// The Server's operations, which a test in the crate performs directly
     /// where no route yet reaches one.
@@ -1450,6 +1507,11 @@ impl RunningServer {
     }
     pub fn descriptor(&self) -> &RuntimeDescriptor {
         &self.descriptor
+    }
+
+    /// Server-owned unpublished visual preview store and service.
+    pub fn visual_previews(&self) -> &crate::visual_preview::VisualPreviewService {
+        &self.visual_previews
     }
 
     #[cfg(test)]
@@ -2005,6 +2067,8 @@ struct ServerParts {
     identity: crate::identity_admin::IdentityAdmin,
     shutdown: ShutdownController,
     timings: ServerTimings,
+    /// Durable Session and published visual repository.
+    storage: StorageRepository,
     /// The Attachments uploaded to this server, stored beside its Sessions.
     attachments: crate::attachments::AttachmentStore,
     /// The Workspace this Server owns, whose Sessions' Agents are Sidekicks.
@@ -2458,7 +2522,7 @@ async fn started(
     let clone_staging = crate::source_control::CloneStaging::new(Arc::new(repository.clone()));
     let remote_subagent_records = repository.clone();
     let saved_views = crate::storage::SavedViews::new(repository.clone());
-    let (storage_writer, storage) = StorageWriter::spawn(repository);
+    let (storage_writer, storage) = StorageWriter::spawn(repository.clone());
     let preparations = crate::source_control::PreparationStore::new(config.data_dir());
     let declaring = registry.clone();
     let sessions = SessionStore::new_with_cache_declarations(
@@ -2905,6 +2969,81 @@ async fn started(
         timings.subagent_inactivity_second,
         provider_shutdown_rx.clone(),
     );
+    let preview_network_policy: Arc<dyn crate::preview_browser::NetworkPolicyProbe> =
+        match &timings.preview_network_policy {
+            Some(probe) => Arc::clone(&probe.0),
+            None => Arc::new(crate::preview_browser::SystemNetworkPolicyProbe::new()),
+        };
+    let (visual_preview_runner, preview_browser_manager): (
+        Arc<dyn crate::visual_preview::VisualPreviewRunner>,
+        Option<crate::preview_browser::PreviewBrowserManager>,
+    ) = match (&timings.visual_preview_runner, &timings.preview_browser) {
+        (Some(runner), injected_browser) => (
+            Arc::clone(&runner.0),
+            injected_browser.as_ref().map(|b| b.0.clone()),
+        ),
+        (None, Some(injected_browser)) => {
+            let manager = injected_browser.0.clone();
+            (
+                Arc::new(crate::visual_preview::RealVisualPreviewRunner::new(
+                    manager.clone(),
+                )),
+                Some(manager),
+            )
+        }
+        (None, None) => {
+            let manager = crate::preview_browser::PreviewBrowserManager::new(config.data_dir());
+            (
+                Arc::new(crate::visual_preview::RealVisualPreviewRunner::new(
+                    manager.clone(),
+                )),
+                Some(manager),
+            )
+        }
+    };
+    let mut visual_previews = crate::visual_preview::VisualPreviewService::new(
+        visual_preview_runner,
+        timings.clock.clone(),
+        timings.visual_preview,
+    )
+    .with_storage(repository.clone())
+    .with_export_dir(config.data_dir().join("visual-exports"))
+    .with_settings(settings.subscribe());
+    if let Some(libraries) = timings.visual_libraries.clone() {
+        visual_previews = visual_previews.with_library_catalog(libraries);
+    }
+    if let Some(browser_manager) = preview_browser_manager {
+        visual_previews = visual_previews.with_browser_preparer(
+            crate::visual_preview::PreviewBrowserPreparer::new(
+                browser_manager,
+                preview_network_policy,
+                settings.subscribe(),
+            ),
+        );
+    }
+    sessions.set_visual_previews(visual_previews.clone());
+    if !timings.visual_preview.sweep_interval.is_zero() {
+        let sweep_previews = visual_previews.clone();
+        let sweep_clock = timings.clock.clone();
+        let sweep_interval = timings.visual_preview.sweep_interval;
+        let mut sweep_shutdown = provider_shutdown_rx.clone();
+        tokio::spawn(async move {
+            let interval_ms = u64::try_from(sweep_interval.as_millis())
+                .unwrap_or(u64::MAX)
+                .max(1);
+            loop {
+                let next = crate::protocol::SessionTimestamp(
+                    sweep_clock.now().0.saturating_add(interval_ms),
+                );
+                tokio::select! {
+                    () = crate::provider::wait_for_shutdown(&mut sweep_shutdown) => break,
+                    () = sweep_clock.sleep_until(next) => {
+                        sweep_previews.expire_abandoned();
+                    }
+                }
+            }
+        });
+    }
     let broker_routes = broker::router(
         broker_access,
         BrokerTools::new(
@@ -2920,6 +3059,8 @@ async fn started(
         })
         .placing_calls_within(timings.broker_call_placed_within)
         .with_clock(timings.clock.clone())
+        .with_visual_previews(visual_previews.clone())
+        .with_visual_preview_progress_interval(timings.visual_preview_progress_interval)
         .with_forge(
             forge_standing,
             pull_requests.clone(),
@@ -3012,6 +3153,7 @@ async fn started(
         identity: identity_admin.clone(),
         shutdown: shutdown.clone(),
         timings,
+        storage: repository,
         attachments: attachment_store,
         sidekick_workspace,
         // One read of a path is outstanding at once whatever the limit, so
@@ -3266,6 +3408,7 @@ async fn started(
             standing: registry_standing,
         },
         outlines_served,
+        visual_previews,
         task,
         #[cfg(test)]
         operations: tested_operations,
@@ -4703,6 +4846,26 @@ fn served_routes(state: Option<&AppState>) -> Routes<AppState> {
                 .post("/v1/sessions/{session_id}/compact", compact_session)
                 .get("/v1/sessions/{session_id}/context", context_breakdown)
                 .get(FILE_CHANGE_DIFFS_PATH, file_change_diffs)
+                .get(
+                    crate::protocol::SESSION_VISUAL_PATH,
+                    visuals::fetch_visual_summary,
+                )
+                .get(
+                    crate::protocol::SESSION_VISUAL_STILL_PATH,
+                    visuals::fetch_visual_still,
+                )
+                .get(
+                    crate::protocol::SESSION_VISUAL_DOCUMENT_PATH,
+                    visuals::fetch_visual_document,
+                )
+                .get(
+                    crate::protocol::SESSION_VISUAL_ASSET_PATH,
+                    visuals::fetch_visual_asset,
+                )
+                .get(
+                    crate::protocol::SESSION_VISUAL_EXPORT_PATH,
+                    visuals::fetch_visual_export,
+                )
                 .get(
                     crate::protocol::BROKERED_READING_PATH,
                     brokered::read_brokered_subagent,

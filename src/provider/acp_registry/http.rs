@@ -45,7 +45,7 @@ impl RegistryHttp {
 
     /// Whether `url` may be fetched: over HTTPS, or over HTTP from loopback for a test.
     pub(crate) fn admits(&self, url: &Url) -> bool {
-        admits(url, self.inner.loopback_fixtures)
+        crate::outbound_tls::admits_outbound_url(url, self.inner.loopback_fixtures)
     }
 
     pub(crate) async fn client(&self) -> Result<&reqwest::Client, String> {
@@ -53,49 +53,19 @@ impl RegistryHttp {
         self.inner
             .client
             .get_or_try_init(|| async move {
-                tokio::task::spawn_blocking(move || build(loopback_fixtures))
-                    .await
-                    .map_err(|error| error.to_string())?
+                tokio::task::spawn_blocking(move || {
+                    crate::outbound_tls::build_outbound_http_client(
+                        "the ACP Registry",
+                        loopback_fixtures,
+                        MOST_REDIRECTS,
+                        None,
+                        None,
+                    )
+                })
+                .await
+                .map_err(|error| error.to_string())?
             })
             .await
-    }
-}
-
-fn build(loopback_fixtures: bool) -> Result<reqwest::Client, String> {
-    let redirects = reqwest::redirect::Policy::custom(move |attempt| {
-        if attempt.previous().len() >= MOST_REDIRECTS {
-            attempt.error("it redirected too many times")
-        } else if !admits(attempt.url(), loopback_fixtures) {
-            attempt.error("it redirected away from HTTPS")
-        } else {
-            attempt.follow()
-        }
-    });
-    let builder = reqwest::Client::builder()
-        .use_preconfigured_tls(crate::outbound_tls::platform_tls_config("the ACP Registry"))
-        .redirect(redirects);
-    let builder = if loopback_fixtures {
-        builder.no_proxy()
-    } else {
-        builder
-    };
-    builder.build().map_err(|error| error.to_string())
-}
-
-fn admits(url: &Url, loopback_fixtures: bool) -> bool {
-    match url.scheme() {
-        "https" => true,
-        "http" => {
-            loopback_fixtures
-                && url.host_str().is_some_and(|host| {
-                    let host = host.trim_start_matches('[').trim_end_matches(']');
-                    host.eq_ignore_ascii_case("localhost")
-                        || host
-                            .parse::<std::net::IpAddr>()
-                            .is_ok_and(|address| address.is_loopback())
-                })
-        }
-        _ => false,
     }
 }
 
@@ -103,7 +73,7 @@ fn admits(url: &Url, loopback_fixtures: bool) -> bool {
 mod tests {
     use reqwest::Url;
 
-    use super::admits;
+    use crate::outbound_tls::admits_outbound_url as admits;
 
     #[test]
     fn https_alone_is_admitted_but_loopback_for_a_test() {

@@ -55,7 +55,7 @@ import UIKit
   /// The rows of the Message whose Markdown is `markdown`, as the core cuts it.
   private static func rows(_ markdown: String) -> [(row: ConversationRow, markdown: String)] {
     agentMessageItems(message: "message", markdown: markdown, model: nil).compactMap { item in
-      guard case .agentBlock(_, _, _, let markdown, _) = item.kind else { return nil }
+      guard case .agentBlock(_, _, _, let markdown, _, _) = item.kind else { return nil }
       return (.item(item), markdown)
     }
   }

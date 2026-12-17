@@ -996,7 +996,7 @@ private func blockRows(_ markdown: String, of message: String = "m") -> [Convers
     let items = FakeConversation.items(.settled).suffix(5)
     #expect(items.map(\.id) == (0..<5).map { "answer#\($0)" })
     let models = items.map { item -> String? in
-      if case .agentBlock(_, _, _, _, let model) = item.kind { model } else { "not a block" }
+      if case .agentBlock(_, _, _, _, let model, _) = item.kind { model } else { "not a block" }
     }
     #expect(models == ["auto · gpt-5.5", nil, nil, nil, nil])
   }
@@ -1261,6 +1261,7 @@ private final class CountedSession: OpenedSession {
   func decline(_ questionnaire: String) async throws(ActError) { try await opened.decline(questionnaire) }
   func dismiss() { opened.dismiss() }
   func review() { opened.review() }
+  func messageMarkdown(_ message: String) -> String? { opened.messageMarkdown(message) }
 }
 
 @Suite @MainActor struct AsideTests {

@@ -15,7 +15,7 @@ pub(crate) const IDENTITY_SIGN_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const BUSY_RETRY_BACKOFF: Duration = Duration::from_millis(20);
 /// How many times a signature is asked of a chip answering that it is busy
 /// before the signature fails.
-#[cfg_attr(not(any(windows, target_os = "linux", test)), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub(super) const BUSY_ATTEMPTS: usize = 3;
 
 /// How a hardware-backed key signs: how long a signature may take, and how
@@ -37,7 +37,7 @@ impl Default for HardwareSigning {
 
 /// A platform's handle to one hardware-backed key component, held on its
 /// dedicated signing thread.
-#[cfg_attr(not(any(windows, target_os = "linux", test)), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub(crate) trait SigningHandle: Send + 'static {
     /// The ASN.1 DER ECDSA signature by the key of the SHA-256 digest of
     /// `message`.
@@ -64,7 +64,7 @@ pub(crate) enum HandleFailure {
 /// Waits for a chip that answered busy `attempts` times so far before it is
 /// asked again: `backoff` for each time, so a chip busy for longer is left
 /// longer.
-#[cfg_attr(not(any(windows, target_os = "linux", test)), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub(super) fn wait_out_busy(backoff: Duration, attempts: usize) {
     thread::sleep(backoff * u32::try_from(attempts).unwrap_or(u32::MAX));
 }

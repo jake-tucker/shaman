@@ -666,6 +666,65 @@ fn unpack_zip(
     Ok(())
 }
 
+/// Validates every entry of a `.zip` archive against path containment, link
+/// containment, entry count, and declared uncompressed size bounds without
+/// writing to disk. Used before delegating extraction to macOS `ditto`.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn validate_zip(download: &Path, bounds: UnpackBounds) -> Result<(), UnpackFailure> {
+    let file = fs::File::open(download).map_err(io_failure)?;
+    let unreadable = |error: zip::result::ZipError| UnpackFailure::Unreadable(error.to_string());
+    let mut archive = zip::ZipArchive::new(io::BufReader::new(file)).map_err(unreadable)?;
+    let mut budget = Budget::new(bounds);
+    let mut symlink_spots: HashSet<PathBuf> = HashSet::new();
+    let mut total_uncompressed = 0u64;
+
+    for index in 0..archive.len() {
+        budget.entry()?;
+        let mut entry = archive.by_index(index).map_err(unreadable)?;
+        let named = entry.name_raw().escape_ascii().to_string();
+        let raw = entry.name_raw();
+        let absolute = raw.starts_with(b"/") || raw.starts_with(b"\\") || raw.get(1) == Some(&b':');
+        let Some(inside) = entry
+            .enclosed_name()
+            .filter(|_| !absolute)
+            .and_then(|path| contained(&path))
+        else {
+            return Err(UnpackFailure::Escapes(named));
+        };
+        if inside.as_os_str().is_empty() {
+            continue;
+        }
+
+        let mut prefix = PathBuf::new();
+        for component in inside.components() {
+            prefix.push(component);
+            if symlink_spots.contains(&link_spot(&prefix)) {
+                return Err(UnpackFailure::Escapes(named));
+            }
+        }
+
+        if entry.is_symlink() {
+            let mut target = String::new();
+            (&mut entry)
+                .take(MOST_LINK_TARGET_BYTES + 1)
+                .read_to_string(&mut target)
+                .map_err(|error| UnpackFailure::Unreadable(error.to_string()))?;
+            if target.len() as u64 > MOST_LINK_TARGET_BYTES
+                || !link_target_stays_inside(&inside, &target)
+            {
+                return Err(UnpackFailure::Escapes(named));
+            }
+            symlink_spots.insert(link_spot(&inside));
+        } else if !entry.is_dir() {
+            total_uncompressed = total_uncompressed.saturating_add(entry.size());
+            if total_uncompressed > bounds.most_bytes {
+                return Err(UnpackFailure::TooLarge(bounds.most_bytes));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The executable `command` names within `root`, which must be a file there, reached through
 /// links that stay within it. Made executable on Unix.
 pub(crate) fn locate_command(root: &Path, command: &Path) -> Result<PathBuf, UnpackFailure> {
@@ -1335,5 +1394,31 @@ mod tests {
         assert!(matches!(zip.result, Err(UnpackFailure::Unreadable(_))));
         let tar = unpacked(ArchiveKind::TarGz, b"not gzip", "tool");
         assert!(matches!(tar.result, Err(UnpackFailure::Unreadable(_))));
+    }
+
+    #[test]
+    fn validate_zip_accepts_contained_archives_and_refuses_escapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = dir.path().join("good.zip");
+        std::fs::write(&good, fixtures::zip(&[Item::File("pkg/bin", PROGRAM)])).unwrap();
+        assert_eq!(super::validate_zip(&good, BOUNDS), Ok(()));
+
+        let escape = dir.path().join("escape.zip");
+        std::fs::write(&escape, fixtures::zip(&[Item::File("../outside", PROGRAM)])).unwrap();
+        assert!(matches!(
+            super::validate_zip(&escape, BOUNDS),
+            Err(UnpackFailure::Escapes(_))
+        ));
+
+        let symlink_escape = dir.path().join("symlink.zip");
+        std::fs::write(
+            &symlink_escape,
+            fixtures::zip(&[Item::Symlink("pkg/link", "../../outside")]),
+        )
+        .unwrap();
+        assert!(matches!(
+            super::validate_zip(&symlink_escape, BOUNDS),
+            Err(UnpackFailure::Escapes(_))
+        ));
     }
 }

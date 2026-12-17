@@ -693,6 +693,7 @@ impl SessionStoreState {
                 brokered,
                 watches: HashMap::new(),
                 subagent_waits: Vec::new(),
+                visual_preview_progress: Vec::new(),
                 work_interrupted_at: None,
                 stopped_by_ancestor: None,
                 held_reports: Default::default(),

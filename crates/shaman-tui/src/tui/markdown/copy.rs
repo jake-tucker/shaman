@@ -14,13 +14,50 @@ use crate::protocol::TextSelectionPlainText;
 pub(crate) struct SourceRange {
     node: usize,
     range: Range<usize>,
+    /// True when a painted replacement (such as a rendered Mermaid diagram)
+    /// represents `range` atomically rather than mapping byte-for-byte.
+    whole: bool,
 }
 
 impl SourceRange {
+    fn new(node: usize, range: Range<usize>) -> Self {
+        Self {
+            node,
+            range,
+            whole: false,
+        }
+    }
+
+    pub(crate) fn whole(&self) -> Self {
+        Self {
+            node: self.node,
+            range: self.range.clone(),
+            whole: true,
+        }
+    }
+
+    pub(crate) const fn is_whole(&self) -> bool {
+        self.whole
+    }
+
+    pub(crate) const fn node(&self) -> usize {
+        self.node
+    }
+
+    pub(crate) fn extend_to(&mut self, other: &Self) {
+        if self.node == other.node {
+            self.range.end = self.range.end.max(other.range.end);
+        }
+    }
+
     pub(crate) fn slice(&self, range: Range<usize>) -> Self {
+        if self.whole {
+            return self.clone();
+        }
         Self {
             node: self.node,
             range: self.range.start + range.start..self.range.start + range.end,
+            whole: false,
         }
     }
 }
@@ -137,10 +174,7 @@ impl Builder {
         if matches!(event, Event::Rule) {
             let text = "─".repeat(usize::from(content_width));
             let node = self.add(Kind::Rule, &text);
-            return Some(SourceRange {
-                node,
-                range: 0..text.len(),
-            });
+            return Some(SourceRange::new(node, 0..text.len()));
         }
         let (kind, text) = match event {
             Event::Start(tag) => {
@@ -191,7 +225,7 @@ impl Builder {
             Event::End(end) => {
                 let source = if matches!(end, pulldown_cmark::TagEnd::TableCell) {
                     let node = self.add(Kind::CellBoundary, " | ");
-                    Some(SourceRange { node, range: 0..3 })
+                    Some(SourceRange::new(node, 0..3))
                 } else {
                     None
                 };
@@ -208,10 +242,7 @@ impl Builder {
                 let number = super::footnote_number(&self.footnote_numbers, label.as_ref());
                 let text = format!("[{number}]");
                 let node = self.add(Kind::FootnoteReference(label.to_string()), &text);
-                return Some(SourceRange {
-                    node,
-                    range: 0..text.len(),
-                });
+                return Some(SourceRange::new(node, 0..text.len()));
             }
             Event::TaskListMarker(checked) => {
                 let item = self
@@ -234,10 +265,7 @@ impl Builder {
             let node = &mut self.document.nodes[parent];
             let start = node.text.len();
             node.text.push_str(text);
-            return Some(SourceRange {
-                node: parent,
-                range: start..node.text.len(),
-            });
+            return Some(SourceRange::new(parent, start..node.text.len()));
         }
         // The parser splits one run of prose at every character that might have
         // been syntax. Whether it needs escaping depends on what stands beside
@@ -249,16 +277,10 @@ impl Builder {
             let node = &mut self.document.nodes[last];
             let start = node.text.len();
             node.text.push_str(text);
-            return Some(SourceRange {
-                node: last,
-                range: start..node.text.len(),
-            });
+            return Some(SourceRange::new(last, start..node.text.len()));
         }
         let node = self.add(kind, text);
-        Some(SourceRange {
-            node,
-            range: 0..text.len(),
-        })
+        Some(SourceRange::new(node, 0..text.len()))
     }
 
     pub(super) fn finish(mut self) -> Document {
@@ -282,9 +304,25 @@ impl Document {
     /// What a Text Selection of these painted bytes offers the Clipboard. Inside
     /// one block the words stand alone, whatever `plain_text` says: only a
     /// selection of several blocks has structure a text-only paste could want.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn copy(
         &self,
         ranges: &[SourceRange],
+        single_content: bool,
+        plain_text: TextSelectionPlainText,
+    ) -> crate::tui::ClipboardContent {
+        self.copy_with_painted(ranges, &HashMap::new(), single_content, plain_text)
+    }
+
+    /// Like [`Self::copy`], with the painted text selected from any
+    /// whole-mapped node (such as a rendered Mermaid diagram) keyed by node ID.
+    /// In [`TextSelectionPlainText::Visible`] mode, those nodes copy their
+    /// painted text rather than raw source; [`TextSelectionPlainText::Markdown`]
+    /// always copies the preserved fenced Markdown.
+    pub(crate) fn copy_with_painted(
+        &self,
+        ranges: &[SourceRange],
+        painted: &HashMap<usize, String>,
         single_content: bool,
         plain_text: TextSelectionPlainText,
     ) -> crate::tui::ClipboardContent {
@@ -297,7 +335,9 @@ impl Document {
                     .push(source.range.clone());
             }
         }
+        let any_whole = ranges.iter().any(|source| source.whole);
         let code_only = single_content
+            && !any_whole
             && selected.len() == 1
             && selected
                 .keys()
@@ -314,7 +354,10 @@ impl Document {
             }
             return content;
         }
-        if single_content && let Some(block) = self.confining_block(&selected) {
+        if single_content
+            && !any_whole
+            && let Some(block) = self.confining_block(&selected)
+        {
             let mut content = crate::tui::ClipboardContent::markdown(
                 protect_block_start(
                     self.block_content(block, |id| self.fragment(id, &selected, false)),
@@ -322,20 +365,31 @@ impl Document {
                 false,
             );
             content.text = crate::tui::selection::copy_text(
-                &self.block_content(block, |id| self.visible(id, &selected)),
+                &self.block_content(block, |id| self.visible(id, &selected, painted)),
             );
             if self.reads_in_one_style(&selected) {
                 content.html = None;
             }
             return content;
         }
+        if plain_text == TextSelectionPlainText::Visible
+            && single_content
+            && any_whole
+            && selected.len() == 1
+        {
+            let text = crate::tui::selection::copy_text(
+                &self.visible(0, &selected, painted).unwrap_or_default(),
+            );
+            return crate::tui::ClipboardContent::from(text);
+        }
         let mut content = crate::tui::ClipboardContent::markdown(
             self.fragment(0, &selected, false).unwrap_or_default(),
             false,
         );
         if plain_text == TextSelectionPlainText::Visible {
-            content.text =
-                crate::tui::selection::copy_text(&self.visible(0, &selected).unwrap_or_default());
+            content.text = crate::tui::selection::copy_text(
+                &self.visible(0, &selected, painted).unwrap_or_default(),
+            );
         }
         content
     }
@@ -465,12 +519,20 @@ impl Document {
     /// The selected words as the reader sees them, without the Chrome around
     /// them. An ordered list's numbers, a task's checkbox and a footnote's
     /// number stay, since they say something the words alone do not.
-    fn visible(&self, id: usize, selected: &BTreeMap<usize, Vec<Range<usize>>>) -> Option<String> {
+    fn visible(
+        &self,
+        id: usize,
+        selected: &BTreeMap<usize, Vec<Range<usize>>>,
+        painted: &HashMap<usize, String>,
+    ) -> Option<String> {
         let node = &self.nodes[id];
         if matches!(node.kind, Kind::Break) && is_between_selected(id, selected) {
             return Some("\n".into());
         }
         if let Some(ranges) = selected.get(&id) {
+            if let Some(text) = painted.get(&id) {
+                return Some(text.trim_end_matches('\n').into());
+            }
             let text = selected_text(node, ranges);
             return Some(match node.kind {
                 Kind::Code(_) => text.trim_end_matches('\n').into(),
@@ -480,7 +542,7 @@ impl Document {
                 _ => text,
             });
         }
-        let children = self.selected_children(node, |child| self.visible(child, selected));
+        let children = self.selected_children(node, |child| self.visible(child, selected, painted));
         if children.is_empty() {
             return None;
         }
@@ -511,7 +573,8 @@ impl Document {
                 .join("\n"),
             Kind::FootnoteDefinition(_, number) => format!("[{number}] {}", blocks()),
             Kind::Table(_) => {
-                let (rows, columns) = self.table_rows(node, |cell| self.visible(cell, selected));
+                let (rows, columns) =
+                    self.table_rows(node, |cell| self.visible(cell, selected, painted));
                 rows.iter()
                     .map(|(_, cells)| table_row_cells(cells, &columns).join("\t"))
                     .collect::<Vec<_>>()
@@ -792,8 +855,10 @@ fn selected_text(node: &Node, ranges: &[Range<usize>]) -> String {
         if range.start > end && node.text[end..range.start].chars().all(char::is_whitespace) {
             text.push_str(&node.text[end..range.start]);
         }
-        text.push_str(&node.text[range.start.max(end)..range.end]);
-        end = range.end;
+        if range.end > end {
+            text.push_str(&node.text[range.start.max(end)..range.end]);
+            end = range.end;
+        }
     }
     text
 }

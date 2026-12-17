@@ -7,7 +7,7 @@ use crate::chord::Platform;
 /// answered to them (plus `QueuedPromptsOpen`, promoted from a bare leader
 /// binding): the command, whether its key follows the Leader, the key, and how
 /// a reader is told it.
-const TERMINAL_BINDINGS: [(SemanticCommandId, bool, Chord, &str); 24] = [
+const TERMINAL_BINDINGS: [(SemanticCommandId, bool, Chord, &str); 25] = [
     (
         SemanticCommandId::ApprovalPostureCycle,
         false,
@@ -151,6 +151,12 @@ const TERMINAL_BINDINGS: [(SemanticCommandId, bool, Chord, &str); 24] = [
         true,
         Chord::plain('c'),
         "Ctrl+X C",
+    ),
+    (
+        SemanticCommandId::DiagramSourceToggle,
+        true,
+        Chord::plain('d'),
+        "Ctrl+X D",
     ),
 ];
 
@@ -657,6 +663,29 @@ fn only_what_opens_over_the_issues_browser_leaves_it_standing() {
             SemanticCommandId::WorkspaceList,
             SemanticCommandId::MetricsRefresh,
             SemanticCommandId::MetricsClose,
+            SemanticCommandId::DiagramExpand,
+            SemanticCommandId::DiagramSourceToggle,
+            SemanticCommandId::DiagramCopySource,
+            SemanticCommandId::DiagramCopyImage,
+            SemanticCommandId::DiagramSaveSvg,
+            SemanticCommandId::DiagramSavePng,
+            SemanticCommandId::DiagramViewerZoomIn,
+            SemanticCommandId::DiagramViewerZoomOut,
+            SemanticCommandId::DiagramViewerFit,
+            SemanticCommandId::DiagramViewerReset,
+            SemanticCommandId::DiagramViewerClose,
+            SemanticCommandId::VisualOpen,
+            SemanticCommandId::VisualActivate,
+            SemanticCommandId::VisualRestart,
+            SemanticCommandId::VisualFocus,
+            SemanticCommandId::VisualFocusRelease,
+            SemanticCommandId::VisualCopyDescription,
+            SemanticCommandId::VisualViewerClose,
+            SemanticCommandId::VisualSaveHtml,
+            SemanticCommandId::VisualViewSource,
+            SemanticCommandId::VisualCopySource,
+            SemanticCommandId::VisualCopyImage,
+            SemanticCommandId::VisualSavePng,
         ])
     );
 }
@@ -716,6 +745,27 @@ fn client_only_commands_declare_their_client() {
         SemanticCommandId::TranscriptFocus,
         SemanticCommandId::SettingsRowDetailsToggle,
         SemanticCommandId::SettingsRowKeyCopy,
+        SemanticCommandId::DiagramExpand,
+        SemanticCommandId::DiagramCopySource,
+        SemanticCommandId::DiagramCopyImage,
+        SemanticCommandId::DiagramSaveSvg,
+        SemanticCommandId::DiagramSavePng,
+        SemanticCommandId::DiagramViewerZoomIn,
+        SemanticCommandId::DiagramViewerZoomOut,
+        SemanticCommandId::DiagramViewerFit,
+        SemanticCommandId::DiagramViewerReset,
+        SemanticCommandId::DiagramViewerClose,
+        SemanticCommandId::VisualOpen,
+        SemanticCommandId::VisualActivate,
+        SemanticCommandId::VisualRestart,
+        SemanticCommandId::VisualFocus,
+        SemanticCommandId::VisualFocusRelease,
+        SemanticCommandId::VisualCopyDescription,
+        SemanticCommandId::VisualViewerClose,
+        SemanticCommandId::VisualViewSource,
+        SemanticCommandId::VisualCopySource,
+        SemanticCommandId::VisualCopyImage,
+        SemanticCommandId::VisualSavePng,
     ]
     .into_iter()
     .collect();

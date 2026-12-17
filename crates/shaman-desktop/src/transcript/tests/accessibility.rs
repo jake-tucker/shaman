@@ -636,6 +636,7 @@ fn accessibility_tree_reports_every_row_kind_roles_names_states_and_positions() 
             pictures: vec![PictureOutcome::kept(image_descriptor(tool_img))],
             read: None,
             status: ActivityStatus::Completed,
+            progress: None,
         },
     );
     let streaming_msg_id = MessageId::new();

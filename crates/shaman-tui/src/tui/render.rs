@@ -110,6 +110,7 @@ use super::{
     transcript::{TranscriptModelNames, TranscriptView, client_error_lines, model_display_name},
     unreachable_reason,
     usage::compact_count,
+    visual_preview::ReservedVisual,
     workspace_picker::{WorkspacePickerMenuGeometry, WorkspacePickerRowKind, WorkspaceRow},
     wrapped_text::WrappedText,
 };
@@ -217,9 +218,10 @@ pub(super) fn render_with_slots(
     state.work.forget_frame();
     // A frame without an editable composer must leave no pointer target.
     state.composer_carets.forget_frame();
-    // Strips are reserved, covered, and drawn anew by every frame, and a
-    // thumbnail's click target is wherever the last frame drew it.
+    // Strips and visual stills are reserved, covered, and drawn anew by every
+    // frame, and a thumbnail's click target is wherever the last frame drew it.
     state.attachment_previews.begin_frame();
+    state.visual_previews.begin_frame();
     // The Subagent Picker's rows are pointable, so its record of where they
     // were drawn starts over with the frame as well.
     state.subagent_picker.forget_frame();
@@ -652,9 +654,13 @@ fn render_overlays(
             state.text_selection.set(None);
         }
     }
-    // Last, over everything else the frame drew: a thumbnail goes only where
-    // nothing did, since a cell written over an image corrupts it.
+    // Last, over everything else the frame drew: a thumbnail or visual still
+    // goes only where nothing else did, since a cell written over an image
+    // corrupts it.
     state.attachment_previews.draw(frame.buffer_mut(), theme);
+    state
+        .visual_previews
+        .draw(frame.buffer_mut(), &state.attachment_previews.covers());
 }
 
 /// Draws configuration and runtime fallback Notices above whichever view is
@@ -8996,6 +9002,7 @@ fn render_session_surface(
         maximum_scroll,
         message_starts: transcript_view.message_starts().to_vec(),
         unit_starts: transcript_view.unit_starts().to_vec(),
+        diagram_toggles: transcript_view.diagram_toggles().to_vec(),
         content_top: transcript_area.y.saturating_add(border_rows),
         content_rows: transcript_area.height.saturating_sub(border_rows),
         content_left: transcript_area.x,
@@ -9041,6 +9048,22 @@ fn render_session_surface(
                 width: strip.width,
                 viewport,
                 strip: strip.strip.clone(),
+            });
+        }
+    }
+    for visual in &window.visuals {
+        state
+            .visual_previews
+            .want(&visual.visual_id, visual.columns, visual.rows);
+        if visual.ready {
+            state.visual_previews.reserve(ReservedVisual {
+                top: i32::from(content_top)
+                    .saturating_add(i32::try_from(visual.top).unwrap_or(i32::MIN)),
+                left: transcript_area.x.saturating_add(visual.left),
+                columns: visual.columns,
+                rows: visual.rows,
+                viewport,
+                visual_id: visual.visual_id.clone(),
             });
         }
     }

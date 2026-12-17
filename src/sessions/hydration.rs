@@ -606,6 +606,7 @@ pub(super) fn restored_record(
         selection_retry_prompt: None,
         watches: Default::default(),
         subagent_waits: Vec::new(),
+        visual_preview_progress: Vec::new(),
         work_interrupted_at: None,
         stopped_by_ancestor: None,
         held_reports: Default::default(),
@@ -661,6 +662,7 @@ impl SessionRecord {
             brokered: _,
             watches,
             subagent_waits,
+            visual_preview_progress,
             work_interrupted_at,
             stopped_by_ancestor,
             held_reports,
@@ -696,6 +698,7 @@ impl SessionRecord {
         self.server_watches = server_watches;
         self.pull_request_closings = pull_request_closings;
         self.subagent_waits = subagent_waits;
+        self.visual_preview_progress = visual_preview_progress;
         self.work_interrupted_at = work_interrupted_at;
         self.stopped_by_ancestor = stopped_by_ancestor;
         self.held_reports = held_reports;

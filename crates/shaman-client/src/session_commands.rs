@@ -10,7 +10,7 @@
 
 use std::{fmt::Display, future::Future, path::Path, sync::Arc, time::Duration};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use bytes::Bytes;
 use http::{Method, header::CONTENT_TYPE};
 use http_body_util::BodyExt;
@@ -1000,6 +1000,154 @@ impl SessionCommands {
         }
     }
 
+    /// Lightweight metadata for one published visual owned by `session_id`
+    /// (without raw HTML or still PNG bytes), bounded to
+    /// [`crate::protocol::MAX_PUBLISHED_VISUAL_BYTES`].
+    pub async fn fetch_visual_summary(
+        &self,
+        session_id: SessionId,
+        visual_id: &crate::protocol::VisualId,
+    ) -> Result<crate::protocol::PublishedVisualSummary> {
+        let path = crate::protocol::session_visual_path(session_id, visual_id);
+        self.within_attachment_deadline("Published visual summary", async move {
+            let response = self
+                .send(bodiless(Method::GET, &path)?, "Published visual summary")
+                .await?;
+            if !response.status().is_success() {
+                return Err(decode_api_error(response, "Published visual summary").await);
+            }
+            let body = read_body_bounded(
+                response,
+                crate::protocol::MAX_PUBLISHED_VISUAL_BYTES,
+                "Published visual summary",
+                "the fetched visual summary exceeds the published visual size limit",
+            )
+            .await?;
+            serde_json::from_slice(&body).context("decode Published visual summary response")
+        })
+        .await
+    }
+
+    /// Fetches the captured still preview bytes for one published visual owned
+    /// by `session_id`, bounded to [`crate::protocol::MAX_PUBLISHED_VISUAL_BYTES`].
+    pub async fn fetch_visual_still(
+        &self,
+        session_id: SessionId,
+        visual_id: &crate::protocol::VisualId,
+    ) -> Result<(String, Vec<u8>)> {
+        let path = crate::protocol::session_visual_still_path(session_id, visual_id);
+        self.within_attachment_deadline("Published visual still fetch", async move {
+            let response = self
+                .send(
+                    bodiless(Method::GET, &path)?,
+                    "Published visual still fetch",
+                )
+                .await?;
+            if !response.status().is_success() {
+                return Err(decode_api_error(response, "Published visual still fetch").await);
+            }
+            typed_bytes(
+                response,
+                crate::protocol::MAX_PUBLISHED_VISUAL_BYTES,
+                "Published visual still fetch",
+                "the fetched visual still exceeds the published visual size limit",
+            )
+            .await
+        })
+        .await
+    }
+
+    /// Fetches the immutable authored HTML document bytes for one published
+    /// visual owned by `session_id`, bounded to
+    /// [`crate::protocol::MAX_PUBLISHED_VISUAL_BYTES`].
+    pub async fn fetch_visual_document(
+        &self,
+        session_id: SessionId,
+        visual_id: &crate::protocol::VisualId,
+    ) -> Result<(String, Vec<u8>)> {
+        let path = crate::protocol::session_visual_document_path(session_id, visual_id);
+        self.within_attachment_deadline("Published visual document fetch", async move {
+            let response = self
+                .send(
+                    bodiless(Method::GET, &path)?,
+                    "Published visual document fetch",
+                )
+                .await?;
+            if !response.status().is_success() {
+                return Err(decode_api_error(response, "Published visual document fetch").await);
+            }
+            typed_bytes(
+                response,
+                crate::protocol::MAX_PUBLISHED_VISUAL_BYTES,
+                "Published visual document fetch",
+                "the fetched visual document exceeds the published visual size limit",
+            )
+            .await
+        })
+        .await
+    }
+
+    /// Fetches one captured asset bound to `(session_id, visual_id)` under
+    /// `content_hash`, bounded to [`crate::protocol::MAX_PUBLISHED_VISUAL_BYTES`].
+    pub async fn fetch_visual_asset(
+        &self,
+        session_id: SessionId,
+        visual_id: &crate::protocol::VisualId,
+        content_hash: &str,
+    ) -> Result<(String, Vec<u8>)> {
+        let encoded_hash = segment(content_hash);
+        let path = crate::protocol::session_visual_asset_path(session_id, visual_id, &encoded_hash);
+        self.within_attachment_deadline("Published visual asset fetch", async move {
+            let response = self
+                .send(
+                    bodiless(Method::GET, &path)?,
+                    "Published visual asset fetch",
+                )
+                .await?;
+            if !response.status().is_success() {
+                return Err(decode_api_error(response, "Published visual asset fetch").await);
+            }
+            typed_bytes(
+                response,
+                crate::protocol::MAX_PUBLISHED_VISUAL_BYTES,
+                "Published visual asset fetch",
+                "the fetched visual asset exceeds the published visual size limit",
+            )
+            .await
+        })
+        .await
+    }
+
+    /// Fetches a single self-contained offline standalone HTML export for one
+    /// published visual owned by `session_id`, bounded to
+    /// [`crate::protocol::MAX_EXPORTED_VISUAL_HTML_BYTES`].
+    pub async fn fetch_visual_export(
+        &self,
+        session_id: SessionId,
+        visual_id: &crate::protocol::VisualId,
+    ) -> Result<(String, Vec<u8>)> {
+        let path = crate::protocol::session_visual_export_path(session_id, visual_id);
+        self.within_attachment_deadline("Published visual HTML export fetch", async move {
+            let response = self
+                .send(
+                    bodiless(Method::GET, &path)?,
+                    "Published visual HTML export fetch",
+                )
+                .await?;
+            if !response.status().is_success() {
+                return Err(decode_api_error(response, "Published visual HTML export fetch").await);
+            }
+            typed_bytes(
+                response,
+                crate::protocol::MAX_EXPORTED_VISUAL_HTML_BYTES,
+                "Published visual HTML export fetch",
+                "the fetched standalone HTML export exceeds the visual export size limit",
+            )
+            .await
+        })
+        .await
+    }
+
     pub async fn delete_session(&self, session_id: SessionId) -> Result<()> {
         let response = self
             .send(
@@ -1249,6 +1397,22 @@ impl std::fmt::Display for NotReached {
 
 impl std::error::Error for NotReached {}
 
+/// A fetched response exceeded the client's byte bound for its kind and was
+/// aborted before reading further.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PayloadTooLarge {
+    pub limit: usize,
+    pub message: String,
+}
+
+impl std::fmt::Display for PayloadTooLarge {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for PayloadTooLarge {}
+
 /// A transport's `failure` as a command's error: one it answered in a
 /// Server's place is [`NotReached`], and any other is the refusal it says,
 /// as a Pairing's, answered for a Remote, is today through the proxy.
@@ -1347,6 +1511,38 @@ async fn read_body(response: TransportResponse) -> Result<Bytes> {
         .to_bytes())
 }
 
+async fn read_body_bounded(
+    response: TransportResponse,
+    limit: usize,
+    operation: &str,
+    too_large: &str,
+) -> Result<Vec<u8>> {
+    if content_length(&response).is_some_and(|length| length > limit as u64) {
+        return Err(anyhow::Error::new(PayloadTooLarge {
+            limit,
+            message: too_large.to_owned(),
+        }));
+    }
+    let mut body = response.into_body();
+    let mut bytes = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let frame = frame
+            .map_err(|error| anyhow!(error))
+            .with_context(|| format!("read what {operation} answered"))?;
+        let Ok(chunk) = frame.into_data() else {
+            continue;
+        };
+        if bytes.len() + chunk.len() > limit {
+            return Err(anyhow::Error::new(PayloadTooLarge {
+                limit,
+                message: too_large.to_owned(),
+            }));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 /// The type `response` says its body is, and the body, refused as it arrives
 /// once past `limit` bytes rather than read to its end: what `operation`
 /// reads, and `too_large` says it is when it is.
@@ -1362,23 +1558,7 @@ async fn typed_bytes(
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| anyhow!("{operation} answered without a content type"))?
         .to_owned();
-    if content_length(&response).is_some_and(|length| length > limit as u64) {
-        bail!("{too_large}");
-    }
-    let mut body = response.into_body();
-    let mut bytes = Vec::new();
-    while let Some(frame) = body.frame().await {
-        let frame = frame
-            .map_err(|error| anyhow!(error))
-            .with_context(|| format!("read what {operation} answered"))?;
-        let Ok(chunk) = frame.into_data() else {
-            continue;
-        };
-        if bytes.len() + chunk.len() > limit {
-            bail!("{too_large}");
-        }
-        bytes.extend_from_slice(&chunk);
-    }
+    let bytes = read_body_bounded(response, limit, operation, too_large).await?;
     Ok((mime_type, bytes))
 }
 
@@ -1859,6 +2039,162 @@ mod tests {
         assert!(
             format!("{error:#}").contains("nothing answered"),
             "{error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn visual_fetches_accept_payloads_beyond_picture_limit_and_refuse_above_visual_limit() {
+        use crate::protocol::{MAX_PUBLISHED_VISUAL_BYTES, VisualId};
+
+        let beyond_picture = MAX_PICTURE_BYTES + 4096;
+        let session_id = SessionId::new();
+        let beyond_id = VisualId::parse("vis_beyond_picture_limit").unwrap();
+        let exact_id = VisualId::parse("vis_exact_visual_limit").unwrap();
+        let over_id = VisualId::parse("vis_over_visual_limit").unwrap();
+        let streamed_over_id = VisualId::parse("vis_streamed_over_visual_limit").unwrap();
+        let older_id = VisualId::parse("vis_older_server").unwrap();
+        let missing_id = VisualId::parse("vis_missing").unwrap();
+
+        let commands = SessionCommands::new(
+            Answering::new(move |request| async move {
+                let path = request.uri().path().to_owned();
+                let answered = |content_type: &'static str, body: ResponseBody| {
+                    Ok(http::Response::builder()
+                        .header(CONTENT_TYPE, content_type)
+                        .body(body)
+                        .unwrap())
+                };
+                if path.contains("vis_beyond_picture_limit") {
+                    if path.ends_with("/document") {
+                        answered(
+                            "text/html; charset=utf-8",
+                            full_body(vec![b'a'; beyond_picture]),
+                        )
+                    } else if path.ends_with("/still") {
+                        answered("image/png", full_body(vec![0_u8; beyond_picture]))
+                    } else {
+                        answered(
+                            "application/javascript",
+                            full_body(vec![b'x'; beyond_picture]),
+                        )
+                    }
+                } else if path.contains("vis_exact_visual_limit") {
+                    answered(
+                        "text/html; charset=utf-8",
+                        full_body(vec![b'b'; MAX_PUBLISHED_VISUAL_BYTES]),
+                    )
+                } else if path.contains("vis_over_visual_limit") {
+                    if path.ends_with("/document") {
+                        answered(
+                            "text/html; charset=utf-8",
+                            full_body(vec![b'c'; MAX_PUBLISHED_VISUAL_BYTES + 1]),
+                        )
+                    } else {
+                        answered(
+                            "application/json",
+                            full_body(vec![b' '; MAX_PUBLISHED_VISUAL_BYTES + 1]),
+                        )
+                    }
+                } else if path.contains("vis_streamed_over_visual_limit") {
+                    let chunks = (0..=MAX_PUBLISHED_VISUAL_BYTES / 65_536)
+                        .map(|_| Bytes::from(vec![b'd'; 65_536]));
+                    answered("image/png", streamed(futures_util::stream::iter(chunks)))
+                } else if path.contains("vis_older_server") {
+                    Ok(http::Response::builder()
+                        .status(http::StatusCode::NOT_FOUND)
+                        .body(full_body(Bytes::new()))
+                        .unwrap())
+                } else {
+                    let body = serde_json::to_vec(&SessionError::new(
+                        SessionErrorCode::VisualNotFound,
+                        "Visual is not stored in this session",
+                    ))
+                    .unwrap();
+                    Ok(http::Response::builder()
+                        .status(http::StatusCode::NOT_FOUND)
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(full_body(body))
+                        .unwrap())
+                }
+            }),
+            timings(),
+        );
+
+        let (doc_mime, doc_bytes) = commands
+            .fetch_visual_document(session_id, &beyond_id)
+            .await
+            .expect("visual document past picture limit succeeds");
+        assert_eq!(doc_mime, "text/html; charset=utf-8");
+        assert_eq!(doc_bytes.len(), beyond_picture);
+
+        let (still_mime, still_bytes) = commands
+            .fetch_visual_still(session_id, &beyond_id)
+            .await
+            .expect("visual still past picture limit succeeds");
+        assert_eq!(still_mime, "image/png");
+        assert_eq!(still_bytes.len(), beyond_picture);
+
+        let (asset_mime, asset_bytes) = commands
+            .fetch_visual_asset(session_id, &beyond_id, "abc123")
+            .await
+            .expect("visual asset past picture limit succeeds");
+        assert_eq!(asset_mime, "application/javascript");
+        assert_eq!(asset_bytes.len(), beyond_picture);
+
+        let (_, exact_bytes) = commands
+            .fetch_visual_document(session_id, &exact_id)
+            .await
+            .expect("visual document at exact 25 MiB cap succeeds");
+        assert_eq!(exact_bytes.len(), MAX_PUBLISHED_VISUAL_BYTES);
+
+        let over_doc = commands
+            .fetch_visual_document(session_id, &over_id)
+            .await
+            .expect_err("document above 25 MiB cap is refused");
+        assert_eq!(
+            over_doc.downcast_ref::<PayloadTooLarge>().map(|e| e.limit),
+            Some(MAX_PUBLISHED_VISUAL_BYTES)
+        );
+
+        let over_summary = commands
+            .fetch_visual_summary(session_id, &over_id)
+            .await
+            .expect_err("summary above 25 MiB cap is refused");
+        assert_eq!(
+            over_summary
+                .downcast_ref::<PayloadTooLarge>()
+                .map(|e| e.limit),
+            Some(MAX_PUBLISHED_VISUAL_BYTES)
+        );
+
+        let streamed_over = commands
+            .fetch_visual_still(session_id, &streamed_over_id)
+            .await
+            .expect_err("streamed still above 25 MiB cap is aborted");
+        assert_eq!(
+            streamed_over
+                .downcast_ref::<PayloadTooLarge>()
+                .map(|e| e.limit),
+            Some(MAX_PUBLISHED_VISUAL_BYTES)
+        );
+
+        let older = commands
+            .fetch_visual_still(session_id, &older_id)
+            .await
+            .expect_err("bare 404 from older server reads as ServerTooOld");
+        let older_refusal = older.downcast_ref::<SessionError>().expect("SessionError");
+        assert_eq!(older_refusal.code, SessionErrorCode::ServerTooOld);
+        assert!(older_refusal.message.contains("update Shaman there"));
+        let lowered = older_refusal.message.to_lowercase();
+        assert!(!lowered.contains("version") && !lowered.contains("floor"));
+
+        let missing = commands
+            .fetch_visual_still(session_id, &missing_id)
+            .await
+            .expect_err("structured 404 reads as VisualNotFound");
+        assert_eq!(
+            missing.downcast_ref::<SessionError>().map(|e| e.code),
+            Some(SessionErrorCode::VisualNotFound)
         );
     }
 }

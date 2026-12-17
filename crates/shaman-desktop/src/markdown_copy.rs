@@ -213,6 +213,7 @@ impl MarkdownCopyState {
 }
 
 /// Parameters for wiring copy frames onto one `rune_kit::Markdown` instance.
+#[derive(Clone, Copy)]
 pub(crate) struct CopyFrames<'a> {
     /// Outer memoized row/body key (`m-...`, `tf-...`, `issue-body`, etc.).
     pub(crate) memo_key: &'a str,
@@ -294,9 +295,31 @@ impl BlockFramer {
     }
 }
 
-/// Attaches floating top-right copy buttons to Code Blocks, `diff`/`patch` fences, and block
-/// quotes on `markdown`.
-pub(crate) fn attach_copy_frames(markdown: Markdown, frames: CopyFrames<'_>) -> Markdown {
+/// Cache key for code-block copy frames so `code_frame_key` can be composed with other framers.
+pub(crate) type CodeCopyCacheKey = (String, String, Option<usize>, bool, u64);
+
+/// Reusable code-block copy framer so another `Markdown::code_frame` owner (such as Mermaid
+/// fallback framing) can delegate ordinary code blocks without dropping their copy buttons.
+#[derive(Clone)]
+pub(crate) struct CodeCopyFramer(Rc<BlockFramer>);
+
+impl CodeCopyFramer {
+    pub(crate) fn frame_code(&self, card: El, frame: &rune_kit::CodeFrame<'_>) -> El {
+        if frame.open || frame.source.trim().is_empty() {
+            return card;
+        }
+        self.0
+            .frame(card, CopyBlockKind::Code, frame.index, frame.source)
+    }
+}
+
+/// Attaches floating top-right copy buttons to `diff`/`patch` fences and block quotes on
+/// `markdown`, returning the cache key and framer needed to wire ordinary Code Blocks inside a
+/// shared `code_frame` callback.
+pub(crate) fn attach_non_code_copy_frames(
+    markdown: Markdown,
+    frames: CopyFrames<'_>,
+) -> (Markdown, CodeCopyCacheKey, CodeCopyFramer) {
     let active_code = frames
         .active
         .and_then(|active| active.index_for(CopyBlockKind::Code));
@@ -315,20 +338,13 @@ pub(crate) fn attach_copy_frames(markdown: Markdown, frames: CopyFrames<'_>) -> 
         focusable: frames.focusable,
         kit: frames.kit.clone(),
     });
-    let code_framer = framer.clone();
+    let code_framer = CodeCopyFramer(framer.clone());
     let diff_framer = framer.clone();
     // `rune_kit::QuoteFrame` carries no block index; Rune currently builds every quote unmemoized
     // in post-order (inner quote before outer quote) on each render.
     let quote_index = Cell::new(0usize);
 
-    markdown
-        .code_frame_key(code_cache_key)
-        .code_frame(move |card, frame| {
-            if frame.open || frame.source.trim().is_empty() {
-                return card;
-            }
-            code_framer.frame(card, CopyBlockKind::Code, frame.index, frame.source)
-        })
+    let markdown = markdown
         .diff_frame(move |card, frame| {
             if frame.open || frame.source.trim().is_empty() {
                 return card;
@@ -342,7 +358,17 @@ pub(crate) fn attach_copy_frames(markdown: Markdown, frames: CopyFrames<'_>) -> 
                 return quote;
             }
             framer.frame(quote, CopyBlockKind::Quote, index, frame.text)
-        })
+        });
+    (markdown, code_cache_key, code_framer)
+}
+
+/// Attaches floating top-right copy buttons to Code Blocks, `diff`/`patch` fences, and block
+/// quotes on `markdown`.
+pub(crate) fn attach_copy_frames(markdown: Markdown, frames: CopyFrames<'_>) -> Markdown {
+    let (markdown, code_cache_key, code_framer) = attach_non_code_copy_frames(markdown, frames);
+    markdown
+        .code_frame_key(code_cache_key)
+        .code_frame(move |card, frame| code_framer.frame_code(card, frame))
 }
 
 impl Window {

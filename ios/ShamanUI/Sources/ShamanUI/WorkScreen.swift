@@ -1,6 +1,5 @@
 import ShamanCore
 import SwiftUI
-import Textual
 
 /// A Turn's work, led to by its card: every Activity in the order it happened, the Agent's Messages along the way
 /// among them, each row drawn from the one shape the core fills for every kind, and each pushing the whole of its
@@ -65,14 +64,14 @@ struct TurnWorkScreen: View {
             WorkRowView(row: row)
               .accessibilityIdentifier("work.row")
           }
-        case .agentMessage(let markdown, _):
-          StructuredText(markdown: markdown)
-            .textual.overflowMode(.scroll)
-            .textual.tableStyle(.overflow)
-            .font(.subheadline)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityElement(children: .combine)
-            .accessibilityIdentifier("work.agentMessage")
+        case .agentMessage(let markdown, let blocks, _):
+          WorkAgentBlocksView(
+            blocks: blocks,
+            resolveMarkdown: { session.messageMarkdown(for: item.id) ?? markdown },
+            scopeID: item.id,
+            toggles: session.mermaidToggles
+          )
+          .accessibilityIdentifier("work.agentMessage")
         }
       }
     }

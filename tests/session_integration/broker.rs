@@ -66,6 +66,9 @@ mod send_wait;
 mod sidekick;
 mod sidekick_acts;
 mod subagent_worktrees;
+mod visual_guide;
+mod visual_preview;
+mod visual_publish;
 mod watches;
 mod workspaces;
 
@@ -604,7 +607,11 @@ async fn a_session_lists_every_hosted_provider_through_the_broker_with_the_token
             "stop_subagent",
             "list_workspaces",
             "list_remotes",
-            "move_session"
+            "move_session",
+            "read_visual_guide",
+            "preview_visual",
+            "publish_visual",
+            "export_visual",
         ],
         "the Broker offers every Tool any Agent is offered, in its own order"
     );
@@ -771,7 +778,11 @@ async fn a_harness_speaking_the_2026_07_28_revision_is_answered_a_tool_list_it_c
             "stop_subagent",
             "list_workspaces",
             "list_remotes",
-            "move_session"
+            "move_session",
+            "read_visual_guide",
+            "preview_visual",
+            "publish_visual",
+            "export_visual",
         ],
     );
     assert_eq!(

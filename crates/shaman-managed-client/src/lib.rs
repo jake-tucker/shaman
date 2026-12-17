@@ -62,9 +62,9 @@ pub use launcher::launch_detached;
 pub use launcher::{ConnectStage, RestartStage, StartupError, StartupFailure, StoppedDuringLaunch};
 pub use provider_refusal::{ProviderRefusal, ProviderRefusalKind};
 pub use shaman_client::{
-    NotReached, Parking, RecoveryBackoff, SESSION_EVENT_CAPACITY, SessionCatalogEvent,
-    SessionCommandTimings, SessionCommands, SessionStreamError, SessionSubscription,
-    SubagentTreeSubscription,
+    NotReached, Parking, PayloadTooLarge, RecoveryBackoff, SESSION_EVENT_CAPACITY,
+    SessionCatalogEvent, SessionCommandTimings, SessionCommands, SessionStreamError,
+    SessionSubscription, SubagentTreeSubscription,
 };
 // What the managed Client hands a Client is the model's input, which the model defines beneath anything that finds a
 // Server (ADR-0084); it is named here too, where a Client has always found it.
@@ -1134,6 +1134,57 @@ impl ManagedClient {
             .await
     }
 
+    pub async fn fetch_visual_summary(
+        &self,
+        session_id: SessionId,
+        visual_id: &crate::protocol::VisualId,
+    ) -> Result<crate::protocol::PublishedVisualSummary> {
+        self.session_commands()
+            .fetch_visual_summary(session_id, visual_id)
+            .await
+    }
+
+    pub async fn fetch_visual_still(
+        &self,
+        session_id: SessionId,
+        visual_id: &crate::protocol::VisualId,
+    ) -> Result<(String, Vec<u8>)> {
+        self.session_commands()
+            .fetch_visual_still(session_id, visual_id)
+            .await
+    }
+
+    pub async fn fetch_visual_document(
+        &self,
+        session_id: SessionId,
+        visual_id: &crate::protocol::VisualId,
+    ) -> Result<(String, Vec<u8>)> {
+        self.session_commands()
+            .fetch_visual_document(session_id, visual_id)
+            .await
+    }
+
+    pub async fn fetch_visual_asset(
+        &self,
+        session_id: SessionId,
+        visual_id: &crate::protocol::VisualId,
+        content_hash: &str,
+    ) -> Result<(String, Vec<u8>)> {
+        self.session_commands()
+            .fetch_visual_asset(session_id, visual_id, content_hash)
+            .await
+    }
+
+    pub async fn fetch_visual_export(
+        &self,
+        session_id: SessionId,
+        visual_id: &crate::protocol::VisualId,
+    ) -> Result<(String, Vec<u8>)> {
+        self.session_commands()
+            .fetch_visual_export(session_id, visual_id)
+            .await
+    }
+
     /// Interrupts the Session and reports what the interrupt did: stopped work,
     /// or the undelivered Prompt it withdrew (ADR 0024).
     pub async fn interrupt_session_reporting_outcome(
@@ -1517,6 +1568,57 @@ impl OutlookClient {
     ) -> Result<crate::protocol::FileChangeDiffs> {
         self.commands
             .file_change_diffs(session_id, activity_id)
+            .await
+    }
+
+    pub async fn fetch_visual_summary(
+        &self,
+        session_id: SessionId,
+        visual_id: &crate::protocol::VisualId,
+    ) -> Result<crate::protocol::PublishedVisualSummary> {
+        self.commands
+            .fetch_visual_summary(session_id, visual_id)
+            .await
+    }
+
+    pub async fn fetch_visual_still(
+        &self,
+        session_id: SessionId,
+        visual_id: &crate::protocol::VisualId,
+    ) -> Result<(String, Vec<u8>)> {
+        self.commands
+            .fetch_visual_still(session_id, visual_id)
+            .await
+    }
+
+    pub async fn fetch_visual_document(
+        &self,
+        session_id: SessionId,
+        visual_id: &crate::protocol::VisualId,
+    ) -> Result<(String, Vec<u8>)> {
+        self.commands
+            .fetch_visual_document(session_id, visual_id)
+            .await
+    }
+
+    pub async fn fetch_visual_asset(
+        &self,
+        session_id: SessionId,
+        visual_id: &crate::protocol::VisualId,
+        content_hash: &str,
+    ) -> Result<(String, Vec<u8>)> {
+        self.commands
+            .fetch_visual_asset(session_id, visual_id, content_hash)
+            .await
+    }
+
+    pub async fn fetch_visual_export(
+        &self,
+        session_id: SessionId,
+        visual_id: &crate::protocol::VisualId,
+    ) -> Result<(String, Vec<u8>)> {
+        self.commands
+            .fetch_visual_export(session_id, visual_id)
             .await
     }
 

@@ -27,6 +27,9 @@ final class SessionStack {
   /// The sheet the listing presents, while one is up: kept here, and not by the listing, as it stands over the main
   /// view too, and the window is to know of it while the listing is out of it.
   var listingSheet: ListingSheet?
+  /// Coordinates the expanded Mermaid diagram viewer across Conversation, pushed Turn work, and Aside so it stays
+  /// mounted across split-view rotation and `ConversationList` cell reuse.
+  let mermaidViewer = MermaidViewerCoordinator()
   /// The new-session screen the main view holds at rest, while nothing is open. Not on the path, it is not open.
   @ObservationIgnored private(set) var rest = LandingRoute()
   @ObservationIgnored private let core: any WindowCore
@@ -72,7 +75,7 @@ final class SessionStack {
   /// an Intervention's or the tree's. A screen beneath one is not on screen. The model on top is asked for as its
   /// screen asks for it, so that what it presents is followed even where this is read before the screen is drawn.
   var sheetStands: Bool {
-    if listingSheet != nil { return true }
+    if listingSheet != nil || mermaidViewer.presented != nil { return true }
     let top: SessionModel? =
       switch path.last {
       case .session(let route): model(for: route)

@@ -71,6 +71,7 @@ fn running_tool_call(
         output_truncated: false,
         omitted_parts: 0,
         pictures: Vec::new(),
+        progress: None,
     };
     let id = tool_call.id();
     snapshot

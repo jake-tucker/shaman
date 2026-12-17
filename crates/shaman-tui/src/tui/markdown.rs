@@ -4,7 +4,7 @@
 //! Markdown math, definition-list, superscript and subscript extensions remain
 //! disabled; raw HTML super/subscript tags therefore keep only their text.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Parser, Tag, TagEnd};
 use ratatui::style::{Modifier, Style};
@@ -15,22 +15,77 @@ use super::text_layout::{StyledLayout, StyledLine, StyledSpan};
 
 pub(super) mod copy;
 mod html;
+mod mermaid;
 mod syntax;
 
 pub(super) use shaman_text::message_markdown::options;
+
+/// One rendered or source-toggled Mermaid diagram header and vertical extent
+/// emitted for a Markdown render: `line` is the clickable header line, and
+/// `line..end_line` covers the diagram's full height (header through last body
+/// line) for viewport-scoped keyboard toggling.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct DiagramToggleLine {
+    /// Line index of the interactive header line in `RenderedMarkdown::lines`.
+    pub(super) line: usize,
+    /// Exclusive line index just past the diagram's last body line.
+    pub(super) end_line: usize,
+    /// 0-based Mermaid fence ordinal within the Markdown document.
+    pub(super) index: usize,
+}
+
+/// Projected Markdown lines alongside any interactive Mermaid source toggle
+/// header lines emitted for this render.
+pub(super) struct RenderedMarkdown {
+    pub(super) lines: Vec<StyledLine>,
+    pub(super) diagram_toggles: Vec<DiagramToggleLine>,
+    /// Next 0-based Mermaid fence ordinal after this render (for multi-segment
+    /// Agent Messages that interleave HTML visuals and Mermaid diagrams).
+    pub(super) mermaid_end: usize,
+}
 
 #[cfg(test)]
 pub(super) fn render(content: &str, theme: &Theme, width: u16) -> Vec<StyledLine> {
     render_with_hyperlinks(content, theme, width, false)
 }
 
+#[cfg(test)]
 pub(super) fn render_with_hyperlinks(
     content: &str,
     theme: &Theme,
     width: u16,
     hyperlinks: bool,
 ) -> Vec<StyledLine> {
-    render_prose(content, theme, false, width, hyperlinks)
+    render_with_diagrams(content, theme, width, hyperlinks, None).lines
+}
+
+pub(super) fn render_with_diagrams(
+    content: &str,
+    theme: &Theme,
+    width: u16,
+    hyperlinks: bool,
+    show_source: Option<&HashSet<usize>>,
+) -> RenderedMarkdown {
+    render_with_diagrams_offset(content, theme, width, hyperlinks, show_source, 0)
+}
+
+pub(super) fn render_with_diagrams_offset(
+    content: &str,
+    theme: &Theme,
+    width: u16,
+    hyperlinks: bool,
+    show_source: Option<&HashSet<usize>>,
+    mermaid_offset: usize,
+) -> RenderedMarkdown {
+    render_prose(
+        content,
+        theme,
+        false,
+        width,
+        hyperlinks,
+        show_source,
+        mermaid_offset,
+    )
 }
 
 /// External Markdown (issues, release notes): a link is followed only to a
@@ -38,21 +93,41 @@ pub(super) fn render_with_hyperlinks(
 /// name where it has no words of its own — since these views scroll and draw
 /// no picture. Nothing of it is drawn for a copy to read.
 pub(super) fn render_web_markdown(content: &str, theme: &Theme, width: u16) -> Vec<StyledLine> {
+    render_issue_with_diagrams(content, theme, width, None).lines
+}
+
+pub(super) fn render_issue_with_diagrams(
+    content: &str,
+    theme: &Theme,
+    width: u16,
+    show_source: Option<&HashSet<usize>>,
+) -> RenderedMarkdown {
+    let (list_plans, code_block_closed) = block_plans(content);
     let events = html::normalize(Parser::new_ext(content, options()));
     let footnotes = footnote_numbers(&events);
-    let mut renderer = Renderer::new(theme, false, width, true, list_plans(content), footnotes);
+    let mut renderer = Renderer::new(
+        theme,
+        false,
+        width,
+        true,
+        list_plans,
+        code_block_closed,
+        footnotes,
+        show_source,
+        0,
+    );
     renderer.image_links = true;
     for event in events {
         renderer.event(event);
     }
-    let mut lines = renderer.finish();
-    for span in lines.iter_mut().flat_map(|line| &mut line.spans) {
+    let mut rendered = renderer.finish();
+    for span in rendered.lines.iter_mut().flat_map(|line| &mut line.spans) {
         span.target = span
             .target
             .take()
             .filter(|target| shaman_client_model::issues::plain::web_url(target).is_some());
     }
-    lines
+    rendered
 }
 
 #[cfg(test)]
@@ -60,31 +135,63 @@ pub(super) fn render_reasoning(content: &str, theme: &Theme, width: u16) -> Vec<
     render_reasoning_with_hyperlinks(content, theme, width, false)
 }
 
+#[cfg(test)]
 pub(super) fn render_reasoning_with_hyperlinks(
     content: &str,
     theme: &Theme,
     width: u16,
     hyperlinks: bool,
 ) -> Vec<StyledLine> {
-    render_prose(content, theme, true, width, hyperlinks)
+    render_reasoning_with_diagrams(content, theme, width, hyperlinks, None).lines
 }
 
-/// How many lines [`render_reasoning_with_hyperlinks`] projects for the same
+pub(super) fn render_reasoning_with_diagrams(
+    content: &str,
+    theme: &Theme,
+    width: u16,
+    hyperlinks: bool,
+    show_source: Option<&HashSet<usize>>,
+) -> RenderedMarkdown {
+    render_prose(content, theme, true, width, hyperlinks, show_source, 0)
+}
+
+/// How many lines [`render_reasoning_with_diagrams`] projects for the same
 /// arguments, for a Fold that shows only that count. It drives the very
 /// renderer the projection does, so the count cannot drift from the lines a
 /// Fold opens onto — a table still wraps its cells to `width`, and a link's
 /// destination is still printed or not as `hyperlinks` says — but it builds no
 /// copy Document for those lines to carry. That Document is the second copy of
 /// every word a projection holds, and nothing a count is wanted for reads it.
+#[cfg(test)]
 pub(super) fn reasoning_line_count(
     content: &str,
     theme: &Theme,
     width: u16,
     hyperlinks: bool,
 ) -> usize {
-    paint(content, theme, true, width, hyperlinks, false)
-        .0
-        .len()
+    reasoning_line_count_with_diagrams(content, theme, width, hyperlinks, None)
+}
+
+pub(super) fn reasoning_line_count_with_diagrams(
+    content: &str,
+    theme: &Theme,
+    width: u16,
+    hyperlinks: bool,
+    show_source: Option<&HashSet<usize>>,
+) -> usize {
+    paint(
+        content,
+        theme,
+        true,
+        width,
+        hyperlinks,
+        false,
+        show_source,
+        0,
+    )
+    .0
+    .lines
+    .len()
 }
 
 fn render_prose(
@@ -93,19 +200,31 @@ fn render_prose(
     subdued: bool,
     width: u16,
     hyperlinks: bool,
-) -> Vec<StyledLine> {
-    let (mut lines, document) = paint(content, theme, subdued, width, hyperlinks, true);
+    show_source: Option<&HashSet<usize>>,
+    mermaid_offset: usize,
+) -> RenderedMarkdown {
+    let (mut rendered, document) = paint(
+        content,
+        theme,
+        subdued,
+        width,
+        hyperlinks,
+        true,
+        show_source,
+        mermaid_offset,
+    );
     if let Some(document) = document.map(std::sync::Arc::new) {
-        for line in &mut lines {
+        for line in &mut rendered.lines {
             line.markdown = Some(document.clone());
         }
     }
-    lines
+    rendered
 }
 
 /// Paints `content` into lines, and builds the copy Document beside them when
 /// `copy` asks for one. Whether it does changes only the source ranges the
 /// painted spans carry, never which lines are painted or what they read.
+#[allow(clippy::too_many_arguments)]
 fn paint(
     content: &str,
     theme: &Theme,
@@ -113,8 +232,10 @@ fn paint(
     width: u16,
     hyperlinks: bool,
     copy: bool,
-) -> (Vec<StyledLine>, Option<copy::Document>) {
-    let list_plans = list_plans(content);
+    show_source: Option<&HashSet<usize>>,
+    mermaid_offset: usize,
+) -> (RenderedMarkdown, Option<copy::Document>) {
+    let (list_plans, code_block_closed) = block_plans(content);
     let events = html::normalize(Parser::new_ext(content, options()));
     let footnotes = footnote_numbers(&events);
     #[cfg(test)]
@@ -122,7 +243,17 @@ fn paint(
         tests::count_copy_document();
     }
     let mut builder = copy.then(|| copy::Builder::new(list_plans.clone(), footnotes.clone()));
-    let mut renderer = Renderer::new(theme, subdued, width, hyperlinks, list_plans, footnotes);
+    let mut renderer = Renderer::new(
+        theme,
+        subdued,
+        width,
+        hyperlinks,
+        list_plans,
+        code_block_closed,
+        footnotes,
+        show_source,
+        mermaid_offset,
+    );
     for event in events {
         if let Some(builder) = &mut builder {
             renderer.source = builder.event(&event, renderer.content_width());
@@ -178,9 +309,11 @@ struct ListPlan {
 }
 
 /// Pulldown reports an ordered list's starting number, but not its delimiter
-/// or widest marker. Its source ranges retain both facts before paint begins.
-fn list_plans(content: &str) -> VecDeque<ListPlan> {
+/// or widest marker, nor whether a fenced code block has a closing fence yet.
+/// Its source ranges retain those facts in one pass before paint begins.
+fn block_plans(content: &str) -> (VecDeque<ListPlan>, VecDeque<bool>) {
     let mut plans = Vec::new();
+    let mut code_block_closed = VecDeque::new();
     let mut active = Vec::new();
     let mut depth = 0_usize;
     for (event, range) in Parser::new_ext(content, options()).into_offset_iter() {
@@ -202,6 +335,12 @@ fn list_plans(content: &str) -> VecDeque<ListPlan> {
                     loose: false,
                 });
                 active.push((index, first, 0_u64, None));
+                depth = depth.saturating_add(1);
+            }
+            Event::Start(Tag::CodeBlock(kind)) => {
+                let closed = matches!(kind, CodeBlockKind::Fenced(_))
+                    && is_fenced_code_block_closed(&content[range]);
+                code_block_closed.push_back(closed);
                 depth = depth.saturating_add(1);
             }
             Event::Start(Tag::Item) => {
@@ -237,7 +376,53 @@ fn list_plans(content: &str) -> VecDeque<ListPlan> {
             _ => {}
         }
     }
-    plans.into()
+    (plans.into(), code_block_closed)
+}
+
+/// Whether a pulldown-cmark fenced code block slice ends with a matching
+/// CommonMark closing fence line (rather than being closed only by EOF while
+/// streaming).
+fn is_fenced_code_block_closed(raw: &str) -> bool {
+    let mut lines = raw.lines();
+    let Some(first) = lines.next() else {
+        return false;
+    };
+    let open_trimmed = strip_container_prefix(first);
+    let open_char = match open_trimmed.as_bytes().first().copied() {
+        Some(b'`') => '`',
+        Some(b'~') => '~',
+        _ => return false,
+    };
+    let open_len = open_trimmed
+        .bytes()
+        .take_while(|byte| *byte == open_char as u8)
+        .count();
+    if open_len < 3 {
+        return false;
+    }
+    let Some(last) = lines.next_back() else {
+        return false;
+    };
+    let close_trimmed = strip_container_prefix(last);
+    let close_len = close_trimmed
+        .bytes()
+        .take_while(|byte| *byte == open_char as u8)
+        .count();
+    close_len >= open_len
+        && close_trimmed[close_len..]
+            .bytes()
+            .all(|byte| matches!(byte, b' ' | b'\t' | b'\r'))
+}
+
+fn strip_container_prefix(mut line: &str) -> &str {
+    loop {
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        if let Some(after_quote) = trimmed.strip_prefix('>') {
+            line = after_quote;
+        } else {
+            return trimmed;
+        }
+    }
 }
 
 struct ListState {
@@ -270,6 +455,7 @@ struct Renderer<'a> {
     styles: Vec<Style>,
     lists: Vec<ListState>,
     list_plans: VecDeque<ListPlan>,
+    code_block_closed: VecDeque<bool>,
     items: Vec<ItemState>,
     /// Destinations currently enclosing paint. `true` identifies an anchor;
     /// an Image nested inside one remains actionable through the outer Link.
@@ -281,10 +467,16 @@ struct Renderer<'a> {
     footnote_numbers: HashMap<String, usize>,
     footnote_lines: Vec<StyledLine>,
     in_footnote: bool,
+    show_source: Option<&'a HashSet<usize>>,
+    mermaid_count: usize,
+    diagram_toggles: Vec<DiagramToggleLine>,
+    footnote_diagram_toggles: Vec<DiagramToggleLine>,
 }
 
 struct CodeBlock {
     info: String,
+    fenced: bool,
+    closed: bool,
     content: String,
     source: Option<copy::SourceRange>,
 }
@@ -310,13 +502,17 @@ struct TableCell {
 }
 
 impl<'a> Renderer<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         theme: &'a Theme,
         subdued: bool,
         width: u16,
         hyperlinks: bool,
         list_plans: VecDeque<ListPlan>,
+        code_block_closed: VecDeque<bool>,
         footnote_numbers: HashMap<String, usize>,
+        show_source: Option<&'a HashSet<usize>>,
+        mermaid_offset: usize,
     ) -> Self {
         Self {
             theme,
@@ -330,6 +526,7 @@ impl<'a> Renderer<'a> {
             styles: vec![theme.markdown.text],
             lists: Vec::new(),
             list_plans,
+            code_block_closed,
             items: Vec::new(),
             links: Vec::new(),
             code_block: None,
@@ -339,6 +536,10 @@ impl<'a> Renderer<'a> {
             footnote_numbers,
             footnote_lines: Vec::new(),
             in_footnote: false,
+            show_source,
+            mermaid_count: mermaid_offset,
+            diagram_toggles: Vec::new(),
+            footnote_diagram_toggles: Vec::new(),
         }
     }
 
@@ -404,15 +605,21 @@ impl<'a> Renderer<'a> {
             }
             Tag::CodeBlock(kind) => {
                 self.flush_line();
+                let closed = self.code_block_closed.pop_front().unwrap_or(false);
+                let (fenced, info) = match &kind {
+                    CodeBlockKind::Fenced(info) => (true, info.to_string()),
+                    CodeBlockKind::Indented => (false, String::new()),
+                };
+                let is_mermaid = fenced && mermaid::is_mermaid_info(&info);
                 self.code_block = Some(CodeBlock {
-                    info: match &kind {
-                        CodeBlockKind::Fenced(info) => info.to_string(),
-                        CodeBlockKind::Indented => String::new(),
-                    },
+                    info,
+                    fenced,
+                    closed,
                     content: String::new(),
                     source: None,
                 });
-                if let CodeBlockKind::Fenced(language) = kind
+                if !is_mermaid
+                    && let CodeBlockKind::Fenced(language) = kind
                     && !language.is_empty()
                 {
                     // The label names the fence rather than belonging to the
@@ -567,30 +774,10 @@ impl<'a> Renderer<'a> {
             }
             TagEnd::CodeBlock => {
                 if let Some(block) = self.code_block.take() {
-                    let mut offset = 0;
-                    let flat_style = self.prose_style(self.theme.markdown.code_block);
-                    let lines = if self.subdued {
-                        syntax::flat_lines(&block.content, flat_style)
+                    if block.fenced && mermaid::is_mermaid_info(&block.info) {
+                        self.emit_mermaid_block(block);
                     } else {
-                        syntax::render(&block.content, &block.info, self.theme, flat_style)
-                    }
-                    .into_iter()
-                    .map(|line| {
-                        let mut line = StyledLine::from(line);
-                        for span in &mut line.spans {
-                            span.source = block
-                                .source
-                                .as_ref()
-                                .map(|source| source.slice(offset..offset + span.content.len()));
-                            offset += span.content.len();
-                        }
-                        offset += 1;
-                        super::hyperlink::link_bare_urls(&mut line.spans);
-                        line
-                    })
-                    .collect::<Vec<_>>();
-                    for line in lines {
-                        self.emit_line(line);
+                        self.emit_code_block(block, false);
                     }
                 }
                 self.blank_line();
@@ -683,12 +870,114 @@ impl<'a> Renderer<'a> {
 
     fn text(&mut self, text: &str) {
         if let Some(block) = &mut self.code_block {
-            if block.source.is_none() {
-                block.source = self.source.clone();
+            if let Some(source) = &self.source {
+                match &mut block.source {
+                    Some(existing) => existing.extend_to(source),
+                    None => block.source = Some(source.clone()),
+                }
             }
             block.content.push_str(text);
         } else {
             self.push(text, self.current_style());
+        }
+    }
+
+    fn emit_code_block(&mut self, block: CodeBlock, mermaid_highlight: bool) {
+        let mut offset = 0;
+        let flat_style = self.prose_style(self.theme.markdown.code_block);
+        let lines = if self.subdued {
+            syntax::flat_lines(&block.content, flat_style)
+        } else if mermaid_highlight {
+            mermaid::highlight(&block.content, self.theme, flat_style)
+        } else {
+            syntax::render(&block.content, &block.info, self.theme, flat_style)
+        }
+        .into_iter()
+        .map(|line| {
+            let mut line = StyledLine::from(line);
+            for span in &mut line.spans {
+                span.source = block
+                    .source
+                    .as_ref()
+                    .map(|source| source.slice(offset..offset + span.content.len()));
+                offset += span.content.len();
+            }
+            offset += 1;
+            super::hyperlink::link_bare_urls(&mut line.spans);
+            line
+        })
+        .collect::<Vec<_>>();
+        for line in lines {
+            self.emit_line(line);
+        }
+    }
+
+    fn emit_mermaid_block(&mut self, block: CodeBlock) {
+        let diagram_index = self.mermaid_count;
+        self.mermaid_count = self.mermaid_count.saturating_add(1);
+        let subdued = self.prose_style(self.theme.text.subdued);
+        let action = self.prose_style(self.theme.action.primary);
+
+        if !block.closed {
+            // Wait for a complete fence before drawing; show readable source
+            // while the fence is still streaming.
+            self.emit_line(StyledLine::chrome(block.info.clone(), subdued));
+            self.emit_code_block(block, true);
+            return;
+        }
+
+        let showing_source = self
+            .show_source
+            .is_some_and(|set| set.contains(&diagram_index));
+        match mermaid::render_unicode(&block.content, self.content_width()) {
+            mermaid::DiagramOutcome::Rendered { meta, .. } if showing_source => {
+                let header_line = self.output_lines().len();
+                self.emit_line(StyledLine::from(vec![
+                    StyledSpan::chrome(format!("mermaid · {}", meta.accessible_name()), subdued),
+                    StyledSpan::chrome(" · ", subdued),
+                    StyledSpan::chrome("Show diagram", action),
+                ]));
+                self.emit_code_block(block, true);
+                let end_line = self.output_lines().len();
+                self.record_diagram_toggle(DiagramToggleLine {
+                    line: header_line,
+                    end_line,
+                    index: diagram_index,
+                });
+            }
+            mermaid::DiagramOutcome::Rendered { meta, lines } => {
+                let header_line = self.output_lines().len();
+                self.emit_line(StyledLine::from(vec![
+                    StyledSpan::chrome(meta.accessible_name(), subdued),
+                    StyledSpan::chrome(" · ", subdued),
+                    StyledSpan::chrome("Show source", action),
+                ]));
+                let diagram_style = self.prose_style(self.theme.markdown.text);
+                let whole_source = block.source.as_ref().map(copy::SourceRange::whole);
+                for text in lines {
+                    let mut span = StyledSpan::text(text, diagram_style);
+                    span.source = whole_source.clone();
+                    self.emit_line(StyledLine::from(vec![span]));
+                }
+                let end_line = self.output_lines().len();
+                self.record_diagram_toggle(DiagramToggleLine {
+                    line: header_line,
+                    end_line,
+                    index: diagram_index,
+                });
+            }
+            mermaid::DiagramOutcome::Fallback { reason } => {
+                self.emit_line(StyledLine::chrome(format!("mermaid · {reason}"), subdued));
+                self.emit_code_block(block, true);
+            }
+        }
+    }
+
+    fn record_diagram_toggle(&mut self, toggle: DiagramToggleLine) {
+        if self.in_footnote {
+            self.footnote_diagram_toggles.push(toggle);
+        } else {
+            self.diagram_toggles.push(toggle);
         }
     }
 
@@ -717,6 +1006,9 @@ impl<'a> Renderer<'a> {
             self.push_chrome(closing_chrome, destination_style);
         }
         if let Some((destination, _)) = self.links.pop() {
+            if shaman_client_model::visuals::is_shaman_visual_uri(&destination) {
+                return;
+            }
             let target = super::clipboard::safe_hyperlink_target(&destination);
             if !self.hyperlinks || target.is_none() {
                 let visible = destination
@@ -933,7 +1225,7 @@ impl<'a> Renderer<'a> {
         self.width.saturating_sub(prefix)
     }
 
-    fn finish(mut self) -> Vec<StyledLine> {
+    fn finish(mut self) -> RenderedMarkdown {
         self.flush_line();
         while self
             .lines
@@ -956,9 +1248,22 @@ impl<'a> Renderer<'a> {
                 self.prose_style(self.theme.markdown.rule),
             ));
             self.lines.push(rule);
+            let offset = self.lines.len();
+            self.diagram_toggles
+                .extend(self.footnote_diagram_toggles.into_iter().map(|toggle| {
+                    DiagramToggleLine {
+                        line: toggle.line + offset,
+                        end_line: toggle.end_line + offset,
+                        index: toggle.index,
+                    }
+                }));
             self.lines.append(&mut self.footnote_lines);
         }
-        self.lines
+        RenderedMarkdown {
+            lines: self.lines,
+            diagram_toggles: self.diagram_toggles,
+            mermaid_end: self.mermaid_count,
+        }
     }
 }
 
@@ -1290,6 +1595,7 @@ pub(super) mod tests {
             "```rust\nfn main() {}\n\n```\n\n    indented\n\n---",
             "| a | b |\n|---|:-:|\n| a cell long enough to wrap | [link](https://example.com/x) |",
             "Note[^1] <b>bold</b> <!-- gone --> ![image](https://example.com/i.png)\n\n[^1]: Here.",
+            "```mermaid\nflowchart TD\n  A[Start] --> B[End]\n```",
         ];
         let without_sources = |mut lines: Vec<StyledLine>| {
             for line in &mut lines {
@@ -1304,14 +1610,15 @@ pub(super) mod tests {
             for width in [0, 3, 12, 40, 120] {
                 for hyperlinks in [false, true] {
                     for subdued in [false, true] {
-                        let (lines, document) =
-                            paint(content, &theme, subdued, width, hyperlinks, false);
+                        let (rendered, document) =
+                            paint(content, &theme, subdued, width, hyperlinks, false, None, 0);
                         assert!(document.is_none());
                         assert_eq!(
-                            lines,
-                            without_sources(render_prose(
-                                content, &theme, subdued, width, hyperlinks
-                            )),
+                            rendered.lines,
+                            without_sources(
+                                render_prose(content, &theme, subdued, width, hyperlinks, None, 0)
+                                    .lines
+                            ),
                             "{content:?} at {width} columns"
                         );
                     }
@@ -3136,6 +3443,177 @@ pub(super) mod tests {
                 .iter()
                 .filter(|span| span.content.contains("image:") || span.content == "alt")
                 .all(|span| span.target.as_deref() == Some("https://example.test/page"))
+        );
+    }
+
+    #[test]
+    fn incomplete_mermaid_fence_stays_readable_source_until_closed() {
+        let theme = Theme::system();
+        let streaming = "```mermaid\nflowchart TD\n  A[Start] --> B[End]";
+        let rendered = super::render_with_diagrams(streaming, &theme, 80, false, None);
+        let text = line_texts(&rendered.lines).join("\n");
+        assert!(rendered.diagram_toggles.is_empty());
+        assert!(text.contains("flowchart TD"));
+        assert!(text.contains("A[Start] --> B[End]"));
+        assert!(!text.contains("Show source"));
+
+        let complete = format!("{streaming}\n```");
+        let rendered = super::render_with_diagrams(&complete, &theme, 80, false, None);
+        let text = line_texts(&rendered.lines).join("\n");
+        assert_eq!(rendered.diagram_toggles.len(), 1);
+        assert!(text.contains("Flowchart · Show source"), "{text}");
+        assert!(text.contains("Start") && text.contains("End"), "{text}");
+        assert!(!text.contains("A[Start] --> B[End]"), "{text}");
+    }
+
+    #[test]
+    fn copying_rendered_mermaid_preserves_fenced_markdown_and_omits_controls() {
+        let theme = Theme::system();
+        let markdown = "Before.\n\n```mermaid\nflowchart TD\n  A[Alpha] --> B[Beta]\n```\n\nAfter.";
+        let rendered = super::render_with_diagrams(markdown, &theme, 80, false, None);
+        let document = rendered.lines[0].markdown.clone().unwrap();
+        let ranges: Vec<_> = rendered
+            .lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .filter_map(|span| span.source.clone())
+            .collect();
+
+        let copied_md = document.copy(&ranges, true, TextSelectionPlainText::Markdown);
+        assert_eq!(copied_md.text, markdown);
+        assert!(
+            copied_md
+                .html
+                .as_deref()
+                .is_some_and(|html| html.contains("language-mermaid"))
+        );
+
+        let copied_vis = document.copy(&ranges, true, TextSelectionPlainText::Visible);
+        assert!(copied_vis.text.contains("Before."));
+        assert!(copied_vis.text.contains("After."));
+        assert!(!copied_vis.text.contains("Show source"));
+        assert!(!copied_vis.text.contains("```mermaid"));
+
+        // Selecting a partial slice of a rendered diagram line never panics
+        // and still preserves the complete fenced Mermaid block in Markdown mode.
+        let diagram_line = rendered
+            .lines
+            .iter()
+            .find(|line| line.spans.iter().any(|span| span.content.contains("Alpha")))
+            .expect("rendered diagram contains node label");
+        let partial = diagram_line.slice(0..diagram_line.written_text().len().min(6));
+        let partial_ranges: Vec<_> = partial
+            .spans
+            .iter()
+            .filter_map(|span| span.source.clone())
+            .collect();
+        let copied_alone = document.copy(&partial_ranges, true, TextSelectionPlainText::Markdown);
+        assert_eq!(
+            copied_alone.text,
+            "```mermaid\nflowchart TD\n  A[Alpha] --> B[Beta]\n```"
+        );
+    }
+
+    #[test]
+    fn source_toggle_switches_only_the_selected_diagram_and_preserves_source() {
+        let theme = Theme::system();
+        let markdown = concat!(
+            "```mermaid\nflowchart TD\n  A[One] --> B[Two]\n```\n\n",
+            "```mermaid\nstateDiagram-v2\n  [*] --> Ready\n```"
+        );
+        let mut toggled = HashSet::new();
+        toggled.insert(0);
+        let rendered = super::render_with_diagrams(markdown, &theme, 80, false, Some(&toggled));
+        let text = line_texts(&rendered.lines).join("\n");
+        assert_eq!(rendered.diagram_toggles.len(), 2);
+        assert!(
+            text.contains("mermaid · Flowchart · Show diagram"),
+            "{text}"
+        );
+        assert!(text.contains("A[One] --> B[Two]"), "{text}");
+        assert!(text.contains("State diagram · Show source"), "{text}");
+        assert!(!text.contains("[*] --> Ready"), "{text}");
+    }
+
+    #[test]
+    fn nested_mermaid_fences_in_blockquotes_and_lists_detect_closure_accurately() {
+        let theme = Theme::system();
+
+        // Blockquote-nested Mermaid fence: unclosed stays source, closed renders Unicode.
+        let streaming_quote = "> ```mermaid\n> flowchart TD\n>   A[Quoted] --> B[End]";
+        let rendered = super::render_with_diagrams(streaming_quote, &theme, 80, false, None);
+        let text = line_texts(&rendered.lines).join("\n");
+        assert!(rendered.diagram_toggles.is_empty(), "{text}");
+        assert!(text.contains("A[Quoted] --> B[End]"), "{text}");
+        assert!(!text.contains("Show source"), "{text}");
+
+        let complete_quote = format!("{streaming_quote}\n> ```");
+        let rendered = super::render_with_diagrams(&complete_quote, &theme, 80, false, None);
+        let text = line_texts(&rendered.lines).join("\n");
+        assert_eq!(rendered.diagram_toggles.len(), 1, "{text}");
+        assert!(text.contains("Flowchart · Show source"), "{text}");
+        assert!(text.contains("Quoted") && text.contains("End"), "{text}");
+        assert!(!text.contains("A[Quoted] --> B[End]"), "{text}");
+
+        // List-nested Mermaid fence: unclosed stays source, closed renders Unicode.
+        let streaming_list = "- Item:\n\n  ```mermaid\n  flowchart TD\n    A[Listed] --> B[Done]";
+        let rendered = super::render_with_diagrams(streaming_list, &theme, 80, false, None);
+        let text = line_texts(&rendered.lines).join("\n");
+        assert!(rendered.diagram_toggles.is_empty(), "{text}");
+        assert!(text.contains("A[Listed] --> B[Done]"), "{text}");
+        assert!(!text.contains("Show source"), "{text}");
+
+        let complete_list = format!("{streaming_list}\n  ```");
+        let rendered = super::render_with_diagrams(&complete_list, &theme, 80, false, None);
+        let text = line_texts(&rendered.lines).join("\n");
+        assert_eq!(rendered.diagram_toggles.len(), 1, "{text}");
+        assert!(text.contains("Flowchart · Show source"), "{text}");
+        assert!(text.contains("Listed") && text.contains("Done"), "{text}");
+        assert!(!text.contains("A[Listed] --> B[Done]"), "{text}");
+    }
+
+    #[test]
+    fn shaman_visual_links_render_clean_labels_without_uri_chrome_or_hyperlink_targets() {
+        let theme = Theme::system();
+        for hyperlinks in [false, true] {
+            let lines = super::render_with_hyperlinks(
+                "Compare [Revenue chart](shaman-visual://vis_1) here.",
+                &theme,
+                80,
+                hyperlinks,
+            );
+            let text = line_texts(&lines).join("\n");
+            assert!(text.contains("Compare Revenue chart here."), "{text}");
+            assert!(!text.contains("shaman-visual://"), "{text}");
+            assert!(
+                lines
+                    .iter()
+                    .flat_map(|line| &line.spans)
+                    .all(|span| span.target.is_none()),
+                "shaman-visual links never produce external hyperlink targets"
+            );
+        }
+    }
+
+    #[test]
+    fn mermaid_offset_shifts_diagram_indices_and_show_source_lookup() {
+        let theme = Theme::system();
+        let show = HashSet::from([1usize]);
+        let rendered = super::render_with_diagrams_offset(
+            "```mermaid\nstateDiagram-v2\n  [*] --> Ready\n```",
+            &theme,
+            80,
+            false,
+            Some(&show),
+            1,
+        );
+        assert_eq!(rendered.mermaid_end, 2);
+        assert_eq!(rendered.diagram_toggles.len(), 1);
+        assert_eq!(rendered.diagram_toggles[0].index, 1);
+        let text = line_texts(&rendered.lines).join("\n");
+        assert!(
+            text.contains("mermaid · State diagram · Show diagram"),
+            "{text}"
         );
     }
 }

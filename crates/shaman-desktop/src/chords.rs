@@ -245,6 +245,8 @@ impl Window {
             && !self.restart_dialog_open()
             && !self.viewer_open()
             && !self.forge_media.lightbox_open()
+            && !self.visual_viewer_open()
+            && !self.mermaid_viewer_open()
             && !self.has_picker_open()
             && !self.update.is_open()
             && self.settings.is_open()
@@ -329,6 +331,9 @@ impl Window {
         if !surface.is_modal() && composer_mounted && self.composer_completion.is_visible() {
             self.dismiss_completion();
             return true;
+        }
+        if !surface.is_modal() && self.visuals.has_interactive_focus() {
+            return self.run_command(SemanticCommandId::VisualFocusRelease, tx);
         }
         match surface {
             KeySurface::CommandPalette
@@ -624,6 +629,32 @@ impl Window {
                     false
                 }
             }
+            SemanticCommandId::DiagramSourceToggle
+            | SemanticCommandId::DiagramCopySource
+            | SemanticCommandId::DiagramCopyImage
+            | SemanticCommandId::DiagramSaveSvg
+            | SemanticCommandId::DiagramSavePng
+            | SemanticCommandId::DiagramViewerZoomIn
+            | SemanticCommandId::DiagramViewerZoomOut
+            | SemanticCommandId::DiagramViewerFit
+            | SemanticCommandId::DiagramViewerReset
+            | SemanticCommandId::DiagramViewerClose => {
+                self.dispatch_active_mermaid_viewer_command(id, tx)
+            }
+            SemanticCommandId::VisualOpen => self.run_visual_open_command(tx),
+            SemanticCommandId::VisualActivate => self.run_visual_activate_command(),
+            SemanticCommandId::VisualRestart => self.run_visual_restart_command(),
+            SemanticCommandId::VisualFocus => self.run_visual_focus_command(tx),
+            SemanticCommandId::VisualFocusRelease => self.run_visual_focus_release_command(tx),
+            SemanticCommandId::VisualCopyDescription => {
+                self.run_visual_copy_description_command(tx)
+            }
+            SemanticCommandId::VisualViewerClose => self.run_visual_viewer_close_command(tx),
+            SemanticCommandId::VisualSaveHtml => self.run_visual_save_html_command(tx),
+            SemanticCommandId::VisualViewSource => self.run_visual_view_source_command(),
+            SemanticCommandId::VisualCopySource => self.run_visual_copy_source_command(tx),
+            SemanticCommandId::VisualCopyImage => self.run_visual_copy_image_command(tx),
+            SemanticCommandId::VisualSavePng => self.run_visual_save_png_command(tx),
             SemanticCommandId::ApplicationExit => {
                 self.quit(tx);
                 true

@@ -14,4 +14,5 @@ mod remotes;
 mod session;
 mod subagents;
 mod support;
+mod visuals;
 mod windows;

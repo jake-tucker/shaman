@@ -446,6 +446,32 @@ impl ClientModel {
                 "This session has not started yet, so nothing fills its context",
                 "Open a session to see what fills its context",
             ),
+            SemanticCommandId::VisualSaveHtml => {
+                if let CommandAvailability::Unavailable(reason) = self.require_open_session(
+                    "This session has not started yet, so there is no visual to export",
+                    "Open a session to export a visual",
+                ) {
+                    return CommandAvailability::Unavailable(reason);
+                }
+                if self
+                    .open
+                    .snapshot()
+                    .is_none_or(|snapshot| crate::visuals::SessionVisuals::of(snapshot).is_empty())
+                {
+                    return CommandAvailability::Unavailable(
+                        "No published visuals in this session".to_owned(),
+                    );
+                }
+                CommandAvailability::Available
+            }
+            SemanticCommandId::VisualViewSource => self.require_open_session(
+                "This session has not started yet, so there is no visual source to view",
+                "Open a session to view visual source",
+            ),
+            SemanticCommandId::VisualCopySource => self.require_open_session(
+                "This session has not started yet, so there is no visual source to copy",
+                "Open a session to copy visual source",
+            ),
             SemanticCommandId::QueuedPromptsOpen => {
                 if self.queued_ids().is_none_or(|queued| queued.is_empty()) {
                     CommandAvailability::Unavailable("No prompts are queued".to_owned())
@@ -716,6 +742,8 @@ const fn acts_on_open_session(id: SemanticCommandId) -> bool {
             | SemanticCommandId::RenameSave
             | SemanticCommandId::IconPickerChoose
             | SemanticCommandId::SubagentStop
+            | SemanticCommandId::VisualSaveHtml
+            | SemanticCommandId::VisualViewSource
     )
 }
 

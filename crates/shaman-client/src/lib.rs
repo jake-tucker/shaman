@@ -42,8 +42,8 @@ pub use session_catalog_stream::{
     SessionCatalogEvent, SessionCatalogOutcome, SessionCatalogSubscription, consume_session_catalog,
 };
 pub use session_commands::{
-    NotReached, SessionCommandTimings, SessionCommands, decode_api_error, decode_api_response,
-    decode_empty_api_response,
+    NotReached, PayloadTooLarge, SessionCommandTimings, SessionCommands, decode_api_error,
+    decode_api_response, decode_empty_api_response,
 };
 pub use session_stream::{SESSION_EVENT_CAPACITY, SessionStreamError, SessionSubscription};
 pub use subagent_tree_stream::SubagentTreeSubscription;

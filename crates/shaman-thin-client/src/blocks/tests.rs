@@ -377,3 +377,217 @@ fn a_definition_arriving_is_written_after_each_block_that_uses_it_alone() {
     assert_eq!(after[0].id, before[0].id);
     assert_eq!(after[1..], before[1..]);
 }
+
+#[test]
+fn completed_top_level_mermaid_fence_produces_diagram_while_streaming_and_ordinary_code_do_not() {
+    let streaming = "```mermaid\nflowchart TD\n  A[Start] --> B[End]";
+    let streaming_blocks = agent_blocks("msg", streaming);
+    assert_eq!(streaming_blocks.len(), 1);
+    assert_eq!(streaming_blocks[0].kind, Code);
+    assert!(streaming_blocks[0].diagram.is_none());
+
+    let complete = format!("{streaming}\n```");
+    let complete_blocks = agent_blocks("msg", &complete);
+    assert_eq!(complete_blocks.len(), 1);
+    assert_eq!(complete_blocks[0].kind, Code);
+    let diagram = complete_blocks[0]
+        .diagram
+        .as_ref()
+        .expect("closed mermaid fence should carry diagram");
+    assert_eq!(diagram.source, "flowchart TD\n  A[Start] --> B[End]");
+    assert_eq!(diagram.kind, "Flowchart");
+    assert_eq!(diagram.fallback_reason, None);
+
+    // Tilde fence and uppercase language tag are also recognized.
+    let tilde = "~~~MERMAID\nstateDiagram-v2\n  [*] --> Ready\n~~~";
+    let tilde_blocks = agent_blocks("msg", tilde);
+    assert_eq!(
+        tilde_blocks[0].diagram.as_ref().map(|d| d.kind.as_str()),
+        Some("State diagram")
+    );
+
+    // Ordinary code blocks stay plain Code with no diagram.
+    let ordinary = "```rust\nfn main() {}\n```";
+    let ordinary_blocks = agent_blocks("msg", ordinary);
+    assert_eq!(ordinary_blocks.len(), 1);
+    assert!(ordinary_blocks[0].diagram.is_none());
+}
+
+#[test]
+fn nested_mermaid_fences_in_blockquotes_and_lists_detect_closure_and_preserve_links() {
+    // Unclosed blockquote fence stays plain quotation until closed.
+    let streaming_quote = "\
+> ```mermaid
+> flowchart TD
+>   A[Quoted] --> B[End]";
+    let unclosed = agent_blocks("msg", streaming_quote);
+    assert_eq!(unclosed.len(), 1);
+    assert_eq!(unclosed[0].kind, Quotation);
+    assert!(unclosed[0].diagram.is_none());
+
+    // Closed blockquote fence with surrounding prose and reference link.
+    let complete_quote = "\
+> See [the docs][d].
+>
+> ```mermaid
+> flowchart TD
+>   A[Quoted] --> B[End]
+> ```
+>
+> Back to [the docs][d].
+
+[d]: https://docs.example";
+    let quoted = agent_blocks("msg", complete_quote);
+    assert_eq!(quoted.len(), 3, "{quoted:#?}");
+    assert_eq!(quoted[0].kind, Quotation);
+    assert!(quoted[0].diagram.is_none());
+    assert!(quoted[0].markdown.contains("[d]: <https://docs.example>"));
+    assert_eq!(quoted[1].kind, Code);
+    assert_eq!(
+        quoted[1].diagram.as_ref().map(|d| d.source.as_str()),
+        Some("flowchart TD\n  A[Quoted] --> B[End]")
+    );
+    assert_eq!(quoted[2].kind, Quotation);
+    assert!(quoted[2].diagram.is_none());
+    assert!(quoted[2].markdown.contains("[d]: <https://docs.example>"));
+
+    // Unclosed list fence stays plain list until closed.
+    let streaming_list = "1. Step one\n\n   ```mermaid\n   flowchart TD\n     A[Listed] --> B[End]";
+    let unclosed_list = agent_blocks("msg", streaming_list);
+    assert_eq!(unclosed_list.len(), 1);
+    assert_eq!(unclosed_list[0].kind, List);
+    assert!(unclosed_list[0].diagram.is_none());
+
+    // Closed list fence with surrounding items and reference link.
+    let complete_list = "\
+1. First item citing [the docs][d]:
+
+   ```mermaid
+   flowchart TD
+     A[Listed] --> B[End]
+   ```
+
+2. Second item citing [the docs][d].
+
+[d]: https://docs.example";
+    let listed = agent_blocks("msg", complete_list);
+    assert_eq!(listed.len(), 3, "{listed:#?}");
+    assert_eq!(listed[0].kind, List);
+    assert!(listed[0].markdown.contains("[d]: <https://docs.example>"));
+    assert_eq!(listed[1].kind, Code);
+    assert_eq!(
+        listed[1].diagram.as_ref().map(|d| d.source.as_str()),
+        Some("flowchart TD\n  A[Listed] --> B[End]")
+    );
+    assert_eq!(listed[2].kind, List);
+    assert!(listed[2].markdown.contains("2. Second item"));
+    assert!(listed[2].markdown.contains("[d]: <https://docs.example>"));
+}
+
+#[test]
+fn split_container_fragments_keep_holds_skip_empty_defs_prune_unused_defs_and_keep_following_list_items()
+ {
+    // 1. A list fragment holding a table before a diagram retains `holds = [Table]`.
+    let list_with_table = "\
+1. Overview
+
+   | Col A | Col B |
+   | ----- | ----- |
+   | 1 | 2 |
+
+   ```mermaid
+   flowchart TD
+     A --> B
+   ```
+
+2. Done";
+    let table_blocks = agent_blocks("msg", list_with_table);
+    assert_eq!(table_blocks.len(), 3, "{table_blocks:#?}");
+    assert_eq!(table_blocks[0].kind, List);
+    assert_eq!(table_blocks[0].holds, [Table]);
+    assert!(table_blocks[1].diagram.is_some());
+    assert_eq!(table_blocks[2].kind, List);
+
+    // 2. A definition-only remainder inside a quotation emits no empty block,
+    //    while the fragment that uses the definition still receives it.
+    let quote_with_def_remainder = "\
+> See [the docs][d].
+>
+> ```mermaid
+> flowchart TD
+>   A --> B
+> ```
+>
+> [d]: https://docs.example";
+    let quote_blocks = agent_blocks("msg", quote_with_def_remainder);
+    assert_eq!(quote_blocks.len(), 2, "{quote_blocks:#?}");
+    assert_eq!(quote_blocks[0].kind, Quotation);
+    assert!(
+        quote_blocks[0]
+            .markdown
+            .contains("[d]: <https://docs.example>")
+    );
+    assert!(quote_blocks[1].diagram.is_some());
+
+    // 3. Stray definitions used only by one side of a split container are NOT
+    //    attached to sibling fragments that do not reference them.
+    let selective_defs = "\
+> Only [first][a] here.
+>
+> ```mermaid
+> flowchart TD
+>   A --> B
+> ```
+>
+> Plain tail with no links.
+
+[a]: https://a.example";
+    let selective_blocks = agent_blocks("msg", selective_defs);
+    assert_eq!(selective_blocks.len(), 3, "{selective_blocks:#?}");
+    assert!(
+        selective_blocks[0]
+            .markdown
+            .contains("[a]: <https://a.example>")
+    );
+    assert!(
+        !selective_blocks[2].markdown.contains("[a]:"),
+        "unused definition should not attach to tail fragment: {:?}",
+        selective_blocks[2].markdown
+    );
+
+    // 4. `10. Step` / diagram / `After.` / `11. Next` keeps `11. Next` as a
+    //    separate List block rather than merging it into prose (both with and
+    //    without a blank line between `After.` and `11. Next`).
+    let with_blank_line = "\
+10. Step
+
+    ```mermaid
+    flowchart TD
+      A --> B
+    ```
+
+    After.
+
+11. Next";
+    let without_blank_line = "\
+10. Step
+
+    ```mermaid
+    flowchart TD
+      A --> B
+    ```
+
+    After.
+11. Next";
+    for numbered in [with_blank_line, without_blank_line] {
+        let numbered_blocks = agent_blocks("msg", numbered);
+        assert_eq!(numbered_blocks.len(), 4, "{numbered_blocks:#?}");
+        assert_eq!(numbered_blocks[0].kind, List);
+        assert_eq!(numbered_blocks[0].markdown, "10. Step");
+        assert!(numbered_blocks[1].diagram.is_some());
+        assert_eq!(numbered_blocks[2].kind, Paragraph);
+        assert_eq!(numbered_blocks[2].markdown, "After.");
+        assert_eq!(numbered_blocks[3].kind, List);
+        assert_eq!(numbered_blocks[3].markdown, "11. Next");
+    }
+}

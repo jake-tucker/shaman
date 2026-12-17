@@ -19,6 +19,8 @@ struct ColumnsScreen: View {
   @Environment(NoticeModel.self) private var notices: NoticeModel?
   @Environment(\.interventionArming) private var arming
   @Environment(\.codeScanner) private var scanner
+  @Environment(\.mermaidActions) private var mermaidActions
+  @Environment(\.mermaidStatusStands) private var mermaidStatusStands
 
   /// The columns over `core`, confirming `invite` where one is given, returned to what the scene kept, `kept`, which
   /// `keep` is handed again on each change; but with the Session `opening` names open, or the new-session screen where
@@ -66,17 +68,31 @@ struct ColumnsScreen: View {
               .noticeBanner())
         },
         aside: AnyView(AsideScreen(stack: stack)),
-        handed: { [notices, arming, scanner] screen in
+        handed: {
+          [notices, arming, scanner, mermaidActions, mermaidStatusStands, mermaidViewer = stack.mermaidViewer] screen in
           AnyView(
             screen
               .environment(notices)
               .environment(\.interventionArming, arming)
-              .environment(\.codeScanner, scanner))
+              .environment(\.codeScanner, scanner)
+              .environment(\.mermaidActions, mermaidActions)
+              .environment(\.mermaidStatusStands, mermaidStatusStands)
+              .environment(\.mermaidViewer, mermaidViewer))
         })
     )
     // Each column keeps its own screens clear of the display's edges and the keyboard.
     .ignoresSafeArea()
     .reads(stack.pose)
+    .fullScreenCover(
+      item: Bindable(stack.mermaidViewer).presented,
+      onDismiss: { stack.mermaidViewer.handleCoverDismissed() }
+    ) { presentation in
+      MermaidViewerScreen(presentation: presentation) {
+        stack.mermaidViewer.dismiss()
+      }
+      .environment(\.mermaidActions, mermaidActions)
+      .environment(\.mermaidStatusStands, mermaidStatusStands)
+    }
     .task { await model.follow(restoring: restoring) }
     .onChange(of: stack.openSession, initial: true) { _, route in
       core.setListingOpenSession(route?.within ?? route?.session)

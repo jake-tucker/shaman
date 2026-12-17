@@ -402,6 +402,7 @@ impl SessionStoreState {
             || !record.watches.is_empty()
             || snapshot.waiting_on_subagents.is_some()
             || !record.subagent_waits.is_empty()
+            || !record.visual_preview_progress.is_empty()
             || !record.held_reports.is_empty()
             || record.owes_watch_wake()
             || !record.sidekick_work.is_empty()

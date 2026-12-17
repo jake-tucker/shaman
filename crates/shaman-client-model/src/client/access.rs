@@ -394,6 +394,29 @@ const fn needed_by(id: SemanticCommandId) -> Option<PeerCapability> {
         | Id::PointerDrag
         | Id::HyperlinkOpen
         | Id::AttachmentOpen
+        | Id::DiagramExpand
+        | Id::DiagramSourceToggle
+        | Id::DiagramCopySource
+        | Id::DiagramCopyImage
+        | Id::DiagramSaveSvg
+        | Id::DiagramSavePng
+        | Id::DiagramViewerZoomIn
+        | Id::DiagramViewerZoomOut
+        | Id::DiagramViewerFit
+        | Id::DiagramViewerReset
+        | Id::DiagramViewerClose
+        | Id::VisualOpen
+        | Id::VisualActivate
+        | Id::VisualRestart
+        | Id::VisualFocus
+        | Id::VisualFocusRelease
+        | Id::VisualCopyDescription
+        | Id::VisualViewerClose
+        | Id::VisualSaveHtml
+        | Id::VisualViewSource
+        | Id::VisualCopySource
+        | Id::VisualCopyImage
+        | Id::VisualSavePng
         | Id::TextSelectionCopy
         | Id::TextSelectionClear
         | Id::TextSelectionWord

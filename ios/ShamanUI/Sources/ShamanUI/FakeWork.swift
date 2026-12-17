@@ -104,6 +104,14 @@
             row("start-backup", .command, "systemctl start backup.service", tone: .succeeded),
             row("watch-backup", .command, "journalctl -fu backup.service", tone: .succeeded),
           ], empty: nil)
+      case ("work", .mermaid):
+        return TurnWork(
+          title: "Worked for 1m 04s",
+          items: [
+            row("read-gateway", .toolCall, "Read src/gateway.rs", tone: .succeeded),
+            agent("mermaid-note", FakeConversation.mermaidWorkMarkdown),
+            row("edit-gateway", .fileChange, "Edited src/gateway.rs", tone: .succeeded),
+          ], empty: nil)
       default:
         // A Turn just begun has done nothing yet.
         return TurnWork(title: "Working", items: [], empty: "Nothing done yet")
@@ -135,7 +143,11 @@
     }
 
     private static func agent(_ id: String, _ markdown: String) -> WorkItem {
-      WorkItem(id: "message:\(id)", kind: .agentMessage(markdown: markdown, streaming: false))
+      let itemID = "message:\(id)"
+      return WorkItem(
+        id: itemID,
+        kind: .agentMessage(
+          markdown: markdown, blocks: agentBlocks(message: itemID, markdown: markdown), streaming: false))
     }
 
     private static func prose(_ heading: String? = nil, _ body: String) -> DetailSection {

@@ -50,7 +50,7 @@ use shaman_client_model::remote_access::RemoteAccess;
 use shaman_protocol::{
     AdmitPromptRequest, ApprovalPosture, InitialPrompt, InterruptOutcome, PeerRefusal,
     PromptDelivery, PromptId, QuestionnaireSubmission, SessionId, SessionSnapshot,
-    UpdateApprovalPostureRequest,
+    UpdateApprovalPostureRequest, VisualId,
 };
 use tokio::{runtime::Handle, sync::watch, task::JoinHandle};
 
@@ -65,6 +65,7 @@ use crate::{
     intervention::{self, DecisionKind, GivenAnswer, InterventionId},
     listing::{Listed, Listings},
     tree::{self, InTree, Known, Lease, Pairings, SubagentTree, TreeState, Trees},
+    visuals::{self, VisualFetchError, VisualPayload, VisualSummary},
     watching,
     work::{self, ActivityDetail, TurnWork},
 };
@@ -110,6 +111,10 @@ pub struct OpenSession {
     acting: Acting,
     /// What screens pushed from it have attached.
     attached: Arc<Attachments>,
+    /// Original Markdown of every message in the latest snapshot, keyed by the
+    /// conversation message id (`"message:<id>"`), so copying Markdown keeps
+    /// original Mermaid fences intact without widening every streamed block.
+    messages: Arc<Mutex<HashMap<String, String>>>,
     /// The tree it belongs to, as it sees it, for as long as it is open.
     tree: watch::Receiver<TreeState>,
     /// The Remotes this phone holds a Pairing with, which the tree's entries
@@ -249,6 +254,17 @@ impl OpenSession {
             ..self.acting.clone()
         };
         self.act(async move { acting.stop_alone().await }).await
+    }
+
+    /// The original Markdown of the message `message` names (the `message`
+    /// field of a `ConversationItem::AgentBlock`), keeping original Mermaid
+    /// fences intact.
+    pub fn message_markdown(&self, message: String) -> Option<String> {
+        self.messages
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(&message)
+            .cloned()
     }
 
     /// Ends the Session's reading; it cancels nothing on the Server, and a
@@ -426,6 +442,99 @@ impl OpenSession {
             .local
             .send_modify(|local| local.dismissed.clear());
     }
+
+    /// Fetches lightweight metadata for one published visual owned by this
+    /// Session from its owning Server.
+    pub async fn visual_summary(
+        &self,
+        visual_id: String,
+    ) -> Result<VisualSummary, VisualFetchError> {
+        let Some(visual_id) = VisualId::parse(&visual_id) else {
+            return Err(visuals::missing_visual());
+        };
+        self.fetch_visual(move |commands, session_id| async move {
+            commands
+                .fetch_visual_summary(session_id, &visual_id)
+                .await
+                .map(VisualSummary::from)
+        })
+        .await
+    }
+
+    /// Fetches the captured still preview bytes for one published visual owned
+    /// by this Session from its owning Server.
+    pub async fn visual_still(&self, visual_id: String) -> Result<VisualPayload, VisualFetchError> {
+        let Some(visual_id) = VisualId::parse(&visual_id) else {
+            return Err(visuals::missing_visual());
+        };
+        self.fetch_visual(move |commands, session_id| async move {
+            commands
+                .fetch_visual_still(session_id, &visual_id)
+                .await
+                .map(|(mime_type, bytes)| VisualPayload { mime_type, bytes })
+        })
+        .await
+    }
+
+    /// Fetches the immutable authored HTML document bytes for one published
+    /// visual owned by this Session from its owning Server.
+    pub async fn visual_document(
+        &self,
+        visual_id: String,
+    ) -> Result<VisualPayload, VisualFetchError> {
+        let Some(visual_id) = VisualId::parse(&visual_id) else {
+            return Err(visuals::missing_visual());
+        };
+        self.fetch_visual(move |commands, session_id| async move {
+            commands
+                .fetch_visual_document(session_id, &visual_id)
+                .await
+                .map(|(mime_type, bytes)| VisualPayload { mime_type, bytes })
+        })
+        .await
+    }
+
+    /// Fetches one captured asset bound to `(this Session, visual_id)` under
+    /// `content_hash` from its owning Server. Never grants access by content
+    /// hash alone.
+    pub async fn visual_asset(
+        &self,
+        visual_id: String,
+        content_hash: String,
+    ) -> Result<VisualPayload, VisualFetchError> {
+        let Some(visual_id) = VisualId::parse(&visual_id) else {
+            return Err(visuals::missing_visual());
+        };
+        let content_hash = content_hash.trim().to_owned();
+        if content_hash.is_empty() {
+            return Err(visuals::missing_visual());
+        }
+        self.fetch_visual(move |commands, session_id| async move {
+            commands
+                .fetch_visual_asset(session_id, &visual_id, &content_hash)
+                .await
+                .map(|(mime_type, bytes)| VisualPayload { mime_type, bytes })
+        })
+        .await
+    }
+
+    /// Fetches a single self-contained offline standalone HTML export for one
+    /// published visual owned by this Session from its owning Server.
+    pub async fn visual_export(
+        &self,
+        visual_id: String,
+    ) -> Result<VisualPayload, VisualFetchError> {
+        let Some(visual_id) = VisualId::parse(&visual_id) else {
+            return Err(visuals::missing_visual());
+        };
+        self.fetch_visual(move |commands, session_id| async move {
+            commands
+                .fetch_visual_export(session_id, &visual_id)
+                .await
+                .map(|(mime_type, bytes)| VisualPayload { mime_type, bytes })
+        })
+        .await
+    }
 }
 
 impl OpenSession {
@@ -471,6 +580,36 @@ impl OpenSession {
             })
             .await
             .map_err(|error| ActError::failed(anyhow::Error::from(error)))?
+    }
+
+    /// Runs one session-scoped visual fetch on the core's Tokio runtime so
+    /// foreign callers need no runtime of their own, tracking the work in
+    /// `Acts` and classifying failures into [`VisualFetchError`].
+    async fn fetch_visual<T, F>(
+        &self,
+        fetch: impl FnOnce(SessionCommands, SessionId) -> F + Send + 'static,
+    ) -> Result<T, VisualFetchError>
+    where
+        T: Send + 'static,
+        F: Future<Output = anyhow::Result<T>> + Send + 'static,
+    {
+        let acting = self.acting.clone();
+        let under_way = self.acting.acts.begin();
+        self.runtime
+            .spawn(async move {
+                let _under_way = under_way;
+                let opening = acting.opening().map_err(|_| VisualFetchError::NotFound {
+                    message: GONE_REMOTE.to_owned(),
+                })?;
+                let access = opening.listed.access.clone();
+                fetch(opening.commands, opening.session_id)
+                    .await
+                    .map_err(|error| visuals::classify_error(error, &access))
+            })
+            .await
+            .map_err(|error| VisualFetchError::Failed {
+                message: format!("This phone could not do that: {error}"),
+            })?
     }
 
     /// Whether the Session is still being read: until it is closed, or its
@@ -877,6 +1016,7 @@ fn opened(
     } else {
         Attachments::unread()
     });
+    let messages = Arc::new(Mutex::new(HashMap::new()));
     let opened_at = opening.is_some();
     let reader = opening.map(|opening| {
         let stepping_back = within
@@ -891,6 +1031,7 @@ fn opened(
             heading: heading.clone(),
             stepping_back,
             attached: attached.clone(),
+            messages: messages.clone(),
             gone: None,
             drafts: asked.drafts.clone(),
             half_answers: asked.half_answers.clone(),
@@ -934,6 +1075,7 @@ fn opened(
             posture,
         },
         attached,
+        messages,
         tree: tree_seen,
         pairings,
         heading: opened_at.then_some(heading),
@@ -1783,6 +1925,8 @@ struct Reader {
     stepping_back: Option<crate::notices::SteppingBack>,
     /// What screens pushed from it have attached, which it fills.
     attached: Arc<Attachments>,
+    /// Original Markdown of messages in the latest snapshot.
+    messages: Arc<Mutex<HashMap<String, String>>>,
     /// Why the Session is gone, once it is.
     gone: Option<Gone>,
     /// Where a Prompt a stop withdrew goes back to.
@@ -2338,6 +2482,16 @@ impl Reader {
         // A Prompt being sent stands at the foot even before the Session has
         // been read, beneath the loading mark.
         let local = self.local();
+        if let Some(snapshot) = &self.snapshot {
+            let mut held = self
+                .messages
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            held.clear();
+            for message in &snapshot.messages {
+                held.insert(format!("message:{}", message.id), message.content.clone());
+            }
+        }
         let items = frame::with_outgoing(
             match (&self.snapshot, &local.provisional) {
                 (Some(snapshot), _) => conversation::conversation(
@@ -2580,6 +2734,7 @@ mod tests {
             heading: reference.split_once('/').unwrap().0.to_owned(),
             stepping_back: None,
             attached,
+            messages: Arc::new(Mutex::new(HashMap::new())),
             gone: None,
             drafts: Drafts::default(),
             half_answers: crate::answers::HalfAnswers::default(),
@@ -3954,5 +4109,149 @@ mod tests {
                 .expect("the frame stands");
         });
         drop(more);
+    }
+
+    #[test]
+    fn message_markdown_returns_latest_original_markdown_with_mermaid_fences_intact() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let message_id = shaman_protocol::MessageId::new();
+        let turn_id = TurnId::new();
+        let partial = "Intro:\n\n```mermaid\nflowchart LR\n  A --> B\n```";
+        let full = "Intro:\n\n```mermaid\nflowchart LR\n  A --> B\n```\n\nFinished paragraph.";
+        let build_snapshot = |id: SessionId,
+                              rev: u64,
+                              content: &str,
+                              status: shaman_protocol::MessageStatus,
+                              turn_status: shaman_protocol::TurnStatus|
+         -> SessionSnapshot {
+            let mut snapshot = shaman_client::testing::session_snapshot(id, rev);
+            let mut turn = shaman_protocol::Turn::unprompted(None);
+            turn.id = turn_id;
+            turn.status = turn_status;
+            snapshot.turns.push(turn);
+            snapshot
+                .transcript
+                .push(shaman_protocol::TranscriptItem::Message { message_id });
+            snapshot.messages.push(shaman_protocol::Message {
+                id: message_id,
+                turn_id,
+                role: shaman_protocol::MessageRole::Agent,
+                status,
+                content: content.to_owned(),
+                model: None,
+                skill_invocations: Vec::new(),
+                attachments: Vec::new(),
+                pictures: Vec::new(),
+                truncated: false,
+                author: None,
+            });
+            let revision = snapshot.revision;
+            shaman_protocol::session_projection::close_revision(&mut snapshot, revision);
+            snapshot
+        };
+
+        let (more, held) = tokio::sync::mpsc::unbounded_channel::<bytes::Bytes>();
+        let held = Arc::new(Mutex::new(Some(held)));
+        let (listings, _directory) = listings(&runtime);
+        let (desk, reference) = listed_on("desk", "Diagram the flow");
+        let id = desk.sessions.as_ref().unwrap()[0].id();
+        let initial_snapshot = build_snapshot(
+            id,
+            2,
+            partial,
+            shaman_protocol::MessageStatus::Streaming,
+            shaman_protocol::TurnStatus::Active,
+        );
+        listings.hold_over(
+            desk,
+            answering(Arc::new(move |method, path| {
+                if method == http::Method::GET
+                    && path.ends_with("/events")
+                    && let Some(held) = held.lock().unwrap().take()
+                {
+                    let snapshot = initial_snapshot.clone();
+                    return Box::pin(async move { Ok(stream_from(&snapshot, held)) });
+                }
+                Box::pin(std::future::pending())
+            })),
+        );
+
+        let opened = open(
+            runtime.handle(),
+            &listings,
+            &reference,
+            Pacing {
+                initial_backoff: Duration::from_millis(1),
+                max_backoff: Duration::from_millis(5),
+            },
+            Asked {
+                drafts: Drafts::default(),
+                half_answers: crate::answers::HalfAnswers::default(),
+                acts: Acts::default(),
+                asking: Asking {
+                    initial_backoff: Duration::from_millis(1),
+                    max_backoff: Duration::from_millis(5),
+                    bound: SHOWN_WITHIN,
+                    dialling: Duration::from_millis(50),
+                },
+                trees: Trees::new(runtime.handle().clone(), listings.notices()),
+                notices: listings.notices().window(),
+                landing_note: Arc::new(watch::Sender::new(None)),
+            },
+        );
+
+        let key = format!("message:{message_id}");
+
+        // First streaming snapshot completes the Mermaid block while still streaming.
+        conversation_until(&runtime, &opened, |items| {
+            items.iter().any(|item| {
+                matches!(
+                    &item.kind,
+                    ItemKind::AgentBlock {
+                        diagram: Some(_),
+                        ..
+                    }
+                )
+            })
+        });
+        assert_eq!(
+            opened.message_markdown(key.clone()).as_deref(),
+            Some(partial)
+        );
+        assert_eq!(opened.message_markdown("message:unknown".to_owned()), None);
+
+        // Follow-up streaming delta finishes the message; lookup returns the full original Markdown.
+        let update = serde_json::json!({
+            "session_id": id,
+            "revision": 3,
+            "changes": [
+                {
+                    "type": "message_content_appended",
+                    "message_id": message_id,
+                    "content": "\n\nFinished paragraph."
+                },
+                {
+                    "type": "message_completed",
+                    "message_id": message_id
+                }
+            ]
+        });
+        more.send(bytes::Bytes::from(format!(
+            "event: {}\nid: 3\ndata: {}\n\n",
+            shaman_protocol::SESSION_UPDATED_EVENT,
+            update
+        )))
+        .unwrap();
+        conversation_until(&runtime, &opened, |items| {
+            items.iter().any(|item| {
+                matches!(
+                    &item.kind,
+                    ItemKind::AgentBlock { markdown, .. } if markdown.contains("Finished paragraph.")
+                )
+            })
+        });
+        assert_eq!(opened.message_markdown(key).as_deref(), Some(full));
+        drop(more);
+        opened.close();
     }
 }

@@ -110,6 +110,7 @@ pub(crate) use scheduled_compaction::ScheduledCompactionSkip;
 pub(crate) use scheduled_compaction::{
     IdleStretch, ScheduledCompactionRule, ScheduledCompactionRuleSource,
 };
+mod preview_progress;
 mod selection;
 mod session_moves;
 pub(crate) use session_moves::{
@@ -245,6 +246,10 @@ struct SessionStoreState {
     remote_readings: remote_sessions::RemoteReadings,
     /// What Sidekicks are owed Reports of at each Remote.
     remote_reports: remote_reports::RemoteReports,
+    /// Server-owned unpublished visual preview store, notified synchronously
+    /// when a Turn settles or a Session is deleted so unpublished previews are
+    /// discarded immediately.
+    visual_previews: Option<crate::visual_preview::VisualPreviewService>,
     /// Where a Sidekick's Session is known to be, once the server has said:
     /// none until then, so nothing is a Sidekick's.
     sidekick_workspace: Option<crate::sidekick::SidekickWorkspace>,
@@ -483,6 +488,7 @@ struct SessionRecord {
     /// [`SessionSnapshot::waiting_on_subagents`] is read. Never stored: no
     /// call outlives the process answering it.
     subagent_waits: Vec<subagent_waits::OpenWait>,
+    visual_preview_progress: Vec<preview_progress::OpenPreviewProgress>,
     /// When an interrupt last reached the work this Session's own Provider
     /// actor runs — its Turn, or the Subagents outliving one, whether the
     /// interrupt was this Session's or carried down from one above — which
@@ -747,6 +753,7 @@ impl SessionStore {
             subagent_trees: Default::default(),
             remote_readings: Default::default(),
             remote_reports: Default::default(),
+            visual_previews: None,
             sidekick_workspace: None,
             stored_subagent_rows: HashMap::new(),
             observed_checkouts: HashMap::new(),
@@ -829,6 +836,118 @@ impl SessionStore {
     /// What moves on with every change of the Server's Settings.
     pub(crate) fn settings_changes(&self) -> watch::Receiver<SettingsSnapshot> {
         self.settings.clone()
+    }
+
+    /// Attaches the Server's unpublished visual preview service so unpublished
+    /// previews are discarded synchronously on Turn settlement and Session
+    /// deletion.
+    pub(crate) fn set_visual_previews(
+        &self,
+        previews: crate::visual_preview::VisualPreviewService,
+    ) {
+        let mut state = self
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned");
+        state.visual_previews = Some(previews);
+    }
+
+    /// The active Turn ID for `session_id`, if any Turn is currently open.
+    pub(crate) fn active_turn_id(&self, session_id: SessionId) -> Option<TurnId> {
+        let state = self
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned");
+        let record = state.sessions.get(&session_id)?;
+        projection::active_turn_id(&record.snapshot).ok().flatten()
+    }
+
+    /// Returns whether an unpublished preview started for `(session_id, turn_id)`
+    /// is still eligible to be retained: the Session still exists, and if the
+    /// preview began during an active Turn, that same Turn is still open.
+    pub(crate) fn preview_still_live(
+        &self,
+        session_id: SessionId,
+        started_turn: Option<TurnId>,
+    ) -> bool {
+        let state = self
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned");
+        let Some(record) = state.sessions.get(&session_id) else {
+            return false;
+        };
+        match started_turn {
+            Some(expected) => {
+                projection::active_turn_id(&record.snapshot).ok().flatten() == Some(expected)
+            }
+            None => true,
+        }
+    }
+
+    /// Whether `session_id` is currently a live Session held by this Server
+    /// (whether hydrated or deferred, and immediately `false` once deleted).
+    pub(crate) fn has_session(&self, session_id: SessionId) -> bool {
+        self.state
+            .lock()
+            .expect("Session store lock is not poisoned")
+            .sessions
+            .contains_key(&session_id)
+    }
+
+    /// Ensures `session_id` (and any unsaved ancestor Sessions) have landed in
+    /// durable storage so session-owned rows with foreign keys to `sessions(id)`
+    /// — such as published visuals — can commit synchronously before returning.
+    pub(crate) async fn ensure_persisted(
+        &self,
+        session_id: SessionId,
+        repository: &crate::storage::StorageRepository,
+    ) -> anyhow::Result<()> {
+        let saves = {
+            let mut state = self
+                .state
+                .lock()
+                .expect("Session store lock is not poisoned");
+            if !state.sessions.contains_key(&session_id) {
+                anyhow::bail!("session {session_id} does not exist");
+            }
+            let mut chain = Vec::new();
+            let mut cursor = Some(session_id);
+            while let Some(id) = cursor {
+                if chain.contains(&id) {
+                    break;
+                }
+                chain.push(id);
+                cursor = state
+                    .sessions
+                    .get(&id)
+                    .and_then(|record| record.snapshot.session.parent);
+            }
+            chain.reverse();
+
+            let mut saves = Vec::new();
+            for id in chain {
+                if let Some(record) = state.sessions.get_mut(&id)
+                    && record.unsaved.owes_save()
+                    && let Some(save) = record.take_save()?
+                {
+                    saves.push(save);
+                }
+            }
+            saves
+        };
+
+        if saves.is_empty() && repository.session_exists(session_id).await? {
+            return Ok(());
+        }
+        let storage = self.storage.clone();
+        let _landed = tokio::task::spawn_blocking(move || storage.save(saves))
+            .await
+            .map_err(|error| anyhow::anyhow!("flush session to storage: {error}"))??;
+        if !repository.session_exists(session_id).await? {
+            anyhow::bail!("session {session_id} could not be persisted to storage");
+        }
+        Ok(())
     }
 
     /// Follows the live Server Settings rather than the built-in defaults a
@@ -1278,6 +1397,10 @@ impl SessionStore {
             }
             if let Some(record) = state.sessions.remove(doomed_id) {
                 state.heard_by_deleted.keep(*doomed_id, record.heard_peers);
+            }
+            if let Some(previews) = &state.visual_previews {
+                previews.discard_for_session(*doomed_id);
+                previews.delete_exports_for_session(*doomed_id);
             }
             state.scheduled_compactions.forget(*doomed_id);
             state.agent_moves.remove(doomed_id);

@@ -168,6 +168,9 @@ impl SessionStoreState {
             );
         }
         let update = record.commit(storage, revision, updated_at)?;
+        if turn_settled && let Some(previews) = &self.visual_previews {
+            previews.discard_for_session(session_id);
+        }
         let standing_inputs = record.summary.standing_inputs.clone();
         self.observe_brokered_turn(session_id, &update.changes, updated_at);
         self.follow_stopped_messages(session_id, &update.changes);
@@ -1101,6 +1104,15 @@ impl SessionRecord {
                 &mut revision,
                 SessionChange::SessionWaitingOnSubagentsChanged {
                     waiting_on_subagents,
+                },
+            );
+        }
+        for (activity_id, progress) in self.attach_visual_preview_progress() {
+            self.derive(
+                &mut revision,
+                SessionChange::ToolCallProgressChanged {
+                    activity_id,
+                    progress: Some(progress),
                 },
             );
         }

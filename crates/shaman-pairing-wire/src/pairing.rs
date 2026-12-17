@@ -26,22 +26,24 @@ use shaman_protocol::{
     InsightsReport, InterruptOutcome, ListDirectoryRequest, ListSessionsQuery, MODEL_CATALOG_EVENT,
     ModelCatalog, MoveOutcome, MoveSessionRequest, PROMPT_ADMISSION_HEADER, PROTOCOL_FLOOR,
     PROTOCOL_VERSION, PrepareCheckoutRequest, PrepareCheckoutResult, Prompt, PromptAdmission,
-    QuestionnaireSubmission, REMOTE_PARENT_POSTURE_PATH, RemoveCheckoutRequest,
-    RemoveCheckoutResult, ResolveWorkspaceRequest, ResolvedWorkspace,
+    PublishedVisualSummary, QuestionnaireSubmission, REMOTE_PARENT_POSTURE_PATH,
+    RemoveCheckoutRequest, RemoveCheckoutResult, ResolveWorkspaceRequest, ResolvedWorkspace,
     SESSION_CATALOG_SNAPSHOT_EVENT, SESSION_CATALOG_UPDATED_EVENT, SESSION_ERROR_CODE_HEADER,
-    SESSION_READING_PATH, SESSION_SNAPSHOT_EVENT, SESSION_UPDATED_EVENT,
-    SKILL_CATALOG_UPDATED_EVENT, SUBAGENT_TREE_SNAPSHOT_EVENT, SUBAGENT_TREE_UPDATED_EVENT,
-    SendBrokeredDelegationRequest, SendBrokeredDelegationResponse, SequencedBrokeredEvent,
-    SessionApprovalPosture, SessionCatalogQuery, SessionCatalogSnapshot, SessionCatalogUpdate,
-    SessionError, SessionErrorCode, SessionListing, SessionReadingAnswer, SessionReadingQuery,
-    SessionSnapshot, SessionSummary, SessionTitleProposal, SessionTitleProposalOffer,
-    SessionTreeOutline, SessionUpdate, SetSessionIconRequest, SetSessionTitleRequest,
-    SetWorkspaceDescriptionRequest, SetWorkspaceIconRequest, SettleSessionRequest, SkillCatalog,
-    SkillCatalogRequest, SnapshotWithSummary, SpawnBrokeredSubagentRequest,
-    SpawnBrokeredSubagentResponse, SubagentTreeSnapshot, SubagentTreeUpdate,
-    UpdateAgentSelectionRequest, UpdateApprovalPostureRequest, UpdateRemoteParentPostureRequest,
-    UsageMetricsQuery, UsageMetricsReport, ViewSessionRequest, WORKSPACE_LISTING_EVENT,
-    WorkspaceListing,
+    SESSION_READING_PATH, SESSION_SNAPSHOT_EVENT, SESSION_UPDATED_EVENT, SESSION_VISUAL_ASSET_PATH,
+    SESSION_VISUAL_DOCUMENT_PATH, SESSION_VISUAL_EXPORT_PATH, SESSION_VISUAL_PATH,
+    SESSION_VISUAL_STILL_PATH, SKILL_CATALOG_UPDATED_EVENT, SUBAGENT_TREE_SNAPSHOT_EVENT,
+    SUBAGENT_TREE_UPDATED_EVENT, SendBrokeredDelegationRequest, SendBrokeredDelegationResponse,
+    SequencedBrokeredEvent, SessionApprovalPosture, SessionCatalogQuery, SessionCatalogSnapshot,
+    SessionCatalogUpdate, SessionError, SessionErrorCode, SessionListing, SessionReadingAnswer,
+    SessionReadingQuery, SessionSnapshot, SessionSummary, SessionTitleProposal,
+    SessionTitleProposalOffer, SessionTreeOutline, SessionUpdate, SetSessionIconRequest,
+    SetSessionTitleRequest, SetWorkspaceDescriptionRequest, SetWorkspaceIconRequest,
+    SettleSessionRequest, SkillCatalog, SkillCatalogRequest, SnapshotWithSummary,
+    SpawnBrokeredSubagentRequest, SpawnBrokeredSubagentResponse, SubagentTreeSnapshot,
+    SubagentTreeUpdate, UpdateAgentSelectionRequest, UpdateApprovalPostureRequest,
+    UpdateRemoteParentPostureRequest, UsageMetricsQuery, UsageMetricsReport,
+    VISUAL_ASSET_CONTENT_TYPES, VISUAL_DOCUMENT_CONTENT_TYPES, ViewSessionRequest,
+    WORKSPACE_LISTING_EVENT, WorkspaceListing,
 };
 use shaman_protocol::{
     BranchPullRequestStatus, BranchPullRequestStatusRequest, CheckoutPullRequestRequest,
@@ -415,6 +417,18 @@ fn session(wire: &mut WireSchema) {
     wire.api(&at("GET /context")).answer::<ContextBreakdown>();
     wire.api(&format!("GET {FILE_CHANGE_DIFFS_PATH}"))
         .answer::<FileChangeDiffs>();
+    // Immutable visuals published inside this Session, fetched on demand by
+    // authorised (session_id, visual_id) identity (#1223, #1225, #1238).
+    wire.api(&format!("GET {SESSION_VISUAL_PATH}"))
+        .answer::<PublishedVisualSummary>();
+    wire.api(&format!("GET {SESSION_VISUAL_STILL_PATH}"))
+        .bytes_answer(&ATTACHMENT_CONTENT_TYPES);
+    wire.api(&format!("GET {SESSION_VISUAL_DOCUMENT_PATH}"))
+        .bytes_answer(&VISUAL_DOCUMENT_CONTENT_TYPES);
+    wire.api(&format!("GET {SESSION_VISUAL_ASSET_PATH}"))
+        .bytes_answer(&VISUAL_ASSET_CONTENT_TYPES);
+    wire.api(&format!("GET {SESSION_VISUAL_EXPORT_PATH}"))
+        .bytes_answer(&VISUAL_DOCUMENT_CONTENT_TYPES);
     // What only the Peer owning a remote brokered Subagent asks of it.
     wire.api(&format!("GET {BROKERED_READING_PATH}"))
         .answer::<BrokeredSubagentReading>();

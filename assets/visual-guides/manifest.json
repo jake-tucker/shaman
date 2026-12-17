@@ -1,0 +1,384 @@
+{
+  "schema_version": 1,
+  "notices": {
+    "file": "NOTICES.md",
+    "bytes": 1871,
+    "sha256": "2b4ec1817a6e9975ffde8f2840228cd44c012c5a0941f7f2211ffc317aa47371"
+  },
+  "topics": [
+    {
+      "id": "mermaid",
+      "title": "Portable Mermaid subset",
+      "summary": "Diagram types and syntax verified across Shaman clients, renderer limitations, and source fallback.",
+      "category": "diagrams",
+      "requires_html_authoring": false,
+      "aliases": [
+        "diagrams"
+      ],
+      "file": "topics/mermaid.md",
+      "bytes": 4134,
+      "sha256": "3e69aeabbec9b4762d45a319a86f7ad4ad08f44740cf839b91b6089542b880d9",
+      "provenance": {
+        "source_kind": "shaman_original",
+        "review_notes": "Authored directly from Shaman's verified cross-client Mermaid corpus fixtures (desktop Rune, TUI mmdflux, iOS MermaidKit); omits worked examples.",
+        "license_spdx": "MIT",
+        "attribution": "Shaman Contributors"
+      }
+    },
+    {
+      "id": "design",
+      "title": "Design principles for interactive visuals",
+      "summary": "Flexible guidance on choosing media, readable labels, responsive layouts, contrast, reduced motion, stills, and creative departures.",
+      "category": "authoring",
+      "requires_html_authoring": true,
+      "aliases": [
+        "style",
+        "accessibility",
+        "a11y"
+      ],
+      "file": "topics/design.md",
+      "bytes": 3487,
+      "sha256": "d3c65519d710357a84584a392cab7701c7fcb3367ecae52453c2fac175c186cd",
+      "provenance": {
+        "source_kind": "shaman_original",
+        "review_notes": "Original Shaman authoring guidance per #1211 and #1236; flexible principles without worked examples.",
+        "license_spdx": "MIT",
+        "attribution": "Shaman Contributors"
+      }
+    },
+    {
+      "id": "interaction",
+      "title": "Interaction, controls, and input ownership",
+      "summary": "Focus and transcript scroll ownership, Escape handling, accessible controls, and ephemeral window-local state.",
+      "category": "authoring",
+      "requires_html_authoring": true,
+      "aliases": [
+        "controls",
+        "events",
+        "input"
+      ],
+      "file": "topics/interaction.md",
+      "bytes": 2977,
+      "sha256": "729621ad362a48aaca70530055dbf920dc404549db54bb73b35514b1daea3bcd",
+      "provenance": {
+        "source_kind": "shaman_original",
+        "review_notes": "Original Shaman guidance matching desktop live webview input capture, focus, restart, and caching semantics; omits worked examples.",
+        "license_spdx": "MIT",
+        "attribution": "Shaman Contributors"
+      }
+    },
+    {
+      "id": "animation",
+      "title": "Animation, reduced motion, stills, and playback",
+      "summary": "Purposeful motion, prefers-reduced-motion, meaningful preview stills, shaman.ready(), Chart.js suppression, and playback controls.",
+      "category": "authoring",
+      "requires_html_authoring": true,
+      "aliases": [
+        "motion-design",
+        "stills",
+        "playback"
+      ],
+      "file": "topics/animation.md",
+      "bytes": 3028,
+      "sha256": "c30b192f372bd2476fda25e5508dc56d38b047c7b04116d19341f2b3f6cf8950",
+      "provenance": {
+        "source_kind": "shaman_original",
+        "review_notes": "Original Shaman guidance matching headless preview readiness, continuous rAF settling, and Chart.js animation suppression; omits worked examples.",
+        "license_spdx": "MIT",
+        "attribution": "Shaman Contributors"
+      }
+    },
+    {
+      "id": "theme",
+      "title": "Theme variables and appearance",
+      "summary": "All 65 --shaman-* CSS variables, data-shaman-theme, shaman.appearance, shaman-theme-change, and light/dark fallbacks.",
+      "category": "runtime",
+      "requires_html_authoring": true,
+      "aliases": [
+        "themes",
+        "css",
+        "variables",
+        "colors"
+      ],
+      "file": "topics/theme.md",
+      "bytes": 3724,
+      "sha256": "e024fcd33cb1a3f074e6882a80139632f1c4194b928a86168d2813317360d471",
+      "provenance": {
+        "source_kind": "shaman_original",
+        "review_notes": "Derived directly from Shaman's desktop theme stylesheet (crates/shaman-desktop/src/visuals/theme_css.rs), preview bootstrap, and standalone export runtime; omits worked examples.",
+        "license_spdx": "MIT",
+        "attribution": "Shaman Contributors"
+      }
+    },
+    {
+      "id": "sizing",
+      "title": "Sizing, viewports, and avoiding resize loops",
+      "summary": "Viewport width bounds (240-1,600 px), default 760 px width, 4,000 px capture cap, forbidden viewport-height units, and overflow checks.",
+      "category": "runtime",
+      "requires_html_authoring": true,
+      "aliases": [
+        "layout",
+        "responsive",
+        "viewports"
+      ],
+      "file": "topics/sizing.md",
+      "bytes": 2833,
+      "sha256": "7c1caf110e9655dd789eccd07b6e084b3cd85d78773b4f6631744397dd61abfc",
+      "provenance": {
+        "source_kind": "shaman_original",
+        "review_notes": "Derived directly from Shaman's visual preview validation and dynamic viewport-height probe; omits worked examples.",
+        "license_spdx": "MIT",
+        "attribution": "Shaman Contributors"
+      }
+    },
+    {
+      "id": "isolation",
+      "title": "Isolation, sandbox, and Content Security Policy",
+      "summary": "Opaque sandbox allow-scripts model, CSP rules, denied network/storage/host APIs, window.shaman surface, and fail-closed display.",
+      "category": "runtime",
+      "requires_html_authoring": true,
+      "aliases": [
+        "security",
+        "sandbox",
+        "csp"
+      ],
+      "file": "topics/isolation.md",
+      "bytes": 2935,
+      "sha256": "05be3a97d2b82f7b739af26aa57a08ea923e9e5c0efe0b83aa445aef0a84e3b1",
+      "provenance": {
+        "source_kind": "shaman_original",
+        "review_notes": "Derived directly from Shaman's preview CSP, desktop webview isolation, and standalone export wrapper; omits worked examples.",
+        "license_spdx": "MIT",
+        "attribution": "Shaman Contributors"
+      }
+    },
+    {
+      "id": "preview",
+      "title": "Preview workflow and diagnostics (preview_visual)",
+      "summary": "Inline HTML vs scoped files, local image capture, multi-viewport checks, timeouts, readiness, and screenshot diagnostics.",
+      "category": "workflow",
+      "requires_html_authoring": true,
+      "aliases": [
+        "preview_visual",
+        "diagnostics"
+      ],
+      "file": "topics/preview.md",
+      "bytes": 3834,
+      "sha256": "c414c816bca3ac41b50c43ec90dac1198751cbd54000eb05bc4cb12e10eaec13",
+      "provenance": {
+        "source_kind": "shaman_original",
+        "review_notes": "Derived directly from Shaman's preview_visual Broker tool contract and server limits; omits worked examples.",
+        "license_spdx": "MIT",
+        "attribution": "Shaman Contributors"
+      }
+    },
+    {
+      "id": "publish",
+      "title": "Publication, placement, and export (publish_visual, export_visual)",
+      "summary": "Committing immutable visuals with meaningful text alternatives, placing shaman-visual links, and exporting offline HTML.",
+      "category": "workflow",
+      "requires_html_authoring": true,
+      "aliases": [
+        "publish_visual",
+        "publication",
+        "export",
+        "export_visual"
+      ],
+      "file": "topics/publish.md",
+      "bytes": 2970,
+      "sha256": "2567bbe74d9839412461c2da95c5fde17bd04560a84174e67ac96197bdcc7d51",
+      "provenance": {
+        "source_kind": "shaman_original",
+        "review_notes": "Derived directly from Shaman's publish_visual and export_visual Broker tools and transcript placement semantics; omits worked examples.",
+        "license_spdx": "MIT",
+        "attribution": "Shaman Contributors"
+      }
+    },
+    {
+      "id": "libraries",
+      "title": "Bundled offline visual libraries",
+      "summary": "How to load Shaman's six pinned offline libraries (shaman-lib:// or libs/) and index of per-library references.",
+      "category": "libraries",
+      "requires_html_authoring": true,
+      "aliases": [
+        "libs",
+        "bundled-libraries"
+      ],
+      "file": "topics/libraries.md",
+      "bytes": 3163,
+      "sha256": "611a407365c6c2a94142cd097f33af8e97845fef89b2e6c71bef8d1b89f02ce8",
+      "provenance": {
+        "source_kind": "shaman_original",
+        "review_notes": "Derived directly from Shaman's verified BundledLibraryCatalog (assets/visual-libs/manifest.json); omits worked examples.",
+        "license_spdx": "MIT",
+        "attribution": "Shaman Contributors"
+      }
+    },
+    {
+      "id": "chartjs",
+      "title": "Chart.js 4.6.3 reference",
+      "summary": "Classic script loading, chart types, scales, plugins, responsive canvas sizing, theme colours, and preview suppression.",
+      "category": "libraries",
+      "requires_html_authoring": true,
+      "aliases": [
+        "chart.js",
+        "charts"
+      ],
+      "file": "topics/chartjs.md",
+      "bytes": 2883,
+      "sha256": "c97059cf90153f39178a21939cf47c9ee020889c9d39b97411285560317961b5",
+      "library": {
+        "id": "chart.js",
+        "version": "4.6.3"
+      },
+      "provenance": {
+        "source_kind": "original_from_public_api",
+        "review_notes": "Checked for official skill and first-party llms.txt (none published); wrote concise original guidance from the pinned MIT-licensed chart.js@4.6.3 UMD public API without worked examples.",
+        "upstream_url": "https://registry.npmjs.org/chart.js/-/chart.js-4.6.3.tgz",
+        "upstream_revision": "chart.js@4.6.3",
+        "upstream_sha256": "669713ee97fa3712f2d7442a69e2c5f63216bbd246e45ad7009c71f0364e6db9",
+        "license_spdx": "MIT",
+        "attribution": "Copyright (c) 2014-2024 Chart.js Contributors"
+      }
+    },
+    {
+      "id": "motion",
+      "title": "Motion 15.0.3 reference",
+      "summary": "Classic script window.Motion vanilla JS exports, springs, staggers, sequences, playback controls, and reduced motion.",
+      "category": "libraries",
+      "requires_html_authoring": true,
+      "aliases": [
+        "motion-lib",
+        "motion-js"
+      ],
+      "file": "topics/motion.md",
+      "bytes": 2513,
+      "sha256": "202bae57033e8b88259ac2e03bca510c72e95c19ddb4497f21718dbe358de0a0",
+      "library": {
+        "id": "motion",
+        "version": "15.0.3"
+      },
+      "provenance": {
+        "source_kind": "original_from_public_api",
+        "review_notes": "Evaluated official Motion llms.txt and motion-ai skill (React-centric with worked examples and unclear web-doc redistribution licence); wrote concise original guidance verified against the pinned MIT-licensed motion@15.0.3 UMD public API without worked examples.",
+        "upstream_url": "https://registry.npmjs.org/motion/-/motion-15.0.3.tgz",
+        "upstream_revision": "motion@15.0.3",
+        "upstream_sha256": "581a7da677177045aa43ca29e7751ea16995beb57055759e4a1ced0fd0cf832e",
+        "license_spdx": "MIT",
+        "attribution": "Copyright (c) 2024 Motion B.V."
+      }
+    },
+    {
+      "id": "d3",
+      "title": "D3 7.9.2 reference",
+      "summary": "Classic script window.d3 selections, joins, scales, shapes, force/hierarchy layouts, zoom/brush, and pre-ticked preview stills.",
+      "category": "libraries",
+      "requires_html_authoring": true,
+      "aliases": [
+        "d3js",
+        "d3.js"
+      ],
+      "file": "topics/d3.md",
+      "bytes": 2811,
+      "sha256": "931b2b6085992ff1f5074a6a42752004cc9fd665336539ef4b8fdb2c97754d3d",
+      "library": {
+        "id": "d3",
+        "version": "7.9.2"
+      },
+      "provenance": {
+        "source_kind": "original_from_public_api",
+        "review_notes": "Checked for official skill and first-party llms.txt (none published); wrote concise original guidance from the pinned ISC-licensed d3@7.9.2 UMD public API without worked examples.",
+        "upstream_url": "https://registry.npmjs.org/d3/-/d3-7.9.2.tgz",
+        "upstream_revision": "d3@7.9.2",
+        "upstream_sha256": "f0c1d2c2479907a6e3265370d0fd715f7aef0f561cdd2b415df385ba7df9d1aa",
+        "license_spdx": "ISC",
+        "attribution": "Copyright 2010-2026 Mike Bostock"
+      }
+    },
+    {
+      "id": "lucide",
+      "title": "Lucide 1.93.0 reference",
+      "summary": "Classic script window.lucide icon replacement (data-lucide + createIcons), createElement, currentColor theming, and accessibility.",
+      "category": "libraries",
+      "requires_html_authoring": true,
+      "aliases": [
+        "icons"
+      ],
+      "file": "topics/lucide.md",
+      "bytes": 2284,
+      "sha256": "dccdc4ab64fba4ba33704166ee5ab1298b45d4025e85c0b8abcc679c5613d3fa",
+      "library": {
+        "id": "lucide",
+        "version": "1.93.0"
+      },
+      "provenance": {
+        "source_kind": "original_from_public_api",
+        "review_notes": "Reviewed first-party https://lucide.dev/llms.txt (unversioned site-wide docs index linking mostly framework guides and ESM/CDN worked examples); wrote concise offline UMD guidance from the pinned ISC/MIT-licensed lucide@1.93.0 public API without worked examples.",
+        "upstream_url": "https://registry.npmjs.org/lucide/-/lucide-1.93.0.tgz",
+        "upstream_revision": "lucide@1.93.0",
+        "upstream_sha256": "00bb33ddd7b205d39200cb6deef71d54072375eb453f1d70ba3248b1faf08d6e",
+        "license_spdx": "ISC",
+        "attribution": "Copyright (c) 2026 Lucide Icons and Contributors"
+      }
+    },
+    {
+      "id": "three",
+      "title": "Three.js 0.187.0 reference",
+      "summary": "ES module loading, OrbitControls importmap, mandatory headless WebGL fallback, ResizeObserver sizing, and preview stills.",
+      "category": "libraries",
+      "requires_html_authoring": true,
+      "aliases": [
+        "three.js",
+        "threejs",
+        "webgl",
+        "3d"
+      ],
+      "file": "topics/three.md",
+      "bytes": 3168,
+      "sha256": "12e670bd0ed9fed35d2f2158e506359aafbbe0ef48dd06d534d43ec9c44cd054",
+      "library": {
+        "id": "three",
+        "version": "0.187.0"
+      },
+      "provenance": {
+        "source_kind": "official_llm_docs",
+        "review_notes": "Reviewed MIT-licensed mrdoob/three.js@r187 docs/llms.txt (import-map and WebGLRenderer guidance) alongside the bundled three@0.187.0 ES modules; distilled concise Shaman-scoped guidance without worked examples.",
+        "source_doc_url": "https://raw.githubusercontent.com/mrdoob/three.js/r187/docs/llms.txt",
+        "source_doc_revision": "mrdoob/three.js@r187",
+        "source_doc_sha256": "01ed2929603f3ed0eace16e76226eb70fd35e41f9c4b654e3d4b5f9e9c77621d",
+        "upstream_url": "https://registry.npmjs.org/three/-/three-0.187.0.tgz",
+        "upstream_revision": "three@0.187.0",
+        "upstream_sha256": "ff540832ded0cfe919764d24a3d88f3e2a05f23303f876423e4f893841e90728",
+        "license_spdx": "MIT",
+        "attribution": "Copyright (c) 2010-2026 three.js authors"
+      }
+    },
+    {
+      "id": "katex",
+      "title": "KaTeX 0.19.1 reference",
+      "summary": "Required offline katex.min.css + bundled WOFF2 fonts, classic and ES module APIs, auto-render, options, and document.fonts.ready.",
+      "category": "libraries",
+      "requires_html_authoring": true,
+      "aliases": [
+        "math",
+        "latex"
+      ],
+      "file": "topics/katex.md",
+      "bytes": 2463,
+      "sha256": "fe71d30d470ae41e1876fa843ce9c1fd934b930af476ab9409c6605cb90ed4a0",
+      "library": {
+        "id": "katex",
+        "version": "0.19.1"
+      },
+      "provenance": {
+        "source_kind": "original_from_public_api",
+        "review_notes": "Checked for official skill and first-party llms.txt (none published); wrote concise original guidance from the pinned MIT-licensed katex@0.19.1 script, ES module, and stylesheet public APIs without worked examples.",
+        "upstream_url": "https://registry.npmjs.org/katex/-/katex-0.19.1.tgz",
+        "upstream_revision": "katex@0.19.1",
+        "upstream_sha256": "24da5a599eb2fcede2e270b99a6ff48bca816beecc95feeb84e8cccbd1bb34fd",
+        "license_spdx": "MIT",
+        "attribution": "Copyright (c) 2013-2020 Khan Academy and other contributors"
+      }
+    }
+  ]
+}

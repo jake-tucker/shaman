@@ -181,6 +181,7 @@ pub(crate) fn view(window: &Window, styles: &Styles, version: u64, layer: &mut V
     let drawing = Rc::new(Drawing {
         kit: kit.clone(),
         markdown: styles.markdown.clone(),
+        syntax: styles.syntax,
         version,
         width: column(window) - CARD,
     });

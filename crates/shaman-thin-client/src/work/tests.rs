@@ -135,6 +135,7 @@ fn tool(turn: TurnId, name: &str, input: &str) -> Activity {
         output_truncated: false,
         omitted_parts: 0,
         pictures: Vec::new(),
+        progress: None,
     }
 }
 
@@ -238,6 +239,39 @@ fn a_turns_work_lists_its_activities_in_order_with_the_agents_messages_and_leave
     assert_eq!(work.empty, None);
     assert!(work.items[0].id.starts_with("activity:"));
     assert!(work.items[1].id.starts_with("message:"));
+}
+
+#[test]
+fn turn_work_agent_messages_are_cut_by_agent_blocks_with_mermaid_and_reference_links() {
+    let mut built = Built::new();
+    let turn = built.turn(TurnStatus::Completed, Some(5_000));
+    built.message(turn, MessageRole::User, "Explain the flow");
+    built.activity(tool(turn, "Read", "src/flow.rs"));
+    let body = "\
+See [the docs][d].
+
+> ```mermaid
+> flowchart TD
+>   A[Quoted] --> B[End]
+> ```
+
+[d]: https://docs.example";
+    built.message(turn, MessageRole::Agent, body);
+    built.activity(command(turn, "cargo test", ActivityStatus::Completed));
+    built.message(turn, MessageRole::Agent, "Final answer.");
+
+    let work = built.work(turn);
+    let WorkKind::AgentMessage { blocks, .. } = &work.items[1].kind else {
+        panic!("expected agent message in turn work: {work:?}");
+    };
+    let expected = agent_blocks(&work.items[1].id, body);
+    assert_eq!(blocks, &expected);
+    assert_eq!(blocks.len(), 2);
+    assert!(blocks[0].markdown.contains("[d]: <https://docs.example>"));
+    assert_eq!(
+        blocks[1].diagram.as_ref().map(|d| d.source.as_str()),
+        Some("flowchart TD\n  A[Quoted] --> B[End]")
+    );
 }
 
 #[test]
@@ -472,6 +506,7 @@ fn a_tool_call_is_listed_by_its_tool_and_input_and_its_detail_says_what_its_resu
         output_truncated: false,
         omitted_parts: 2,
         pictures: Vec::new(),
+        progress: None,
     });
     let work = built.work(turn);
     let row = row_of(&work, 0);
@@ -1616,4 +1651,106 @@ fn a_subagent_on_a_server_the_phone_is_not_paired_with_keeps_its_origin_at_the_r
     let row = row_of(&work, 0);
     assert_eq!(row.trailing.as_deref(), Some("attic"));
     assert!(!row.needs_you, "nothing of it is acted on from here");
+}
+
+#[test]
+fn a_preview_visual_tool_call_uses_the_compact_label_and_formatted_diagnostics() {
+    let mut built = Built::new();
+    let turn = built.turn(TurnStatus::Completed, Some(1_000));
+    let id = ActivityId::new();
+    let diag = r#"{"preview_id":"pv_0123456789abcdef0123456789abcdef","viewport_width":760,"content_width":820,"content_height":420,"captured_height":420,"truncated":false,"horizontal_overflow":true}"#;
+    built.activity(Activity::ToolCall {
+        id,
+        turn_id: turn,
+        status: ActivityStatus::Completed,
+        name: shaman_protocol::PREVIEW_VISUAL_TOOL.to_owned(),
+        server: Some("shaman".to_owned()),
+        input: "html=inline HTML (1.2 KiB)".to_owned(),
+        input_truncated: false,
+        read: None,
+        output: diag.to_owned(),
+        output_truncated: false,
+        omitted_parts: 0,
+        pictures: Vec::new(),
+        progress: None,
+    });
+
+    let work = built.work(turn);
+    let row = row_of(&work, 0);
+    assert!(
+        row.title.starts_with("Preview visual · 760×420 px"),
+        "expected compact preview label, got: {}",
+        row.title
+    );
+    assert!(
+        row.title.contains("horizontal overflow (820 px)"),
+        "{}",
+        row.title
+    );
+
+    let detail = built.detail(id);
+    assert_eq!(detail.title, "Preview visual");
+    assert!(
+        sections(&detail)
+            .iter()
+            .any(|(_, body, _)| body.contains("Viewport: 760 px wide")),
+        "{:?}",
+        sections(&detail)
+    );
+}
+
+#[test]
+fn a_publish_visual_tool_call_uses_the_compact_label_and_formatted_details() {
+    let mut built = Built::new();
+    let turn = built.turn(TurnStatus::Completed, Some(1_000));
+    let id = ActivityId::new();
+    let visual_id =
+        shaman_protocol::VisualId::parse("vis_0123456789abcdef0123456789abcdef").unwrap();
+    let published = shaman_protocol::PublishVisualResult {
+        visual_id: visual_id.clone(),
+        title: "Build latency".to_owned(),
+        description: "Bar chart comparing p50 and p95 build durations across releases.".to_owned(),
+        markdown_reference: visual_id.markdown_reference("Build latency"),
+        measurements: shaman_protocol::VisualMeasurements {
+            viewport_width: 760,
+            content_width: 760,
+            content_height: 420,
+            captured_height: 420,
+            truncated: false,
+            horizontal_overflow: false,
+        },
+        document_bytes: 2_048,
+        still_bytes: 16_384,
+        assets: vec![],
+    };
+    built.activity(Activity::ToolCall {
+        id,
+        turn_id: turn,
+        status: ActivityStatus::Completed,
+        name: shaman_protocol::PUBLISH_VISUAL_TOOL.to_owned(),
+        server: Some("shaman".to_owned()),
+        input: r#"{"preview_id":"pv_1","title":"Build latency"}"#.to_owned(),
+        input_truncated: false,
+        read: None,
+        output: serde_json::to_string(&published).unwrap(),
+        output_truncated: false,
+        omitted_parts: 0,
+        pictures: Vec::new(),
+        progress: None,
+    });
+
+    let work = built.work(turn);
+    let row = row_of(&work, 0);
+    assert_eq!(row.title, "Publish visual · Build latency");
+
+    let detail = built.detail(id);
+    assert_eq!(detail.title, "Publish visual");
+    assert!(
+        sections(&detail)
+            .iter()
+            .any(|(_, body, _)| body.contains("Title: Build latency")
+                && body.contains("shaman-visual://vis_0123456789abcdef0123456789abcdef")),
+        "{:?}",
+        sections(&detail)
+    );
 }

@@ -449,15 +449,17 @@ fn real_schema_lists_all_eight_groups_and_all_desktop_fixed_client_and_server_se
         }
     }
 
-    // Total non-Providers listed Settings offered to Desktop: 40 (26 Fixed + 4 pure Numeric + 4 hybrid Numeric +
-    // serving.bindAddress + 3 TextList + 1 Text + 1 AgentSelection, including serving.hostnames, serving.discovery,
-    // and serving.interactivePairing).
-    assert_eq!(all_seen.len(), 40);
+    // Total non-Providers listed Settings offered to Desktop: 42 (28 Fixed + 4 pure Numeric + 4 hybrid Numeric +
+    // serving.bindAddress + 3 TextList + 1 Text + 1 AgentSelection, including visuals.display, visuals.previewBrowser,
+    // serving.hostnames, serving.discovery, and interactive_pairing).
+    assert_eq!(all_seen.len(), 42);
 
-    // All Fixed Server Settings plus the 4 pure Numeric, 4 hybrid Numeric, serving.bindAddress, 3 TextList, and
-    // AgentSelection Open Settings are present.
+    // All Fixed Server and Desktop visual Settings plus the 4 pure Numeric, 4 hybrid Numeric, serving.bindAddress,
+    // 3 TextList, and AgentSelection Open Settings are present.
     for expected_key in [
         "derivation.errand",
+        "visuals.display",
+        "visuals.previewBrowser",
         "broker.enabled",
         "broker.crossWorkspaceSubagents",
         "broker.forgeWrites",
@@ -5149,7 +5151,7 @@ fn all_in_scope_schema_settings_render_across_all_eight_groups_with_no_duplicate
         .filter(|d| !d.scope.offered_to(ClientKind::Desktop))
         .map(|d| d.key)
         .collect();
-    assert_eq!(expected_in_scope.len(), 48);
+    assert_eq!(expected_in_scope.len(), 50);
     assert_eq!(
         expected_unlisted,
         std::collections::BTreeSet::from([keys::FORGE_HOSTS, keys::SERVER_DESCRIPTION])
@@ -5777,6 +5779,54 @@ fn serving_hostnames_and_discovery_settings_validate_and_mutate() {
 }
 
 #[test]
+fn preview_browser_policy_setting_edits_and_resets_from_general_tab() {
+    let key = shaman_protocol::settings::keys::VISUALS_PREVIEW_BROWSER;
+    let (mut rt, mut replies) = attached_window(Platform::Mac);
+    rt.update(|window, tx| window.open_settings(tx));
+    rt.frame(0.0);
+
+    let index = group_rows(SCHEMA, SettingGroup::General)
+        .iter()
+        .position(|d| d.key == key)
+        .expect("visuals.previewBrowser stands in General");
+    rt.update(move |w, tx| w.focus_setting_row(index, true, tx));
+    rt.frame(0.0);
+    assert_eq!(focused(&rt).as_deref(), Some(row_key(key).as_str()));
+
+    // Automatic (default) -> Manual -> Disabled via →, then ⌘D resets to default.
+    send_key(&mut rt, Key::Right, BARE);
+    assert_eq!(
+        setting_mutations(&mut replies)
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect::<Vec<_>>(),
+        vec![SettingMutation::VisualsPreviewBrowser {
+            value: Some(shaman_protocol::PreviewBrowserMode::Manual),
+        }]
+    );
+
+    send_key(&mut rt, Key::Right, BARE);
+    assert_eq!(
+        setting_mutations(&mut replies)
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect::<Vec<_>>(),
+        vec![SettingMutation::VisualsPreviewBrowser {
+            value: Some(shaman_protocol::PreviewBrowserMode::Disabled),
+        }]
+    );
+
+    send_char(&mut rt, 'd', primary_mods(Platform::Mac));
+    assert_eq!(
+        setting_mutations(&mut replies)
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect::<Vec<_>>(),
+        vec![SettingMutation::VisualsPreviewBrowser { value: None }]
+    );
+}
+
+#[test]
 fn orchestration_shows_passive_serving_summary_and_coalesced_remote_check() {
     use crate::run::own::{OwnAnswer, OwnRequest};
     use crate::settings::serving::{
@@ -6021,5 +6071,54 @@ fn orchestration_shows_passive_serving_summary_and_coalesced_remote_check() {
     assert!(
         find(&rt, SUMMARY_DISCLOSURE_KEY).is_none(),
         "open-listener disclosure must not render when listener is off"
+    );
+}
+
+#[test]
+fn visual_display_setting_edits_and_resets_from_transcript_tab() {
+    let key = shaman_protocol::settings::keys::VISUALS_DISPLAY;
+    let (mut rt, mut replies) = attached_window(Platform::Mac);
+    rt.update(|window, tx| window.open_settings(tx));
+    rt.frame(0.0);
+
+    press(&mut rt, &nav_key(SettingGroup::Transcript));
+    let index = group_rows(SCHEMA, SettingGroup::Transcript)
+        .iter()
+        .position(|d| d.key == key)
+        .expect("visuals.display stands in Transcript");
+    rt.update(move |w, tx| w.focus_setting_row(index, true, tx));
+    rt.frame(0.0);
+    assert_eq!(focused(&rt).as_deref(), Some(row_key(key).as_str()));
+
+    // Interactive (default) -> On demand -> Static via →, then ⌘D resets to default.
+    send_key(&mut rt, Key::Right, BARE);
+    assert_eq!(
+        setting_mutations(&mut replies)
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect::<Vec<_>>(),
+        vec![SettingMutation::VisualsDisplay {
+            value: Some(shaman_protocol::VisualDisplayMode::OnDemand),
+        }]
+    );
+
+    send_key(&mut rt, Key::Right, BARE);
+    assert_eq!(
+        setting_mutations(&mut replies)
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect::<Vec<_>>(),
+        vec![SettingMutation::VisualsDisplay {
+            value: Some(shaman_protocol::VisualDisplayMode::Static),
+        }]
+    );
+
+    send_char(&mut rt, 'd', primary_mods(Platform::Mac));
+    assert_eq!(
+        setting_mutations(&mut replies)
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect::<Vec<_>>(),
+        vec![SettingMutation::VisualsDisplay { value: None }]
     );
 }

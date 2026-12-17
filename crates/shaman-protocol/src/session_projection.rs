@@ -474,6 +474,16 @@ impl ValidatedChanges {
                     current_input.clone_from(input);
                     *current_input_truncated = *input_truncated;
                 }
+                SessionChange::ToolCallProgressChanged { progress, .. } => {
+                    let Activity::ToolCall {
+                        progress: current_progress,
+                        ..
+                    } = &mut next.activities[resolved()]
+                    else {
+                        unreachable!("{RESOLVED}");
+                    };
+                    current_progress.clone_from(progress);
+                }
                 SessionChange::ToolCallOutputAppended { content, .. } => {
                     let Activity::ToolCall { output, .. } = &mut next.activities[resolved()] else {
                         unreachable!("{RESOLVED}");
@@ -499,6 +509,7 @@ impl ValidatedChanges {
                         status: current_status,
                         omitted_parts: current_omitted_parts,
                         pictures: current_pictures,
+                        progress: current_progress,
                         ..
                     } = &mut next.activities[resolved()]
                     else {
@@ -507,6 +518,9 @@ impl ValidatedChanges {
                     *current_status = *status;
                     *current_omitted_parts = *omitted_parts;
                     current_pictures.clone_from(pictures);
+                    if !status.is_open() {
+                        *current_progress = None;
+                    }
                 }
                 SessionChange::ReasoningTitleChanged { title, .. } => {
                     let Activity::Reasoning {
@@ -1349,6 +1363,16 @@ impl<'a> Validation<'a> {
                 };
                 if !status.is_open() {
                     bail!("Session update gave input to a terminal Tool Call Activity");
+                }
+                Some(index)
+            }
+            SessionChange::ToolCallProgressChanged { activity_id, .. } => {
+                let (index, standing) = self.activity(activity_id)?;
+                let ActivityStanding::ToolCall { status, .. } = standing else {
+                    bail!("Session update reported progress for a different Activity kind");
+                };
+                if !status.is_open() {
+                    bail!("Session update reported progress for a terminal Tool Call Activity");
                 }
                 Some(index)
             }
@@ -2216,6 +2240,7 @@ mod tests {
                         omitted_parts: 0,
                         pictures: Vec::new(),
                         read: None,
+                        progress: None,
                     },
                 },
                 SessionChange::ToolCallInputChanged {
@@ -3152,6 +3177,7 @@ mod tests {
             output_truncated: false,
             omitted_parts: 0,
             pictures,
+            progress: None,
         };
         let pictures = vec![
             crate::PictureOutcome::kept(image("a", 3)),

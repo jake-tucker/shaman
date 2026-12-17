@@ -25,6 +25,7 @@ use shaman_protocol::{
 use shaman_text::ansi::{AnsiScanner, FragmentRole};
 
 use crate::{
+    blocks::{AgentBlock, agent_blocks},
     conversation::{
         Entry, Read, Tone, TurnOutcome, compact_count, compaction_words, humanized_duration,
     },
@@ -58,8 +59,14 @@ pub struct WorkItem {
 pub enum WorkKind {
     /// An Activity, as a row.
     Row { row: WorkRow },
-    /// What the Agent said along the way, as Markdown source.
-    AgentMessage { markdown: String, streaming: bool },
+    /// What the Agent said along the way, cut by the same `agent_blocks`
+    /// pipeline as Conversation Messages so diagrams, reference links, and
+    /// toggle IDs agree across both views.
+    AgentMessage {
+        markdown: String,
+        blocks: Vec<AgentBlock>,
+        streaming: bool,
+    },
 }
 
 /// One Activity among a Turn's work.
@@ -303,13 +310,18 @@ pub(crate) fn turn_work(
                 },
             }),
             Entry::Message(message) => match message.role {
-                MessageRole::Agent | MessageRole::Unknown => Some(WorkItem {
-                    id: format!("message:{}", message.id),
-                    kind: WorkKind::AgentMessage {
-                        markdown: message.content.clone(),
-                        streaming: message.status == MessageStatus::Streaming,
-                    },
-                }),
+                MessageRole::Agent | MessageRole::Unknown => {
+                    let id = format!("message:{}", message.id);
+                    let blocks = agent_blocks(&id, &message.content);
+                    Some(WorkItem {
+                        id,
+                        kind: WorkKind::AgentMessage {
+                            markdown: message.content.clone(),
+                            blocks,
+                            streaming: message.status == MessageStatus::Streaming,
+                        },
+                    })
+                }
                 MessageRole::User | MessageRole::Delegation(_) => None,
             },
         })
@@ -481,13 +493,26 @@ pub(crate) fn row(
             name,
             server,
             input,
+            output,
+            progress,
             ..
-        } => row(
-            glyphs::TOOL_CALL,
-            first_line(&tool_call_label(server.as_deref(), name, input)),
-            (*status).into(),
-            detail.clone(),
-        ),
+        } => {
+            let label = if activity.is_visual_preview() {
+                shaman_protocol::format_preview_visual_label(input, output, progress.as_deref())
+            } else if activity.is_visual_publication() {
+                shaman_protocol::format_publish_visual_label(input, output)
+            } else if activity.is_visual_export() {
+                shaman_protocol::format_export_visual_label(input, output)
+            } else {
+                tool_call_label(server.as_deref(), name, input)
+            };
+            row(
+                glyphs::TOOL_CALL,
+                first_line(&label),
+                (*status).into(),
+                detail.clone(),
+            )
+        }
         Activity::FileChange {
             status, changes, ..
         } => {
@@ -782,6 +807,8 @@ pub(crate) fn detail(
             omitted_parts,
             ..
         } => {
+            let is_preview = activity.is_visual_preview();
+            let is_publication = activity.is_visual_publication();
             let tool = server
                 .as_ref()
                 .map_or_else(|| name.clone(), |server| format!("{server}/{name}"));
@@ -794,7 +821,19 @@ pub(crate) fn detail(
             if *input_truncated {
                 sections.push(prose(None, "Input truncated"));
             }
-            sections.push(output_section(*status, output));
+            let formatted_output = if is_preview {
+                shaman_protocol::format_preview_visual_diagnostics(output)
+            } else if is_publication {
+                shaman_protocol::format_publish_visual_details(output)
+            } else if activity.is_visual_export() {
+                shaman_protocol::format_export_visual_details(output)
+            } else {
+                None
+            };
+            sections.push(output_section(
+                *status,
+                formatted_output.as_deref().unwrap_or(output),
+            ));
             if *output_truncated {
                 sections.push(prose(None, "Output truncated"));
             }
@@ -808,7 +847,13 @@ pub(crate) fn detail(
                 ));
             }
             ActivityDetail {
-                title: name.clone(),
+                title: if is_preview {
+                    "Preview visual".to_owned()
+                } else if is_publication {
+                    "Publish visual".to_owned()
+                } else {
+                    name.clone()
+                },
                 facts,
                 sections,
             }

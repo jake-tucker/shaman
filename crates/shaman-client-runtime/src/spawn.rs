@@ -19,12 +19,17 @@ use shaman_client_model::{
     pull_request_work::{WorkAnswer, WorkAsk, WorkFailure, WorkRequest, WorkResponse},
     session::AttachFailure,
     submission::{CreationAttempt, PreparationAttempt, PreparationFailure},
+    visuals::{
+        VisualCapturedAsset, VisualDocumentBundle, VisualDocumentRequest, VisualExportBytes,
+        VisualExportFailure, VisualExportRequest, VisualStillBytes, VisualStillFailure,
+        VisualStillRequest,
+    },
     workspaces::{WorkspaceListRequest, WorkspaceResolutionSurface},
     worktree_picker::CheckoutRemovalId,
 };
 use shaman_managed_client::{
-    Administration, NotReached, Parking, RecoveryBackoff, SessionCatalogSubscription,
-    SessionCommands, SessionStreamError, SessionSubscription,
+    Administration, NotReached, Parking, PayloadTooLarge, RecoveryBackoff,
+    SessionCatalogSubscription, SessionCommands, SessionStreamError, SessionSubscription,
 };
 use shaman_protocol::{
     Activity, ActivityId, AdmitPromptRequest, AgentSelection, AgentSelectionOperationId,
@@ -1974,6 +1979,212 @@ pub(crate) fn spawn_forge_media(
     })
 }
 
+fn classify_visual_fetch_error(error: &anyhow::Error) -> VisualStillFailure {
+    if error.downcast_ref::<PayloadTooLarge>().is_some() {
+        return VisualStillFailure::TooLarge;
+    }
+    match error.downcast_ref::<SessionError>() {
+        Some(refusal)
+            if matches!(
+                refusal.code,
+                SessionErrorCode::VisualNotFound | SessionErrorCode::SessionNotFound
+            ) =>
+        {
+            VisualStillFailure::NotFound
+        }
+        Some(refusal) if refusal.code == SessionErrorCode::VisualTooLarge => {
+            VisualStillFailure::TooLarge
+        }
+        Some(refusal)
+            if matches!(
+                refusal.code,
+                SessionErrorCode::PairingConnectionFailed
+                    | SessionErrorCode::PairingOutcomeUnknown
+                    | SessionErrorCode::ServerUnreachable
+            ) =>
+        {
+            VisualStillFailure::Unanswered
+        }
+        Some(refusal) => VisualStillFailure::Refused(refusal.message.clone()),
+        None => VisualStillFailure::Unanswered,
+    }
+}
+
+/// Fetches the captured still preview bytes for one published visual owned by
+/// `session_id` through `commands`.
+pub(crate) fn spawn_visual_still(
+    commands: SessionCommands,
+    request: VisualStillRequest,
+    session_id: SessionId,
+    visual_id: shaman_protocol::VisualId,
+    arrivals: Arrivals,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let result = match commands.fetch_visual_still(session_id, &visual_id).await {
+            Ok((_, bytes)) => Ok(VisualStillBytes(bytes.into())),
+            Err(error) => {
+                let refusal = error.downcast_ref::<SessionError>();
+                tracing::warn!(
+                    %session_id,
+                    %visual_id,
+                    "could not fetch published visual still: {}",
+                    refusal.map_or("its server didn't answer with it", |refusal| &refusal.message)
+                );
+                Err(classify_visual_fetch_error(&error))
+            }
+        };
+        let _ = arrivals.send(Arrival::Answer(RuntimeEvent::VisualStillFetched {
+            request,
+            result,
+        }));
+    })
+}
+
+/// Fetches the immutable HTML document and all bound captured assets for one
+/// published visual owned by `session_id` through `commands`.
+pub(crate) fn spawn_visual_document(
+    commands: SessionCommands,
+    request: VisualDocumentRequest,
+    session_id: SessionId,
+    visual_id: shaman_protocol::VisualId,
+    arrivals: Arrivals,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let result = async {
+            let summary = commands
+                .fetch_visual_summary(session_id, &visual_id)
+                .await
+                .map_err(|error| {
+                    tracing::warn!(
+                        %session_id,
+                        %visual_id,
+                        "could not fetch published visual summary: {error}"
+                    );
+                    classify_visual_fetch_error(&error)
+                })?;
+            let (_, html) = commands
+                .fetch_visual_document(session_id, &visual_id)
+                .await
+                .map_err(|error| {
+                    tracing::warn!(
+                        %session_id,
+                        %visual_id,
+                        "could not fetch published visual document: {error}"
+                    );
+                    classify_visual_fetch_error(&error)
+                })?;
+
+            let mut fetched_by_hash: std::collections::HashMap<
+                String,
+                (String, std::sync::Arc<[u8]>),
+            > = std::collections::HashMap::new();
+            let mut assets = Vec::with_capacity(summary.assets.len());
+            for binding in summary.assets {
+                let (mime_type, bytes) =
+                    if let Some(existing) = fetched_by_hash.get(&binding.content_hash) {
+                        existing.clone()
+                    } else {
+                        let (content_type, raw) = commands
+                            .fetch_visual_asset(session_id, &visual_id, &binding.content_hash)
+                            .await
+                            .map_err(|error| {
+                                tracing::warn!(
+                                    %session_id,
+                                    %visual_id,
+                                    content_hash = %binding.content_hash,
+                                    "could not fetch published visual asset: {error}"
+                                );
+                                classify_visual_fetch_error(&error)
+                            })?;
+                        let mime = if binding.mime_type.is_empty() {
+                            content_type
+                        } else {
+                            binding.mime_type.clone()
+                        };
+                        let arc: std::sync::Arc<[u8]> = raw.into();
+                        fetched_by_hash
+                            .insert(binding.content_hash.clone(), (mime.clone(), arc.clone()));
+                        (mime, arc)
+                    };
+                assets.push(VisualCapturedAsset {
+                    key: binding.key,
+                    content_hash: binding.content_hash,
+                    mime_type,
+                    bytes,
+                });
+            }
+
+            Ok(VisualDocumentBundle {
+                html: html.into(),
+                assets: assets.into(),
+            })
+        }
+        .await;
+        let _ = arrivals.send(Arrival::Answer(RuntimeEvent::VisualDocumentFetched {
+            request,
+            result,
+        }));
+    })
+}
+
+/// Fetches a standalone offline HTML export for one published visual owned by
+/// `session_id` through `commands`.
+pub(crate) fn spawn_visual_export(
+    commands: SessionCommands,
+    request: VisualExportRequest,
+    session_id: SessionId,
+    visual_id: shaman_protocol::VisualId,
+    arrivals: Arrivals,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let result = match commands.fetch_visual_export(session_id, &visual_id).await {
+            Ok((_, bytes)) => Ok(VisualExportBytes(bytes.into())),
+            Err(error) => {
+                let refusal = error.downcast_ref::<SessionError>();
+                tracing::warn!(
+                    %session_id,
+                    %visual_id,
+                    "could not fetch standalone visual HTML export: {}",
+                    refusal.map_or("its server didn't answer with it", |refusal| &refusal.message)
+                );
+                Err(if error.downcast_ref::<PayloadTooLarge>().is_some() {
+                    VisualExportFailure::TooLarge
+                } else {
+                    match refusal {
+                        Some(refusal)
+                            if matches!(
+                                refusal.code,
+                                SessionErrorCode::VisualNotFound
+                                    | SessionErrorCode::SessionNotFound
+                            ) =>
+                        {
+                            VisualExportFailure::NotFound
+                        }
+                        Some(refusal) if refusal.code == SessionErrorCode::VisualTooLarge => {
+                            VisualExportFailure::TooLarge
+                        }
+                        Some(refusal)
+                            if matches!(
+                                refusal.code,
+                                SessionErrorCode::PairingConnectionFailed
+                                    | SessionErrorCode::PairingOutcomeUnknown
+                                    | SessionErrorCode::ServerUnreachable
+                            ) =>
+                        {
+                            VisualExportFailure::Unanswered
+                        }
+                        Some(refusal) => VisualExportFailure::Refused(refusal.message.clone()),
+                        None => VisualExportFailure::Unanswered,
+                    }
+                })
+            }
+        };
+        let _ = arrivals.send(Arrival::Answer(RuntimeEvent::VisualExportFetched {
+            request,
+            result,
+        }));
+    })
+}
 /// `error` as a Forge ask failed: the kind the Forge said, where the Server
 /// answered with one, beside its words.
 pub(crate) fn forge_failure(error: anyhow::Error) -> ForgeFailure {

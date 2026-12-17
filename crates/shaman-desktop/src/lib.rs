@@ -47,6 +47,7 @@ mod launch;
 mod layout;
 mod markdown_copy;
 mod menu_bar;
+mod mermaid;
 mod metrics;
 mod model;
 mod notice_strip;
@@ -86,6 +87,7 @@ mod theme;
 mod transcript;
 mod unreachable;
 mod update;
+mod visuals;
 mod whole_window;
 mod window;
 mod wsl;
@@ -98,6 +100,63 @@ use std::path::PathBuf;
 use whole_window::{ServerStanding, WholeWindow};
 
 use start::{ReceivedRequests, ServerStart, StartConfig, StartRequests};
+
+/// Captured live PNG snapshots returned by native WebView2 / `WKWebView`
+/// verification harnesses so `tests/windows_visual_webview.rs` and
+/// `tests/macos_visual_webview.rs` can decode pixel regions with `png::Decoder`.
+#[doc(hidden)]
+#[cfg(all(any(target_os = "macos", target_os = "windows"), debug_assertions))]
+pub struct LiveCaptureVerification {
+    pub initial_png: Vec<u8>,
+    pub mutated_png: Vec<u8>,
+    pub window2_png: Vec<u8>,
+    pub webgl_active: bool,
+}
+
+/// Main-thread native macOS `WKWebView` visual isolation & live-theme verification
+/// entry point invoked by the `harness = false` integration test
+/// `tests/macos_visual_webview.rs`.
+#[doc(hidden)]
+#[cfg(all(target_os = "macos", debug_assertions))]
+pub fn verify_macos_wkwebview_on_main_thread(captured_png: &[u8]) -> Result<(), String> {
+    visuals::macos::verify_wkwebview_on_main_thread(captured_png)
+}
+
+/// Main-thread native macOS `WKWebView` live PNG capture verification entry point
+/// invoked by `tests/macos_visual_webview.rs` (`#1239`).
+#[doc(hidden)]
+#[cfg(all(target_os = "macos", debug_assertions))]
+pub fn verify_macos_wkwebview_live_capture_on_main_thread()
+-> Result<LiveCaptureVerification, String> {
+    visuals::macos::verify_wkwebview_live_capture_on_main_thread()
+}
+
+/// UI-thread native Windows WebView2 visual isolation, focus, clipping, overlay,
+/// scaling, and live-theme verification entry point invoked by the `harness = false`
+/// integration test `tests/windows_visual_webview.rs`.
+#[doc(hidden)]
+#[cfg(all(target_os = "windows", debug_assertions))]
+pub fn verify_windows_webview2_on_ui_thread(captured_png: &[u8]) -> Result<(), String> {
+    visuals::windows::verify_webview2_on_ui_thread(captured_png)
+}
+
+/// Main-thread Linux visual host capability, fallback, scrolling/clipping,
+/// overlay, theme, and isolation verification entry point invoked by the
+/// `harness = false` integration test `tests/linux_visual_webview.rs`.
+#[doc(hidden)]
+#[cfg(all(target_os = "linux", debug_assertions))]
+pub fn verify_linux_visual_host_on_main_thread(captured_png: &[u8]) -> Result<(), String> {
+    visuals::linux::verify_linux_visual_host_on_main_thread(captured_png)
+}
+
+/// UI-thread native Windows WebView2 live PNG capture verification entry point
+/// invoked by `tests/windows_visual_webview.rs` (`#1239`).
+#[doc(hidden)]
+#[cfg(all(target_os = "windows", debug_assertions))]
+pub fn verify_windows_webview2_live_capture_on_ui_thread() -> Result<LiveCaptureVerification, String>
+{
+    visuals::windows::verify_webview2_live_capture_on_ui_thread()
+}
 
 /// Runs the app: refuses what it was given, hands the launch to a window already open on its Channel, or opens one
 /// and returns once it closes.

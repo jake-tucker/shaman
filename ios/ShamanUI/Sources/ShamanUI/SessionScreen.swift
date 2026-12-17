@@ -25,10 +25,18 @@ struct SessionScreen: View {
   var stack: SessionStack?
   /// The Session an entry of the tree handed back, shown once its sheet has gone.
   @State private var chosen: String?
+  @Environment(\.mermaidViewer) private var environmentMermaidViewer
+  @Environment(\.mermaidActions) private var mermaidActions
+  @Environment(\.mermaidStatusStands) private var mermaidStatusStands
+
+  private var activeMermaidViewer: MermaidViewerCoordinator {
+    environmentMermaidViewer ?? stack?.mermaidViewer ?? model.mermaidViewer
+  }
 
   var body: some View {
     ConversationView(
-      model: model, turnInAside: { stack?.turnInAside(of: model) }, push: { pushed in stack?.lead(to: pushed) }
+      model: model, turnInAside: { stack?.turnInAside(of: model) }, push: { pushed in stack?.lead(to: pushed) },
+      mermaidViewer: activeMermaidViewer, mermaidActions: mermaidActions, mermaidStatusStands: mermaidStatusStands
     )
     .composerFoot(
       model.frame.flatMap { $0.bar == nil && $0.composer == nil && $0.withheld == nil ? nil : $0 }, pose: stack?.pose
@@ -157,6 +165,22 @@ struct SessionScreen: View {
     .onChange(of: model.frame?.watchControls == nil || model.presented != nil) { _, unavailable in
       if unavailable { model.showingWatches = false }
     }
+    .fullScreenCover(
+      item: Binding(
+        get: { environmentMermaidViewer == nil && stack == nil ? model.mermaidViewer.presented : nil },
+        set: { value in
+          if value == nil {
+            model.mermaidViewer.dismiss()
+          }
+        }),
+      onDismiss: { model.mermaidViewer.handleCoverDismissed() }
+    ) { presentation in
+      MermaidViewerScreen(presentation: presentation) {
+        model.mermaidViewer.dismiss()
+      }
+      .environment(\.mermaidActions, mermaidActions)
+      .environment(\.mermaidStatusStands, mermaidStatusStands)
+    }
     .task { await model.follow() }
   }
 
@@ -187,6 +211,9 @@ private struct ConversationView: View {
   let turnInAside: () -> String?
   /// Pushes what a row leads to over the Session's screen.
   let push: (Pushed) -> Void
+  let mermaidViewer: MermaidViewerCoordinator
+  let mermaidActions: MermaidActionHandlers
+  let mermaidStatusStands: Duration
 
   var body: some View {
     let rows =
@@ -195,11 +222,17 @@ private struct ConversationView: View {
     let model = model
     let turnInAside = turnInAside
     let push = push
+    let mermaidViewer = mermaidViewer
+    let mermaidActions = mermaidActions
+    let mermaidStatusStands = mermaidStatusStands
     GeometryReader { column in
       ConversationList(rows: rows, sent: model.sent, margins: column.readingMargins) { row in
         switch row {
         case .item(let item):
           ItemView(item: item, route: model.route, model: model, turnInAside: turnInAside, push: push)
+            .environment(\.mermaidViewer, mermaidViewer)
+            .environment(\.mermaidActions, mermaidActions)
+            .environment(\.mermaidStatusStands, mermaidStatusStands)
         case .queued(let queued):
           QueuedBubble(queued: queued, model: model)
         }
@@ -486,8 +519,10 @@ private struct ItemView: View {
       UserBubble(text: text, note: note, sending: sending)
     case .delegation(let text, let from):
       DelegationBubble(text: text, from: from)
-    case .agentBlock(_, let kind, _, let markdown, let model):
-      AgentBlockView(kind: kind, markdown: markdown, model: model)
+    case .agentBlock(let message, let kind, _, let markdown, let agentModel, let diagram):
+      AgentBlockView(
+        kind: kind, markdown: markdown, model: agentModel, diagram: diagram, diagramID: item.id,
+        resolveMarkdown: { model.messageMarkdown(for: message) }, mermaidToggles: model.mermaidToggles)
     case .turn(let card):
       // The card leads to the Turn's work.
       let marked = turnInAside() == card.work
@@ -542,6 +577,21 @@ private struct ItemView: View {
           .accessibilityElement(children: .combine)
           .accessibilityIdentifier("session.compaction")
       }
+    case .visual(_, let title, let description):
+      VStack(alignment: .leading, spacing: 4) {
+        Text(verbatim: title)
+          .font(.subheadline.weight(.semibold))
+        if !description.isEmpty {
+          Text(verbatim: description)
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+        }
+      }
+      .padding(10)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+      .accessibilityElement(children: .combine)
+      .accessibilityIdentifier("session.visual")
     }
   }
 }
@@ -1063,6 +1113,11 @@ final class SessionModel {
   private let opened: any OpenedSession
   private(set) var frame: SessionFrame?
   private(set) var conversation = Conversation()
+  /// Per-diagram drawing/source toggle state for Mermaid fences in this Session, kept outside cell state so it
+  /// survives recycling in `ConversationList`.
+  let mermaidToggles = MermaidToggleStore()
+  /// Fallback Mermaid viewer coordinator used when `SessionScreen` is hosted standalone without `ColumnsScreen`.
+  let mermaidViewer = MermaidViewerCoordinator()
   /// What the composer's field holds, each change of which the core is handed, written over the version of the
   /// draft it last heard of.
   var text: String {
@@ -1415,6 +1470,11 @@ final class SessionModel {
   /// up.
   func work(_ turn: String?) -> AsyncStream<TurnWork> {
     opened.work(turn)
+  }
+
+  /// Original Markdown of the agent Message `message` names, keeping original Mermaid fences intact. Owned by the core.
+  func messageMarkdown(for message: String) -> String? {
+    opened.messageMarkdown(message)
   }
 
   /// The whole of the Activity a row handed back, while the screen reading it is up.

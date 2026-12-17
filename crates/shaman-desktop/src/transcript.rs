@@ -459,6 +459,10 @@ fn transcript(
                     let pictures_rev = window
                         .row_has_pictures(at)
                         .then(|| window.pictures.revision());
+                    let visuals_rev = window
+                        .row_has_visuals(at)
+                        .then(|| (window.visuals.revision(), window.viewport[1].round() as u32));
+                    let mermaid_digest = window.row_mermaid_digest(at, &row_drawing.session);
                     let catalog_revision = window.model.model_picker().catalog_revision();
                     let copied_block = window.markdown_copy.active_in(&key);
                     memo(
@@ -468,6 +472,8 @@ fn transcript(
                             version,
                             subagent_interventions,
                             pictures_rev,
+                            visuals_rev,
+                            mermaid_digest,
                             catalog_revision,
                             row_selected.clone(),
                             row_place,
@@ -1019,6 +1025,8 @@ fn drawn_unit(
             body.child(crate::pictures::markdown::agent_message_view(
                 key,
                 message,
+                &drawing.session,
+                selected,
                 drawing.origin.clone(),
                 &drawing.markdown,
                 crate::markdown_copy::CopyFrames {
@@ -1029,6 +1037,7 @@ fn drawn_unit(
                     style_version: drawing.version,
                     kit: k,
                 },
+                &drawing.syntax,
                 window,
             ))
         }
@@ -1096,6 +1105,30 @@ fn drawn_unit(
         }
         // A Turn Fold heads its own row, never one inside another's.
         TranscriptUnit::TurnFold(marker) => turn_fold(key, marker, &[], drawing, window, selected),
+        TranscriptUnit::UnplacedVisual { visual, .. } => {
+            let card_key = crate::visuals::inline_card_key(key, 0);
+            let expand_key = crate::visuals::inline_expand_key(key, 0);
+            let spoken = format!("Visual, {}, {}", visual.title, visual.description);
+            focusable_row(
+                unit_el
+                    .role("listitem")
+                    .label(spoken)
+                    .radius(k.radius.lg)
+                    .child(crate::visuals::inline_card(
+                        &card_key,
+                        &expand_key,
+                        &drawing.session,
+                        visual,
+                        &visual.title,
+                        k,
+                        window,
+                    )),
+                key,
+                &drawing.session,
+                is_selected,
+                k,
+            )
+        }
     }
 }
 
@@ -1405,26 +1438,45 @@ fn reasoning_row(
         );
     }
     if has_content {
+        let streaming = *status == ActivityStatus::Active;
         let md = Markdown::new(content)
             .style(drawing.reasoning_markdown.clone())
             .selectable(true)
-            .streaming(*status == ActivityStatus::Active)
+            .copy_source(window.copies_markdown_selection())
+            .streaming(streaming)
             .on_link_tx(|window: &mut Window, url: &str, tx: &mut Tx| {
-                window.services.links.open(tx, url);
+                if !shaman_client_model::visuals::is_shaman_visual_uri(url) {
+                    window.services.links.open(tx, url);
+                }
             })
             .on_link_secondary(|window: &mut Window, url: &str, press, tx: &mut Tx| {
                 window.offer_copy(press, Some(url.to_owned()), tx);
             });
-        let md = crate::markdown_copy::attach_copy_frames(
+        let md = crate::mermaid::apply(
             md,
-            crate::markdown_copy::CopyFrames {
-                memo_key,
-                owner: key,
-                active: window.markdown_copy.active_for_owner(key),
-                focusable: false,
-                style_version: drawing.version,
+            content,
+            crate::mermaid::MermaidContext {
+                scope: crate::mermaid::transcript_scope(&drawing.session, key),
+                key_prefix: key,
+                index_offset: 0,
+                streaming,
+                transcript_focus: Some(crate::mermaid::TranscriptFocusContext {
+                    session: &drawing.session,
+                    selected,
+                }),
+                markdown_style: &drawing.reasoning_markdown,
+                syntax: &drawing.syntax,
+                copy_frames: Some(crate::markdown_copy::CopyFrames {
+                    memo_key,
+                    owner: key,
+                    active: window.markdown_copy.active_for_owner(key),
+                    focusable: false,
+                    style_version: drawing.version,
+                    kit: k,
+                }),
                 kit: k,
             },
+            window,
         );
         body = body.child(
             md.build(k)
@@ -1778,6 +1830,55 @@ fn activity_row(
             .center_y()
             .child(line_button.grow(1.0))
             .child(sheet_button)
+    } else if let Some(published) = activity.published_visual() {
+        let button_key = crate::visuals::open_button_key(key);
+        let return_key = button_key.clone();
+        let ctx_return = button_key.clone();
+        let session = drawing.session.clone();
+        let ctx_session = drawing.session.clone();
+        let ctx_published = published.clone();
+        let label = format!("Open visual: {}", published.title);
+        let open_button = k
+            .interactive(
+                row()
+                    .h(MARKER_HEIGHT)
+                    .px(8.0)
+                    .center_y()
+                    .radius(k.radius.sm)
+                    .child(text("Open visual").font(k.ty.small).color(c.text_muted)),
+            )
+            .key(button_key)
+            .role("button")
+            .label(label)
+            .preserve_focus_on_press(true)
+            .on_press(move |window: &mut Window, tx: &mut Tx| {
+                window.dispatch_visual_open(
+                    session.clone(),
+                    published.clone(),
+                    Some(return_key.clone()),
+                    tx,
+                );
+            })
+            .on_secondary_press(move |window: &mut Window, press, tx: &mut Tx| {
+                window.open_visual_menu(
+                    tx,
+                    press,
+                    crate::visuals::VisualMenuTarget {
+                        session: ctx_session.clone(),
+                        visual: ctx_published.clone(),
+                        card_key: None,
+                        returns_to: Some(ctx_return.clone()),
+                        in_viewer: false,
+                    },
+                );
+            });
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0)
+            .center_y()
+            .child(line_button.grow(1.0))
+            .child(open_button)
     } else {
         line_button
     };
@@ -2397,7 +2498,7 @@ impl Window {
     pub(crate) fn offer_copy(&mut self, press: PointerPress, link: Option<String>, tx: &mut Tx) {
         let selected = tx
             .text_selection()
-            .map(|selection| selection.text().to_owned())
+            .map(|selection| self.copy_selection_text(selection))
             .filter(|selected| !selected.is_empty());
         let mut menu = PopupMenu::new();
         if selected.is_some() {

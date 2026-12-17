@@ -26,6 +26,26 @@ pub(super) use shaman_client_model::{
     completion::{command_matches_for_on, slash_trigger},
 };
 
+/// Which Mermaid diagram a `DiagramSourceToggle` invocation targets, across
+/// both the Transcript and the Issues reader.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum DiagramTarget {
+    Transcript(super::transcript::TranscriptDiagramId),
+    Issue(super::issues::IssueDiagramId),
+}
+
+impl From<super::transcript::TranscriptDiagramId> for DiagramTarget {
+    fn from(id: super::transcript::TranscriptDiagramId) -> Self {
+        Self::Transcript(id)
+    }
+}
+
+impl From<super::issues::IssueDiagramId> for DiagramTarget {
+    fn from(id: super::issues::IssueDiagramId) -> Self {
+        Self::Issue(id)
+    }
+}
+
 /// What a semantic command acts on. Most act on the view as a whole; one that
 /// names a subject carries it here rather than letting the surface that
 /// invoked it reach into view state itself, so a click, a keybinding, and a
@@ -38,6 +58,9 @@ pub(super) enum SemanticSubject {
     Hyperlink(String),
     /// One Attachment, named by the thumbnail a reader pressed.
     Attachment(AttachmentId),
+    /// One Mermaid diagram inside a Transcript unit or Issue body/comment,
+    /// named by the toggle header a reader pressed.
+    Diagram(DiagramTarget),
     /// Typed text a command carries as its own payload rather than acting
     /// on anything already in view state — the Icon Picker's search insert is
     /// the first of these.
@@ -113,6 +136,10 @@ pub(super) trait InvokeOn {
     /// names by pressing its thumbnail.
     fn on_attachment(self, attachment_id: AttachmentId) -> SemanticInvocation;
 
+    /// This command invoked against one Mermaid diagram in the Transcript or
+    /// the Issues reader.
+    fn on_diagram(self, diagram: impl Into<DiagramTarget>) -> SemanticInvocation;
+
     fn on_hyperlink(self, target: String) -> SemanticInvocation;
 
     /// This command invoked with typed text as its own payload, which is what
@@ -177,6 +204,13 @@ impl InvokeOn for SemanticCommandId {
         SemanticInvocation {
             id: self,
             subject: SemanticSubject::Attachment(attachment_id),
+        }
+    }
+
+    fn on_diagram(self, diagram: impl Into<DiagramTarget>) -> SemanticInvocation {
+        SemanticInvocation {
+            id: self,
+            subject: SemanticSubject::Diagram(diagram.into()),
         }
     }
 

@@ -35,6 +35,8 @@ struct ShamanApp: App {
                 noticeStands: Launch.noticeStands ?? .seconds(8)
               )
               .environment(\.interventionArming, Launch.arming ?? EnvironmentValues().interventionArming)
+              .environment(
+                \.mermaidStatusStands, Launch.mermaidStatusStands ?? EnvironmentValues().mermaidStatusStands)
             }
           }
           .environment(\.codeScanner, Launch.scanner ?? .camera)
@@ -105,6 +107,16 @@ struct ShamanApp: App {
     static var noticeStands: Duration? {
       let arguments = ProcessInfo.processInfo.arguments
       guard let flag = arguments.firstIndex(of: "--notice-stands"), arguments.indices.contains(flag + 1),
+        let seconds = Double(arguments[flag + 1]), (0...3_600).contains(seconds)
+      else { return nil }
+      return .milliseconds(Int(seconds * 1_000))
+    }
+
+    /// How long `--mermaid-status-stands <seconds>` asks a Mermaid copy/share confirmation banner to stay visible
+    /// before clearing by itself, so UI tests never race a hard-coded timer.
+    static var mermaidStatusStands: Duration? {
+      let arguments = ProcessInfo.processInfo.arguments
+      guard let flag = arguments.firstIndex(of: "--mermaid-status-stands"), arguments.indices.contains(flag + 1),
         let seconds = Double(arguments[flag + 1]), (0...3_600).contains(seconds)
       else { return nil }
       return .milliseconds(Int(seconds * 1_000))

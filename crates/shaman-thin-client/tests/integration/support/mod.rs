@@ -115,7 +115,7 @@ pub struct ServingServer {
 
 /// How a [`ServingServer`] starts: by default its Provider discovers no
 /// Model, is Native, and its Invites live as long as a Server's do.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Default)]
 struct Starting {
     /// Whether its Provider offers its one Model and Skills.
     offers_a_model: bool,
@@ -129,6 +129,12 @@ struct Starting {
     /// alive and a Remote held silent, or tried again, within a fraction of
     /// a second, rather than a Server's own seconds.
     heeds_remotes_closely: bool,
+    /// Optional controlled preview runner for Broker `preview_visual` /
+    /// `publish_visual` tests without launching a real headless browser.
+    visual_preview_runner: Option<server::SharedVisualPreviewRunner>,
+    /// Optional visual preview config override (e.g. raising preview payload
+    /// bounds for large-still transport tests).
+    visual_preview: Option<shaman::visual_preview::VisualPreviewConfig>,
 }
 
 impl ServingServer {
@@ -194,12 +200,49 @@ impl ServingServer {
         .await
     }
 
+    /// [`Self::start`], with an injected visual preview runner so tests can
+    /// drive real Broker `preview_visual` + `publish_visual` calls without
+    /// launching a real headless browser.
+    pub async fn start_with_visual_runner(
+        channel: &str,
+        runner: Arc<dyn shaman::visual_preview::VisualPreviewRunner>,
+    ) -> Self {
+        Self::starting(
+            channel,
+            Starting {
+                visual_preview_runner: Some(server::SharedVisualPreviewRunner(runner)),
+                ..Starting::default()
+            },
+        )
+        .await
+    }
+
+    /// [`Self::start_with_visual_runner`] with custom [`VisualPreviewConfig`]
+    /// bounds (for exercising large visual still transfers past picture limits).
+    pub async fn start_with_visual_runner_and_config(
+        channel: &str,
+        runner: Arc<dyn shaman::visual_preview::VisualPreviewRunner>,
+        visual_preview: shaman::visual_preview::VisualPreviewConfig,
+    ) -> Self {
+        Self::starting(
+            channel,
+            Starting {
+                visual_preview_runner: Some(server::SharedVisualPreviewRunner(runner)),
+                visual_preview: Some(visual_preview),
+                ..Starting::default()
+            },
+        )
+        .await
+    }
+
     async fn starting(channel: &str, starting: Starting) -> Self {
         let Starting {
             offers_a_model,
             invite_ttl,
             acp,
             heeds_remotes_closely,
+            visual_preview_runner,
+            visual_preview,
         } = starting;
         let state = tempfile::tempdir().expect("create the Server's state directory");
         let config_root = tempfile::tempdir().expect("create the Server's config root");
@@ -226,6 +269,8 @@ impl ServingServer {
         let timings = ServerTimings {
             shutdown_grace: Duration::from_millis(5),
             invite_ttl: invite_ttl.unwrap_or(defaults.invite_ttl),
+            visual_preview_runner,
+            visual_preview: visual_preview.unwrap_or(defaults.visual_preview),
             ..defaults
         }
         .with_loopback_direct_ways()

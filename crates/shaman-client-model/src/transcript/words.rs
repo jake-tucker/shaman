@@ -236,6 +236,41 @@ impl MemberSummary {
                 name,
                 server,
                 input,
+                output,
+                progress,
+                ..
+            } if member.is_visual_preview() => {
+                let _ = (name, server);
+                Self::Invocation(shaman_protocol::format_preview_visual_label(
+                    input,
+                    output,
+                    progress.as_deref(),
+                ))
+            }
+            Activity::ToolCall {
+                name,
+                server,
+                input,
+                output,
+                ..
+            } if member.is_visual_publication() => {
+                let _ = (name, server);
+                Self::Invocation(shaman_protocol::format_publish_visual_label(input, output))
+            }
+            Activity::ToolCall {
+                name,
+                server,
+                input,
+                output,
+                ..
+            } if member.is_visual_export() => {
+                let _ = (name, server);
+                Self::Invocation(shaman_protocol::format_export_visual_label(input, output))
+            }
+            Activity::ToolCall {
+                name,
+                server,
+                input,
                 ..
             } => Self::Invocation(tool_call_label(server.as_deref(), name, input)),
             _ => Self::Invocation(String::new()),
@@ -595,6 +630,7 @@ mod tests {
             output_truncated: false,
             omitted_parts: 0,
             pictures: Vec::new(),
+            progress: None,
         };
         assert_eq!(
             MemberSummary::of(&tool, workspace).line(),

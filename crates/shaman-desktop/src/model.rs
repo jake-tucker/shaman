@@ -121,6 +121,9 @@ impl Window {
                 .filter(|request| !self.has_skill_catalog_for(request)),
             thumbnails: self.pictures.awaited_requests(),
             forge_media: self.forge_media.awaited(),
+            visual_stills: self.visuals.awaited(),
+            visual_documents: self.visuals.awaited_documents(),
+            visual_exports: self.visuals.awaited_exports(),
             notification_hold: self.model.next_notification_deadline(),
             ticking: self.model.owes_live_output_growth(),
         }
@@ -178,6 +181,7 @@ impl Window {
         }
         self.reread_issues();
         self.collect_visible_picture_asks(&mut asks);
+        self.collect_visible_visual_asks(&mut asks);
         self.reply(asks);
     }
 
@@ -207,6 +211,10 @@ impl Window {
         }
         self.pictures.clear_in_flight();
         self.forge_media.end_run();
+        self.visuals.end_run();
+        self.notices
+            .withdraw_kind(&crate::notice_strip::StripNoticeKind::VisualCaptureFailure);
+        self.mermaid.close_viewer_quietly();
         self.abandon_all_uploads();
         self.composer_attachments.drop_veil = None;
         self.skill_catalog.clear();
@@ -273,6 +281,7 @@ impl Window {
         self.sync_notices();
         self.sync_composer_skills_and_completion();
         self.collect_visible_picture_asks(&mut asks);
+        self.collect_visible_visual_asks(&mut asks);
         asks.extend(self.update_asks());
         asks.extend(self.wsl_asks());
         asks.extend(self.forge_asks());
@@ -570,6 +579,18 @@ impl Window {
                 self.land_forge_media(request, result);
                 return Vec::new();
             }
+            RuntimeEvent::VisualStillFetched { request, result } => {
+                self.land_visual_still(request, result);
+                return Vec::new();
+            }
+            RuntimeEvent::VisualDocumentFetched { request, result } => {
+                self.land_visual_document(request, result, tx);
+                return Vec::new();
+            }
+            RuntimeEvent::VisualExportFetched { request, result } => {
+                self.land_visual_export(request, result, tx);
+                return Vec::new();
+            }
             // The shared Issues state takes what its Servers answer; the
             // browser draws it.
             RuntimeEvent::Issues(answer) => {
@@ -670,11 +691,21 @@ impl Window {
             }
             _ => None,
         };
+        let reattached_snapshot_session = match &event {
+            RuntimeEvent::Session(SessionEvent::Snapshot(snapshot)) => Some(snapshot.session.id),
+            _ => None,
+        };
         let before_origins = self.catalog_origins();
         let Ok(event) = taking::model_event(event, Instant::now()) else {
             return Vec::new();
         };
         let mut applied = self.apply(event);
+        if let Some(session_id) = reattached_snapshot_session
+            && let Some(open) = self.model.open().reference().cloned()
+            && open.session_id == session_id
+        {
+            self.visuals.clear_transient_failures_for(&open);
+        }
         if let Some(revision) = streamed_for_open
             && self
                 .model
@@ -717,6 +748,7 @@ impl Window {
         if let Some(origin) = catalog_was_unreachable
             && !self.model.connection().is_unreachable(&origin)
         {
+            self.visuals.clear_transient_failures_for_origin(&origin);
             self.skill_catalog.clear_origin(&origin);
             self.carry_on_pickers_after_recovery(&origin, &mut asks);
             if *self.model.outlook() == origin
@@ -899,6 +931,8 @@ impl Window {
         if pinned != was_pinned {
             self.services.appearance.force(tx, pinned);
         }
+        let display_mode = self.visual_display_mode();
+        self.visuals.apply_display_mode(display_mode);
     }
 
     /// Clears desktop-only UI state referencing `origin` once that Remote has
@@ -1060,6 +1094,9 @@ impl Window {
             self.skill_catalog.rename_origins(&renames);
             self.composer_attachments.rename_origins(&renames);
             self.pictures.rename_origins(&renames);
+            self.visuals.rename_origins(&renames);
+            self.notices.rename_origins(&renames);
+            self.mermaid.rename_origins(&renames);
             self.metrics.rename_origins(&renames);
         }
         if let Some(outlook_renamed) = &changed.outlook_renamed
@@ -1561,6 +1598,7 @@ impl Window {
         self.sync_diffs();
         let mut asks = owed::owed(applied);
         self.collect_visible_picture_asks(&mut asks);
+        self.collect_visible_visual_asks(&mut asks);
         self.reply(asks);
     }
 
@@ -1628,6 +1666,7 @@ impl Window {
                 self.open_pull_request_checkout(text_arg);
                 true
             }
+            SemanticCommandId::VisualSaveHtml => self.invoke_visual_save_html_slash(text_arg, tx),
             _ => self.run_command(target, tx),
         };
         if ran {
@@ -1704,7 +1743,7 @@ impl Window {
 
     /// Closes every sheet, picker, modal, and popover standing over the window as Esc would close it, and reconciles
     /// keyboard focus with the main view's foot surface.
-    fn close_sheets_and_pickers(&mut self) {
+    pub(crate) fn close_sheets_and_pickers(&mut self) {
         self.cancel_restart_dialog();
         if let Some(ask) = self.dialogs.close_all() {
             self.reply(vec![ask]);
@@ -1721,6 +1760,8 @@ impl Window {
             self.pictures.viewer_zoom.reset();
         }
         self.forge_media.close_lightbox_quietly();
+        self.visuals.close_viewer_quietly();
+        self.mermaid.close_viewer_quietly();
         if self.has_picker_open() {
             self.close_pickers_and_focus_composer();
         }

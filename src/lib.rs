@@ -33,6 +33,7 @@ pub mod open_files;
 mod outbound_tls;
 pub mod paths;
 mod pictures;
+pub mod preview_browser;
 pub mod pricing;
 mod process_tree;
 pub mod program;
@@ -52,6 +53,7 @@ mod skill_catalog;
 pub mod source_control;
 mod storage;
 pub mod updater;
+pub mod visual_preview;
 pub mod wsl;
 pub mod wsl_helpers;
 

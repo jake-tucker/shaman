@@ -14,6 +14,9 @@ let package = Package(
     // What draws an agent Message's Markdown: GitHub-flavoured tables and fenced code, each scrolling sideways, over
     // SwiftUI's own Text, so a streaming Message re-renders cheaply. Pinned exactly; move it deliberately.
     .package(url: "https://github.com/gonzalezreal/textual", exact: "0.5.0"),
+    // What draws completed Mermaid fences in agent Messages natively over CoreGraphics and CoreText, with no web view.
+    // Pinned exactly; move it deliberately.
+    .package(url: "https://github.com/2389-research/MermaidKit", exact: "2.13.0"),
   ],
   targets: [
     .target(
@@ -21,6 +24,8 @@ let package = Package(
       dependencies: [
         .product(name: "ShamanCore", package: "ShamanCore"),
         .product(name: "Textual", package: "textual"),
+        .product(name: "MermaidLayout", package: "MermaidKit"),
+        .product(name: "MermaidRender", package: "MermaidKit"),
       ],
       // The Symbols Nerd Font every Icon is drawn from (Nerd Fonts 3.5.1, whole), with the licence it ships under.
       // `crates/shaman-icons` reads the same file to see it draws every glyph the core resolves, and the desktop app,
@@ -30,7 +35,11 @@ let package = Package(
     ),
     .testTarget(
       name: "ShamanUIUnitTests",
-      dependencies: ["ShamanUI"],
+      dependencies: [
+        "ShamanUI",
+        .product(name: "MermaidLayout", package: "MermaidKit"),
+        .product(name: "MermaidRender", package: "MermaidKit"),
+      ],
       swiftSettings: [.treatAllWarnings(as: .error)]
     ),
   ]

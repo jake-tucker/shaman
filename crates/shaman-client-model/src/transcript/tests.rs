@@ -221,6 +221,7 @@ impl Entry {
                 output_truncated: false,
                 omitted_parts: 0,
                 pictures: Vec::new(),
+                progress: None,
             }),
             Self::Edit(paths) => Built::Activity(Activity::FileChange {
                 id: ActivityId::new(),
@@ -283,6 +284,7 @@ enum Shape {
     TurnMember(Box<Shape>),
     TurnFold { outcome: TurnState, folded: bool },
     Provisional,
+    UnplacedVisual,
 }
 
 fn shape(unit: &TranscriptUnit<'_>) -> Shape {
@@ -302,6 +304,7 @@ fn shape(unit: &TranscriptUnit<'_>) -> Shape {
             folded: marker.folded,
         },
         TranscriptUnit::Provisional(_) => Shape::Provisional,
+        TranscriptUnit::UnplacedVisual { .. } => Shape::UnplacedVisual,
     }
 }
 
@@ -844,5 +847,451 @@ fn a_newer_turn_refolds_only_the_turns_the_reader_opened() {
     assert!(
         turns.is_folded(folded_by_hand) && !turns.is_folded(opened),
         "under the open posture a refold opens nothing and closes nothing"
+    );
+}
+
+fn publish_visual_activity(
+    turn_id: TurnId,
+    visual_id: &str,
+    title: &str,
+    status: ActivityStatus,
+) -> Activity {
+    let output = format!(
+        concat!(
+            "{{\"visual_id\":\"{id}\",\"title\":\"{title}\",",
+            "\"description\":\"Chart detailing {title} across runs.\",",
+            "\"markdown_reference\":\"[{title}](shaman-visual://{id})\",",
+            "\"measurements\":{{\"viewport_width\":760,\"content_width\":760,",
+            "\"content_height\":420,\"captured_height\":420}},",
+            "\"document_bytes\":2048,\"still_bytes\":16384}}"
+        ),
+        id = visual_id,
+        title = title
+    );
+    Activity::ToolCall {
+        id: ActivityId::new(),
+        turn_id,
+        status,
+        name: shaman_protocol::PUBLISH_VISUAL_TOOL.to_owned(),
+        server: Some(shaman_protocol::BROKER_SERVER_NAME.to_owned()),
+        input: format!("{{\"title\":\"{title}\"}}"),
+        input_truncated: false,
+        output,
+        output_truncated: false,
+        omitted_parts: 0,
+        read: None,
+        pictures: Vec::new(),
+        progress: None,
+    }
+}
+
+fn push_visual_activity(
+    snapshot: &mut SessionSnapshot,
+    turn_id: TurnId,
+    visual_id: &str,
+    title: &str,
+) -> ActivityId {
+    let activity = publish_visual_activity(turn_id, visual_id, title, ActivityStatus::Completed);
+    let activity_id = activity.id();
+    snapshot.activities.push(activity);
+    snapshot
+        .transcript
+        .push(TranscriptItem::Activity { activity_id });
+    activity_id
+}
+
+fn push_msg(
+    snapshot: &mut SessionSnapshot,
+    turn_id: TurnId,
+    role: MessageRole,
+    status: MessageStatus,
+    content: &str,
+) -> MessageId {
+    let message_id = MessageId::new();
+    snapshot.messages.push(Message {
+        id: message_id,
+        turn_id,
+        role,
+        status,
+        model: None,
+        content: content.to_owned(),
+        skill_invocations: Vec::new(),
+        attachments: Vec::new(),
+        pictures: Vec::new(),
+        truncated: false,
+        author: None,
+    });
+    snapshot
+        .transcript
+        .push(TranscriptItem::Message { message_id });
+    message_id
+}
+
+#[test]
+fn unplaced_visuals_append_below_answer_outside_fold_and_with_hidden_tool_calls() {
+    let mut snapshot = session(TurnStatus::Completed, vec![]);
+    let turn_id = snapshot.turns[0].id;
+    let prompt_id = push_msg(
+        &mut snapshot,
+        turn_id,
+        MessageRole::User,
+        MessageStatus::Completed,
+        "Compare builds",
+    );
+    let pub_a = push_visual_activity(
+        &mut snapshot,
+        turn_id,
+        "vis_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "First chart",
+    );
+    let pub_b = push_visual_activity(
+        &mut snapshot,
+        turn_id,
+        "vis_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "Second chart",
+    );
+    let answer_id = push_msg(
+        &mut snapshot,
+        turn_id,
+        MessageRole::Agent,
+        MessageStatus::Completed,
+        "Builds improved after caching.",
+    );
+
+    let planner = TranscriptPlanner::default();
+    let mut view = View::opening_at(GroupPosture::Collapsed);
+
+    // Folded Turn: prompt, TurnFold marker, final answer, then both unplaced visuals in publication order.
+    let folded_units = planner.units(0, &snapshot, &[], view.disclosure());
+    assert_eq!(
+        keys(&folded_units),
+        vec![
+            UnitKey::Message(prompt_id),
+            UnitKey::TurnFold(turn_id),
+            UnitKey::Message(answer_id),
+            UnitKey::UnplacedVisual(pub_a),
+            UnitKey::UnplacedVisual(pub_b),
+        ]
+    );
+    assert_eq!(
+        shapes(&folded_units),
+        vec![
+            Shape::Message,
+            Shape::TurnFold {
+                outcome: TurnState::Completed,
+                folded: true,
+            },
+            Shape::Message,
+            Shape::UnplacedVisual,
+            Shape::UnplacedVisual,
+        ]
+    );
+
+    // Expanding the Turn Fold discloses the compact tool calls inside the fold
+    // while keeping both unplaced visuals stably outside below the answer.
+    let revisions = crate::session::EntryRevisions::default();
+    let folded_rows = planner
+        .rows(0, &snapshot, &revisions, &[], view.disclosure())
+        .rows()
+        .iter()
+        .map(|row| row.key)
+        .collect::<Vec<_>>();
+    let keys_version_before = planner
+        .rows(0, &snapshot, &revisions, &[], view.disclosure())
+        .keys_version();
+
+    view.turns.toggle(turn_id);
+    let expanded_rows = planner
+        .rows(0, &snapshot, &revisions, &[], view.disclosure())
+        .rows()
+        .iter()
+        .map(|row| row.key)
+        .collect::<Vec<_>>();
+    let keys_version_after = planner
+        .rows(0, &snapshot, &revisions, &[], view.disclosure())
+        .keys_version();
+    assert_eq!(folded_rows, expanded_rows);
+    assert_eq!(
+        keys_version_before, keys_version_after,
+        "toggling a Turn Fold preserves row keys around unplaced visuals"
+    );
+
+    // Hiding Tool Calls hides the publish_visual tool calls (and empty Turn Fold)
+    // while keeping both unplaced visuals visible below the answer.
+    view.settings.tool_call_visibility = shaman_protocol::ToolCallVisibility::Hidden;
+    let hidden_units = planner.units(0, &snapshot, &[], view.disclosure());
+    assert_eq!(
+        keys(&hidden_units),
+        vec![
+            UnitKey::Message(prompt_id),
+            UnitKey::Message(answer_id),
+            UnitKey::UnplacedVisual(pub_a),
+            UnitKey::UnplacedVisual(pub_b),
+        ]
+    );
+}
+
+#[test]
+fn placed_visual_in_final_answer_avoids_duplicate_while_folded_or_superseded_work_preserves_fallback()
+ {
+    let mut snapshot = session(TurnStatus::Completed, vec![]);
+    let turn_id = snapshot.turns[0].id;
+    let prompt_id = push_msg(
+        &mut snapshot,
+        turn_id,
+        MessageRole::User,
+        MessageStatus::Completed,
+        "Show latency",
+    );
+    let pub_a = push_visual_activity(
+        &mut snapshot,
+        turn_id,
+        "vis_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "Chart A",
+    );
+    let pub_b = push_visual_activity(
+        &mut snapshot,
+        turn_id,
+        "vis_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "Chart B",
+    );
+    // Intermediate message placed Chart A, then superseded message placed Chart A too;
+    // actual final answer placed ONLY Chart B.
+    let _intermediate = push_msg(
+        &mut snapshot,
+        turn_id,
+        MessageRole::Agent,
+        MessageStatus::Completed,
+        "Interim look: [Chart A](shaman-visual://vis_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)",
+    );
+    let _superseded = push_msg(
+        &mut snapshot,
+        turn_id,
+        MessageRole::Agent,
+        MessageStatus::Superseded,
+        "Passed over: [Chart A](shaman-visual://vis_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)",
+    );
+    let final_answer = push_msg(
+        &mut snapshot,
+        turn_id,
+        MessageRole::Agent,
+        MessageStatus::Completed,
+        "Summary:\n\n[Chart B](shaman-visual://vis_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb)",
+    );
+
+    let planner = TranscriptPlanner::default();
+    let view = View::opening_at(GroupPosture::Collapsed);
+    let units = planner.units(0, &snapshot, &[], view.disclosure());
+    assert_eq!(
+        keys(&units),
+        vec![
+            UnitKey::Message(prompt_id),
+            UnitKey::TurnFold(turn_id),
+            UnitKey::Message(final_answer),
+            UnitKey::UnplacedVisual(pub_a),
+        ],
+        "Chart A must not vanish when intermediate/superseded work folds; Chart B must not duplicate; actual final answer stays in place"
+    );
+    let _ = pub_b;
+}
+
+#[test]
+fn opening_turn_fold_suppresses_duplicate_unplaced_fallback_for_disclosed_visual() {
+    let mut snapshot = session(TurnStatus::Completed, vec![]);
+    let turn_id = snapshot.turns[0].id;
+    let prompt_id = push_msg(
+        &mut snapshot,
+        turn_id,
+        MessageRole::User,
+        MessageStatus::Completed,
+        "Compare charts",
+    );
+    let pub_a = push_visual_activity(
+        &mut snapshot,
+        turn_id,
+        "vis_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "Chart A",
+    );
+    let pub_b = push_visual_activity(
+        &mut snapshot,
+        turn_id,
+        "vis_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "Chart B",
+    );
+    let pub_c = push_visual_activity(
+        &mut snapshot,
+        turn_id,
+        "vis_cccccccccccccccccccccccccccccccc",
+        "Chart C",
+    );
+    let intermediate = push_msg(
+        &mut snapshot,
+        turn_id,
+        MessageRole::Agent,
+        MessageStatus::Completed,
+        "Draft:\n\n[Chart A](shaman-visual://vis_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)",
+    );
+    let final_answer = push_msg(
+        &mut snapshot,
+        turn_id,
+        MessageRole::Agent,
+        MessageStatus::Completed,
+        "Final:\n\n[Chart B](shaman-visual://vis_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb)",
+    );
+
+    let planner = TranscriptPlanner::default();
+    let mut view = View::opening_at(GroupPosture::Collapsed);
+
+    // Fold closed: Chart A (hidden in interim) and Chart C (never placed) both
+    // appear as unplaced fallbacks; Chart B is already in the final answer.
+    let closed_units = planner.units(0, &snapshot, &[], view.disclosure());
+    assert_eq!(
+        keys(&closed_units),
+        vec![
+            UnitKey::Message(prompt_id),
+            UnitKey::TurnFold(turn_id),
+            UnitKey::Message(final_answer),
+            UnitKey::UnplacedVisual(pub_a),
+            UnitKey::UnplacedVisual(pub_c),
+        ]
+    );
+
+    // Toggle Turn Fold open: interim message is disclosed inline, so Chart A's
+    // fallback disappears (no duplicate), while Chart C remains unplaced.
+    view.turns.toggle(turn_id);
+    let open_units = planner.units(0, &snapshot, &[], view.disclosure());
+    assert_eq!(
+        keys(&open_units),
+        vec![
+            UnitKey::Message(prompt_id),
+            UnitKey::TurnFold(turn_id),
+            UnitKey::Group(pub_a),
+            UnitKey::Message(intermediate),
+            UnitKey::Message(final_answer),
+            UnitKey::UnplacedVisual(pub_c),
+        ],
+        "opening the turn fold discloses Chart A inline and suppresses its duplicate fallback, while unplaced Chart C stays visible"
+    );
+
+    // With tool calls hidden while the fold is open, interim message is still
+    // disclosed so Chart A stays suppressed and Chart C stays visible.
+    view.settings.tool_call_visibility = shaman_protocol::ToolCallVisibility::Hidden;
+    let open_hidden_tools = planner.units(0, &snapshot, &[], view.disclosure());
+    assert_eq!(
+        keys(&open_hidden_tools),
+        vec![
+            UnitKey::Message(prompt_id),
+            UnitKey::TurnFold(turn_id),
+            UnitKey::Message(intermediate),
+            UnitKey::Message(final_answer),
+            UnitKey::UnplacedVisual(pub_c),
+        ]
+    );
+
+    // Folding the turn back closed restores Chart A's fallback row.
+    view.turns.toggle(turn_id);
+    let refolded_units = planner.units(0, &snapshot, &[], view.disclosure());
+    assert_eq!(
+        keys(&refolded_units),
+        vec![
+            UnitKey::Message(prompt_id),
+            UnitKey::TurnFold(turn_id),
+            UnitKey::Message(final_answer),
+            UnitKey::UnplacedVisual(pub_a),
+            UnitKey::UnplacedVisual(pub_c),
+        ]
+    );
+
+    // Open-by-default Turn Fold posture starts without duplicating Chart A.
+    let mut open_default = View::opening_at(GroupPosture::Collapsed);
+    open_default.turns.toggle_posture();
+    let open_default_units = planner.units(0, &snapshot, &[], open_default.disclosure());
+    assert!(
+        !keys(&open_default_units).contains(&UnitKey::UnplacedVisual(pub_a)),
+        "open-by-default turn fold must not duplicate Chart A"
+    );
+    assert!(
+        keys(&open_default_units).contains(&UnitKey::UnplacedVisual(pub_c)),
+        "unplaced Chart C stays visible when turn fold is open by default"
+    );
+    let _ = pub_b;
+}
+
+#[test]
+fn failed_and_interrupted_turns_append_unplaced_visuals_at_turn_end() {
+    // Interrupted turn with a partial link cut off mid-stream.
+    let mut interrupted = session(TurnStatus::Interrupted, vec![]);
+    let t_int = interrupted.turns[0].id;
+    let prompt_id = push_msg(
+        &mut interrupted,
+        t_int,
+        MessageRole::User,
+        MessageStatus::Completed,
+        "Plot metrics",
+    );
+    let pub_int = push_visual_activity(
+        &mut interrupted,
+        t_int,
+        "vis_cccccccccccccccccccccccccccccccc",
+        "Partial stream chart",
+    );
+    let partial_msg = push_msg(
+        &mut interrupted,
+        t_int,
+        MessageRole::Agent,
+        MessageStatus::Completed,
+        "Here it is:\n\n[Partial stream chart](shaman-visual://vis_cccccccccccccccc",
+    );
+
+    let planner = TranscriptPlanner::default();
+    let view = View::opening_at(GroupPosture::Collapsed);
+    let units = planner.units(0, &interrupted, &[], view.disclosure());
+    assert_eq!(
+        keys(&units),
+        vec![
+            UnitKey::Message(prompt_id),
+            UnitKey::TurnFold(t_int),
+            UnitKey::Message(partial_msg),
+            UnitKey::UnplacedVisual(pub_int),
+        ],
+        "partial link on interruption does not suppress the unplaced visual fallback"
+    );
+
+    // Failed turn with error after publication and no final answer.
+    let mut failed = session(TurnStatus::Failed, vec![]);
+    let t_fail = failed.turns[0].id;
+    let prompt_fail = push_msg(
+        &mut failed,
+        t_fail,
+        MessageRole::User,
+        MessageStatus::Completed,
+        "Plot metrics",
+    );
+    let pub_fail = push_visual_activity(
+        &mut failed,
+        t_fail,
+        "vis_dddddddddddddddddddddddddddddddd",
+        "Before failure",
+    );
+    let err_id = ActivityId::new();
+    failed.activities.push(Activity::Error {
+        id: err_id,
+        turn_id: t_fail,
+        text: "Turn aborted".to_owned(),
+    });
+    failed.transcript.push(TranscriptItem::Activity {
+        activity_id: err_id,
+    });
+
+    let units = planner.units(0, &failed, &[], view.disclosure());
+    assert_eq!(
+        keys(&units),
+        vec![
+            UnitKey::Message(prompt_fail),
+            UnitKey::TurnFold(t_fail),
+            UnitKey::Activity(err_id),
+            UnitKey::UnplacedVisual(pub_fail),
+        ],
+        "failed turn places unplaced visual at the end of the turn after the terminal error"
     );
 }

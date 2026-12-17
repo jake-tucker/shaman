@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use shaman::{
     IdentityStoreChoice, LastStop,
-    cli::{self, IdentityCommand, RelayCommand, ServeCommand, WslCommand},
+    cli::{self, IdentityCommand, PreviewBrowserCommand, RelayCommand, ServeCommand, WslCommand},
     logging,
     login_start::{self, KeeperArguments, LoginStart, ServiceManagerStandIn},
     managed_client::{
@@ -188,6 +188,12 @@ enum ServerCommand {
     Identity {
         #[command(subcommand)]
         command: Option<IdentityCommand>,
+    },
+    /// Preinstalls and diagnoses this server's managed Chrome Headless Shell under its data
+    /// directory, without starting a server.
+    PreviewBrowser {
+        #[command(subcommand)]
+        command: Option<PreviewBrowserCommand>,
     },
 }
 
@@ -383,6 +389,14 @@ async fn carry_out(asked: std::result::Result<Cli, ExitCode>) -> Result<ExitCode
             let config = default_client_config()?;
             return Ok(ExitCode::from(
                 on_the_heap(|| cli::identity(config, command)).await,
+            ));
+        }
+        Some(CliCommand::Server {
+            command: ServerCommand::PreviewBrowser { command },
+        }) => {
+            let config = default_client_config()?;
+            return Ok(ExitCode::from(
+                on_the_heap(|| cli::preview_browser(config, command)).await,
             ));
         }
         Some(CliCommand::Server {

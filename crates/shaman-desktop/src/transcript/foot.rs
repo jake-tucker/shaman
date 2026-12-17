@@ -54,7 +54,7 @@ pub(crate) fn view(
             0.0
         });
     let latest = latest(window, viewport, indicator.as_ref(), kit);
-    let scroller = scroll(viewport);
+    let scroller = scroll(window, viewport);
     #[cfg(any(debug_assertions, test))]
     let scroller = if window.transcript_foot.preview_reading_back {
         scroller.scroll(ScrollSpec::default())
@@ -75,8 +75,9 @@ pub(crate) fn view(
         ))
 }
 
-fn scroll(viewport: &str) -> El {
+fn scroll(window: &Window, viewport: &str) -> El {
     let key = viewport.to_owned();
+    let visual_scroll = window.visuals.transcript_scroll_observer();
     col()
         .key(viewport.to_owned())
         .role("none")
@@ -89,6 +90,9 @@ fn scroll(viewport: &str) -> El {
         .scroll(ScrollSpec::stick_bottom())
         // Leave a revealed keyboard stop clear of the line covering the bottom edge.
         .scroll_margin(MARKER_HEIGHT)
+        .on_scroll_offset(move |pos| {
+            visual_scroll.set((f64::from(pos.offset[1]), f64::from(pos.max[1])));
+        })
         .on_layout(|window: &mut Window, [_, _, width, _]| {
             window.transcript_foot.column_width = (width - 2.0 * INSET).min(COLUMN);
         })

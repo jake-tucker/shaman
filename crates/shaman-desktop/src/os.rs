@@ -5,7 +5,8 @@
 //! then asks what was requested of it. What the OS then does is for a person to check. The single-instance claim,
 //! the App icon handed to Rune, revealing a file, writing to the clipboard, opening a link, the OS's light or dark
 //! appearance, quitting, updating the macOS menu bar, posting and withdrawing Notifications, inspecting and reading
-//! dropped files, and what the OS says of the path the app runs from are here. What the OS says of a
+//! dropped files, hosting isolated interactive visuals inside Rune [`NativeView`] slots, and what the OS says of the
+//! path the app runs from are here. What the OS says of a
 //! path is only read, never asked to do anything, so its stand-in, [`PosedPaths`], answers as a test poses it and
 //! records nothing.
 //!
@@ -15,26 +16,32 @@
 #[cfg(any(debug_assertions, test))]
 use std::cell::RefCell;
 #[cfg(any(debug_assertions, test))]
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 #[cfg(any(debug_assertions, test))]
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use rune::{ColorScheme, Env, Tx};
+#[cfg(any(debug_assertions, test))]
+use rune::NativeViewId;
+use rune::{ClipboardContent, ClipboardImage, ColorScheme, Env, FileDialogOptions, NativeView, Tx};
 use shaman_client_model::attachments::{
     IMAGE_SNIFF_BYTES, is_supported_image_extension, is_supported_image_magic,
 };
+use shaman_client_model::visuals::VisualDocumentBundle;
 use shaman_protocol::MAX_ATTACHMENT_BYTES;
 
 use crate::menu_bar::MenuEntry;
 use crate::notifications::NotificationPoster;
 use crate::theme::Form;
+use crate::visuals::VisualKey;
+use crate::visuals::theme_css::VisualThemeCss;
 
 /// The services a window and its handlers reach, each through its own interface.
 pub(crate) struct Services {
     pub(crate) files: Box<dyn RevealFile>,
+    pub(crate) save_file: Box<dyn SaveFile>,
     pub(crate) drops: Box<dyn FileDrop>,
     pub(crate) clipboard: Box<dyn Clipboard>,
     pub(crate) links: Box<dyn OpenLink>,
@@ -43,6 +50,7 @@ pub(crate) struct Services {
     pub(crate) window: Box<dyn BringForward>,
     pub(crate) menu_bar: Box<dyn MenuBar>,
     pub(crate) notifications: Arc<NotificationPoster>,
+    pub(crate) visual_host: Box<dyn VisualHost>,
 }
 
 /// Slots the app binds to its Rune `AppHandle` once the window is built.
@@ -93,8 +101,22 @@ impl Services {
         let menu_bar: Box<dyn MenuBar> = Box::new(RuneMenuBar(menu_bar_slot.clone()));
         #[cfg(not(target_os = "macos"))]
         let menu_bar: Box<dyn MenuBar> = Box::new(NoopMenuBar);
+        #[cfg(target_os = "macos")]
+        let visual_host: Box<dyn VisualHost> =
+            Box::new(crate::visuals::macos::MacOsVisualHost::new());
+        #[cfg(target_os = "windows")]
+        let visual_host: Box<dyn VisualHost> =
+            Box::new(crate::visuals::windows::WindowsVisualHost::new());
+        #[cfg(target_os = "linux")]
+        let visual_host: Box<dyn VisualHost> =
+            Box::new(crate::visuals::linux::LinuxVisualHost::new());
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        let visual_host: Box<dyn VisualHost> = Box::new(UnavailableVisualHost::new(
+            "Interactive visuals are not available on this platform yet.",
+        ));
         let services = Services {
             files: Box::new(RuneFiles),
+            save_file: Box::new(RuneSaveFile),
             drops: Box::new(OsFileDrop),
             clipboard: Box::new(RuneClipboard),
             links: Box::new(RuneLinks),
@@ -103,6 +125,7 @@ impl Services {
             window: Box::new(RuneBringForward(focus.clone())),
             menu_bar,
             notifications: poster,
+            visual_host,
         };
         let slots = WindowSlots {
             focus,
@@ -139,6 +162,7 @@ impl Services {
         recorded_notifications: RecordedNotifications,
     ) -> (Services, Recorded) {
         let files = RecordingFiles::default();
+        let save_file = RecordingSaveFile::default();
         let drops = RecordingFileDrop::default();
         let clipboard = RecordingClipboard::default();
         let links = RecordingLinks::default();
@@ -146,12 +170,16 @@ impl Services {
         let quit = RecordingQuit::default();
         let window = RecordingBringForward::default();
         let menu_bar = RecordingMenuBar::default();
+        let (visual_host, recorded_visual_host) = RecordingVisualHost::new();
         let recorded = Recorded {
             revealed: files.revealed.clone(),
+            save_requests: save_file.requests.clone(),
+            posed_saves: save_file.posed.clone(),
             dropped_files: drops.dropped.clone(),
             drop_hovers: drops.hovers.clone(),
             posed_files: drops.posed.clone(),
             copied: clipboard.copied.clone(),
+            copied_images: clipboard.copied_images.clone(),
             opened: links.opened.clone(),
             forced_or_read: appearance.forced_or_read.clone(),
             quits: quit.quits.clone(),
@@ -159,9 +187,11 @@ impl Services {
             activation_tokens: window.activation_tokens.clone(),
             menus: menu_bar.menus.clone(),
             notifications: recorded_notifications,
+            visual_host: recorded_visual_host,
         };
         let services = Services {
             files: Box::new(files),
+            save_file: Box::new(save_file),
             drops: Box::new(drops),
             clipboard: Box::new(clipboard),
             links: Box::new(links),
@@ -170,6 +200,7 @@ impl Services {
             window: Box::new(window),
             menu_bar: Box::new(menu_bar),
             notifications: poster,
+            visual_host: Box::new(visual_host),
         };
         (services, recorded)
     }
@@ -306,9 +337,46 @@ impl FileDrop for OsFileDrop {
     }
 }
 
-/// Writing text to the system's clipboard, as "Copy details" does.
+/// Specification for a user-initiated native Save dialog.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct SaveFileRequest {
+    pub(crate) title: String,
+    pub(crate) file_name: String,
+    pub(crate) filter_name: String,
+    pub(crate) extension: String,
+}
+
+/// Outcome of a user-initiated file save operation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum SaveOutcome {
+    Saved(PathBuf),
+    Cancelled,
+    Failed(String),
+}
+
+/// Callback invoked once a native Save dialog and file write finish.
+pub(crate) type SaveDoneCallback =
+    Box<dyn FnOnce(&mut crate::window::Window, SaveOutcome, &mut Tx)>;
+
+/// Presenting a native Save dialog and writing exported bytes to the chosen path.
+pub(crate) trait SaveFile {
+    /// Requests a Save dialog for `request` and writes `bytes` to the chosen destination.
+    ///
+    /// Returns `Some(outcome)` immediately when a recording stand-in resolves synchronously,
+    /// or `None` when the OS dialog will report back on a later frame via `on_done`.
+    fn save(
+        &mut self,
+        tx: &mut Tx,
+        request: SaveFileRequest,
+        bytes: Vec<u8>,
+        on_done: SaveDoneCallback,
+    ) -> Option<SaveOutcome>;
+}
+
+/// Writing text or images to the system's clipboard, as "Copy details" and "Copy image" do.
 pub(crate) trait Clipboard {
     fn copy(&mut self, tx: &mut Tx, text: String);
+    fn copy_image(&mut self, tx: &mut Tx, png: Vec<u8>);
 }
 
 /// Opening a link in the system's browser, as one followed in a Message does.
@@ -334,6 +402,168 @@ pub(crate) trait MenuBar {
     /// Replaces the app's custom items in the menu bar with `entries`. Returns `true` once accepted, or `false` when
     /// the native app host is not yet running so the window retries on the next poll.
     fn set(&mut self, entries: &[MenuEntry]) -> bool;
+}
+
+/// Whether interactive visual hosting can enforce isolation on this host right now.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum VisualHostAvailability {
+    /// Native isolated web views can be created and hosted inside Rune [`NativeView`] slots.
+    Available,
+    /// Interactive hosting is unavailable or cannot enforce isolation; callers fail closed to the stored still preview.
+    Unavailable(String),
+}
+
+/// Lifecycle event reported by a mounted [`HostedVisual`] back to the window.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows", test)),
+    allow(dead_code)
+)]
+pub(crate) enum VisualInstanceEvent {
+    /// Initial navigation finished and the live visual is ready to present.
+    Ready,
+    /// Bare `Escape` was pressed while the hosted native web view held keyboard focus.
+    EscapePressed,
+    /// Mouse-wheel scroll delta (in logical points, matching Rune's `WheelEvent` sign convention:
+    /// negative `dy` scrolls down, positive `dy` scrolls up) forwarded from an unfocused inline
+    /// native web view so the host Transcript viewport scrolls reliably.
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    WheelDelta { dx: f32, dy: f32 },
+    /// Isolation enforcement or web content execution failed; fail closed to the stored still preview.
+    Failed(String),
+    /// Asynchronous result of a live viewport PNG capture requested via [`HostedVisual::capture_png`].
+    Captured {
+        request_id: u64,
+        result: Result<Vec<u8>, String>,
+    },
+}
+
+/// Immutable payload and initial configuration handed to [`VisualHost::mount`].
+#[derive(Clone, Debug)]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows", debug_assertions, test)),
+    allow(dead_code)
+)]
+pub(crate) struct VisualMountRequest {
+    #[cfg_attr(not(any(debug_assertions, test)), allow(dead_code))]
+    pub(crate) key: VisualKey,
+    #[cfg_attr(
+        not(any(target_os = "windows", debug_assertions, test)),
+        allow(dead_code)
+    )]
+    pub(crate) title: String,
+    pub(crate) bundle: VisualDocumentBundle,
+    pub(crate) theme: VisualThemeCss,
+    pub(crate) initial_size: [f32; 2],
+}
+
+/// One live native web view hosted inside a Rune [`NativeView`] slot.
+///
+/// Dropping a `HostedVisual` tears down the native web view, removes it from its Rune container subview, and releases
+/// its ephemeral data store.
+pub(crate) trait HostedVisual {
+    /// Drains pending lifecycle events emitted since the previous frame.
+    fn poll_events(&mut self) -> Vec<VisualInstanceEvent>;
+
+    /// Controls whether the mounted native web view is visually revealed over the stored still preview (`false` while
+    /// loading, restarting, or offscreen, `true` once ready and visible).
+    fn set_revealed(&mut self, revealed: bool);
+
+    /// Suspends (`true`) or resumes (`false`) an offscreen live visual where the platform web view supports it,
+    /// preserving JavaScript state, filters, camera position, and DOM state for fast remounting.
+    fn set_suspended(&mut self, suspended: bool);
+
+    /// Controls whether wheel and keyboard input are captured by this visual (`true` once deliberately focused inline
+    /// or immediately in the expanded viewer; `false` while unfocused inline so transcript scrolling keeps wheel
+    /// priority while hover, clicks, and drag remain immediate).
+    fn set_input_capture(&mut self, capture: bool);
+
+    /// Pushes updated CSS custom properties into the running document without reloading or losing interaction state.
+    fn apply_theme(&mut self, theme: &VisualThemeCss);
+
+    /// Reloads the captured published document from its initial authored state.
+    fn restart(&mut self, theme: &VisualThemeCss);
+
+    /// Requests a live PNG snapshot of the current rendered viewport (including
+    /// interactive controls, filters, SVG, Canvas, and WebGL state, excluding
+    /// Shaman chrome) without replaying JavaScript.
+    ///
+    /// Delivers the outcome asynchronously via [`VisualInstanceEvent::Captured`]
+    /// carrying `request_id` and invokes the mount's `wake` callback. Returns
+    /// `Err` immediately when capture cannot start (e.g. unsupported or hidden).
+    fn capture_png(&mut self, _request_id: u64) -> Result<(), String> {
+        Err("Live visual capture is unavailable on this host.".to_owned())
+    }
+}
+
+/// OS service mounting isolated interactive visuals into Rune [`NativeView`] slots (`Services::visual_host`).
+pub(crate) trait VisualHost {
+    /// Whether this host can enforce isolation and mount interactive visuals.
+    fn availability(&self) -> VisualHostAvailability;
+
+    /// Whether this host reliably captures the current live viewport as a PNG
+    /// image without replaying JavaScript or losing content.
+    ///
+    /// Defaults to `false` so hosts without verified live capture omit image
+    /// copy/save actions.
+    fn supports_live_capture(&self) -> bool {
+        false
+    }
+
+    /// Whether `slot`'s platform container has been attached and sized in the window so mounting gets its real
+    /// non-zero measured dimensions instead of a detached 0×0 frame.
+    fn ready_to_mount(&self, slot: &NativeView) -> bool;
+
+    /// Mounts an isolated web view serving only `request.bundle` into `slot`, invoking `wake` whenever lifecycle
+    /// events arrive so Rune polls again.
+    ///
+    /// Must fail closed (`Err`) whenever isolation cannot be enforced.
+    fn mount(
+        &mut self,
+        slot: &NativeView,
+        request: VisualMountRequest,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Box<dyn HostedVisual>, String>;
+
+    /// Returns `true` when the host observes OS memory pressure that warrants evicting cached offscreen visuals.
+    fn poll_memory_pressure(&mut self) -> bool {
+        false
+    }
+}
+
+/// Fail-closed visual host used on platforms where isolated native web view embedding is not yet implemented.
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+struct UnavailableVisualHost {
+    reason: String,
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+impl UnavailableVisualHost {
+    fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+impl VisualHost for UnavailableVisualHost {
+    fn availability(&self) -> VisualHostAvailability {
+        VisualHostAvailability::Unavailable(self.reason.clone())
+    }
+
+    fn ready_to_mount(&self, _slot: &NativeView) -> bool {
+        false
+    }
+
+    fn mount(
+        &mut self,
+        _slot: &NativeView,
+        _request: VisualMountRequest,
+        _wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Box<dyn HostedVisual>, String> {
+        Err(self.reason.clone())
+    }
 }
 
 /// The OS's light or dark appearance, which "system" follows, and the native frame's, which the app sets to the form
@@ -442,6 +672,39 @@ impl OpenLink for RuneLinks {
     }
 }
 
+/// Native Save dialogs as Rune presents them, writing exported bytes once the reader chooses a destination.
+struct RuneSaveFile;
+
+impl SaveFile for RuneSaveFile {
+    fn save(
+        &mut self,
+        tx: &mut Tx,
+        request: SaveFileRequest,
+        bytes: Vec<u8>,
+        on_done: SaveDoneCallback,
+    ) -> Option<SaveOutcome> {
+        let ext = request.extension.as_str();
+        let options = FileDialogOptions {
+            title: request.title,
+            file_name: Some(request.file_name),
+            ..Default::default()
+        }
+        .filter(request.filter_name, &[ext]);
+        tx.save_file::<crate::window::Window>(options, move |window, result, tx| {
+            let outcome = match result {
+                Ok(Some(path)) => match std::fs::write(&path, &bytes) {
+                    Ok(()) => SaveOutcome::Saved(path),
+                    Err(err) => SaveOutcome::Failed(err.to_string()),
+                },
+                Ok(None) => SaveOutcome::Cancelled,
+                Err(err) => SaveOutcome::Failed(err.to_string()),
+            };
+            on_done(window, outcome, tx);
+        });
+        None
+    }
+}
+
 /// The clipboard as Rune writes it, once the handler is done.
 struct RuneClipboard;
 
@@ -449,7 +712,33 @@ impl Clipboard for RuneClipboard {
     fn copy(&mut self, tx: &mut Tx, text: String) {
         tx.copy(text);
     }
+
+    fn copy_image(&mut self, tx: &mut Tx, png: Vec<u8>) {
+        if let Some(image) = ClipboardImage::from_png(png) {
+            tx.copy_rich(ClipboardContent::default().with_image(image));
+        }
+    }
 }
+
+/// One recorded Save request and the exported payload handed to [`RecordingSaveFile`].
+#[cfg(any(debug_assertions, test))]
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "scenes take the window's own services")
+)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RecordedSave {
+    pub(crate) request: SaveFileRequest,
+    pub(crate) bytes: Vec<u8>,
+}
+
+/// Scripted Save dialog outcome queued by a test (`Ok(Some(path))` saves, `Ok(None)` cancels, `Err` fails).
+#[cfg(any(debug_assertions, test))]
+pub(crate) type PosedSave = Result<Option<PathBuf>, String>;
+
+/// Queue of scripted Save dialog outcomes shared between [`Recorded`] and [`RecordingSaveFile`].
+#[cfg(any(debug_assertions, test))]
+pub(crate) type PosedSaves = Rc<RefCell<VecDeque<PosedSave>>>;
 
 /// What the recording stand-ins were asked for, which a test reads after acting.
 #[cfg(any(debug_assertions, test))]
@@ -459,6 +748,10 @@ impl Clipboard for RuneClipboard {
 )]
 pub(crate) struct Recorded {
     pub(crate) revealed: Rc<RefCell<Vec<PathBuf>>>,
+    /// Every save dialog request and payload submitted, in order.
+    pub(crate) save_requests: Rc<RefCell<Vec<RecordedSave>>>,
+    /// Scripted Save dialog responses (`Ok(Some(path))` answers Saved without touching disk, `Ok(None)` cancels, `Err` fails).
+    pub(crate) posed_saves: PosedSaves,
     /// Every file path dropped into the window or pasted from a file manager, in order.
     pub(crate) dropped_files: Rc<RefCell<Vec<PathBuf>>>,
     /// Every file-drag hover transition over the main view, in order.
@@ -466,6 +759,8 @@ pub(crate) struct Recorded {
     /// Virtual files posed by a test for [`RecordingFileDrop`] without touching disk.
     pub(crate) posed_files: Rc<RefCell<HashMap<PathBuf, DroppedFileRead>>>,
     pub(crate) copied: Rc<RefCell<Vec<String>>>,
+    /// Every PNG image payload written to the clipboard, in order.
+    pub(crate) copied_images: Rc<RefCell<Vec<Vec<u8>>>>,
     /// Every link asked to be opened, in order.
     pub(crate) opened: Rc<RefCell<Vec<String>>>,
     /// Every form forced on the native frame and every read of the OS's appearance, in order.
@@ -480,6 +775,8 @@ pub(crate) struct Recorded {
     pub(crate) menus: Rc<RefCell<Vec<Vec<MenuEntry>>>>,
     /// Everything asked of the OS Notification backend stand-in.
     pub(crate) notifications: RecordedNotifications,
+    /// Everything asked of the interactive visual hosting stand-in.
+    pub(crate) visual_host: RecordedVisualHost,
 }
 
 /// What the appearance's stand-in was asked.
@@ -565,14 +862,48 @@ impl FileDrop for RecordingFileDrop {
 
 #[cfg(any(debug_assertions, test))]
 #[derive(Default)]
+struct RecordingSaveFile {
+    requests: Rc<RefCell<Vec<RecordedSave>>>,
+    posed: PosedSaves,
+}
+
+#[cfg(any(debug_assertions, test))]
+impl SaveFile for RecordingSaveFile {
+    fn save(
+        &mut self,
+        _: &mut Tx,
+        request: SaveFileRequest,
+        bytes: Vec<u8>,
+        _: SaveDoneCallback,
+    ) -> Option<SaveOutcome> {
+        self.requests
+            .borrow_mut()
+            .push(RecordedSave { request, bytes });
+        let answer = self.posed.borrow_mut().pop_front().unwrap_or(Ok(None));
+        let outcome = match answer {
+            Ok(Some(path)) => SaveOutcome::Saved(path),
+            Ok(None) => SaveOutcome::Cancelled,
+            Err(err) => SaveOutcome::Failed(err),
+        };
+        Some(outcome)
+    }
+}
+
+#[cfg(any(debug_assertions, test))]
+#[derive(Default)]
 struct RecordingClipboard {
     copied: Rc<RefCell<Vec<String>>>,
+    copied_images: Rc<RefCell<Vec<Vec<u8>>>>,
 }
 
 #[cfg(any(debug_assertions, test))]
 impl Clipboard for RecordingClipboard {
     fn copy(&mut self, _: &mut Tx, text: String) {
         self.copied.borrow_mut().push(text);
+    }
+
+    fn copy_image(&mut self, _: &mut Tx, png: Vec<u8>) {
+        self.copied_images.borrow_mut().push(png);
     }
 }
 
@@ -630,6 +961,338 @@ impl MenuBar for RecordingMenuBar {
     fn set(&mut self, entries: &[MenuEntry]) -> bool {
         self.menus.borrow_mut().push(entries.to_vec());
         true
+    }
+}
+
+/// Recorded state of one mounted visual instance inside [`RecordingVisualHost`].
+#[cfg(any(debug_assertions, test))]
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "scenes take the window's own services")
+)]
+#[derive(Clone, Debug)]
+pub(crate) struct RecordedMountedVisual {
+    pub(crate) id: usize,
+    pub(crate) key: VisualKey,
+    pub(crate) title: String,
+    pub(crate) view_id: NativeViewId,
+    pub(crate) bundle: VisualDocumentBundle,
+    pub(crate) initial_size: [f32; 2],
+    pub(crate) themes: Vec<VisualThemeCss>,
+    pub(crate) restarts: Vec<VisualThemeCss>,
+    pub(crate) revealed: bool,
+    pub(crate) suspended: bool,
+    pub(crate) suspend_transitions: Vec<bool>,
+    pub(crate) input_capture: bool,
+    pub(crate) input_capture_transitions: Vec<bool>,
+    pub(crate) capture_requests: Vec<u64>,
+    pub(crate) dropped: bool,
+}
+
+#[cfg(any(debug_assertions, test))]
+struct RecordingVisualHostInner {
+    availability: VisualHostAvailability,
+    capture_supported: bool,
+    defer_captures: bool,
+    fail_mounts: Option<String>,
+    auto_ready: bool,
+    memory_pressure: bool,
+    mounts: Vec<RecordedMountedVisual>,
+    queues: Vec<Vec<VisualInstanceEvent>>,
+    wakers: Vec<Arc<dyn Fn() + Send + Sync>>,
+    capture_results: HashMap<usize, VecDeque<Result<Vec<u8>, String>>>,
+    sticky_capture_results: HashMap<usize, Result<Vec<u8>, String>>,
+}
+
+#[cfg(any(debug_assertions, test))]
+impl Default for RecordingVisualHostInner {
+    fn default() -> Self {
+        Self {
+            availability: VisualHostAvailability::Available,
+            capture_supported: true,
+            defer_captures: false,
+            fail_mounts: None,
+            auto_ready: false,
+            memory_pressure: false,
+            mounts: Vec::new(),
+            queues: Vec::new(),
+            wakers: Vec::new(),
+            capture_results: HashMap::new(),
+            sticky_capture_results: HashMap::new(),
+        }
+    }
+}
+
+/// Test handle for inspecting and driving [`RecordingVisualHost`] in headless desktop tests.
+#[cfg(any(debug_assertions, test))]
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "scenes take the window's own services")
+)]
+#[derive(Clone, Default)]
+pub(crate) struct RecordedVisualHost {
+    inner: Rc<RefCell<RecordingVisualHostInner>>,
+}
+
+#[cfg(any(debug_assertions, test))]
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "scenes take the window's own services")
+)]
+impl RecordedVisualHost {
+    /// Poses the host's availability (e.g. `Unavailable(...)` to verify still fallback on unsupported/unsafe hosts).
+    pub(crate) fn set_availability(&self, availability: VisualHostAvailability) {
+        self.inner.borrow_mut().availability = availability;
+    }
+
+    /// Controls whether this host reports reliable live viewport PNG capture.
+    pub(crate) fn set_capture_supported(&self, supported: bool) {
+        self.inner.borrow_mut().capture_supported = supported;
+    }
+
+    /// When `true`, [`HostedVisual::capture_png`] records the request without emitting
+    /// [`VisualInstanceEvent::Captured`] until the test resolves it via [`Self::emit`].
+    pub(crate) fn set_defer_captures(&self, defer: bool) {
+        self.inner.borrow_mut().defer_captures = defer;
+    }
+
+    /// Sets the sticky live capture result returned for `mount_id`.
+    pub(crate) fn set_capture_result(&self, mount_id: usize, result: Result<Vec<u8>, String>) {
+        self.inner
+            .borrow_mut()
+            .sticky_capture_results
+            .insert(mount_id, result);
+    }
+
+    /// Queues a one-shot live capture result consumed before any sticky result for `mount_id`.
+    pub(crate) fn push_capture_result(&self, mount_id: usize, result: Result<Vec<u8>, String>) {
+        self.inner
+            .borrow_mut()
+            .capture_results
+            .entry(mount_id)
+            .or_default()
+            .push_back(result);
+    }
+
+    /// Causes subsequent [`VisualHost::mount`] calls to fail closed with `reason`.
+    pub(crate) fn set_fail_mounts(&self, reason: Option<String>) {
+        self.inner.borrow_mut().fail_mounts = reason;
+    }
+
+    /// When `true`, newly mounted visuals immediately queue [`VisualInstanceEvent::Ready`].
+    pub(crate) fn set_auto_ready(&self, auto_ready: bool) {
+        self.inner.borrow_mut().auto_ready = auto_ready;
+    }
+
+    /// Signals one OS memory pressure event to be consumed on the next [`VisualHost::poll_memory_pressure`].
+    pub(crate) fn trigger_memory_pressure(&self) {
+        self.inner.borrow_mut().memory_pressure = true;
+    }
+
+    /// Returns a snapshot of every visual mount recorded so far, in order.
+    pub(crate) fn mounts(&self) -> Vec<RecordedMountedVisual> {
+        self.inner.borrow().mounts.clone()
+    }
+
+    /// Pushes `event` into the `mount_id`th mounted visual's event queue and invokes its Rune waker.
+    pub(crate) fn emit(&self, mount_id: usize, event: VisualInstanceEvent) {
+        let wake = {
+            let mut inner = self.inner.borrow_mut();
+            if let Some(queue) = inner.queues.get_mut(mount_id) {
+                queue.push(event);
+            }
+            inner.wakers.get(mount_id).cloned()
+        };
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+}
+
+#[cfg(any(debug_assertions, test))]
+#[derive(Default)]
+struct RecordingVisualHost {
+    recorded: RecordedVisualHost,
+}
+
+#[cfg(any(debug_assertions, test))]
+impl RecordingVisualHost {
+    fn new() -> (Self, RecordedVisualHost) {
+        let recorded = RecordedVisualHost::default();
+        (
+            Self {
+                recorded: recorded.clone(),
+            },
+            recorded,
+        )
+    }
+}
+
+#[cfg(any(debug_assertions, test))]
+struct RecordingHostedVisual {
+    id: usize,
+    inner: Rc<RefCell<RecordingVisualHostInner>>,
+}
+
+#[cfg(any(debug_assertions, test))]
+impl HostedVisual for RecordingHostedVisual {
+    fn poll_events(&mut self) -> Vec<VisualInstanceEvent> {
+        let mut inner = self.inner.borrow_mut();
+        inner
+            .queues
+            .get_mut(self.id)
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    fn set_revealed(&mut self, revealed: bool) {
+        let mut inner = self.inner.borrow_mut();
+        if let Some(mount) = inner.mounts.get_mut(self.id) {
+            mount.revealed = revealed;
+        }
+    }
+
+    fn set_suspended(&mut self, suspended: bool) {
+        let mut inner = self.inner.borrow_mut();
+        if let Some(mount) = inner.mounts.get_mut(self.id)
+            && mount.suspended != suspended
+        {
+            mount.suspended = suspended;
+            mount.suspend_transitions.push(suspended);
+        }
+    }
+
+    fn set_input_capture(&mut self, capture: bool) {
+        let mut inner = self.inner.borrow_mut();
+        if let Some(mount) = inner.mounts.get_mut(self.id)
+            && mount.input_capture != capture
+        {
+            mount.input_capture = capture;
+            mount.input_capture_transitions.push(capture);
+        }
+    }
+
+    fn apply_theme(&mut self, theme: &VisualThemeCss) {
+        let mut inner = self.inner.borrow_mut();
+        if let Some(mount) = inner.mounts.get_mut(self.id) {
+            mount.themes.push(theme.clone());
+        }
+    }
+
+    fn restart(&mut self, theme: &VisualThemeCss) {
+        let mut inner = self.inner.borrow_mut();
+        if let Some(mount) = inner.mounts.get_mut(self.id) {
+            mount.revealed = false;
+            mount.restarts.push(theme.clone());
+        }
+        if inner.auto_ready
+            && let Some(queue) = inner.queues.get_mut(self.id)
+        {
+            queue.push(VisualInstanceEvent::Ready);
+        }
+    }
+
+    fn capture_png(&mut self, request_id: u64) -> Result<(), String> {
+        let wake = {
+            let mut inner = self.inner.borrow_mut();
+            if inner.availability != VisualHostAvailability::Available || !inner.capture_supported {
+                return Err("Live visual capture is unavailable on this host.".to_owned());
+            }
+            if let Some(mount) = inner.mounts.get_mut(self.id) {
+                mount.capture_requests.push(request_id);
+            }
+            if inner.defer_captures {
+                return Ok(());
+            }
+            let result = inner
+                .capture_results
+                .get_mut(&self.id)
+                .and_then(VecDeque::pop_front)
+                .or_else(|| inner.sticky_capture_results.get(&self.id).cloned())
+                .unwrap_or_else(|| Err("Live visual capture produced no image data.".to_owned()));
+            if let Some(queue) = inner.queues.get_mut(self.id) {
+                queue.push(VisualInstanceEvent::Captured { request_id, result });
+            }
+            inner.wakers.get(self.id).cloned()
+        };
+        if let Some(wake) = wake {
+            wake();
+        }
+        Ok(())
+    }
+}
+
+#[cfg(any(debug_assertions, test))]
+impl Drop for RecordingHostedVisual {
+    fn drop(&mut self) {
+        let mut inner = self.inner.borrow_mut();
+        if let Some(mount) = inner.mounts.get_mut(self.id) {
+            mount.dropped = true;
+        }
+    }
+}
+
+#[cfg(any(debug_assertions, test))]
+impl VisualHost for RecordingVisualHost {
+    fn availability(&self) -> VisualHostAvailability {
+        self.recorded.inner.borrow().availability.clone()
+    }
+
+    fn supports_live_capture(&self) -> bool {
+        let inner = self.recorded.inner.borrow();
+        inner.availability == VisualHostAvailability::Available && inner.capture_supported
+    }
+
+    fn ready_to_mount(&self, _slot: &NativeView) -> bool {
+        true
+    }
+
+    fn mount(
+        &mut self,
+        slot: &NativeView,
+        request: VisualMountRequest,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Box<dyn HostedVisual>, String> {
+        let mut inner = self.recorded.inner.borrow_mut();
+        if let VisualHostAvailability::Unavailable(reason) = &inner.availability {
+            return Err(reason.clone());
+        }
+        if let Some(reason) = &inner.fail_mounts {
+            return Err(reason.clone());
+        }
+        let id = inner.mounts.len();
+        inner.mounts.push(RecordedMountedVisual {
+            id,
+            key: request.key,
+            title: request.title,
+            view_id: slot.id(),
+            bundle: request.bundle,
+            initial_size: request.initial_size,
+            themes: vec![request.theme],
+            restarts: Vec::new(),
+            revealed: false,
+            suspended: false,
+            suspend_transitions: Vec::new(),
+            input_capture: false,
+            input_capture_transitions: Vec::new(),
+            capture_requests: Vec::new(),
+            dropped: false,
+        });
+        let initial_events = if inner.auto_ready {
+            vec![VisualInstanceEvent::Ready]
+        } else {
+            Vec::new()
+        };
+        inner.queues.push(initial_events);
+        inner.wakers.push(wake);
+        Ok(Box::new(RecordingHostedVisual {
+            id,
+            inner: Rc::clone(&self.recorded.inner),
+        }))
+    }
+
+    fn poll_memory_pressure(&mut self) -> bool {
+        std::mem::take(&mut self.recorded.inner.borrow_mut().memory_pressure)
     }
 }
 

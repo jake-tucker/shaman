@@ -131,6 +131,88 @@ pub(crate) fn percent_decoded(text: &str) -> Vec<u8> {
     decoded
 }
 
+/// Whether `written` is spelt as a path on a host: on Windows, one opening
+/// with two separators, which is a UNC path, `\\host\share\…` or
+/// `//host/share/…`, or a verbatim or device path such as `\\?\UNC\…`,
+/// `\\.\UNC\…` or `\\?\GLOBALROOT\…`, any of which may reach one; told by
+/// its text, before Windows is asked to read a prefix, since `/\host\…`
+/// reads as none.
+#[cfg(windows)]
+pub(crate) fn is_spelt_on_a_host(written: &str) -> bool {
+    let mut characters = written.chars();
+    characters.next().is_some_and(std::path::is_separator)
+        && characters.next().is_some_and(std::path::is_separator)
+}
+
+/// Off Windows no spelling names a host: `//host/…` is `/host/…`.
+#[cfg(not(windows))]
+pub(crate) fn is_spelt_on_a_host(_written: &str) -> bool {
+    false
+}
+
+/// Whether `path` names a drive and no root, as `C:docs\a.png` does: on
+/// Windows only.
+#[cfg(windows)]
+pub(crate) fn is_drive_relative(path: &Path) -> bool {
+    use std::path::Component;
+    matches!(path.components().next(), Some(Component::Prefix(_))) && !path.has_root()
+}
+
+#[cfg(not(windows))]
+pub(crate) fn is_drive_relative(_path: &Path) -> bool {
+    false
+}
+
+/// Whether `path` names a device, a pipe or a stream as Windows reads one,
+/// none of them a regular file, and a device or a pipe one that even looking
+/// at would open: anything in its namespace of devices, `\\.\…` or a `\\?\`
+/// that names no drive; a file named as a legacy device is, `NUL.png`,
+/// `docs\COM1.png` or `COM1:a.png`, in any directory; and any file name
+/// holding a `:`, which no regular file's does: what follows it is a stream
+/// of the file before it, `chart.png:hidden`, or, before Windows 11, ends a
+/// device's name.
+#[cfg(windows)]
+pub(crate) fn names_a_device(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    let in_device_namespace = matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::DeviceNS(_) | Prefix::Verbatim(_))
+    );
+    in_device_namespace
+        || path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.contains(':') || is_a_legacy_device_name(name))
+}
+
+/// Off Windows a device is looked at like any file, and is no regular one.
+#[cfg(not(windows))]
+pub(crate) fn names_a_device(_path: &Path) -> bool {
+    false
+}
+
+/// Whether a file named `name` is one of the devices Windows keeps a name
+/// for in every directory, whatever follows the first `.` or `:` that ends
+/// it.
+#[cfg(any(windows, test))]
+pub(crate) fn is_a_legacy_device_name(name: &str) -> bool {
+    let stem = name
+        .split(['.', ':'])
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str()) {
+        return true;
+    }
+    let mut characters = stem.chars();
+    let numbered = characters.by_ref().take(3).collect::<String>();
+    let number = characters.collect::<Vec<_>>();
+    (numbered == "COM" || numbered == "LPT")
+        && matches!(number.as_slice(), [digit] if digit.is_ascii_digit() || "¹²³".contains(*digit))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

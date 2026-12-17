@@ -534,6 +534,7 @@ mod tests {
 
         policy.write(dir.path()).unwrap();
         let path = PqIdentityPolicy::path(dir.path());
+        assert!(path.is_file());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
