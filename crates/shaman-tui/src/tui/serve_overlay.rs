@@ -371,8 +371,27 @@ pub(super) enum ServeInputMode {
     Grant,
     /// The picker, with what can be done on the row the keys are on.
     Ways(Option<WayAction>),
+    /// Inline entry of a one-invite hostname or manual IP endpoint in `/serve`.
+    DirectExtraEntry(DirectExtraKind),
     /// The Server is being waited on.
     Waiting,
+}
+
+/// Which one-invite direct extra the reader is adding in `/serve`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum DirectExtraKind {
+    /// An invite-only direct hostname (`HOST` or `HOST:PORT`).
+    Hostname,
+    /// A manual direct IP endpoint (`IP:PORT` or `[IPv6]:PORT`).
+    ManualIp,
+}
+
+/// Inline prompt state for adding an invite-only hostname or manual IP
+/// endpoint in `/serve`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct DirectExtraPrompt {
+    pub(super) kind: DirectExtraKind,
+    pub(super) buffer: String,
 }
 
 /// What stands in place of the overlay while the reader has the Invite shown
@@ -456,8 +475,11 @@ pub(super) enum CandidateKind {
         addresses: Vec<SocketAddr>,
         configured_hostnames: Vec<String>,
     },
-    /// An explicit staged invite-only hostname or manual IP endpoint.
-    StagedExtra { label: String },
+    /// An explicit invite-only hostname or manual IP endpoint.
+    StagedExtra {
+        kind: DirectExtraKind,
+        label: String,
+    },
     /// A single WSL or Relay way.
     Way(Way),
 }
@@ -502,6 +524,8 @@ struct Choice {
     grant: GrantDraft,
     /// That as it is being changed, where its editor stands over the picker.
     granting: Option<(GrantDraft, GrantFocus)>,
+    /// Inline text entry for adding a one-invite hostname or manual IP.
+    adding_extra: Option<DirectExtraPrompt>,
 }
 
 impl Default for Choice {
@@ -521,6 +545,7 @@ impl Default for Choice {
             turned_serving_on: false,
             grant: GrantDraft::new(PeerGrantPreset::Operate.grant()),
             granting: None,
+            adding_extra: None,
         }
     }
 }
@@ -653,11 +678,12 @@ impl Choice {
             for manual in &self.manual_ips {
                 automatic.push(CandidateWay {
                     kind: CandidateKind::StagedExtra {
+                        kind: DirectExtraKind::ManualIp,
                         label: manual.to_string(),
                     },
                     chosen: true,
                     withheld: None,
-                    action: None,
+                    action: Some(WayAction::RemoveExtra),
                     notes: vec![ListNote {
                         text: "manual direct TCP endpoint".to_owned(),
                         failed: false,
@@ -667,11 +693,12 @@ impl Choice {
             for spec in &self.invite_only_hostnames {
                 automatic.push(CandidateWay {
                     kind: CandidateKind::StagedExtra {
+                        kind: DirectExtraKind::Hostname,
                         label: spec.to_string(),
                     },
                     chosen: true,
                     withheld: None,
-                    action: None,
+                    action: Some(WayAction::RemoveExtra),
                     notes: vec![ListNote {
                         text: "invite-only hostname".to_owned(),
                         failed: false,
@@ -806,7 +833,7 @@ impl CandidateWay {
     pub(super) fn focus_key(&self) -> CandidateFocus {
         match &self.kind {
             CandidateKind::AutomaticDirect { .. } => CandidateFocus::AutomaticDirect,
-            CandidateKind::StagedExtra { label } => CandidateFocus::StagedExtra(label.clone()),
+            CandidateKind::StagedExtra { label, .. } => CandidateFocus::StagedExtra(label.clone()),
             CandidateKind::Way(way) => CandidateFocus::Way(way.clone()),
         }
     }
@@ -850,7 +877,7 @@ impl CandidateWay {
                 }
                 format!("Automatic direct ways ({})", parts.join(", "))
             }
-            CandidateKind::StagedExtra { label } => label.clone(),
+            CandidateKind::StagedExtra { label, .. } => label.clone(),
             CandidateKind::Way(way) => way.to_string(),
         }
     }
@@ -873,6 +900,8 @@ pub(super) enum WayAction {
     ShowLogin,
     /// Serves through the Relay.
     ServeThrough,
+    /// Removes an added one-invite hostname or manual IP endpoint.
+    RemoveExtra,
 }
 
 impl WayAction {
@@ -891,7 +920,7 @@ impl WayAction {
     /// The command that takes it.
     pub(super) fn command(self) -> SemanticCommandId {
         match self {
-            Self::ToggleOffered => SemanticCommandId::ServeToggleAddress,
+            Self::ToggleOffered | Self::RemoveExtra => SemanticCommandId::ServeToggleAddress,
             Self::BeginLogin | Self::ShowLogin => SemanticCommandId::ServeRelayLogin,
             Self::ServeThrough => SemanticCommandId::ServeRelayServeThrough,
         }
@@ -904,6 +933,7 @@ impl WayAction {
             Self::BeginLogin => "log in",
             Self::ShowLogin => "show login",
             Self::ServeThrough => "Serve through",
+            Self::RemoveExtra => "remove",
         }
     }
 }
@@ -1125,6 +1155,11 @@ impl ServeOverlay {
             | ServeOverlayState::Preparing { .. }
             | ServeOverlayState::Issuing { .. } => ServeInputMode::Waiting,
             _ if self.grant_editor().is_some() => ServeInputMode::Grant,
+            ServeOverlayState::Choosing(choice) if choice.adding_extra.is_some() => {
+                ServeInputMode::DirectExtraEntry(
+                    choice.adding_extra.as_ref().expect("checked is_some").kind,
+                )
+            }
             ServeOverlayState::Choosing(_) => ServeInputMode::Ways(self.focused_action(ways)),
             ServeOverlayState::Viewing(_) if self.interactive.is_some() => {
                 let session = self.interactive.as_ref().expect("checked is_some");
@@ -1269,10 +1304,107 @@ impl ServeOverlay {
         }
     }
 
-    /// Enables or disables staged Phase 1 direct ways in `/serve` (defaults to
-    /// `false` until #1177 cutover).
+    /// Enables or disables Phase 1 direct ways in `/serve` (defaults to `true`
+    /// after the coordinated Phase 1 cutover, #1177).
     pub(super) fn set_staged_direct_ways(&mut self, enabled: bool) {
         self.staged_direct_ways = enabled;
+    }
+
+    /// Active inline direct extra prompt, when entering an invite-only
+    /// hostname or manual IP endpoint in `/serve`.
+    pub(super) fn direct_extra_prompt(&self) -> Option<&DirectExtraPrompt> {
+        match &self.state {
+            ServeOverlayState::Choosing(choice) => choice.adding_extra.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Opens the inline prompt to add a one-invite hostname or manual IP
+    /// endpoint when the serving listener is reachable on the network.
+    pub(super) fn begin_direct_extra(&mut self, kind: DirectExtraKind, ways: ServeWays<'_>) {
+        let ServeOverlayState::Choosing(choice) = &mut self.state else {
+            return;
+        };
+        if !self.staged_direct_ways {
+            return;
+        }
+        if !ways.listener.reachable_by_others() {
+            choice.error = Some(
+                "the serving listener is off or local-only; turn it on before adding a direct \
+                 hostname or manual address"
+                    .to_owned(),
+            );
+            return;
+        }
+        choice.error = None;
+        choice.adding_extra = Some(DirectExtraPrompt {
+            kind,
+            buffer: String::new(),
+        });
+    }
+
+    /// Inserts typed or pasted text into the active `/serve` direct extra prompt.
+    pub(super) fn insert_direct_extra(&mut self, text: &str) {
+        let ServeOverlayState::Choosing(choice) = &mut self.state else {
+            return;
+        };
+        let Some(prompt) = choice.adding_extra.as_mut() else {
+            return;
+        };
+        for ch in text.chars() {
+            if !ch.is_control() {
+                prompt.buffer.push(ch);
+            }
+        }
+        choice.error = None;
+    }
+
+    /// Deletes one character from the active `/serve` direct extra prompt.
+    pub(super) fn backspace_direct_extra(&mut self) {
+        let ServeOverlayState::Choosing(choice) = &mut self.state else {
+            return;
+        };
+        if let Some(prompt) = choice.adding_extra.as_mut() {
+            prompt.buffer.pop();
+            choice.error = None;
+        }
+    }
+
+    /// Cancels the active `/serve` direct extra prompt without modifying the draft.
+    pub(super) fn cancel_direct_extra(&mut self) {
+        if let ServeOverlayState::Choosing(choice) = &mut self.state {
+            choice.adding_extra = None;
+            choice.error = None;
+        }
+    }
+
+    /// Validates and adds the active `/serve` direct extra prompt value,
+    /// closing the prompt on success or surfacing the validation error inline.
+    pub(super) fn confirm_direct_extra(&mut self) {
+        let (kind, raw) = {
+            let ServeOverlayState::Choosing(choice) = &self.state else {
+                return;
+            };
+            let Some(prompt) = choice.adding_extra.as_ref() else {
+                return;
+            };
+            (prompt.kind, prompt.buffer.trim().to_owned())
+        };
+        let result = match kind {
+            DirectExtraKind::Hostname => self.add_staged_invite_hostname(&raw),
+            DirectExtraKind::ManualIp => self.add_staged_manual_ip(&raw),
+        };
+        if let ServeOverlayState::Choosing(choice) = &mut self.state {
+            match result {
+                Ok(()) => {
+                    choice.adding_extra = None;
+                    choice.error = None;
+                }
+                Err(err) => {
+                    choice.error = Some(err);
+                }
+            }
+        }
     }
 
     /// Adds a validated invite-only hostname to the active staged `/serve`
@@ -1572,7 +1704,8 @@ impl ServeOverlay {
         match candidate.action {
             Some(WayAction::BeginLogin) => self.want_offered(&Way::Relay(address.clone())),
             Some(WayAction::ShowLogin) => {}
-            Some(WayAction::ToggleOffered | WayAction::ServeThrough) | None => return None,
+            Some(WayAction::ToggleOffered | WayAction::ServeThrough | WayAction::RemoveExtra)
+            | None => return None,
         }
         Some(address)
     }
@@ -1887,7 +2020,18 @@ impl ServeOverlay {
             CandidateKind::AutomaticDirect { .. } => {
                 choice.omit_automatic_direct = !choice.omit_automatic_direct;
             }
-            CandidateKind::StagedExtra { .. } => {}
+            CandidateKind::StagedExtra { kind, label } => match kind {
+                DirectExtraKind::Hostname => {
+                    choice
+                        .invite_only_hostnames
+                        .retain(|spec| spec.to_string() != *label);
+                }
+                DirectExtraKind::ManualIp => {
+                    choice
+                        .manual_ips
+                        .retain(|manual| manual.to_string() != *label);
+                }
+            },
             CandidateKind::Way(Way::Wsl { .. }) => {
                 choice.wsl_choice = Some(!candidate.chosen);
             }
@@ -2467,8 +2611,8 @@ mod tests {
         // Disclosure is shown before issuance when the listener is open.
         assert_eq!(overlay.disclosure_notice(ways), Some(ALL_PEER_DISCLOSURE));
 
-        // Pre-cutover live `/serve` keeps configured hostnames out of the
-        // offered-ways picker so no silently-dropped hostname row is shown.
+        // Live `/serve` includes configured hostnames alongside automatic
+        // direct addresses in the offered-ways picker (#1177).
         let live_candidates = overlay.candidates(ways);
         assert_eq!(live_candidates.len(), 1);
         assert!(live_candidates[0].chosen);

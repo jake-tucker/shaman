@@ -478,6 +478,9 @@ pub(super) fn held_detail(offer: &HeldOffer) -> Vec<String> {
             )
         }
         OfferHeldUp::NotRedeemed => "The last try failed; it is tried again by itself".to_owned(),
+        OfferHeldUp::CannotAssemble { reason } => {
+            format!("Could not assemble an invite for this offer: {reason}")
+        }
     });
     std::iter::once(waiting).chain(held_up).collect()
 }
@@ -505,6 +508,9 @@ pub(super) fn made_detail(offer: &MadeOffer, now: SessionTimestamp) -> Vec<Strin
         ),
         OfferHeldUp::RedemptionFailed { .. } | OfferHeldUp::NotRedeemed => {
             format!("{remote} accepted, and could not redeem what this machine offered; it is tried again by itself")
+        }
+        OfferHeldUp::CannotAssemble { reason } => {
+            format!("{remote} accepted, and this machine could not assemble an invite: {reason}")
         }
     });
     std::iter::once(standing).chain(held_up).collect()

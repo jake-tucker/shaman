@@ -1508,3 +1508,122 @@ fn serve_invite_with_older_ways_than_live_addresses_immediately_shows_stale() {
     );
     assert!(stale_view.contains("r regenerate invite"), "{stale_view}");
 }
+
+#[test]
+fn serve_picker_interactively_adds_and_removes_invite_only_hostname_and_manual_ip() {
+    let mut application = Application::default();
+    let mut settings = EffectiveSettings::default();
+    settings.serving.enabled = true;
+    settings.serving.port = 7443;
+    settings.serving.hostnames = vec!["workstation.home.arpa".to_owned()];
+    settings.serving.discovery = true;
+    deliver_settings(&mut application, settings);
+    deliver_listener(&mut application, open_at(7443));
+    deliver_peers(&mut application, vec![peer("laptop")]);
+
+    type_terminal_text(&mut application, "/serve");
+    press(&mut application, KeyCode::Enter);
+    let summary = rendered_application_rows_at(&application, 100, 26)
+        .join(" ")
+        .replace('│', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        summary.contains("LAN discovery: advertising for paired peers on the local network"),
+        "live serving summary must show advertising state: {summary}"
+    );
+
+    let ApplicationTransition::BeginServing { request } =
+        press(&mut application, KeyCode::Char('i'))
+    else {
+        panic!("i begins invite creation");
+    };
+    let addr = SocketAddr::from((Ipv4Addr::new(10, 0, 0, 8), 7443));
+    application
+        .handle_event(ApplicationEvent::ServingPrepared {
+            request,
+            settings: None,
+            candidates: vec![Way::Direct(addr)],
+            addresses_unavailable: None,
+        })
+        .expect("prepare serving candidates");
+
+    let initial = rendered_application_rows_at(&application, 120, 26).join("\n");
+    assert!(initial.contains("n hostname"), "{initial}");
+    assert!(initial.contains("m manual IP"), "{initial}");
+
+    // Press `n`, enter an invite-only hostname, confirm with Enter.
+    assert_eq!(
+        press(&mut application, KeyCode::Char('n')),
+        ApplicationTransition::Continue
+    );
+    let prompt = rendered_application_rows_at(&application, 120, 26).join("\n");
+    assert!(
+        prompt.contains("Add invite-only hostname"),
+        "n opens inline hostname prompt: {prompt}"
+    );
+    type_terminal_text(&mut application, "edge.example:8443");
+    assert_eq!(
+        press(&mut application, KeyCode::Enter),
+        ApplicationTransition::Continue
+    );
+
+    // Press `m`, try an invalid manual IP -> stays in prompt with error, then
+    // replace with a valid IP:PORT and confirm.
+    assert_eq!(
+        press(&mut application, KeyCode::Char('m')),
+        ApplicationTransition::Continue
+    );
+    type_terminal_text(&mut application, "bad");
+    assert_eq!(
+        press(&mut application, KeyCode::Enter),
+        ApplicationTransition::Continue
+    );
+    let invalid = rendered_application_rows_at(&application, 120, 26).join("\n");
+    assert!(
+        invalid.contains("Add manual IP endpoint"),
+        "invalid entry keeps prompt open: {invalid}"
+    );
+    for _ in 0..3 {
+        press(&mut application, KeyCode::Backspace);
+    }
+    type_terminal_text(&mut application, "198.51.100.10:8443");
+    assert_eq!(
+        press(&mut application, KeyCode::Enter),
+        ApplicationTransition::Continue
+    );
+
+    // Add a second hostname and remove it with `x` after moving focus to it.
+    press(&mut application, KeyCode::Char('n'));
+    type_terminal_text(&mut application, "temp.example");
+    press(&mut application, KeyCode::Enter);
+    // Candidates order: [AutomaticDirect, manual 198.51.100.10:8443, edge.example:8443, temp.example]
+    press(&mut application, KeyCode::Down);
+    press(&mut application, KeyCode::Down);
+    press(&mut application, KeyCode::Down);
+    assert_eq!(
+        press(&mut application, KeyCode::Char('x')),
+        ApplicationTransition::Continue
+    );
+
+    // Press Enter to issue the invite and verify all live direct extras are sent.
+    let ApplicationTransition::IssueInvite { issuance, .. } =
+        press(&mut application, KeyCode::Enter)
+    else {
+        panic!("Enter issues invite");
+    };
+    assert_eq!(issuance.ways, vec![Way::Direct(addr)]);
+    assert_eq!(
+        issuance.configured_hostnames,
+        vec!["workstation.home.arpa".to_owned()]
+    );
+    assert_eq!(
+        issuance.invite_only_hostnames,
+        vec!["edge.example:8443".to_owned()]
+    );
+    assert_eq!(
+        issuance.manual_addresses,
+        vec!["198.51.100.10:8443".to_owned()]
+    );
+}

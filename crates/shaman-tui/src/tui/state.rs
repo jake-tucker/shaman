@@ -133,7 +133,8 @@ use super::{
         SelectionCell, SelectionFrame, SelectionGranularity, SelectionSurface, TextSelection,
     },
     serve_overlay::{
-        ServeIdentityKeys, ServeInputMode, ServeOverlay, ServeRequest, ServeWays, WayAction,
+        DirectExtraKind, ServeIdentityKeys, ServeInputMode, ServeOverlay, ServeRequest, ServeWays,
+        WayAction,
     },
     session_picker::{SessionPicker, SessionPickerListing},
     settings_panel::{AvailabilityRead, ProvidersAction, RowOpened, SettingsPanel},
@@ -12058,6 +12059,36 @@ impl Application {
                 }
                 Ok(ApplicationTransition::Continue)
             }
+            SemanticCommandId::ServeAddHostname => {
+                self.state.with_serve_ways(|overlay, ways| {
+                    overlay.begin_direct_extra(DirectExtraKind::Hostname, ways);
+                });
+                Ok(ApplicationTransition::Continue)
+            }
+            SemanticCommandId::ServeAddManualIp => {
+                self.state.with_serve_ways(|overlay, ways| {
+                    overlay.begin_direct_extra(DirectExtraKind::ManualIp, ways);
+                });
+                Ok(ApplicationTransition::Continue)
+            }
+            SemanticCommandId::ServeDirectExtraInsert => {
+                if let SemanticSubject::Text(text) = invocation.subject {
+                    self.state.serve_overlay.insert_direct_extra(&text);
+                }
+                Ok(ApplicationTransition::Continue)
+            }
+            SemanticCommandId::ServeDirectExtraBackspace => {
+                self.state.serve_overlay.backspace_direct_extra();
+                Ok(ApplicationTransition::Continue)
+            }
+            SemanticCommandId::ServeDirectExtraConfirm => {
+                self.state.serve_overlay.confirm_direct_extra();
+                Ok(ApplicationTransition::Continue)
+            }
+            SemanticCommandId::ServeDirectExtraCancel => {
+                self.state.serve_overlay.cancel_direct_extra();
+                Ok(ApplicationTransition::Continue)
+            }
             SemanticCommandId::ServeShowQrCode => {
                 self.state.serve_overlay.show_qr_code();
                 Ok(ApplicationTransition::Continue)
@@ -14473,7 +14504,9 @@ impl Application {
                 WayAction::ServeThrough => {
                     self.serve_through_for(RelaySurface::Connect, Some(address))
                 }
-                WayAction::ToggleOffered => ApplicationTransition::Continue,
+                WayAction::ToggleOffered | WayAction::RemoveExtra => {
+                    ApplicationTransition::Continue
+                }
             },
         }
     }

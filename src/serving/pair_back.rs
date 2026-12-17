@@ -971,6 +971,13 @@ impl PairBack {
             }
             Err(StagedPairBackOfferError::Offer(error)) => {
                 tracing::warn!("could not assemble a pair-back offer: {error}");
+                self.note_held_up(
+                    redeemer,
+                    id,
+                    OfferHeldUp::CannotAssemble {
+                        reason: error.to_string(),
+                    },
+                );
                 return Settled::TryAgain;
             }
         };
@@ -981,6 +988,13 @@ impl PairBack {
             Ok(issued) => issued,
             Err(error) => {
                 tracing::warn!("could not issue an Invite for an offer: {}", error.message);
+                self.note_held_up(
+                    redeemer,
+                    id,
+                    OfferHeldUp::CannotAssemble {
+                        reason: error.message,
+                    },
+                );
                 return Settled::TryAgain;
             }
         };
@@ -3587,5 +3601,121 @@ mod tests {
         assert_eq!(expired.code, SessionErrorCode::InviteExpired);
 
         a_expiring.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn pair_back_meet_surfaces_direct_address_overflow_in_offer_held_up() {
+        use std::net::{IpAddr, Ipv4Addr};
+
+        use crate::serving::direct_addresses::InterfaceAddress;
+
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+
+        let ips_65: Vec<InterfaceAddress> = (1..=65u8)
+            .map(|octet| InterfaceAddress {
+                name: "en0".to_owned(),
+                ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, octet)),
+                is_up: true,
+                scope_id: None,
+            })
+            .collect();
+        let a = server(&dir_a)
+            .with_direct_address_scanner(TestInterfaceScanner::new(ips_65))
+            .with_direct_address_refresh_interval(60 * SECOND)
+            .with_pair_back_timings(30 * SECOND, 60 * SECOND);
+        let b = server(&dir_b);
+
+        a.adopt(crate::protocol::ServingSettings {
+            enabled: true,
+            listener: true,
+            port: 0,
+            bind_address: Ipv4Addr::UNSPECIFIED.into(),
+            relays: Vec::new(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let b_way = serving(&b).await;
+
+        // Pair A -> B using a loopback invite from B so A has B as a Remote
+        // and holds an accepted pair-back offer.
+        let (invite, _) = b
+            .issue_invite_granting(crate::protocol::IssueInviteRequest {
+                ways: vec![b_way],
+                configured_hostnames: Vec::new(),
+                invite_only_hostnames: Vec::new(),
+                manual_addresses: Vec::new(),
+                grant: Default::default(),
+            })
+            .await
+            .unwrap_or_else(|e| panic!("issue B invite: {}", e.message));
+        a.redeemer()
+            .redeem_invite(redeeming(&invite.invite))
+            .await
+            .unwrap_or_else(|e| panic!("redeem B invite: {}", e.message));
+        a.redeemer()
+            .probe_remote("a")
+            .await
+            .unwrap_or_else(|e| panic!("probe B from A: {}", e.message));
+        let client = a.redeemer().client_of("a").expect("paired remote client");
+        let offer_id = Uuid::new_v4();
+        a.redeemer()
+            .change_remotes(|remotes| {
+                let stored = remotes
+                    .iter_mut()
+                    .find(|stored| stored.remote.name == "a")
+                    .expect("paired remote");
+                stored.offer = Some(StoredMadeOffer {
+                    id: offer_id,
+                    made_at: SessionTimestamp(0),
+                    withdrawn: false,
+                });
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("attach standing offer: {}", e.message));
+        let stored_b = a
+            .redeemer()
+            .stored_remote("a")
+            .unwrap_or_else(|e| panic!("stored remote: {}", e.message));
+        let told = LastHeard {
+            remote: stored_b.clone(),
+            client: std::sync::Arc::downgrade(&client),
+            offer: Some(ToldOffer {
+                id: offer_id,
+                accepted: true,
+            }),
+        };
+
+        let settled = a
+            .pair_back
+            .meet(a.redeemer(), stored_b.server_pin, &told, &client, offer_id)
+            .await;
+        assert!(matches!(settled, Settled::TryAgain));
+        match a.pair_back.held_up(offer_id) {
+            Some(OfferHeldUp::CannotAssemble { reason }) => {
+                assert!(
+                    reason.contains("64") && reason.contains("65"),
+                    "expected overflow count and 64-address limit in held_up reason, got {reason:?}"
+                );
+            }
+            other => {
+                panic!("expected OfferHeldUp::CannotAssemble on 65-IP overflow, got {other:?}")
+            }
+        }
+        assert!(
+            a.offers().borrow().made.iter().any(|offer| {
+                offer.id == offer_id
+                    && matches!(
+                        &offer.held_up,
+                        Some(OfferHeldUp::CannotAssemble { reason })
+                            if reason.contains("64") && reason.contains("65")
+                    )
+            }),
+            "published MadeOffer must expose OfferHeldUp::CannotAssemble to clients"
+        );
+
+        a.shutdown().await;
+        b.shutdown().await;
     }
 }

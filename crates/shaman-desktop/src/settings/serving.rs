@@ -78,7 +78,7 @@ pub(crate) struct ServingView {
     /// Remote whose full fingerprint was copied most recently.
     copied_fingerprint: Option<String>,
     /// Optional local-network permission override for browsing discovery
-    /// presentation (defaults to `StagedOff` until Phase 1 cutover).
+    /// presentation (defaults to live browsing for non-revoked remotes).
     browsing_discovery: Option<BrowsingDiscoveryState>,
     next_request_id: u64,
 }
@@ -225,7 +225,7 @@ pub(super) fn summary_section(window: &Window, _stacked: bool, kit: &Kit) -> El 
         listener,
         serving.relays.clone(),
         Some(window.model.peers().len()),
-        false,
+        true,
     );
 
     let hostnames_text = if summary.configured_hostnames.is_empty() {
@@ -344,9 +344,13 @@ fn remote_card(window: &Window, remote: &Remote, kit: &Kit) -> El {
     let view = &window.settings.serving;
     let checking = view.checking_remotes.contains(&remote.name);
     let observation = view.observations.get(&remote.name);
-    let discovery = view
-        .browsing_discovery
-        .unwrap_or(BrowsingDiscoveryState::StagedOff);
+    let discovery = view.browsing_discovery.unwrap_or_else(|| {
+        if remote.status == RemoteStatus::Revoked {
+            BrowsingDiscoveryState::Idle
+        } else {
+            BrowsingDiscoveryState::Browsing
+        }
+    });
 
     let (effective_status, unreachable_reason, probe_error, wrong_pin) = match observation {
         Some(obs) => match &obs.health {

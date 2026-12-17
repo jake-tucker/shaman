@@ -1926,10 +1926,19 @@ impl ServingController {
         for way in &ways {
             match way {
                 Way::Direct(addr) => {
-                    let provenance = if active_automatic.contains(addr) {
-                        shaman_pairing::IpProvenance::Automatic
-                    } else {
+                    // Picker addresses (`request.ways`) are automatic direct
+                    // ways (ADR-0119): never reclassify a vanished non-loopback
+                    // picker address as manual, or later pairing updates would
+                    // fail to prune it. Only explicit `request.manual_addresses`
+                    // carry manual provenance in production; loopback addresses
+                    // outside the live listener snapshot (single-machine test
+                    // harnesses) are preserved as manual only when loopback is
+                    // explicitly permitted by policy.
+                    let provenance = if addr.ip().is_loopback() && !active_automatic.contains(addr)
+                    {
                         shaman_pairing::IpProvenance::Manual
+                    } else {
+                        shaman_pairing::IpProvenance::Automatic
                     };
                     let ep = shaman_pairing::DirectIpEndpoint::new(
                         *addr,
@@ -1992,7 +2001,7 @@ impl ServingController {
                 PairingFailure::new(SessionErrorCode::InvalidInviteWays, err.to_string())
             }
             other => {
-                internal_pairing_failure(anyhow::anyhow!("could not encode v2 Invite: {other}"))
+                internal_pairing_failure(anyhow::anyhow!("could not encode v2 invite: {other}"))
             }
         })?;
         let expires_at = tokio::time::Instant::now() + self.invite_ttl;
@@ -2067,7 +2076,7 @@ impl ServingController {
                 PairingFailure::new(SessionErrorCode::InvalidInviteWays, err.to_string())
             }
             other => {
-                internal_pairing_failure(anyhow::anyhow!("could not encode v2 Invite: {other}"))
+                internal_pairing_failure(anyhow::anyhow!("could not encode v2 invite: {other}"))
             }
         })?;
         let ways = shaman_pairing::invite_v2::project_staged_ways(&offer.ways);
@@ -2162,16 +2171,16 @@ impl ServingController {
                 ListenerState::Off => Err(PairingFailure::new(
                     SessionErrorCode::InvalidInviteWays,
                     format!(
-                        "the Serving listener is off, so an Invite offers no direct hostname \
-                         ({host}:{port}); offer the Relays it Serves through, or turn the \
+                        "the serving listener is off, so an invite offers no direct hostname \
+                         ({host}:{port}); offer the relays it serves through, or turn the \
                          listener on"
                     ),
                 )),
                 ListenerState::Failed { reason } => Err(PairingFailure::new(
                     SessionErrorCode::InvalidInviteWays,
                     format!(
-                        "the Serving listener is not listening ({reason}), so an Invite offers \
-                         no direct hostname ({host}:{port}); offer the Relays it Serves through"
+                        "the serving listener is not listening ({reason}), so an invite offers \
+                         no direct hostname ({host}:{port}); offer the relays it serves through"
                     ),
                 )),
             },
@@ -2590,20 +2599,18 @@ impl ServingController {
         peer_pin: Fingerprint,
         hostname: String,
         grant: PeerGrant,
-    ) -> shaman_pairing::discovery::StagedEnrollmentResponse {
+    ) -> shaman_pairing::EnrollmentResponse {
         match phase {
-            EnrollmentPhase::Prepare => {
-                shaman_pairing::discovery::StagedEnrollmentResponse::prepare(
-                    hostname,
-                    self.protocol.version,
-                    grant.into(),
-                )
-            }
+            EnrollmentPhase::Prepare => shaman_pairing::EnrollmentResponse::prepare(
+                hostname,
+                self.protocol.version,
+                grant.into(),
+            ),
             EnrollmentPhase::Commit => {
                 let secret = self
                     .enrolled_peer_grant_and_discovery_secret(peer_pin)
                     .and_then(|(_, secret)| secret);
-                shaman_pairing::discovery::StagedEnrollmentResponse::commit(
+                shaman_pairing::EnrollmentResponse::commit(
                     hostname,
                     self.protocol.version,
                     grant.into(),
@@ -2625,8 +2632,8 @@ impl ServingController {
     pub(crate) fn staged_pairing_update(
         &self,
         peer_pin: Fingerprint,
-    ) -> Option<shaman_pairing::discovery::StagedPairingUpdate> {
-        pairing_updates::build_staged_pairing_update(self, peer_pin).map(|(update, _)| update)
+    ) -> Option<shaman_pairing::PairingUpdate> {
+        pairing_updates::build_pairing_update(self, peer_pin).map(|(update, _)| update)
     }
 
     /// Updates the staged persistent configured hostnames (`<= 16`, unique)
@@ -2650,7 +2657,7 @@ impl ServingController {
     }
 
     /// Updates the staged independent transport feature support set advertised
-    /// in `StagedPairingUpdate` snapshots (always empty in Phase 1 production;
+    /// in `PairingUpdate` snapshots (always empty in Phase 1 production;
     /// injectable in tests to exercise independent propagation).
     #[cfg(test)]
     pub(crate) fn set_staged_transport_support(&self, support: shaman_pairing::TransportSupport) {
@@ -3267,6 +3274,23 @@ impl ServingController {
     fn discard_invites_of(&self, invites: &mut InviteLedger) -> bool {
         invites.issued.clear();
         invites.ended(InviteState::Discarded)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enroll_test_peer_pin(&self, pin: Fingerprint, token: InviteToken, name: &str) {
+        self.enroll(
+            EnrollmentRequest {
+                protocol_version: self.protocol.version,
+                hostname: Some(name.to_owned()),
+                phase: EnrollmentPhase::Commit,
+                offer: None,
+            },
+            pin,
+            None,
+            Some(token),
+            false,
+        )
+        .unwrap_or_else(|e| panic!("enroll test peer: {}", e.message));
     }
 
     fn enroll(
@@ -3971,10 +3995,7 @@ fn listener_routes() -> Routes<ServingState> {
         .get("/health", serving_health)
         .post("/v1/pairing/enroll", enroll_peer)
         .post(PAIRING_WITHDRAWAL_PATH, withdraw_peer)
-        .get(
-            PAIRING_UPDATES_PATH,
-            pairing_updates::tell_staged_pairing_updates,
-        )
+        .get(PAIRING_UPDATES_PATH, pairing_updates::tell_pairing_updates)
         .on_layered(Method::POST, OFFER_PATH, take_offer_word, |route| {
             route.layer(axum::extract::DefaultBodyLimit::max(PAIRING_ANSWER_BUDGET))
         })
@@ -4984,7 +5005,7 @@ fn invite_text(
         policy,
     )
     .map_err(|err| {
-        internal_pairing_failure(anyhow::anyhow!("could not encode v2 Invite: {err}"))
+        internal_pairing_failure(anyhow::anyhow!("could not encode v2 invite: {err}"))
     })?;
     Ok(encoded.0)
 }
@@ -6916,7 +6937,7 @@ mod tests {
             PAIRING_PROTOCOL_HEADER,
             PairingProtocol::CURRENT.header_value(),
         );
-        let telling = pairing_updates::tell_staged_pairing_updates(
+        let telling = pairing_updates::tell_pairing_updates(
             State(ServingState {
                 controller: controller.clone(),
                 hostname: "workstation".to_owned(),
@@ -7618,16 +7639,27 @@ mod tests {
         redeemer.shutdown().await;
     }
 
-    /// Raising `PROTOCOL_FLOOR` (as Layer 1 will in #1177) refuses mixed-floor
+    /// Raising `PROTOCOL_FLOOR` (as Layer 1 does in #1177) refuses mixed-floor
     /// peers and servers in BOTH directions with update guidance free of
-    /// "version"/"floor", preserves original identities, pairings, and grants
-    /// on disk, and heals automatically with zero second pairing ceremony once
-    /// the remaining side upgrades (ADR-0078, ADR-0119, Spec #1168, #1169).
+    /// "version"/"floor", preserves ALL FIVE state items on disk (pins, relay
+    /// logins, grants, revocations, and standing pair-back offers), and heals
+    /// automatically with zero second pairing ceremony once the remaining side
+    /// upgrades (ADR-0078, ADR-0119, Spec #1168, #1169, #1177).
     #[tokio::test]
     async fn floor_cutover_refusal_and_trust_preserving_healing_in_both_directions() {
+        use std::net::{Ipv4Addr, SocketAddr};
+
         use crate::pairing::{GivenIdentity, Redeemer, RedeemerTimings};
-        use crate::protocol::RemoteStatus;
+        use crate::protocol::{
+            AnswerOfferRequest, RelayLoginStanding, RelayMachinesAnswer, RelayState, RemoteStatus,
+            WorkspacePaths,
+        };
+        use crate::relays::{RelayController, RelayTimings};
         use http_body_util::{BodyExt, Full};
+        use shaman_relay::{
+            Admission, AdmissionRule, Identity as RelayIdentity, RelayConfig, ScriptedProvider,
+        };
+        use uuid::Uuid;
 
         let old_floor = PairingProtocol {
             version: crate::protocol::PROTOCOL_FLOOR,
@@ -7638,30 +7670,119 @@ mod tests {
             floor: crate::protocol::PROTOCOL_FLOOR + 1,
         };
 
+        let test_relay_timings = RelayTimings {
+            answer_timeout: std::time::Duration::from_secs(5),
+            retry_initial: std::time::Duration::from_millis(25),
+            retry_max: std::time::Duration::from_millis(200),
+            heartbeat_interval: std::time::Duration::from_secs(30),
+            heartbeat_timeout: std::time::Duration::from_secs(5),
+        };
+        let log_in_at_relay = |relays: RelayController,
+                               relay_addr: String,
+                               provider: Arc<ScriptedProvider>| async move {
+            relays
+                .add(&relay_addr)
+                .unwrap_or_else(|e| panic!("add relay: {}", e.message));
+            let lead = relays
+                .log_in(&relay_addr, false)
+                .await
+                .unwrap_or_else(|e| panic!("start relay login: {}", e.message));
+            let user_code = match lead.standing {
+                RelayLoginStanding::Begun { login } | RelayLoginStanding::UnderWay { login } => {
+                    login.user_code
+                }
+                RelayLoginStanding::Standing { .. } => return,
+            };
+            assert!(
+                provider.approve(
+                    &user_code,
+                    RelayIdentity {
+                        subject: "cutover-acct".to_owned(),
+                        username: "cutover-user".to_owned(),
+                    },
+                ),
+                "scripted relay provider must accept pending login"
+            );
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    if relays
+                        .list()
+                        .relays
+                        .iter()
+                        .any(|r| r.address == relay_addr && r.state == RelayState::LoggedIn)
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("relay login settles");
+        };
+
         for upgrade_server_first in [true, false] {
             let serving_data = tempfile::tempdir().expect("serving data dir");
             let peer_data = tempfile::tempdir().expect("peer data dir");
+            let revoked_peer_data = tempfile::tempdir().expect("revoked peer data dir");
+            let relay_dir = tempfile::tempdir().expect("relay dir");
             let (base_url, mut seen) = recording_local_api().await;
 
-            // Bind on an explicit ephemeral port so restarting the Serving
-            // controller in place on the same data directory rebinds the exact
-            // direct way the Peer already remembers.
-            let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-            let port = listener.local_addr().unwrap().port();
-            drop(listener);
+            // Start an in-process unstable-2 relay so both nodes hold real
+            // persisted relay logins across the cutover.
+            let relay_provider = Arc::new(ScriptedProvider::new().standing_in_for("github"));
+            let admission = Admission::by([relay_provider.clone() as Arc<dyn AdmissionRule>]);
+            let relay_probe = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let relay_listen = SocketAddr::from((
+                Ipv4Addr::LOCALHOST,
+                relay_probe.local_addr().unwrap().port(),
+            ));
+            drop(relay_probe);
+            let relay_addr = format!("http://{relay_listen}");
+            let running_relay = shaman_relay::start(
+                RelayConfig::new(
+                    relay_listen,
+                    relay_dir.path().join("relay.db"),
+                    relay_addr.clone(),
+                )
+                .with_connection_log(std::io::sink())
+                .with_admission(admission),
+                relay_provider.clone(),
+            )
+            .await
+            .expect("start local relay");
+
+            // Bind explicit ephemeral loopback ports so restarting each
+            // controller on its same data directory rebinds the exact way the
+            // other side remembers.
+            let srv_listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let srv_port = srv_listener.local_addr().unwrap().port();
+            drop(srv_listener);
             let serving_settings = ServingSettings {
                 enabled: true,
                 listener: true,
-                port,
-                bind_address: std::net::Ipv4Addr::LOCALHOST.into(),
+                port: srv_port,
+                bind_address: Ipv4Addr::LOCALHOST.into(),
                 relays: Vec::new(),
                 ..ServingSettings::default()
             };
 
-            let peer_material = IdentityMaterial::fresh();
-            let peer_identity = Arc::new(GivenIdentity(peer_material.clone()));
+            let peer_listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let peer_port = peer_listener.local_addr().unwrap().port();
+            drop(peer_listener);
+            let peer_serving_settings = ServingSettings {
+                enabled: true,
+                listener: true,
+                port: peer_port,
+                bind_address: Ipv4Addr::LOCALHOST.into(),
+                relays: Vec::new(),
+                ..ServingSettings::default()
+            };
 
-            // 1. Pair both sides at the current floor with an explicit custom grant.
+            // 1. Pair both sides at the current floor with:
+            //    - custom grant (`operate` + `forge:read` + `contained`),
+            //    - standing relay logins on both sides,
+            //    - a standing pair-back offer (`pair_back: true`), and
+            //    - a second revoked peer (tombstone in `revoked-peers.json`).
             let serving_before = ServingController::for_tests_with_protocol(
                 serving_data.path(),
                 IdentityKey::new(serving_data.path()),
@@ -7672,6 +7793,50 @@ mod tests {
                 .adopt(serving_settings.clone())
                 .await
                 .unwrap();
+            let srv_relays_before = RelayController::new(
+                serving_data.path(),
+                WorkspacePaths::default(),
+                serving_before.clone(),
+                test_relay_timings,
+                Uuid::new_v4(),
+            )
+            .unwrap();
+            srv_relays_before.start();
+
+            let peer_serving_before = ServingController::for_tests_with_protocol(
+                peer_data.path(),
+                IdentityKey::new(peer_data.path()),
+                "http://127.0.0.1:9",
+                old_floor,
+            )
+            .offering_loopback(true);
+            peer_serving_before
+                .adopt(peer_serving_settings.clone())
+                .await
+                .unwrap();
+            let peer_relays_before = RelayController::new(
+                peer_data.path(),
+                WorkspacePaths::default(),
+                peer_serving_before.clone(),
+                test_relay_timings,
+                Uuid::new_v4(),
+            )
+            .unwrap();
+            peer_relays_before.start();
+
+            log_in_at_relay(
+                srv_relays_before.clone(),
+                relay_addr.clone(),
+                relay_provider.clone(),
+            )
+            .await;
+            log_in_at_relay(
+                peer_relays_before.clone(),
+                relay_addr.clone(),
+                relay_provider.clone(),
+            )
+            .await;
+
             let original_server_pin = serving_before
                 .identity()
                 .await
@@ -7697,22 +7862,13 @@ mod tests {
                 .unwrap_or_else(|failure| panic!("{}", failure.message))
                 .invite;
 
-            let redeemer_before = Redeemer::new(
-                peer_data.path(),
-                old_floor,
-                peer_identity.clone(),
-                RedeemerTimings {
-                    direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
-                    ..RedeemerTimings::default()
-                },
-            )
-            .unwrap();
-            let remote = redeemer_before
+            let remote = peer_serving_before
+                .redeemer()
                 .redeem_invite(RedeemInviteRequest {
                     invite,
                     name: Some("workstation".to_owned()),
                     ways: Vec::new(),
-                    pair_back: false,
+                    pair_back: true,
                 })
                 .await
                 .unwrap_or_else(|failure| panic!("{}", failure.message));
@@ -7721,46 +7877,132 @@ mod tests {
             assert_eq!(serving_before.list_peers().len(), 1);
             let original_peer_pin = serving_before.list_peers()[0].fingerprint.clone();
 
-            // 2. Upgrade ONE side to the raised floor on its SAME data directory.
-            let (serving_mid, redeemer_mid, expected_status, expected_code, expected_side) =
-                if upgrade_server_first {
-                    serving_before.shutdown().await;
-                    let upgraded = ServingController::for_tests_with_protocol(
-                        serving_data.path(),
-                        IdentityKey::new(serving_data.path()),
-                        base_url.clone(),
-                        new_floor,
-                    );
-                    upgraded.adopt(serving_settings.clone()).await.unwrap();
-                    (
-                        upgraded,
-                        redeemer_before,
-                        RemoteStatus::Ahead,
-                        SessionErrorCode::PairingPeerBehind,
-                        "here",
-                    )
-                } else {
-                    redeemer_before.shutdown().await;
-                    let upgraded = Redeemer::new(
-                        peer_data.path(),
-                        new_floor,
-                        peer_identity.clone(),
-                        RedeemerTimings {
-                            direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
-                            ..RedeemerTimings::default()
-                        },
-                    )
-                    .unwrap();
-                    (
-                        serving_before,
-                        upgraded,
-                        RemoteStatus::Behind,
-                        SessionErrorCode::PairingServerBehind,
-                        "there",
-                    )
-                };
+            // Verify standing pair-back offer is recorded on BOTH sides.
+            let offer_id = serving_before
+                .offers()
+                .borrow()
+                .held
+                .iter()
+                .find(|offer| offer.fingerprint == original_peer_pin)
+                .expect("standing held offer before cutover")
+                .id;
+            assert!(
+                peer_serving_before
+                    .offers()
+                    .borrow()
+                    .made
+                    .iter()
+                    .any(|offer| offer.id == offer_id && !offer.withdrawn),
+                "standing made offer must exist on peer before cutover"
+            );
 
-            let refused_health = redeemer_mid
+            // Enroll a second peer, shut it down cleanly so it does not consume
+            // the tombstone pre-cutover, then revoke it on the server.
+            let revoked_material = IdentityMaterial::fresh();
+            let revoked_identity = Arc::new(GivenIdentity(revoked_material.clone()));
+            let revoked_invite = serving_before
+                .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(
+                    serving_before.address().unwrap(),
+                )]))
+                .await
+                .unwrap_or_else(|failure| panic!("{}", failure.message))
+                .invite;
+            let revoked_redeemer_before = Redeemer::new(
+                revoked_peer_data.path(),
+                old_floor,
+                revoked_identity.clone(),
+                RedeemerTimings {
+                    direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
+                    ..RedeemerTimings::default()
+                },
+            )
+            .unwrap();
+            let _ = revoked_redeemer_before
+                .redeem_invite(RedeemInviteRequest {
+                    invite: revoked_invite,
+                    name: Some("workstation".to_owned()),
+                    ways: Vec::new(),
+                    pair_back: false,
+                })
+                .await
+                .unwrap_or_else(|failure| panic!("{}", failure.message));
+            revoked_redeemer_before.shutdown().await;
+            let revoked_peer_pin = revoked_material.fingerprint().to_hex();
+            serving_before
+                .remove_peer(&revoked_peer_pin)
+                .unwrap_or_else(|failure| panic!("{}", failure.message));
+            assert_eq!(serving_before.list_peers().len(), 1);
+
+            // 2. Upgrade ONE side to the raised floor on its SAME data directory.
+            let (
+                serving_mid,
+                srv_relays_mid,
+                peer_serving_mid,
+                peer_relays_mid,
+                expected_status,
+                expected_code,
+                expected_side,
+            ) = if upgrade_server_first {
+                srv_relays_before.shutdown();
+                serving_before.shutdown().await;
+                let upgraded = ServingController::for_tests_with_protocol(
+                    serving_data.path(),
+                    IdentityKey::new(serving_data.path()),
+                    base_url.clone(),
+                    new_floor,
+                );
+                upgraded.adopt(serving_settings.clone()).await.unwrap();
+                let upgraded_relays = RelayController::new(
+                    serving_data.path(),
+                    WorkspacePaths::default(),
+                    upgraded.clone(),
+                    test_relay_timings,
+                    Uuid::new_v4(),
+                )
+                .unwrap();
+                upgraded_relays.start();
+                (
+                    upgraded,
+                    upgraded_relays,
+                    peer_serving_before,
+                    peer_relays_before,
+                    RemoteStatus::Ahead,
+                    SessionErrorCode::PairingPeerBehind,
+                    "here",
+                )
+            } else {
+                peer_relays_before.shutdown();
+                peer_serving_before.shutdown().await;
+                let upgraded = ServingController::for_tests_with_protocol(
+                    peer_data.path(),
+                    IdentityKey::new(peer_data.path()),
+                    "http://127.0.0.1:9",
+                    new_floor,
+                )
+                .offering_loopback(true);
+                upgraded.adopt(peer_serving_settings.clone()).await.unwrap();
+                let upgraded_relays = RelayController::new(
+                    peer_data.path(),
+                    WorkspacePaths::default(),
+                    upgraded.clone(),
+                    test_relay_timings,
+                    Uuid::new_v4(),
+                )
+                .unwrap();
+                upgraded_relays.start();
+                (
+                    serving_before,
+                    srv_relays_before,
+                    upgraded,
+                    upgraded_relays,
+                    RemoteStatus::Behind,
+                    SessionErrorCode::PairingServerBehind,
+                    "there",
+                )
+            };
+
+            let refused_health = peer_serving_mid
+                .redeemer()
                 .probe_remote("workstation")
                 .await
                 .unwrap_or_else(|failure| panic!("{}", failure.message));
@@ -7769,7 +8011,8 @@ mod tests {
                 "upgrade_server_first={upgrade_server_first}"
             );
 
-            let (refusal_code, refusal_message) = match redeemer_mid
+            let (refusal_code, refusal_message) = match peer_serving_mid
+                .redeemer()
                 .ask_remote(
                     "workstation",
                     http::Request::get("/v1/sessions")
@@ -7805,48 +8048,127 @@ mod tests {
                 "refusal guidance must name the side to update without version/floor: {refusal_message:?}"
             );
 
-            // Trust and grants stay intact on BOTH sides during refusal; upgraded
-            // server notes the older peer as behind.
-            assert_eq!(redeemer_mid.list_remotes().len(), 1);
+            // Verify ALL FIVE items survived refusal on BOTH sides:
+            // (1) pins
+            assert_eq!(peer_serving_mid.redeemer().list_remotes().len(), 1);
             assert_eq!(
-                redeemer_mid.list_remotes()[0].fingerprint,
+                peer_serving_mid.redeemer().list_remotes()[0].fingerprint,
                 original_server_pin
             );
+            // (2) relay logins
+            assert!(
+                srv_relays_mid
+                    .list()
+                    .relays
+                    .iter()
+                    .any(|r| r.address == relay_addr && r.state == RelayState::LoggedIn),
+                "server relay login must survive refusal"
+            );
+            assert!(
+                peer_relays_mid
+                    .list()
+                    .relays
+                    .iter()
+                    .any(|r| r.address == relay_addr && r.state == RelayState::LoggedIn),
+                "peer relay login must survive refusal"
+            );
+            // (3) grants & (4) revocations
             let peers_mid = serving_mid.list_peers();
             assert_eq!(peers_mid.len(), 1);
             assert_eq!(peers_mid[0].fingerprint, original_peer_pin);
             assert_eq!(peers_mid[0].grant.grant(), Some(custom_grant.clone()));
+            assert!(
+                !peers_mid.iter().any(|p| p.fingerprint == revoked_peer_pin),
+                "revoked peer must not be resurrected during refusal"
+            );
+            let tombstones_mid: Vec<String> = serde_json::from_str(
+                &std::fs::read_to_string(serving_data.path().join(REVOKED_PEERS_FILE)).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                tombstones_mid.contains(&revoked_peer_pin),
+                "revocation tombstone must stay on disk during refusal"
+            );
             if upgrade_server_first {
                 assert!(peers_mid[0].behind, "upgraded server must note peer behind");
             }
+            // (5) standing pair-back offers
+            assert!(
+                serving_mid
+                    .offers()
+                    .borrow()
+                    .held
+                    .iter()
+                    .any(|offer| offer.id == offer_id),
+                "held pair-back offer must survive refusal"
+            );
+            assert!(
+                peer_serving_mid
+                    .offers()
+                    .borrow()
+                    .made
+                    .iter()
+                    .any(|offer| offer.id == offer_id && !offer.withdrawn),
+                "made pair-back offer must survive refusal"
+            );
 
             // 3. Upgrade the REMAINING side to the raised floor on its SAME data
             //    dir: trust-preserving healing with zero second ceremony.
-            let (serving_healed, redeemer_healed) = if upgrade_server_first {
-                redeemer_mid.shutdown().await;
-                let upgraded_peer = Redeemer::new(
-                    peer_data.path(),
-                    new_floor,
-                    peer_identity.clone(),
-                    RedeemerTimings {
-                        direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
-                        ..RedeemerTimings::default()
-                    },
-                )
-                .unwrap();
-                (serving_mid, upgraded_peer)
-            } else {
-                serving_mid.shutdown().await;
-                let upgraded_server = ServingController::for_tests_with_protocol(
-                    serving_data.path(),
-                    IdentityKey::new(serving_data.path()),
-                    base_url.clone(),
-                    new_floor,
-                );
-                upgraded_server.adopt(serving_settings).await.unwrap();
-                (upgraded_server, redeemer_mid)
-            };
+            let (serving_healed, srv_relays_healed, peer_serving_healed, peer_relays_healed) =
+                if upgrade_server_first {
+                    peer_relays_mid.shutdown();
+                    peer_serving_mid.shutdown().await;
+                    let upgraded_peer = ServingController::for_tests_with_protocol(
+                        peer_data.path(),
+                        IdentityKey::new(peer_data.path()),
+                        "http://127.0.0.1:9",
+                        new_floor,
+                    )
+                    .offering_loopback(true);
+                    upgraded_peer.adopt(peer_serving_settings).await.unwrap();
+                    let upgraded_peer_relays = RelayController::new(
+                        peer_data.path(),
+                        WorkspacePaths::default(),
+                        upgraded_peer.clone(),
+                        test_relay_timings,
+                        Uuid::new_v4(),
+                    )
+                    .unwrap();
+                    upgraded_peer_relays.start();
+                    (
+                        serving_mid,
+                        srv_relays_mid,
+                        upgraded_peer,
+                        upgraded_peer_relays,
+                    )
+                } else {
+                    srv_relays_mid.shutdown();
+                    serving_mid.shutdown().await;
+                    let upgraded_server = ServingController::for_tests_with_protocol(
+                        serving_data.path(),
+                        IdentityKey::new(serving_data.path()),
+                        base_url.clone(),
+                        new_floor,
+                    );
+                    upgraded_server.adopt(serving_settings).await.unwrap();
+                    let upgraded_srv_relays = RelayController::new(
+                        serving_data.path(),
+                        WorkspacePaths::default(),
+                        upgraded_server.clone(),
+                        test_relay_timings,
+                        Uuid::new_v4(),
+                    )
+                    .unwrap();
+                    upgraded_srv_relays.start();
+                    (
+                        upgraded_server,
+                        upgraded_srv_relays,
+                        peer_serving_mid,
+                        peer_relays_mid,
+                    )
+                };
 
+            // (1) pins preserved
             assert_eq!(
                 serving_healed
                     .identity()
@@ -7857,20 +8179,121 @@ mod tests {
                 original_server_pin,
                 "server identity must be preserved across upgrade"
             );
-            let healed_health = redeemer_healed
+            let healed_health = peer_serving_healed
+                .redeemer()
                 .probe_remote("workstation")
                 .await
                 .unwrap_or_else(|failure| panic!("{}", failure.message));
             assert_eq!(healed_health.status, RemoteStatus::Available);
             assert_eq!(healed_health.protocol_version, Some(new_floor.version));
 
+            // (2) relay logins survive healing and remain usable against the relay
+            let srv_machines = srv_relays_healed
+                .machines(&relay_addr)
+                .await
+                .unwrap_or_else(|e| panic!("server relay machines after heal: {}", e.message));
+            assert!(
+                matches!(srv_machines.answer, RelayMachinesAnswer::Listed { .. }),
+                "server relay login must remain usable after heal: {:?}",
+                srv_machines.answer
+            );
+            let peer_machines = peer_relays_healed
+                .machines(&relay_addr)
+                .await
+                .unwrap_or_else(|e| panic!("peer relay machines after heal: {}", e.message));
+            assert!(
+                matches!(peer_machines.answer, RelayMachinesAnswer::Listed { .. }),
+                "peer relay login must remain usable after heal: {:?}",
+                peer_machines.answer
+            );
+
+            // (3) grants preserved and behind cleared
             let peers_healed = serving_healed.list_peers();
             assert_eq!(peers_healed.len(), 1);
             assert_eq!(peers_healed[0].fingerprint, original_peer_pin);
             assert!(!peers_healed[0].behind, "healed peer is no longer behind");
             assert_eq!(peers_healed[0].grant.grant(), Some(custom_grant));
 
-            let asked = redeemer_healed
+            // (4) revocation tombstone survived upgrade: revoked peer at new_floor
+            //     is still refused with RemoteStatus::Revoked!
+            let revoked_redeemer_healed = Redeemer::new(
+                revoked_peer_data.path(),
+                new_floor,
+                revoked_identity,
+                RedeemerTimings {
+                    direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
+                    ..RedeemerTimings::default()
+                },
+            )
+            .unwrap();
+            let revoked_health = revoked_redeemer_healed
+                .probe_remote("workstation")
+                .await
+                .unwrap_or_else(|failure| panic!("{}", failure.message));
+            assert_eq!(
+                revoked_health.status,
+                RemoteStatus::Revoked,
+                "revoked peer tombstone must still refuse peer after floor upgrade"
+            );
+            revoked_redeemer_healed.shutdown().await;
+
+            // (5) standing pair-back offer survived refusal + healing and settles
+            //     cleanly once accepted on the healed server!
+            assert!(
+                serving_healed
+                    .offers()
+                    .borrow()
+                    .held
+                    .iter()
+                    .any(|offer| offer.id == offer_id),
+                "held pair-back offer must survive healing"
+            );
+            assert!(
+                peer_serving_healed
+                    .offers()
+                    .borrow()
+                    .made
+                    .iter()
+                    .any(|offer| offer.id == offer_id && !offer.withdrawn),
+                "made pair-back offer must survive healing"
+            );
+            serving_healed
+                .answer_offer(
+                    offer_id,
+                    AnswerOfferRequest::Accept {
+                        name: "laptop".to_owned(),
+                    },
+                )
+                .unwrap_or_else(|failure| panic!("accept surviving offer: {}", failure.message));
+            let _ = peer_serving_healed
+                .redeemer()
+                .probe_remote("workstation")
+                .await
+                .unwrap_or_else(|failure| panic!("{}", failure.message));
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    if serving_healed.redeemer().list_remotes().iter().any(|r| {
+                        r.name == "laptop"
+                            && r.fingerprint == original_peer_pin
+                            && r.status == RemoteStatus::Available
+                    }) {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("surviving pair-back offer settles into live reverse pairing after heal");
+            assert!(
+                peer_serving_healed
+                    .list_peers()
+                    .iter()
+                    .any(|p| p.fingerprint == original_server_pin),
+                "peer must enroll server when surviving pair-back offer settles"
+            );
+
+            let asked = peer_serving_healed
+                .redeemer()
                 .ask_remote(
                     "workstation",
                     http::Request::get("/v1/sessions")
@@ -7888,8 +8311,11 @@ mod tests {
             answer.into_body().collect().await.unwrap();
             assert!(seen.recv().await.is_some());
 
+            srv_relays_healed.shutdown();
+            peer_relays_healed.shutdown();
             serving_healed.shutdown().await;
-            redeemer_healed.shutdown().await;
+            peer_serving_healed.shutdown().await;
+            running_relay.shutdown().await.unwrap();
         }
     }
 
@@ -8454,7 +8880,7 @@ mod tests {
         peer_pin: Fingerprint,
         peer_name: &str,
         grant: PeerGrant,
-    ) -> shaman_pairing::discovery::StagedEnrollmentResponse {
+    ) -> shaman_pairing::EnrollmentResponse {
         let issued = serving
             .issue_invite(
                 IssueInviteRequest::offering(vec![Way::Direct("192.0.2.1:7777".parse().unwrap())])
@@ -9242,7 +9668,7 @@ mod tests {
                 &stored_remote,
                 old_epoch,
                 serving.redeemer().next_discovery_update_seq(),
-                &shaman_pairing::discovery::StagedPairingUpdate {
+                &shaman_pairing::PairingUpdate {
                     direct: shaman_pairing::DirectListenerOffer::Closed,
                     relays: vec![],
                     offer: None,
@@ -9278,7 +9704,7 @@ mod tests {
                 &stored_remote,
                 old_epoch,
                 serving.redeemer().next_discovery_update_seq(),
-                &shaman_pairing::discovery::StagedPairingUpdate {
+                &shaman_pairing::PairingUpdate {
                     direct: shaman_pairing::DirectListenerOffer::Closed,
                     relays: vec![],
                     offer: None,
@@ -9312,5 +9738,181 @@ mod tests {
             .expect("new identity starts cleanly with fresh serving discovery secret")
             .clone();
         assert_ne!(new_secret, old_serving_secret);
+    }
+
+    #[tokio::test]
+    async fn issue_invite_granting_encodes_hostnames_manual_ips_automatic_provenance_and_refuses_overflow()
+     {
+        use std::net::{IpAddr, Ipv4Addr};
+
+        use crate::serving::direct_addresses::{InterfaceAddress, InterfaceScanner};
+        use shaman_pairing::{
+            HostnameProvenance, IpProvenance, StagedDirectWay, StagedWay,
+            invite_v2::parse_staged_user_invite_v2,
+        };
+
+        struct FixedScanner(Vec<InterfaceAddress>);
+        impl InterfaceScanner for FixedScanner {
+            fn scan(
+                &self,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = std::io::Result<Vec<InterfaceAddress>>> + Send,
+                >,
+            > {
+                let list = self.0.clone();
+                Box::pin(async move { Ok(list) })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let active_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+        let vanished_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11));
+        let scanner = Arc::new(FixedScanner(vec![InterfaceAddress {
+            name: "en0".to_owned(),
+            ip: active_ip,
+            is_up: true,
+            scope_id: None,
+        }]));
+        let serving = ServingController::for_tests(
+            dir.path(),
+            IdentityKey::new(dir.path()),
+            "http://127.0.0.1:9",
+        )
+        .with_direct_address_scanner(scanner);
+        serving
+            .adopt(ServingSettings {
+                enabled: true,
+                listener: true,
+                port: 0,
+                bind_address: Ipv4Addr::UNSPECIFIED.into(),
+                relays: Vec::new(),
+                ..ServingSettings::default()
+            })
+            .await
+            .unwrap();
+        let port = match *serving.listener().borrow() {
+            ListenerState::Open { address } => address.port(),
+            ref other => panic!("expected open listener, got {other:?}"),
+        };
+
+        // 1. Structured extras: configured hostname (type 6), invite-only hostname
+        //    (type 9), explicit manual IP (type 7), and automatic IP (type 1).
+        let (issued, _) = serving
+            .issue_invite_granting(IssueInviteRequest {
+                ways: vec![Way::Direct(SocketAddr::new(active_ip, port))],
+                configured_hostnames: vec!["home.example".to_owned()],
+                invite_only_hostnames: vec!["edge.example:8443".to_owned()],
+                manual_addresses: vec!["198.51.100.77:9443".to_owned()],
+                grant: Default::default(),
+            })
+            .await
+            .unwrap_or_else(|e| panic!("structured invite issuance succeeds: {}", e.message));
+        let decoded = parse_staged_user_invite_v2(&issued.invite.0).expect("decode v2 invite");
+        assert!(
+            decoded.ways.iter().any(|way| matches!(
+                way,
+                StagedWay::Direct(StagedDirectWay::Ip(ep))
+                    if ep.ip == active_ip
+                        && ep.ports.tcp.get() == port
+                        && ep.provenance == IpProvenance::Automatic
+                        && ep.ports.udp.is_none()
+            )),
+            "expected automatic IP in {:?}",
+            decoded.ways
+        );
+        assert!(
+            decoded.ways.iter().any(|way| matches!(
+                way,
+                StagedWay::Direct(StagedDirectWay::Ip(ep))
+                    if ep.ip == IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77))
+                        && ep.ports.tcp.get() == 9443
+                        && ep.provenance == IpProvenance::Manual
+                        && ep.ports.udp.is_none()
+            )),
+            "expected manual IP in {:?}",
+            decoded.ways
+        );
+        assert!(
+            decoded.ways.iter().any(|way| matches!(
+                way,
+                StagedWay::Direct(StagedDirectWay::Hostname(ep))
+                    if ep.host.display() == "home.example"
+                        && ep.ports.tcp.get() == port
+                        && ep.ports.udp.is_none()
+                        && ep.provenance == HostnameProvenance::Persistent
+            )),
+            "expected persistent hostname in {:?}",
+            decoded.ways
+        );
+        assert!(
+            decoded.ways.iter().any(|way| matches!(
+                way,
+                StagedWay::Direct(StagedDirectWay::Hostname(ep))
+                    if ep.host.display() == "edge.example"
+                        && ep.ports.tcp.get() == 8443
+                        && ep.ports.udp.is_none()
+                        && ep.provenance == HostnameProvenance::InviteOnly
+                        && !ep.follows_listener
+            )),
+            "expected invite-only hostname in {:?}",
+            decoded.ways
+        );
+
+        // 2. A non-loopback picker address that vanished between prepare_serving
+        //    and issue_invite MUST stay Automatic (never reclassified as Manual).
+        let (vanished_issued, _) = serving
+            .issue_invite_granting(IssueInviteRequest {
+                ways: vec![Way::Direct(SocketAddr::new(vanished_ip, port))],
+                configured_hostnames: Vec::new(),
+                invite_only_hostnames: Vec::new(),
+                manual_addresses: Vec::new(),
+                grant: Default::default(),
+            })
+            .await
+            .unwrap_or_else(|e| panic!("vanished picker address still encodes: {}", e.message));
+        let vanished_decoded = parse_staged_user_invite_v2(&vanished_issued.invite.0).unwrap();
+        assert!(
+            vanished_decoded.ways.iter().any(|way| matches!(
+                way,
+                StagedWay::Direct(StagedDirectWay::Ip(ep))
+                    if ep.ip == vanished_ip
+                        && ep.ports.tcp.get() == port
+                        && ep.provenance == IpProvenance::Automatic
+            )),
+            "vanished automatic picker address must keep Automatic provenance, got {:?}",
+            vanished_decoded.ways
+        );
+
+        // 3. Overflow: > 64 direct IPs is refused explicitly with remedy.
+        let ips_65: Vec<Way> = (1..=65u8)
+            .map(|octet| {
+                Way::Direct(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(192, 0, 2, octet)),
+                    port,
+                ))
+            })
+            .collect();
+        let overflow_err = match serving
+            .issue_invite_granting(IssueInviteRequest {
+                ways: ips_65,
+                configured_hostnames: vec!["home.example".to_owned()],
+                invite_only_hostnames: Vec::new(),
+                manual_addresses: Vec::new(),
+                grant: Default::default(),
+            })
+            .await
+        {
+            Ok(_) => panic!("65 direct IPs must be refused"),
+            Err(err) => err,
+        };
+        assert_eq!(overflow_err.code, SessionErrorCode::InvalidInviteWays);
+        assert!(
+            overflow_err.message.contains("64"),
+            "expected 64-address limit in error: {}",
+            overflow_err.message
+        );
+
+        serving.shutdown().await;
     }
 }

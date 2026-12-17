@@ -2361,7 +2361,7 @@ async fn picker_and_cli_preserve_wsl_and_relays_on_overflow_and_first_scan_failu
             scope_id: None,
         })
         .collect();
-    let scanner = ControllableScanner::new(Ok(overflow_ifaces));
+    let scanner = ControllableScanner::new(Ok(overflow_ifaces.clone()));
     let bus = VirtualWslBus::new(VmId(Uuid::new_v4()));
     let relay = TestRelay::start().await;
     let relay_addr = relay.address();
@@ -2520,6 +2520,80 @@ async fn picker_and_cli_preserve_wsl_and_relays_on_overflow_and_first_scan_failu
         ),
         "expected scan error AddressesUnknown from CLI, got {:?}",
         cli_error.left_out
+    );
+
+    // 3. Even when `serving.hostnames` is configured, overflow (> 64 IPs) and
+    //    scan failures must STILL be surfaced in `left_out` (never silently dropped).
+    server
+        .client
+        .mutate_setting(SettingMutation::ServingHostnames {
+            value: Some(vec!["home.example".to_owned()]),
+        })
+        .await
+        .unwrap();
+    let cli_hostnames_scan_err = server
+        .client
+        .offer_invite(OfferInviteRequest {
+            addresses: true,
+            hostnames: Vec::new(),
+            manual_addresses: Vec::new(),
+            relays: InviteRelays::None,
+            wsl: Some(false),
+            grant: Default::default(),
+        })
+        .await
+        .unwrap();
+    let InviteOfferAnswer::Issued(cli_hostnames_scan_err) = cli_hostnames_scan_err else {
+        panic!(
+            "expected Issued invite with configured hostname on scan failure, got {cli_hostnames_scan_err:?}"
+        );
+    };
+    assert!(
+        matches!(
+            cli_hostnames_scan_err.left_out.as_slice(),
+            [WayLeftOut::AddressesUnknown { reason }]
+                if reason.contains("simulated interface scan failure")
+        ),
+        "configured hostnames must not hide interface scan failures, got {:?}",
+        cli_hostnames_scan_err.left_out
+    );
+
+    server
+        .client
+        .mutate_setting(SettingMutation::ServingListener { value: Some(false) })
+        .await
+        .unwrap();
+    scanner.set(Ok(overflow_ifaces));
+    server
+        .client
+        .mutate_setting(SettingMutation::ServingListener { value: Some(true) })
+        .await
+        .unwrap();
+    let cli_hostnames_overflow = server
+        .client
+        .offer_invite(OfferInviteRequest {
+            addresses: true,
+            hostnames: Vec::new(),
+            manual_addresses: Vec::new(),
+            relays: InviteRelays::None,
+            wsl: Some(false),
+            grant: Default::default(),
+        })
+        .await
+        .unwrap();
+    let InviteOfferAnswer::Issued(cli_hostnames_overflow) = cli_hostnames_overflow else {
+        panic!(
+            "expected Issued invite with configured hostname on overflow, got {cli_hostnames_overflow:?}"
+        );
+    };
+    assert!(
+        matches!(
+            cli_hostnames_overflow.left_out.as_slice(),
+            [WayLeftOut::AddressesUnknown { reason }]
+                if reason.contains("64") && reason.contains("--no-addresses")
+        ),
+        "configured hostnames must not hide 65-IP overflow, got {:?}",
+        cli_hostnames_overflow.left_out
     );
 
     server.shutdown().await;

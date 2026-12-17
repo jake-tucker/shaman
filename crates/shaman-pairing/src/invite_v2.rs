@@ -1429,11 +1429,11 @@ fn decode_base32(input: &str) -> Result<Vec<u8>, Base32Error> {
 }
 
 // ---------------------------------------------------------------------------
-// Staged Phase 1 v2 Invite codec (types 1..=15, #1172, Spec #1168, ADRs 0119 & 0121)
+// Phase 1 v2 Invite codec (types 1..=15, #1172, #1177, Spec #1168, ADRs 0119 & 0121)
 //
-// Staged behind internal interfaces until the coordinated Phase 1 cutover
-// (#1177). Live writers remain on pre-cutover types 1..=5 until cutover, and
-// Phase 1 live writers never emit dual-port offers (types 10..=15).
+// Live Phase 1 readers decode types 1..=15 (TCP-only and dual-port, using TCP),
+// while live Phase 1 writers emit only TCP-only records (types 1..=9) and never
+// emit dual-port offers (types 10..=15).
 // ---------------------------------------------------------------------------
 
 /// A decoded or to-be-encoded staged Phase 1 version 2 Invite carrying

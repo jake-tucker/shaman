@@ -83,6 +83,10 @@ pub enum OfferHeldUp {
     RedemptionFailed { why: RedemptionFailure },
     /// The machine accepting it did not redeem what this one gave it.
     NotRedeemed,
+    /// This machine could not assemble an invite for the offer (for example,
+    /// its direct addresses, configured hostnames, or relays exceed the invite
+    /// limits).
+    CannotAssemble { reason: String },
 }
 
 /// Why an Invite sent for an offer could not be redeemed, in terms the Server

@@ -395,12 +395,6 @@ pub struct PairingUpdate {
     pub transport_support: TransportSupport,
 }
 
-/// Compatibility alias for internal tests written during Phase 1 staging.
-pub type StagedPairingUpdate = PairingUpdate;
-
-/// Compatibility alias for internal tests written during Phase 1 staging.
-pub type StagedPairingHealth = crate::PairingHealth;
-
 impl fmt::Debug for PairingUpdate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PairingUpdate")
@@ -417,7 +411,7 @@ impl fmt::Debug for PairingUpdate {
     }
 }
 
-/// Why an incoming `StagedPairingUpdate` NDJSON line was rejected during
+/// Why an incoming `PairingUpdate` NDJSON line was rejected during
 /// validation before application.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PairingUpdateValidationError {
@@ -472,7 +466,7 @@ impl fmt::Display for PairingUpdateValidationError {
 
 impl std::error::Error for PairingUpdateValidationError {}
 
-/// Why encoding a `StagedPairingUpdate` NDJSON line failed on the producer.
+/// Why encoding a `PairingUpdate` NDJSON line failed on the producer.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PairingUpdateEncodeError {
     /// Even after non-truncating degradation of direct ways to
@@ -496,7 +490,7 @@ impl fmt::Display for PairingUpdateEncodeError {
 
 impl std::error::Error for PairingUpdateEncodeError {}
 
-/// Outcome of encoding a [`StagedPairingUpdate`] into a single `\n`-terminated
+/// Outcome of encoding a [`PairingUpdate`] into a single `\n`-terminated
 /// NDJSON line within `limit` bytes without ever truncating any list.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EncodedPairingUpdateLine {
@@ -508,7 +502,7 @@ pub struct EncodedPairingUpdateLine {
     pub direct_degraded_for_size: bool,
 }
 
-/// Validates a parsed [`StagedPairingUpdate`] before applying it.
+/// Validates a parsed [`PairingUpdate`] before applying it.
 ///
 /// Enforces:
 /// - Relay count `<= MAX_TOLD_RELAYS` (16), unique, each `<= MAX_TOLD_RELAY_LEN`
@@ -519,9 +513,7 @@ pub struct EncodedPairingUpdateLine {
 ///   or the pairing, per Spec #1168 / #1068.)
 /// - Configured hostname count `<= MAX_DIRECT_HOSTNAMES` (16), unique by
 ///   canonical `(canonical_ascii, ports)`.
-pub fn validate_pairing_update(
-    update: &StagedPairingUpdate,
-) -> Result<(), PairingUpdateValidationError> {
+pub fn validate_pairing_update(update: &PairingUpdate) -> Result<(), PairingUpdateValidationError> {
     if update.relays.len() > MAX_TOLD_RELAYS {
         return Err(PairingUpdateValidationError::TooManyRelays {
             count: update.relays.len(),
@@ -590,7 +582,7 @@ fn validate_hostnames(
 /// within [`MAX_PAIRING_UPDATE_LINE_BYTES`] (64 KiB).
 pub fn parse_pairing_update_line(
     line: &[u8],
-) -> Result<StagedPairingUpdate, PairingUpdateValidationError> {
+) -> Result<PairingUpdate, PairingUpdateValidationError> {
     parse_pairing_update_line_with_limit(line, MAX_PAIRING_UPDATE_LINE_BYTES)
 }
 
@@ -598,7 +590,7 @@ pub fn parse_pairing_update_line(
 pub fn parse_pairing_update_line_with_limit(
     line: &[u8],
     limit: usize,
-) -> Result<StagedPairingUpdate, PairingUpdateValidationError> {
+) -> Result<PairingUpdate, PairingUpdateValidationError> {
     let total_with_newline = if line.ends_with(b"\n") {
         line.len()
     } else {
@@ -611,7 +603,7 @@ pub fn parse_pairing_update_line_with_limit(
         });
     }
     let payload = line.strip_suffix(b"\n").unwrap_or(line);
-    let parsed: StagedPairingUpdate =
+    let parsed: PairingUpdate =
         serde_json::from_slice(payload).map_err(|_| PairingUpdateValidationError::MalformedJson)?;
     validate_pairing_update(&parsed)?;
     Ok(parsed)
@@ -622,7 +614,7 @@ pub fn parse_pairing_update_line_with_limit(
 /// list and preventing direct-way size overflow from starving grant, relay,
 /// pair-back, or discovery updates.
 pub fn encode_pairing_update_line(
-    update: &StagedPairingUpdate,
+    update: &PairingUpdate,
 ) -> Result<EncodedPairingUpdateLine, PairingUpdateEncodeError> {
     encode_pairing_update_line_with_limit(update, MAX_PAIRING_UPDATE_LINE_BYTES)
 }
@@ -630,12 +622,12 @@ pub fn encode_pairing_update_line(
 /// Like [`encode_pairing_update_line`], with an injectable line byte limit for
 /// deterministic 64 KiB / overflow tests.
 pub fn encode_pairing_update_line_with_limit(
-    update: &StagedPairingUpdate,
+    update: &PairingUpdate,
     limit: usize,
 ) -> Result<EncodedPairingUpdateLine, PairingUpdateEncodeError> {
-    let try_encode = |candidate: &StagedPairingUpdate| -> Vec<u8> {
+    let try_encode = |candidate: &PairingUpdate| -> Vec<u8> {
         let mut encoded =
-            serde_json::to_vec(candidate).expect("StagedPairingUpdate always encodes to JSON");
+            serde_json::to_vec(candidate).expect("PairingUpdate always encodes to JSON");
         encoded.push(b'\n');
         encoded
     };
@@ -729,7 +721,7 @@ impl<B: http_body::Body<Data = Bytes> + Unpin> PairingUpdateStream<B> {
     }
 
     /// Reads, parses, and validates the next complete NDJSON snapshot.
-    pub async fn next(&mut self) -> Result<StagedPairingUpdate, PairingUpdateStreamError> {
+    pub async fn next(&mut self) -> Result<PairingUpdate, PairingUpdateStreamError> {
         use http_body_util::BodyExt as _;
 
         loop {
@@ -1320,7 +1312,7 @@ mod tests {
 
         // Update with paused (empty) grant still carries independent transport support.
         let paused_grant = PeerGrant::new(Vec::<PeerCapability>::new(), PostureCeiling::Ask);
-        let update = StagedPairingUpdate {
+        let update = PairingUpdate {
             direct: DirectListenerOffer::Closed,
             relays: vec!["https://relay.example.com".to_owned()],
             offer: None,
@@ -1339,9 +1331,9 @@ mod tests {
                 .contains(TransportFeature::SyntheticTestTransport)
         );
 
-        // StagedPairingHealth carries independent transport_support with no
+        // crate::PairingHealth carries independent transport_support with no
         // port, discovery secret, or traversal candidates.
-        let health = StagedPairingHealth {
+        let health = crate::PairingHealth {
             protocol_version: 147,
             host: None,
             grant: sample_grant(),
@@ -1367,7 +1359,7 @@ mod tests {
         let hostnames: Vec<DirectHostnameOffer> = (1..=4u8)
             .map(|i| host_offer(&format!("node-{i}.example.com"), 7443))
             .collect();
-        let update = StagedPairingUpdate {
+        let update = PairingUpdate {
             direct: DirectListenerOffer::Open {
                 addresses: addresses.clone(),
                 hostnames: hostnames.clone(),
@@ -1395,7 +1387,7 @@ mod tests {
         // producer must NOT truncate addresses; instead degrades automatic IPs
         // to OpenUnavailable while preserving configured hostnames, relays,
         // grant, and discovery secret.
-        let without_ips_len = encode_pairing_update_line(&StagedPairingUpdate {
+        let without_ips_len = encode_pairing_update_line(&PairingUpdate {
             direct: DirectListenerOffer::OpenUnavailable {
                 hostnames: Some(hostnames.clone()),
             },
@@ -1425,7 +1417,7 @@ mod tests {
         // OpenUnavailable(None): degrades to OpenUnavailable { hostnames: None }
         // (never falsely withdrawing hostnames) while still delivering grant,
         // relays, and discovery secret!
-        let bare_len = encode_pairing_update_line(&StagedPairingUpdate {
+        let bare_len = encode_pairing_update_line(&PairingUpdate {
             direct: DirectListenerOffer::OpenUnavailable { hostnames: None },
             ..update.clone()
         })
@@ -1447,7 +1439,7 @@ mod tests {
         assert_eq!(decoded_bare.discovery_secret, Some(secret));
 
         // Exact 64 KiB boundary test on parser: 65,536 bytes passes, 65,537 fails.
-        let minimal = serde_json::to_vec(&StagedPairingUpdate {
+        let minimal = serde_json::to_vec(&PairingUpdate {
             direct: DirectListenerOffer::Closed,
             relays: vec![],
             offer: None,
@@ -1490,7 +1482,7 @@ mod tests {
 
     #[test]
     fn validation_rejects_overflow_duplicates_and_invalid_relays() {
-        let base = StagedPairingUpdate {
+        let base = PairingUpdate {
             direct: DirectListenerOffer::Open {
                 addresses: vec![ip_offer("198.51.100.1:7443")],
                 hostnames: vec![host_offer("laptop.example", 7443)],

@@ -430,7 +430,7 @@ pub async fn serving_status_lines(
         &standing.listener,
         serving_relays,
         peer_count,
-        false,
+        true,
     )
     .cli_status_lines()
 }

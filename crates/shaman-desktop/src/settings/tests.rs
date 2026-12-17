@@ -5835,7 +5835,15 @@ fn orchestration_shows_passive_serving_summary_and_coalesced_remote_check() {
     // Passive Serving summary separates TCP listener, LAN discovery, hostnames,
     // and all-peer disclosure (including paused peers), with zero UDP claims.
     assert!(text_of(&rt, SUMMARY_TCP_KEY).contains("[::]:7443"));
-    assert!(text_of(&rt, SUMMARY_DISCOVERY_KEY).contains("LAN discovery:"));
+    let summary_discovery = text_of(&rt, SUMMARY_DISCOVERY_KEY);
+    assert!(
+        summary_discovery.contains("LAN discovery:"),
+        "{summary_discovery}"
+    );
+    assert!(
+        !summary_discovery.contains("ready for local network advertising"),
+        "live desktop summary must not show staged-off discovery: {summary_discovery}"
+    );
     assert!(text_of(&rt, SUMMARY_HOSTNAMES_KEY).contains("studio.home.arpa"));
     assert_eq!(text_of(&rt, SUMMARY_DISCLOSURE_KEY), ALL_PEER_DISCLOSURE);
     assert!(!text_of(&rt, SUMMARY_TCP_KEY).to_lowercase().contains("udp"));

@@ -497,43 +497,21 @@ impl LanDiscoveryController {
         on_recovered: Option<std::sync::Arc<dyn Fn(String) + Send + Sync>>,
     ) {
         for (remote_name, _, _) in &outcome.changed_remotes {
-            if self.redeemer.is_direct_suspended(remote_name) {
-                let redeemer = self.redeemer.clone();
-                let remote_name = remote_name.clone();
-                let on_recovered = on_recovered.clone();
-                runtime.spawn(async move {
-                    if matches!(
-                        redeemer.probe_suspended_remote_via_lan(&remote_name).await,
-                        shaman_pairing::LanSuspendedProbeOutcome::Proved { .. }
-                    ) && let Some(cb) = on_recovered
-                    {
-                        cb(remote_name);
+            let redeemer = self.redeemer.clone();
+            let remote_name = remote_name.clone();
+            let on_recovered = on_recovered.clone();
+            runtime.spawn(async move {
+                if matches!(
+                    redeemer.recover_remote_on_lan_match(&remote_name).await,
+                    shaman_pairing::LanRecoveryDispatch::Probed {
+                        outcome: shaman_pairing::LanSuspendedProbeOutcome::Proved { .. },
+                        ..
                     }
-                });
-            } else if !self
-                .redeemer
-                .trigger_lan_upgrade_on_active_relay(remote_name)
-                && self.redeemer.is_remote_unavailable(remote_name)
-            {
-                // Bounded coalesced LAN recovery probe for an unreachable
-                // non-suspended remote (e.g. relay-less remote whose LAN IP
-                // changed — ADR-0120, #1175). Never probes idle Available
-                // remotes.
-                let redeemer = self.redeemer.clone();
-                let remote_name = remote_name.clone();
-                let on_recovered = on_recovered.clone();
-                runtime.spawn(async move {
-                    if matches!(
-                        redeemer
-                            .probe_unreachable_remote_via_lan(&remote_name)
-                            .await,
-                        shaman_pairing::LanSuspendedProbeOutcome::Proved { .. }
-                    ) && let Some(cb) = on_recovered
-                    {
-                        cb(remote_name);
-                    }
-                });
-            }
+                ) && let Some(cb) = on_recovered
+                {
+                    cb(remote_name);
+                }
+            });
         }
     }
 

@@ -32,9 +32,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
     io::{BufRead, BufReader},
-    net::{Ipv4Addr, TcpListener},
+    net::{Ipv4Addr, SocketAddr, TcpListener},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -50,6 +51,10 @@ use shaman_pairing::invite_v2::{encode_invite_v2_binary, parse_invite_v2};
 use shaman_pairing_wire::{
     FLOOR_MANIFEST_FILE, PairingFloorManifest, PinnedFloorBuild, load_floor_manifest,
     validate_pinned_build_in_slot,
+};
+use shaman_relay::{
+    Admission, AdmissionRule, Identity as RelayIdentity, RelayConfig, RunningRelay,
+    ScriptedProvider,
 };
 use tempfile::TempDir;
 use uuid::Uuid;
@@ -156,7 +161,11 @@ struct RefusalAndHealResult {
     elapsed_ms: u64,
     refusal_status: String,
     peer_marked_behind_on_server: Option<bool>,
+    pins_preserved: bool,
+    relay_logins_preserved: bool,
     grant_preserved_across_upgrade: bool,
+    revocation_preserved: bool,
+    pair_back_offer_preserved_and_settled: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -508,6 +517,51 @@ impl LoopbackApi {
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
             bail!("POST {path} failed ({status}): {text}");
+        }
+        Ok(())
+    }
+
+    async fn put_json<B: Serialize, T: for<'de> Deserialize<'de>>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T> {
+        let resp = self
+            .http
+            .put(self.url(path))
+            .bearer_auth(&self.token)
+            .json(body)
+            .send()
+            .await
+            .with_context(|| format!("PUT {path}"))?;
+        let status = resp.status();
+        let bytes = resp.bytes().await.context("read PUT response body")?;
+        if !status.is_success() {
+            bail!(
+                "PUT {path} failed ({status}): {}",
+                String::from_utf8_lossy(&bytes)
+            );
+        }
+        serde_json::from_slice(&bytes).with_context(|| {
+            format!(
+                "decode PUT {path} JSON: {}",
+                String::from_utf8_lossy(&bytes)
+            )
+        })
+    }
+
+    async fn delete_expect_ok(&self, path: &str) -> Result<()> {
+        let resp = self
+            .http
+            .delete(self.url(path))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .with_context(|| format!("DELETE {path}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            bail!("DELETE {path} failed ({status}): {text}");
         }
         Ok(())
     }
@@ -1121,17 +1175,37 @@ async fn exercise_refusal_and_heal(
 ) -> Result<RefusalAndHealResult> {
     let started = Instant::now();
     let serving_port = pick_free_tcp_port()?;
+    let peer_serving_port = pick_free_tcp_port()?;
 
-    // 1. Pair two preceding-floor binaries on fresh disposable channels with an
-    //    explicit non-default grant via the server's own matching CLI.
+    // Start a real local unstable-2 relay so both nodes hold standing relay
+    // logins across the mixed-floor refusal and healing transition.
+    let relay_dir = TempDir::new().context("create tempdir for local relay")?;
+    let (relay, relay_provider, relay_addr) = start_local_relay(relay_dir.path()).await?;
+
+    // 1. Pair two preceding-floor binaries on fresh disposable channels with:
+    //    - an explicit non-default grant (`operate` + `contained`),
+    //    - standing relay logins on both sides,
+    //    - a standing pair-back offer (`pair_back: true`) held on server & made on peer, and
+    //    - a second revoked peer (tombstone persisted on disk in `revoked-peers.json`).
     let mut server_node =
         DisposableNode::new("prec-srv", preceding_bin, Some(serving_port), false)?;
-    let mut peer_node = DisposableNode::new("prec-peer", preceding_bin, None, false)?;
+    let mut peer_node =
+        DisposableNode::new("prec-peer", preceding_bin, Some(peer_serving_port), false)?;
+    let mut revoked_peer_node = DisposableNode::new("prec-revoked", preceding_bin, None, false)?;
 
     let server_api = LoopbackApi::new(server_node.start(timeout)?)?;
     let peer_api = LoopbackApi::new(peer_node.start(timeout)?)?;
+    let revoked_peer_api = LoopbackApi::new(revoked_peer_node.start(timeout)?)?;
     server_api.mark_onboarded().await?;
     peer_api.mark_onboarded().await?;
+    revoked_peer_api.mark_onboarded().await?;
+
+    log_in_node_at_relay(&server_api, &relay_addr, &relay_provider, timeout)
+        .await
+        .context("log in preceding server at local relay")?;
+    log_in_node_at_relay(&peer_api, &relay_addr, &relay_provider, timeout)
+        .await
+        .context("log in preceding peer at local relay")?;
 
     let issued_json = server_node
         .cli_json(&[
@@ -1161,7 +1235,7 @@ async fn exercise_refusal_and_heal(
                 "invite": issued_invite,
                 "name": remote_name,
                 "ways": [],
-                "pair_back": false,
+                "pair_back": true,
             }),
         )
         .await?;
@@ -1183,6 +1257,50 @@ async fn exercise_refusal_and_heal(
         );
     }
 
+    // Confirm standing pair-back offer is recorded on BOTH sides before cutover.
+    let offer_id = wait_for_offer_held(&server_api, &original_peer.fingerprint, timeout)
+        .await
+        .context("wait for standing pair-back offer on server before cutover")?;
+    assert_offer_made(&peer_api, &offer_id, "before cutover").await?;
+
+    // Enroll a second peer, stop it cleanly so it cannot consume the tombstone
+    // pre-cutover, then revoke it on the server so its tombstone persists across
+    // the 147 -> 148 upgrade.
+    let revoked_invite_json = server_node
+        .cli_json(&["serve", "invite", "--no-relays", "--json"])
+        .context("issue invite for soon-to-be-revoked peer")?;
+    let revoked_invite = revoked_invite_json
+        .get("invite")
+        .and_then(Value::as_str)
+        .filter(|s| s.starts_with("shaman-v2-"))
+        .ok_or_else(|| anyhow!("revoked peer invite missing shaman-v2- prefix"))?;
+    let revoked_remote_name = "revoked-target";
+    let _: Value = revoked_peer_api
+        .post_json(
+            "/v1/pairing/remotes",
+            &json!({
+                "invite": revoked_invite,
+                "name": revoked_remote_name,
+                "ways": [],
+                "pair_back": false,
+            }),
+        )
+        .await
+        .context("enroll soon-to-be-revoked peer")?;
+    let peers_with_two = read_cli_peers(&server_node)?;
+    let revoked_peer_fp = peers_with_two
+        .iter()
+        .find(|p| p.fingerprint != original_peer.fingerprint)
+        .ok_or_else(|| anyhow!("expected second enrolled peer before revocation"))?
+        .fingerprint
+        .clone();
+    revoked_peer_node.stop()?;
+    server_api
+        .delete_expect_ok(&format!("/v1/pairing/peers/{revoked_peer_fp}"))
+        .await
+        .context("revoke second peer before cutover")?;
+    assert_revocation_tombstone_present(&server_node, &revoked_peer_fp, "before cutover")?;
+
     // 2. Upgrade ONE side in place on its same disposable channel.
     let (server_api, peer_api, expected_status, expected_side) = match upgrade_first {
         UpgradeFirst::Server => {
@@ -1195,7 +1313,7 @@ async fn exercise_refusal_and_heal(
         }
     };
 
-    // Verify refusal status and trust preservation on both sides.
+    // Verify refusal status and update guidance free of "version"/"floor".
     let refused_health: Value = peer_api
         .post_json(
             &format!("/v1/pairing/remotes/{remote_name}/health"),
@@ -1212,8 +1330,6 @@ async fn exercise_refusal_and_heal(
         );
     }
 
-    // Confirm a proxied API call also refuses with a non-empty message naming
-    // the exact side to update and free of "version"/"floor" jargon.
     let (proxy_status, proxy_val) = peer_api
         .post_json_raw(
             &format!("/v1/remotes/{remote_name}/v1/models/refresh"),
@@ -1230,7 +1346,8 @@ async fn exercise_refusal_and_heal(
         "incompatible floor refusal",
     )?;
 
-    // Confirm pairing records, pins, AND grants survived refusal on both sides.
+    // Confirm ALL FIVE items survived refusal on both sides:
+    // (1) pins (identities)
     let remotes_after_refusal: Value = peer_api.get_json("/v1/pairing/remotes").await?;
     let peer_kept_server_pin = remotes_after_refusal.as_array().is_some_and(|remotes| {
         remotes.iter().any(|r| {
@@ -1243,7 +1360,19 @@ async fn exercise_refusal_and_heal(
         bail!("peer lost remote pairing or server pin during floor refusal");
     }
 
+    // (2) relay logins
+    assert_relay_logged_in(&server_api, &relay_addr, "server during refusal").await?;
+    assert_relay_logged_in(&peer_api, &relay_addr, "peer during refusal").await?;
+
+    // (3) grants & (4) revocations (revoked peer not resurrected; tombstone intact)
     let peers_after_refusal = read_cli_peers(&server_node)?;
+    if peers_after_refusal
+        .iter()
+        .any(|p| p.fingerprint == revoked_peer_fp)
+    {
+        bail!("revoked peer was unexpectedly resurrected during floor refusal");
+    }
+    assert_revocation_tombstone_present(&server_node, &revoked_peer_fp, "during refusal")?;
     let peer_record = peers_after_refusal
         .iter()
         .find(|p| p.fingerprint == original_peer.fingerprint)
@@ -1265,8 +1394,12 @@ async fn exercise_refusal_and_heal(
         bail!("upgraded server did not mark preceding peer as behind");
     }
 
+    // (5) standing pair-back offer
+    assert_offer_held(&server_api, &offer_id, "during refusal").await?;
+    assert_offer_made(&peer_api, &offer_id, "during refusal").await?;
+
     // 3. Upgrade the OTHER side in place (trust-preserving healing, NO second ceremony).
-    let (_server_api, peer_api) = match upgrade_first {
+    let (server_api, peer_api) = match upgrade_first {
         UpgradeFirst::Server => {
             let new_peer = LoopbackApi::new(peer_node.upgrade_in_place(current_bin, timeout)?)?;
             (server_api, new_peer)
@@ -1291,15 +1424,24 @@ async fn exercise_refusal_and_heal(
         bail!("expected trust-preserving heal to `available`, got `{healed_status}`");
     }
 
+    // Verify ALL FIVE items after healing:
+    // (1) pins & (3) grants
     let remotes_healed: Value = peer_api.get_json("/v1/pairing/remotes").await?;
     let peer_healed_ok = remotes_healed.as_array().is_some_and(|remotes| {
         remotes.iter().any(|r| {
             r.get("name").and_then(Value::as_str) == Some(remote_name)
                 && r.get("fingerprint").and_then(Value::as_str)
                     == Some(original_server_pin.as_str())
+                && r.get("posture_ceiling").and_then(Value::as_str) == Some("contained")
         })
     });
     let peers_healed = read_cli_peers(&server_node)?;
+    if peers_healed
+        .iter()
+        .any(|p| p.fingerprint == revoked_peer_fp)
+    {
+        bail!("revoked peer was unexpectedly resurrected after healing");
+    }
     let server_healed_peer = peers_healed
         .iter()
         .find(|p| p.fingerprint == original_peer.fingerprint)
@@ -1313,22 +1455,348 @@ async fn exercise_refusal_and_heal(
         );
     }
 
+    // (2) relay logins survive healing and remain usable against the relay
+    assert_relay_logged_in(&server_api, &relay_addr, "server after heal").await?;
+    assert_relay_logged_in(&peer_api, &relay_addr, "peer after heal").await?;
+    assert_relay_machines_usable(&server_api, &relay_addr, "server after heal").await?;
+    assert_relay_machines_usable(&peer_api, &relay_addr, "peer after heal").await?;
+
+    // (4) revocation tombstone survived 147 -> 148 upgrade: upgrading the
+    //     previously revoked peer to floor 148 and probing the upgraded server
+    //     MUST still receive `revoked` (HTTP 401).
+    let revoked_peer_healed_api =
+        LoopbackApi::new(revoked_peer_node.upgrade_in_place(current_bin, timeout)?)?;
+    let revoked_health: Value = revoked_peer_healed_api
+        .post_json(
+            &format!("/v1/pairing/remotes/{revoked_remote_name}/health"),
+            &json!({}),
+        )
+        .await
+        .context("probe upgraded server from previously revoked peer")?;
+    let revoked_status = revoked_health
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("<missing>");
+    if revoked_status != "revoked" {
+        bail!(
+            "expected previously revoked peer to remain `revoked` after floor upgrade, got `{revoked_status}`"
+        );
+    }
+
+    // (5) standing pair-back offer survived refusal + healing and settles
+    //     cleanly once accepted on the healed floor-148 pairing!
+    assert_offer_held(&server_api, &offer_id, "after heal before accept").await?;
+    assert_offer_made(&peer_api, &offer_id, "after heal before accept").await?;
+
+    // Keep peer's updates stream live via catalog SSE while server accepts the
+    // standing offer so settlement happens immediately.
+    let catalog_sse = peer_api
+        .http
+        .get(peer_api.url(&format!("/v1/remotes/{remote_name}/v1/session-events")))
+        .bearer_auth(&peer_api.token)
+        .send()
+        .await
+        .context("open peer catalog SSE stream for pair-back settlement")?;
+    if !catalog_sse.status().is_success() {
+        bail!(
+            "open peer catalog SSE stream failed ({})",
+            catalog_sse.status()
+        );
+    }
+    server_api
+        .post_empty_expect_ok(
+            &format!("/v1/pairing/offers/{offer_id}/answer"),
+            Some(&json!({ "accept": { "name": "healed-peer" } })),
+        )
+        .await
+        .context("accept surviving pair-back offer after heal")?;
+    wait_for_remote_available(
+        &server_api,
+        "healed-peer",
+        &original_peer.fingerprint,
+        timeout,
+    )
+    .await
+    .context("wait for surviving pair-back offer to settle after heal")?;
+    let reverse_peers = read_cli_peers(&peer_node)?;
+    if !reverse_peers
+        .iter()
+        .any(|p| p.fingerprint == original_server_pin)
+    {
+        bail!("peer did not enroll server after surviving pair-back offer settled");
+    }
+    drop(catalog_sse);
+
     // Verify proxied listing works again immediately without a second ceremony.
     let _: Value = peer_api
         .get_json(&format!("/v1/remotes/{remote_name}/v1/sessions"))
         .await
         .context("remote session listing after trust-preserving heal")?;
 
+    revoked_peer_node.stop()?;
     peer_node.stop()?;
     server_node.stop()?;
+    relay.shutdown().await.context("shut down local relay")?;
 
     Ok(RefusalAndHealResult {
         direction: label.to_owned(),
         elapsed_ms: started.elapsed().as_millis() as u64,
         refusal_status: expected_status.to_owned(),
         peer_marked_behind_on_server: peer_marked_behind,
+        pins_preserved: true,
+        relay_logins_preserved: true,
         grant_preserved_across_upgrade: true,
+        revocation_preserved: true,
+        pair_back_offer_preserved_and_settled: true,
     })
+}
+
+fn percent_encode_path_segment(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 3);
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+async fn start_local_relay(dir: &Path) -> Result<(RunningRelay, Arc<ScriptedProvider>, String)> {
+    let provider = Arc::new(ScriptedProvider::new().standing_in_for("github"));
+    let admission = Admission::by([provider.clone() as Arc<dyn AdmissionRule>]);
+    let port = pick_free_tcp_port()?;
+    let listen_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let relay_addr = format!("http://{listen_addr}");
+    let config = RelayConfig::new(listen_addr, dir.join("relay.db"), relay_addr.clone())
+        .with_connection_log(std::io::sink())
+        .with_admission(admission);
+    let relay = shaman_relay::start(config, provider.clone())
+        .await
+        .context("start in-process local relay")?;
+    Ok((relay, provider, relay_addr))
+}
+
+async fn log_in_node_at_relay(
+    api: &LoopbackApi,
+    relay_addr: &str,
+    provider: &ScriptedProvider,
+    timeout: Duration,
+) -> Result<()> {
+    let _: Value = api
+        .post_json("/v1/relays", &json!({ "address": relay_addr }))
+        .await
+        .context("add local relay")?;
+    let encoded = percent_encode_path_segment(relay_addr);
+    let lead: Value = api
+        .put_json(
+            &format!("/v1/relays/{encoded}/login"),
+            &json!({ "afresh": false }),
+        )
+        .await
+        .context("start relay login")?;
+    let user_code = lead
+        .pointer("/standing/begun/login/user_code")
+        .or_else(|| lead.pointer("/standing/under_way/login/user_code"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("relay login lead missing user_code: {lead}"))?;
+    if !provider.approve(
+        user_code,
+        RelayIdentity {
+            subject: "cutover-acct".to_owned(),
+            username: "cutover-user".to_owned(),
+        },
+    ) {
+        bail!("scripted relay provider had no pending login for user_code `{user_code}`");
+    }
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if assert_relay_logged_in(api, relay_addr, "awaiting login")
+            .await
+            .is_ok()
+        {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!("timed out waiting for relay login at {relay_addr} to settle");
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn assert_relay_logged_in(
+    api: &LoopbackApi,
+    relay_addr: &str,
+    context_label: &str,
+) -> Result<()> {
+    let listing: Value = api
+        .get_json("/v1/relays")
+        .await
+        .with_context(|| format!("GET /v1/relays ({context_label})"))?;
+    let relays = listing
+        .get("relays")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("{context_label}: /v1/relays missing `relays` array"))?;
+    let entry = relays
+        .iter()
+        .find(|r| r.get("address").and_then(Value::as_str) == Some(relay_addr))
+        .ok_or_else(|| anyhow!("{context_label}: relay {relay_addr} missing from /v1/relays"))?;
+    let state = entry
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("<missing>");
+    let username = entry
+        .pointer("/account/username")
+        .and_then(Value::as_str)
+        .unwrap_or("<missing>");
+    if state != "logged_in" || username != "cutover-user" {
+        bail!(
+            "{context_label}: expected logged_in relay for cutover-user, got state={state:?}, username={username:?}"
+        );
+    }
+    Ok(())
+}
+
+async fn assert_relay_machines_usable(
+    api: &LoopbackApi,
+    relay_addr: &str,
+    context_label: &str,
+) -> Result<()> {
+    let encoded = percent_encode_path_segment(relay_addr);
+    let machines: Value = api
+        .get_json(&format!("/v1/relays/{encoded}/machines"))
+        .await
+        .with_context(|| format!("GET /v1/relays/.../machines ({context_label})"))?;
+    if machines.pointer("/answer/listed/machines").is_none() {
+        bail!(
+            "{context_label}: expected relay login to authenticate machines listing, got {machines}"
+        );
+    }
+    Ok(())
+}
+
+fn assert_revocation_tombstone_present(
+    server_node: &DisposableNode,
+    revoked_fp: &str,
+    context_label: &str,
+) -> Result<()> {
+    let path = server_node
+        .data_dir
+        .join(&server_node.channel)
+        .join("revoked-peers.json");
+    let raw = fs::read_to_string(&path)
+        .with_context(|| format!("{context_label}: read {}", path.display()))?;
+    let entries: Vec<String> = serde_json::from_str(&raw)
+        .with_context(|| format!("{context_label}: parse {}", path.display()))?;
+    if !entries.iter().any(|fp| fp == revoked_fp) {
+        bail!(
+            "{context_label}: revocation tombstone for {revoked_fp} missing from {}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+async fn wait_for_offer_held(
+    server_api: &LoopbackApi,
+    peer_fp: &str,
+    timeout: Duration,
+) -> Result<String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let offers: Value = server_api.get_json("/v1/pairing/offers").await?;
+        if let Some(held) = offers.get("held").and_then(Value::as_array)
+            && let Some(offer) = held
+                .iter()
+                .find(|o| o.get("fingerprint").and_then(Value::as_str) == Some(peer_fp))
+            && let Some(id) = offer.get("id").and_then(Value::as_str)
+        {
+            return Ok(id.to_owned());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!("timed out waiting for held pair-back offer from {peer_fp}");
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn assert_offer_held(
+    server_api: &LoopbackApi,
+    offer_id: &str,
+    context_label: &str,
+) -> Result<()> {
+    let offers: Value = server_api
+        .get_json("/v1/pairing/offers")
+        .await
+        .with_context(|| format!("GET /v1/pairing/offers on server ({context_label})"))?;
+    let found = offers
+        .get("held")
+        .and_then(Value::as_array)
+        .is_some_and(|held| {
+            held.iter()
+                .any(|o| o.get("id").and_then(Value::as_str) == Some(offer_id))
+        });
+    if !found {
+        bail!(
+            "{context_label}: standing held offer {offer_id} missing from server /v1/pairing/offers"
+        );
+    }
+    Ok(())
+}
+
+async fn assert_offer_made(
+    peer_api: &LoopbackApi,
+    offer_id: &str,
+    context_label: &str,
+) -> Result<()> {
+    let offers: Value = peer_api
+        .get_json("/v1/pairing/offers")
+        .await
+        .with_context(|| format!("GET /v1/pairing/offers on peer ({context_label})"))?;
+    let found = offers
+        .get("made")
+        .and_then(Value::as_array)
+        .is_some_and(|made| {
+            made.iter().any(|o| {
+                o.get("id").and_then(Value::as_str) == Some(offer_id)
+                    && o.get("withdrawn").and_then(Value::as_bool) == Some(false)
+            })
+        });
+    if !found {
+        bail!(
+            "{context_label}: standing made offer {offer_id} missing from peer /v1/pairing/offers"
+        );
+    }
+    Ok(())
+}
+
+async fn wait_for_remote_available(
+    api: &LoopbackApi,
+    remote_name: &str,
+    expected_pin: &str,
+    timeout: Duration,
+) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remotes: Value = api.get_json("/v1/pairing/remotes").await?;
+        if let Some(arr) = remotes.as_array()
+            && arr.iter().any(|r| {
+                r.get("name").and_then(Value::as_str) == Some(remote_name)
+                    && r.get("fingerprint").and_then(Value::as_str) == Some(expected_pin)
+                    && r.get("status").and_then(Value::as_str) == Some("available")
+            })
+        {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!(
+                "timed out waiting for settled remote `{remote_name}` (pin {expected_pin}) to become available"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 async fn wait_for_remote_capability(
@@ -2172,7 +2640,7 @@ fn print_human_report(report: &HarnessReport) {
     }
     for dir in &report.refusal_and_heal_directions {
         println!(
-            "  [PASS] {} ({} ms): refused as {}, identity and grant preserved, healed without second ceremony",
+            "  [PASS] {} ({} ms): refused as {}, pins/logins/grants/revocations/offers preserved, healed and settled offer without second ceremony",
             dir.direction, dir.elapsed_ms, dir.refusal_status
         );
     }

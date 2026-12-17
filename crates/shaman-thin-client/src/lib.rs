@@ -2464,7 +2464,7 @@ mod tests {
         use shaman_pairing::{
             DirectAddressPolicy, DirectHostname, DirectHostnameOffer, DirectIpEndpoint,
             DirectIpOffer, DirectListenerOffer, DirectPorts, IpProvenance, PairingProtocol,
-            StagedDirectWay, StagedPairingUpdate, StagedWay, StoredDirectWays, StoredListenerState,
+            PairingUpdate, StagedDirectWay, StagedWay, StoredDirectWays, StoredListenerState,
             TransportSupport,
         };
         use shaman_protocol::{PeerCapability, PeerGrant, PostureCeiling, Way};
@@ -2543,7 +2543,7 @@ mod tests {
             .redeemer
             .begin_update_stream(&stored, &client)
             .unwrap();
-        let upd_open = StagedPairingUpdate {
+        let upd_open = PairingUpdate {
             direct: DirectListenerOffer::Open {
                 addresses: vec![DirectIpOffer::from_socket_addr(auto_ip, policy).unwrap()],
                 hostnames: vec![cfg_host.clone()],
@@ -2577,7 +2577,7 @@ mod tests {
 
         // Apply update #2 (Closed -> suspends even manual direct ways) and rely
         // strictly on orderly `Drop for ThinClient` to flush before restart!
-        let upd_closed = StagedPairingUpdate {
+        let upd_closed = PairingUpdate {
             direct: DirectListenerOffer::Closed,
             relays: vec!["https://relay.example.com".to_owned()],
             offer: None,
@@ -2695,7 +2695,7 @@ mod tests {
                 Ok(())
             })
             .unwrap_or_else(|e| panic!("{}", e.message));
-        let commit_response = shaman_pairing::discovery::StagedEnrollmentResponse {
+        let commit_response = shaman_pairing::EnrollmentResponse {
             hostname: "studio".to_owned(),
             protocol_version: PairingProtocol::CURRENT.version,
             grant: shaman_protocol::PeerGrant::new(
@@ -3157,7 +3157,7 @@ mod tests {
                 Ok(())
             })
             .unwrap_or_else(|e| panic!("{}", e.message));
-        let commit_response = shaman_pairing::discovery::StagedEnrollmentResponse {
+        let commit_response = shaman_pairing::EnrollmentResponse {
             hostname: "lab".to_owned(),
             protocol_version: PairingProtocol::CURRENT.version,
             grant: shaman_protocol::PeerGrant::new(

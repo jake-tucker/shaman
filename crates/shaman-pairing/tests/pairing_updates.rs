@@ -28,10 +28,10 @@ use shaman_pairing::{
     DirectHostnameEndpoint, DirectHostnameOffer, DirectIpEndpoint, DirectIpOffer,
     DirectListenerOffer, DirectPorts, DiscoveryApplyOutcome, Followed, GivenIdentity, HostResolver,
     HostnameProvenance, IdentityMaterial, IpEndpointKey, IpProvenance, Keepalive, MULTIPLEXED,
-    PAIRING_PROTOCOL_HEADER, PAIRING_UPDATES_PATH, PairingHealth, PairingProtocol,
+    PAIRING_PROTOCOL_HEADER, PAIRING_UPDATES_PATH, PairingHealth, PairingProtocol, PairingUpdate,
     PairingUpdateApplyOutcome, REMOTES_FILE, Redeemer, RedeemerTimings, RelayJoin, RelayWays,
-    StagedDirectWay, StagedPairingUpdate, StagedWay, StoredDirectWays, StoredListenerState,
-    StoredRemote, TransportSupport, Wanted,
+    StagedDirectWay, StagedWay, StoredDirectWays, StoredListenerState, StoredRemote,
+    TransportSupport, Wanted,
     discovery::DiscoverySecret,
     encode_pairing_update_line,
     invite_v2::InviteToken,
@@ -183,7 +183,7 @@ async fn legacy_unmarked_migration_provenance_suspension_success_order_and_shutd
     // 1. OpenUnavailable must NOT withdraw legacy unmarked automatic IPs, while
     // updating configured hostnames independently.
     let cfg_host = host_offer("Laptop.Example", 7443);
-    let upd_unavail = StagedPairingUpdate {
+    let upd_unavail = PairingUpdate {
         direct: DirectListenerOffer::OpenUnavailable {
             hostnames: Some(vec![cfg_host.clone()]),
         },
@@ -233,7 +233,7 @@ async fn legacy_unmarked_migration_provenance_suspension_success_order_and_shutd
     // success priority), legacy_ip_a is withdrawn, legacy_ip_c is appended
     // deterministically, and WSL + relays reconcile cleanly.
     let ip_c: SocketAddr = "198.51.100.20:7443".parse().unwrap();
-    let upd_open = StagedPairingUpdate {
+    let upd_open = PairingUpdate {
         direct: DirectListenerOffer::Open {
             addresses: vec![
                 ip_offer("198.51.100.20:7443", policy),
@@ -295,7 +295,7 @@ async fn legacy_unmarked_migration_provenance_suspension_success_order_and_shutd
 
     // 3. Authoritative empty Open withdraws all automatic IPs and prunes withdrawn
     // direct successes from answered + answered_direct.
-    let upd_empty = StagedPairingUpdate {
+    let upd_empty = PairingUpdate {
         direct: DirectListenerOffer::Open {
             addresses: vec![],
             hostnames: vec![],
@@ -467,7 +467,7 @@ async fn provenance_overlap_and_suspended_manual_ways_survive_closed_reopen_and_
 
     // 1. Authoritative empty Open withdraws automatic IP and configured hostname,
     // but manual provenance survives on overlap!
-    let upd_empty = StagedPairingUpdate {
+    let upd_empty = PairingUpdate {
         direct: DirectListenerOffer::Open {
             addresses: vec![],
             hostnames: vec![],
@@ -493,7 +493,7 @@ async fn provenance_overlap_and_suspended_manual_ways_survive_closed_reopen_and_
 
     // 2. Closed listener suspends EVEN manual direct ways while preserving them
     // on disk and keeping WSL + Relay active!
-    let upd_closed = StagedPairingUpdate {
+    let upd_closed = PairingUpdate {
         direct: DirectListenerOffer::Closed,
         relays: vec!["https://relay.example.com".to_owned()],
         offer: None,
@@ -560,7 +560,7 @@ async fn provenance_overlap_and_suspended_manual_ways_survive_closed_reopen_and_
     let mut fence2 = reloaded
         .begin_update_stream(&after_restart, &client2)
         .unwrap();
-    let upd_reopen = StagedPairingUpdate {
+    let upd_reopen = PairingUpdate {
         direct: DirectListenerOffer::OpenUnavailable { hostnames: None },
         relays: vec!["https://relay.example.com".to_owned()],
         offer: None,
@@ -633,7 +633,7 @@ async fn seven_axis_fencing_blocks_resurrection_across_rename_removal_grant_stre
     let mut fence1 = redeemer.begin_update_stream(&stored, &client).unwrap();
 
     let make_update =
-        |ip: &str, caps: &[PeerCapability], secret: Option<DiscoverySecret>| StagedPairingUpdate {
+        |ip: &str, caps: &[PeerCapability], secret: Option<DiscoverySecret>| PairingUpdate {
             direct: DirectListenerOffer::Open {
                 addresses: vec![ip_offer(ip, policy)],
                 hostnames: vec![],
@@ -821,7 +821,7 @@ async fn changed_address_learned_through_relay_triggers_one_coalesced_direct_ret
     let acceptor = TlsAcceptor::from(pq.config);
 
     let (relay_tx, mut relay_rx) = mpsc::unbounded_channel::<tokio::io::DuplexStream>();
-    let (updates_tx, updates_rx) = mpsc::unbounded_channel::<StagedPairingUpdate>();
+    let (updates_tx, updates_rx) = mpsc::unbounded_channel::<PairingUpdate>();
     let updates_rx = Arc::new(tokio::sync::Mutex::new(Some(updates_rx)));
 
     let relay_requests = Arc::new(AtomicUsize::new(0));
@@ -1045,7 +1045,7 @@ async fn changed_address_learned_through_relay_triggers_one_coalesced_direct_ret
     // Push initial snapshot with old unreachable IP, then changed snapshot with
     // the new live direct address!
     updates_tx
-        .send(StagedPairingUpdate {
+        .send(PairingUpdate {
             direct: DirectListenerOffer::Open {
                 addresses: vec![ip_offer(&dead_direct_addr.to_string(), policy)],
                 hostnames: vec![],
@@ -1078,7 +1078,7 @@ async fn changed_address_learned_through_relay_triggers_one_coalesced_direct_ret
 
     // Now send the changed address update over the Relay!
     updates_tx
-        .send(StagedPairingUpdate {
+        .send(PairingUpdate {
             direct: DirectListenerOffer::Open {
                 addresses: vec![ip_offer(&live_direct_addr.to_string(), policy)],
                 hostnames: vec![],
@@ -1139,7 +1139,7 @@ async fn changed_address_learned_through_relay_triggers_one_coalesced_direct_ret
     // Now withdraw ALL ways (Closed + empty relays): trust is preserved and
     // probing reports Unavailable (never Revoked) until a fresh eligible way appears!
     updates_tx
-        .send(StagedPairingUpdate {
+        .send(PairingUpdate {
             direct: DirectListenerOffer::Closed,
             relays: vec![],
             offer: None,
@@ -1168,7 +1168,7 @@ async fn changed_address_learned_through_relay_triggers_one_coalesced_direct_ret
     // When a fresh eligible way appears again via an authenticated update, the
     // preserved pairing becomes reachable again!
     updates_tx
-        .send(StagedPairingUpdate {
+        .send(PairingUpdate {
             direct: DirectListenerOffer::Open {
                 addresses: vec![ip_offer(&live_direct_addr.to_string(), policy)],
                 hostnames: vec![],
@@ -1203,7 +1203,7 @@ async fn changed_address_learned_through_relay_triggers_one_coalesced_direct_ret
     let idle_outcome = redeemer.apply_staged_pairing_update(
         &mut idle_remote,
         &mut idle_fence,
-        &StagedPairingUpdate {
+        &PairingUpdate {
             direct: DirectListenerOffer::Open {
                 addresses: vec![ip_offer(&dead_direct_addr.to_string(), policy)],
                 hostnames: vec![],
@@ -1399,7 +1399,7 @@ async fn rapid_changed_offers_coalesce_into_one_active_direct_retry_and_follow_u
     let mut fence = redeemer.begin_update_stream(&stored, &client).unwrap();
 
     // Update 1 offers `stall_addr` -> starts the ONE active direct retry.
-    let make_upd = |addr: SocketAddr| StagedPairingUpdate {
+    let make_upd = |addr: SocketAddr| PairingUpdate {
         direct: DirectListenerOffer::Open {
             addresses: vec![ip_offer(&addr.to_string(), policy)],
             hostnames: vec![],
@@ -1664,7 +1664,7 @@ async fn hostname_only_changed_offer_via_relay_triggers_direct_retry_and_upgrade
     let outcome = redeemer.apply_staged_pairing_update(
         &mut stored,
         &mut fence,
-        &StagedPairingUpdate {
+        &PairingUpdate {
             direct: DirectListenerOffer::Open {
                 addresses: vec![],
                 hostnames: vec![cfg_host.clone()],
@@ -1921,7 +1921,7 @@ async fn total_retry_budget_bounds_multiple_stalled_addresses_and_slow_health_bo
     redeemer.apply_staged_pairing_update(
         &mut stored,
         &mut fence,
-        &StagedPairingUpdate {
+        &PairingUpdate {
             direct: DirectListenerOffer::Open {
                 addresses: stall_addrs
                     .iter()
@@ -1956,7 +1956,7 @@ async fn total_retry_budget_bounds_multiple_stalled_addresses_and_slow_health_bo
     redeemer.apply_staged_pairing_update(
         &mut stored,
         &mut fence,
-        &StagedPairingUpdate {
+        &PairingUpdate {
             direct: DirectListenerOffer::Open {
                 addresses: vec![ip_offer(&slow_body_addr.to_string(), policy)],
                 hostnames: vec![],
@@ -2171,7 +2171,7 @@ async fn newer_offer_immediately_supersedes_inflight_retry_and_closed_cancels_su
     );
     let mut fence = redeemer.begin_update_stream(&stored, &client).unwrap();
 
-    let make_open = |addrs: Vec<SocketAddr>| StagedPairingUpdate {
+    let make_open = |addrs: Vec<SocketAddr>| PairingUpdate {
         direct: DirectListenerOffer::Open {
             addresses: addrs
                 .into_iter()
@@ -2315,7 +2315,7 @@ async fn newer_offer_immediately_supersedes_inflight_retry_and_closed_cancels_su
     redeemer2.apply_staged_pairing_update(
         &mut closed_stored,
         &mut closed_fence,
-        &StagedPairingUpdate {
+        &PairingUpdate {
             direct: DirectListenerOffer::Closed,
             relays: vec![relay_addr],
             offer: None,
@@ -2380,7 +2380,7 @@ async fn note_network_change_causes_follow_staged_pairing_updates_to_return_lost
     .unwrap();
     let acceptor = TlsAcceptor::from(pq.config);
     let (relay_tx, mut relay_rx) = mpsc::unbounded_channel::<tokio::io::DuplexStream>();
-    let (updates_tx, updates_rx) = mpsc::unbounded_channel::<StagedPairingUpdate>();
+    let (updates_tx, updates_rx) = mpsc::unbounded_channel::<PairingUpdate>();
     let updates_rx = Arc::new(tokio::sync::Mutex::new(Some(updates_rx)));
 
     let relay_task = {
@@ -2467,7 +2467,7 @@ async fn note_network_change_causes_follow_staged_pairing_updates_to_return_lost
     let client = unwrap_ok(redeemer.staged_pairing_client(&stored).await);
     let mut told_changes = redeemer.told_changes();
 
-    let upd = |relays: Vec<String>| StagedPairingUpdate {
+    let upd = |relays: Vec<String>| PairingUpdate {
         direct: DirectListenerOffer::Closed,
         relays,
         offer: None,
@@ -2568,7 +2568,7 @@ async fn concurrent_scheduled_store_told_and_sync_flush_never_lose_final_update(
         redeemer.apply_staged_pairing_update(
             &mut stored,
             &mut fence,
-            &StagedPairingUpdate {
+            &PairingUpdate {
                 direct: DirectListenerOffer::Open {
                     addresses: vec![ip_offer(&ip, policy)],
                     hostnames: vec![],
@@ -2802,7 +2802,7 @@ async fn standing_hostname_503_falls_back_to_relay_without_looping() {
     redeemer.apply_staged_pairing_update(
         &mut stored,
         &mut fence,
-        &StagedPairingUpdate {
+        &PairingUpdate {
             direct: DirectListenerOffer::Open {
                 addresses: vec![],
                 hostnames: vec![host_offer("host503.example", direct_addr.port())],
@@ -3007,7 +3007,7 @@ async fn withdrawn_empty_offer_cancels_inflight_hostname_retry_and_never_install
     redeemer.apply_staged_pairing_update(
         &mut stored,
         &mut fence,
-        &StagedPairingUpdate {
+        &PairingUpdate {
             direct: DirectListenerOffer::Open {
                 addresses: vec![],
                 hostnames: vec![host_offer("withdrawn.example", direct_addr.port())],
@@ -3029,7 +3029,7 @@ async fn withdrawn_empty_offer_cancels_inflight_hostname_retry_and_never_install
     redeemer.apply_staged_pairing_update(
         &mut stored,
         &mut fence,
-        &StagedPairingUpdate {
+        &PairingUpdate {
             direct: DirectListenerOffer::Open {
                 addresses: vec![],
                 hostnames: vec![],
@@ -3251,7 +3251,7 @@ async fn check_connections_evicts_dead_standing_hostname_connection() {
     redeemer.apply_staged_pairing_update(
         &mut stored,
         &mut fence,
-        &StagedPairingUpdate {
+        &PairingUpdate {
             direct: DirectListenerOffer::Open {
                 addresses: vec![],
                 hostnames: vec![host_offer("sleep.example", direct_addr.port())],

@@ -939,7 +939,7 @@ impl PqServingCore {
         Ok((grant, discovery_secret))
     }
 
-    /// Staged Phase 1 enrolment handler returning [`shaman_pairing::discovery::StagedEnrollmentResponse`]:
+    /// Staged Phase 1 enrolment handler returning [`shaman_pairing::EnrollmentResponse`]:
     /// omits `discovery_secret` on `Prepare` and includes it only on successful
     /// `Commit` when discovery state is active (including paused grants).
     #[cfg_attr(not(test), allow(dead_code))]
@@ -947,26 +947,21 @@ impl PqServingCore {
         &self,
         conn: &AuthenticatedPeerConnection,
         request: EnrollmentRequestV2,
-    ) -> std::result::Result<shaman_pairing::discovery::StagedEnrollmentResponse, PairingFailure>
-    {
+    ) -> std::result::Result<shaman_pairing::EnrollmentResponse, PairingFailure> {
         let phase = request.phase;
         let (grant, secret) = self.enroll_inner(conn, request)?;
         match phase {
-            EnrollmentPhase::Prepare => Ok(
-                shaman_pairing::discovery::StagedEnrollmentResponse::prepare(
-                    self.hostname.clone(),
-                    self.protocol.version,
-                    grant.into(),
-                ),
-            ),
-            EnrollmentPhase::Commit => {
-                Ok(shaman_pairing::discovery::StagedEnrollmentResponse::commit(
-                    self.hostname.clone(),
-                    self.protocol.version,
-                    grant.into(),
-                    secret,
-                ))
-            }
+            EnrollmentPhase::Prepare => Ok(shaman_pairing::EnrollmentResponse::prepare(
+                self.hostname.clone(),
+                self.protocol.version,
+                grant.into(),
+            )),
+            EnrollmentPhase::Commit => Ok(shaman_pairing::EnrollmentResponse::commit(
+                self.hostname.clone(),
+                self.protocol.version,
+                grant.into(),
+                secret,
+            )),
         }
     }
 
@@ -977,7 +972,7 @@ impl PqServingCore {
     pub(crate) fn staged_pairing_update(
         &self,
         conn: &AuthenticatedPeerConnection,
-    ) -> Option<shaman_pairing::discovery::StagedPairingUpdate> {
+    ) -> Option<shaman_pairing::PairingUpdate> {
         self.staged_pairing_update_for_pin(&conn.fingerprint())
     }
 
@@ -985,7 +980,7 @@ impl PqServingCore {
     pub(crate) fn staged_pairing_update_for_pin(
         &self,
         pin: &Fingerprint,
-    ) -> Option<shaman_pairing::discovery::StagedPairingUpdate> {
+    ) -> Option<shaman_pairing::PairingUpdate> {
         // Hold `peers` read lock across membership check and secret
         // authorization/read so a concurrent `revoke_peer` / `withdraw_peer` /
         // `clear_all_trust` (which holds `peers` write lock across rotation)
@@ -997,7 +992,7 @@ impl PqServingCore {
                 .secret_for_enrolled_peer(peer.fingerprint, self.fingerprint())
                 .map(|(_, secret)| secret)
         });
-        Some(shaman_pairing::discovery::StagedPairingUpdate {
+        Some(shaman_pairing::PairingUpdate {
             direct: shaman_pairing::DirectListenerOffer::Closed,
             relays: Vec::new(),
             offer: None,
@@ -2990,7 +2985,7 @@ mod tests {
     #[tokio::test]
     async fn staged_discovery_secret_included_only_on_commit_and_updates_and_rotates_on_revoke_withdraw_clear()
      {
-        use shaman_pairing::discovery::{StagedEnrollmentResponse, StagedPairingUpdate};
+        use shaman_pairing::{EnrollmentResponse, PairingUpdate};
 
         use crate::protocol::PeerCapability;
         use crate::serving::{SERVING_DISCOVERY_SECRET_FILE, ServingDiscoveryStore};
@@ -3045,7 +3040,7 @@ mod tests {
             !prep_a_raw.contains("discovery_secret"),
             "staged Prepare JSON must omit discovery_secret"
         );
-        let prep_a: StagedEnrollmentResponse = prep_a_resp.json().unwrap();
+        let prep_a: EnrollmentResponse = prep_a_resp.json().unwrap();
         assert!(prep_a.discovery_secret.is_none());
 
         let commit_a_body = Bytes::from(
@@ -3072,7 +3067,7 @@ mod tests {
         .await
         .expect("staged Commit succeeds over real direct PQ mTLS");
         assert_eq!(commit_a_resp.status, StatusCode::OK);
-        let commit_a: StagedEnrollmentResponse = commit_a_resp.json().unwrap();
+        let commit_a: EnrollmentResponse = commit_a_resp.json().unwrap();
         let s1 = commit_a
             .discovery_secret
             .expect("staged Commit includes serving discovery secret");
@@ -3094,7 +3089,7 @@ mod tests {
         .await
         .expect("staged update succeeds for Peer A");
         assert_eq!(upd_a_resp.status, StatusCode::OK);
-        let upd_a: StagedPairingUpdate = upd_a_resp.json().unwrap();
+        let upd_a: PairingUpdate = upd_a_resp.json().unwrap();
         assert_eq!(upd_a.discovery_secret, Some(s1.clone()));
 
         // Health response over real PQ mTLS NEVER exposes the discovery secret!
@@ -3134,7 +3129,7 @@ mod tests {
         assert_eq!(prep_b_resp.status, StatusCode::OK);
         assert!(
             prep_b_resp
-                .json::<StagedEnrollmentResponse>()
+                .json::<EnrollmentResponse>()
                 .unwrap()
                 .discovery_secret
                 .is_none()
@@ -3164,7 +3159,7 @@ mod tests {
         assert_eq!(commit_b_resp.status, StatusCode::OK);
         assert_eq!(
             commit_b_resp
-                .json::<StagedEnrollmentResponse>()
+                .json::<EnrollmentResponse>()
                 .unwrap()
                 .discovery_secret,
             Some(s1.clone())
@@ -3245,10 +3240,7 @@ mod tests {
         .expect("paused Peer B receives rotated secret S2");
         assert_eq!(upd_b_resp.status, StatusCode::OK);
         assert_eq!(
-            upd_b_resp
-                .json::<StagedPairingUpdate>()
-                .unwrap()
-                .discovery_secret,
+            upd_b_resp.json::<PairingUpdate>().unwrap().discovery_secret,
             Some(s2.clone())
         );
 

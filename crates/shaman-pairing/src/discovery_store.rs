@@ -438,11 +438,9 @@ mod tests {
 
     use super::*;
     use crate::{
-        GivenIdentity, IdentityMaterial, PairingProtocol, REMOTES_FILE, Redeemer, RedeemerTimings,
-        StoredRemote,
-        discovery::{
-            DiscoveryInstance, DiscoveryNonce, StagedEnrollmentResponse, StagedPairingUpdate,
-        },
+        EnrollmentResponse, GivenIdentity, IdentityMaterial, PairingProtocol, PairingUpdate,
+        REMOTES_FILE, Redeemer, RedeemerTimings, StoredRemote,
+        discovery::{DiscoveryInstance, DiscoveryNonce},
         write_private_json,
     };
 
@@ -507,7 +505,7 @@ mod tests {
         // Prepare carries NO secret; applying it keeps discovery absent.
         let epoch = redeemer.identity_epoch();
         let prepare_seq = redeemer.next_discovery_update_seq();
-        let prepare = StagedEnrollmentResponse::prepare(
+        let prepare = EnrollmentResponse::prepare(
             "laptop".to_owned(),
             PairingProtocol::CURRENT.version,
             PeerGrant::new(vec![PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
@@ -520,7 +518,7 @@ mod tests {
 
         // Successful Commit applies the secret (even with a paused empty-capability grant).
         let commit_seq = redeemer.next_discovery_update_seq();
-        let commit = StagedEnrollmentResponse::commit(
+        let commit = EnrollmentResponse::commit(
             "laptop".to_owned(),
             PairingProtocol::CURRENT.version,
             PeerGrant::new(Vec::<PeerCapability>::new(), PostureCeiling::Ask).into(),
@@ -587,7 +585,7 @@ mod tests {
         let seq2 = redeemer.next_discovery_update_seq();
         let seq3 = redeemer.next_discovery_update_seq();
 
-        let upd = |secret| StagedPairingUpdate {
+        let upd = |secret| PairingUpdate {
             direct: crate::DirectListenerOffer::Closed,
             relays: vec!["https://relay.example.com".to_owned()],
             offer: None,
@@ -666,7 +664,7 @@ mod tests {
         let redeemer = make_redeemer(dir.path(), id_a.clone());
         let epoch = redeemer.identity_epoch();
         let seq1 = redeemer.next_discovery_update_seq();
-        let upd = |secret| StagedPairingUpdate {
+        let upd = |secret| PairingUpdate {
             direct: crate::DirectListenerOffer::Closed,
             relays: vec![],
             offer: None,
@@ -803,7 +801,7 @@ mod tests {
                 &stored,
                 epoch,
                 seq,
-                &StagedPairingUpdate {
+                &PairingUpdate {
                     direct: crate::DirectListenerOffer::Closed,
                     relays: vec![],
                     offer: None,

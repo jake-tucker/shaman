@@ -2753,7 +2753,11 @@ fn connect_passive_details_show_paused_access_discovery_ways_and_coalesced_check
         details.contains("Access is paused on that server. Ask its owner to resume access there."),
         "{details}"
     );
-    assert!(details.contains("LAN discovery:"), "{details}");
+    assert!(
+        details.contains("LAN discovery: looking for paired servers on the local network"),
+        "live browsing state must not show staged-off text: {details}"
+    );
+    assert!(!details.contains("not active yet"), "{details}");
     assert!(details.contains("192.168.1.20:7443"), "{details}");
     assert!(details.contains("https://relay.example.com"), "{details}");
     assert!(details.contains("c check connectivity"), "{details}");

@@ -700,6 +700,12 @@ pub(super) fn command_for_serve_overlay_event(
         InputEvent::Paste(text) if mode == ServeInputMode::InteractiveCode => {
             return Some(CommandId::InsertServeInteractiveText(text));
         }
+        InputEvent::Paste(text) if matches!(mode, ServeInputMode::DirectExtraEntry(_)) => {
+            return Some(CommandId::InvokeSemanticText(
+                SemanticCommandId::ServeDirectExtraInsert,
+                text,
+            ));
+        }
         InputEvent::Key(key) => key,
         _ => return None,
     };
@@ -790,7 +796,14 @@ pub(super) fn command_for_serve_overlay_event(
         }),
         ServeInputMode::Ways(action) => moved.or_else(of_the_key).or(match pressed {
             (KeyCode::Char(' '), KeyModifiers::NONE) => action.map(WayAction::command),
+            (KeyCode::Char('x') | KeyCode::Backspace, KeyModifiers::NONE)
+                if action == Some(WayAction::RemoveExtra) =>
+            {
+                Some(SemanticCommandId::ServeToggleAddress)
+            }
             (KeyCode::Char('a'), KeyModifiers::NONE) => Some(SemanticCommandId::ServeRelayAdd),
+            (KeyCode::Char('n'), KeyModifiers::NONE) => Some(SemanticCommandId::ServeAddHostname),
+            (KeyCode::Char('m'), KeyModifiers::NONE) => Some(SemanticCommandId::ServeAddManualIp),
             (KeyCode::Char('g'), KeyModifiers::NONE) => Some(SemanticCommandId::ServeInviteGrant),
             (KeyCode::Char('f'), KeyModifiers::NONE) => {
                 Some(SemanticCommandId::ServeToggleFingerprint)
@@ -802,6 +815,22 @@ pub(super) fn command_for_serve_overlay_event(
             (KeyCode::Esc, KeyModifiers::NONE) => Some(SemanticCommandId::ServeClose),
             _ => None,
         }),
+        ServeInputMode::DirectExtraEntry(_) => match (key.code, key.modifiers) {
+            (KeyCode::Esc, KeyModifiers::NONE) => Some(SemanticCommandId::ServeDirectExtraCancel),
+            (KeyCode::Enter, KeyModifiers::NONE) => {
+                Some(SemanticCommandId::ServeDirectExtraConfirm)
+            }
+            (KeyCode::Backspace, KeyModifiers::NONE) => {
+                Some(SemanticCommandId::ServeDirectExtraBackspace)
+            }
+            (KeyCode::Char(character), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                return Some(CommandId::InvokeSemanticText(
+                    SemanticCommandId::ServeDirectExtraInsert,
+                    character.to_string(),
+                ));
+            }
+            _ => None,
+        },
         ServeInputMode::Peers => moved.or_else(of_the_key).or(match pressed {
             (KeyCode::Enter | KeyCode::Char('e'), KeyModifiers::NONE) => {
                 Some(SemanticCommandId::ServeEditPeer)

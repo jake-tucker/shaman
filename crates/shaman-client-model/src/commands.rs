@@ -463,6 +463,18 @@ pub enum SemanticCommandId {
     ServeRelayLogin,
     ServeRelayServeThrough,
     ServeRelayAdd,
+    /// Opens the inline invite-only hostname prompt in `/serve`.
+    ServeAddHostname,
+    /// Opens the inline manual IP endpoint prompt in `/serve`.
+    ServeAddManualIp,
+    /// Inserts typed or pasted text into the `/serve` direct extra prompt.
+    ServeDirectExtraInsert,
+    /// Deletes the last character in the `/serve` direct extra prompt.
+    ServeDirectExtraBackspace,
+    /// Validates and adds the current `/serve` direct extra prompt value.
+    ServeDirectExtraConfirm,
+    /// Closes the `/serve` direct extra prompt without adding it.
+    ServeDirectExtraCancel,
     /// Asks, guarded, to move a software-backed identity key to hardware,
     /// where hardware could keep it.
     ServeMoveToHardware,
@@ -1096,6 +1108,12 @@ impl SemanticCommandId {
             Self::ServeRelayLogin => "serve.relay.login",
             Self::ServeRelayServeThrough => "serve.relay.serve-through",
             Self::ServeRelayAdd => "serve.relay.add",
+            Self::ServeAddHostname => "serve.direct.add-hostname",
+            Self::ServeAddManualIp => "serve.direct.add-manual-ip",
+            Self::ServeDirectExtraInsert => "serve.direct.extra.insert",
+            Self::ServeDirectExtraBackspace => "serve.direct.extra.delete-backward",
+            Self::ServeDirectExtraConfirm => "serve.direct.extra.confirm",
+            Self::ServeDirectExtraCancel => "serve.direct.extra.cancel",
             Self::ServeMoveToHardware => "serve.identity.move-to-hardware",
             Self::ServeDismissIdentityNotice => "serve.identity.dismiss-notice",
             Self::ServeToggleFingerprint => "serve.identity.toggle-fingerprint",

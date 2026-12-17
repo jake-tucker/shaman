@@ -1239,11 +1239,13 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
                 theme.feedback.warning,
             ));
         }
+        let browsing_state = if remote.status == shaman_protocol::RemoteStatus::Revoked {
+            shaman_client_model::connectivity::BrowsingDiscoveryState::Idle
+        } else {
+            shaman_client_model::connectivity::BrowsingDiscoveryState::Browsing
+        };
         details.extend(wrapped_lines(
-            &format!(
-                "LAN discovery: {}",
-                shaman_client_model::connectivity::BrowsingDiscoveryState::StagedOff.words()
-            ),
+            &format!("LAN discovery: {}", browsing_state.words()),
             content_width,
             theme.text.subdued,
         ));
@@ -2678,6 +2680,26 @@ fn serve_picker_lines(
         .iter()
         .flat_map(|note| wrapped_lines(&note.text, content_width, note_style(note, theme)))
         .collect::<Vec<_>>();
+    if let Some(prompt) = overlay.direct_extra_prompt() {
+        let heading = match prompt.kind {
+            super::serve_overlay::DirectExtraKind::Hostname => {
+                "Add invite-only hostname (HOST or HOST:PORT):"
+            }
+            super::serve_overlay::DirectExtraKind::ManualIp => {
+                "Add manual IP endpoint (IP:PORT or [IPv6]:PORT):"
+            }
+        };
+        said.extend(wrapped_lines(
+            heading,
+            content_width,
+            theme.text.primary.add_modifier(Modifier::BOLD),
+        ));
+        said.extend(wrapped_lines(
+            &format!("> {}_", prompt.buffer),
+            content_width,
+            theme.selection.focused,
+        ));
+    }
     if let Some(error) = overlay.error() {
         said.extend(wrapped_lines(error, content_width, theme.feedback.error));
     }
@@ -2695,22 +2717,36 @@ fn serve_picker_lines(
     };
     // The keys are taught for the way the reader is on, and not offered where
     // what would make them safe to press cannot be shown.
-    let keys = match candidates.get(selected) {
-        None => "a add relay · g change access · Esc back".to_owned(),
-        Some(_) if !statement_fits => "↑↓ move · a add relay · Esc back".to_owned(),
-        Some(candidate) => {
-            let action = candidate
-                .action
-                .map_or_else(String::new, |action| format!("Space {} · ", action.label()));
-            format!(
-                "↑↓ move · {action}a add relay · g change access · Enter issue invite · Esc back"
-            )
+    let direct_extras_keys = if ways.listener.reachable_by_others() {
+        " · n hostname · m manual IP"
+    } else {
+        ""
+    };
+    let build_keys = |extras: &str| {
+        if overlay.direct_extra_prompt().is_some() {
+            "Enter add · Esc cancel".to_owned()
+        } else {
+            match candidates.get(selected) {
+                None => format!("a add relay{extras} · g change access · Esc back"),
+                Some(_) if !statement_fits => "↑↓ move · a add relay · Esc back".to_owned(),
+                Some(candidate) => {
+                    let action = candidate
+                        .action
+                        .map_or_else(String::new, |action| format!("Space {} · ", action.label()));
+                    format!(
+                        "↑↓ move · {action}a add relay{extras} · g change access · Enter issue invite · Esc back"
+                    )
+                }
+            }
         }
     };
-    let keys = wrapped_lines(&keys, content_width, theme.text.subdued);
+    let mut keys = wrapped_lines(
+        &build_keys(direct_extras_keys),
+        content_width,
+        theme.text.subdued,
+    );
     let no_address = candidates.is_empty() && matches!(ways.listener, ListenerState::Open { .. });
-
-    let layout = ServePickerLayout::of(ServePickerNeeds {
+    let needs_with_keys = |key_lines: usize| ServePickerNeeds {
         height,
         listener: listener.len(),
         focused_way,
@@ -2722,8 +2758,22 @@ fn serve_picker_lines(
         no_relay: no_relay.len(),
         no_way: no_way.len(),
         said: said.len() + usize::from(no_address),
-        keys: keys.len(),
-    });
+        keys: key_lines,
+    };
+    let mut layout = ServePickerLayout::of(needs_with_keys(keys.len()));
+    // In narrow viewports where a focused row's error/notes would be clipped by
+    // the extra direct-way key legend, drop the optional legend from the footer
+    // (the `n`/`m` bindings still work) so the refusal/notes stay intact.
+    if !direct_extras_keys.is_empty()
+        && overlay.direct_extra_prompt().is_none()
+        && layout.ways < focused_way + statement + focused_notes
+    {
+        let compact = wrapped_lines(&build_keys(""), content_width, theme.text.subdued);
+        if compact.len() < keys.len() {
+            keys = compact;
+            layout = ServePickerLayout::of(needs_with_keys(keys.len()));
+        }
+    }
 
     if statement > 0 {
         // The row the key acts on is never left out of the window, however it

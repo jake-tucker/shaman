@@ -1051,7 +1051,6 @@ impl LanAdvertiser {
 
     /// Handles system wake: rotates all active announcements with fresh
     /// instance and target names and goodbyes for pre-sleep records.
-    #[allow(dead_code)]
     pub(crate) async fn on_wake(&self) {
         self.reconcile(true).await;
     }
@@ -1502,7 +1501,6 @@ impl LanBrowser {
     /// Handles system wake: evicts cached LAN candidates, bumps browse
     /// generation to fence stale callbacks, tears down old browsers, and
     /// restarts browsing if eligible paired remotes exist.
-    #[allow(dead_code)]
     pub(crate) async fn on_wake(&self) {
         self.redeemer.note_system_wake();
         {
@@ -1527,7 +1525,7 @@ impl LanBrowser {
     /// Handles proxy or discovery policy change: evicts cached LAN candidates,
     /// bumps browse generation, tears down old browsers, and restarts browsing
     /// if policy remains enabled and eligible remotes exist.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) async fn on_policy_change(&self) {
         self.redeemer.note_lan_discovery_policy_change();
         {
@@ -1631,33 +1629,14 @@ async fn drive_interface_browse(
                 };
                 let outcome = redeemer.ingest_lan_discovery(&observed);
                 for (remote_name, _, _) in outcome.changed_remotes {
-                    if redeemer.is_direct_suspended(&remote_name) {
-                        // Trigger ONE bounded, coalesced LAN recovery probe
-                        // for a suspended (`Closed`) Remote without blocking
-                        // the browse loop (shares the Remote's 4-attempt
-                        // direct concurrency budget and keeps saved manual /
-                        // automatic ways suspended until authenticated
-                        // reopening).
-                        let redeemer_probe = redeemer.clone();
-                        tokio::spawn(async move {
-                            let _ = redeemer_probe
-                                .probe_suspended_remote_via_lan(&remote_name)
-                                .await;
-                        });
-                    } else if !redeemer.trigger_lan_upgrade_on_active_relay(&remote_name)
-                        && redeemer.is_remote_unavailable(&remote_name)
-                    {
-                        // Coalesced bounded LAN recovery probe for a non-suspended
-                        // unreachable remote (e.g. relay-less remote whose LAN IP
-                        // changed — ADR-0120, #1175). Never probes idle Available
-                        // remotes.
-                        let redeemer_probe = redeemer.clone();
-                        tokio::spawn(async move {
-                            let _ = redeemer_probe
-                                .probe_unreachable_remote_via_lan(&remote_name)
-                                .await;
-                        });
-                    }
+                    // Dispatch opportunistic LAN recovery without blocking the
+                    // browse loop (shared with thin client via `Redeemer`).
+                    let redeemer_probe = redeemer.clone();
+                    tokio::spawn(async move {
+                        let _ = redeemer_probe
+                            .recover_remote_on_lan_match(&remote_name)
+                            .await;
+                    });
                 }
             }
             BrowseBackendEvent::Removed {
@@ -1675,6 +1654,62 @@ async fn drive_interface_browse(
     }
 }
 
+/// Default interval between cross-platform wake-jump checks in
+/// [`LiveLanDiscovery`].
+const DEFAULT_WAKE_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Wall-clock vs. monotonic jump threshold interpreted as a system sleep/wake
+/// transition (triggers advertiser rotation, browser restart, and LAN cache
+/// eviction per ADR-0120).
+const DEFAULT_WAKE_JUMP_THRESHOLD: Duration = Duration::from_secs(15);
+
+/// Default interval for independent browser interface/prefix change detection
+/// while discovery-eligible remotes exist (runs even when the serving TCP
+/// listener is closed and `DirectAddressMonitor` is idle).
+const DEFAULT_BROWSER_INTERFACE_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+type WallClockFn = Arc<dyn Fn() -> std::time::SystemTime + Send + Sync>;
+
+/// Injectable timing & clock configuration for [`LiveLanDiscovery`].
+pub(crate) struct LiveLanDiscoveryConfig {
+    rotation_interval: Duration,
+    wake_poll_interval: Duration,
+    wake_jump_threshold: Duration,
+    browser_interface_poll_interval: Duration,
+    wall_clock: WallClockFn,
+}
+
+impl Default for LiveLanDiscoveryConfig {
+    fn default() -> Self {
+        Self {
+            rotation_interval: DEFAULT_DISCOVERY_ROTATION_INTERVAL,
+            wake_poll_interval: DEFAULT_WAKE_POLL_INTERVAL,
+            wake_jump_threshold: DEFAULT_WAKE_JUMP_THRESHOLD,
+            browser_interface_poll_interval: DEFAULT_BROWSER_INTERFACE_POLL_INTERVAL,
+            wall_clock: Arc::new(std::time::SystemTime::now),
+        }
+    }
+}
+
+/// Canonical fingerprint of the host's eligible LAN interfaces and on-link
+/// prefixes used by [`LiveLanDiscovery`] to detect network changes independently
+/// of `DirectAddressMonitor`.
+type BrowserInterfaceSignature = Vec<DiscoveryInterface>;
+
+async fn scan_browser_interface_signature(
+    scanner: &Arc<dyn LanInterfaceScanner>,
+    policy: DirectAddressPolicy,
+) -> Option<BrowserInterfaceSignature> {
+    let scanned = scanner.scan().await.ok()?;
+    let mut sig = select_browsable_interfaces(&scanned, policy);
+    for iface in &mut sig {
+        iface.on_link_prefixes.sort();
+        iface.on_link_prefixes.dedup();
+    }
+    sig.sort_by(|a, b| a.index.cmp(&b.index).then_with(|| a.name.cmp(&b.name)));
+    Some(sig)
+}
+
 /// Live desktop LAN discovery coordinator pairing one [`LanAdvertiser`] and
 /// one independent [`LanBrowser`] over a shared [`MdnsSdBackend`] (#1177).
 pub(crate) struct LiveLanDiscovery {
@@ -1690,12 +1725,28 @@ impl LiveLanDiscovery {
         let backend: Arc<dyn MdnsBackend> = Arc::new(MdnsSdBackend::new());
         let scanner: Arc<dyn LanInterfaceScanner> = Arc::new(OsLanInterfaceScanner);
         let policy = controller.offered_direct_address_policy();
+        Self::start_with_parts(
+            controller,
+            scanner,
+            backend,
+            policy,
+            LiveLanDiscoveryConfig::default(),
+        )
+        .await
+    }
 
+    pub(crate) async fn start_with_parts(
+        controller: &crate::serving::ServingController,
+        scanner: Arc<dyn LanInterfaceScanner>,
+        backend: Arc<dyn MdnsBackend>,
+        policy: DirectAddressPolicy,
+        config: LiveLanDiscoveryConfig,
+    ) -> Self {
         let advertiser = LanAdvertiser::new(
             Arc::clone(&scanner),
             Arc::clone(&backend),
             policy,
-            DEFAULT_DISCOVERY_ROTATION_INTERVAL,
+            config.rotation_interval,
         );
         let browser = LanBrowser::new(
             controller.redeemer().clone(),
@@ -1724,11 +1775,35 @@ impl LiveLanDiscovery {
         browser.start_eligibility_watcher();
         browser.sync().await;
 
+        let initial_browser_sig = if controller.redeemer().has_discovery_eligible_remotes() {
+            scan_browser_interface_signature(&scanner, policy).await
+        } else {
+            None
+        };
+
         let advertiser_bg = Arc::clone(&advertiser);
         let browser_bg = Arc::clone(&browser);
         let controller_bg = controller.clone();
+        let scanner_bg = Arc::clone(&scanner);
         let driver = tokio::spawn(async move {
             let mut last_listener = controller_bg.direct_addresses_monitor().open_listener();
+            let mut last_browser_sig = initial_browser_sig;
+            let mut last_mono = tokio::time::Instant::now();
+            let mut last_wall = (config.wall_clock)();
+
+            let mut wake_tick =
+                tokio::time::interval(config.wake_poll_interval.max(Duration::from_millis(1)));
+            wake_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            wake_tick.tick().await;
+
+            let mut browser_iface_tick = tokio::time::interval(
+                config
+                    .browser_interface_poll_interval
+                    .max(Duration::from_millis(1)),
+            );
+            browser_iface_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            browser_iface_tick.tick().await;
+
             loop {
                 tokio::select! {
                     changed = discovery_enabled_rx.changed() => {
@@ -1752,6 +1827,12 @@ impl LiveLanDiscovery {
                             // rotate per-interface ads and refresh browser interfaces.
                             advertiser_bg.on_network_change().await;
                             browser_bg.on_network_change().await;
+                            if controller_bg.redeemer().has_discovery_eligible_remotes() {
+                                last_browser_sig =
+                                    scan_browser_interface_signature(&scanner_bg, policy).await;
+                            } else {
+                                last_browser_sig = None;
+                            }
                         }
                     }
                     changed = peers_rx.changed() => {
@@ -1767,6 +1848,59 @@ impl LiveLanDiscovery {
                         }
                         let publication = publication_rx.borrow_and_update().clone();
                         advertiser_bg.set_publication(publication).await;
+                    }
+                    _ = wake_tick.tick() => {
+                        let now_mono = tokio::time::Instant::now();
+                        let now_wall = (config.wall_clock)();
+                        let mono_elapsed = now_mono.saturating_duration_since(last_mono);
+                        let wall_jump = now_wall
+                            .duration_since(last_wall)
+                            .ok()
+                            .map(|wall_elapsed| wall_elapsed.saturating_sub(mono_elapsed))
+                            .unwrap_or(Duration::ZERO);
+                        last_mono = now_mono;
+                        last_wall = now_wall;
+                        if wall_jump >= config.wake_jump_threshold {
+                            // System resumed from sleep/hibernate: rotate
+                            // advertisements and evict cached LAN candidates +
+                            // restart browsing on a fresh generation (ADR-0120).
+                            advertiser_bg.on_wake().await;
+                            browser_bg.on_wake().await;
+                            if controller_bg.redeemer().has_discovery_eligible_remotes() {
+                                last_browser_sig =
+                                    scan_browser_interface_signature(&scanner_bg, policy).await;
+                            } else {
+                                last_browser_sig = None;
+                            }
+                        }
+                    }
+                    _ = browser_iface_tick.tick() => {
+                        if !controller_bg.redeemer().has_discovery_eligible_remotes() {
+                            last_browser_sig = None;
+                            continue;
+                        }
+                        let Some(current_sig) =
+                            scan_browser_interface_signature(&scanner_bg, policy).await
+                        else {
+                            continue;
+                        };
+                        match &last_browser_sig {
+                            Some(prev) if prev != &current_sig => {
+                                last_browser_sig = Some(current_sig);
+                                // Independent of serving listener / DirectAddressMonitor:
+                                // update browser interfaces & on-link prefixes even when
+                                // the local serving listener is closed!
+                                browser_bg.on_network_change().await;
+                                if last_listener.is_some() {
+                                    advertiser_bg.on_network_change().await;
+                                }
+                            }
+                            None => {
+                                last_browser_sig = Some(current_sig);
+                                browser_bg.sync().await;
+                            }
+                            Some(_) => {}
+                        }
                     }
                 }
             }
@@ -1798,7 +1932,7 @@ mod tests {
 
     use shaman_pairing::{
         DirectListenerOffer, DiscoveryApplyOutcome, GivenIdentity, IdentityMaterial, PairingHealth,
-        PairingProtocol, REMOTES_FILE, RedeemerTimings, StagedPairingUpdate, StoredRemote,
+        PairingProtocol, PairingUpdate, REMOTES_FILE, RedeemerTimings, StoredRemote,
         TransportSupport,
         discovery::{DISCOVERY_INSTANCE_LEN, DiscoverySecret},
         write_private_json,
@@ -2335,7 +2469,7 @@ mod tests {
                 &stored,
                 epoch,
                 seq,
-                &StagedPairingUpdate {
+                &PairingUpdate {
                     direct: DirectListenerOffer::Closed,
                     relays: vec![],
                     offer: None,
@@ -2431,7 +2565,7 @@ mod tests {
         let epoch = redeemer.identity_epoch();
         let seq = redeemer.next_discovery_update_seq();
         let secret = DiscoverySecret::from_bytes([0x5A; 32]);
-        let closed = StagedPairingUpdate {
+        let closed = PairingUpdate {
             direct: DirectListenerOffer::Closed,
             relays: vec!["https://relay.example.com".to_owned()],
             offer: None,
@@ -2760,7 +2894,7 @@ mod tests {
                 &stored,
                 epoch,
                 seq,
-                &StagedPairingUpdate {
+                &PairingUpdate {
                     direct: DirectListenerOffer::Closed,
                     relays: vec![],
                     offer: None,
@@ -3165,7 +3299,7 @@ mod tests {
                 &stored,
                 epoch,
                 seq,
-                &StagedPairingUpdate {
+                &PairingUpdate {
                     direct: DirectListenerOffer::Closed,
                     relays: vec![],
                     offer: None,
@@ -3271,7 +3405,7 @@ mod tests {
                 &stored,
                 epoch,
                 seq,
-                &StagedPairingUpdate {
+                &PairingUpdate {
                     direct: DirectListenerOffer::Closed,
                     relays: vec![],
                     offer: None,
@@ -3405,5 +3539,271 @@ mod tests {
             0,
             "dropping uncommitted reservation must release idle daemon"
         );
+    }
+
+    #[tokio::test]
+    async fn live_lan_discovery_triggers_advertiser_rotation_and_browser_eviction_on_wake() {
+        use crate::serving::{IdentityKey, ServingController};
+
+        let dir = tempfile::tempdir().unwrap();
+        let peer_pin = IdentityMaterial::fresh().fingerprint();
+
+        // Seed a paired Remote before constructing ServingController so its
+        // Redeemer loads the Remote on startup.
+        let remote_id = IdentityMaterial::fresh();
+        let remote_secret = DiscoverySecret::from_bytes([0x71; 32]);
+        let _ = seed_remote(dir.path(), "studio", remote_id.fingerprint());
+
+        let controller = ServingController::for_tests(
+            dir.path(),
+            IdentityKey::new(dir.path()),
+            "http://127.0.0.1:9",
+        );
+        controller
+            .adopt(shaman_protocol::ServingSettings {
+                enabled: true,
+                listener: true,
+                port: 0,
+                bind_address: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                discovery: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let invite = controller
+            .issue_invite(shaman_protocol::IssueInviteRequest::offering(vec![
+                Way::Direct(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+                    controller.address().unwrap().port(),
+                )),
+            ]))
+            .await
+            .unwrap_or_else(|e| panic!("issue invite: {}", e.message));
+        let parsed = shaman_pairing::invite_v2::parse_invite_v2(&invite.invite.0).unwrap();
+        controller.enroll_test_peer_pin(peer_pin, parsed.token, "peer-a");
+
+        let stored = controller.redeemer().stored_remote("studio").ok().unwrap();
+        let seq = controller.redeemer().next_discovery_update_seq();
+        controller.redeemer().apply_staged_update_discovery(
+            &stored,
+            controller.redeemer().identity_epoch(),
+            seq,
+            &PairingUpdate {
+                direct: DirectListenerOffer::Closed,
+                relays: vec![],
+                offer: None,
+                grant: PeerGrant::new([PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
+                discovery_secret: Some(remote_secret.clone()),
+                transport_support: TransportSupport::empty(),
+            },
+        );
+
+        let scanner = ScriptedLanScanner::new(vec![iface_v4(4, "en0", "192.0.2.10", 24, true)]);
+        let backend = FakeMdnsBackend::new();
+        let wall_offset_secs = Arc::new(AtomicU64::new(0));
+        let base_wall = std::time::SystemTime::now();
+        let wall_offset_for_clock = Arc::clone(&wall_offset_secs);
+        let live = LiveLanDiscovery::start_with_parts(
+            &controller,
+            scanner,
+            backend.clone(),
+            DirectAddressPolicy::STANDARD,
+            LiveLanDiscoveryConfig {
+                rotation_interval: Duration::from_secs(3600),
+                wake_poll_interval: Duration::from_millis(10),
+                wake_jump_threshold: Duration::from_secs(10),
+                browser_interface_poll_interval: Duration::from_secs(3600),
+                wall_clock: Arc::new(move || {
+                    base_wall + Duration::from_secs(wall_offset_for_clock.load(Ordering::Acquire))
+                }),
+            },
+        )
+        .await;
+
+        let before_records = live.advertiser.active_records();
+        assert_eq!(before_records.len(), 1);
+        let before_instance = before_records[0].instance_name.clone();
+        let before_target = before_records[0].srv_target.clone();
+        let before_net_gen = controller.redeemer().network_generation();
+        let before_browse_gen = controller
+            .redeemer()
+            .lan_discovery_cache()
+            .browse_generation();
+
+        // Ingest one pre-sleep candidate and confirm it is cached.
+        let pre_inst = DiscoveryInstance::for_announcement(
+            &remote_secret,
+            &remote_id.fingerprint(),
+            shaman_pairing::discovery::DiscoveryNonce::from_bytes([0x31; 16]),
+        );
+        backend.inject_event(
+            4,
+            BrowseBackendEvent::Resolved {
+                interface_index: 4,
+                instance_name: pre_inst.encode(),
+                srv_target: "pre.local.".to_owned(),
+                tcp_port: 7443,
+                txt_properties: vec![],
+                addresses: vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 50))],
+                ttl: Duration::from_secs(120),
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while controller
+                .redeemer()
+                .fresh_lan_candidates_for(&stored)
+                .is_empty()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("pre-sleep LAN candidate cached");
+
+        // Simulate a 30-second sleep/wake jump via the injected wall clock.
+        wall_offset_secs.store(30, Ordering::Release);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let records = live.advertiser.active_records();
+                if records.len() == 1
+                    && records[0].instance_name != before_instance
+                    && records[0].srv_target != before_target
+                    && controller.redeemer().network_generation() > before_net_gen
+                    && controller
+                        .redeemer()
+                        .lan_discovery_cache()
+                        .browse_generation()
+                        > before_browse_gen
+                    && controller
+                        .redeemer()
+                        .fresh_lan_candidates_for(&stored)
+                        .is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("wake jump rotates advertisements and evicts cached LAN candidates");
+
+        live.stop().await;
+        controller.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn live_lan_discovery_browser_detects_interface_and_prefix_change_while_serving_listener_is_closed()
+     {
+        use crate::serving::{IdentityKey, ServingController};
+
+        let dir = tempfile::tempdir().unwrap();
+        let remote_id = IdentityMaterial::fresh();
+        let remote_secret = DiscoverySecret::from_bytes([0x82; 32]);
+        let _ = seed_remote(dir.path(), "studio", remote_id.fingerprint());
+
+        let controller = ServingController::for_tests(
+            dir.path(),
+            IdentityKey::new(dir.path()),
+            "http://127.0.0.1:9",
+        );
+        // Keep serving listener CLOSED (DirectAddressMonitor does not scan!).
+        controller
+            .adopt(shaman_protocol::ServingSettings {
+                enabled: true,
+                listener: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            controller
+                .direct_addresses_monitor()
+                .open_listener()
+                .is_none()
+        );
+
+        let stored = controller.redeemer().stored_remote("studio").ok().unwrap();
+        let seq = controller.redeemer().next_discovery_update_seq();
+        controller.redeemer().apply_staged_update_discovery(
+            &stored,
+            controller.redeemer().identity_epoch(),
+            seq,
+            &PairingUpdate {
+                direct: DirectListenerOffer::Closed,
+                relays: vec![],
+                offer: None,
+                grant: PeerGrant::new([PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
+                discovery_secret: Some(remote_secret.clone()),
+                transport_support: TransportSupport::empty(),
+            },
+        );
+
+        let scanner = ScriptedLanScanner::new(vec![iface_v4(4, "en0", "192.0.2.10", 24, true)]);
+        let backend = FakeMdnsBackend::new();
+        let live = LiveLanDiscovery::start_with_parts(
+            &controller,
+            scanner.clone(),
+            backend.clone(),
+            DirectAddressPolicy::STANDARD,
+            LiveLanDiscoveryConfig {
+                rotation_interval: Duration::from_secs(3600),
+                wake_poll_interval: Duration::from_secs(3600),
+                wake_jump_threshold: Duration::from_secs(15),
+                browser_interface_poll_interval: Duration::from_millis(15),
+                wall_clock: Arc::new(std::time::SystemTime::now),
+            },
+        )
+        .await;
+
+        assert_eq!(live.browser.active_interfaces(), vec![4]);
+
+        // Move the laptop onto a new network/interface (index 9, 198.51.100.0/24)
+        // while the serving listener remains CLOSED.
+        scanner.set(vec![iface_v4(9, "en1", "198.51.100.12", 24, true)]);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while live.browser.active_interfaces() != vec![9] {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("browser independently switches to new interface while serving listener is closed");
+
+        // Emit a fresh match on the new interface/prefix and verify it is admitted.
+        let new_inst = DiscoveryInstance::for_announcement(
+            &remote_secret,
+            &remote_id.fingerprint(),
+            shaman_pairing::discovery::DiscoveryNonce::from_bytes([0x55; 16]),
+        );
+        backend.inject_event(
+            9,
+            BrowseBackendEvent::Resolved {
+                interface_index: 9,
+                instance_name: new_inst.encode(),
+                srv_target: "new.local.".to_owned(),
+                tcp_port: 8443,
+                txt_properties: vec![],
+                addresses: vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77))],
+                ttl: Duration::from_secs(120),
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let candidates = controller.redeemer().fresh_lan_candidates_for(&stored);
+                if candidates.iter().any(|c| {
+                    c.interface_index == 9
+                        && c.tcp_socket_addr()
+                            == SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77)), 8443)
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("match on new network prefix is admitted while serving listener stays closed");
+
+        live.stop().await;
+        controller.shutdown().await;
     }
 }

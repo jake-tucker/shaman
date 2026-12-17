@@ -1,10 +1,5 @@
-//! Staged Phase 1 `GET /v1/pairing/updates` NDJSON snapshot producer and HTTP
-//! handler replacing `GET /v1/pairing/offered-relays` at cutover (#1177)
-//! (Spec #1168, ADR-0119, ADR-0120, #507).
-//!
-//! Kept behind internal interfaces until the coordinated Phase 1 wire cutover;
-//! the live floor-147 `listener_routes()` and `pairing-wire.json` stay
-//! unchanged until #1177.
+//! Live `GET /v1/pairing/updates` NDJSON snapshot producer and HTTP handler
+//! (Spec #1168, ADR-0119, ADR-0120, #507, #1177).
 
 use std::{collections::HashSet, convert::Infallible, net::SocketAddr, num::NonZeroU16};
 
@@ -18,8 +13,8 @@ use futures_util::{Stream, stream};
 use shaman_identity::Fingerprint;
 use shaman_pairing::{
     DirectAddressPolicy, DirectHostnameOffer, DirectIpOffer, DirectListenerOffer, DirectPorts,
-    HostnameSpec, MAX_DIRECT_HOSTNAMES, MAX_PAIRING_UPDATE_LINE_BYTES, StagedOfferError,
-    StagedPairingUpdate, TransportSupport, encode_pairing_update_line_with_limit,
+    HostnameSpec, MAX_DIRECT_HOSTNAMES, MAX_PAIRING_UPDATE_LINE_BYTES, PairingUpdate,
+    StagedOfferError, TransportSupport, encode_pairing_update_line_with_limit,
 };
 use tokio::sync::watch;
 
@@ -78,7 +73,7 @@ pub(super) fn materialize_configured_hostnames(
     out
 }
 
-/// Builds the [`DirectListenerOffer`] carried in a `StagedPairingUpdate` from
+/// Builds the [`DirectListenerOffer`] carried in a `PairingUpdate` from
 /// the current [`DirectAddressSnapshot`] and persistent `configured_hostnames`.
 ///
 /// Explicitly distinguishes:
@@ -125,12 +120,12 @@ pub(super) fn build_direct_listener_offer(
     }
 }
 
-/// Builds a complete staged [`StagedPairingUpdate`] snapshot for `peer_pin`,
+/// Builds a complete [`PairingUpdate`] snapshot for `peer_pin`,
 /// returning `None` if `peer_pin` is not currently enrolled.
-pub(super) fn build_staged_pairing_update(
+pub(super) fn build_pairing_update(
     controller: &ServingController,
     peer_pin: Fingerprint,
-) -> Option<(StagedPairingUpdate, u64)> {
+) -> Option<(PairingUpdate, u64)> {
     let (grant, grant_edits, discovery_secret) = controller.enrolled_peer_update_state(peer_pin)?;
     let direct_snapshot = controller.direct_addresses.snapshot();
     let configured_hostnames = controller.configured_hostnames.borrow().clone();
@@ -143,7 +138,7 @@ pub(super) fn build_staged_pairing_update(
     let offer = controller.pair_back.told_offer(peer_pin);
     let transport_support = controller.transport_support.borrow().clone();
     Some((
-        StagedPairingUpdate {
+        PairingUpdate {
             direct,
             relays,
             offer,
@@ -175,20 +170,20 @@ struct PairingUpdatesStreamState {
     last: Option<(Bytes, u64)>,
 }
 
-/// Produces the authenticated NDJSON stream of full [`StagedPairingUpdate`]
+/// Produces the authenticated NDJSON stream of full [`PairingUpdate`]
 /// snapshots for enrolled `peer_pin` (including paused and relay-only peers)
 /// using the standard 64 KiB line limit.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn staged_pairing_updates_stream(
+pub(super) fn pairing_updates_stream(
     controller: ServingController,
     peer_pin: Fingerprint,
 ) -> impl Stream<Item = Result<Bytes, Infallible>> + Send + 'static {
-    staged_pairing_updates_stream_with_limit(controller, peer_pin, MAX_PAIRING_UPDATE_LINE_BYTES)
+    pairing_updates_stream_with_limit(controller, peer_pin, MAX_PAIRING_UPDATE_LINE_BYTES)
 }
 
-/// Like [`staged_pairing_updates_stream`], with an injectable byte limit for
+/// Like [`pairing_updates_stream`], with an injectable byte limit for
 /// deterministic 64 KiB boundary and overflow tests.
-pub(super) fn staged_pairing_updates_stream_with_limit(
+pub(super) fn pairing_updates_stream_with_limit(
     controller: ServingController,
     peer_pin: Fingerprint,
     line_limit: usize,
@@ -238,8 +233,7 @@ pub(super) fn staged_pairing_updates_stream_with_limit(
 
             // A Peer removed or withdrawn since is told nothing more and
             // NEVER receives a rotated discovery secret.
-            let (update, grant_edits) =
-                build_staged_pairing_update(&state.controller, state.peer_pin)?;
+            let (update, grant_edits) = build_pairing_update(&state.controller, state.peer_pin)?;
             let encoded = match encode_pairing_update_line_with_limit(&update, state.line_limit) {
                 Ok(encoded) => encoded,
                 Err(error) => {
@@ -263,22 +257,21 @@ pub(super) fn staged_pairing_updates_stream_with_limit(
     })
 }
 
-/// Staged Axum HTTP handler for `GET /v1/pairing/updates` (wired into live
-/// `listener_routes()` at the Phase 1 cutover #1177).
+/// Live Axum HTTP handler for `GET /v1/pairing/updates` (#1177).
 ///
 /// Admits any enrolled peer — including paused and relay-only peers — enforces
 /// protocol version compatibility, refuses non-enrolled peers with `401`, and
-/// streams complete `application/x-ndjson` `StagedPairingUpdate` lines bounded
+/// streams complete `application/x-ndjson` `PairingUpdate` lines bounded
 /// to 64 KiB.
-pub(super) async fn tell_staged_pairing_updates(
+pub(super) async fn tell_pairing_updates(
     State(state): State<ServingState>,
     ConnectInfo(connection): ConnectInfo<ServingConnectionInfo>,
     headers: HeaderMap,
 ) -> Response {
-    tell_staged_pairing_updates_inner(state, connection, headers, MAX_PAIRING_UPDATE_LINE_BYTES)
+    tell_pairing_updates_inner(state, connection, headers, MAX_PAIRING_UPDATE_LINE_BYTES)
 }
 
-fn tell_staged_pairing_updates_inner(
+fn tell_pairing_updates_inner(
     state: ServingState,
     connection: ServingConnectionInfo,
     headers: HeaderMap,
@@ -294,9 +287,9 @@ fn tell_staged_pairing_updates_inner(
         return failure_response(refusal);
     }
     let body = if max_line_bytes == MAX_PAIRING_UPDATE_LINE_BYTES {
-        Body::from_stream(staged_pairing_updates_stream(state.controller, peer_pin))
+        Body::from_stream(pairing_updates_stream(state.controller, peer_pin))
     } else {
-        Body::from_stream(staged_pairing_updates_stream_with_limit(
+        Body::from_stream(pairing_updates_stream_with_limit(
             state.controller,
             peer_pin,
             max_line_bytes,
@@ -334,8 +327,8 @@ mod tests {
     use shaman_pairing::{
         DirectAddressPolicy, DirectHostname, DirectHostnameOffer, DirectIpOffer,
         DirectListenerOffer, DirectPorts, HostnameSpec, MAX_DIRECT_ADDRESSES,
-        MAX_PAIRING_UPDATE_LINE_BYTES, PAIRING_UPDATES_PATH, PairingProtocol, PairingUpdateStream,
-        StagedPairingUpdate, ToldOffer, TransportFeature, TransportSupport,
+        MAX_PAIRING_UPDATE_LINE_BYTES, PAIRING_UPDATES_PATH, PairingProtocol, PairingUpdate,
+        PairingUpdateStream, ToldOffer, TransportFeature, TransportSupport,
         discovery::DiscoverySecret, parse_invite, parse_pairing_update_line_with_limit,
     };
     use uuid::Uuid;
@@ -421,7 +414,7 @@ mod tests {
         };
         if line_limit == MAX_PAIRING_UPDATE_LINE_BYTES {
             Router::new()
-                .route(PAIRING_UPDATES_PATH, get(tell_staged_pairing_updates))
+                .route(PAIRING_UPDATES_PATH, get(tell_pairing_updates))
                 .with_state(state)
         } else {
             Router::new()
@@ -431,7 +424,7 @@ mod tests {
                         move |State(state): State<ServingState>,
                               ConnectInfo(conn): ConnectInfo<ServingConnectionInfo>,
                               headers: HeaderMap| async move {
-                            tell_staged_pairing_updates_inner(state, conn, headers, line_limit)
+                            tell_pairing_updates_inner(state, conn, headers, line_limit)
                         },
                     ),
                 )
@@ -473,7 +466,7 @@ mod tests {
             .unwrap()
     }
 
-    async fn next_line(stream: &mut PairingUpdateStream<Body>) -> StagedPairingUpdate {
+    async fn next_line(stream: &mut PairingUpdateStream<Body>) -> PairingUpdate {
         tokio::time::timeout(Duration::from_secs(2), stream.next())
             .await
             .expect("update line arrived in time")
@@ -1093,7 +1086,7 @@ mod tests {
         assert_eq!(hostnames[0].ports.tcp.get(), 8443);
         assert!(
             hostnames[0].ports.udp.is_none(),
-            "Phase 1 StagedPairingUpdate must never emit a UDP port"
+            "Phase 1 PairingUpdate must never emit a UDP port"
         );
         let serialized = serde_json::to_string(&snapshot).unwrap();
         assert!(
@@ -1110,7 +1103,7 @@ mod tests {
             "https://relay-very-long-three.example.com".to_owned(),
             "https://relay-very-long-four.example.com".to_owned(),
         ]);
-        let minimal_limit = serde_json::to_vec(&StagedPairingUpdate {
+        let minimal_limit = serde_json::to_vec(&PairingUpdate {
             direct: DirectListenerOffer::OpenUnavailable { hostnames: None },
             relays: vec![],
             offer: None,

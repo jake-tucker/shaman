@@ -242,7 +242,7 @@ fn serving_lines(state: &TuiState, width: u16, theme: &Theme) -> Vec<Line<'stati
         &state.settings().serving,
         ways.listener,
         Some(state.model.peers().len()),
-        false,
+        true,
     );
     let mut meta = format!("LAN discovery: {}", discovery.words());
     if !state.settings().serving.hostnames.is_empty() {

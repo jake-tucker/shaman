@@ -445,8 +445,8 @@ async fn offer_invite(State(state): State<AppState>, request: Request) -> Respon
     if has_direct_extras && !settings.listener {
         return answer(InviteOfferAnswer::Failed {
             serving: None,
-            message: "the Serving listener is off, so an Invite offers no direct hostnames or \
-                      manual addresses; offer the Relays it Serves through, or turn the listener \
+            message: "the serving listener is off, so an invite offers no direct hostnames or \
+                      manual addresses; offer the relays it serves through, or turn the listener \
                       on"
             .to_owned(),
             identity_problem: None,
@@ -492,7 +492,16 @@ async fn offer_invite(State(state): State<AppState>, request: Request) -> Respon
         match addresses_offered(&state, &listener, prepared.not_adopted.as_ref()).await {
             Ok(addresses) => ways = addresses,
             Err(why) => {
-                if configured_hostnames.is_empty() {
+                // Only quiet `NoAddress` / `ListenerLoopback` when configured
+                // hostnames provide the direct way; always surface overflow
+                // (> 64 IPs), interface scan failures (`AddressesUnknown`), and
+                // listener failures so they are never silently omitted.
+                let quiet_for_hostnames = !configured_hostnames.is_empty()
+                    && matches!(
+                        why,
+                        WayLeftOut::NoAddress | WayLeftOut::ListenerLoopback { .. }
+                    );
+                if !quiet_for_hostnames {
                     left_out.push(why);
                 }
             }

@@ -386,7 +386,7 @@ impl Remotes {
         turned: &[String],
         workspaces: &BTreeMap<String, RememberedWorkspace>,
     ) -> Self {
-        let initial_discovery = BrowsingDiscoveryState::StagedOff;
+        let initial_discovery = BrowsingDiscoveryState::Idle;
         let remotes = Self {
             redeemer,
             relays,

@@ -36,12 +36,13 @@ use uuid::Uuid;
 
 use super::{
     Behind, BoxError, DirectAddressPolicy, DirectDialLimits, DirectEndpointKey, DirectIpOffer,
-    EnrollmentPhase, EnrollmentRequest, FORWARDED_AUTHOR_PROOF_HEADER, FORWARDED_PEER_HEADER,
-    GivenRelays, HostResolver, HostnameKey, Identity, IdentityMaterial, IpProvenance, Keepalive,
-    OsHostResolver, PAIRING_ANSWER_BUDGET, PAIRING_UPDATES_PATH, PAIRING_WITHDRAWAL_PATH,
-    PEER_API_PREFIX, PairingFailure, PairingHealth, PairingProtocol, PairingUpdateStream,
-    PairingUpdateStreamError, ParsedInvite, RelayWays, STREAMS_AT_ONCE, StagedDirectWay, StagedWay,
-    StoredDirectWays, ToldOffer, TransportSupport, WslTransport, author_header,
+    EnrollmentPhase, EnrollmentRequest, EnrollmentResponse, FORWARDED_AUTHOR_PROOF_HEADER,
+    FORWARDED_PEER_HEADER, GivenRelays, HostResolver, HostnameKey, Identity, IdentityMaterial,
+    IpProvenance, Keepalive, OsHostResolver, PAIRING_ANSWER_BUDGET, PAIRING_UPDATES_PATH,
+    PAIRING_WITHDRAWAL_PATH, PEER_API_PREFIX, PairingFailure, PairingHealth, PairingProtocol,
+    PairingUpdate, PairingUpdateStream, PairingUpdateStreamError, ParsedInvite, RelayWays,
+    STREAMS_AT_ONCE, StagedDirectWay, StagedWay, StoredDirectWays, ToldOffer, TransportSupport,
+    WslTransport, author_header,
     client::{
         Answer, AnswerBody, Answered, AttemptFailures, CheckedConnection, DeliveryDecision,
         DeliveryPolicy, DirectProxies, Following, NoAnswer, PairingHttpClient, PinnedTls,
@@ -49,9 +50,7 @@ use super::{
         dial_enrollment_staged, first_answer, first_answer_staged_with_policy, next_observation,
     },
     compression::{self, Gunzipped},
-    discovery::{
-        DiscoveryInstance, DiscoverySecret, StagedEnrollmentResponse, StagedPairingUpdate,
-    },
+    discovery::{DiscoveryInstance, DiscoverySecret},
     discovery_store::{DiscoveryApplyOutcome, MatchedRemoteDiscovery, RemoteDiscoveryStore},
     internal_pairing_failure,
     lan_discovery::{
@@ -348,7 +347,7 @@ pub struct Redeemer {
     /// or not that changes what it last said.
     grants_said: Arc<watch::Sender<u64>>,
     /// How many times each Pairing has told its Grant over the live stream
-    /// (`OFFERED_RELAYS_PATH`): a `/health` probe begun before a live update
+    /// (`PAIRING_UPDATES_PATH`): a `/health` probe begun before a live update
     /// cannot overwrite what that stream told.
     grants_told: Arc<StdMutex<HashMap<PairingKey, u64>>>,
     /// Monotonic observation clock shared with every [`PairingHttpClient`] made
@@ -813,7 +812,7 @@ impl Redeemer {
         })
     }
 
-    /// Validates and applies a staged authenticated [`StagedPairingUpdate`] to
+    /// Validates and applies an authenticated [`PairingUpdate`] to
     /// `followed`, fencing every mutation by client, pin, identity, pairing,
     /// network, grant, and stream generation (Spec #1168, ADR-0119, #507).
     ///
@@ -834,7 +833,7 @@ impl Redeemer {
         &self,
         followed: &mut StoredRemote,
         fence: &mut PairingUpdateFence,
-        update: &StagedPairingUpdate,
+        update: &PairingUpdate,
         spoken: u32,
     ) -> PairingUpdateApplyOutcome {
         if validate_pairing_update(update).is_err() {
@@ -1207,14 +1206,11 @@ impl Redeemer {
         changed
     }
 
-    /// Consumes the staged authenticated NDJSON `GET /v1/pairing/updates`
-    /// stream over `client`, validating every snapshot within the 64 KiB line
-    /// bound, enforcing all seven fence axes, reconciling direct/relay/grant/
+    /// Consumes the authenticated NDJSON `GET /v1/pairing/updates` stream over
+    /// `client`, validating every snapshot within the 64 KiB line bound,
+    /// enforcing all seven fence axes, reconciling direct/relay/grant/
     /// discovery/transport state, notifying pair-back hooks, and coalescing
     /// active direct retries on changed offers.
-    ///
-    /// Staged internally until cutover (#1177); the live floor-147 `follow_told`
-    /// path stays on `GET /v1/pairing/offered-relays`.
     pub async fn follow_staged_pairing_updates(
         &self,
         remote: &mut StoredRemote,
@@ -1347,8 +1343,8 @@ impl Redeemer {
             .get(PairingKey::of(&remote))
     }
 
-    /// Applies the optional [`DiscoverySecret`] carried by a staged
-    /// authenticated `Commit` response, fenced by `identity_epoch`,
+    /// Applies the optional [`DiscoverySecret`] carried by an authenticated
+    /// `Commit` response, fenced by `identity_epoch`,
     /// `(remote.server_pin, remote.generation)`, active withdrawal state, and
     /// monotonic `update_seq`.
     pub fn apply_staged_commit_discovery(
@@ -1356,7 +1352,7 @@ impl Redeemer {
         remote: &StoredRemote,
         identity_epoch: u64,
         update_seq: u64,
-        response: &StagedEnrollmentResponse,
+        response: &EnrollmentResponse,
     ) -> DiscoveryApplyOutcome {
         self.apply_discovery_secret(
             remote,
@@ -1366,8 +1362,8 @@ impl Redeemer {
         )
     }
 
-    /// Applies the optional [`DiscoverySecret`] carried by a staged
-    /// authenticated `PairingUpdate`, fenced by `identity_epoch`,
+    /// Applies the optional [`DiscoverySecret`] carried by an authenticated
+    /// [`PairingUpdate`], fenced by `identity_epoch`,
     /// `(remote.server_pin, remote.generation)`, active withdrawal state, and
     /// monotonic `update_seq`.
     pub fn apply_staged_update_discovery(
@@ -1375,7 +1371,7 @@ impl Redeemer {
         remote: &StoredRemote,
         identity_epoch: u64,
         update_seq: u64,
-        update: &StagedPairingUpdate,
+        update: &PairingUpdate,
     ) -> DiscoveryApplyOutcome {
         self.apply_discovery_secret(
             remote,
@@ -1705,23 +1701,99 @@ impl Redeemer {
         &self,
         remote_name: &str,
     ) -> LanSuspendedProbeOutcome {
+        self.probe_remote_via_lan(remote_name, LanProbeMode::Suspended)
+            .await
+    }
+
+    /// Runs ONE coalesced, bounded, interface-confined LAN recovery probe for a
+    /// non-suspended Remote that is currently [`RemoteStatus::Unavailable`]
+    /// (for example a relay-less Remote whose LAN IP changed — ADR-0120,
+    /// #1175).
+    ///
+    /// Guarantees:
+    /// - NEVER probes idle [`RemoteStatus::Available`] remotes or remotes that
+    ///   already have a standing direct or Relay connection.
+    /// - Shares the per-client coalesced probe latch and 4-attempt direct
+    ///   concurrency budget with [`Self::probe_suspended_remote_via_lan`].
+    /// - Installs a winning LAN carrier strictly in memory (never persisting to
+    ///   `remotes.json`), marks the Remote [`RemoteStatus::Available`], and
+    ///   opens `GET /v1/pairing/updates` over it so authoritative addresses
+    ///   refresh immediately.
+    pub async fn probe_unreachable_remote_via_lan(
+        &self,
+        remote_name: &str,
+    ) -> LanSuspendedProbeOutcome {
+        self.probe_remote_via_lan(remote_name, LanProbeMode::Unreachable)
+            .await
+    }
+
+    /// Shared recovery dispatch invoked by both desktop `LanBrowser` and thin
+    /// client `LanDiscoveryController` when a fresh interface-confined LAN
+    /// match arrives for `remote_name` (ADR-0120, #1174, #1175, #1177).
+    ///
+    /// - If the Remote's direct ways are suspended (`Closed`), runs one bounded
+    ///   LAN probe in [`LanProbeMode::Suspended`].
+    /// - Else if the Remote is actively using a Relay, triggers one coalesced
+    ///   background direct retry pass.
+    /// - Else if the Remote is [`RemoteStatus::Unavailable`], runs one bounded
+    ///   LAN probe in [`LanProbeMode::Unreachable`].
+    /// - Never probes idle [`RemoteStatus::Available`] Remotes.
+    pub async fn recover_remote_on_lan_match(&self, remote_name: &str) -> LanRecoveryDispatch {
+        if self.is_direct_suspended(remote_name) {
+            let outcome = self
+                .probe_remote_via_lan(remote_name, LanProbeMode::Suspended)
+                .await;
+            return LanRecoveryDispatch::Probed {
+                mode: LanProbeMode::Suspended,
+                outcome,
+            };
+        }
+        if self.trigger_lan_upgrade_on_active_relay(remote_name) {
+            return LanRecoveryDispatch::ActiveRelayRetryStarted;
+        }
+        if self.is_remote_unavailable(remote_name) {
+            let outcome = self
+                .probe_remote_via_lan(remote_name, LanProbeMode::Unreachable)
+                .await;
+            return LanRecoveryDispatch::Probed {
+                mode: LanProbeMode::Unreachable,
+                outcome,
+            };
+        }
+        LanRecoveryDispatch::Idle
+    }
+
+    fn lan_probe_target(&self, stored: &StoredRemote, mode: LanProbeMode) -> bool {
+        if stored.uncommitted || self.is_withdrawing(stored) {
+            return false;
+        }
+        match mode {
+            LanProbeMode::Suspended => {
+                stored.remote.status != RemoteStatus::Revoked && stored.direct_ways_suspended()
+            }
+            LanProbeMode::Unreachable => {
+                stored.remote.status == RemoteStatus::Unavailable && !stored.direct_ways_suspended()
+            }
+        }
+    }
+
+    /// Shared bounded, coalesced, interface-confined LAN recovery probe for
+    /// both [`LanProbeMode::Suspended`] and [`LanProbeMode::Unreachable`].
+    pub async fn probe_remote_via_lan(
+        &self,
+        remote_name: &str,
+        mode: LanProbeMode,
+    ) -> LanSuspendedProbeOutcome {
         let Some(remote) = self
             .remotes
             .read()
             .expect("Remote record lock is not poisoned")
             .iter()
-            .find(|stored| {
-                !stored.uncommitted
-                    && stored.remote.name == remote_name
-                    && stored.remote.status != RemoteStatus::Revoked
-            })
+            .find(|stored| stored.remote.name == remote_name && self.lan_probe_target(stored, mode))
             .cloned()
         else {
             return LanSuspendedProbeOutcome::NotEligible;
         };
-        if self.is_withdrawing(&remote) || !remote.direct_ways_suspended() {
-            return LanSuspendedProbeOutcome::NotEligible;
-        }
         let lan_candidates = self.fresh_lan_candidates_for(&remote);
         if lan_candidates.is_empty() {
             return LanSuspendedProbeOutcome::NoFreshCandidates;
@@ -1729,17 +1801,30 @@ impl Redeemer {
         let Ok(client) = self.pairing_client(&remote).await else {
             return LanSuspendedProbeOutcome::NotEligible;
         };
+        if mode == LanProbeMode::Unreachable {
+            let dial_input = self.staged_dial_input_for(&remote);
+            let active_relays: Vec<Way> = remote
+                .dialling_order(self.timings.direct_address_policy)
+                .into_iter()
+                .filter(|way| matches!(way, Way::Relay(_)))
+                .collect();
+            if client.has_standing_direct_for_input(&dial_input)
+                || client.has_standing_relay(&active_relays)
+            {
+                return LanSuspendedProbeOutcome::NotEligible;
+            }
+        }
 
-        // Coalesce concurrent suspended-listener probes for this Remote:
-        // only ONE bounded probe runs at a time per client. If a fresh LAN
-        // match arrives mid-probe (for example IPv4/IPv6 or a second interface
-        // delivered separately), latch ONE coalesced follow-up pass so the
-        // newer candidate is not lost if the current pass fails.
-        struct SuspendedLanProbeGuard {
+        // Coalesce concurrent recovery probes for this Remote: only ONE bounded
+        // probe runs at a time per client. If a fresh LAN match arrives
+        // mid-probe (for example IPv4/IPv6 or a second interface delivered
+        // separately), latch ONE coalesced follow-up pass so the newer
+        // candidate is not lost if the current pass fails.
+        struct LanProbeGuard {
             state: Arc<StdMutex<crate::client::SuspendedLanProbeState>>,
             released: bool,
         }
-        impl Drop for SuspendedLanProbeGuard {
+        impl Drop for LanProbeGuard {
             fn drop(&mut self) {
                 if self.released {
                     return;
@@ -1747,7 +1832,7 @@ impl Redeemer {
                 let mut state = self
                     .state
                     .lock()
-                    .expect("suspended LAN probe state lock is not poisoned");
+                    .expect("LAN probe state lock is not poisoned");
                 state.in_flight = false;
                 state.pending_followup = false;
             }
@@ -1756,7 +1841,7 @@ impl Redeemer {
             let mut state = client
                 .suspended_lan_probe
                 .lock()
-                .expect("suspended LAN probe state lock is not poisoned");
+                .expect("LAN probe state lock is not poisoned");
             if state.in_flight {
                 state.pending_followup = true;
                 return LanSuspendedProbeOutcome::AlreadyInFlight;
@@ -1764,7 +1849,7 @@ impl Redeemer {
             state.in_flight = true;
             state.pending_followup = false;
         }
-        let mut probe_guard = SuspendedLanProbeGuard {
+        let mut probe_guard = LanProbeGuard {
             state: Arc::clone(&client.suspended_lan_probe),
             released: false,
         };
@@ -1852,18 +1937,35 @@ impl Redeemer {
                                     winner.carrier.give_up();
                                     return LanSuspendedProbeOutcome::Superseded;
                                 }
-                                // Install ephemerally in memory ONLY; saved direct
-                                // ways remain suspended until an authenticated
-                                // `PairingUpdate` confirms reopening!
+                                // Install ephemerally in memory ONLY; NEVER persist
+                                // ephemeral LAN candidates to `remotes.json`.
                                 client.install_standing_lan(lan_key, winner.carrier.clone());
                                 self.recovered_lan_clients
                                     .lock()
                                     .expect("recovered LAN clients lock is not poisoned")
                                     .insert(PairingKey::of(&pass_remote), Arc::clone(&client));
-                                // Open `GET /v1/pairing/updates` over the proved LAN
-                                // carrier so an authenticated `Open` snapshot lands
-                                // promptly without waiting for a separate user action.
-                                self.keep_up_with(&pass_remote, &client);
+                                match mode {
+                                    LanProbeMode::Suspended => {
+                                        // Saved direct ways remain suspended until an
+                                        // authenticated `PairingUpdate` confirms
+                                        // reopening; open `GET /v1/pairing/updates`
+                                        // over the proved LAN carrier immediately.
+                                        self.keep_up_with(&pass_remote, &client);
+                                    }
+                                    LanProbeMode::Unreachable => {
+                                        // Mark Available (without persisting the
+                                        // ephemeral LAN way) and open
+                                        // `GET /v1/pairing/updates` over it.
+                                        let _ = self.answered(
+                                            &pass_remote,
+                                            &client,
+                                            Way::Direct(lan_key.tcp_socket_addr()),
+                                            None,
+                                            RemoteStatus::Available,
+                                            observation,
+                                        );
+                                    }
+                                }
                                 LanSuspendedProbeOutcome::Proved {
                                     candidate: lan_key,
                                     health: Box::new(health),
@@ -1915,7 +2017,7 @@ impl Redeemer {
                 let mut state = client
                     .suspended_lan_probe
                     .lock()
-                    .expect("suspended LAN probe state lock is not poisoned");
+                    .expect("LAN probe state lock is not poisoned");
                 if !followup_used && state.pending_followup {
                     state.pending_followup = false;
                     true
@@ -1939,289 +2041,12 @@ impl Redeemer {
                 .expect("Remote record lock is not poisoned")
                 .iter()
                 .find(|stored| {
-                    !stored.uncommitted
-                        && same_pairing(stored, &current_remote)
-                        && stored.remote.status != RemoteStatus::Revoked
+                    same_pairing(stored, &current_remote) && self.lan_probe_target(stored, mode)
                 })
                 .cloned()
             else {
                 return outcome;
             };
-            if self.is_withdrawing(&refreshed_remote) || !refreshed_remote.direct_ways_suspended() {
-                return outcome;
-            }
-            let refreshed_candidates = self.fresh_lan_candidates_for(&refreshed_remote);
-            if refreshed_candidates.is_empty() {
-                return outcome;
-            }
-            current_remote = refreshed_remote;
-            current_candidates = refreshed_candidates;
-        }
-    }
-
-    /// Runs ONE coalesced, bounded, interface-confined LAN recovery probe for a
-    /// non-suspended Remote that is currently [`RemoteStatus::Unavailable`]
-    /// (for example a relay-less Remote whose LAN IP changed — ADR-0120,
-    /// #1175).
-    ///
-    /// Guarantees:
-    /// - NEVER probes idle [`RemoteStatus::Available`] remotes or remotes that
-    ///   already have a standing direct or Relay connection.
-    /// - Shares the per-client coalesced probe latch and 4-attempt direct
-    ///   concurrency budget with [`Self::probe_suspended_remote_via_lan`].
-    /// - Installs a winning LAN carrier strictly in memory (never persisting to
-    ///   `remotes.json`), marks the Remote [`RemoteStatus::Available`], and
-    ///   opens `GET /v1/pairing/updates` over it so authoritative addresses
-    ///   refresh immediately.
-    pub async fn probe_unreachable_remote_via_lan(
-        &self,
-        remote_name: &str,
-    ) -> LanSuspendedProbeOutcome {
-        let Some(remote) = self
-            .remotes
-            .read()
-            .expect("Remote record lock is not poisoned")
-            .iter()
-            .find(|stored| {
-                !stored.uncommitted
-                    && stored.remote.name == remote_name
-                    && stored.remote.status == RemoteStatus::Unavailable
-            })
-            .cloned()
-        else {
-            return LanSuspendedProbeOutcome::NotEligible;
-        };
-        if self.is_withdrawing(&remote) || remote.direct_ways_suspended() {
-            return LanSuspendedProbeOutcome::NotEligible;
-        }
-        let lan_candidates = self.fresh_lan_candidates_for(&remote);
-        if lan_candidates.is_empty() {
-            return LanSuspendedProbeOutcome::NoFreshCandidates;
-        }
-        let Ok(client) = self.pairing_client(&remote).await else {
-            return LanSuspendedProbeOutcome::NotEligible;
-        };
-        let dial_input = self.staged_dial_input_for(&remote);
-        let active_relays: Vec<Way> = remote
-            .dialling_order(self.timings.direct_address_policy)
-            .into_iter()
-            .filter(|way| matches!(way, Way::Relay(_)))
-            .collect();
-        if client.has_standing_direct_for_input(&dial_input)
-            || client.has_standing_relay(&active_relays)
-        {
-            return LanSuspendedProbeOutcome::NotEligible;
-        }
-
-        struct UnreachableLanProbeGuard {
-            state: Arc<StdMutex<crate::client::SuspendedLanProbeState>>,
-            released: bool,
-        }
-        impl Drop for UnreachableLanProbeGuard {
-            fn drop(&mut self) {
-                if self.released {
-                    return;
-                }
-                let mut state = self
-                    .state
-                    .lock()
-                    .expect("suspended LAN probe state lock is not poisoned");
-                state.in_flight = false;
-                state.pending_followup = false;
-            }
-        }
-        {
-            let mut state = client
-                .suspended_lan_probe
-                .lock()
-                .expect("suspended LAN probe state lock is not poisoned");
-            if state.in_flight {
-                state.pending_followup = true;
-                return LanSuspendedProbeOutcome::AlreadyInFlight;
-            }
-            state.in_flight = true;
-            state.pending_followup = false;
-        }
-        let mut probe_guard = UnreachableLanProbeGuard {
-            state: Arc::clone(&client.suspended_lan_probe),
-            released: false,
-        };
-
-        let mut client_interest = client.interest.subscribe();
-        let mut followup_used = false;
-        let mut current_remote = remote;
-        let mut current_candidates = lan_candidates;
-
-        loop {
-            let probe_network_gen = self.network_generation();
-            let probe_browse_gen = self.lan_discovery_cache.browse_generation();
-            let observation = client.next_observation();
-            let deadline = tokio::time::Instant::now() + client.dialer.handshake_timeout;
-            let (wanted_tx, wanted_rx) = watch::channel(());
-
-            let permits = client
-                .direct_attempt_permits(self.direct_dial_limits.max_concurrent_direct_attempts);
-            let pass_remote = current_remote.clone();
-            let pass_candidates = current_candidates;
-            let probing = async {
-                let winner = crate::dial_staged_input_with_permits(
-                    crate::StagedDialInput::lan_only(pass_candidates),
-                    client.tls.clone(),
-                    client.dialer.clone(),
-                    Arc::clone(&self.host_resolver),
-                    self.direct_dial_limits,
-                    crate::Wanted(wanted_rx),
-                    Some(permits),
-                )
-                .await;
-                let winner = match winner {
-                    Ok(winner) => winner,
-                    Err(failed) => {
-                        return LanSuspendedProbeOutcome::Unreached(failed.failures);
-                    }
-                };
-                let Some(lan_key) = winner.lan_candidate else {
-                    winner.carrier.give_up();
-                    return LanSuspendedProbeOutcome::Unreached(AttemptFailures::default());
-                };
-
-                let mut health_req = Request::get("/health")
-                    .body(RequestBody::default())
-                    .expect("health request is well formed");
-                health_req.headers_mut().extend(self.protocol.stated());
-                match winner.carrier.clone().send(health_req).await {
-                    Ok(response) if response.status() == StatusCode::UNAUTHORIZED => {
-                        let revoked = self.record_authenticated_revocation(
-                            &pass_remote,
-                            &winner.carrier.server,
-                            None,
-                            observation,
-                        );
-                        winner.carrier.give_up();
-                        if revoked {
-                            self.hooked(|hooks| hooks.refused(self, pass_remote.server_pin));
-                        }
-                        LanSuspendedProbeOutcome::Revoked
-                    }
-                    Ok(response)
-                        if response.status().is_success()
-                            && self.protocol.speaks_with_stated(response.headers()) =>
-                    {
-                        match small_answer::<PairingHealth>(response).await {
-                            Some(health) if self.protocol.speaks_with(health.protocol_version) => {
-                                let still_valid = self.network_generation() == probe_network_gen
-                                    && self.lan_discovery_cache.browse_generation()
-                                        == probe_browse_gen
-                                    && !self.is_withdrawing(&pass_remote)
-                                    && self
-                                        .remotes
-                                        .read()
-                                        .expect("Remote record lock is not poisoned")
-                                        .iter()
-                                        .any(|stored| {
-                                            !stored.uncommitted
-                                                && same_pairing(stored, &pass_remote)
-                                                && stored.remote.status != RemoteStatus::Revoked
-                                        });
-                                if !still_valid {
-                                    winner.carrier.give_up();
-                                    return LanSuspendedProbeOutcome::Superseded;
-                                }
-                                client.install_standing_lan(lan_key, winner.carrier.clone());
-                                self.recovered_lan_clients
-                                    .lock()
-                                    .expect("recovered LAN clients lock is not poisoned")
-                                    .insert(PairingKey::of(&pass_remote), Arc::clone(&client));
-                                // Mark Available (without persisting LAN way) and
-                                // open `GET /v1/pairing/updates` over it.
-                                let _ = self.answered(
-                                    &pass_remote,
-                                    &client,
-                                    Way::Direct(lan_key.tcp_socket_addr()),
-                                    None,
-                                    RemoteStatus::Available,
-                                    observation,
-                                );
-                                LanSuspendedProbeOutcome::Proved {
-                                    candidate: lan_key,
-                                    health: Box::new(health),
-                                    carrier: Box::new(winner.carrier),
-                                }
-                            }
-                            _ => {
-                                winner.carrier.give_up();
-                                LanSuspendedProbeOutcome::IncompatibleOrRejected
-                            }
-                        }
-                    }
-                    Ok(_) | Err(_) => {
-                        winner.carrier.give_up();
-                        LanSuspendedProbeOutcome::IncompatibleOrRejected
-                    }
-                }
-            };
-
-            let (outcome, client_dropped) = tokio::select! {
-                biased;
-                () = async { while client_interest.changed().await.is_ok() {} } => {
-                    drop(wanted_tx);
-                    (LanSuspendedProbeOutcome::Superseded, true)
-                }
-                timed = tokio::time::timeout_at(deadline, probing) => {
-                    drop(wanted_tx);
-                    (
-                        timed.unwrap_or_else(|_| LanSuspendedProbeOutcome::Unreached(AttemptFailures::default())),
-                        false,
-                    )
-                }
-            };
-
-            if client_dropped
-                || matches!(
-                    outcome,
-                    LanSuspendedProbeOutcome::Proved { .. } | LanSuspendedProbeOutcome::Revoked
-                )
-            {
-                return outcome;
-            }
-
-            let run_followup = {
-                let mut state = client
-                    .suspended_lan_probe
-                    .lock()
-                    .expect("suspended LAN probe state lock is not poisoned");
-                if !followup_used && state.pending_followup {
-                    state.pending_followup = false;
-                    true
-                } else {
-                    state.in_flight = false;
-                    state.pending_followup = false;
-                    probe_guard.released = true;
-                    false
-                }
-            };
-            if !run_followup {
-                return outcome;
-            }
-            followup_used = true;
-
-            let Some(refreshed_remote) = self
-                .remotes
-                .read()
-                .expect("Remote record lock is not poisoned")
-                .iter()
-                .find(|stored| {
-                    !stored.uncommitted
-                        && same_pairing(stored, &current_remote)
-                        && stored.remote.status == RemoteStatus::Unavailable
-                })
-                .cloned()
-            else {
-                return outcome;
-            };
-            if self.is_withdrawing(&refreshed_remote) || refreshed_remote.direct_ways_suspended() {
-                return outcome;
-            }
             let refreshed_candidates = self.fresh_lan_candidates_for(&refreshed_remote);
             if refreshed_candidates.is_empty() {
                 return outcome;
@@ -4706,8 +4531,31 @@ impl StoredRemote {
     }
 }
 
-/// Outcome of a bounded LAN discovery recovery probe while a Remote's direct
-/// ways are suspended (`StoredListenerState::Closed`) (ADR-0120, #1174).
+/// Mode parameterizing the shared interface-confined LAN recovery probe.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LanProbeMode {
+    /// Remote's direct ways are suspended (`StoredListenerState::Closed`).
+    Suspended,
+    /// Remote is non-suspended and [`RemoteStatus::Unavailable`] (e.g. a
+    /// relay-less Remote whose LAN IP changed).
+    Unreachable,
+}
+
+/// Outcome of [`Redeemer::recover_remote_on_lan_match`].
+#[derive(Debug)]
+pub enum LanRecoveryDispatch {
+    /// Active Relay connection started a bounded background direct retry pass.
+    ActiveRelayRetryStarted,
+    /// Suspended or unreachable Remote executed a bounded LAN recovery probe.
+    Probed {
+        mode: LanProbeMode,
+        outcome: LanSuspendedProbeOutcome,
+    },
+    /// Remote was idle/available or otherwise ineligible for opportunistic LAN probing.
+    Idle,
+}
+
+/// Outcome of a bounded LAN discovery recovery probe for a Remote (ADR-0120, #1174, #1175).
 pub enum LanSuspendedProbeOutcome {
     /// Fresh LAN candidate completed full pinned PQ mTLS 1.3 proof and
     /// returned a compatible authenticated `GET /health` response.
@@ -4740,6 +4588,27 @@ pub enum LanSuspendedProbeOutcome {
     Unreached(AttemptFailures),
 }
 
+impl std::fmt::Debug for LanSuspendedProbeOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Proved {
+                candidate, health, ..
+            } => f
+                .debug_struct("Proved")
+                .field("candidate", candidate)
+                .field("health", health)
+                .finish_non_exhaustive(),
+            Self::AlreadyInFlight => f.write_str("AlreadyInFlight"),
+            Self::NoFreshCandidates => f.write_str("NoFreshCandidates"),
+            Self::NotEligible => f.write_str("NotEligible"),
+            Self::Revoked => f.write_str("Revoked"),
+            Self::IncompatibleOrRejected => f.write_str("IncompatibleOrRejected"),
+            Self::Superseded => f.write_str("Superseded"),
+            Self::Unreached(failures) => f.debug_tuple("Unreached").field(failures).finish(),
+        }
+    }
+}
+
 /// Seven-axis fencing token binding a staged `PairingUpdate` stream or
 /// snapshot to one exact client, serving pin, local identity epoch, pairing
 /// generation, network generation, grant generation, and stream generation
@@ -4755,7 +4624,7 @@ pub struct PairingUpdateFence {
     pub stream_generation: u64,
 }
 
-/// Outcome of validating and applying a staged [`StagedPairingUpdate`] to a
+/// Outcome of validating and applying an authenticated [`PairingUpdate`] to a
 /// [`Redeemer`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PairingUpdateApplyOutcome {
@@ -8682,7 +8551,7 @@ mod tests {
     #[tokio::test]
     async fn late_discovery_update_after_authenticated_revocation_is_rejected_and_does_not_match() {
         use crate::{
-            discovery::{DiscoveryInstance, DiscoveryNonce, DiscoverySecret, StagedPairingUpdate},
+            discovery::{DiscoveryInstance, DiscoveryNonce, DiscoverySecret},
             protocol::PostureCeiling,
         };
 
@@ -8714,7 +8583,7 @@ mod tests {
         let beacon_s1 = DiscoveryInstance::for_announcement(&s1, &server_pin, nonce).encode();
         let beacon_s2 = DiscoveryInstance::for_announcement(&s2, &server_pin, nonce).encode();
 
-        let upd = |secret| StagedPairingUpdate {
+        let upd = |secret| PairingUpdate {
             direct: crate::DirectListenerOffer::Closed,
             relays: vec![],
             offer: None,
@@ -8959,7 +8828,7 @@ mod tests {
         let client = redeemer.pairing_client(&stored).await.ok().unwrap();
         let mut fence = redeemer.begin_update_stream(&stored, &client).unwrap();
         let secret = DiscoverySecret::from_bytes([0x66; 32]);
-        let closed_update = StagedPairingUpdate {
+        let closed_update = PairingUpdate {
             direct: crate::DirectListenerOffer::Closed,
             relays: vec![],
             offer: None,
@@ -9083,7 +8952,7 @@ mod tests {
         );
 
         // 3. Authenticated reopening (`PairingUpdate` with `Open`) lifts suspension and restores saved manual ways!
-        let open_update = StagedPairingUpdate {
+        let open_update = PairingUpdate {
             direct: crate::DirectListenerOffer::Open {
                 addresses: vec![],
                 hostnames: vec![],
@@ -9176,7 +9045,7 @@ mod tests {
         let client = redeemer.pairing_client(&stored).await.ok().unwrap();
         let mut fence = redeemer.begin_update_stream(&stored, &client).unwrap();
         let secret = DiscoverySecret::from_bytes([0x77; 32]);
-        let closed = StagedPairingUpdate {
+        let closed = PairingUpdate {
             direct: crate::DirectListenerOffer::Closed,
             relays: vec![],
             offer: None,
@@ -9315,7 +9184,7 @@ mod tests {
                 &stored,
                 epoch,
                 seq,
-                &StagedEnrollmentResponse::commit(
+                &EnrollmentResponse::commit(
                     "workstation".to_owned(),
                     PairingProtocol::CURRENT.version,
                     PeerGrant::new(
@@ -9554,7 +9423,7 @@ mod tests {
                 &stored,
                 epoch,
                 seq,
-                &StagedEnrollmentResponse::commit(
+                &EnrollmentResponse::commit(
                     "workstation".to_owned(),
                     PairingProtocol::CURRENT.version,
                     PeerGrant::new(
@@ -9752,7 +9621,7 @@ mod tests {
                 &stored,
                 epoch,
                 seq,
-                &StagedEnrollmentResponse::commit(
+                &EnrollmentResponse::commit(
                     "workstation".to_owned(),
                     PairingProtocol::CURRENT.version,
                     PeerGrant::new(
@@ -9943,7 +9812,7 @@ mod tests {
         let secret = DiscoverySecret::from_bytes([0xA7; 32]);
 
         // First update installs the same secret (no direct ways yet).
-        let init_update = StagedPairingUpdate {
+        let init_update = PairingUpdate {
             direct: crate::DirectListenerOffer::Open {
                 addresses: vec![],
                 hostnames: vec![],
@@ -9995,7 +9864,7 @@ mod tests {
         // (with the same discovery_secret): the changed-offer retry MUST NOT drop
         // the cached fresh LAN candidate — it must race the LAN candidate ahead
         // of the unproven stalled IP and promote `standing_direct_lan`!
-        let changed_update = StagedPairingUpdate {
+        let changed_update = PairingUpdate {
             direct: crate::DirectListenerOffer::Open {
                 addresses: vec![
                     DirectIpOffer::from_socket_addr(
@@ -10268,7 +10137,7 @@ mod tests {
         let client = redeemer.pairing_client(&stored).await.ok().unwrap();
         let mut fence = redeemer.begin_update_stream(&stored, &client).unwrap();
         let secret = DiscoverySecret::from_bytes([0x6E; 32]);
-        let closed_update = StagedPairingUpdate {
+        let closed_update = PairingUpdate {
             direct: crate::DirectListenerOffer::Closed,
             relays: vec![],
             offer: None,
@@ -10388,7 +10257,7 @@ mod tests {
         // 4. An authenticated reopening PairingUpdate on the active stream
         //    releases the strong recovered_lan_clients entry cleanly.
         let mut fence = redeemer.begin_update_stream(&stored, &client).unwrap();
-        let reopen_update = StagedPairingUpdate {
+        let reopen_update = PairingUpdate {
             direct: crate::DirectListenerOffer::Open {
                 addresses: vec![
                     DirectIpOffer::from_socket_addr(
@@ -10428,6 +10297,162 @@ mod tests {
         );
 
         stall_task.abort();
+        redeemer.shutdown().await;
+    }
+
+    /// ADR-0120 / #1175 / #1177: `recover_remote_on_lan_match` must recover a
+    /// non-suspended relay-less `Unavailable` Remote via a fresh LAN match
+    /// (marking it `Available`, installing the LAN carrier in memory only, and
+    /// never persisting the LAN IP to `remotes.json`), while remaining `Idle`
+    /// for an `Available` Remote.
+    #[tokio::test]
+    async fn recover_remote_on_lan_match_recovers_unreachable_relayless_remote_without_probing_idle_available_remote()
+     {
+        use std::net::Ipv4Addr;
+        use std::sync::atomic::AtomicUsize;
+
+        use crate::{
+            DirectAddressPolicy, ObservedLanService,
+            discovery::{DiscoveryInstance, DiscoveryNonce, DiscoverySecret},
+            lan_discovery::{DiscoveryInterface, IpPrefix},
+        };
+
+        let data = tempfile::tempdir().unwrap();
+        let serving = IdentityMaterial::fresh();
+        let health_hits = Arc::new(AtomicUsize::new(0));
+        let hits_for_server = Arc::clone(&health_hits);
+        let working_way = answering_at(&serving, move |request| {
+            let hits = Arc::clone(&hits_for_server);
+            async move {
+                let base = http::Response::builder().header(
+                    PAIRING_PROTOCOL_HEADER,
+                    PairingProtocol::CURRENT.header_value(),
+                );
+                if request.uri().path() == "/health" {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    return base
+                        .status(StatusCode::OK)
+                        .header(http::header::CONTENT_TYPE, "application/json")
+                        .body(Full::new(health_ok_json()))
+                        .unwrap();
+                }
+                base.status(StatusCode::NOT_FOUND)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap()
+            }
+        })
+        .await;
+        let Way::Direct(working_addr) = working_way else {
+            panic!("expected direct LAN server");
+        };
+
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let timings = RedeemerTimings {
+            handshake_timeout: tokio::time::Duration::from_millis(200),
+            direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
+            ..RedeemerTimings::default()
+        };
+        let redeemer = holding(
+            Redeemer::new(
+                data.path(),
+                PairingProtocol::CURRENT,
+                Arc::new(GivenIdentity(IdentityMaterial::fresh())),
+                timings,
+            )
+            .unwrap()
+            .with_direct_proxies(crate::DirectProxies::given("", "*")),
+            &serving,
+            Way::Direct(dead_addr),
+        );
+
+        let stored = redeemer.stored_remote("workstation").ok().unwrap();
+        let secret = DiscoverySecret::from_bytes([0x4B; 32]);
+        let seq = redeemer.next_discovery_update_seq();
+        let commit = EnrollmentResponse::commit(
+            "workstation".to_owned(),
+            PairingProtocol::CURRENT.version,
+            PeerGrant::new(
+                [PeerCapability::SessionsRead],
+                crate::protocol::PostureCeiling::Ask,
+            )
+            .into(),
+            Some(secret.clone()),
+        );
+        redeemer.apply_staged_commit_discovery(&stored, redeemer.identity_epoch(), seq, &commit);
+
+        let browse_gen = redeemer.lan_discovery_cache().browse_generation();
+        let inst = DiscoveryInstance::for_announcement(
+            &secret,
+            &serving.fingerprint(),
+            DiscoveryNonce::from_bytes([0x99; 16]),
+        );
+        let iface = DiscoveryInterface {
+            index: 1,
+            name: "lo0".to_owned(),
+            on_link_prefixes: vec![IpPrefix::v4(Ipv4Addr::LOCALHOST, 8).unwrap()],
+        };
+        let ingest = redeemer.ingest_lan_discovery(&ObservedLanService {
+            instance_name: inst.encode(),
+            tcp_port: working_addr.port(),
+            udp_port: None,
+            addresses: vec![working_addr.ip()],
+            interface: iface,
+            ttl: tokio::time::Duration::from_secs(120),
+            browse_generation: browse_gen,
+        });
+        assert_eq!(ingest.admitted, 1);
+
+        // 1. While the Remote is Available (idle), recover_remote_on_lan_match
+        //    must NOT probe it.
+        assert!(matches!(
+            redeemer.recover_remote_on_lan_match("workstation").await,
+            LanRecoveryDispatch::Idle
+        ));
+        assert_eq!(health_hits.load(Ordering::SeqCst), 0);
+
+        // 2. Mark the relay-less Remote Unavailable and verify fresh LAN recovery.
+        redeemer.record_remote_state(
+            &stored,
+            RemoteStatus::Unavailable,
+            None,
+            None,
+            redeemer.observations.fetch_add(1, Ordering::AcqRel) + 1,
+        );
+        redeemer
+            .pairing_client(&stored)
+            .await
+            .ok()
+            .unwrap()
+            .clear_standing_lan();
+
+        match redeemer.recover_remote_on_lan_match("workstation").await {
+            LanRecoveryDispatch::Probed {
+                mode: LanProbeMode::Unreachable,
+                outcome: LanSuspendedProbeOutcome::Proved { candidate, .. },
+            } => {
+                assert_eq!(candidate.tcp_socket_addr(), working_addr);
+            }
+            other => panic!("expected Probed(Unreachable, Proved), got {other:?}"),
+        }
+        assert!(health_hits.load(Ordering::SeqCst) >= 1);
+        assert_eq!(
+            redeemer
+                .stored_remote("workstation")
+                .ok()
+                .unwrap()
+                .remote
+                .status,
+            RemoteStatus::Available
+        );
+        let persisted = std::fs::read_to_string(data.path().join(REMOTES_FILE)).unwrap();
+        assert!(
+            !persisted.contains(&working_addr.port().to_string()),
+            "ephemeral LAN recovery endpoint must never persist to remotes.json: {persisted}"
+        );
+
         redeemer.shutdown().await;
     }
 }

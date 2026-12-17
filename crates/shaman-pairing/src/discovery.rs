@@ -22,7 +22,7 @@ use shaman_identity::Fingerprint;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
 
-pub use crate::updates::{PairingUpdate, StagedPairingUpdate};
+pub use crate::updates::PairingUpdate;
 
 /// DNS-SD service type advertised and browsed on the local network (ADR-0120).
 pub const DISCOVERY_SERVICE_TYPE: &str = "_shaman._tcp.local.";
@@ -506,13 +506,6 @@ impl DiscoveryInstance {
     }
 }
 
-/// Compatibility alias for internal tests written during Phase 1 staging:
-/// the live [`crate::EnrollmentResponse`] now carries `discovery_secret`
-/// directly on successful `Commit` (ADR-0120, #1177).
-pub type StagedEnrollmentResponse = crate::EnrollmentResponse;
-
-// `PairingUpdate` / `StagedPairingUpdate` live in `crate::updates` and are re-exported above.
-
 /// Encodes exactly 16 bytes into 26 lowercase unpadded RFC 4648 Base32 chars.
 fn encode_base32_16(bytes: &[u8; 16]) -> String {
     let mut out = String::with_capacity(DISCOVERY_LABEL_BASE32_LEN);
@@ -855,9 +848,9 @@ mod tests {
         let paused_grant = PeerGrant::new(Vec::<PeerCapability>::new(), PostureCeiling::Ask);
 
         // Prepare ALWAYS omits discovery_secret.
-        let prepare = StagedEnrollmentResponse::prepare(
+        let prepare = crate::EnrollmentResponse::prepare(
             "laptop".to_owned(),
-            147,
+            crate::protocol::PROTOCOL_VERSION,
             paused_grant.clone().into(),
         );
         assert!(prepare.discovery_secret.is_none());
@@ -866,20 +859,20 @@ mod tests {
         assert!(!prepare_json.contains(&secret_b64));
 
         // Commit includes discovery_secret (even for paused grant) and round-trips.
-        let commit = StagedEnrollmentResponse::commit(
+        let commit = crate::EnrollmentResponse::commit(
             "laptop".to_owned(),
-            147,
+            crate::protocol::PROTOCOL_VERSION,
             paused_grant.clone().into(),
             Some(secret.clone()),
         );
         let commit_json = serde_json::to_string(&commit).unwrap();
         assert!(commit_json.contains("discovery_secret"));
-        let decoded_commit: StagedEnrollmentResponse = serde_json::from_str(&commit_json).unwrap();
+        let decoded_commit: crate::EnrollmentResponse = serde_json::from_str(&commit_json).unwrap();
         assert_eq!(decoded_commit, commit);
         assert!(!format!("{commit:?}").contains(&secret_b64));
 
         // Authenticated update includes discovery_secret for paused peers too and redacts Debug.
-        let update = StagedPairingUpdate {
+        let update = PairingUpdate {
             direct: crate::updates::DirectListenerOffer::Closed,
             relays: vec!["https://relay.example.com".to_owned()],
             offer: None,
@@ -888,7 +881,7 @@ mod tests {
             transport_support: crate::updates::TransportSupport::empty(),
         };
         let update_json = serde_json::to_string(&update).unwrap();
-        let decoded_update: StagedPairingUpdate = serde_json::from_str(&update_json).unwrap();
+        let decoded_update: PairingUpdate = serde_json::from_str(&update_json).unwrap();
         assert_eq!(decoded_update, update);
         assert!(!format!("{update:?}").contains(&secret_b64));
 

@@ -95,8 +95,8 @@ Pairing floor cross-release harness: PASS
   Old binary:     v0.5.16 (protocol 148/floor 148)
   Current binary: v0.5.16 (protocol 148/floor 148)
   Preceding bin:  v0.5.15 (protocol 147/floor 147)
-  [PASS] old-peer -> current-server (797 ms): enrolment, unknown-way skip/refusal, health, live updates, listing, live SSE session, approval intervention, follow-up prompt
-  [PASS] current-peer -> old-server (749 ms): enrolment, unknown-way skip/refusal, health, live updates, listing, live SSE session, approval intervention, follow-up prompt
-  [PASS] preceding-peer -> current-server (1093 ms): refused as ahead, identity and grant preserved, healed without second ceremony
-  [PASS] current-peer -> preceding-server (1071 ms): refused as behind, identity and grant preserved, healed without second ceremony
+  [PASS] old-peer -> current-server (1104 ms): enrolment, unknown-way skip/refusal, health, live updates, listing, live SSE session, approval intervention, follow-up prompt
+  [PASS] current-peer -> old-server (1047 ms): enrolment, unknown-way skip/refusal, health, live updates, listing, live SSE session, approval intervention, follow-up prompt
+  [PASS] preceding-peer -> current-server (2576 ms): refused as ahead, pins/logins/grants/revocations/offers preserved, healed and settled offer without second ceremony
+  [PASS] current-peer -> preceding-server (3030 ms): refused as behind, pins/logins/grants/revocations/offers preserved, healed and settled offer without second ceremony
 ```

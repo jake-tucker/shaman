@@ -114,17 +114,17 @@ pub use reconnect::{
     RelayRecoveryBackoff, RemoteReconnectCoordinator,
 };
 pub use redeemer::{
-    AWAITED_AT_ONCE, Carried, ConnectionsChecked, Followed, LanSuspendedProbeOutcome,
-    PairingUpdateApplyOutcome, PairingUpdateFence, REMOTES_FILE, Redeemer, RedeemerHooks,
-    RedeemerTimings, Redemption, RemoteProbe, StoredMadeOffer, StoredRemote, WayStanding,
+    AWAITED_AT_ONCE, Carried, ConnectionsChecked, Followed, LanProbeMode, LanRecoveryDispatch,
+    LanSuspendedProbeOutcome, PairingUpdateApplyOutcome, PairingUpdateFence, REMOTES_FILE,
+    Redeemer, RedeemerHooks, RedeemerTimings, Redemption, RemoteProbe, StoredMadeOffer,
+    StoredRemote, WayStanding,
 };
 pub use speaking::{Behind, PairingProtocol, stated_version};
 pub use updates::{
     DirectHostnameOffer, DirectIpOffer, DirectListenerOffer, EncodedPairingUpdateLine,
     MAX_PAIRING_UPDATE_LINE_BYTES, PAIRING_UPDATES_PATH, PairingUpdate, PairingUpdateEncodeError,
-    PairingUpdateStream, PairingUpdateStreamError, PairingUpdateValidationError,
-    StagedPairingHealth, StagedPairingUpdate, StoredDirectWays, StoredListenerState,
-    TransportFeature, TransportSupport, encode_pairing_update_line,
+    PairingUpdateStream, PairingUpdateStreamError, PairingUpdateValidationError, StoredDirectWays,
+    StoredListenerState, TransportFeature, TransportSupport, encode_pairing_update_line,
     encode_pairing_update_line_with_limit, parse_pairing_update_line,
     parse_pairing_update_line_with_limit, validate_pairing_update,
 };
