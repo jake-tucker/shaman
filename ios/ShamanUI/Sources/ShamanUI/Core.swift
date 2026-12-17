@@ -33,7 +33,7 @@ public protocol DeviceCore: AnyObject, Sendable {
   func renameDevice(_ name: String) async throws(ActError)
 
   /// Sets how interactive HTML visuals are displayed on this device (`Interactive`, `OnDemand`, or `Static`),
-  /// persisted in the thin-client core directory (never `UserDefaults`).
+  /// persisted in the thin-client core directory rather than iOS preferences.
   func setVisualDisplay(_ display: VisualDisplay) async throws(ActError)
 
   /// Says no more that this phone must pair again.

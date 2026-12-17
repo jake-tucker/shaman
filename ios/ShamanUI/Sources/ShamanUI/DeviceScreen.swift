@@ -288,7 +288,7 @@ public struct DeviceScreen: View {
     }
   }
 
-  /// How interactive HTML visuals are displayed on this device (persisted in core directory, never `UserDefaults`).
+  /// How interactive HTML visuals are displayed on this device (persisted in the thin-client core directory).
   private func visualDisplay(_ setting: VisualDisplaySetting) -> some View {
     Section {
       ForEach(setting.options, id: \.mode) { option in

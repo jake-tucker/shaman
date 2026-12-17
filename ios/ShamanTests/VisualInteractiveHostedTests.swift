@@ -103,6 +103,7 @@ private struct SameInstanceHarness: View {
   let liveStore: VisualLiveStore
   let viewer: VisualViewerCoordinator
   let bundle: VisualDocumentBundle
+  var sessionKey: String = "s-same"
 
   var body: some View {
     ZStack {
@@ -111,7 +112,7 @@ private struct SameInstanceHarness: View {
           preview: preview,
           originID: "origin-same",
           stillStore: stillStore,
-          sessionKey: "s-same",
+          sessionKey: sessionKey,
           bundleFetcher: { _ in bundle }
         )
         .padding(12)
@@ -141,11 +142,19 @@ struct VisualInteractiveHostedTests {
         <img id="captured" src="assets/badge.png">
         <img id="missing" src="assets/not-captured.png">
         <a id="ext-link" href="https://example.com/escape">escape</a>
+        <input id="file-input" type="file">
+        <label id="file-label" for="file-input">Upload</label>
         <script>
           window.__probe = {
             fetchBlocked: false,
             xhrBlocked: false,
             wsBlocked: false,
+            webrtcBlocked: false,
+            mediaDevicesBlocked: typeof navigator.mediaDevices === 'undefined',
+            sendBeaconBlocked: typeof navigator.sendBeacon === 'undefined',
+            filePickerApiBlocked: typeof window.showOpenFilePicker === 'undefined',
+            fileShowPickerBlocked: false,
+            iframeWebrtcBlocked: false,
             popupBlocked: false,
             storageBlocked: false,
             messageHandlersCount: (window.webkit && window.webkit.messageHandlers)
@@ -156,6 +165,41 @@ struct VisualInteractiveHostedTests {
             shamanAppearance: window.shaman ? window.shaman.appearance : null,
             done: false
           };
+
+          try {
+            const Ctor = window.RTCPeerConnection || window.webkitRTCPeerConnection;
+            if (typeof Ctor === 'undefined') {
+              window.__probe.webrtcBlocked = true;
+            } else {
+              const pc = new Ctor({ iceServers: [{ urls: 'stun:127.0.0.1:19302' }] });
+              pc.close();
+              window.__probe.webrtcBlocked = false;
+            }
+          } catch (_) {
+            window.__probe.webrtcBlocked = true;
+          }
+
+          try {
+            const iframe = document.createElement('iframe');
+            iframe.src = 'about:blank';
+            document.body.appendChild(iframe);
+            const subCtor = iframe.contentWindow && (iframe.contentWindow.RTCPeerConnection || iframe.contentWindow.webkitRTCPeerConnection);
+            window.__probe.iframeWebrtcBlocked = (typeof subCtor === 'undefined' || subCtor === null);
+          } catch (_) {
+            window.__probe.iframeWebrtcBlocked = true;
+          }
+
+          try {
+            const input = document.getElementById('file-input');
+            if (typeof input.showPicker === 'function') {
+              input.showPicker();
+              window.__probe.fileShowPickerBlocked = false;
+            } else {
+              window.__probe.fileShowPickerBlocked = true;
+            }
+          } catch (_) {
+            window.__probe.fileShowPickerBlocked = true;
+          }
 
           try {
             const w = window.open('https://example.com/popup');
@@ -171,13 +215,17 @@ struct VisualInteractiveHostedTests {
             window.__probe.storageBlocked = true;
           }
 
-          try {
-            const ws = new WebSocket('wss://example.com/socket');
-            ws.onerror = () => { window.__probe.wsBlocked = true; };
-            ws.onclose = () => { window.__probe.wsBlocked = true; };
-          } catch (_) {
-            window.__probe.wsBlocked = true;
-          }
+          const wsPromise = new Promise((resolve) => {
+            try {
+              const ws = new WebSocket('wss://example.com/socket');
+              ws.onerror = () => { window.__probe.wsBlocked = true; resolve(); };
+              ws.onclose = () => { window.__probe.wsBlocked = true; resolve(); };
+              ws.onopen = () => { window.__probe.wsBlocked = false; ws.close(); resolve(); };
+            } catch (_) {
+              window.__probe.wsBlocked = true;
+              resolve();
+            }
+          });
 
           const xhrPromise = new Promise((resolve) => {
             try {
@@ -196,7 +244,7 @@ struct VisualInteractiveHostedTests {
             .then(() => { window.__probe.fetchBlocked = false; })
             .catch(() => { window.__probe.fetchBlocked = true; });
 
-          Promise.all([xhrPromise, fetchPromise]).finally(() => {
+          Promise.all([wsPromise, xhrPromise, fetchPromise]).finally(() => {
             window.__probe.done = true;
           });
         </script>
@@ -234,6 +282,13 @@ struct VisualInteractiveHostedTests {
 
     let fetchBlocked = try await host.evaluateJavaScript("window.__probe.fetchBlocked") as? Bool
     let xhrBlocked = try await host.evaluateJavaScript("window.__probe.xhrBlocked") as? Bool
+    let wsBlocked = try await host.evaluateJavaScript("window.__probe.wsBlocked") as? Bool
+    let webrtcBlocked = try await host.evaluateJavaScript("window.__probe.webrtcBlocked") as? Bool
+    let iframeWebrtcBlocked = try await host.evaluateJavaScript("window.__probe.iframeWebrtcBlocked") as? Bool
+    let mediaDevicesBlocked = try await host.evaluateJavaScript("window.__probe.mediaDevicesBlocked") as? Bool
+    let sendBeaconBlocked = try await host.evaluateJavaScript("window.__probe.sendBeaconBlocked") as? Bool
+    let filePickerApiBlocked = try await host.evaluateJavaScript("window.__probe.filePickerApiBlocked") as? Bool
+    let fileShowPickerBlocked = try await host.evaluateJavaScript("window.__probe.fileShowPickerBlocked") as? Bool
     let popupBlocked = try await host.evaluateJavaScript("window.__probe.popupBlocked") as? Bool
     let storageBlocked = try await host.evaluateJavaScript("window.__probe.storageBlocked") as? Bool
     let handlersCount = try await host.evaluateJavaScript("window.__probe.messageHandlersCount") as? Int
@@ -244,10 +299,27 @@ struct VisualInteractiveHostedTests {
 
     #expect(fetchBlocked == true, "external fetch must be blocked")
     #expect(xhrBlocked == true, "external XHR must be blocked")
+    #expect(wsBlocked == true, "external WebSocket must be blocked")
+    #expect(webrtcBlocked == true, "WebRTC RTCPeerConnection must be blocked in main frame")
+    #expect(iframeWebrtcBlocked == true, "WebRTC RTCPeerConnection must be blocked in subframes")
+    #expect(mediaDevicesBlocked == true, "navigator.mediaDevices must be blocked")
+    #expect(sendBeaconBlocked == true, "navigator.sendBeacon must be blocked")
+    #expect(filePickerApiBlocked == true, "showOpenFilePicker must be blocked")
+    #expect(fileShowPickerBlocked == true, "<input type=file>.showPicker() must be blocked")
     #expect(popupBlocked == true, "window.open popups must be blocked")
     #expect(storageBlocked == true, "localStorage must be denied under opaque sandbox origin")
     #expect(handlersCount == 0, "zero WKScriptMessageHandlers must be registered")
     #expect(shamanFrozen == true, "window.shaman must be frozen")
+
+    // Trigger `<input type="file">.click()` and `<label>.click()` and confirm NO iOS Photo Library / Files sheet opens.
+    _ = try await host.evaluateJavaScript(
+      "document.getElementById('file-input').click(); document.getElementById('file-label').click();"
+    )
+    try await Task.sleep(for: .milliseconds(150))
+    #expect(
+      hosted.controller.presentedViewController == nil,
+      "<input type=file> activation must not present iOS Photo Library, Camera, or Files picker")
+    #expect(hosted.window.rootViewController?.presentedViewController == nil)
     #expect(shamanKeys == "appearance,isPreview,ready")
     #expect(shamanIsPreview == false)
     #expect(shamanAppearance == "light")
@@ -458,6 +530,78 @@ struct VisualInteractiveHostedTests {
       try await restartedHost.evaluateJavaScript("document.getElementById('selected-region').textContent") as? String
     #expect(resetCount == "Count: 0")
     #expect(resetRegion == "All")
+  }
+
+  @Test("Leaving and reopening a session preserves live WKWebView JS state within the 3-slot window LRU")
+  func crossSessionParkPreservesLiveWebViewState() async throws {
+    let preview = prepareVisualPreview(
+      visualId: "v-cross",
+      title: "Cross-session visual",
+      description: "State survives session switches within 3 offscreen slots.",
+      viewportWidth: 800,
+      contentWidth: 800,
+      contentHeight: 500,
+      capturedHeight: 500,
+      truncated: false)
+    let png = makeTestPNG(width: 800, height: 500)
+    let bundle = FakeConversation.fakeVisualDocumentBundle(
+      visualID: "v-cross",
+      title: "Cross-session visual",
+      accent: .systemGreen)
+
+    let stillStore = VisualStillStore { _ in VisualPayload(mimeType: "image/png", bytes: png) }
+    let liveStore = VisualLiveStore(displayMode: .interactive, maxRetainedOffscreen: 3)
+    let viewer = VisualViewerCoordinator()
+    let key = VisualInstanceKey(sessionKey: "s-cross", originID: "origin-same", visualID: "v-cross")
+    defer { liveStore.releaseSession("s-cross") }
+
+    // 1. Open Session s-cross and mutate DOM/JS state.
+    let firstWindow = try HostedInteractiveWindow(size: CGSize(width: 340, height: 680), style: .light) {
+      SameInstanceHarness(
+        preview: preview,
+        stillStore: stillStore,
+        liveStore: liveStore,
+        viewer: viewer,
+        bundle: bundle,
+        sessionKey: "s-cross")
+    }
+    #expect(try await waitUntil { liveStore.stage(for: key) == .ready })
+    let hostBeforeLeave = try #require(liveStore.host(for: key))
+    let originalWebViewID = ObjectIdentifier(try #require(hostBeforeLeave.webView))
+    _ = try await hostBeforeLeave.evaluateJavaScript(
+      "document.getElementById('step-btn').click(); document.getElementById('step-btn').click(); document.querySelector('[data-region=\"US-East\"]').click();"
+    )
+    let beforeCount =
+      try await hostBeforeLeave.evaluateJavaScript("document.getElementById('step-count').textContent") as? String
+    #expect(beforeCount == "Count: 2")
+
+    // 2. Navigate away from s-cross: SessionStack parks s-cross into the 3-slot offscreen LRU.
+    firstWindow.tearDown()
+    liveStore.parkSession("s-cross")
+    #expect(liveStore.retainedOffscreenCount == 1)
+    #expect(liveStore.host(for: key) === hostBeforeLeave)
+
+    // 3. Reopen s-cross in a fresh Session view: exact same WKWebView instance reparents with Count: 2 & US-East intact.
+    let secondWindow = try HostedInteractiveWindow(size: CGSize(width: 340, height: 680), style: .light) {
+      SameInstanceHarness(
+        preview: preview,
+        stillStore: stillStore,
+        liveStore: liveStore,
+        viewer: viewer,
+        bundle: bundle,
+        sessionKey: "s-cross")
+    }
+    defer { secondWindow.tearDown() }
+    #expect(
+      try await waitUntil { liveStore.retainedOffscreenCount == 0 && liveStore.host(for: key)?.webView?.window != nil })
+    let hostAfterReturn = try #require(liveStore.host(for: key))
+    #expect(ObjectIdentifier(try #require(hostAfterReturn.webView)) == originalWebViewID)
+    let afterCount =
+      try await hostAfterReturn.evaluateJavaScript("document.getElementById('step-count').textContent") as? String
+    let afterRegion =
+      try await hostAfterReturn.evaluateJavaScript("document.getElementById('selected-region').textContent") as? String
+    #expect(afterCount == "Count: 2")
+    #expect(afterRegion == "US-East")
   }
 
   @Test("Content rule compilation failure fails closed without loading HTML")

@@ -354,6 +354,7 @@ public struct VisualPreviewCard: View {
   @Environment(\.verticalSizeClass) private var verticalSizeClass
   @State private var fallbackViewer = VisualViewerCoordinator()
   @State private var expandAnchor = VisualAnchorBox()
+  @State private var inlineToken = UUID()
   @AccessibilityFocusState private var expandFocused: Bool
 
   public init(
@@ -455,18 +456,18 @@ public struct VisualPreviewCard: View {
       stillStore.loadIfNeeded(preview.visualId)
       if let liveStore = visualLiveStore, let sessionKey, let bundleFetcher, let liveKey {
         liveStore.registerSession(sessionKey, fetcher: bundleFetcher)
-        liveStore.markInlineVisible(liveKey)
+        liveStore.markInlineVisible(liveKey, token: inlineToken)
       }
     }
     .onAppear {
       if let liveStore = visualLiveStore, let sessionKey, let bundleFetcher, let liveKey {
         liveStore.registerSession(sessionKey, fetcher: bundleFetcher)
-        liveStore.markInlineVisible(liveKey)
+        liveStore.markInlineVisible(liveKey, token: inlineToken)
       }
     }
     .onDisappear {
       if let liveStore = visualLiveStore, let liveKey {
-        liveStore.markInlineHidden(liveKey)
+        liveStore.markInlineHidden(liveKey, token: inlineToken)
       }
     }
     .onChange(of: activeViewer.focusRequest) { _, request in
